@@ -1,0 +1,29 @@
+# Chromatic development plan
+
+## First vertical slices
+
+1. Normalize decoded HTML newlines across arbitrary reads in Omega. Keep the transformation free of I/O authority. Compare native and Psi output with independent fixtures.
+2. Run a separate headless Chromium reference process for local HTML. Record the binary revision, document text, accessibility information and screenshot. Compare the same text fixture across both paths.
+3. Implement tokenizer states and tree construction against a pinned HTML corpus. Preserve state across chunks, test recovery at EOF and distinguish unsupported input from successful parsing. Produce a document tree with stable node identity and observable text.
+4. Compute style, layout and paint for a documented subset. Produce PNGs in a clean environment without Chromium. Compare geometry before comparing pixels under controlled fonts, viewport and device scale.
+5. Add interactive contexts, navigation, networking, storage, script and WebAssembly, accessibility, media, graphics, compositing and platform integration. Maintain a replacement plan for temporary engine bridges. Keep audited security libraries behind narrow interfaces.
+
+In parallel, build agent workflows around explicit backend selection. Exercise navigation, scoped handles, semantic snapshots and deltas, actionability, keyboard and pointer input, screenshots and network events. Replay pinned Playwright/CDP and WebDriver BiDi workflows. Invalidate stale handles on navigation and test context and origin boundaries. Keep untrusted page content separate from privileged commands.
+
+## Integration
+
+Use the inventory to assign independently testable units. Agree on shared contracts before splitting work. Update status, dependencies, upstream paths, build instructions and tests alongside each implementation. Record license and attribution before importing third-party material. Review small PRs with independent checks and verify the merged revision. Recheck upstream pins periodically and report behavioral drift separately from local regressions.
+
+Minimize Omega failures with native and Psi evidence. Fix general compiler defects with regression tests in Omega. File specification gaps for an owner decision and take an unblocked unit. Track the ratified language and supported bootstrap route as they evolve.
+
+## Release gates
+
+A working reference backend or a small green suite covers only its declared scope. Expand the inventory before claiming subsystem coverage. Each release candidate needs all of the following evidence.
+
+- Reproducible clean builds on each declared platform, starting with Linux x86-64. Exercise both the desktop UI and headless workflows with Chromium absent. Verify there is no implicit backend fallback.
+- Pin WPT, Test262, WebAssembly, rendering, accessibility, automation and regression suites. Publish total, passed, failed, expected-failure, skipped and unrun counts by backend and platform. Require all mandatory cases to pass and every remaining deviation to have a minimized fixture, owner and reviewed disposition. A zero-case suite cannot pass.
+- Exercise real multi-page tasks with script, media, persistence, input, screenshots and recovery. Record observable divergences against pinned Chromium. Resolve ambiguity against web standards and independent implementations.
+- Require isolation, origin, sandbox, permissions, profile separation and stale-handle tests to pass. Require independent security review and no unresolved release-blocking findings before browsing untrusted content.
+- Establish reviewed budgets on fixed hardware before accepting performance results. Publish comparable cold startup, task latency distributions, throughput and peak memory with raw runs. Block regressions beyond those budgets.
+
+The initial inventory covers the first document pipeline only. Browser-wide conformance, security review and performance baselines remain outstanding.
