@@ -51,3 +51,13 @@ implied elements, UTF-16 attribute sorting and literal newlines in text.
 The comparison covers documents and detached fragments with scripting disabled.
 Parse error counts and script-enabled cases remain outside this comparison.
 Strict mode without `--check-baseline` exits nonzero on any unrun case or mismatch.
+
+## Computed colors
+
+The [style adapter](styles.mjs) reads a nonempty JSON array of trusted
+HTML strings. It requests a light color scheme and captures foreground and
+background colors from `getComputedStyle` on each attached element in
+document order. Each result is a triple of local name, foreground and
+background. Colors use straight sRGB bytes in `#rrggbbaa` form. Unsupported
+serializations fail the batch. Run `python3 tests/style_blink.py -v` to
+compare the native `style` diagnostic to the pinned browser.

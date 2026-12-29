@@ -90,11 +90,17 @@ background. It resolves foreground first for `currentColor` and flags any
 unsupported or invalid declarations. Full CSS tokenization, property grammars,
 shorthands, custom properties and stylesheet cascade remain open.
 
-1. Traverse DOM parents before children even after parser reparenting.
-2. Compare used colors with pinned Blink under a controlled light theme.
-   Keep those comparisons separate from the value tests.
-3. Compute block geometry, then paint solid backgrounds to a CPU surface
-   and encode a PNG. Measure each stage separately.
+The `style` diagnostic resolves attached elements in preorder, including nodes
+whose parent has a later allocation index. A separate row per node stores
+its computed colors and next node in document order. [Comparisons with
+Blink](../tests/style_blink.py) cover 17 controlled light-theme documents.
+
+1. Add block dimensions to the inline declarations and computed rows.
+   Start with CSS pixels, auto widths and explicit heights.
+2. Compare block geometry at a fixed viewport before testing pixels.
+3. Paint solid backgrounds to a CPU surface and encode a PNG. Measure
+   each stage separately and retain the native rendering data independently
+   of diagnostic output.
 
 ## Compiler follow-up
 
