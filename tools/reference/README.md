@@ -66,3 +66,8 @@ The [block adapter](boxes.mjs) takes the same JSON input and reads
 `getBoundingClientRect()` in document order, excluding subtrees with
 `display:none`. It fails on bounds outside the 1/64 CSS pixel grid.
 Run `python3 tests/box_blink.py -v` to compare against native layout.
+
+The [pixel adapter](pixels.mjs) accepts the same batch input and returns
+base64 PNGs for the viewport at device scale one. It uses a fresh offline
+context per fixture. Run `python3 tests/paint_blink.py -v` with Pillow
+13.0.0 to compare every decoded RGB sample with the Omega output.

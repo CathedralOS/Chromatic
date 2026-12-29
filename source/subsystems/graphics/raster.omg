@@ -1,0 +1,217 @@
+use source/subsystems/css/computed.omg;
+use source/subsystems/layout/blocks.omg;
+
+// Opaque RGB8 surface. Coordinates here use device pixels at scale one.
+// Premultiply once per fill, then scale the destination by (256-alpha)
+// using the 8-bit integer convention observed in the reference renderer.
+data Color [copy]
+    requires red <= 255, green <= 255, blue <= 255, scale <= 256
+{
+    red: u32;
+    green: u32;
+    blue: u32;
+    scale: u32;
+}
+
+machine channel(
+    source: u32,
+    destination: u8,
+    scale: u32
+) -> u8
+    requires source <= 255, scale <= 256
+    reaches none
+{
+    let mixed: u32 = source + (((destination as u32) * scale) >> 8u32);
+    transition mixed <= 255 {
+        true -> mixed as u8,
+        false -> 255
+    }
+}
+
+machine span(
+    pixels: @mutable [u8],
+    color: Color,
+    i: u64
+)
+    requires i <= pixels.length
+    terminates by pixels.length - i
+    reaches none
+{
+    match pixels.length - i >= 3 {
+        false -> {},
+        true -> {
+            pixels[i] = channel(color.red, pixels[i], color.scale);
+            pixels[i + 1] = channel(color.green, pixels[i + 1], color.scale);
+            pixels[i + 2] = channel(color.blue, pixels[i + 2], color.scale);
+        }
+    };
+    transition pixels.length - i >= 3 {
+        false -> {},
+        true -> span(pixels, color, i + 3)
+    }
+}
+
+machine rows(
+    pixels: @mutable [u8],
+    color: Color,
+    start: u64,
+    stop: u64,
+    stride: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        remaining == 0 -> true,
+        start > stop || stop > pixels.length -> false,
+        _ -> {
+            span(@mutable pixels[start..stop], color, 0);
+            match {
+                remaining == 1 -> true,
+                stride > pixels.length - stop -> false,
+                _ -> rows(pixels, color, start + stride, stop + stride, stride, remaining - 1)
+            }
+        }
+    };
+    ok
+}
+
+machine fill(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    left: u64,
+    top: u64,
+    right: u64,
+    bottom: u64,
+    rgba: u32
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        width > 4096 || height > 4096 -> false,
+        left >= width || top >= height || right <= left || bottom <= top || (rgba & 255u32) == 0 -> true,
+        _ -> {
+            let alpha: u32 = rgba & 255u32;
+            let color: Color = Color {
+                red: ((rgba >> 24u32) * alpha + 127u32) / 255u32,
+                green: (((rgba >> 16u32) & 255u32) * alpha + 127u32) / 255u32,
+                blue: (((rgba >> 8u32) & 255u32) * alpha + 127u32) / 255u32,
+                scale: 256u32 - alpha
+            };
+            let x: u64 = match right > width {
+                true -> width,
+                false -> right
+            };
+            let y: u64 = match bottom > height {
+                true -> height,
+                false -> bottom
+            };
+            let row: u64 = top * width;
+            rows(pixels, color, (row + left) * 3, (row + x) * 3, width * 3, y - top)
+        }
+    };
+    ok
+}
+
+// Snap edges independently. At device scale one, Blink gives a
+// collapsed span wider than 4/64 CSS px a single pixel of coverage.
+machine far_edge(
+    origin: u64,
+    extent: u64
+) -> u64
+    requires origin <= 2147483647, extent <= 2147483647
+    reaches none
+{
+    let first: u64 = (origin + 32) / 64;
+    let last: u64 = (origin + extent + 32) / 64;
+    transition last == first && extent > 4 {
+        true -> first + 1,
+        false -> last
+    }
+}
+
+machine rectangle(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    box: |blocks|::Box,
+    color: u32
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        box.x > 2147483647 || box.y > 2147483647 || box.width > 2147483647 || box.height > 2147483647 -> false,
+        _ -> fill(pixels, width, height, (box.x + 32) / 64, (box.y + 32) / 64, far_edge(box.x, box.width), far_edge(box.y, box.height), color)
+    };
+    ok
+}
+
+data Layer [copy] {
+    case Root;
+    case Body;
+    case Blocks;
+}
+
+// CSS Backgrounds 3 section 2.11. If the root is transparent, propagate
+// the body's background to the canvas and skip its ordinary box fill.
+machine layers(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    layer: Layer,
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires styles.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> layer in Layer::Blocks,
+        id >= styles.length || remaining == 0 || !styles[id].visited -> false,
+        !boxes[id].visible -> layers(styles, boxes, pixels, width, height, layer, styles[id].next, remaining - 1),
+        _ -> {
+            let rgba: u32 = styles[id].style.background;
+            let next: u64 = styles[id].next;
+            match {
+                layer in Layer::Root && (rgba & 255u32) == 0 -> layers(styles, boxes, pixels, width, height, Layer::Body, next, remaining - 1),
+                layer in Layer::Body && !boxes[id].body -> false,
+                _ -> {
+                    let done: bool8 = match layer in Layer::Blocks {
+                        true -> rectangle(pixels, width, height, boxes[id], rgba),
+                        false -> fill(pixels, width, height, 0, 0, width, height, rgba)
+                    };
+                    match done {
+                        true -> layers(styles, boxes, pixels, width, height, Layer::Blocks, next, remaining - 1),
+                        false -> false
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Requires resolved styles and a successful block layout. Discard pixels
+// on failure. All painting is in normal flow over an opaque white matte.
+public machine paint(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        width == 0 || width > 4096 || height == 0 || height > 4096 -> false,
+        pixels.length != width * height * 3 || boxes.length != styles.length || styles.length == 0 -> false,
+        !fill(pixels, width, height, 0, 0, width, height, 0xffffffff) -> false,
+        _ -> layers(styles, boxes, pixels, width, height, Layer::Root, styles[0].next, styles.length - 1)
+    };
+    ok
+}

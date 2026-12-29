@@ -1,6 +1,6 @@
 # Chromatic
 
-Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The native pipeline normalizes HTML newlines, tokenizes HTML, builds partial document trees and resolves a subset of inline CSS colors. Rendering is pending.
+Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The native pipeline parses trusted HTML fixtures, resolves a subset of inline CSS, lays out blocks and renders solid backgrounds to PNG. Interactive browsing remains in development.
 
 ## Linux x86-64 quick start
 
@@ -145,7 +145,7 @@ that element's style attribute.
 
 The initial foreground is black and the initial background is transparent.
 The diagnostic ignores style elements, external sheets, user agent rules and
-presentation attributes. CSSOM serialization and painting remain pending.
+presentation attributes. CSSOM serialization remains pending.
 The Blink comparisons use a separate script-disabled Chromium process under
 a light color scheme. They check computed values on selected fixtures,
 including reparented nodes and 256 alpha levels.
@@ -169,6 +169,26 @@ doctypes, visible text, unsupported inline declarations, stylesheets,
 `hidden` and `dir` on rendered blocks give exit 65. Legacy doctype IDs,
 other browser defaults, presentational attributes and quirks mode are
 outside the comparison scope.
+
+## Native screenshots
+
+```sh
+printf '<!doctype html><body style="background-color:navy"><div style="height:40px;background-color:gold">' | build/chromatic png >build/example.png
+python3 tests/paint.py -v
+python3 tests/paint_blink.py -v
+```
+
+The `png` command takes the same trusted inputs as `boxes` and writes
+one 800×600 opaque RGB8 image on stdout. It paints inline
+`background-color` in normal flow, clips at the viewport and propagates
+the root or body background over white. It runs offline without Chromium.
+Discard output on any nonzero exit. The engine has no text rendering,
+scrollbars, image loading or script execution yet.
+
+The first test runs the native executable with an empty PATH and a fresh
+working directory. The separate differential suite needs pinned Chromium,
+Node 24 and Pillow (tested with 13.0.0). It compares all RGB pixels in 29
+documents at scale one, including five sweeps of all 256 alpha values.
 
 ## PNG encoder
 

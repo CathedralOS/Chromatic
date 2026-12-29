@@ -109,8 +109,30 @@ match the pinned browser at 800×600. A zero-height ancestor with a
 positive-height descendant keeps the body margins apart, even when that
 descendant contributes nothing to the body's height.
 
-Next, paint solid backgrounds to a CPU surface and encode a PNG. Measure
-each stage separately and keep rendering data independent of diagnostics.
+## Native rendering
+
+The [CPU rasterizer](../source/subsystems/graphics/raster.omg) paints
+solid block backgrounds to a packed RGB surface. The [PNG encoder](../source/subsystems/graphics/png.omg)
+requires no file or process authority. These are separate from the CLI.
+The [pixel comparison](../tests/paint_blink.py) matches the pinned browser
+on 29 light-theme fixtures at 800×600. This evidence covers 13,920,000
+pixel positions with no tolerance. It excludes text and scrollbars.
+
+Two observations at scale one are covered by regression tests.
+
+- A 0.75px block starting at y=13.5px paints one row even though both
+  edges round to 14px. Spans greater than 4/64px retain a pixel when
+  snapped edges coincide. Smaller spans can still cross a pixel boundary.
+- For #6293cb at alpha 1/255 over #204680 the browser gives #1f4680.
+  The initial single-rounding implementation gave #204680. Premultiply
+  the source with nearest rounding and scale the destination by
+  (256 − alpha)/256 with truncation. Check all 256 alpha bytes against
+  each fixture backdrop.
+
+Next, expose native screenshots under explicit backend selection, add
+native semantic snapshots and compare shared workflows. Grow the rendering
+suite with stylesheet cascade, more box types, shaped text and WPT
+reference pairs. Measure stage time and peak storage independently.
 
 ## Compiler follow-up
 
