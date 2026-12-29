@@ -56,7 +56,7 @@ class StyleTests(unittest.TestCase):
                          [row("html"), row("head"), row("frameset"), row("frame")])
 
     def test_rejected_and_duplicate_attributes(self):
-        source = ('<div style="color:red; width:10px" style="color:blue">'
+        source = ('<div style="color:red; width:10em" style="color:blue">'
                   '<span style="color:invalid"></span><b style="color:&#35;1234"></b>'
                   '<i style="color:#FFF; color:blue !bad"></i></div>')
         self.assertEqual(styles(source)[3:], [
@@ -67,6 +67,14 @@ class StyleTests(unittest.TestCase):
     def test_large_subtree_and_chunk_boundaries(self):
         source = "<div style='" + " " * 4090 + "color:red'>" + "<span>" * 512
         self.assertEqual(styles(source)[3:], [row("div", "#ff0000ff")] + [row("span", "#ff0000ff")] * 512)
+
+    def test_dimension_status(self):
+        source = ('<div style="color:red; width:10px" style="color:blue">'
+                  '<div style="height:inherit;width:0"></div><p style="width:-1px">')
+        self.assertEqual(styles(source)[3:], [
+            row("div", "#ff0000ff"), row("div", "#ff0000ff"),
+            row("p", "#ff0000ff", state="partial"),
+        ])
 
     def test_bad_arguments(self):
         result = run([ROOT / "build/chromatic", "style", "div"], cwd=ROOT,
