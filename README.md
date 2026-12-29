@@ -170,6 +170,20 @@ doctypes, visible text, unsupported inline declarations, stylesheets,
 other browser defaults, presentational attributes and quirks mode are
 outside the comparison scope.
 
+## PNG encoder
+
+```sh
+omega build --build-dir build/png png_tests.omg </dev/null
+python3 tests/encoder.py -v
+```
+
+The [encoder](source/subsystems/graphics/png.omg) takes tightly packed,
+top-down RGB8 data. Each dimension must be between 1 and 4096. Call
+`required` for the exact output size. Invalid dimensions return zero.
+The encoder uses uncompressed DEFLATE blocks and takes 1,443,663 bytes
+for 800×600. The test harness validates the PNG chunks and scanlines
+with Python's standard library and compares native and Psi bytes.
+
 ## Headless reference
 
 Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted static fixture. This Node 24 tool is separate from the native engine. The comparison suite requires the exact Chromium version and CDP revision recorded in the inventory.
