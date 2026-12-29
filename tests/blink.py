@@ -36,6 +36,19 @@ class BlinkComparison(unittest.TestCase):
                 self.assertEqual(tokenize(data.encode(), initial=mode),
                                  ([["Character", expected]], []))
 
+    def test_script_data(self):
+        # The reference backend disables script execution. The MIME type
+        # also marks this script as an inert data block.
+        payload = "<!--<ScRiPt >雪&amp;</script>--></scriptX>"
+        tail = payload + "</sCrIpT><span>&amp;</span>"
+        fixture = '<body><script type="application/json">' + tail
+        body = self.capture(fixture.encode())["bodyText"]
+        self.assertEqual(body, payload + "&")
+        tokens, errors = tokenize(tail.encode(), initial="script", last_tag="script")
+        self.assertEqual(errors, [])
+        self.assertEqual(tokens[1], ["EndTag", "script"])
+        self.assertEqual("".join(t[1] for t in tokens if t[0] == "Character"), body)
+
     def test_text_elements(self):
         for mode, tag, value in (("rcdata", "textarea", "&©"), ("rawtext", "style", "&amp;&copy;")):
             with self.subTest(mode=mode):
