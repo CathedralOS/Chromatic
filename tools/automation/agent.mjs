@@ -1,0 +1,166 @@
+// Bounded automation of trusted, offline fixtures. The callback never gets
+// a debugger connection or an interface for executing page-provided code.
+import {randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
+import {withChromium} from '../reference/session.mjs';
+
+export async function withBrowser({backend}, run) {
+  if (backend !== 'chromium') throw new Error('Select the chromium backend explicitly');
+  return withChromium(async ({version, revision, createPage}) => {
+    let active = true;
+    const assertActive = () => {
+      if (!active) throw new Error('Browser session ended');
+    };
+    try {
+      return await run({
+        backend, version, revision,
+        async open(html) {
+          assertActive();
+          if (typeof html !== 'string') throw new TypeError('Expected a static HTML string');
+          return documentSession(await createPage(html), assertActive);
+        },
+      });
+    } finally {
+      active = false;
+    }
+  }, {timeoutMs: 60000});
+}
+
+function documentSession({page, close}, assertActive) {
+  const scope = randomUUID();
+  let closed = false;
+  let previous;
+  let live = new Map();
+  let queue = Promise.resolve();
+  const enqueue = task => {
+    const result = queue.then(async () => {
+      assertActive();
+      if (closed) throw new Error('Closed document');
+      return task();
+    });
+    queue = result.catch(() => {});
+    return result;
+  };
+
+  async function snapshot() {
+    if (!previous) await page('Accessibility.enable');
+    const {nodes} = await page('Accessibility.getFullAXTree');
+    const current = new Map();
+    const records = [];
+    for (const node of nodes) {
+      if (node.ignored) continue;
+      // AX node IDs are stable while the domain stays enabled. Only reuse
+      // a handle if the DOM binding is also unchanged.
+      const old = previous?.get(node.nodeId);
+      const binding = node.backendDOMNodeId;
+      const handle = old && old.binding === binding ? old.handle : randomUUID();
+      const record = {handle, role: node.role?.value, name: node.name?.value ?? ''};
+      if (node.value) record.value = node.value.value;
+      for (const {name, value} of node.properties ?? []) {
+        if (['checked', 'disabled', 'focused', 'readonly'].includes(name)) {
+          record[name] = value.value;
+        }
+      }
+      current.set(node.nodeId, {binding, handle});
+      records.push(record);
+    }
+    previous = current;
+    live = new Map(Array.from(current.values(), ({handle, binding}) => [handle, binding]));
+    return {backend: 'chromium', scope, nodes: records};
+  }
+
+  async function act(handle, operation, text) {
+    const backendNodeId = live.get(handle);
+    if (!live.has(handle)) throw new Error('Unknown or stale handle');
+    if (!backendNodeId) throw new Error('No DOM binding');
+    const {object} = await page('DOM.resolveNode', {backendNodeId});
+    try {
+      const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
+        objectId: object.objectId, functionDeclaration: inspectTarget.toString(),
+        arguments: [{value: operation}], returnByValue: true,
+      });
+      if (exceptionDetails) throw new Error('Could not inspect target');
+      const {error, x, y} = result.value;
+      if (error) throw new Error(error);
+      if (operation === 'insertText') {
+        await page('DOM.focus', {backendNodeId});
+        const focused = await page('Runtime.callFunctionOn', {
+          objectId: object.objectId,
+          functionDeclaration: 'function () { return document.activeElement === this; }',
+          returnByValue: true,
+        });
+        if (focused.result.value !== true) throw new Error('Target did not receive focus');
+        await page('Input.insertText', {text});
+      } else {
+        const pointer = {x, y, button: 'left', clickCount: 1};
+        await page('Input.dispatchMouseEvent', {...pointer, type: 'mousePressed', buttons: 1});
+        await page('Input.dispatchMouseEvent', {...pointer, type: 'mouseReleased', buttons: 0});
+      }
+    } finally {
+      await page('Runtime.releaseObject', {objectId: object.objectId});
+    }
+  }
+
+  return {
+    snapshot: () => enqueue(snapshot),
+    click: handle => enqueue(() => act(handle, 'click')),
+    insertText: (handle, text) => enqueue(() => {
+      if (typeof text !== 'string') throw new TypeError('Expected text');
+      return act(handle, 'insertText', text);
+    }),
+    screenshot: () => enqueue(async () => {
+      const {data} = await page('Page.captureScreenshot', {format: 'png'});
+      return Buffer.from(data, 'base64');
+    }),
+    close: () => enqueue(async () => {
+      closed = true;
+      live.clear();
+      previous = undefined;
+      await close();
+    }),
+  };
+}
+
+// Fixed function sent to CDP. Page strings never become JavaScript source.
+function inspectTarget(operation) {
+  if (!(this instanceof HTMLElement) || !this.isConnected || this.ownerDocument !== document) {
+    return {error: 'Invalid target'};
+  }
+  if (this.matches(':disabled') || this.closest('[inert],[aria-disabled="true" i]')) {
+    return {error: 'Disabled target'};
+  }
+  if (operation === 'click') {
+    if (!(this instanceof HTMLInputElement && this.type === 'checkbox')) {
+      return {error: 'Expected a checkbox'};
+    }
+  } else {
+    if (!(this instanceof HTMLTextAreaElement ||
+          (this instanceof HTMLInputElement && this.type === 'text'))) {
+      return {error: 'Expected a text field'};
+    }
+    if (this.readOnly || this.matches('[aria-readonly="true" i]')) return {error: 'Read-only target'};
+  }
+  const rect = this.getBoundingClientRect();
+  const x = rect.left + rect.width / 2;
+  const y = rect.top + rect.height / 2;
+  if (!this.checkVisibility({opacityProperty: true, visibilityProperty: true}) ||
+      document.elementFromPoint(x, y) !== this) return {error: 'Target hidden or covered'};
+  return {x, y};
+}
+
+export function delta(before, after) {
+  if (!before.scope || before.scope !== after.scope || before.backend !== after.backend) {
+    throw new Error('Snapshots must share a document scope');
+  }
+  const old = new Map(before.nodes.map(node => [node.handle, node]));
+  const added = [];
+  const changed = [];
+  const order = [];
+  for (const node of after.nodes) {
+    order.push(node.handle);
+    if (!old.has(node.handle)) added.push(node);
+    else if (!isDeepStrictEqual(node, old.get(node.handle))) changed.push(node);
+    old.delete(node.handle);
+  }
+  return {added, changed, removed: [...old.keys()], order};
+}
