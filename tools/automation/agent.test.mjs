@@ -84,6 +84,8 @@ test('only enabled, visible, uncovered controls accept supported input', async (
     await assert.rejects(page.click(handle('checkbox', 'Locked')), /Disabled/);
     await assert.rejects(page.insertText(handle('textbox', 'Read'), 'ignored'), /Read-only/);
     await assert.rejects(page.click(handle('checkbox', 'Covered')), /hidden or covered/);
+    await assert.rejects(page.press(handle('checkbox', 'Covered'), 'Space'), /hidden or covered/);
+    await assert.rejects(page.press(handle('checkbox', 'Locked'), 'Space'), /Disabled/);
     await assert.rejects(page.click(handle('checkbox', 'Invisible')), /hidden or covered/);
     await assert.rejects(page.click(handle('button', 'Other')), /Expected a checkbox/);
     const note = handle('textbox', 'Note');
@@ -104,5 +106,49 @@ test('deltas identify additions, removals, edits and ordering', () => {
   const edit = {...a, name: 'edited'};
   assert.deepEqual(delta({scope: 's', nodes: [a, b]}, {scope: 's', nodes: [c, edit]}), {
     added: [c], changed: [edit], removed: ['b'], order: ['c', 'a'],
+  });
+});
+
+test('keyboard editing uses the focused handle, preserves ordering and releases Space', async () => {
+  await withBrowser({backend}, async ({open}) => {
+    const html = '<input aria-label="A"><textarea aria-label="B"></textarea>' +
+      '<input type=checkbox aria-label="Done"><input aria-label="Read" readonly>' +
+      '<input aria-label="Hidden" style="opacity:0"><input aria-label="Locked" disabled>';
+    const page = await open(html);
+    const other = await open(html);
+    const before = await page.snapshot();
+    const a = find(before, 'textbox', 'A').handle;
+    const b = find(before, 'textbox', 'B').handle;
+    const box = find(before, 'checkbox', 'Done').handle;
+    await assert.rejects(other.press(a, 'Space'), /stale handle/);
+    await page.insertText(a, 'A🌍C');
+    await Promise.all([
+      page.press(a, 'ArrowLeft'), page.press(a, 'Backspace'), page.press(a, 'Space'),
+    ]);
+    assert.equal(find(await page.snapshot(), 'textbox', 'A').value, 'A C');
+    await Promise.all([
+      page.press(a, 'Home'), page.press(a, 'ArrowRight'), page.press(a, 'Delete'),
+      page.press(a, 'End'), page.insertText(a, '!'),
+    ]);
+    await page.insertText(b, 'Other');
+    await page.press(b, 'Backspace');
+    await page.press(box, 'Space');
+    const after = await page.snapshot();
+    assert.equal(find(after, 'textbox', 'A').value, 'AC!');
+    assert.equal(find(after, 'textbox', 'B').value, 'Othe');
+    assert.equal(find(after, 'checkbox', 'Done').checked, 'true');
+    assert.equal(find(after, 'checkbox', 'Done').focused, true);
+    await page.press(box, 'Space');
+    assert.equal(find(await page.snapshot(), 'checkbox', 'Done').checked, 'false');
+    for (const code of ['Tab', 'Enter', 'F5', '__proto__', null, {code: 'Home'}]) {
+      await assert.rejects(page.press(a, code), /Unsupported key/);
+    }
+    await assert.rejects(page.press(box, 'Delete'), /Expected a text field/);
+    for (const [name, error] of [['Read', /Read-only/], ['Hidden', /hidden or covered/], ['Locked', /Disabled/]]) {
+      await assert.rejects(page.press(find(before, 'textbox', name).handle, 'Backspace'), error);
+    }
+    assert.equal(find(await page.snapshot(), 'textbox', 'A').value, 'AC!');
+    await page.close();
+    await assert.rejects(page.press(box, 'Space'), /Closed document/);
   });
 });
