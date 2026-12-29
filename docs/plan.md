@@ -78,6 +78,32 @@ The Python implementation is an optional cross-check outside the native build.
 Before exposing this path to untrusted pages, bound duplicate attribute lookup
 cost on wide tags and measure allocations on adversarial input sizes.
 
+## First style steps
+
+The [color module](../source/subsystems/css/color.omg) resolves straight
+sRGB values with separate rules for foreground and background. Its named
+color table uses the RGB facts from the W3C CSS Color 4 snapshot pinned in
+the inventory. The test binary and WPT rows run independently of the browser.
+
+1. Parse inline declarations with source order, `!important` and recovery at
+   declaration boundaries. Preserve invalid declarations as diagnostics.
+2. Resolve foreground before background to support `currentColor`. Traverse
+   DOM parents before children even after parser reparenting.
+3. Compare used colors with pinned Blink under a controlled light theme.
+   Keep those comparisons separate from the value tests.
+4. Compute block geometry, then paint solid backgrounds to a CPU surface
+   and encode a PNG. Measure each stage separately.
+
+## Compiler follow-up
+
+[Omega #30230](https://github.com/CathedralOS/Omega/pull/30230) fixed whole
+linear owners at short-circuit joins. A release build with the fix merged as
+`c4d01f39eff5` passed all 346 tree cases at Chromatic `fba1848` and the native
+and Psi stack, adoption and fragment checks. The default pin is unchanged.
+Track the [slice reborrow](https://github.com/CathedralOS/Omega/issues/30232)
+and [projected field loan](https://github.com/CathedralOS/Omega/issues/30235)
+separately.
+
 ## Integration
 
 Use the inventory to assign independently testable units. Agree on shared contracts before splitting work. Update status, dependencies, upstream paths, build instructions and tests alongside each implementation. Record license and attribution before importing third-party material. Review small PRs with independent checks and verify the merged revision. Recheck upstream pins periodically and report behavioral drift separately from local regressions.

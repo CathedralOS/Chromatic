@@ -1,0 +1,147 @@
+use source/subsystems/css/named.omg;
+use source/subsystems/css/syntax.omg;
+
+// A resolved sRGB value packs straight (unpremultiplied) R, G, B, A
+// octets from high to low. CurrentColor needs the element's final color.
+// The CSS-wide keywords are resolved separately for each property.
+public data Value [copy] {
+    case Invalid;
+    case Rgba(value: u32);
+    case Current;
+    case Inherit;
+    case Initial;
+    case Unset;
+}
+
+machine digit(
+    byte: u8
+) -> u32
+    reaches none
+{
+    transition {
+        byte >= 48 && byte <= 57 -> (byte - 48) as u32,
+        byte >= 65 && byte <= 70 -> (byte - 55) as u32,
+        byte >= 97 && byte <= 102 -> (byte - 87) as u32,
+        _ -> 16
+    }
+}
+
+// https://drafts.csswg.org/css-color-4/#hex-notation
+machine digits(
+    input: @[u8],
+    cursor: u64,
+    packed: u32
+) -> Value
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: Value = match cursor == input.length {
+        true -> {
+            match {
+                input.length != 3 && input.length != 6 -> Value::Rgba { value: packed },
+                packed > 0xffffff -> Value::Invalid,
+                _ -> Value::Rgba { value: (packed << 8u32) | 255u32 }
+            }
+        },
+        false -> {
+            let nibble: u32 = digit(input[cursor]);
+            match {
+                nibble > 15 -> Value::Invalid,
+                packed > 0xfffffff || (input.length <= 4 && packed > 0xffffff) -> Value::Invalid,
+                input.length <= 4 -> digits(input, cursor + 1, (packed << 8u32) | (nibble << 4u32) | nibble),
+                _ -> digits(input, cursor + 1, (packed << 4u32) | nibble)
+            }
+        }
+    };
+    result
+}
+
+// Input excludes the hash delimiter.
+public machine hex(
+    input: @[u8]
+) -> Value
+    reaches none
+{
+    transition input.length == 3 || input.length == 4 || input.length == 6 || input.length == 8 {
+        true -> digits(input, 0, 0),
+        false -> Value::Invalid
+    }
+}
+
+// CSS keywords are ASCII case-insensitive. The caller supplies the
+// folded identifier token, without leading or trailing trivia.
+public machine keyword(
+    name: @[u8]
+) -> Value
+    reaches none
+{
+    let result: Value = match {
+        name == "currentcolor" -> Value::Current,
+        name == "transparent" -> Value::Rgba { value: 0 },
+        name == "inherit" -> Value::Inherit,
+        name == "initial" -> Value::Initial,
+        name == "unset" -> Value::Unset,
+        _ -> {
+            let rgb: u32 = |named|::lookup(name);
+            match rgb > 0xffffff {
+                true -> Value::Invalid,
+                false -> Value::Rgba { value: (rgb << 8u32) | 255u32 }
+            }
+        }
+    };
+    result
+}
+
+// Parse one value. The longest supported name, lightgoldenrodyellow,
+// fits in 20 ASCII bytes. Escapes and functional colors are pending.
+public machine parse(
+    input: @[u8]
+) -> Value
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, 0);
+    let stop: u64 = |syntax|::token_end(input, start);
+    let result: Value = match {
+        start == stop || |syntax|::skip(input, stop) != input.length -> Value::Invalid,
+        input[start] == 35 -> hex(@input[start + 1..stop]),
+        stop - start > 20 -> Value::Invalid,
+        _ -> {
+            mutable lower: [u8; 20];
+            let size: u64 = |syntax|::fold(@input[start..stop], @mutable lower[..stop - start], 0);
+            keyword(@lower[..size])
+        }
+    };
+    result
+}
+
+// Initial foreground is supplied by the rendering environment. On the
+// color property itself, currentColor resolves to the inherited color.
+public machine foreground(
+    value: Value,
+    parent: u32,
+    initial: u32
+) -> u32
+    reaches none
+{
+    transition value {
+        Value::Rgba { value as rgba } -> rgba,
+        Value::Initial -> initial,
+        _ -> parent
+    }
+}
+
+public machine background(
+    value: Value,
+    parent: u32,
+    current: u32
+) -> u32
+    reaches none
+{
+    transition value {
+        Value::Rgba { value as rgba } -> rgba,
+        Value::Current -> current,
+        Value::Inherit -> parent,
+        _ -> 0
+    }
+}
