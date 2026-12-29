@@ -24,6 +24,6 @@ test('native and Psi newline preprocessing agree with pinned Blink body text', (
   assert.equal(snapshot.version.split('/')[1], upstream.chromium.version);
   assert.equal(snapshot.bodyText, '雪'.repeat(1365) + '\nA\nB\n\n🌐\n\n');
   run('omega', ['build', 'build.omg'], '');
-  assert.equal(run('./build/chromatic_preprocess', [], text), snapshot.bodyText);
-  assert.equal(run('omega', ['run', 'build.omg'], text), snapshot.bodyText);
+  assert.equal(run('./build/chromatic', ['preprocess'], text), snapshot.bodyText);
+  assert.equal(run('omega', ['run', 'build.omg', '--', 'preprocess'], text), snapshot.bodyText);
 });

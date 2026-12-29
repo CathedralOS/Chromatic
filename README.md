@@ -1,6 +1,6 @@
 # Chromatic
 
-Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The first native component normalizes newlines in the HTML input stream. There is no native document parser or renderer yet.
+Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The native pipeline normalizes HTML newlines and tokenizes a subset of HTML. There is no native document parser or renderer yet.
 
 ## Linux x86-64 quick start
 
@@ -11,15 +11,29 @@ Use the [pinned Omega revision](docs/inventory.json) and its matching bundled li
 export PATH="$PWD/../Omega/target/release:$PATH"
 export OMEGA_LIBRARY_ROOT="$PWD/../Omega/source/library"
 omega build build.omg </dev/null
-printf 'one\r\ntwo\r' | build/chromatic_preprocess
+printf 'one\r\ntwo\r' | build/chromatic preprocess
 python3 tests/input.py -v
 ```
 
-The executable reads UTF-8 on stdin and writes normalized bytes to stdout. Each CRLF or lone CR becomes LF, including across reads. The 4096-byte buffer limits working space only. Empty input succeeds. Reported I/O failures return exit status 74. Decoding, BOM removal, character references and tokenizer-specific NUL handling belong to other stages.
+The `preprocess` command reads UTF-8 on stdin and writes normalized bytes to stdout. Each CRLF or lone CR becomes LF, including across reads. The 4096-byte buffer limits working space only. Empty input succeeds. Reported I/O failures return exit status 74. Decoding, BOM removal, character references and tokenizer-specific NUL handling belong to other stages.
 
-The test command uses Python 3's standard library, rebuilds the executable and compares five cases against expected bytes in native and Psi modes. It also runs all 363 nonempty sequences of up to five CR, LF and ordinary bytes and a 16 MiB stream through the native path.
+The test command uses Python 3.10+'s standard library, rebuilds the executable and compares five cases against expected bytes in native and Psi modes. It also runs all 363 nonempty sequences of up to five CR, LF and ordinary bytes and a 16 MiB stream through the native path.
 
 See the [development plan](docs/plan.md) and [dependency and test inventory](docs/inventory.json).
+
+## Tokenizer diagnostics
+
+```sh
+printf '<P>hello</p>' | build/chromatic tokens | od -tc
+python3 tests/tokens.py -v
+python3 tests/html5lib.py
+```
+
+The CLI takes exactly one command. Exit 64 indicates invalid arguments. The `tokens` command starts in HTML Data state and handles text, simple start and end tags, ASCII case folding, self-closing tags and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names are provisional until the commit record. This trace is a diagnostic interface and may change.
+
+Attributes, comments, declarations, character references and some recovery states are pending. Exit 65 indicates unsupported input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
+
+The html5lib check downloads one MIT-licensed test file from the pinned revision, checks its SHA-256 and caches it under `build/`. It compares tokens and ordered parse error codes, excluding source locations. Of 69 cases, six are required passes, 50 currently return unsupported and 13 require other initial states. The offline tests also check native and Psi agreement on mixed markup and recovery.
 
 ## Headless reference
 

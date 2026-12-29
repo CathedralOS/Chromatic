@@ -6,8 +6,8 @@ from tempfile import TemporaryFile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-NATIVE = ["build/chromatic_preprocess"]
-PSI = ["omega", "run", "build.omg"]
+NATIVE = ["build/chromatic", "preprocess"]
+PSI = ["omega", "run", "build.omg", "--", "preprocess"]
 
 
 def execute(command, data):
