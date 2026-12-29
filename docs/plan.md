@@ -10,6 +10,25 @@
 
 In parallel, build agent workflows around explicit backend selection. Exercise navigation, scoped handles, semantic snapshots and deltas, actionability, keyboard and pointer input, screenshots and network events. Replay pinned Playwright/CDP and WebDriver BiDi workflows. Invalidate stale handles on navigation and test context and origin boundaries. Keep untrusted page content separate from privileged commands.
 
+## Next parser steps
+
+The diagnostic command accepts Data, CDATA section and PLAINTEXT initial states.
+The [inventory](inventory.json) counts each fixture once per specified initial state.
+
+1. Implement the shared appropriate end tag check for RCDATA, RAWTEXT and Script data.
+   Retain original spelling on a failed match. Exercise the pinned html5lib
+   `contentModelFlags.test`, `escapeFlag.test` and `domjs.test` cases with
+   `lastStartTag`, including escaped script transitions.
+2. Feed provisional token events directly to an Omega tree builder. Have the
+   parser select text states and permit CDATA sections only in the appropriate
+   foreign content. Keep the binary trace as a diagnostic consumer.
+3. Compare node order, text, attributes and implied elements on complete documents
+   with pinned tree construction fixtures and Blink. Verify that handles from a
+   discarded document cannot address a new tree.
+
+Before exposing this path to untrusted pages, bound duplicate attribute lookup
+cost on wide tags and measure allocations on adversarial input sizes.
+
 ## Integration
 
 Use the inventory to assign independently testable units. Agree on shared contracts before splitting work. Update status, dependencies, upstream paths, build instructions and tests alongside each implementation. Record license and attribution before importing third-party material. Review small PRs with independent checks and verify the merged revision. Recheck upstream pins periodically and report behavioral drift separately from local regressions.

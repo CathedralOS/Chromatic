@@ -50,6 +50,7 @@ ERRORS = {
     "X": "missing-attribute-value",
     "Y": "unexpected-character-in-unquoted-attribute-value",
     "Z": "missing-whitespace-between-attributes",
+    "c": "eof-in-cdata",
     "a": "abrupt-closing-of-empty-comment",
     "f": "eof-in-comment",
     "h": "incorrectly-closed-comment",
@@ -181,46 +182,49 @@ def decode(events):
     return tokens, errors  # Any uncommitted tag is discarded at EOF.
 
 
-def check(suite, tests):
-    passed = failed = other_state = 0
+COMMANDS = {
+    "Data state": [],
+    "CDATA section state": ["cdata"],
+    "PLAINTEXT state": ["plaintext"],
+}
+
+
+def check(pin):
+    suite = pin["path"]
+    tests = corpus(pin)
+    if len(tests) != pin["cases"] or any(t.get("doubleEscaped") for t in tests):
+        raise ValueError(f"unexpected tokenizer corpus for {suite}")
+    passed = failed = skipped = 0
     for index, case in enumerate(tests, 1):
-        label = case["description"]
-        if "Data state" not in case.get("initialStates", ["Data state"]):
-            other_state += 1
-            continue
-        try:
-            result = run([BINARY, "tokens"], input=case["input"].encode(), stdout=PIPE, timeout=5)
-            if result.returncode:
-                raise ValueError(f"exit {result.returncode}")
-            expected = case["output"], [e["code"] for e in case.get("errors", [])]
-            actual = decode(result.stdout)
-            if actual != expected:
-                raise ValueError(f"expected {expected!r}, got {actual!r}")
-            passed += 1
-        except (TimeoutExpired, ValueError, KeyError) as error:
-            failed += 1
-            print(f"FAIL {suite} #{index} {label}: {error}")
-    print(f"html5lib {suite}: {len(tests)} total, {passed} passed, "
-          f"{failed} failed, {other_state} other initial state")
+        for state in case.get("initialStates", ["Data state"]):
+            if state not in COMMANDS:
+                skipped += 1
+                continue
+            try:
+                result = run([BINARY, "tokens", *COMMANDS[state]],
+                             input=case["input"].encode(), stdout=PIPE, timeout=5)
+                if result.returncode:
+                    raise ValueError(f"exit {result.returncode}")
+                expected = case["output"], [e["code"] for e in case.get("errors", [])]
+                actual = decode(result.stdout)
+                if actual != expected:
+                    raise ValueError(f"expected {expected!r}, got {actual!r}")
+                passed += 1
+            except (TimeoutExpired, ValueError, KeyError) as error:
+                failed += 1
+                print(f"FAIL {suite} #{index} {state} {case['description']}: {error}")
+    print(f"html5lib {suite}: {len(tests)} fixtures, {passed + failed + skipped} initial-state cases, "
+          f"{passed} passed, {failed} failed, {skipped} skipped")
+    if (passed + failed + skipped != pin.get("initial_states", pin["cases"])
+            or skipped != pin.get("skipped", 0)):
+        raise ValueError(f"initial-state coverage changed for {suite}")
     return int(failed != 0 or passed == 0)
 
 
 def main():
-    tests = corpus()
-    failed = check("test1.test", tests)
-    for pin in PIN["entity_suites"]:
-        cases = corpus(pin)
-        if len(cases) != pin["cases"] or any(t.get("initialStates") or t.get("doubleEscaped")
-                                              for t in cases):
-            raise ValueError(f"unexpected character reference corpus for {pin['path']}")
-        failed |= check(pin["path"], cases)
-    for pin in PIN["general_suites"]:
-        cases = corpus(pin)
-        eligible = sum("Data state" in t.get("initialStates", ["Data state"]) for t in cases)
-        if (len(cases) != pin["cases"] or eligible != pin["data_cases"]
-                or any(t.get("doubleEscaped") for t in cases)):
-            raise ValueError(f"unexpected tokenizer corpus for {pin['path']}")
-        failed |= check(pin["path"], cases)
+    failed = 0
+    for pin in [PIN, *PIN["entity_suites"], *PIN["general_suites"]]:
+        failed |= check(pin)
     return failed
 
 

@@ -5,9 +5,12 @@ import unittest
 from html5lib import BINARY, ROOT, decode
 
 
-def tokenize(source, *, psi=False, status=0):
+def tokenize(source, *, psi=False, status=0, initial=None):
     command = ["omega", "run", "build.omg", "--"] if psi else [BINARY]
-    result = run([*command, "tokens"], cwd=ROOT, input=source, stdout=PIPE, timeout=60)
+    command.append("tokens")
+    if initial is not None:
+        command.append(initial)
+    result = run(command, cwd=ROOT, input=source, stdout=PIPE, timeout=60)
     if result.returncode != status:
         raise AssertionError(f"expected exit {status}, got {result.returncode}")
     return decode(result.stdout)
@@ -438,8 +441,34 @@ class TokenTests(unittest.TestCase):
                                  ([["Character", prefix], ["StartTag", "x", attrs, True]],
                                   ["duplicate-attribute"]))
 
+    def test_plaintext(self):
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(b"<p>\r\n&amp;\0</p>", initial="plaintext", psi=psi),
+                                 ([["Character", "<p>\n&amp;�</p>"]], ["unexpected-null-character"]))
+
+    def test_cdata(self):
+        source = b"\0<&amp;]x]]z]]]]><p a>&amp;"
+        expected = [["Character", "\0<&amp;]x]]z]]"], ["StartTag", "p", {"a": ""}], ["Character", "&"]]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(source, initial="cdata", psi=psi), (expected, []))
+        for suffix in ("", "]", "]]", "]]]", "]>", "]]x"):
+            with self.subTest(suffix=suffix):
+                data = "a" + suffix
+                self.assertEqual(tokenize(data.encode(), initial="cdata"),
+                                 ([["Character", data]], ["eof-in-cdata"]))
+        for split in range(1, 5):
+            prefix = "x" * (4096 - split)
+            with self.subTest(split=split):
+                self.assertEqual(tokenize((prefix + "]]]><x>").encode(), initial="cdata"),
+                                 ([["Character", prefix + "]"], ["StartTag", "x", {}]], []))
+        self.assertEqual(tokenize(b"<![CDATA[x]]>"),
+                         ([["Comment", "[CDATA[x]]"]], ["cdata-in-html-content"]))
+
     def test_no_implicit_command(self):
-        for args in ([], ["token"], ["tokens", "extra"], ["preprocess-extra"]):
+        for args in ([], ["token"], ["tokens", "extra"], ["preprocess-extra"],
+                     ["tokens", "cdata", "extra"], ["preprocess", "cdata"]):
             result = run([BINARY, *args], cwd=ROOT, input=b"x", stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (64, b""))
 

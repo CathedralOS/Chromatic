@@ -29,21 +29,21 @@ python3 tests/tokens.py -v
 python3 tests/html5lib.py
 ```
 
-The CLI takes exactly one command. Exit 64 indicates invalid arguments. The `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
+Exit 64 indicates invalid arguments. Use `tokens cdata` or `tokens plaintext` to start directly in the CDATA section or PLAINTEXT state. A CDATA terminator returns to Data. The default `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
 
 The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The system page allocator grows the name buffer on demand. Its capacity is reused across tags and released when the stream ends. Exit 71 indicates a name storage failure. The exact duplicate check scans previous names and may take quadratic time on tags with many distinct names. Address this before accepting untrusted input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
 
-The html5lib check verifies seven pinned files against their SHA-256 digests and caches them under `build/`. It compares tokens and ordered parse error codes, excluding source locations. Each row counts fixtures once. Only the Data initial state is exercised, including for fixtures that also specify other states.
+The html5lib check verifies seven pinned files against their SHA-256 digests and caches them under `build/`. It compares tokens and ordered parse error codes, excluding source locations. Each fixture runs once per supported initial state. Across 6,432 fixtures there are 6,628 combinations, including 160 unrun cases in Script data, RAWTEXT and RCDATA. The test runner checks the expected counts.
 
-| Selection | Required passes | Unsupported input | Other initial state |
-|---|---:|---:|---:|
-| test1.test | 56 | 0 | 13 |
-| numericEntities.test | 336 | 0 | 0 |
-| namedEntities.test | 4,210 | 0 | 0 |
-| entities.test | 80 | 0 | 0 |
-| test2.test | 46 | 0 | 0 |
-| test3.test | 1,557 | 0 | 49 |
-| test4.test | 85 | 0 | 0 |
+| Suite | Fixtures | Initial-state cases | Required passes | Skipped |
+|---|---:|---:|---:|---:|
+| test1.test | 69 | 69 | 56 | 13 |
+| numericEntities.test | 336 | 336 | 336 | 0 |
+| namedEntities.test | 4,210 | 4,210 | 4,210 | 0 |
+| entities.test | 80 | 80 | 80 | 0 |
+| test2.test | 46 | 46 | 46 | 0 |
+| test3.test | 1,606 | 1,802 | 1,655 | 147 |
+| test4.test | 85 | 85 | 85 | 0 |
 
 The [named reference generator](tools/entities/README.md) produces the checked-in Omega data from a pinned WHATWG snapshot. Keep the [upstream notice](tools/entities/NOTICE.txt) with binary distributions. Building the engine does not require Python or network access to WHATWG.
 

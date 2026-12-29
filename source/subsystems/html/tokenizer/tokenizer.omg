@@ -6,10 +6,14 @@ use source/subsystems/html/tokenizer/doctype.omg;
 use source/subsystems/html/tokenizer/ascii.omg;
 use source/subsystems/html/tokenizer/instruction.omg;
 use source/subsystems/html/tokenizer/comment.omg;
-// WHATWG HTML tokenizer in the Data state. Input is newline-normalized UTF-8.
+// WHATWG HTML tokenizer. Input is newline-normalized UTF-8.
 // Tag names and attributes are provisional until the closing angle bracket.
 public data Mode [copy] {
     case Data;
+    case Plaintext;
+    case Cdata;
+    case CdataBracket;
+    case CdataEnd;
     case Reference;
     case Comment;
     case Doctype;
@@ -41,6 +45,8 @@ public data Event [copy] {
     case BeginTag(end_tag: bool8, first: u8);
     case NameByte(byte: u8);
     case EmitTag;
+    case CdataBrackets(count: u8, eof: bool8);
+    case NullInText;
     case NullInData;
     case NullInName;
     case MissingEndName;
@@ -49,6 +55,7 @@ public data Event [copy] {
     case EofInTag;
 }
 
+const BRACKET: u8 = 93;
 const LT: u8 = 60;
 const GT: u8 = 62;
 const SLASH: u8 = 47;
@@ -67,11 +74,58 @@ public machine push(
         Mode::Doctype -> in_doctype(state, byte),
         Mode::Reference -> in_reference(state, byte),
         Mode::Data -> in_data(state, byte),
+        Mode::Plaintext -> plaintext(byte),
+        Mode::Cdata -> cdata(state, byte, 0),
+        Mode::CdataBracket -> cdata(state, byte, 1),
+        Mode::CdataEnd -> cdata(state, byte, 2),
         Mode::TagOpen -> open_tag(state, byte, false),
         Mode::EndOpen -> open_tag(state, byte, true),
         Mode::TagName -> in_tag(state, names, byte),
         Mode::Attribute -> in_attribute(state, names, byte)
     }
+}
+
+machine plaintext(
+    byte: u8
+) -> Event
+    reaches none
+{
+    transition byte == 0 {
+        true -> Event::NullInText,
+        false -> Event::Character { byte: byte }
+    }
+}
+
+// Hold at most the two ']' bytes that might precede the closing '>'.
+// Longer runs emit one literal byte per extra bracket.
+machine cdata(
+    state: @mutable Tokenizer,
+    byte: u8,
+    held: u8
+) -> Event
+    requires held <= 2
+    reaches none
+{
+    let event: Event = match {
+        byte == BRACKET && held == 2 -> Event::Character { byte: BRACKET },
+        byte == BRACKET -> {
+            state.mode = match held == 0 {
+                true -> Mode::CdataBracket,
+                false -> Mode::CdataEnd
+            };
+            Event::Pending
+        },
+        held == 2 && byte == GT -> {
+            state.mode = Mode::Data;
+            Event::Pending
+        },
+        held != 0 -> {
+            state.mode = Mode::Cdata;
+            Event::CdataBrackets { count: held, eof: false }
+        },
+        _ -> Event::Character { byte: byte }
+    };
+    event
 }
 
 machine in_data(
@@ -198,6 +252,10 @@ public machine finish(
         Mode::Doctype -> Event::Doctype { step: |doctype|::finish(@state.doctype) },
         Mode::Reference -> reference_event(state, |reference|::finish(@state.reference), true),
         Mode::Data -> Event::Pending,
+        Mode::Plaintext -> Event::Pending,
+        Mode::Cdata -> Event::CdataBrackets { count: 0, eof: true },
+        Mode::CdataBracket -> Event::CdataBrackets { count: 1, eof: true },
+        Mode::CdataEnd -> Event::CdataBrackets { count: 2, eof: true },
         Mode::TagOpen -> Event::EofBeforeName { end_tag: false },
         Mode::EndOpen -> Event::EofBeforeName { end_tag: true },
         Mode::TagName -> Event::EofInTag,
@@ -238,6 +296,7 @@ public machine reconsume(
         Event::Attribute { step } -> step.action in |attribute|::Action::Reconsume,
         Event::Reference { step, value_context as _, discard as _, eof as _ } -> |reference|::reconsume(step),
         Event::InvalidOpen -> true,
+        Event::CdataBrackets { count as _, eof } -> !eof,
         Event::Doctype { step } -> step.action in |doctype|::Action::Reconsume,
         Event::Instruction { step } -> (step in |instruction|::Step::Convert) || (step in |instruction|::Step::RestoreQuestion),
         Event::Comment { change } -> change.retry,
