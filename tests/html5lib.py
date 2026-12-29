@@ -17,9 +17,12 @@ REV = PIN["commit"]
 BASE = f"https://raw.githubusercontent.com/html5lib/html5lib-tests/{REV}/"
 # A new pass must never compensate for silently dropping a previous case.
 REQUIRED = {"Single Start Tag", "Empty end tag", "Empty start tag",
-            "Start/End Tag", "Two unclosed start tags", "plaintext element"}
+            "Start/End Tag", "Two unclosed start tags", "plaintext element",
+            "Ampersand EOF", "Ampersand ampersand EOF", "Ampersand space EOF",
+            "Ampersand, number sign", "Unfinished numeric entity",
+            "Non-ASCII character reference name", "ASCII decimal entity",
+            "ASCII hexadecimal entity"}
 ERRORS = {
-    "L": "control-character-in-input-stream",
     "0": "eof-in-doctype",
     "1": "missing-whitespace-before-doctype-name",
     "2": "missing-doctype-name",
@@ -38,7 +41,15 @@ ERRORS = {
     "F": "invalid-first-character-of-processing-instruction-target",
     "G": "unexpected-character-after-doctype-system-identifier",
     "I": "invalid-processing-instruction-target",
+    "J": "absence-of-digits-in-numeric-character-reference",
+    "L": "control-character-in-input-stream",
+    "M": "missing-semicolon-after-character-reference",
+    "N": "null-character-reference",
+    "O": "character-reference-outside-unicode-range",
     "P": "eof-in-processing-instruction",
+    "R": "surrogate-character-reference",
+    "S": "noncharacter-character-reference",
+    "T": "control-character-reference",
     "a": "abrupt-closing-of-empty-comment",
     "f": "eof-in-comment",
     "h": "incorrectly-closed-comment",
@@ -151,7 +162,7 @@ def check(suite, tests, required):
     passed = set()
     pass_count = 0
     failed = unsupported = other_state = 0
-    for case in tests:
+    for index, case in enumerate(tests, 1):
         label = case["description"]
         if "Data state" not in case.get("initialStates", ["Data state"]):
             other_state += 1
@@ -171,7 +182,7 @@ def check(suite, tests, required):
             pass_count += 1
         except (TimeoutExpired, ValueError, KeyError) as error:
             failed += 1
-            print(f"FAIL {label}: {error}")
+            print(f"FAIL {suite} #{index} {label}: {error}")
     print(f"html5lib {suite}: {len(tests)} total, {pass_count} passed, "
           f"{failed} failed, {unsupported + other_state} unsupported "
           f"({other_state} other initial state, {unsupported} exit 65)")
@@ -184,6 +195,12 @@ def main():
     required = REQUIRED | {case["description"] for case in tests
                            if any(token[0] in ("Comment", "DOCTYPE") for token in case["output"])}
     failed = check("test1.test", tests, required)
+    numeric = PIN["numeric_suite"]
+    cases = corpus(numeric)
+    if len(cases) != numeric["cases"] or any(t.get("initialStates") or t.get("doubleEscaped")
+                                             for t in cases):
+        raise ValueError(f"unexpected numeric reference corpus for {numeric['path']}")
+    failed |= check(numeric["path"], cases, {t["description"] for t in cases})
     for pin in PIN["doctype_suites"]:
         # Scope by input and initial state only. No expected-output filtering.
         cases = [t for t in corpus(pin)

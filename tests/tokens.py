@@ -241,8 +241,66 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(tokenize(b"<\x08"), ([["Character", "<\x08"]],
                          [error, "invalid-first-character-of-tag-name"]))
 
+    def test_numeric_references(self):
+        source = (b"&&#65;&#X1F30D;&#13;&#x0;&#xD800;&#xFDD0;&#1114112"
+                  b"<p>&#x;&#;&#60;&#38;&#65")
+        tokens = [
+            ["Character", "&A🌍\r��\ufdd0�"], ["StartTag", "p", {}],
+            ["Character", "&#x;&#;<&A"],
+        ]
+        errors = [
+            "control-character-reference", "null-character-reference",
+            "surrogate-character-reference", "noncharacter-character-reference",
+            "missing-semicolon-after-character-reference", "character-reference-outside-unicode-range",
+            "absence-of-digits-in-numeric-character-reference",
+            "absence-of-digits-in-numeric-character-reference",
+            "missing-semicolon-after-character-reference",
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(source, psi=psi), (tokens, errors))
+
+    def test_reference_recovery(self):
+        empty = "absence-of-digits-in-numeric-character-reference"
+        missing = "missing-semicolon-after-character-reference"
+        for source, text, errors in [
+            ("&& &雪&¬;&", "&& &雪&¬;&", []),
+            ("&#", "&#", [empty]),
+            ("&#X", "&#X", [empty]),
+            ("&#xZ&#x&", "&#xZ&#x&", [empty, empty]),
+            ("&#65x&#x41G", "AxAG", [missing, missing]),
+            ("&#9;&#10;&#12;&#32;", "\t\n\f ", []),
+            ("&#0", "�", [missing, "null-character-reference"]),
+            ("&#x10ffff;", "\U0010ffff", ["noncharacter-character-reference"]),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(tokenize(source.encode()), ([["Character", text]], errors))
+
+    def test_c1_references(self):
+        source = "".join(f"&#{value};" for value in range(128, 160))
+        # Five values pass through unchanged even though all 32 are errors.
+        expected = "€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ"
+        self.assertEqual(tokenize(source.encode()),
+                         ([["Character", expected]], ["control-character-reference"] * 32))
+
+    def test_long_numeric_references(self):
+        # A long run of leading zeros must preserve the low value. Once out
+        # of range, the accumulator must consume every digit without wrapping.
+        source = b"&#" + b"0" * 65536 + b"65;&#x" + b"F" * 65536 + b";&#66;"
+        self.assertEqual(tokenize(source),
+                         ([["Character", "A�B"]], ["character-reference-outside-unicode-range"]))
+
+    def test_reference_chunk_boundaries(self):
+        markup = "&#128512;&#X1F600;&#x41!"
+        for split in range(1, len(markup)):
+            prefix = "a" * (4096 - split)
+            with self.subTest(split=split):
+                self.assertEqual(tokenize((prefix + markup).encode()),
+                                 ([["Character", prefix + "😀😀A!"]],
+                                  ["missing-semicolon-after-character-reference"]))
+
     def test_unsupported(self):
-        for data in (b"<h a>", b"&amp;", b"<a/b>"):
+        for data in (b"<h a>", b"&amp;", b"&1", b"&f", b"<h a='&#65;'>", b"<a/b>"):
             with self.subTest(data=data):
                 tokenize(data, status=65)
 
