@@ -115,8 +115,10 @@ python3 tests/colors.py
 The [runner](tests/colors.py) reads 655 data rows from four pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local checks, including alpha,
-inheritance and invalid input. These tests cover the value module alone.
+as the fixtures. Each executable also runs 37 local color checks and 25 declaration checks.
+The declaration tests exercise inline `color` and `background-color` values,
+source order, `!important`, inheritance and recovery after invalid syntax.
+A flag reports rejected declarations. Recovery stops beyond 64 nested blocks.
 DOM style computation, CSSOM serialization and painting remain pending.
 
 ## Headless reference
