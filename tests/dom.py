@@ -181,6 +181,34 @@ class DocumentTests(unittest.TestCase):
 |           <td>
 |             "A"''')
 
+    def test_table_text(self):
+        # A nonspace in the second input chunk changes where all preceding
+        # spaces in the pending run belong. EOF must flush the final run.
+        spaces = " " * 8192
+        self.assertEqual(tree("<table>" + spaces + "x"),
+                         SHELL + '\n|     "' + spaces + 'x"\n|     <table>')
+        self.assertEqual(tree("<table>" + spaces),
+                         SHELL + '\n|     <table>\n|       "' + spaces + '"')
+        self.assertEqual(tree("<table> <!--x-->y"),
+                         SHELL + '\n|     "y"\n|     <table>\n|       " "\n|       <!-- x -->')
+
+    def test_foster_parenting(self):
+        source = "A<table>B<div>C</div>D<td>E</td>F</table>G"
+        expected = SHELL + '''
+|     "AB"
+|     <div>
+|       "C"
+|     "DF"
+|     <table>
+|       <tbody>
+|         <tr>
+|           <td>
+|             "E"
+|     "G"'''
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->

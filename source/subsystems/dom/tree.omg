@@ -18,6 +18,7 @@ public data Node [copy] {
     parent: u64;
     first: u64;
     last: u64;
+    previous: u64;
     next: u64;
     start: u64;
     name_end: u64;
@@ -123,32 +124,115 @@ public machine named(
     found
 }
 
+// A detached node and a document child both have parent zero. Check
+// the neighboring links and endpoints before using a node as an anchor.
+machine attached(
+    items: @[Node],
+    container: u64,
+    target: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = match {
+        target == 0 || target >= items.length || container >= items.length || target == container -> false,
+        _ -> {
+            let owner: Node = items[container];
+            let item: Node = items[target];
+            let previous: u64 = item.previous;
+            let next: u64 = item.next;
+            match {
+                owner.first == 0 || owner.last == 0 || owner.first >= items.length || owner.last >= items.length -> false,
+                item.parent != container || previous >= items.length || next >= items.length -> false,
+                previous == target || next == target || (previous != 0 && previous == next) -> false,
+                (previous == 0) != (owner.first == target) || (next == 0) != (owner.last == target) -> false,
+                previous != 0 && (items[previous].next != target || items[previous].parent != container) -> false,
+                next != 0 && (items[next].previous != target || items[next].parent != container) -> false,
+                _ -> true
+            }
+        }
+    };
+    valid
+}
+
+// Copy indices only. Both buffers may move during insertion.
+data Position [copy] {
+    container: u64;
+    previous: u64;
+    next: u64;
+    valid: bool8;
+}
+
+machine tail(
+    store: @Store,
+    container: u64
+) -> Position
+    reaches none
+{
+    let items: @[Node] = nodes(store);
+    mutable pos: Position;
+    match container < items.length {
+        true -> {
+            let last: u64 = items[container].last;
+            pos.container = container;
+            pos.previous = last;
+            pos.valid = match last == 0 {
+                true -> items[container].first == 0,
+                false -> attached(items, container, last)
+            };
+        },
+        false -> {}
+    };
+    pos
+}
+
+machine in_front(
+    store: @Store,
+    before: u64
+) -> Position
+    reaches none
+{
+    let items: @[Node] = nodes(store);
+    mutable pos: Position;
+    match before > 0 && before < items.length {
+        true -> {
+            let container: u64 = items[before].parent;
+            pos.container = container;
+            pos.previous = items[before].previous;
+            pos.next = before;
+            pos.valid = attached(items, container, before);
+        },
+        false -> {}
+    };
+    pos
+}
+
 machine link(
     items: @mutable [Node],
-    container: u64,
+    pos: Position,
     index: u64
 ) -> bool8
     reaches none
 {
-    let ok: bool8 = match container < index && index < items.length {
+    let ok: bool8 = match pos.valid && pos.container < index && pos.previous < index && pos.next < index && index < items.length {
         false -> false,
         true -> {
-            let last: u64 = items[container].last;
-            match last < index {
-                false -> false,
+            match pos.previous == 0 {
                 true -> {
-                    match last == 0 {
-                        true -> {
-                            items[container].first = index;
-                        },
-                        false -> {
-                            items[last].next = index;
-                        }
-                    };
-                    items[container].last = index;
-                    true
+                    items[pos.container].first = index;
+                },
+                false -> {
+                    items[pos.previous].next = index;
                 }
-            }
+            };
+            match pos.next == 0 {
+                true -> {
+                    items[pos.container].last = index;
+                },
+                false -> {
+                    items[pos.next].previous = index;
+                }
+            };
+            true
         }
     };
     ok
@@ -157,7 +241,7 @@ machine link(
 // Publish a node only after all its bytes have been stored.
 machine publish(
     store: @mutable Store,
-    container: u64,
+    pos: Position,
     kind: Kind,
     start: u64,
     name_length: u64
@@ -166,17 +250,19 @@ machine publish(
 {
     let index: u64 = store.nodes.length;
     let inserted: u64 = match {
-        container >= index -> 0,
+        !pos.valid || pos.container >= index -> 0,
         start > store.bytes.length || name_length > store.bytes.length - start -> 0,
         _ -> {
             mutable node: Node;
-            node.parent = container;
+            node.parent = pos.container;
+            node.previous = pos.previous;
+            node.next = pos.next;
             node.kind = kind;
             node.start = start;
             node.name_end = start + name_length;
             node.stop = store.bytes.length;
             node.limit = node.stop;
-            match |buffer|::push_in_place::<Node>(@mutable store.nodes, node) && link(|buffer|::as_mut_slice::<Node>(@mutable store.nodes), container, index) {
+            match |buffer|::push_in_place::<Node>(@mutable store.nodes, node) && link(|buffer|::as_mut_slice::<Node>(@mutable store.nodes), pos, index) {
                 true -> index,
                 false -> 0
             }
@@ -186,6 +272,24 @@ machine publish(
 }
 
 // Return zero on failure. The caller then retires the entire partial tree.
+machine insert(
+    store: @mutable Store,
+    pos: Position,
+    kind: Kind,
+    payload: @[u8],
+    name_length: u64
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    let start: u64 = store.bytes.length;
+    let inserted: u64 = match {
+        !pos.valid || name_length > payload.length -> 0,
+        !|buffer|::extend_bytes_in_place(@mutable store.bytes, payload) -> 0,
+        _ -> publish(store, pos, kind, start, name_length)
+    };
+    inserted
+}
+
 public machine append(
     store: @mutable Store,
     container: u64,
@@ -195,13 +299,21 @@ public machine append(
 ) -> u64
     reaches |virtual_memory|::OsPageMemory
 {
-    let start: u64 = store.bytes.length;
-    let inserted: u64 = match {
-        container >= store.nodes.length || name_length > payload.length -> 0,
-        !|buffer|::extend_bytes_in_place(@mutable store.bytes, payload) -> 0,
-        _ -> publish(store, container, kind, start, name_length)
-    };
-    inserted
+    let pos: Position = tail(store, container);
+    insert(store, pos, kind, payload, name_length)
+}
+
+public machine append_before(
+    store: @mutable Store,
+    before: u64,
+    kind: Kind,
+    payload: @[u8],
+    name_length: u64
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    let pos: Position = in_front(store, before);
+    insert(store, pos, kind, payload, name_length)
 }
 
 // An HTML insertion rule can supply a different element name while
@@ -209,18 +321,23 @@ public machine append(
 public machine element(
     store: @mutable Store,
     container: u64,
+    before: u64,
     name: @[u8],
     attrs: @[u8]
 ) -> u64
     reaches |virtual_memory|::OsPageMemory
 {
+    let pos: Position = match before == 0 {
+        true -> tail(store, container),
+        false -> in_front(store, before)
+    };
     let start: u64 = store.bytes.length;
     let inserted: u64 = match {
-        container >= store.nodes.length || name.length == 0 -> 0,
+        !pos.valid || name.length == 0 -> 0,
         !|buffer|::extend_bytes_in_place(@mutable store.bytes, name) -> 0,
         !|buffer|::push_in_place::<u8>(@mutable store.bytes, 0) -> 0,
         !|buffer|::extend_bytes_in_place(@mutable store.bytes, attrs) -> 0,
-        _ -> publish(store, container, Kind::Element, start, name.length)
+        _ -> publish(store, pos, Kind::Element, start, name.length)
     };
     inserted
 }
@@ -332,7 +449,29 @@ machine extend_text(
     ok
 }
 
-// Coalesce successive character tokens, even across tokenizer reads.
+// The preceding sibling may be a non-tail text run. Reuse extend_text
+// even when another subtree received content since the previous token.
+machine insert_characters(
+    store: @mutable Store,
+    pos: Position,
+    payload: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let previous: u64 = pos.previous;
+    let items: @[Node] = nodes(store);
+    let ok: bool8 = match {
+        !pos.valid || previous >= items.length -> false,
+        payload.length == 0 -> true,
+        previous == 0 || !(items[previous].kind in Kind::Text) -> insert(store, pos, Kind::Text, payload, 0) != 0,
+        _ -> {
+            let records: @mutable [Node] = |buffer|::as_mut_slice::<Node>(@mutable store.nodes);
+            previous < records.length && extend_text(@mutable store.bytes, @mutable records[previous], payload)
+        }
+    };
+    ok
+}
+
 public machine characters(
     store: @mutable Store,
     container: u64,
@@ -340,66 +479,22 @@ public machine characters(
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    let items: @[Node] = nodes(store);
-    let last: u64 = match container < items.length {
-        true -> items[container].last,
-        false -> 0
-    };
-    let ok: bool8 = match {
-        payload.length == 0 -> true,
-        last == 0 || last >= items.length || !(items[last].kind in Kind::Text) -> append(store, container, Kind::Text, payload, 0) != 0,
-        _ -> {
-            let records: @mutable [Node] = |buffer|::as_mut_slice::<Node>(@mutable store.nodes);
-            last < records.length && extend_text(@mutable store.bytes, @mutable records[last], payload)
-        }
-    };
-    ok
+    let pos: Position = tail(store, container);
+    insert_characters(store, pos, payload)
+}
+
+public machine characters_before(
+    store: @mutable Store,
+    before: u64,
+    payload: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let pos: Position = in_front(store, before);
+    insert_characters(store, pos, payload)
 }
 
 // Keep detached subtree identities valid until the document is released.
-// The traversal budget bounds a sibling walk independently of node order.
-machine unlink(
-    items: @mutable [Node],
-    container: u64,
-    target: u64,
-    previous: u64,
-    cursor: u64,
-    remaining: u64
-) -> bool8
-    terminates by remaining
-    reaches none
-{
-    let ok: bool8 = match {
-        remaining == 0 || cursor == 0 || cursor >= items.length || container >= items.length || previous >= items.length -> false,
-        items[cursor].parent != container -> false,
-        cursor != target -> {
-            let next: u64 = items[cursor].next;
-            unlink(items, container, target, cursor, next, remaining - 1)
-        },
-        _ -> {
-            let next: u64 = items[cursor].next;
-            match previous == 0 {
-                true -> {
-                    items[container].first = next;
-                },
-                false -> {
-                    items[previous].next = next;
-                }
-            };
-            match next == 0 {
-                true -> {
-                    items[container].last = previous;
-                },
-                false -> {}
-            };
-            items[cursor].parent = 0;
-            items[cursor].next = 0;
-            true
-        }
-    };
-    ok
-}
-
 public machine detach(
     store: @mutable Store,
     container: u64,
@@ -408,12 +503,36 @@ public machine detach(
     reaches none
 {
     let items: @mutable [Node] = |buffer|::as_mut_slice::<Node>(@mutable store.nodes);
-    let ok: bool8 = match container < items.length {
-        false -> false,
-        true -> {
-            let first: u64 = items[container].first;
-            let budget: u64 = items.length;
-            unlink(items, container, target, 0, first, budget)
+    let ok: bool8 = match {
+        container >= items.length || target >= items.length || !attached(items, container, target) -> false,
+        _ -> {
+            let previous: u64 = items[target].previous;
+            let next: u64 = items[target].next;
+            match previous < items.length && next < items.length {
+                false -> false,
+                true -> {
+                    match previous == 0 {
+                        true -> {
+                            items[container].first = next;
+                        },
+                        false -> {
+                            items[previous].next = next;
+                        }
+                    };
+                    match next == 0 {
+                        true -> {
+                            items[container].last = previous;
+                        },
+                        false -> {
+                            items[next].previous = previous;
+                        }
+                    };
+                    items[target].parent = 0;
+                    items[target].previous = 0;
+                    items[target].next = 0;
+                    true
+                }
+            }
         }
     };
     ok
