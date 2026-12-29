@@ -63,10 +63,15 @@ After building, try a trusted UTF-8 document and run the regression checks.
 
 ```sh
 printf '<title>A &amp; B</title><p>One<p>Two' | build/chromatic tree
+omega build --build-dir build/stack stack_tests.omg </dev/null
+./build/stack/stack_tests </dev/null
+omega run stack_tests.omg </dev/null
 python3 tests/dom.py -v
 python3 tests/tree_runner.py -v
 python3 tests/trees.py --backend native --check-baseline
 ```
+
+The stack tests exercise growth, lookup and removal of an open element while retaining its DOM descendants. The parser stores stable node indices and stack positions separately. Stack positions can change at every tag.
 
 The Omega parser consumes tokenizer events directly, inserts implied html, head and body elements, selects text states and coalesces text across reads. It runs offline with scripting disabled. In HTML, a start tag spelled `image` produces a void `img` element. The tokenizer and `tags` command retain the original tag name. The diagnostic prints a WPT-style tree with a final LF. Attributes retain input order in storage and sort by name in the dump. Discard output on any nonzero exit.
 
