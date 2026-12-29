@@ -37,11 +37,15 @@ Active formatting reconstruction now covers nested select closure in
 `tests1.dat` cases 30 and 100. Reconstructed elements share immutable name
 and attribute bytes with the originals and have fresh node identities.
 
-1. Finish the adoption agency algorithm for misnested formatting across
-   blocks. Verify parent changes and sibling order independently of the
-   open stack and active formatting list.
-2. Complete template and foreign content handling, including the tokenizer's
-   CDATA permission and the template-specific foster insertion rules.
+The HTML adoption agency implementation moves existing nodes, rejects cycles,
+wraps block children and updates both parser lists. All 112 documents in
+`tests1.dat` pass.
+
+1. Dispatch foreign content by namespace and integration point, including
+   the tokenizer's CDATA permission. The three current mismatches involve SVG
+   in `adoption01.dat` case 13 and `tables01.dat` cases 17 and 18.
+2. Complete template handling, including the template-specific foster
+   insertion rules.
 3. Preserve DOCTYPE identifiers and select quirks mode. Add fragment parsing
    to both backends, starting with `adoption01.dat` case 18. Keep fragment
    context and scripting settings explicit in the fixture runner.

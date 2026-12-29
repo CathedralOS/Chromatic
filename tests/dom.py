@@ -247,6 +247,38 @@ class DocumentTests(unittest.TestCase):
 |             "B"
 |     "C"''')
 
+    def test_adoption_agency(self):
+        source = '<b id=x>one<div>two<span>three</span>four</b>five</div>six'
+        expected = SHELL + '''
+|     <b>
+|       id="x"
+|       "one"
+|     <div>
+|       <b>
+|         id="x"
+|         "two"
+|         <span>
+|           "three"
+|         "four"
+|       "five"
+|     "six"'''
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
+    def test_nested_anchor_across_table(self):
+        self.assertEqual(tree('<a href=a>a<table><a href=b>b</table>x'), SHELL + '''
+|     <a>
+|       href="a"
+|       "a"
+|       <a>
+|         href="b"
+|         "b"
+|       <table>
+|     <a>
+|       href="b"
+|       "x"''')
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->

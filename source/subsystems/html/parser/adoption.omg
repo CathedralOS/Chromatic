@@ -1,0 +1,225 @@
+use source/subsystems/dom/tree.omg;
+use source/subsystems/html/parser/elements.omg;
+use source/subsystems/html/parser/entries.omg;
+use source/subsystems/html/parser/formatting.omg as list;
+use source/subsystems/html/parser/open_elements.omg as stack;
+use source/subsystems/html/parser/storage.omg;
+use source/subsystems/html/parser/tables.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// HTML adoption agency algorithm for script-disabled documents.
+// The stack grows downwards in the specification. The furthest block is
+// the first special element after the formatting element in stack order.
+data Search [copy] {
+    case Outside;
+    case Inside(block: u64);
+}
+
+machine classify(
+    doc: @|storage|::Storage,
+    position: u64,
+    block: u64
+) -> Search
+    reaches none
+{
+    let id: u64 = |stack|::at(@doc.stack, position);
+    let nodes: @[|tree|::Node] = |tree|::nodes(@doc.tree);
+    let bytes: @[u8] = |tree|::bytes(@doc.tree);
+    let result: Search = match id != 0 && id < nodes.length {
+        false -> Search::Outside,
+        true -> {
+            let node: |tree|::Node = nodes[id];
+            match node.start <= node.name_end && node.name_end <= bytes.length {
+                false -> Search::Outside,
+                true -> {
+                    let name: @[u8] = @bytes[node.start..node.name_end];
+                    match {
+                        |elements|::scope_boundary(name, "") -> Search::Outside,
+                        |elements|::special(name) -> Search::Inside { block: position },
+                        _ -> Search::Inside { block: block }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine scan(
+    doc: @|storage|::Storage,
+    formatting: u64,
+    position: u64,
+    block: u64
+) -> Search
+    terminates by position
+    reaches none
+{
+    let result: Search = match position <= formatting {
+        true -> Search::Inside { block: block },
+        false -> {
+            match classify(doc, position, block) {
+                Search::Outside -> Search::Outside,
+                Search::Inside { block as next } -> scan(doc, formatting, position - 1, next)
+            }
+        }
+    };
+    result
+}
+
+data Move {
+    parent: u64;
+    before: u64;
+    last: u64;
+    bookmark: u64;
+}
+
+// A replacement immediately takes its place at the eventual insertion
+// location. The next replacement wraps it. The parser exposes no script
+// callbacks during these intermediate moves.
+machine wrap(
+    doc: @mutable |storage|::Storage,
+    work: @mutable Move,
+    node: u64,
+    position: u64,
+    active: u64
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let clone: u64 = |tree|::clone_element(@mutable doc.tree, node, work.parent, work.before);
+    let ok: bool8 = match {
+        clone == 0 -> false,
+        !|list|::replace(@mutable doc.active, active, clone) -> false,
+        !|entries|::relocate(@mutable doc.stack.ids, position, position, clone) -> false,
+        !|tree|::reparent(@mutable doc.tree, work.last, clone, 0) -> false,
+        _ -> {
+            match work.bookmark == 0 {
+                true -> {
+                    work.bookmark = clone;
+                },
+                false -> {}
+            };
+            work.last = clone;
+            true
+        }
+    };
+    ok
+}
+
+machine inner(
+    doc: @mutable |storage|::Storage,
+    work: @mutable Move,
+    position: u64,
+    formatting: u64,
+    block: u64
+) -> bool8
+    requires position <= block
+    terminates by position
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match position <= formatting {
+        true -> true,
+        false -> {
+            let node: u64 = |stack|::at(@doc.stack, position);
+            let active: u64 = |list|::find(@doc.active, node);
+            let keep: bool8 = active != 0 && block - position <= 3;
+            match {
+                !keep && active != 0 && !|list|::remove(@mutable doc.active, active) -> false,
+                !keep && !|stack|::remove(@mutable doc.stack, position) -> false,
+                keep && !wrap(doc, work, node, position, active) -> false,
+                _ -> inner(doc, work, position - 1, formatting, block)
+            }
+        }
+    };
+    ok
+}
+
+machine move_block(
+    doc: @mutable |storage|::Storage,
+    formatting: u64,
+    block: u64
+) -> bool8
+    requires formatting > 0, block > formatting
+    reaches |virtual_memory|::OsPageMemory
+{
+    let subject: u64 = |stack|::at(@doc.stack, formatting);
+    let furthest: u64 = |stack|::at(@doc.stack, block);
+    let ancestor: u64 = |stack|::at(@doc.stack, formatting - 1);
+    mutable work: Move;
+    work.parent = ancestor;
+    work.last = furthest;
+    match |tables|::target (doc, ancestor) {
+        true -> {
+            work.before = |tables|::nearest(doc);
+            work.parent = |tree|::parent(@doc.tree, work.before);
+        },
+        false -> {}
+    };
+    let ok: bool8 = match {
+        work.parent == 0 || !inner(doc, @mutable work, block - 1, formatting, block) -> false,
+        work.last == furthest && !|tree|::reparent(@mutable doc.tree, work.last, work.parent, work.before) -> false,
+        _ -> {
+            let clone: u64 = |tree|::wrap_children(@mutable doc.tree, furthest, subject);
+            let active: u64 = |list|::find(@doc.active, subject);
+            let bookmark: u64 = match work.bookmark == 0 {
+                true -> active,
+                false -> |list|::find(@doc.active, work.bookmark)
+            };
+            let target: u64 = |stack|::find(@doc.stack, furthest);
+            match {
+                clone == 0 || bookmark == 0 || target <= formatting -> false,
+                !|entries|::relocate(@mutable doc.active.ids, active, bookmark, clone) -> false,
+                _ -> |entries|::relocate(@mutable doc.stack.ids, formatting, target, clone)
+            }
+        }
+    };
+    ok
+}
+
+machine outer(
+    doc: @mutable |storage|::Storage,
+    name: @[u8],
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches |virtual_memory|::OsPageMemory
+{
+    let active: u64 = |list|::last_named(@doc.active, @doc.tree, name);
+    let depth: u64 = |stack|::depth(@doc.stack);
+    let id: u64 = |list|::at(@doc.active, active);
+    let formatting: u64 = |stack|::find(@doc.stack, id);
+    let ok: bool8 = match {
+        remaining == 0 -> true,
+        active == 0 -> {
+            let keep: u64 = |elements|::pop_through(doc, depth, name);
+            |stack|::keep(@mutable doc.stack, keep)
+        },
+        formatting == 0 -> |list|::remove(@mutable doc.active, active),
+        _ -> {
+            match scan(doc, formatting, depth, 0) {
+                Search::Outside -> true,
+                Search::Inside { block } -> {
+                    match {
+                        block == 0 -> |stack|::keep(@mutable doc.stack, formatting - 1) && |list|::remove(@mutable doc.active, active),
+                        block <= formatting || !move_block(doc, formatting, block) -> false,
+                        _ -> outer(doc, name, remaining - 1)
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine close(
+    doc: @mutable |storage|::Storage,
+    name: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let current: u64 = |stack|::current(@doc.stack);
+    let ok: bool8 = match |tree|::named(@doc.tree, current, name) && |list|::find(@doc.active, current) == 0 {
+        true -> |stack|::pop(@mutable doc.stack) != 0,
+        false -> outer(doc, name, 8)
+    };
+    ok
+}
