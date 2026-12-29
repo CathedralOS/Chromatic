@@ -20,3 +20,14 @@ The executable reads UTF-8 on stdin and writes normalized bytes to stdout. Each 
 The test command uses Python 3's standard library, rebuilds the executable and compares five cases against expected bytes in native and Psi modes. It also runs all 363 nonempty sequences of up to five CR, LF and ordinary bytes and a 16 MiB stream through the native path.
 
 See the [development plan](docs/plan.md) and [dependency and test inventory](docs/inventory.json).
+
+## Headless reference
+
+Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted static fixture. This Node 24 tool is separate from the native engine. The comparison suite requires the exact Chromium version and CDP revision recorded in the inventory.
+
+```sh
+printf '<title>Example</title><button>Next</button>' | node tools/reference/chromium.mjs
+node --test tools/reference/chromium.test.mjs tests/reference.mjs
+```
+
+The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. A browser upgrade fails the pin check until the reference is reviewed.
