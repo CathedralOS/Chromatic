@@ -15,10 +15,13 @@ In parallel, build agent workflows around explicit backend selection. Exercise n
 The diagnostic command accepts Data, CDATA section, PLAINTEXT, RCDATA, RAWTEXT and Script data initial states.
 The [inventory](inventory.json) counts each fixture once per specified initial state.
 
-1. Assemble tag names, attributes and character data in Omega. Preserve the
-   first accepted attribute and discard incomplete tags. Compare the assembled
-   data with the independent diagnostic trace decoder.
-2. Feed provisional token events directly to an Omega tree builder. Have the
+The native tag assembler now supplies complete tag names and ordered attributes.
+It ignores text and discards incomplete tags. The `tags` diagnostic tests this
+contract separately from the provisional `tokens` trace.
+
+1. Collect character data for text nodes, including decoded references and
+   literal prefixes from failed end tag matches. Pin tree construction tests.
+2. Feed committed tags and character data to an Omega tree builder. Have the
    parser select text states and permit CDATA sections only in the appropriate
    foreign content. Keep the binary trace as a diagnostic consumer.
 3. Compare node order, text, attributes and implied elements on complete documents
