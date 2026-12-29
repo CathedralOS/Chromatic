@@ -1,3 +1,5 @@
+use source/subsystems/html/tokenizer/doctype.omg;
+use source/subsystems/html/tokenizer/ascii.omg;
 use source/subsystems/html/tokenizer/instruction.omg;
 use source/subsystems/html/tokenizer/comment.omg;
 // WHATWG HTML tokenizer in the Data state. Input is newline-normalized UTF-8.
@@ -5,6 +7,7 @@ use source/subsystems/html/tokenizer/comment.omg;
 public data Mode [copy] {
     case Data;
     case Comment;
+    case Doctype;
     case Instruction;
     case TagOpen;
     case EndOpen;
@@ -16,12 +19,14 @@ public data Mode [copy] {
 public data Tokenizer {
     mode: Mode;
     comment: |comment|::State;
+    doctype: |doctype|::State;
     instruction: |instruction|::State;
     end_tag: bool8;
 }
 
 public data Event [copy] {
     case Pending;
+    case Doctype(step: |doctype|::Step);
     case Instruction(step: |instruction|::Step);
     case Comment(change: |comment|::Change);
     case Character(byte: u8);
@@ -42,17 +47,6 @@ const GT: u8 = 62;
 const SLASH: u8 = 47;
 const AMP: u8 = 38;
 
-machine lower(
-    byte: u8
-) -> u8
-    reaches none
-{
-    transition byte >= 65 && byte <= 90 {
-        true -> byte + 32,
-        false -> byte
-    }
-}
-
 public machine push(
     state: @mutable Tokenizer,
     byte: u8
@@ -62,6 +56,7 @@ public machine push(
     transition state.mode {
         Mode::Comment -> in_comment(state, byte),
         Mode::Instruction -> in_instruction(state, byte),
+        Mode::Doctype -> in_doctype(state, byte),
         Mode::Data -> in_data(state, byte),
         Mode::TagOpen -> open_tag(state, byte, false),
         Mode::EndOpen -> open_tag(state, byte, true),
@@ -96,7 +91,7 @@ machine open_tag(
 ) -> Event
     reaches none
 {
-    let initial: u8 = lower(byte);
+    let initial: u8 = |ascii|::lower(byte);
     let event: Event = match {
         initial >= 97 && initial <= 122 -> {
             state.mode = Mode::TagName;
@@ -148,13 +143,13 @@ machine in_tag(
             state.mode = Mode::SelfClosing;
             Event::Pending
         },
-        byte == 9 || byte == 10 || byte == 12 || byte == 32 -> {
+        |ascii|::space(byte) -> {
             state.mode = Mode::BeforeAttribute;
             Event::Pending
         },
         !naming -> Event::Unsupported,
         byte == 0 -> Event::NullInName,
-        _ -> Event::NameByte { byte: lower(byte) }
+        _ -> Event::NameByte { byte: |ascii|::lower(byte) }
     };
     event
 }
@@ -189,6 +184,7 @@ public machine finish(
     let event: Event = match state.mode {
         Mode::Comment -> Event::Comment { change: |comment|::finish(@state.comment) },
         Mode::Instruction -> Event::Instruction { step: |instruction|::Step::Eof },
+        Mode::Doctype -> Event::Doctype { step: |doctype|::finish(@state.doctype) },
         Mode::Data -> Event::Pending,
         Mode::TagOpen -> Event::EofBeforeName { end_tag: false },
         Mode::EndOpen -> Event::EofBeforeName { end_tag: true },
@@ -212,10 +208,14 @@ machine in_comment(
         },
         false -> {}
     };
-    transition change.doctype {
-        true -> Event::Unsupported,
+    let event: Event = match change.doctype {
+        true -> {
+            state.mode = Mode::Doctype;
+            Event::Doctype { step: |doctype|::begin(@mutable state.doctype) }
+        },
         false -> Event::Comment { change: change }
-    }
+    };
+    event
 }
 
 public machine reconsume(
@@ -225,6 +225,7 @@ public machine reconsume(
 {
     transition event {
         Event::InvalidOpen -> true,
+        Event::Doctype { step } -> step.action in |doctype|::Action::Reconsume,
         Event::Instruction { step } -> (step in |instruction|::Step::Convert) || (step in |instruction|::Step::RestoreQuestion),
         Event::Comment { change } -> change.retry,
         _ -> false
@@ -249,4 +250,20 @@ machine in_instruction(
         _ -> {}
     };
     Event::Instruction { step: step }
+}
+
+machine in_doctype(
+    state: @mutable Tokenizer,
+    byte: u8
+) -> Event
+    reaches none
+{
+    let step: |doctype|::Step = |doctype|::push(@mutable state.doctype, byte);
+    match step.action in |doctype|::Action::Commit {
+        true -> {
+            state.mode = Mode::Data;
+        },
+        false -> {}
+    };
+    Event::Doctype { step: step }
 }
