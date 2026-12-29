@@ -1,3 +1,5 @@
+use {system}/virtual_memory/virtual_memory.omg;
+use {system}/virtual_memory/dynamic_buffer.omg;
 use source/application/trace.omg;
 use source/subsystems/html/tokenizer/tokenizer.omg;
 use source/subsystems/html/input.omg;
@@ -49,42 +51,51 @@ data Stream {
 machine entry_start()
     blocks?
     terminates?
-    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |virtual_memory|::OsPageMemory
 {
     mutable state: Stream;
     mutable buffer: [u8; 4096];
     state.operation = command();
-    let status: i32 = match state.operation {
-        Command::Invalid -> 64,
-        _ -> blocks? pump(@mutable state, @mutable buffer[..])
+    let status: i32 = match |dynamic_buffer|::allocate::<u8>(0) {
+        |dynamic_buffer|::CreateOutcome::Failed -> 71,
+        |dynamic_buffer|::CreateOutcome::Ok { buffer as owned } -> {
+            mutable names: |dynamic_buffer|::DynamicBuffer<u8> = move owned;
+            let code: i32 = match state.operation {
+                Command::Invalid -> 64,
+                _ -> blocks? pump(@mutable state, @mutable buffer[..], @mutable names)
+            };
+            |dynamic_buffer|::release::<u8>(move names);
+            code
+        }
     };
     |process_exit|::ProcessExit::exit_process(status);
 }
 
 machine pump(
     state: @mutable Stream,
-    buffer: @mutable [u8]
+    buffer: @mutable [u8],
+    names: @mutable |dynamic_buffer|::DynamicBuffer<u8>
 ) -> i32
     blocks?
     terminates?
-    reaches |process|::StandardInput + |process|::StandardOutput
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
     let status: i32 = match blocks? |console|::Console::read_stdin_bytes(buffer) {
         |fs|::IoResult::Error { kind as _ } -> 74,
         |fs|::IoResult::Ok { count } -> {
             match {
                 count == 0 && (state.operation in Command::Preprocess) -> 0,
-                count == 0 -> |trace|::record(|tokenizer|::finish(@state.lexer)),
+                count == 0 -> |trace|::record(|tokenizer|::finish(@mutable state.lexer, names)),
                 count > buffer.length -> 74,
                 _ -> {
                     let size: u64 = |input|::normalize(@mutable state.newlines, @mutable buffer[..count]);
                     let result_code: i32 = match state.operation {
                         Command::Preprocess -> |trace|::write(@buffer[..size]),
-                        Command::Tokens -> |trace|::consume(@mutable state.lexer, @mutable state.controls, @buffer[..size], 0),
+                        Command::Tokens -> |trace|::consume(@mutable state.lexer, @mutable state.controls, names, @buffer[..size], 0),
                         Command::Invalid -> 64
                     };
                     match result_code == 0 {
-                        true -> blocks? pump(state, buffer),
+                        true -> blocks? pump(state, buffer, names),
                         false -> result_code
                     }
                 }

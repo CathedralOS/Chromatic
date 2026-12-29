@@ -1,10 +1,13 @@
+use {system}/virtual_memory/virtual_memory.omg;
+use {system}/virtual_memory/dynamic_buffer.omg;
+use source/subsystems/html/tokenizer/attribute.omg;
 use source/subsystems/html/tokenizer/reference.omg;
 use source/subsystems/html/tokenizer/doctype.omg;
 use source/subsystems/html/tokenizer/ascii.omg;
 use source/subsystems/html/tokenizer/instruction.omg;
 use source/subsystems/html/tokenizer/comment.omg;
 // WHATWG HTML tokenizer in the Data state. Input is newline-normalized UTF-8.
-// Events stream a provisional tag name to the consumer. Only EmitTag commits it.
+// Tag names and attributes are provisional until the closing angle bracket.
 public data Mode [copy] {
     case Data;
     case Reference;
@@ -14,12 +17,12 @@ public data Mode [copy] {
     case TagOpen;
     case EndOpen;
     case TagName;
-    case BeforeAttribute;
-    case SelfClosing;
+    case Attribute;
 }
 
 public data Tokenizer {
     mode: Mode;
+    attributes: |attribute|::State;
     reference: |reference|::State;
     comment: |comment|::State;
     doctype: |doctype|::State;
@@ -29,21 +32,21 @@ public data Tokenizer {
 
 public data Event [copy] {
     case Pending;
-    case Reference(step: |reference|::Step);
+    case Reference(step: |reference|::Step, value_context: bool8, discard: bool8, eof: bool8);
+    case Attribute(step: |attribute|::Step);
     case Doctype(step: |doctype|::Step);
     case Instruction(step: |instruction|::Step);
     case Comment(change: |comment|::Change);
     case Character(byte: u8);
     case BeginTag(end_tag: bool8, first: u8);
     case NameByte(byte: u8);
-    case EmitTag(end_tag: bool8, self_closing: bool8);
+    case EmitTag;
     case NullInData;
     case NullInName;
     case MissingEndName;
     case InvalidOpen;
     case EofBeforeName(end_tag: bool8);
     case EofInTag;
-    case Unsupported;
 }
 
 const LT: u8 = 60;
@@ -53,9 +56,10 @@ const AMP: u8 = 38;
 
 public machine push(
     state: @mutable Tokenizer,
+    names: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
     byte: u8
 ) -> Event
-    reaches none
+    reaches |virtual_memory|::OsPageMemory
 {
     transition state.mode {
         Mode::Comment -> in_comment(state, byte),
@@ -65,9 +69,8 @@ public machine push(
         Mode::Data -> in_data(state, byte),
         Mode::TagOpen -> open_tag(state, byte, false),
         Mode::EndOpen -> open_tag(state, byte, true),
-        Mode::TagName -> in_tag(state, byte, true),
-        Mode::BeforeAttribute -> in_tag(state, byte, false),
-        Mode::SelfClosing -> after_slash(state, byte)
+        Mode::TagName -> in_tag(state, names, byte),
+        Mode::Attribute -> in_attribute(state, names, byte)
     }
 }
 
@@ -84,7 +87,7 @@ machine in_data(
         },
         byte == AMP -> {
             state.mode = Mode::Reference;
-            |reference|::begin(@mutable state.reference);
+            |reference|::begin(@mutable state.reference, false);
             Event::Pending
         },
         byte == 0 -> Event::NullInData,
@@ -141,66 +144,64 @@ machine open_tag(
 
 machine in_tag(
     state: @mutable Tokenizer,
-    byte: u8,
-    naming: bool8
+    names: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
+    byte: u8
 ) -> Event
     reaches none
 {
     let event: Event = match {
-        byte == GT -> emit(state, false),
-        byte == SLASH -> {
-            state.mode = Mode::SelfClosing;
+        byte == GT -> {
+            state.mode = Mode::Data;
+            Event::EmitTag
+        },
+        byte == SLASH || |ascii|::space(byte) -> {
+            |attribute|::begin(@mutable state.attributes, names, byte == SLASH, state.end_tag);
+            state.mode = Mode::Attribute;
             Event::Pending
         },
-        |ascii|::space(byte) -> {
-            state.mode = Mode::BeforeAttribute;
-            Event::Pending
-        },
-        !naming -> Event::Unsupported,
         byte == 0 -> Event::NullInName,
         _ -> Event::NameByte { byte: |ascii|::lower(byte) }
     };
     event
 }
 
-machine after_slash(
+machine in_attribute(
     state: @mutable Tokenizer,
+    names: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
     byte: u8
 ) -> Event
-    reaches none
+    reaches |virtual_memory|::OsPageMemory
 {
-    transition byte == GT {
-        true -> emit(state, true),
-        false -> Event::Unsupported
-    }
-}
-
-machine emit(
-    state: @mutable Tokenizer,
-    closing: bool8
-) -> Event
-    reaches none
-{
-    state.mode = Mode::Data;
-    Event::EmitTag { end_tag: state.end_tag, self_closing: closing }
+    let step: |attribute|::Step = |attribute|::push(@mutable state.attributes, names, byte);
+    match step.action {
+        |attribute|::Action::Commit { end_tag as _, has_attributes as _, self_closing as _ } -> {
+            state.mode = Mode::Data;
+        },
+        |attribute|::Action::Reference -> {
+            state.mode = Mode::Reference;
+            |reference|::begin(@mutable state.reference, true);
+        },
+        _ -> {}
+    };
+    Event::Attribute { step: step }
 }
 
 public machine finish(
-    state: @Tokenizer
+    state: @mutable Tokenizer,
+    names: @mutable |dynamic_buffer|::DynamicBuffer<u8>
 ) -> Event
-    reaches none
+    reaches |virtual_memory|::OsPageMemory
 {
     let event: Event = match state.mode {
         Mode::Comment -> Event::Comment { change: |comment|::finish(@state.comment) },
         Mode::Instruction -> Event::Instruction { step: |instruction|::Step::Eof },
         Mode::Doctype -> Event::Doctype { step: |doctype|::finish(@state.doctype) },
-        Mode::Reference -> Event::Reference { step: |reference|::finish(@state.reference) },
+        Mode::Reference -> reference_event(state, |reference|::finish(@state.reference), true),
         Mode::Data -> Event::Pending,
         Mode::TagOpen -> Event::EofBeforeName { end_tag: false },
         Mode::EndOpen -> Event::EofBeforeName { end_tag: true },
         Mode::TagName -> Event::EofInTag,
-        Mode::BeforeAttribute -> Event::EofInTag,
-        Mode::SelfClosing -> Event::EofInTag
+        Mode::Attribute -> Event::Attribute { step: |attribute|::finish(@mutable state.attributes, names) }
     };
     event
 }
@@ -234,7 +235,8 @@ public machine reconsume(
     reaches none
 {
     transition event {
-        Event::Reference { step } -> |reference|::reconsume(step),
+        Event::Attribute { step } -> step.action in |attribute|::Action::Reconsume,
+        Event::Reference { step, value_context as _, discard as _, eof as _ } -> |reference|::reconsume(step),
         Event::InvalidOpen -> true,
         Event::Doctype { step } -> step.action in |doctype|::Action::Reconsume,
         Event::Instruction { step } -> (step in |instruction|::Step::Convert) || (step in |instruction|::Step::RestoreQuestion),
@@ -289,8 +291,27 @@ machine in_reference(
     match |reference|::continuing(step, @state.reference) {
         true -> {},
         false -> {
-            state.mode = Mode::Data;
+            state.mode = match state.reference.value_context {
+                true -> Mode::Attribute,
+                false -> Mode::Data
+            };
         }
     };
-    Event::Reference { step: step }
+    reference_event(state, step, false)
+}
+
+machine reference_event(
+    state: @Tokenizer,
+    step: |reference|::Step,
+    eof: bool8
+) -> Event
+    reaches none
+{
+    let value_context: bool8 = state.reference.value_context;
+    Event::Reference {
+        step: step,
+        value_context: value_context,
+        discard: value_context && state.attributes.discard,
+        eof: eof
+    }
 }

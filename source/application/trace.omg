@@ -1,3 +1,6 @@
+use {system}/virtual_memory/virtual_memory.omg;
+use {system}/virtual_memory/dynamic_buffer.omg;
+use source/subsystems/html/tokenizer/attribute.omg;
 use source/subsystems/html/tokenizer/named.omg;
 use source/subsystems/html/tokenizer/reference.omg;
 use source/subsystems/html/input.omg;
@@ -12,12 +15,13 @@ use {system}/filesystem/filesystem.omg as fs;
 public machine consume(
     lexer: @mutable |tokenizer|::Tokenizer,
     controls: @mutable |input|::Controls,
+    names: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
     bytes: @[u8],
     cursor: u64
 ) -> i32
     requires cursor <= bytes.length
     terminates by bytes.length - cursor
-    reaches |process|::StandardOutput
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
     let status: i32 = match cursor == bytes.length {
         true -> 0,
@@ -26,17 +30,17 @@ public machine consume(
                 true -> write("!L"),
                 false -> 0
             };
-            let event: |tokenizer|::Event = |tokenizer|::push(lexer, bytes[cursor]);
+            let event: |tokenizer|::Event = |tokenizer|::push(lexer, names, bytes[cursor]);
             let wrote: i32 = match diagnostic == 0 {
                 true -> record(event),
                 false -> diagnostic
             };
             let result_code: i32 = match wrote == 0 && |tokenizer|::reconsume(event) {
-                true -> record(|tokenizer|::push(lexer, bytes[cursor])),
+                true -> record(|tokenizer|::push(lexer, names, bytes[cursor])),
                 false -> wrote
             };
             match result_code == 0 {
-                true -> consume(lexer, controls, bytes, cursor + 1),
+                true -> consume(lexer, controls, names, bytes, cursor + 1),
                 false -> result_code
             }
         }
@@ -64,6 +68,8 @@ public machine write(
 // These octets are only for the diagnostic stream consumed by tests/html5lib.py.
 // Each pair consists of one ASCII opcode and one raw payload byte.
 const CHARACTER: u8 = 99;
+const KEY: u8 = 107;
+const VALUE: u8 = 119;
 const START_NAME: u8 = 115;
 const END_NAME: u8 = 101;
 const NAME_BYTE: u8 = 110;
@@ -88,9 +94,20 @@ public machine record(
         |tokenizer|::Event::Comment { change } -> record_comment(@change),
         |tokenizer|::Event::Instruction { step } -> record_instruction(step),
         |tokenizer|::Event::Doctype { step } -> record_doctype(step),
-        |tokenizer|::Event::Reference { step } -> record_reference(step),
+        |tokenizer|::Event::Attribute { step } -> record_attribute(step),
+        |tokenizer|::Event::Reference { step, value_context, discard, eof } -> {
+            let op: u8 = match {
+                discard -> 0,
+                value_context -> VALUE,
+                _ -> CHARACTER
+            };
+            let code: i32 = record_reference(step, op);
+            match code == 0 && eof && value_context {
+                true -> write("!t"),
+                false -> code
+            }
+        },
         |tokenizer|::Event::Pending -> 0,
-        |tokenizer|::Event::Unsupported -> 65,
         |tokenizer|::Event::Character { byte } -> pair(CHARACTER, byte),
         |tokenizer|::Event::BeginTag { end_tag, first } -> {
             match end_tag {
@@ -99,13 +116,7 @@ public machine record(
             }
         },
         |tokenizer|::Event::NameByte { byte } -> pair(NAME_BYTE, byte),
-        |tokenizer|::Event::EmitTag { end_tag, self_closing } -> {
-            match {
-                self_closing && end_tag -> write("!x>\x01"),
-                self_closing -> pair(COMMIT, 1),
-                _ -> pair(COMMIT, 0)
-            }
-        },
+        |tokenizer|::Event::EmitTag -> pair(COMMIT, 0),
         |tokenizer|::Event::InvalidOpen -> write("!ic<"),
         |tokenizer|::Event::MissingEndName -> write("!m"),
         |tokenizer|::Event::EofInTag -> write("!t"),
@@ -264,33 +275,96 @@ machine replacement(
     write(@bytes[..])
 }
 
+machine record_attribute(
+    step: |attribute|::Step
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let diagnostic: i32 = match step.problem {
+        |attribute|::Problem::None -> 0,
+        |attribute|::Problem::Null -> write("!u"),
+        |attribute|::Problem::EqualsBeforeName -> write("!V"),
+        |attribute|::Problem::InvalidName -> write("!W"),
+        |attribute|::Problem::MissingValue -> write("!X"),
+        |attribute|::Problem::InvalidUnquoted -> write("!Y"),
+        |attribute|::Problem::MissingSpace -> write("!Z"),
+        |attribute|::Problem::UnexpectedSlash -> write("!z")
+    };
+    let code: i32 = match {
+        diagnostic != 0 -> diagnostic,
+        (step.decision in |attribute|::Decision::Accepted) && write("=\x00") != 0 -> 74,
+        (step.decision in |attribute|::Decision::Duplicate) && write("!r=\x01") != 0 -> 74,
+        _ -> attribute_action(step.action)
+    };
+    code
+}
+
+machine attribute_action(
+    action: |attribute|::Action
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match action {
+        |attribute|::Action::Pending -> 0,
+        |attribute|::Action::Reference -> 0,
+        |attribute|::Action::Reconsume -> 0,
+        |attribute|::Action::Key { first, byte } -> {
+            match {
+                first && write("a\x00") != 0 -> 74,
+                byte == 0 -> replacement(KEY),
+                _ -> pair(KEY, byte)
+            }
+        },
+        |attribute|::Action::Value { byte } -> {
+            match byte == 0 {
+                true -> replacement(VALUE),
+                false -> pair(VALUE, byte)
+            }
+        },
+        |attribute|::Action::Commit { end_tag, has_attributes, self_closing } -> {
+            match {
+                end_tag && has_attributes && write("!y") != 0 -> 74,
+                end_tag && self_closing && write("!x") != 0 -> 74,
+                self_closing -> pair(COMMIT, 1),
+                _ -> pair(COMMIT, 0)
+            }
+        },
+        |attribute|::Action::Eof -> write("!t"),
+        |attribute|::Action::AllocationFailed -> 71
+    };
+    status
+}
+
+// A zero opcode suppresses bytes in rejected attributes, preserving errors.
 machine record_reference(
-    step: |reference|::Step
+    step: |reference|::Step,
+    op: u8
 ) -> i32
     reaches |process|::StandardOutput
 {
     let status: i32 = match step {
         |reference|::Step::Pending -> 0,
-        |reference|::Step::Named { output } -> named_output(@output),
-        |reference|::Step::Literal { byte } -> pair(CHARACTER, byte),
+        |reference|::Step::Named { output } -> named_output(@output, op),
+        |reference|::Step::Literal { byte } -> scalar(op, byte as u32),
         |reference|::Step::EndAmbiguous { unknown } -> {
             match unknown {
                 true -> write("!U"),
                 false -> 0
             }
         },
-        |reference|::Step::Ampersand -> write("c&"),
+        |reference|::Step::Ampersand -> scalar(op, 38),
         |reference|::Step::NoDigits { marker } -> {
+            let literal: [u8; 8] = [33, 74, op, 38, op, 35, op, marker];
             match {
-                marker == 0 -> write("!Jc&c#"),
-                marker == 120 -> write("!Jc&c#cx"),
-                _ -> write("!Jc&c#cX")
+                op == 0 -> write(@literal[..2]),
+                marker == 0 -> write(@literal[..6]),
+                _ -> write(@literal[..])
             }
         },
         |reference|::Step::Scalar { value, problem, missing_semicolon } -> {
             match missing_semicolon && write("!M") != 0 {
                 true -> 74,
-                false -> numeric_scalar(value, problem)
+                false -> numeric_scalar(value, problem, op)
             }
         }
     };
@@ -299,7 +373,8 @@ machine record_reference(
 
 machine numeric_scalar(
     value: u32,
-    problem: |reference|::Problem
+    problem: |reference|::Problem,
+    op: u8
 ) -> i32
     reaches |process|::StandardOutput
 {
@@ -312,7 +387,7 @@ machine numeric_scalar(
         |reference|::Problem::Control -> write("!T")
     };
     transition status == 0 {
-        true -> scalar(CHARACTER, value),
+        true -> scalar(op, value),
         false -> status
     }
 }
@@ -328,6 +403,7 @@ machine scalar(
     let middle: u8 = (128u32 | ((value >> 6u32) & 63u32)) as u8;
     let status: i32 = match {
         value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) -> 70,
+        op == 0 -> 0,
         value < 128 -> pair(op, value as u8),
         value < 2048 -> {
             let bytes: [u8; 4] = [op, (192u32 | (value >> 6u32)) as u8, op, low];
@@ -356,23 +432,26 @@ machine scalar(
 }
 
 machine named_output(
-    output: @|named|::Output
+    output: @|named|::Output,
+    op: u8
 ) -> i32
     reaches |process|::StandardOutput
 {
     let status: i32 = match {
         output.missing && write("!M") != 0 -> 74,
         output.unknown && write("!U") != 0 -> 74,
-        scalar(CHARACTER, output.first) != 0 -> 74,
-        output.second != 0 && scalar(CHARACTER, output.second) != 0 -> 74,
-        _ -> suffix(output, output.start)
+        scalar(op, output.first) != 0 -> 74,
+        output.second != 0 && scalar(op, output.second) != 0 -> 74,
+        op == 0 -> 0,
+        _ -> suffix(output, output.start, op)
     };
     status
 }
 
 machine suffix(
     output: @|named|::Output,
-    index: u64
+    index: u64,
+    op: u8
 ) -> i32
     terminates by output.stop - index
     requires index <= output.stop
@@ -380,8 +459,8 @@ machine suffix(
 {
     let status: i32 = match {
         index == output.stop -> 0,
-        pair(CHARACTER, |named|::suffix_byte(output, index)) != 0 -> 74,
-        _ -> suffix(output, index + 1)
+        pair(op, |named|::suffix_byte(output, index)) != 0 -> 74,
+        _ -> suffix(output, index + 1, op)
     };
     status
 }

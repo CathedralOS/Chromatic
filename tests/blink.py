@@ -58,6 +58,23 @@ class BlinkComparison(unittest.TestCase):
         self.assertTrue(reference["bodyText"].startswith("text:"))
         self.assertEqual(tokenize(encoded)[0], [["Character", reference["bodyText"]]])
 
+    def test_attributes(self):
+        # Compare simple HTML elements without relying on tag insertion rules.
+        source = (
+            "<div ID='a' id='ignored' checked data-v='雪&amp;&#x1F30D;' data-q=foo/>"
+            "<span x='&notit; &not= &not; &not!' y=&copycat z='&NotEqualTilde;'></span>"
+            "<input disabled value=\"a\r\nb\" title=&#65;>"
+            "</div>"
+        ).encode()
+        elements = self.capture(source)["elements"]
+        expected = [element for element in elements if element["name"] in ("div", "span", "input")]
+        self.assertEqual(len(expected), 3)
+        tokens, errors = tokenize(source)
+        self.assertEqual(errors, ["duplicate-attribute", "missing-semicolon-after-character-reference"])
+        actual = [{"name": t[1], "attributes": [[k, v] for k, v in t[2].items()]}
+                  for t in tokens if t[0] == "StartTag"]
+        self.assertEqual(actual, expected)
+
     def test_doctype(self):
         source = """<!DocType HtMl PuBLiC 'Case & 雪' "a\r\nb">""".encode()
         reference = self.capture(source)
