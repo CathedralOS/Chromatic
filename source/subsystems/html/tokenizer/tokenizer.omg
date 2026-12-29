@@ -1,3 +1,4 @@
+use source/subsystems/html/tokenizer/text.omg;
 use {system}/virtual_memory/virtual_memory.omg;
 use {system}/virtual_memory/dynamic_buffer.omg;
 use source/subsystems/html/tokenizer/attribute.omg;
@@ -11,6 +12,8 @@ use source/subsystems/html/tokenizer/comment.omg;
 public data Mode [copy] {
     case Data;
     case Plaintext;
+    case Text;
+    case Candidate;
     case Cdata;
     case CdataBracket;
     case CdataEnd;
@@ -26,6 +29,8 @@ public data Mode [copy] {
 
 public data Tokenizer {
     mode: Mode;
+    resume: Mode;
+    text: |text|::State;
     attributes: |attribute|::State;
     reference: |reference|::State;
     comment: |comment|::State;
@@ -42,6 +47,8 @@ public data Event [copy] {
     case Instruction(step: |instruction|::Step);
     case Comment(change: |comment|::Change);
     case Character(byte: u8);
+    case LiteralPrefix(slash: bool8, spelling: |text|::Name, retry: bool8);
+    case AppropriateEnd(name: |text|::Name);
     case BeginTag(end_tag: bool8, first: u8);
     case NameByte(byte: u8);
     case EmitTag;
@@ -75,6 +82,8 @@ public machine push(
         Mode::Reference -> in_reference(state, byte),
         Mode::Data -> in_data(state, byte),
         Mode::Plaintext -> plaintext(byte),
+        Mode::Text -> in_text(state, byte),
+        Mode::Candidate -> in_candidate(state, byte),
         Mode::Cdata -> cdata(state, byte, 0),
         Mode::CdataBracket -> cdata(state, byte, 1),
         Mode::CdataEnd -> cdata(state, byte, 2),
@@ -83,6 +92,81 @@ public machine push(
         Mode::TagName -> in_tag(state, names, byte),
         Mode::Attribute -> in_attribute(state, names, byte)
     }
+}
+
+public machine begin_text(
+    state: @mutable Tokenizer,
+    kind: |text|::Kind,
+    tag: @[u8]
+) -> bool8
+    reaches none
+{
+    state.mode = Mode::Text;
+    |text|::begin(@mutable state.text, kind, tag)
+}
+
+machine in_text(
+    state: @mutable Tokenizer,
+    byte: u8
+) -> Event
+    reaches none
+{
+    let event: Event = match {
+        byte == LT && state.text.target.length != 0 -> {
+            |text|::less_than(@mutable state.text);
+            state.mode = Mode::Candidate;
+            Event::Pending
+        },
+        byte == AMP && (state.text.kind in |text|::Kind::Rcdata) -> begin_reference(state),
+        _ -> plaintext(byte)
+    };
+    event
+}
+
+machine in_candidate(
+    state: @mutable Tokenizer,
+    byte: u8
+) -> Event
+    reaches none
+{
+    let event: Event = match |text|::candidate(@mutable state.text, byte) {
+        |text|::Step::More -> Event::Pending,
+        |text|::Step::Literal -> {
+            state.mode = Mode::Text;
+            literal_prefix(state, true)
+        },
+        |text|::Step::Appropriate -> {
+            // Reconsume the delimiter using ordinary end tag rules.
+            state.mode = Mode::TagName;
+            state.end_tag = true;
+            Event::AppropriateEnd { name: state.text.target }
+        }
+    };
+    event
+}
+
+machine literal_prefix(
+    state: @Tokenizer,
+    retry: bool8
+) -> Event
+    reaches none
+{
+    Event::LiteralPrefix {
+        slash: state.text.slash,
+        spelling: state.text.spelling,
+        retry: retry
+    }
+}
+
+machine begin_reference(
+    state: @mutable Tokenizer
+) -> Event
+    reaches none
+{
+    state.resume = state.mode;
+    |reference|::begin(@mutable state.reference, state.mode in Mode::Attribute);
+    state.mode = Mode::Reference;
+    Event::Pending
 }
 
 machine plaintext(
@@ -139,11 +223,7 @@ machine in_data(
             state.mode = Mode::TagOpen;
             Event::Pending
         },
-        byte == AMP -> {
-            state.mode = Mode::Reference;
-            |reference|::begin(@mutable state.reference, false);
-            Event::Pending
-        },
+        byte == AMP -> begin_reference(state),
         byte == 0 -> Event::NullInData,
         _ -> Event::Character { byte: byte }
     };
@@ -232,8 +312,7 @@ machine in_attribute(
             state.mode = Mode::Data;
         },
         |attribute|::Action::Reference -> {
-            state.mode = Mode::Reference;
-            |reference|::begin(@mutable state.reference, true);
+            _ = begin_reference(state);
         },
         _ -> {}
     };
@@ -253,6 +332,8 @@ public machine finish(
         Mode::Reference -> reference_event(state, |reference|::finish(@state.reference), true),
         Mode::Data -> Event::Pending,
         Mode::Plaintext -> Event::Pending,
+        Mode::Text -> Event::Pending,
+        Mode::Candidate -> literal_prefix(state, false),
         Mode::Cdata -> Event::CdataBrackets { count: 0, eof: true },
         Mode::CdataBracket -> Event::CdataBrackets { count: 1, eof: true },
         Mode::CdataEnd -> Event::CdataBrackets { count: 2, eof: true },
@@ -296,6 +377,8 @@ public machine reconsume(
         Event::Attribute { step } -> step.action in |attribute|::Action::Reconsume,
         Event::Reference { step, value_context as _, discard as _, eof as _ } -> |reference|::reconsume(step),
         Event::InvalidOpen -> true,
+        Event::LiteralPrefix { slash as _, spelling as _, retry } -> retry,
+        Event::AppropriateEnd { name as _ } -> true,
         Event::CdataBrackets { count as _, eof } -> !eof,
         Event::Doctype { step } -> step.action in |doctype|::Action::Reconsume,
         Event::Instruction { step } -> (step in |instruction|::Step::Convert) || (step in |instruction|::Step::RestoreQuestion),
@@ -350,10 +433,7 @@ machine in_reference(
     match |reference|::continuing(step, @state.reference) {
         true -> {},
         false -> {
-            state.mode = match state.reference.value_context {
-                true -> Mode::Attribute,
-                false -> Mode::Data
-            };
+            state.mode = state.resume;
         }
     };
     reference_event(state, step, false)

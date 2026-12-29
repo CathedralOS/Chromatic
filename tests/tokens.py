@@ -5,11 +5,13 @@ import unittest
 from html5lib import BINARY, ROOT, decode
 
 
-def tokenize(source, *, psi=False, status=0, initial=None):
+def tokenize(source, *, psi=False, status=0, initial=None, last_tag=None):
     command = ["omega", "run", "build.omg", "--"] if psi else [BINARY]
     command.append("tokens")
     if initial is not None:
         command.append(initial)
+    if last_tag is not None:
+        command.append(last_tag)
     result = run(command, cwd=ROOT, input=source, stdout=PIPE, timeout=60)
     if result.returncode != status:
         raise AssertionError(f"expected exit {status}, got {result.returncode}")
@@ -441,6 +443,48 @@ class TokenTests(unittest.TestCase):
                                  ([["Character", prefix], ["StartTag", "x", attrs, True]],
                                   ["duplicate-attribute"]))
 
+    def test_text_elements(self):
+        source = "A&copy;<b>雪\0</TeXtAreA!></TeXtArEa><p>&amp;".encode()
+        for initial, prefix in (("rcdata", "A©"), ("rawtext", "A&copy;")):
+            expected = [
+                ["Character", prefix + "<b>雪�</TeXtAreA!>"], ["EndTag", "textarea"],
+                ["StartTag", "p", {}], ["Character", "&"],
+            ]
+            for psi in (False, True):
+                with self.subTest(psi=psi, initial=initial):
+                    self.assertEqual(tokenize(source, initial=initial, last_tag="TextArea", psi=psi),
+                                     (expected, ["unexpected-null-character"]))
+
+    def test_text_prefix_recovery(self):
+        def rcdata(source):
+            return tokenize(source.encode(), initial="rcdata", last_tag="title")
+
+        for source in ("<", "</", "</Ti", "</TitLE", "</TitleX>", "</title!>",
+                       "</title\u00a0>", "</title" + "x" * 16384):
+            with self.subTest(source=source[:30]):
+                self.assertEqual(rcdata(source), ([["Character", source]], []))
+        self.assertEqual(rcdata("</Ti&copy;<<</T</tiTle/>"),
+                         ([["Character", "</Ti©<<</T"], ["EndTag", "title"]],
+                          ["end-tag-with-trailing-solidus"]))
+        self.assertEqual(rcdata("&amp</title bad=x>"),
+                         ([["Character", "&"], ["EndTag", "title"]],
+                          ["missing-semicolon-after-character-reference", "end-tag-with-attributes"]))
+        for delimiter in (" ", "\n", "\t", "\f", "/"):
+            with self.subTest(delimiter=delimiter):
+                self.assertEqual(rcdata("pre</title" + delimiter),
+                                 ([["Character", "pre"]], ["eof-in-tag"]))
+        self.assertEqual(tokenize(b"</title><p>", initial="rcdata"),
+                         ([["Character", "</title><p>"]], []))
+
+    def test_text_element_boundaries(self):
+        tail = "</StYl</sTyLe\r\n><i>"
+        for split in range(1, len(tail)):
+            prefix = "x" * (4096 - split)
+            with self.subTest(split=split):
+                self.assertEqual(tokenize((prefix + tail).encode(), initial="rawtext", last_tag="style"),
+                                 ([["Character", prefix + "</StYl"], ["EndTag", "style"],
+                                   ["StartTag", "i", {}]], []))
+
     def test_plaintext(self):
         for psi in (False, True):
             with self.subTest(psi=psi):
@@ -468,7 +512,9 @@ class TokenTests(unittest.TestCase):
 
     def test_no_implicit_command(self):
         for args in ([], ["token"], ["tokens", "extra"], ["preprocess-extra"],
-                     ["tokens", "cdata", "extra"], ["preprocess", "cdata"]):
+                     ["tokens", "cdata", "extra"], ["preprocess", "cdata"],
+                     ["tokens", "rcdata", ""], ["tokens", "rawtext", "x!"],
+                     ["tokens", "rcdata", "ninechars"], ["tokens", "rcdata", "title", "extra"]):
             result = run([BINARY, *args], cwd=ROOT, input=b"x", stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (64, b""))
 
