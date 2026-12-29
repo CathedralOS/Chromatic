@@ -190,6 +190,17 @@ working directory. The separate differential suite needs pinned Chromium,
 Node 24 and Pillow (tested with 13.0.0). It compares all RGB pixels in 29
 documents at scale one, including five sweeps of all 256 alpha values.
 
+To test the rasterizer directly with both native and Psi, run the following
+from the repository root. The 3×2 fixture exercises overlapping translucent
+fills, clipping and paint order independent of node IDs. Separate checks
+reject invalid dimensions, inconsistent buffers and malformed traversal links.
+
+```sh
+omega build --build-dir build/raster raster_tests.omg </dev/null
+build/raster/raster_tests </dev/null
+omega run raster_tests.omg </dev/null
+```
+
 ## PNG encoder
 
 ```sh
