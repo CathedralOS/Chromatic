@@ -26,6 +26,21 @@ export async function withBrowser({backend}, run) {
   }, {timeoutMs: 60000});
 }
 
+// CDP expects a DOM code, key value and virtual key code. Keep the
+// accepted set local so callers cannot pass arbitrary protocol fields.
+const keys = new Map([
+  ['ArrowLeft', 37], ['ArrowRight', 39], ['Home', 36], ['End', 35],
+  ['Backspace', 8], ['Delete', 46], ['Space', 32],
+]);
+
+async function pressKey(page, code) {
+  const key = code === 'Space' ? ' ' : code;
+  const event = {key, code, windowsVirtualKeyCode: keys.get(code)};
+  const down = code === 'Space' ? {type: 'keyDown', text: key} : {type: 'rawKeyDown'};
+  await page('Input.dispatchKeyEvent', {...event, ...down});
+  await page('Input.dispatchKeyEvent', {...event, type: 'keyUp'});
+}
+
 function documentSession({page, close}, assertActive) {
   const scope = randomUUID();
   let closed = false;
@@ -69,7 +84,7 @@ function documentSession({page, close}, assertActive) {
     return {backend: 'chromium', scope, nodes: records};
   }
 
-  async function act(handle, operation, text) {
+  async function act(handle, operation, value) {
     const backendNodeId = live.get(handle);
     if (!live.has(handle)) throw new Error('Unknown or stale handle');
     if (!backendNodeId) throw new Error('No DOM binding');
@@ -77,12 +92,12 @@ function documentSession({page, close}, assertActive) {
     try {
       const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
         objectId: object.objectId, functionDeclaration: inspectTarget.toString(),
-        arguments: [{value: operation}], returnByValue: true,
+        arguments: [{value: operation}, {value: operation === 'press' && value === 'Space'}], returnByValue: true,
       });
       if (exceptionDetails) throw new Error('Could not inspect target');
       const {error, x, y} = result.value;
       if (error) throw new Error(error);
-      if (operation === 'insertText') {
+      if (operation !== 'click') {
         await page('DOM.focus', {backendNodeId});
         const focused = await page('Runtime.callFunctionOn', {
           objectId: object.objectId,
@@ -90,7 +105,8 @@ function documentSession({page, close}, assertActive) {
           returnByValue: true,
         });
         if (focused.result.value !== true) throw new Error('Target did not receive focus');
-        await page('Input.insertText', {text});
+        if (operation === 'insertText') await page('Input.insertText', {text: value});
+        else await pressKey(page, value);
       } else {
         const pointer = {x, y, button: 'left', clickCount: 1};
         await page('Input.dispatchMouseEvent', {...pointer, type: 'mousePressed', buttons: 1});
@@ -104,6 +120,10 @@ function documentSession({page, close}, assertActive) {
   return {
     snapshot: () => enqueue(snapshot),
     click: handle => enqueue(() => act(handle, 'click')),
+    press: (handle, code) => enqueue(() => {
+      if (!keys.has(code)) throw new TypeError('Unsupported key');
+      return act(handle, 'press', code);
+    }),
     insertText: (handle, text) => enqueue(() => {
       if (typeof text !== 'string') throw new TypeError('Expected text');
       return act(handle, 'insertText', text);
@@ -122,18 +142,16 @@ function documentSession({page, close}, assertActive) {
 }
 
 // Fixed function sent to CDP. Page strings never become JavaScript source.
-function inspectTarget(operation) {
+function inspectTarget(operation, space) {
   if (!(this instanceof HTMLElement) || !this.isConnected || this.ownerDocument !== document) {
     return {error: 'Invalid target'};
   }
   if (this.matches(':disabled') || this.closest('[inert],[aria-disabled="true" i]')) {
     return {error: 'Disabled target'};
   }
-  if (operation === 'click') {
-    if (!(this instanceof HTMLInputElement && this.type === 'checkbox')) {
-      return {error: 'Expected a checkbox'};
-    }
-  } else {
+  const checkbox = this instanceof HTMLInputElement && this.type === 'checkbox';
+  if (operation === 'click' && !checkbox) return {error: 'Expected a checkbox'};
+  if (operation !== 'click' && !(space && checkbox)) {
     if (!(this instanceof HTMLTextAreaElement ||
           (this instanceof HTMLInputElement && this.type === 'text'))) {
       return {error: 'Expected a text field'};

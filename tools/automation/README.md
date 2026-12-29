@@ -17,7 +17,9 @@ await withBrowser({backend: 'chromium'}, async browser => {
   const field = before.nodes.find(n => n.role === 'textbox' && n.name === 'Task');
   const box = before.nodes.find(n => n.role === 'checkbox' && n.name === 'Done');
   await page.insertText(field.handle, 'Review the document');
-  await page.click(box.handle);
+  await page.press(field.handle, 'Home');
+  await page.insertText(field.handle, 'Today — ');
+  await page.press(box.handle, 'Space');
   const after = await page.snapshot();
   console.log(browser.backend, browser.revision, delta(before, after).changed);
   await page.close();
@@ -46,6 +48,10 @@ node --test tools/automation/*.test.mjs
   a writable text input or textarea and inserts at its selection. Both reject
   offscreen, hidden or covered centers. The driver does no scrolling or waiting
   for animations. Inspect the next snapshot to verify outcomes.
+- `press(handle, code)` checks visibility and focus before dispatching a key
+  press and release. Text fields and textareas accept `ArrowLeft`, `ArrowRight`,
+  `Home`, `End`, `Backspace`, `Delete` and `Space`. Checkboxes accept `Space`.
+  Other keys, modifier chords and raw protocol options are rejected.
 - `screenshot()` returns an 800 × 600 PNG Buffer. The caller owns any file output.
 - This development adapter uses the [offline session](../reference/README.md).
   Page scripts and resource loading are disabled. Live navigation, keyboard
