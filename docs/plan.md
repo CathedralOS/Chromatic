@@ -25,11 +25,12 @@ and failed end tag prefixes are covered in [DOM tests](../tests/dom.py).
 The [tree runner](../tests/trees.py) compares native and pinned Chromium results
 separately against WPT. Review each changed mismatch before updating the inventory.
 
-1. Extend the scoped and generic end tag rules to select and ruby elements.
-   Complete table insertion modes. Track open elements separately
-   from parents for foster parenting and reparenting.
+1. Track open elements separately from parents for foster parenting and
+   reparenting. Complete table insertion modes.
 2. Reconstruct active formatting elements and implement the adoption agency
-   algorithm. Complete template and foreign content handling, including
+   algorithm. WPT cases 30 and 100 require a formatting element to be
+   reconstructed after a nested select closes the first select.
+   Complete template and foreign content handling, including
    the tokenizer's CDATA permission.
 3. Preserve DOCTYPE identifiers and select quirks mode. Extend the pinned WPT
    selection to more documents and fragments with explicit scripting settings.

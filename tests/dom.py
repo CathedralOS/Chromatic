@@ -98,6 +98,45 @@ class DocumentTests(unittest.TestCase):
 |         "C"''')
         self.assertEqual(tree("<ul><li><div><li>"), SHELL + "\n|     <ul>\n|       <li>\n|         <div>\n|       <li>")
 
+    def test_select_and_ruby(self):
+        self.assertEqual(tree("<select><option>A<input value=x>B"), SHELL + '''
+|     <select>
+|       <option>
+|         "A"
+|     <input>
+|       value="x"
+|     "B"''')
+        self.assertEqual(tree("<select><option>a<select>after"), SHELL + '''
+|     <select>
+|       <option>
+|         "a"
+|     "after"''')
+        self.assertEqual(tree("<select><optgroup><option>A<hr><option>B"), SHELL + '''
+|     <select>
+|       <optgroup>
+|         <option>
+|           "A"
+|       <hr>
+|       <option>
+|         "B"''')
+        self.assertEqual(tree("<optgroup><option>A<optgroup>B"), SHELL + '''
+|     <optgroup>
+|       <option>
+|         "A"
+|       <optgroup>
+|         "B"''')
+        self.assertEqual(tree("<ruby><rb>A<rb>B<rtc><rt>a<rt>b"), SHELL + '''
+|     <ruby>
+|       <rb>
+|         "A"
+|       <rb>
+|         "B"
+|       <rtc>
+|         <rt>
+|           "a"
+|         <rt>
+|           "b"''')
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->
