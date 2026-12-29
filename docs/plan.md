@@ -102,10 +102,15 @@ Omega sizing path uses exact decimal truncation at 1/64px boundaries and
 the observed upper bound. Chromium floating-point rounding can differ for
 values close to a boundary.
 
-1. Compare block geometry at a fixed viewport before testing pixels.
-2. Paint solid backgrounds to a CPU surface and encode a PNG. Measure
-   each stage separately and retain the native rendering data independently
-   of diagnostic output.
+The [block pass](../source/subsystems/layout/blocks.omg) computes widths
+in preorder, auto heights in reverse and origins in preorder. Its table
+uses DOM node IDs. All 23 [geometry fixtures](../tests/box_blink.py)
+match the pinned browser at 800×600. A zero-height ancestor with a
+positive-height descendant keeps the body margins apart, even when that
+descendant contributes nothing to the body's height.
+
+Next, paint solid backgrounds to a CPU surface and encode a PNG. Measure
+each stage separately and keep rendering data independent of diagnostics.
 
 ## Compiler follow-up
 

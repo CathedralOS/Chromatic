@@ -150,6 +150,26 @@ The Blink comparisons use a separate script-disabled Chromium process under
 a light color scheme. They check computed values on selected fixtures,
 including reparented nodes and 256 alpha levels.
 
+## Native block geometry
+
+```sh
+printf '<!doctype html><div style="width:50.5px;height:20px"></div>' | build/chromatic boxes
+python3 tests/boxes.py -v
+python3 tests/box_blink.py -v
+```
+
+Each line gives `x y width height name` in document order. All four numbers
+are integers in 1/64 CSS pixel units. Compare with Chromium at 800×600,
+device scale one, without scrollbars. The body has an 8px default margin.
+Children can overflow fixed heights. The diagnostic handles `html`, `body`,
+`div`, `main`, `section`, `header`, `footer`, `nav`, `article` and `aside`.
+
+Use trusted fixtures with a modern HTML doctype. Missing or non-HTML
+doctypes, visible text, unsupported inline declarations, stylesheets,
+`hidden` and `dir` on rendered blocks give exit 65. Legacy doctype IDs,
+other browser defaults, presentational attributes and quirks mode are
+outside the comparison scope.
+
 ## Headless reference
 
 Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted static fixture. This Node 24 tool is separate from the native engine. The comparison suite requires the exact Chromium version and CDP revision recorded in the inventory.
