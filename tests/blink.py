@@ -1,4 +1,4 @@
-"""Compare HTML token data with observations from pinned Blink."""
+"""Compare HTML token data and document trees with observations from pinned Blink."""
 from html.entities import html5
 from itertools import product
 import json
@@ -7,7 +7,7 @@ import unittest
 
 from html5lib import ROOT
 from tokens import tokenize
-from trees import tree
+from trees import chromium, tree
 
 
 class BlinkComparison(unittest.TestCase):
@@ -134,6 +134,23 @@ class BlinkComparison(unittest.TestCase):
                     for item in reference["instructions"]]
         expected.extend(["Comment", data] for data in reference["comments"])
         self.assertEqual(tokenize(source)[0], expected)
+
+    def test_table_structure(self):
+        inputs = [
+            "<table id=x><th>A<td>B<tr><td>C</table>after",
+            "<table><caption>one<col><col><thead><th>H<tbody><tr><td>X<tfoot><td>Y",
+            "<table><td>outer<table><th>inner</td>X</table>tail<td>end</table>",
+            "<table><tbody><td>A</th>B</thead>C</tr><td>D</table>",
+            "<td>text<tr><caption>caption<col><colgroup><th>end",
+            "<table><tr><table><td>X",
+            "<table><caption>c<table><td>inner</table><tr><td>outer",
+            "<table><tr><td>x</tbody><tr><td>y</table>",
+            "<table><td>1</table></td>2",
+            "<table><colgroup> <col id=y></col><col id=z></table>",
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
 
     def test_instruction_null_boundary(self):
         # HTML 13.2.5.75 appends this code point to the token. Blink exposes
