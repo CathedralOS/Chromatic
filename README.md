@@ -29,11 +29,15 @@ python3 tests/tokens.py -v
 python3 tests/html5lib.py
 ```
 
-Exit 64 indicates invalid arguments. Use `tokens cdata` or `tokens plaintext` to start directly in the CDATA section or PLAINTEXT state. A CDATA terminator returns to Data. The default `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
+Exit 64 indicates invalid arguments. Use `tokens cdata` or `tokens plaintext` to start directly in the CDATA section or PLAINTEXT state. A CDATA terminator returns to Data.
+
+Use `tokens rcdata textarea` or `tokens rawtext style` to model text elements. Both accept an optional last start tag of one to eight ASCII letters, covering all HTML elements that use these states. Without a last start tag, every end tag stays literal. RCDATA decodes character references. RAWTEXT preserves them. A matching end tag returns the tokenizer to Data.
+
+The default `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
 
 The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The system page allocator grows the name buffer on demand. Its capacity is reused across tags and released when the stream ends. Exit 71 indicates a name storage failure. The exact duplicate check scans previous names and may take quadratic time on tags with many distinct names. Address this before accepting untrusted input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
 
-The html5lib check verifies seven pinned files against their SHA-256 digests and caches them under `build/`. It compares tokens and ordered parse error codes, excluding source locations. Each fixture runs once per supported initial state. Across 6,432 fixtures there are 6,628 combinations, including 160 unrun cases in Script data, RAWTEXT and RCDATA. The test runner checks the expected counts.
+The html5lib check verifies ten pinned files against their SHA-256 digests and caches them under `build/`. It compares tokens and ordered parse error codes, excluding source locations. Each fixture runs once per supported initial state. Across 6,491 fixtures there are 6,717 combinations, including 89 unrun cases in Script data. The test runner checks the expected counts.
 
 | Suite | Fixtures | Initial-state cases | Required passes | Skipped |
 |---|---:|---:|---:|---:|
@@ -42,8 +46,11 @@ The html5lib check verifies seven pinned files against their SHA-256 digests and
 | namedEntities.test | 4,210 | 4,210 | 4,210 | 0 |
 | entities.test | 80 | 80 | 80 | 0 |
 | test2.test | 46 | 46 | 46 | 0 |
-| test3.test | 1,606 | 1,802 | 1,655 | 147 |
+| test3.test | 1,606 | 1,802 | 1,753 | 49 |
 | test4.test | 85 | 85 | 85 | 0 |
+| contentModelFlags.test | 14 | 24 | 24 | 0 |
+| escapeFlag.test | 5 | 9 | 9 | 0 |
+| domjs.test | 40 | 56 | 29 | 27 |
 
 The [named reference generator](tools/entities/README.md) produces the checked-in Omega data from a pinned WHATWG snapshot. Keep the [upstream notice](tools/entities/NOTICE.txt) with binary distributions. Building the engine does not require Python or network access to WHATWG.
 

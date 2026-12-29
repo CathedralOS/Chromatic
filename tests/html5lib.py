@@ -7,6 +7,7 @@ Run "omega build build.omg" before this test.
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from subprocess import PIPE, TimeoutExpired, run
 from urllib.request import urlopen
 
@@ -68,6 +69,18 @@ ERRORS = {
 }
 
 
+def unescape(value):
+    # html5lib doubleEscaped requests one extra pass over literal \uHHHH
+    # sequences in the input and all output strings, including attribute keys.
+    if isinstance(value, str):
+        return re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), value)
+    if isinstance(value, list):
+        return [unescape(item) for item in value]
+    if isinstance(value, dict):
+        return {unescape(key): unescape(item) for key, item in value.items()}
+    return value
+
+
 def corpus(pin=PIN):
     cache = ROOT / "build" / f"html5lib-{REV}-{Path(pin['path']).name}"
     if cache.exists():
@@ -80,7 +93,12 @@ def corpus(pin=PIN):
     if not cache.exists():
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_bytes(data)
-    return json.loads(data)["tests"]
+    tests = json.loads(data)["tests"]
+    for case in tests:
+        if case.get("doubleEscaped"):
+            case["input"] = unescape(case["input"])
+            case["output"] = unescape(case["output"])
+    return tests
 
 
 def decode(events):
@@ -186,22 +204,27 @@ COMMANDS = {
     "Data state": [],
     "CDATA section state": ["cdata"],
     "PLAINTEXT state": ["plaintext"],
+    "RCDATA state": ["rcdata"],
+    "RAWTEXT state": ["rawtext"],
 }
 
 
 def check(pin):
     suite = pin["path"]
     tests = corpus(pin)
-    if len(tests) != pin["cases"] or any(t.get("doubleEscaped") for t in tests):
+    if len(tests) != pin["cases"]:
         raise ValueError(f"unexpected tokenizer corpus for {suite}")
     passed = failed = skipped = 0
     for index, case in enumerate(tests, 1):
         for state in case.get("initialStates", ["Data state"]):
-            if state not in COMMANDS:
+            if state == "Script data state":
                 skipped += 1
                 continue
             try:
-                result = run([BINARY, "tokens", *COMMANDS[state]],
+                command = [BINARY, "tokens", *COMMANDS[state]]
+                if state in ("RCDATA state", "RAWTEXT state") and "lastStartTag" in case:
+                    command.append(case["lastStartTag"])
+                result = run(command,
                              input=case["input"].encode(), stdout=PIPE, timeout=5)
                 if result.returncode:
                     raise ValueError(f"exit {result.returncode}")

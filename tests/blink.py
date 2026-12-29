@@ -36,6 +36,18 @@ class BlinkComparison(unittest.TestCase):
                 self.assertEqual(tokenize(data.encode(), initial=mode),
                                  ([["Character", expected]], []))
 
+    def test_text_elements(self):
+        for mode, tag, value in (("rcdata", "textarea", "&©"), ("rawtext", "style", "&amp;&copy;")):
+            with self.subTest(mode=mode):
+                text = "雪&amp;&copy;<b></" + tag.upper() + "X>"
+                tail = text + "</" + tag.upper() + "><i>done</i>"
+                body = self.capture(("<body><" + tag + ">" + tail).encode())["bodyText"]
+                self.assertEqual(body, "雪" + value + "<b></" + tag.upper() + "X>done")
+                tokens, errors = tokenize(tail.encode(), initial=mode, last_tag=tag)
+                self.assertEqual(errors, [])
+                self.assertEqual(tokens[1], ["EndTag", tag])
+                self.assertEqual("".join(t[1] for t in tokens if t[0] == "Character"), body)
+
     def test_comments(self):
         # No '>' inside the generated payloads. Each fixture closes independently.
         payloads = ["".join(chars) for chars in product("-<!x", repeat=5)]

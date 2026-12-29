@@ -12,13 +12,12 @@ In parallel, build agent workflows around explicit backend selection. Exercise n
 
 ## Next parser steps
 
-The diagnostic command accepts Data, CDATA section and PLAINTEXT initial states.
+The diagnostic command accepts Data, CDATA section, PLAINTEXT, RCDATA and RAWTEXT initial states.
 The [inventory](inventory.json) counts each fixture once per specified initial state.
 
-1. Implement the shared appropriate end tag check for RCDATA, RAWTEXT and Script data.
-   Retain original spelling on a failed match. Exercise the pinned html5lib
-   `contentModelFlags.test`, `escapeFlag.test` and `domjs.test` cases with
-   `lastStartTag`, including escaped script transitions.
+1. Reuse the RCDATA and RAWTEXT end tag check for Script data. Exercise
+   escaped and double escaped script transitions against the remaining
+   `test1.test`, `test3.test` and `domjs.test` cases.
 2. Feed provisional token events directly to an Omega tree builder. Have the
    parser select text states and permit CDATA sections only in the appropriate
    foreign content. Keep the binary trace as a diagnostic consumer.
