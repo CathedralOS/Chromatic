@@ -185,6 +185,33 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_element_scope(self):
+        inputs = [
+            '<span><button>A</span>B',
+            '<cite>x<div>y</cite>z',
+            '<span><dialog>x</span>y',
+            '<span><section>A</span>B',
+            '<span><custom>A</span>B',
+            '<span><p>A</span>B',
+            '<div><section>A</div>B',
+            '<h2><div>A</h4>B',
+            '<ul><li>A<div>B<li>C',
+            '<ul><li>A<section>B<li>C',
+            '<dl><dt>A<dd>B<dt>C',
+            '<dl><dt>A<div>B<dd>C',
+            '<dl><dd>A<section>B<dt>C',
+            '<ol><li>A<ul><li>B</li></li>C',
+            '<li>A<address>B<li>C',
+            '<p><button>A</p>B',
+            '<table><td>A</body><!--hello-->B',
+            '<div><object>A</div>B',
+            '<select><span>A</select>B',
+            '<p><span>a</p>b',
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",

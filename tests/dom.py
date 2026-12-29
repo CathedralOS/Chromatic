@@ -80,6 +80,24 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 self.assertEqual(tree(prefix + "<frameset><frame>"), tree(prefix))
 
+    def test_end_tag_scope(self):
+        # A generic end tag cannot cross a button. A scoped block end can.
+        self.assertEqual(tree("<span><button>x</span>y"),
+                         SHELL + '\n|     <span>\n|       <button>\n|         "xy"')
+        self.assertEqual(tree("<div><button>x</div>y"),
+                         SHELL + '\n|     <div>\n|       <button>\n|         "x"\n|     "y"')
+
+    def test_implicit_item_closure(self):
+        self.assertEqual(tree("<dl><dt>A<dd>B<dt>C"), SHELL + '''
+|     <dl>
+|       <dt>
+|         "A"
+|       <dd>
+|         "B"
+|       <dt>
+|         "C"''')
+        self.assertEqual(tree("<ul><li><div><li>"), SHELL + "\n|     <ul>\n|       <li>\n|         <div>\n|       <li>")
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->
