@@ -129,8 +129,11 @@ Two observations at scale one are covered by regression tests.
   (256 − alpha)/256 with truncation. Check all 256 alpha bytes against
   each fixture backdrop.
 
-Next, expose native screenshots under explicit backend selection, add
-native semantic snapshots and compare shared workflows. Grow the rendering
+The [agent API](../tools/automation/README.md) exposes screenshots on
+both backends. Its native CLI transport starts one process per capture.
+Replace that transport with a bounded persistent native document session
+for semantic snapshots, stable scoped handles and input. Compare shared
+workflows and exercise revocation across navigations. Grow the rendering
 suite with stylesheet cascade, more box types, shaped text and WPT
 reference pairs. Measure stage time and peak storage independently.
 

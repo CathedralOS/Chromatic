@@ -13,7 +13,7 @@ function find(snapshot, role, name) {
 }
 
 test('backend selection is mandatory and never falls back', async () => {
-  for (const backend of [undefined, 'native', 'bogus']) {
+  for (const backend of [undefined, null, '', 'auto', 'bogus']) {
     await assert.rejects(withBrowser({backend}, () => assert.fail()), /explicitly/);
   }
 });
@@ -151,4 +151,21 @@ test('keyboard editing uses the focused handle, preserves ordering and releases 
     await page.close();
     await assert.rejects(page.press(box, 'Space'), /Closed document/);
   });
+});
+
+test('both backends support the same offline screenshot lifecycle', async () => {
+  for (const backend of ['native', 'chromium']) {
+    const page = await withBrowser({backend}, async browser => {
+      assert.equal(browser.backend, backend);
+      const page = await browser.open('<!doctype html><main style="height:25px;background-color:teal">');
+      const png = await page.screenshot();
+      assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+      assert.equal(png.readUInt32BE(16), 800);
+      assert.equal(png.readUInt32BE(20), 600);
+      await page.close();
+      await assert.rejects(page.screenshot(), /Closed document/);
+      return page;
+    });
+    await assert.rejects(page.screenshot(), /session ended/);
+  }
 });

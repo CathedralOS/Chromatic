@@ -2,10 +2,12 @@
 // a debugger connection or an interface for executing page-provided code.
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
+import {withNative} from './native.mjs';
 import {withChromium} from '../reference/session.mjs';
 
 export async function withBrowser({backend}, run) {
-  if (backend !== 'chromium') throw new Error('Select the chromium backend explicitly');
+  if (backend === 'native') return withNative(run);
+  if (backend !== 'chromium') throw new Error('Select native or chromium explicitly');
   return withChromium(async ({version, revision, createPage}) => {
     let active = true;
     const assertActive = () => {
