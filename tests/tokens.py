@@ -265,6 +265,17 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(tokenize(b"&#xFDD0;" + "\ufdd0".encode()),
                          ([["Character", "\ufdd0\ufdd0"]], ["noncharacter-character-reference", error]))
 
+    def test_reference_expansion_bytes(self):
+        literal = "&CounterClockwiseContourIntegral!"
+        source = literal + "&CounterClockwiseContourIntegral;&nparsl;&#x7f;&#128;&#2048;&#65536;&#X;"
+        value = literal + "∳⫽\u20e5\x7f€ࠀ𐀀&#X;"
+        errors = ["control-character-reference", "control-character-reference",
+                  "absence-of-digits-in-numeric-character-reference"]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                result = tokenize(f"{source}<a x='{source}'>".encode(), psi=psi)
+                self.assertEqual(result, ([["Character", value], ["StartTag", "a", {"x": value}]], errors * 2))
+
     def test_numeric_references(self):
         source = (b"&&#65;&#X1F30D;&#13;&#x0;&#xD800;&#xFDD0;&#1114112"
                   b"<p>&#x;&#;&#60;&#38;&#65")
