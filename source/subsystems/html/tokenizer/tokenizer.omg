@@ -1,7 +1,9 @@
+use source/subsystems/html/tokenizer/comment.omg;
 // WHATWG HTML tokenizer in the Data state. Input is newline-normalized UTF-8.
 // Events stream a provisional tag name to the consumer. Only EmitTag commits it.
 public data Mode [copy] {
     case Data;
+    case Comment;
     case TagOpen;
     case EndOpen;
     case TagName;
@@ -11,11 +13,13 @@ public data Mode [copy] {
 
 public data Tokenizer {
     mode: Mode;
+    comment: |comment|::State;
     end_tag: bool8;
 }
 
 public data Event [copy] {
     case Pending;
+    case Comment(change: |comment|::Change);
     case Character(byte: u8);
     case BeginTag(end_tag: bool8, first: u8);
     case NameByte(byte: u8);
@@ -52,6 +56,7 @@ public machine push(
     reaches none
 {
     transition state.mode {
+        Mode::Comment -> in_comment(state, byte),
         Mode::Data -> in_data(state, byte),
         Mode::TagOpen -> open_tag(state, byte, false),
         Mode::EndOpen -> open_tag(state, byte, true),
@@ -97,7 +102,18 @@ machine open_tag(
             state.mode = Mode::Data;
             Event::MissingEndName
         },
-        closing || byte == 33 || byte == 63 -> Event::Unsupported,
+        closing -> {
+            state.mode = Mode::Comment;
+            Event::Comment {
+                change: |comment|::bogus(@mutable state.comment, |comment|::Problem::InvalidEnd)
+            }
+        },
+        byte == 63 -> Event::Unsupported,
+        byte == 33 -> {
+            state.mode = Mode::Comment;
+            |comment|::reset(@mutable state.comment);
+            Event::Pending
+        },
         byte == SLASH -> {
             state.mode = Mode::EndOpen;
             Event::Pending
@@ -162,12 +178,45 @@ public machine finish(
 ) -> Event
     reaches none
 {
-    transition state.mode {
+    let event: Event = match state.mode {
+        Mode::Comment -> Event::Comment { change: |comment|::finish(@state.comment) },
         Mode::Data -> Event::Pending,
         Mode::TagOpen -> Event::EofBeforeName { end_tag: false },
         Mode::EndOpen -> Event::EofBeforeName { end_tag: true },
         Mode::TagName -> Event::EofInTag,
         Mode::BeforeAttribute -> Event::EofInTag,
         Mode::SelfClosing -> Event::EofInTag
+    };
+    event
+}
+
+machine in_comment(
+    state: @mutable Tokenizer,
+    byte: u8
+) -> Event
+    reaches none
+{
+    let change: |comment|::Change = |comment|::push(@mutable state.comment, byte);
+    match change.commit {
+        true -> {
+            state.mode = Mode::Data;
+        },
+        false -> {}
+    };
+    transition change.doctype {
+        true -> Event::Unsupported,
+        false -> Event::Comment { change: change }
+    }
+}
+
+public machine reconsume(
+    event: Event
+) -> bool8
+    reaches none
+{
+    transition event {
+        Event::InvalidOpen -> true,
+        Event::Comment { change } -> change.retry,
+        _ -> false
     }
 }
