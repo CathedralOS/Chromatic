@@ -68,6 +68,10 @@ class TagTests(unittest.TestCase):
                 self.assertEqual(actual, expected)
                 self.assertEqual(list(actual[0][2]), ["z", "id", "hidden"])
 
+    def test_image_token_keeps_its_name(self):
+        self.assertEqual(tags(b"<IMAGE alt=photo></image>"),
+                         [["StartTag", "image", {"alt": "photo"}], ["EndTag", "image"]])
+
     def test_only_committed_tags(self):
         self.assertEqual(tags(b"text<!-- <p> -->&#60;b>"), [])
         for tail in (b"<", b"</", b"</div", b"<a", b"<a x", b"<a x='pending", b"<a x=1 /"):
