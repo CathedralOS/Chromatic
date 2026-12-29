@@ -28,8 +28,7 @@ separately against WPT. Review each changed mismatch before updating the invento
 1. Complete scope rules and table insertion modes. Track open elements separately
    from parents for foster parenting and reparenting.
 2. Reconstruct active formatting elements and implement the adoption agency
-   algorithm. Support frameset replacement of an implicit body. Complete template and
-   foreign content handling, including
+   algorithm. Complete template and foreign content handling, including
    the tokenizer's CDATA permission.
 3. Preserve DOCTYPE identifiers and select quirks mode. Extend the pinned WPT
    selection to more documents and fragments with explicit scripting settings.

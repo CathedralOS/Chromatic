@@ -1,3 +1,4 @@
+use source/subsystems/dom/fields.omg;
 use source/subsystems/dom/tree.omg;
 use source/application/trace.omg;
 use {omega}/language/core/authority/process_authority.omg as process;
@@ -34,21 +35,6 @@ data Pair [copy] {
     start: u64;
     mid: u64;
     stop: u64;
-}
-
-machine separator(
-    bytes: @[u8],
-    cursor: u64
-) -> u64
-    requires cursor <= bytes.length
-    ensures cursor <= result, result <= bytes.length
-    terminates by bytes.length - cursor
-    reaches none
-{
-    transition {
-        cursor == bytes.length || bytes[cursor] == 0 -> cursor,
-        _ -> separator(bytes, cursor + 1)
-    }
 }
 
 // UTF-8 preserves scalar order, but in UTF-16 a surrogate pair precedes
@@ -93,13 +79,13 @@ machine choose(
     reaches none
 {
     let empty: Pair = Pair { start: 0, mid: 0, stop: 0 };
-    let mid: u64 = separator(attrs, cursor);
+    let mid: u64 = |fields|::separator(attrs, cursor);
     let chosen: Pair = match {
         cursor == attrs.length -> best,
         cursor == mid || mid == attrs.length -> empty,
         best.start > best.mid || best.mid > attrs.length -> empty,
         _ -> {
-            let stop: u64 = separator(attrs, mid + 1);
+            let stop: u64 = |fields|::separator(attrs, mid + 1);
             let key: @[u8] = @attrs[cursor..mid];
             match {
                 stop == attrs.length -> empty,
@@ -189,7 +175,7 @@ machine record(
                 |tree|::Kind::Element -> {
                     match {
                         name.length == 0 || node.name_end == node.stop || bytes[node.name_end] != 0 -> 70,
-                        separator(name, 0) != name.length -> 70,
+                        |fields|::separator(name, 0) != name.length -> 70,
                         line("<", name, ">\n") != 0 -> 74,
                         _ -> {
                             let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
@@ -214,7 +200,8 @@ data Position [copy] {
 machine advance(
     nodes: @[|tree|::Node],
     index: u64,
-    depth: u64
+    depth: u64,
+    root: u64
 ) -> Position
     terminates by depth
     reaches none
@@ -229,20 +216,22 @@ machine advance(
                 (node.next == 0) != (nodes[node.parent].last == index) -> failed,
                 node.next != 0 && nodes[node.next].parent != node.parent -> failed,
                 node.next != 0 -> Position { index: node.next, depth: depth, failed: false },
-                depth == 0 -> Position { index: 0, depth: 0, failed: node.parent != 0 },
-                _ -> advance(nodes, node.parent, depth - 1)
+                depth == 0 -> Position { index: 0, depth: 0, failed: node.parent != root },
+                _ -> advance(nodes, node.parent, depth - 1, root)
             }
         }
     };
     position
 }
 
-// Every reachable node consumes one step. This catches cycles and
-// disconnected nodes without recursion over the nesting structure.
+// Count the detached body's children without emitting them, then spend one
+// step on the detached root and continue at the document. Every allocated
+// node must occur exactly once across the two disjoint traversals.
 machine walk(
     nodes: @[|tree|::Node],
     bytes: @[u8],
     pos: Position,
+    root: u64,
     remaining: u64
 ) -> i32
     terminates by remaining
@@ -250,19 +239,26 @@ machine walk(
 {
     let status: i32 = match {
         pos.failed -> 70,
-        pos.index == 0 && remaining == 0 -> 0,
+        pos.index == 0 && root != 0 && remaining != 0 && nodes.length != 0 -> {
+            let start: Position = Position { index: nodes[0].first, depth: 0, failed: false };
+            walk(nodes, bytes, start, 0, remaining - 1)
+        },
+        pos.index == 0 && remaining == 0 && root == 0 -> 0,
         pos.index == 0 || pos.index >= nodes.length || remaining == 0 || pos.depth >= nodes.length -> 70,
         _ -> {
             let node: |tree|::Node = nodes[pos.index];
-            let code: i32 = record(node, bytes, pos.depth);
+            let code: i32 = match root == 0 {
+                true -> record(node, bytes, pos.depth),
+                false -> 0
+            };
             match {
                 code != 0 -> code,
                 (node.first == 0) != (node.last == 0) -> 70,
-                node.first == 0 -> walk(nodes, bytes, advance(nodes, pos.index, pos.depth), remaining - 1),
+                node.first == 0 -> walk(nodes, bytes, advance(nodes, pos.index, pos.depth, root), root, remaining - 1),
                 node.first >= nodes.length || nodes[node.first].parent != pos.index -> 70,
                 _ -> {
                     let next: Position = Position { index: node.first, depth: pos.depth + 1, failed: false };
-                    walk(nodes, bytes, next, remaining - 1)
+                    walk(nodes, bytes, next, root, remaining - 1)
                 }
             }
         }
@@ -272,19 +268,25 @@ machine walk(
 
 public machine document(
     nodes: @[|tree|::Node],
-    bytes: @[u8]
+    bytes: @[u8],
+    retired: u64
 ) -> i32
     reaches |process|::StandardOutput
 {
     let code: i32 = match {
-        nodes.length == 0 -> 70,
+        nodes.length == 0 || retired >= nodes.length -> 70,
         _ -> {
             let root: |tree|::Node = nodes[0];
             match {
                 !(root.kind in |tree|::Kind::Document) || root.parent != 0 || root.next != 0 -> 70,
                 (root.first == 0) != (root.last == 0) -> 70,
                 root.first >= nodes.length || nodes[root.first].parent != 0 -> 70,
-                _ -> walk(nodes, bytes, Position { index: root.first, depth: 0, failed: false }, nodes.length - 1)
+                retired != 0 && (!(nodes[retired].kind in |tree|::Kind::Element) || nodes[retired].parent != 0 || nodes[retired].next != 0 || root.last == retired) ->
+                    70,
+                (nodes[retired].first == 0) != (nodes[retired].last == 0) -> 70,
+                nodes[retired].first >= nodes.length -> 70,
+                nodes[retired].first != 0 && nodes[nodes[retired].first].parent != retired -> 70,
+                _ -> walk(nodes, bytes, Position { index: nodes[retired].first, depth: 0, failed: false }, retired, nodes.length - 1)
             }
         }
     };

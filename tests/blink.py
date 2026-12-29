@@ -151,6 +151,40 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_body_replacement(self):
+        prefixes = [
+            '<p><!--gone--><input type=HiDdEn>',
+            '<div><b> \n&amp;',
+            '<div><b> \n&#13;',
+            "<input id=x type='H&#73;DDEN' class=y>",
+            '<input type=hidden type=text>',
+            '<input type=text type=hidden>',
+            "<input type=' hidden'>",
+            '<input>',
+            '<p></body><!--between-->',
+            ' <p><script>content</script>',
+            '<p><style>z</style>',
+            '<p><title>Title</title>',
+            '<p><textarea></textarea>',
+            '<p><b></b>',
+            '<pre></pre>',
+            '<li>',
+            '<div><button>',
+            '<hr>',
+            '<br>',
+            '</br>',
+            '<p><table></table>',
+            '<select>',
+            '<body>',
+            'A',
+            '<img>',
+            '<div><span>&Tab;',
+        ]
+        inputs = [prefix + "<frameset><frame>" for prefix in prefixes]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",

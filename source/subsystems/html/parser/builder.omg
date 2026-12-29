@@ -30,6 +30,8 @@ public data State {
     text_parent: u64;
     skip_lf: bool8;
     doctype_seen: bool8;
+    frameset_blocked: bool8;
+    retired_body: u64;
 }
 
 machine html(
@@ -118,6 +120,22 @@ machine enter_body(
     ok
 }
 
+machine non_space(
+    bytes: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let found: bool8 = match {
+        cursor == bytes.length -> false,
+        |ascii|::space(bytes[cursor]) || bytes[cursor] == 13 -> non_space(bytes, cursor + 1),
+        _ -> true
+    };
+    found
+}
+
 public machine characters(
     state: @mutable State,
     store: @mutable |tree|::Store,
@@ -125,6 +143,7 @@ public machine characters(
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
+    state.frameset_blocked = state.frameset_blocked || (state.text_parent == 0 && non_space(data_bytes, 0));
     leading(state, store, data_bytes, 0)
 }
 
@@ -360,6 +379,12 @@ public machine tag(
         false -> false,
         true -> {
             let name: @[u8] = @fields[..name_length];
+            // An explicit body and selected body tokens rule out replacement.
+            // A stray </br> has the same effect as a start tag.
+            state.frameset_blocked = state.frameset_blocked || (closing && name == "br") || (!closing && |elements|::blocks_frameset(
+                name,
+                @fields[name_length + 1..]
+            ));
             match {
                 closing -> close_tag(state, store, name),
                 name == "html" -> state.html != 0 || html(state, store, fields),
@@ -369,14 +394,18 @@ public machine tag(
                 frames(state.phase) -> true,
                 name == "head" -> state.head != 0 || head(state, store, fields),
                 !ensure_head(state, store) -> false,
-                name == "frameset" && state.body == 0 -> {
+                name == "frameset" && state.frameset_blocked -> true,
+                name == "frameset" && state.body != 0 && !|tree|::detach(store, state.html, state.body) -> false,
+                name == "frameset" -> {
+                    state.retired_body = state.body;
+                    state.body = 0;
                     state.phase = Phase::InFrameset;
                     open_element(state, store, lexer, state.html, fields, name)
                 },
                 name == "body" -> state.body != 0 || body(state, store, fields),
                 state.body == 0 && |elements|::metadata(name) -> open_element(state, store, lexer, state.head, fields, name),
                 !enter_body(state, store) -> false,
-                name == "frameset" || name == "frame" -> true,
+                name == "frame" -> true,
                 |tables|::structural(name) -> {
                     state.current = |tables|::open(store, state.current, fields, name);
                     state.current != 0
