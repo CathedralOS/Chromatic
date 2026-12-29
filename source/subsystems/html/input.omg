@@ -48,20 +48,67 @@ machine scan(
     size
 }
 
-// Report controls once per input character, including C1 across a read
-// boundary. In decoded UTF-8, U+0080..U+009F encode as C2 80..9F.
-// NUL has state-specific handling and is deliberately excluded.
-public data Controls {
-    after_c2: bool8;
+// The input is already decoded UTF-8. Reassemble only for diagnostics,
+// once per scalar, before any tokenizer reconsumption of the current byte.
+public data Inspection {
+    remaining: u8;
+    scalar: u32;
 }
 
-public machine control(
-    state: @mutable Controls,
-    byte: u8
+public data Problem [copy] {
+    case None;
+    case Control;
+    case Noncharacter;
+}
+
+public machine noncharacter(
+    value: u32
 ) -> bool8
     reaches none
 {
-    let c1: bool8 = state.after_c2 && byte >= 128 && byte <= 159;
-    state.after_c2 = byte == 194;
-    c1 || byte == 127 || (byte >= 1 && byte <= 8) || byte == 11 || (byte >= 14 && byte <= 31)
+    (value >= 0xfdd0 && value <= 0xfdef) || (value & 0xffff) >= 0xfffe
+}
+
+public machine inspect(
+    state: @mutable Inspection,
+    byte: u8
+) -> Problem
+    reaches none
+{
+    let part: u32 = byte as u32;
+    match {
+        byte < 128 -> {
+            state.scalar = part;
+            state.remaining = 0;
+        },
+        byte < 192 && state.remaining > 0 -> {
+            // UTF-8 carries at most 21 bits, including this six-bit group.
+            state.scalar = ((state.scalar & 0x7fffu32) << 6u32) | (part & 63u32);
+            state.remaining = state.remaining - 1;
+        },
+        byte < 192 -> {
+            state.scalar = 0;
+        },
+        byte < 224 -> {
+            state.scalar = part & 31u32;
+            state.remaining = 1;
+        },
+        byte < 240 -> {
+            state.scalar = part & 15u32;
+            state.remaining = 2;
+        },
+        _ -> {
+            state.scalar = part & 7u32;
+            state.remaining = 3;
+        }
+    };
+    let value: u32 = state.scalar;
+    // NUL has state-specific handling. ASCII whitespace is exempt.
+    let problem: Problem = match {
+        state.remaining != 0 -> Problem::None,
+        (value >= 1 && value <= 8) || value == 11 || (value >= 14 && value <= 31) || (value >= 127 && value <= 159) -> Problem::Control,
+        noncharacter(value) -> Problem::Noncharacter,
+        _ -> Problem::None
+    };
+    problem
 }

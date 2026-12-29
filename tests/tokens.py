@@ -241,6 +241,25 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(tokenize(b"<\x08"), ([["Character", "<\x08"]],
                          [error, "invalid-first-character-of-tag-name"]))
 
+    def test_noncharacters(self):
+        points = [*range(0xFDD0, 0xFDF0)]
+        for plane in range(17):
+            points.extend([(plane << 16) + 0xFFFE, (plane << 16) + 0xFFFF])
+        neighbors = [0xFDCF, 0xFDF0, 0xFFFD, 0x1FFFD, 0x10FFFD, 0x1FDD0]
+        data = "".join(map(chr, points + neighbors))
+        error = "noncharacter-in-input-stream"
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(data.encode(), psi=psi),
+                                 ([["Character", data]], [error] * 66))
+        for char in ("\ufdd0", "\uffff", "\U0010fffe"):
+            for split in range(1, len(char.encode())):
+                data = "a" * (4096 - split) + char
+                with self.subTest(char=char, split=split):
+                    self.assertEqual(tokenize(data.encode()), ([["Character", data]], [error]))
+        self.assertEqual(tokenize(b"&#xFDD0;" + "\ufdd0".encode()),
+                         ([["Character", "\ufdd0\ufdd0"]], ["noncharacter-character-reference", error]))
+
     def test_numeric_references(self):
         source = (b"&&#65;&#X1F30D;&#13;&#x0;&#xD800;&#xFDD0;&#1114112"
                   b"<p>&#x;&#;&#60;&#38;&#65")

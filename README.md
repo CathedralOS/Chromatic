@@ -33,7 +33,7 @@ The CLI takes exactly one command. Exit 64 indicates invalid arguments. The `tok
 
 The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The system page allocator grows the name buffer on demand. Its capacity is reused across tags and released when the stream ends. Exit 71 indicates a name storage failure. The exact duplicate check scans previous names and may take quadratic time on tags with many distinct names. Address this before accepting untrusted input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
 
-The html5lib check verifies seven pinned files against their SHA-256 digests and caches them under `build/`. It compares tokens and ordered parse error codes, excluding source locations.
+The html5lib check verifies seven pinned files against their SHA-256 digests and caches them under `build/`. It compares tokens and ordered parse error codes, excluding source locations. Each row counts fixtures once. Only the Data initial state is exercised, including for fixtures that also specify other states.
 
 | Selection | Required passes | Unsupported input | Other initial state |
 |---|---:|---:|---:|
@@ -41,7 +41,9 @@ The html5lib check verifies seven pinned files against their SHA-256 digests and
 | numericEntities.test | 336 | 0 | 0 |
 | namedEntities.test | 4,210 | 0 | 0 |
 | entities.test | 80 | 0 | 0 |
-| test2–4, Data-state inputs starting with DOCTYPE | 849 | 0 | 0 |
+| test2.test | 46 | 0 | 0 |
+| test3.test | 1,557 | 0 | 49 |
+| test4.test | 85 | 0 | 0 |
 
 The [named reference generator](tools/entities/README.md) produces the checked-in Omega data from a pinned WHATWG snapshot. Keep the [upstream notice](tools/entities/NOTICE.txt) with binary distributions. Building the engine does not require Python or network access to WHATWG.
 
