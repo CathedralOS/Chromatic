@@ -95,10 +95,15 @@ whose parent has a later allocation index. A separate row per node stores
 its computed colors and next node in document order. [Comparisons with
 Blink](../tests/style_blink.py) cover 17 controlled light-theme documents.
 
-1. Add block dimensions to the inline declarations and computed rows.
-   Start with CSS pixels, auto widths and explicit heights.
-2. Compare block geometry at a fixed viewport before testing pixels.
-3. Paint solid backgrounds to a CPU surface and encode a PNG. Measure
+The computed rows now distinguish auto sizes from fixed width and height.
+A probe of pinned Blink at device scale one returned 19/64px for 0.3px,
+127/64px for 1.999px and 33,554,428px for 10,000,000,000px. The initial
+Omega sizing path uses exact decimal truncation at 1/64px boundaries and
+the observed upper bound. Chromium floating-point rounding can differ for
+values close to a boundary.
+
+1. Compare block geometry at a fixed viewport before testing pixels.
+2. Paint solid backgrounds to a CPU surface and encode a PNG. Measure
    each stage separately and retain the native rendering data independently
    of diagnostic output.
 

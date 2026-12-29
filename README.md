@@ -115,10 +115,19 @@ python3 tests/colors.py
 The [runner](tests/colors.py) reads 655 data rows from four pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local color checks and 25 declaration checks.
+as the fixtures. Each executable also runs 37 local color checks, 25 declaration
+checks and 17 sizing checks.
 The declaration tests exercise inline `color` and `background-color` values,
 source order, `!important`, inheritance and recovery after invalid syntax.
 A flag reports rejected declarations. Recovery stops beyond 64 nested blocks.
+### Inline dimensions
+
+Computed rows retain `width` and `height` as `auto` or a nonnegative length
+in units of 1/64 CSS pixel. Supported inputs include decimal `px`, unitless
+zero, `inherit`, `initial` and `unset`. Nonzero negative sizes, percentages,
+exponents and other units are rejected. Values above 33,554,428px saturate.
+The `style` command still prints only colors and declaration status.
+
 ### Inline document colors
 
 ```sh
