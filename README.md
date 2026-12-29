@@ -99,6 +99,26 @@ The five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat
 
 This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Qualified attribute namespaces and template contents remain incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
 
+## CSS color values
+
+The first CSS module parses single values independently of the DOM. It accepts
+the 148 named colors, 3, 4, 6 and 8 digit hex colors, `transparent`,
+`currentColor`, `inherit`, `initial` and `unset`. Keywords use ASCII case
+folding. Comments and whitespace can surround a token. Functions, escapes,
+system colors and the rest of CSS syntax remain open.
+
+```sh
+omega build --build-dir build/colors color_tests.omg </dev/null
+python3 tests/colors.py
+```
+
+The [runner](tests/colors.py) reads 655 data rows from four pinned CSS Color
+WPT files without executing their scripts. It checks validity and sRGB bytes
+on native and Psi. The computed-value examples use the same red parent color
+as the fixtures. Each executable also runs 37 local checks, including alpha,
+inheritance and invalid input. These tests cover the value module alone.
+DOM style computation, CSSOM serialization and painting remain pending.
+
 ## Headless reference
 
 Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted static fixture. This Node 24 tool is separate from the native engine. The comparison suite requires the exact Chromium version and CDP revision recorded in the inventory.

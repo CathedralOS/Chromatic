@@ -9,31 +9,14 @@ import json
 from pathlib import Path
 import re
 from subprocess import PIPE, run, SubprocessError
-from urllib.request import urlopen
 
-ROOT = Path(__file__).resolve().parents[1]
-INVENTORY = json.loads((ROOT / "docs/inventory.json").read_bytes())
-UPSTREAM = INVENTORY["upstream"]
+from wpt import ROOT, INVENTORY, UPSTREAM, data_file
+
 CONTEXTS = UPSTREAM["wpt"]["tree"]["fragment_contexts"]
 
 
 def fixtures(suite):
-    pin = UPSTREAM["wpt"]
-    path = suite["path"]
-    cache = ROOT / "build" / f"wpt-{pin['commit']}-{Path(path).name}"
-    if cache.exists():
-        data = cache.read_bytes()
-    else:
-        url = f"https://raw.githubusercontent.com/web-platform-tests/wpt/{pin['commit']}/{path}"
-        with urlopen(url, timeout=30) as response:
-            data = response.read()
-    if sha256(data).hexdigest() != suite["sha256"]:
-        raise ValueError(f"WPT checksum mismatch, inspect {cache}")
-    if not cache.exists():
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_bytes(data)
-
-    return documents(data, suite)
+    return documents(data_file(suite), suite)
 
 
 def documents(data, suite):
