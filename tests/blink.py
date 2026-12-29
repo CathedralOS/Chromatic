@@ -38,6 +38,18 @@ class BlinkComparison(unittest.TestCase):
                 self.assertEqual(token, ["Comment", expected])
 
 
+    def test_doctype(self):
+        source = """<!DocType HtMl PuBLiC 'Case & 雪' "a\r\nb">""".encode()
+        reference = self.capture(source)
+        actual, errors = tokenize(source)
+        self.assertFalse(errors)
+        self.assertEqual(len(actual), 1)
+        kind, name, public, system, correct = actual[0]
+        self.assertEqual((kind, correct), ("DOCTYPE", True))
+        self.assertEqual(reference["doctype"], {
+            "name": name, "publicId": public, "systemId": system,
+        })
+
     def test_instructions(self):
         source = "<?pi><?Pi foo??><?_9-Z\r\n\t雪?&<z?><?xml?><?XML-stylesheet?><?x:y><?1?><?unfinished".encode()
         reference = self.capture(source)

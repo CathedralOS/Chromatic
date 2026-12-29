@@ -150,8 +150,99 @@ class TokenTests(unittest.TestCase):
                     self.assertEqual(tokenize((prefix + markup).encode()),
                                      ([["Character", prefix], token], errors))
 
+    def test_doctypes(self):
+        source = (
+            "a<!dOcTyPe\tHtmL PuBLiC 'A&雪' \"x\r\ny\" >"
+            "<!DOCTYPE h SyStEm ''><!DOCTYPE h PUBLIC \"\">"
+            "<!DOCTYPE \0A\0 PUBLIC \"\0\" '\0'><!DOCTYPE>b"
+        )
+        tokens = [
+            ["Character", "a"],
+            ["DOCTYPE", "html", "A&雪", "x\ny", True],
+            ["DOCTYPE", "h", None, "", True],
+            ["DOCTYPE", "h", "", None, True],
+            ["DOCTYPE", "�a�", "�", "�", True],
+            ["DOCTYPE", None, None, None, False],
+            ["Character", "b"],
+        ]
+        errors = ["unexpected-null-character"] * 4 + ["missing-doctype-name"]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(source.encode(), psi=psi), (tokens, errors))
+
+    def test_doctype_recovery(self):
+        for tail, public, system, correct, error in [
+            ("H>", None, None, True, "missing-whitespace-before-doctype-name"),
+            (" h PUBLI>", None, None, False, "invalid-character-sequence-after-doctype-name"),
+            (" h PUBLIC'p'>", "p", None, True, "missing-whitespace-after-doctype-public-keyword"),
+            (" h PUBLIC>", None, None, False, "missing-doctype-public-identifier"),
+            (" h PUBLIC >", None, None, False, "missing-doctype-public-identifier"),
+            (" h PUBLIC x>", None, None, False, "missing-quote-before-doctype-public-identifier"),
+            (" h PUBLIC 'p>", "p", None, False, "abrupt-doctype-public-identifier"),
+            (" h PUBLIC 'p'\"s\">", "p", "s", True,
+             "missing-whitespace-between-doctype-public-and-system-identifiers"),
+            (" h PUBLIC 'p' x>", "p", None, False, "missing-quote-before-doctype-system-identifier"),
+            (" h SYSTEM\"s\">", None, "s", True, "missing-whitespace-after-doctype-system-keyword"),
+            (" h SYSTEM>", None, None, False, "missing-doctype-system-identifier"),
+            (" h SYSTEM >", None, None, False, "missing-doctype-system-identifier"),
+            (" h SYSTEM x>", None, None, False, "missing-quote-before-doctype-system-identifier"),
+            (" h SYSTEM \"s>", None, "s", False, "abrupt-doctype-system-identifier"),
+            (" h SYSTEM 's' x>", None, "s", True, "unexpected-character-after-doctype-system-identifier"),
+        ]:
+            with self.subTest(tail=tail):
+                self.assertEqual(tokenize(("<!DOCTYPE" + tail).encode()),
+                                 ([["DOCTYPE", "h", public, system, correct]], [error]))
+
+    def test_doctype_eof(self):
+        for tail, name, public, system in [
+            ("", None, None, None), (" \f", None, None, None),
+            (" H", "h", None, None), (" H ", "h", None, None),
+            (" H PUBLIC", "h", None, None), (" H PUBLIC ", "h", None, None),
+            (" H PUBLIC 'p", "h", "p", None), (' H PUBLIC "p', "h", "p", None),
+            (" H PUBLIC 'p'", "h", "p", None), (" H PUBLIC 'p' ", "h", "p", None),
+            (" H SYSTEM", "h", None, None), (" H SYSTEM ", "h", None, None),
+            (" H SYSTEM 's", "h", None, "s"), (' H SYSTEM "s', "h", None, "s"),
+            (" H SYSTEM 's'", "h", None, "s"),
+        ]:
+            with self.subTest(tail=tail):
+                self.assertEqual(tokenize(("<!DOCTYPE" + tail).encode()),
+                                 ([["DOCTYPE", name, public, system, False]], ["eof-in-doctype"]))
+
+    def test_bogus_doctype_eof(self):
+        # Bogus DOCTYPE preserves force-quirks and emits no additional EOF error.
+        self.assertEqual(tokenize(b"<!DOCTYPE h SYSTE"),
+                         ([["DOCTYPE", "h", None, None, False]],
+                          ["invalid-character-sequence-after-doctype-name"]))
+        self.assertEqual(tokenize(b"<!DOCTYPE h SYSTEM 's'\0junk"),
+                         ([["DOCTYPE", "h", None, "s", True]],
+                          ["unexpected-character-after-doctype-system-identifier",
+                           "unexpected-null-character"]))
+
+    def test_doctype_chunk_boundaries(self):
+        for markup, public in [
+            ("<!DOCTYPE H PUBLIC 'p' 's'>", "p"),
+            ("<!DOCTYPE H SYSTEM \"s\">", None),
+        ]:
+            for split in range(1, len(markup)):
+                prefix = "a" * (4096 - split)
+                with self.subTest(markup=markup, split=split):
+                    self.assertEqual(tokenize((prefix + markup).encode()),
+                                     ([["Character", prefix], ["DOCTYPE", "h", public, "s", True]], []))
+
+    def test_control_diagnostics(self):
+        controls = [chr(n) for n in range(1, 32) if n not in (9, 10, 12, 13)]
+        controls.extend(chr(n) for n in range(127, 160))
+        # The first C1 character spans a read. A different lead byte before
+        # the same continuation must not report a control.
+        data = "a" * 4095 + "\x80À" + "".join(controls)
+        error = "control-character-in-input-stream"
+        self.assertEqual(tokenize(data.encode()),
+                         ([["Character", data]], [error] * (len(controls) + 1)))
+        self.assertEqual(tokenize(b"<\x08"), ([["Character", "<\x08"]],
+                         [error, "invalid-first-character-of-tag-name"]))
+
     def test_unsupported(self):
-        for data in (b"<h a>", b"&amp;", b"<!DOCTYPE html>", b"<!dOcTyPe h>", b"<a/b>"):
+        for data in (b"<h a>", b"&amp;", b"<a/b>"):
             with self.subTest(data=data):
                 tokenize(data, status=65)
 

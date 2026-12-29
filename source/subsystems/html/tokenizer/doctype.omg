@@ -1,0 +1,344 @@
+use source/subsystems/html/tokenizer/ascii.omg;
+
+// WHATWG HTML 13.2.5.53–68. Stream identifier contents as they arrive.
+// Opening quotes distinguish empty identifiers from absent identifiers.
+public data Phase [copy] {
+    case Initial;
+    case BeforeName;
+    case Name;
+    case AfterName;
+    case Keyword;
+    case AfterKeyword;
+    case BeforeId;
+    case InId;
+    case AfterPublic;
+    case Between;
+    case AfterSystem;
+    case Bogus;
+}
+
+public data State
+    requires matched <= 5
+{
+    phase: Phase;
+    is_public: bool8;
+    matched: u64;
+    quote: u8;
+    force_quirks: bool8;
+}
+
+public data Problem [copy] {
+    case None;
+    case UnexpectedNull;
+    case Eof;
+    case MissingSpaceBeforeName;
+    case MissingName;
+    case InvalidSequence;
+    case MissingSpaceAfterPublic;
+    case MissingPublic;
+    case MissingPublicQuote;
+    case AbruptPublic;
+    case MissingSpaceBetween;
+    case MissingSpaceAfterSystem;
+    case MissingSystem;
+    case MissingSystemQuote;
+    case AbruptSystem;
+    case AfterSystem;
+}
+
+public data Action [copy] {
+    case Pending;
+    case Begin;
+    case NameByte(byte: u8);
+    case NullInName;
+    case BeginIdentifier(is_public: bool8);
+    case IdentifierByte(byte: u8);
+    case NullInIdentifier;
+    case Commit(force_quirks: bool8);
+    case Reconsume;
+}
+
+public data Step [copy] {
+    problem: Problem;
+    action: Action;
+}
+
+const GT: u8 = 62;
+
+public machine begin(
+    state: @mutable State
+) -> Step
+    reaches none
+{
+    state.phase = Phase::Initial;
+    state.force_quirks = false;
+    Step { problem: Problem::None, action: Action::Begin }
+}
+
+machine commit(
+    problem: Problem,
+    quirks: bool8
+) -> Step
+    reaches none
+{
+    Step {
+        problem: problem,
+        action: Action::Commit { force_quirks: quirks }
+    }
+}
+
+machine recover(
+    state: @mutable State,
+    problem: Problem
+) -> Step
+    reaches none
+{
+    state.phase = Phase::Bogus;
+    // Unexpected trailing content after a system identifier is exceptional.
+    state.force_quirks = !(problem in Problem::AfterSystem);
+    Step { problem: problem, action: Action::Reconsume }
+}
+
+machine name(
+    state: @mutable State,
+    byte: u8
+) -> Step
+    reaches none
+{
+    let started: bool8 = state.phase in Phase::Name;
+    mutable step: Step;
+    match {
+        |ascii|::space(byte) -> {
+            state.phase = match started {
+                true -> Phase::AfterName,
+                false -> Phase::BeforeName
+            };
+        },
+        byte == GT && started -> {
+            step = commit(Problem::None, false);
+        },
+        byte == GT -> {
+            step = commit(Problem::MissingName, true);
+        },
+        state.phase in Phase::Initial -> {
+            state.phase = Phase::BeforeName;
+            step.problem = Problem::MissingSpaceBeforeName;
+            step.action = Action::Reconsume;
+        },
+        _ -> {
+            state.phase = Phase::Name;
+            match byte == 0 {
+                true -> {
+                    step.problem = Problem::UnexpectedNull;
+                    step.action = Action::NullInName;
+                },
+                false -> {
+                    step.action = Action::NameByte { byte: |ascii|::lower(byte) };
+                }
+            }
+        }
+    };
+    step
+}
+
+// Neither keyword contains a delimiter. On mismatch, only the mismatching
+// byte needs to be reconsumed in Bogus. The prefix is discarded.
+machine keyword(
+    state: @mutable State,
+    byte: u8
+) -> Step
+    reaches none
+{
+    let public_word: [u8; 6] = "public";
+    let system_word: [u8; 6] = "system";
+    let folded: u8 = |ascii|::lower(byte);
+    let first: bool8 = state.phase in Phase::AfterName;
+    mutable step: Step;
+    match {
+        first && |ascii|::space(byte) -> {},
+        first && byte == GT -> {
+            step = commit(Problem::None, false);
+        },
+        first && (folded == public_word[0] || folded == system_word[0]) -> {
+            state.is_public = folded == public_word[0];
+            state.phase = Phase::Keyword;
+            state.matched = 1;
+        },
+        first -> {
+            step = recover(state, Problem::InvalidSequence);
+        },
+        _ -> {
+            let i: u64 = state.matched;
+            let expected: u8 = match state.is_public {
+                true -> public_word[i],
+                false -> system_word[i]
+            };
+            match {
+                expected != folded -> {
+                    step = recover(state, Problem::InvalidSequence);
+                },
+                i == 5 -> {
+                    state.phase = Phase::AfterKeyword;
+                },
+                _ -> {
+                    state.matched = i + 1;
+                }
+            }
+        }
+    };
+    step
+}
+
+machine before_id(
+    state: @mutable State,
+    byte: u8
+) -> Step
+    reaches none
+{
+    let optional: bool8 = (state.phase in Phase::AfterPublic) || (state.phase in Phase::Between);
+    let is_public: bool8 = !optional && state.is_public;
+    mutable step: Step;
+    match {
+        |ascii|::space(byte) -> {
+            state.phase = match optional {
+                true -> Phase::Between,
+                false -> Phase::BeforeId
+            };
+        },
+        byte == GT && optional -> {
+            step = commit(Problem::None, false);
+        },
+        byte == GT && is_public -> {
+            step = commit(Problem::MissingPublic, true);
+        },
+        byte == GT -> {
+            step = commit(Problem::MissingSystem, true);
+        },
+        byte == 34 || byte == 39 -> {
+            step.problem = match {
+                state.phase in Phase::AfterPublic -> Problem::MissingSpaceBetween,
+                !(state.phase in Phase::AfterKeyword) -> Problem::None,
+                is_public -> Problem::MissingSpaceAfterPublic,
+                _ -> Problem::MissingSpaceAfterSystem
+            };
+            state.phase = Phase::InId;
+            state.is_public = is_public;
+            state.quote = byte;
+            step.action = Action::BeginIdentifier { is_public: is_public };
+        },
+        is_public -> {
+            step = recover(state, Problem::MissingPublicQuote);
+        },
+        _ -> {
+            step = recover(state, Problem::MissingSystemQuote);
+        }
+    };
+    step
+}
+
+machine identifier(
+    state: @mutable State,
+    byte: u8
+) -> Step
+    reaches none
+{
+    mutable step: Step;
+    match {
+        byte == state.quote -> {
+            state.phase = match state.is_public {
+                true -> Phase::AfterPublic,
+                false -> Phase::AfterSystem
+            };
+        },
+        byte == GT && state.is_public -> {
+            step = commit(Problem::AbruptPublic, true);
+        },
+        byte == GT -> {
+            step = commit(Problem::AbruptSystem, true);
+        },
+        byte == 0 -> {
+            step.problem = Problem::UnexpectedNull;
+            step.action = Action::NullInIdentifier;
+        },
+        _ -> {
+            step.action = Action::IdentifierByte { byte: byte };
+        }
+    };
+    step
+}
+
+public machine push(
+    state: @mutable State,
+    byte: u8
+) -> Step
+    reaches none
+{
+    mutable step: Step;
+    match state.phase {
+        Phase::Initial -> {
+            step = name(state, byte);
+        },
+        Phase::BeforeName -> {
+            step = name(state, byte);
+        },
+        Phase::Name -> {
+            step = name(state, byte);
+        },
+        Phase::AfterName -> {
+            step = keyword(state, byte);
+        },
+        Phase::Keyword -> {
+            step = keyword(state, byte);
+        },
+        Phase::AfterKeyword -> {
+            step = before_id(state, byte);
+        },
+        Phase::BeforeId -> {
+            step = before_id(state, byte);
+        },
+        Phase::AfterPublic -> {
+            step = before_id(state, byte);
+        },
+        Phase::Between -> {
+            step = before_id(state, byte);
+        },
+        Phase::InId -> {
+            step = identifier(state, byte);
+        },
+        Phase::AfterSystem -> {
+            match {
+                |ascii|::space(byte) -> {},
+                byte == GT -> {
+                    step = commit(Problem::None, false);
+                },
+                _ -> {
+                    step = recover(state, Problem::AfterSystem);
+                }
+            }
+        },
+        Phase::Bogus -> {
+            match {
+                byte == GT -> {
+                    step = commit(Problem::None, state.force_quirks);
+                },
+                byte == 0 -> {
+                    step.problem = Problem::UnexpectedNull;
+                },
+                _ -> {}
+            }
+        }
+    };
+    step
+}
+
+public machine finish(
+    state: @State
+) -> Step
+    reaches none
+{
+    transition state.phase {
+        Phase::Bogus -> commit(Problem::None, state.force_quirks),
+        Phase::Keyword -> commit(Problem::InvalidSequence, true),
+        _ -> commit(Problem::Eof, true)
+    }
+}

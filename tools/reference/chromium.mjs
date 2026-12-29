@@ -84,8 +84,10 @@ async function capture(send) {
         if (node.nodeType === Node.COMMENT_NODE) comments.push(node.data);
         else instructions.push({target: node.target, data: node.data});
       }
+      const type = document.doctype;
+      const doctype = type && {name: type.name, publicId: type.publicId, systemId: type.systemId};
       return {title: document.title, bodyText: document.body?.textContent ?? null,
-              comments, instructions};
+              comments, instructions, doctype};
     })()`,
     returnByValue: true,
   });
