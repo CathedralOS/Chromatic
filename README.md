@@ -64,12 +64,26 @@ After building, try a trusted UTF-8 document and run the regression checks.
 ```sh
 printf '<title>A &amp; B</title><p>One<p>Two' | build/chromatic tree
 python3 tests/dom.py -v
+python3 tests/tree_runner.py -v
 python3 tests/trees.py --backend native --check-baseline
 ```
 
 The Omega parser consumes tokenizer events directly, inserts implied html, head and body elements, selects text states and coalesces text across reads. It runs offline with scripting disabled. In HTML, a start tag spelled `image` produces a void `img` element. The tokenizer and `tags` command retain the original tag name. The diagnostic prints a WPT-style tree with a final LF. Attributes retain input order in storage and sort by name in the dump. Discard output on any nonzero exit.
 
-Run `python3 tests/trees.py --backend native` for strict conformance. The native result is 84 passes and 28 mismatches across 112 documents in WPT’s `tests1.dat`. The optional regression check reports every mismatch and requires the recorded case numbers and digest of the actual failing trees. Even an improvement requires review and a baseline update.
+Run `python3 tests/trees.py --backend native` for strict conformance. Any mismatch or unrun fixture returns a nonzero status. Use `--suite ruby.dat` to select one file. The optional `--check-baseline` regression check reports every mismatch and requires the exact per-file counts, failure indices and digest of failing trees in the [inventory](docs/inventory.json). A crash or timeout always fails this check. Review each changed tree before updating a baseline.
+
+| Pinned WPT file | Total | Native passes | Native failures | Chromium passes | Unrun on each |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tests1.dat | 112 | 84 | 28 | 112 | 0 |
+| adoption01.dat | 18 | 1 | 16 | 17 | 1 |
+| adoption02.dat | 4 | 0 | 4 | 4 | 0 |
+| tables01.dat | 19 | 11 | 8 | 19 | 0 |
+| ruby.dat | 21 | 21 | 0 | 21 | 0 |
+| inbody01.dat | 4 | 4 | 0 | 4 | 0 |
+| blocks.dat | 48 | 48 | 0 | 48 | 0 |
+| **Total** | **226** | **169** | **56** | **225** | **1** |
+
+Both backends run whole documents with scripting disabled. Case 18 of `adoption01.dat` requires fragment parsing in a div context. Both runners count it as unrun. The comparison checks tree structure and content. Parse error positions and counts remain untested.
 
 This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. Foster parenting of misplaced table content, misnested formatting, foreign content and templates are incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
 
@@ -81,10 +95,8 @@ Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted st
 printf '<title>Example</title><button>Next</button>' | node tools/reference/chromium.mjs
 node --test tools/reference/*.test.mjs tests/reference.mjs
 python3 tests/blink.py -v
-python3 tests/trees.py --backend chromium
+python3 tests/trees.py --backend chromium --check-baseline
 ```
-
-The WPT tree comparison checks all 112 documents in the pinned `tests1.dat` file against Chromium with scripting disabled.
 
 The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. The markup checks compare ordered attributes, DOCTYPE fields, processing instructions and 1,029 comment tokens against Blink DOM data in static fixtures. A browser upgrade fails the pin check until the reference is reviewed.
 

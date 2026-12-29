@@ -35,9 +35,9 @@ private and never forward page content as commands.
 
 ## WPT document trees
 
-Run `python3 tests/trees.py --backend chromium` to compare the pinned
-`html/syntax/parsing/resources/tests1.dat` documents with Blink. The runner
-fetches that file from WPT once, verifies its digest on each run and checks
+Run `python3 tests/trees.py --backend chromium --check-baseline` to compare
+seven pinned WPT files with Blink. Use `--suite tests1.dat` to select a file.
+The runner fetches each file once, verifies its digest on each run and checks
 the browser revision and version against the [inventory](../../docs/inventory.json).
 
 The [tree adapter](trees.mjs) reads a JSON array of trusted HTML strings.
@@ -46,3 +46,5 @@ dumps in input order using the WPT tree construction format, including
 implied elements, UTF-16 attribute sorting and literal newlines in text.
 The comparison covers whole documents with scripting disabled. It does
 not compare parse error counts, run script-enabled cases or parse fragments.
+The single fragment in `adoption01.dat` is reported as unrun. Strict mode
+without `--check-baseline` exits nonzero on any unrun case or mismatch.
