@@ -1,3 +1,4 @@
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
 use source/subsystems/html/parser/storage.omg;
 use source/subsystems/html/parser/open_elements.omg as open;
 use source/subsystems/dom/tree.omg;
@@ -141,6 +142,31 @@ machine non_space(
     found
 }
 
+// All-whitespace runs stay in the table. A single non-space character
+// moves the whole run, including earlier whitespace, before the table.
+// Input chunks and provisional markup are not token boundaries.
+public machine flush_table_text(
+    store: @mutable |storage|::Storage
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match store.pending.length == 0 {
+        true -> true,
+        false -> {
+            let before: u64 = |tables|::nearest(store);
+            let current: u64 = |open|::current(@store.stack);
+            let bytes: @[u8] = |buffer|::as_slice::<u8>(@store.pending);
+            match {
+                !non_space(bytes, 0) -> |tree|::characters(@mutable store.tree, current, bytes),
+                before == 0 -> false,
+                _ -> |tree|::characters_before(@mutable store.tree, before, bytes)
+            }
+        }
+    };
+    |buffer|::clear::<u8>(@mutable store.pending);
+    ok
+}
+
 public machine characters(
     state: @mutable State,
     store: @mutable |storage|::Storage,
@@ -172,7 +198,22 @@ machine leading(
             state.skip_lf = false;
             match {
                 skip -> leading(state, store, payload, cursor + 1),
-                state.in_text || (state.phase in Phase::InBody) -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
+                state.in_text -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
+                (state.phase in Phase::InBody) && |tables|::accepts_pending(store) ->
+                    |buffer|::extend_bytes_in_place(@mutable store.pending, @payload[cursor..]),
+                (state.phase in Phase::InBody) && |tree|::named(@store.tree, |open|::current(@store.stack), "colgroup") -> {
+                    match {
+                        |ascii|::space(byte) || byte == 13 -> {
+                            match |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..cursor + 1]) {
+                                true -> leading(state, store, payload, cursor + 1),
+                                false -> false
+                            }
+                        },
+                        !|tables|::close(store, "colgroup") -> false,
+                        _ -> |buffer|::extend_bytes_in_place(@mutable store.pending, @payload[cursor..])
+                    }
+                },
+                (state.phase in Phase::InBody) -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
                 |ascii|::space(byte) || byte == 13 -> {
                     match {
                         (state.phase in Phase::BeforeHtml) || (state.phase in Phase::BeforeHead) -> leading(state, store, payload, cursor + 1),
@@ -206,6 +247,7 @@ public machine miscellaneous(
         _ -> |open|::current(@store.stack)
     };
     let ok: bool8 = match {
+        !flush_table_text(store) -> false,
         (kind in |tree|::Kind::Doctype) && (state.doctype_seen || state.html != 0) -> true,
         _ -> {
             state.doctype_seen = state.doctype_seen || (kind in |tree|::Kind::Doctype);
@@ -295,9 +337,9 @@ machine close_tag(
             state.phase = Phase::AfterBody;
             true
         },
-        name == "br" -> |tree|::append(@mutable store.tree, |open|::current(@store.stack), |tree|::Kind::Element, "br\x00", 2) != 0,
+        name == "br" -> insert_element(store, |open|::current(@store.stack), "br\x00", name) != 0,
         name == "p" && |elements|::find(store, |open|::depth(@store.stack), name) == 0 ->
-            |tree|::append(@mutable store.tree, |open|::current(@store.stack), |tree|::Kind::Element, "p\x00", 1) != 0,
+            insert_element(store, |open|::current(@store.stack), "p\x00", name) != 0,
         _ -> {
             let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), name);
             |open|::keep(@mutable store.stack, depth)
@@ -334,6 +376,43 @@ machine prepare_body(
     |open|::keep(@mutable store.stack, keep)
 }
 
+// In table modes, ordinary body elements go before the nearest table
+// only while the adjusted insertion target is itself a table, group or
+// row. Descendants of a fostered element go inside it as usual.
+machine insert_element(
+    store: @mutable |storage|::Storage,
+    container: u64,
+    fields: @[u8],
+    name: @[u8]
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    let before: u64 = match {
+        !|tables|::accepts_pending(store) -> 0,
+        name == "style" || name == "script" || name == "template" -> 0,
+        name == "input" && name.length < fields.length && |elements|::hidden_input(@fields[name.length + 1..]) -> 0,
+        _ -> |tables|::nearest(store)
+    };
+    let id: u64 = match before != 0 {
+        true -> |tree|::append_before(@mutable store.tree, before, |tree|::Kind::Element, fields, name.length),
+        false -> |tree|::append(@mutable store.tree, container, |tree|::Kind::Element, fields, name.length)
+    };
+    id
+}
+
+machine image(
+    store: @mutable |storage|::Storage,
+    attrs: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let before: u64 = match |tables|::accepts_pending(store) {
+        true -> |tables|::nearest(store),
+        false -> 0
+    };
+    |tree|::element(@mutable store.tree, |open|::current(@store.stack), before, "img", attrs) != 0
+}
+
 machine open_element(
     state: @mutable State,
     store: @mutable |storage|::Storage,
@@ -344,7 +423,7 @@ machine open_element(
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    let index: u64 = |tree|::append(@mutable store.tree, container, |tree|::Kind::Element, fields, name.length);
+    let index: u64 = insert_element(store, container, fields, name);
     let ok: bool8 = match {
         index == 0 -> false,
         |elements|::empty(name) -> true,
@@ -383,7 +462,6 @@ machine start_form(
 {
     let table: bool8 = |tables|::in_table(store);
     let ok: bool8 = match {
-        |tree|::named(@store.tree, |open|::current(@store.stack), "colgroup") && !|tables|::close(store, "colgroup") -> false,
         state.form != 0 -> true,
         !table && !prepare_body(state, store, "form") -> false,
         _ -> {
@@ -421,6 +499,9 @@ public machine tag(
                 @fields[name_length + 1..]
             ));
             match {
+                !flush_table_text(store) -> false,
+                name != "col" && name != "colgroup" && name != "template" && (closing || name != "html") && |tree|::named(@store.tree, |open|::current(@store.stack), "colgroup") && !|tables|::close(store, "colgroup") ->
+                    false,
                 closing -> close_tag(state, store, name),
                 name == "html" -> state.html != 0 || html(state, store, fields),
                 state.html == 0 && !html(state, store, "html\x00") -> false,
@@ -448,7 +529,7 @@ public machine tag(
                 // Keep the token spelling in foreign subtrees until namespace
                 // and integration point handling is available.
                 name == "image" && |elements|::find(store, |open|::depth(@store.stack), "svg") == 0 && |elements|::find(store, |open|::depth(@store.stack), "math") == 0 ->
-                    |tree|::element(@mutable store.tree, |open|::current(@store.stack), "img", @fields[name_length + 1..]) != 0,
+                    image(store, @fields[name_length + 1..]),
                 name == "select" && |elements|::find(store, |open|::depth(@store.stack), "select") != 0 -> {
                     let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), "select");
                     |open|::keep(@mutable store.stack, depth)

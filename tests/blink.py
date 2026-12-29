@@ -271,6 +271,38 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_table_foster_parenting(self):
+        inputs = [
+            '<table> a&amp;b <tr> z<td>cell</td>tail</table>after',
+            '<table> <tr> \n<td>x</td></tr> \t</table>',
+            'before<table> \nX<tr><td>1</td></tr>Y</table>after',
+            '<table>A<!--inside--> B</table>',
+            '<table> \n<!--inside-->B</table>',
+            '<table>\x00X\x00',
+            '<table>\n&#13;\t',
+            '<table>&Tab;&amp;  ',
+            '<table>mixed<unfinished',
+            '<table><div id=d>foo<span>bar</span>baz</div><b>hello</b></table>',
+            '<table><tr><br><td>here</td></tr></table>',
+            '<table><input type=hidden><input type=text></table>',
+            '<table><input id=xyz type=HiDDeN><style>text</style><script>x</script></table>',
+            '<table><colgroup>  text<col>',
+            '<table><image alt=example></table>',
+            '<table><tr><td>o<table>i<tr><td>j</table>k</table>',
+            '<table>A<td>B</td>C<td>D</td>E',
+            '<table><hr>abc</table>',
+            '<table><br></br></p></table>',
+            '<table>  <!doctype html>x</table>',
+            '<table>  <?pi x?>y</table>',
+            '<table><td> a <div> z </div> b </table>',
+            '<table><tr><td>A</td> B</tr> C</table>',
+            '<table>before<caption>cap</caption>after',
+            '<table><colgroup><div>foo</div></table>',
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",

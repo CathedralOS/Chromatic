@@ -29,14 +29,15 @@ The parser now uses a form element pointer and removes an open form without
 closing unrelated descendants. Form ownership of controls and template parsing
 are separate tasks.
 
-1. Use the independent stack of open elements for foster parenting of misplaced
-   table content and reparenting. Buffer pending table text across input chunks
-   before deciding where it belongs.
-2. Reconstruct active formatting elements and implement the adoption agency
-   algorithm. WPT cases 30 and 100 require a formatting element to be
-   reconstructed after a nested select closes the first select.
-   Complete template and foreign content handling, including
-   the tokenizer's CDATA permission.
+Table foster parenting uses a pending text buffer and insertion before an
+existing sibling. The DOM has bidirectional sibling links. The two remaining
+`tables01.dat` mismatches (17 and 18) involve SVG integration points.
+
+1. Track active formatting elements and reconstruct them after implicit ends.
+   Cases 30 and 100 of `tests1.dat` require this after a nested select closes
+   the first select. Implement the adoption agency algorithm for misnesting.
+2. Complete template and foreign content handling, including the tokenizer's
+   CDATA permission and the template-specific foster insertion rules.
 3. Preserve DOCTYPE identifiers and select quirks mode. Add fragment parsing
    to both backends, starting with `adoption01.dat` case 18. Keep fragment
    context and scripting settings explicit in the fixture runner.
