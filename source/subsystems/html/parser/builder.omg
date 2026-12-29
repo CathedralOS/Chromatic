@@ -1,3 +1,5 @@
+use source/subsystems/html/parser/formatting.omg as active;
+use source/subsystems/html/parser/reconstruct.omg;
 use {system}/virtual_memory/dynamic_buffer.omg as buffer;
 use source/subsystems/html/parser/storage.omg;
 use source/subsystems/html/parser/open_elements.omg as open;
@@ -150,16 +152,19 @@ public machine flush_table_text(
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    let ok: bool8 = match store.pending.length == 0 {
-        true -> true,
-        false -> {
-            let before: u64 = |tables|::nearest(store);
+    let ok: bool8 = match {
+        store.pending.length == 0 -> true,
+        non_space(|buffer|::as_slice::<u8>(@store.pending), 0) && !|reconstruct|::resume(store) -> false,
+        _ -> {
             let current: u64 = |open|::current(@store.stack);
+            let before: u64 = match |tables|::accepts_pending(store) {
+                true -> |tables|::nearest(store),
+                false -> 0
+            };
             let bytes: @[u8] = |buffer|::as_slice::<u8>(@store.pending);
-            match {
-                !non_space(bytes, 0) -> |tree|::characters(@mutable store.tree, current, bytes),
-                before == 0 -> false,
-                _ -> |tree|::characters_before(@mutable store.tree, before, bytes)
+            match before != 0 && non_space(bytes, 0) {
+                true -> |tree|::characters_before(@mutable store.tree, before, bytes),
+                false -> |tree|::characters(@mutable store.tree, current, bytes)
             }
         }
     };
@@ -213,6 +218,7 @@ machine leading(
                         _ -> |buffer|::extend_bytes_in_place(@mutable store.pending, @payload[cursor..])
                     }
                 },
+                (state.phase in Phase::InBody) && !|reconstruct|::resume(store) -> false,
                 (state.phase in Phase::InBody) -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
                 |ascii|::space(byte) || byte == 13 -> {
                     match {
@@ -222,7 +228,7 @@ machine leading(
                     }
                 },
                 frames(state.phase) -> leading(state, store, payload, cursor + 1),
-                !enter_body(state, store) -> false,
+                !enter_body(state, store) || !|reconstruct|::resume(store) -> false,
                 _ -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..])
             }
         }
@@ -337,11 +343,20 @@ machine close_tag(
             state.phase = Phase::AfterBody;
             true
         },
+        |elements|::formatting(name) -> |reconstruct|::close(store, name),
+        name == "br" && !|reconstruct|::resume(store) -> false,
         name == "br" -> insert_element(store, |open|::current(@store.stack), "br\x00", name) != 0,
         name == "p" && |elements|::find(store, |open|::depth(@store.stack), name) == 0 ->
             insert_element(store, |open|::current(@store.stack), "p\x00", name) != 0,
         _ -> {
-            let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), name);
+            let top: u64 = |open|::depth(@store.stack);
+            let depth: u64 = |elements|::pop_through(store, top, name);
+            match depth < top && (name == "object" || name == "applet" || name == "marquee") {
+                true -> {
+                    |active|::clear_marker(@mutable store.active);
+                },
+                false -> {}
+            };
             |open|::keep(@mutable store.stack, depth)
         }
     };
@@ -428,6 +443,8 @@ machine open_element(
         index == 0 -> false,
         |elements|::empty(name) -> true,
         !|open|::push(@mutable store.stack, index) -> false,
+        |elements|::formatting(name) -> |active|::remember(@mutable store.active, @store.tree, index),
+        name == "object" || name == "applet" || name == "marquee" -> |active|::marker(@mutable store.active),
         _ -> {
             match {
                 name == "plaintext" -> {
@@ -529,13 +546,14 @@ public machine tag(
                 // Keep the token spelling in foreign subtrees until namespace
                 // and integration point handling is available.
                 name == "image" && |elements|::find(store, |open|::depth(@store.stack), "svg") == 0 && |elements|::find(store, |open|::depth(@store.stack), "math") == 0 ->
-                    image(store, @fields[name_length + 1..]),
+                    |reconstruct|::resume(store) && image(store, @fields[name_length + 1..]),
                 name == "select" && |elements|::find(store, |open|::depth(@store.stack), "select") != 0 -> {
                     let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), "select");
                     |open|::keep(@mutable store.stack, depth)
                 },
                 |tables|::structural(name) -> |tables|::open(store, fields, name),
                 !prepare_body(state, store, name) -> false,
+                !|reconstruct|::before_start(store, name) -> false,
                 _ -> open_element(state, store, lexer, |open|::current(@store.stack), fields, name)
             }
         }

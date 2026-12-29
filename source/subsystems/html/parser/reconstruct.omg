@@ -1,0 +1,117 @@
+use source/subsystems/dom/tree.omg;
+use source/subsystems/html/parser/elements.omg;
+use source/subsystems/html/parser/formatting.omg as list;
+use source/subsystems/html/parser/open_elements.omg as stack;
+use source/subsystems/html/parser/storage.omg;
+use source/subsystems/html/parser/tables.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// Count the suffix after the latest marker or still-open entry.
+machine pending(
+    store: @|storage|::Storage,
+    position: u64,
+    length: u64
+) -> u64
+    requires position <= length
+    terminates by position
+    reaches none
+{
+    let id: u64 = |list|::at(@store.active, position);
+    let count: u64 = match {
+        position == 0 || id == 0 || |stack|::find(@store.stack, id) != 0 -> length - position,
+        _ -> pending(store, position - 1, length)
+    };
+    count
+}
+
+machine restore(
+    store: @mutable |storage|::Storage,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches |virtual_memory|::OsPageMemory
+{
+    let length: u64 = |list|::length(@store.active);
+    let ok: bool8 = match {
+        remaining == 0 -> true,
+        remaining > length -> false,
+        _ -> {
+            let position: u64 = length - remaining + 1;
+            let original: u64 = |list|::at(@store.active, position);
+            let parent: u64 = |stack|::current(@store.stack);
+            let before: u64 = match |tables|::accepts_pending(store) {
+                true -> |tables|::nearest(store),
+                false -> 0
+            };
+            let id: u64 = |tree|::clone_element(@mutable store.tree, original, parent, before);
+            match {
+                !|stack|::push(@mutable store.stack, id) -> false,
+                !|list|::replace(@mutable store.active, position, id) -> false,
+                _ -> restore(store, remaining - 1)
+            }
+        }
+    };
+    ok
+}
+
+public machine resume(
+    store: @mutable |storage|::Storage
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let length: u64 = |list|::length(@store.active);
+    let count: u64 = pending(store, length, length);
+    transition count == 0 {
+        true -> true,
+        false -> restore(store, count)
+    }
+}
+
+// Complete the simple case in which the formatting element has no
+// intervening block. Reparenting across blocks remains separate work.
+public machine close(
+    store: @mutable |storage|::Storage,
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    let position: u64 = |list|::last_named(@store.active, @store.tree, name);
+    let depth: u64 = |stack|::depth(@store.stack);
+    let id: u64 = |list|::at(@store.active, position);
+    let open: u64 = |stack|::find(@store.stack, id);
+    let ok: bool8 = match {
+        position == 0 -> {
+            let keep: u64 = |elements|::pop_through(store, depth, name);
+            |stack|::keep(@mutable store.stack, keep)
+        },
+        open == 0 -> |list|::remove(@mutable store.active, position),
+        |elements|::find(store, depth, name) != open -> true,
+        !|stack|::keep(@mutable store.stack, open - 1) -> false,
+        _ -> |list|::remove(@mutable store.active, position)
+    };
+    ok
+}
+
+public machine before_start(
+    store: @mutable |storage|::Storage,
+    name: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match {
+        name == "a" && |list|::last_named(@store.active, @store.tree, name) != 0 && !close(store, name) -> false,
+        name == "nobr" -> {
+            match {
+                !resume(store) -> false,
+                |elements|::find(store, |stack|::depth(@store.stack), name) == 0 -> true,
+                !close(store, name) -> false,
+                _ -> resume(store)
+            }
+        },
+        name == "xmp" -> resume(store),
+        |elements|::closes_paragraph(name) || |elements|::metadata(name) || |elements|::raw(name) -> true,
+        name == "textarea" || name == "source" || name == "track" || name == "param" || name == "rb" || name == "rtc" || name == "rt" || name == "rp" -> true,
+        _ -> resume(store)
+    };
+    ok
+}

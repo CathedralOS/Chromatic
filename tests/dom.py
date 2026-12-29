@@ -209,6 +209,44 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(tree(source, psi=psi), expected)
 
+    def test_formatting_reconstruction(self):
+        source = "<p><b id=x><i>1</p>2</b>3"
+        expected = SHELL + '''
+|     <p>
+|       <b>
+|         id="x"
+|         <i>
+|           "1"
+|     <b>
+|       id="x"
+|       <i>
+|         "2"
+|     <i>
+|       "3"'''
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
+    def test_formatting_limit(self):
+        # Four equivalent starts remain in the first paragraph. Only the
+        # latest three may be reconstructed in the second paragraph.
+        source = '<p>' + ('<b x=1 y=2><b y=2 x=1>' * 2) + 'A<p>B'
+        first, second = tree(source).split('"A"')
+        self.assertEqual((first.count("<b>"), second.count("<b>")), (4, 3))
+        self.assertEqual(tree('<p>' + ''.join(f'<b id={i}>' for i in range(4)) + 'A<p>B').count("<b>"), 8)
+
+    def test_cell_marker(self):
+        self.assertEqual(tree("<table><td><b>A<td>B</table>C"), SHELL + '''
+|     <table>
+|       <tbody>
+|         <tr>
+|           <td>
+|             <b>
+|               "A"
+|           <td>
+|             "B"
+|     "C"''')
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->
