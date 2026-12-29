@@ -1,0 +1,173 @@
+// WHATWG HTML tokenizer in the Data state. Input is newline-normalized UTF-8.
+// Events stream a provisional tag name to the consumer. Only EmitTag commits it.
+public data Mode [copy] {
+    case Data;
+    case TagOpen;
+    case EndOpen;
+    case TagName;
+    case BeforeAttribute;
+    case SelfClosing;
+}
+
+public data Tokenizer {
+    mode: Mode;
+    end_tag: bool8;
+}
+
+public data Event [copy] {
+    case Pending;
+    case Character(byte: u8);
+    case BeginTag(end_tag: bool8, first: u8);
+    case NameByte(byte: u8);
+    case EmitTag(end_tag: bool8, self_closing: bool8);
+    case NullInData;
+    case NullInName;
+    case MissingEndName;
+    case InvalidOpen;
+    case EofBeforeName(end_tag: bool8);
+    case EofInTag;
+    case Unsupported;
+}
+
+const LT: u8 = 60;
+const GT: u8 = 62;
+const SLASH: u8 = 47;
+const AMP: u8 = 38;
+
+machine lower(
+    byte: u8
+) -> u8
+    reaches none
+{
+    transition byte >= 65 && byte <= 90 {
+        true -> byte + 32,
+        false -> byte
+    }
+}
+
+public machine push(
+    state: @mutable Tokenizer,
+    byte: u8
+) -> Event
+    reaches none
+{
+    transition state.mode {
+        Mode::Data -> in_data(state, byte),
+        Mode::TagOpen -> open_tag(state, byte, false),
+        Mode::EndOpen -> open_tag(state, byte, true),
+        Mode::TagName -> in_tag(state, byte, true),
+        Mode::BeforeAttribute -> in_tag(state, byte, false),
+        Mode::SelfClosing -> after_slash(state, byte)
+    }
+}
+
+machine in_data(
+    state: @mutable Tokenizer,
+    byte: u8
+) -> Event
+    reaches none
+{
+    let event: Event = match {
+        byte == LT -> {
+            state.mode = Mode::TagOpen;
+            Event::Pending
+        },
+        byte == AMP -> Event::Unsupported,
+        byte == 0 -> Event::NullInData,
+        _ -> Event::Character { byte: byte }
+    };
+    event
+}
+
+machine open_tag(
+    state: @mutable Tokenizer,
+    byte: u8,
+    closing: bool8
+) -> Event
+    reaches none
+{
+    let initial: u8 = lower(byte);
+    let event: Event = match {
+        initial >= 97 && initial <= 122 -> {
+            state.mode = Mode::TagName;
+            state.end_tag = closing;
+            Event::BeginTag { end_tag: closing, first: initial }
+        },
+        closing && byte == GT -> {
+            state.mode = Mode::Data;
+            Event::MissingEndName
+        },
+        closing || byte == 33 || byte == 63 -> Event::Unsupported,
+        byte == SLASH -> {
+            state.mode = Mode::EndOpen;
+            Event::Pending
+        },
+        _ -> {
+            // InvalidOpen emits literal '<' and reconsumes this byte in Data.
+            state.mode = Mode::Data;
+            Event::InvalidOpen
+        }
+    };
+    event
+}
+
+machine in_tag(
+    state: @mutable Tokenizer,
+    byte: u8,
+    naming: bool8
+) -> Event
+    reaches none
+{
+    let event: Event = match {
+        byte == GT -> emit(state, false),
+        byte == SLASH -> {
+            state.mode = Mode::SelfClosing;
+            Event::Pending
+        },
+        byte == 9 || byte == 10 || byte == 12 || byte == 32 -> {
+            state.mode = Mode::BeforeAttribute;
+            Event::Pending
+        },
+        !naming -> Event::Unsupported,
+        byte == 0 -> Event::NullInName,
+        _ -> Event::NameByte { byte: lower(byte) }
+    };
+    event
+}
+
+machine after_slash(
+    state: @mutable Tokenizer,
+    byte: u8
+) -> Event
+    reaches none
+{
+    transition byte == GT {
+        true -> emit(state, true),
+        false -> Event::Unsupported
+    }
+}
+
+machine emit(
+    state: @mutable Tokenizer,
+    closing: bool8
+) -> Event
+    reaches none
+{
+    state.mode = Mode::Data;
+    Event::EmitTag { end_tag: state.end_tag, self_closing: closing }
+}
+
+public machine finish(
+    state: @Tokenizer
+) -> Event
+    reaches none
+{
+    transition state.mode {
+        Mode::Data -> Event::Pending,
+        Mode::TagOpen -> Event::EofBeforeName { end_tag: false },
+        Mode::EndOpen -> Event::EofBeforeName { end_tag: true },
+        Mode::TagName -> Event::EofInTag,
+        Mode::BeforeAttribute -> Event::EofInTag,
+        Mode::SelfClosing -> Event::EofInTag
+    }
+}

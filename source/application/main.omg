@@ -1,0 +1,94 @@
+use source/application/trace.omg;
+use source/subsystems/html/tokenizer/tokenizer.omg;
+use source/subsystems/html/input.omg;
+use {system}/arguments/arguments.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg;
+
+data Command [copy] {
+    case Invalid;
+    case Preprocess;
+    case Tokens;
+}
+
+machine command(
+) -> Command
+    reaches |process|::ProcessArguments
+{
+    // Size of the longest supported command. Longer names cannot match.
+    mutable arg: [u8; 10];
+    let extra: |arguments|::ArgumentRead = |arguments|::ProcessArgumentReader::read_argument(2, @mutable arg[..]);
+    let selection: Command = match extra {
+        |arguments|::ArgumentRead::End -> {
+            let first: |arguments|::ArgumentRead = |arguments|::ProcessArgumentReader::read_argument(1, @mutable arg[..]);
+            match first {
+                |arguments|::ArgumentRead::Ok { length } -> {
+                    match {
+                        length == 10 && @arg[..10] == "preprocess" -> Command::Preprocess,
+                        length == 6 && @arg[..6] == "tokens" -> Command::Tokens,
+                        _ -> Command::Invalid
+                    }
+                },
+                _ -> Command::Invalid
+            }
+        },
+        _ -> Command::Invalid
+    };
+    selection
+}
+
+data Stream {
+    operation: Command;
+    newlines: |input|::Newlines;
+    lexer: |tokenizer|::Tokenizer;
+}
+
+machine entry_start()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit
+{
+    mutable state: Stream;
+    mutable buffer: [u8; 4096];
+    state.operation = command();
+    let status: i32 = match state.operation {
+        Command::Invalid -> 64,
+        _ -> blocks? pump(@mutable state, @mutable buffer[..])
+    };
+    |process_exit|::ProcessExit::exit_process(status);
+}
+
+machine pump(
+    state: @mutable Stream,
+    buffer: @mutable [u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput
+{
+    let status: i32 = match blocks? |console|::Console::read_stdin_bytes(buffer) {
+        |fs|::IoResult::Error { kind as _ } -> 74,
+        |fs|::IoResult::Ok { count } -> {
+            match {
+                count == 0 && (state.operation in Command::Preprocess) -> 0,
+                count == 0 -> |trace|::record(|tokenizer|::finish(@state.lexer)),
+                count > buffer.length -> 74,
+                _ -> {
+                    let size: u64 = |input|::normalize(@mutable state.newlines, @mutable buffer[..count]);
+                    let result_code: i32 = match state.operation {
+                        Command::Preprocess -> |trace|::write(@buffer[..size]),
+                        Command::Tokens -> |trace|::consume(@mutable state.lexer, @buffer[..size], 0),
+                        Command::Invalid -> 64
+                    };
+                    match result_code == 0 {
+                        true -> blocks? pump(state, buffer),
+                        false -> result_code
+                    }
+                }
+            }
+        }
+    };
+    status
+}
