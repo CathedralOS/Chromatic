@@ -71,7 +71,7 @@ The Omega parser consumes tokenizer events directly, inserts implied html, head 
 
 Run `python3 tests/trees.py --backend native` for strict conformance. The native result is 81 passes and 31 mismatches across 112 documents in WPT’s `tests1.dat`. The optional regression check reports every mismatch and requires the recorded case numbers and digest of the actual failing trees. Even an improvement requires review and a baseline update.
 
-This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. Frameset documents support nested frames and raw text in noframes. Foster parenting of misplaced table content, replacement of an implicit body by a frameset, misnested formatting, foreign content and templates are incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. Foster parenting of misplaced table content, misnested formatting, foreign content and templates are incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
 
 ## Headless reference
 

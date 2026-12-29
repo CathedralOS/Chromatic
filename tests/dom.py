@@ -62,6 +62,24 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(tree(source, psi=psi), expected)
 
+    def test_implicit_body_replacement(self):
+        # The replaced body is followed by a comment under html. Detaching it
+        # must preserve that sibling and all nodes outside the removed subtree.
+        source = "<p><!--gone--><input id=x type=HiDdEn></body><!--keep--><frameset><frame>"
+        expected = """| <html>
+|   <head>
+|   <!-- keep -->
+|   <frameset>
+|     <frame>"""
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
+        self.assertEqual(tree("<p>" * 1000 + "<frameset>"), '| <html>\n|   <head>\n|   <frameset>')
+        for prefix in ("<body>", "<input>", "<input type=hiddenx>", "<p>text", "<br>", "<li>"):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(tree(prefix + "<frameset><frame>"), tree(prefix))
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->
