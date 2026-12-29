@@ -137,6 +137,18 @@ class DocumentTests(unittest.TestCase):
 |         <rt>
 |           "b"''')
 
+    def test_image_alias(self):
+        self.assertEqual(tree('<p><IMAGE Z=last alt="A &amp; B" ALT=lost />after'), SHELL + '''
+|     <p>
+|       <img>
+|         alt="A & B"
+|         z="last"
+|       "after"''')
+        # The diagnostic still lacks namespaces, but the HTML alias should
+        # leave the element name alone in a directly enclosing SVG subtree.
+        self.assertEqual(tree("<svg><image></image></svg><image>"),
+                         SHELL + "\n|     <svg>\n|       <image>\n|     <img>")
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->

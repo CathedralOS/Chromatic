@@ -238,6 +238,13 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_image_alias(self):
+        inputs = ["<image>", "<p><image alt='A &amp; B'>after", "<IMAGE a=1 A=2 hidden />x",
+                  "<image data-x='雪'></image><img>", "<image><image><span>body"]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",
