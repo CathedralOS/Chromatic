@@ -91,8 +91,67 @@ class TokenTests(unittest.TestCase):
                     self.assertEqual(tokenize((prefix + markup).encode()),
                                      ([["Character", prefix], ["Comment", data]], errors))
 
+    def test_processing_instructions(self):
+        source = "a<?Pi><?_9-A\t\f \r\n雪?&<\0??><?1x><?Ab:c><?XmL?>b".encode()
+        tokens = [
+            ["Character", "a"], ["ProcessingInstruction", "Pi", ""],
+            ["ProcessingInstruction", "_9-A", "雪?&<\0?"],
+            ["Comment", "?1x"], ["Comment", "?Ab:c"], ["Comment", "?XmL?"],
+            ["Character", "b"],
+        ]
+        errors = [
+            "invalid-first-character-of-processing-instruction-target",
+            "invalid-processing-instruction-target",
+            "disallowed-processing-instruction-target",
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(source, psi=psi), (tokens, errors))
+
+    def test_processing_instruction_recovery(self):
+        first = "invalid-first-character-of-processing-instruction-target"
+        invalid = "invalid-processing-instruction-target"
+        disallowed = "disallowed-processing-instruction-target"
+        for markup, comment, errors in [
+            ("<?>", "?", [first]),
+            ("<?-x>", "?-x", [first]),
+            ("<?雪?>", "?雪?", [first]),
+            ("<?\0>", "?�", [first, "unexpected-null-character"]),
+            ("<?x\0y>", "?x�y", [invalid, "unexpected-null-character"]),
+            ("<?xml.foo>", "?xml.foo", [invalid]),
+            ("<?xml>", "?xml", [disallowed]),
+            ("<?XmL-StyleSHEET href='x'?>", "?XmL-StyleSHEET href='x'?", [disallowed]),
+        ]:
+            with self.subTest(markup=markup):
+                self.assertEqual(tokenize(markup.encode()), ([["Comment", comment]], errors))
+
+    def test_processing_instruction_eof(self):
+        for tail in (b"<?", b"<?xml", b"<?t ", b"<?t value", b"<?t?"):
+            with self.subTest(tail=tail):
+                self.assertEqual(tokenize(b"before" + tail),
+                                 ([["Character", "before"]], ["eof-in-processing-instruction"]))
+
+    def test_long_processing_instruction_target(self):
+        target = "xml-stylesheet" + "Z9" * 8192
+        self.assertEqual(tokenize(f"<?{target} x >".encode()),
+                         ([["ProcessingInstruction", target, "x "]], []))
+        self.assertEqual(tokenize(f"<?{target}.>".encode()),
+                         ([["Comment", f"?{target}."]], ["invalid-processing-instruction-target"]))
+
+    def test_processing_instruction_chunk_boundaries(self):
+        for markup, token, errors in [
+            ("<?X\r\n??t?>", ["ProcessingInstruction", "X", "??t"], []),
+            ("<?XML-stylesheet?>", ["Comment", "?XML-stylesheet?"],
+             ["disallowed-processing-instruction-target"]),
+        ]:
+            for split in range(1, len(markup)):
+                prefix = "a" * (4096 - split)
+                with self.subTest(markup=markup, split=split):
+                    self.assertEqual(tokenize((prefix + markup).encode()),
+                                     ([["Character", prefix], token], errors))
+
     def test_unsupported(self):
-        for data in (b"<?pi>", b"<h a>", b"&amp;", b"<!DOCTYPE html>", b"<!dOcTyPe h>", b"<a/b>"):
+        for data in (b"<h a>", b"&amp;", b"<!DOCTYPE html>", b"<!dOcTyPe h>", b"<a/b>"):
             with self.subTest(data=data):
                 tokenize(data, status=65)
 

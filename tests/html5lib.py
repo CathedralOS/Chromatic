@@ -20,6 +20,10 @@ REQUIRED = {"Single Start Tag", "Empty end tag", "Empty start tag",
             "Start/End Tag", "Two unclosed start tags", "plaintext element"}
 ERRORS = {
     "C": "cdata-in-html-content",
+    "D": "disallowed-processing-instruction-target",
+    "F": "invalid-first-character-of-processing-instruction-target",
+    "I": "invalid-processing-instruction-target",
+    "P": "eof-in-processing-instruction",
     "a": "abrupt-closing-of-empty-comment",
     "f": "eof-in-comment",
     "h": "incorrectly-closed-comment",
@@ -52,6 +56,7 @@ def corpus():
 def decode(events):
     tokens, errors = [], []
     data = bytearray()
+    target = bytearray()
     pending = None
     for op, byte in zip(events[::2], events[1::2], strict=True):
         op = chr(op)
@@ -59,13 +64,27 @@ def decode(events):
             errors.append(ERRORS[chr(byte)])
         elif op == "c" and pending is None:
             data.append(byte)
-        elif pending is None and (op in ("s", "e") or (op == "[" and byte == 0)):
+        elif pending is None and (op in ("s", "e") or (op in ("[", "?") and byte == 0)):
             if data:
                 tokens.append(["Character", data.decode()])
                 data.clear()
             pending = op
-            if op != "[":
+            if op in ("s", "e"):
                 data.append(byte)
+        elif op == "p" and pending == "?" and not data:
+            target.append(byte)
+        elif op == "v" and pending == "?" and target:
+            data.append(byte)
+        elif op == ";" and pending == "?" and target and byte == 0:
+            tokens.append(["ProcessingInstruction", target.decode(), data.decode()])
+            target.clear()
+            data.clear()
+            pending = None
+        elif op == "~" and pending == "?" and not data and byte == 0:
+            data.extend(b"?")
+            data.extend(target)
+            target.clear()
+            pending = "["
         elif op == "d" and pending == "[":
             data.append(byte)
         elif op == "]" and pending == "[" and byte == 0:
@@ -85,6 +104,8 @@ def decode(events):
             raise ValueError(f"invalid tokenizer event {(op, byte)!r}")
     if pending == "[":
         raise ValueError("missing comment commit at EOF")
+    if pending == "?" and not events.endswith(b"!P"):
+        raise ValueError("missing processing instruction commit or EOF error")
     if pending is None and data:
         tokens.append(["Character", data.decode()])
     return tokens, errors  # Any uncommitted tag is discarded at EOF.
