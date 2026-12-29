@@ -51,6 +51,7 @@ ERRORS = {
     "X": "missing-attribute-value",
     "Y": "unexpected-character-in-unquoted-attribute-value",
     "Z": "missing-whitespace-between-attributes",
+    "s": "eof-in-script-html-comment-like-text",
     "c": "eof-in-cdata",
     "a": "abrupt-closing-of-empty-comment",
     "f": "eof-in-comment",
@@ -206,6 +207,7 @@ COMMANDS = {
     "PLAINTEXT state": ["plaintext"],
     "RCDATA state": ["rcdata"],
     "RAWTEXT state": ["rawtext"],
+    "Script data state": ["script"],
 }
 
 
@@ -217,12 +219,9 @@ def check(pin):
     passed = failed = skipped = 0
     for index, case in enumerate(tests, 1):
         for state in case.get("initialStates", ["Data state"]):
-            if state == "Script data state":
-                skipped += 1
-                continue
             try:
                 command = [BINARY, "tokens", *COMMANDS[state]]
-                if state in ("RCDATA state", "RAWTEXT state") and "lastStartTag" in case:
+                if state in ("RCDATA state", "RAWTEXT state", "Script data state") and "lastStartTag" in case:
                     command.append(case["lastStartTag"])
                 result = run(command,
                              input=case["input"].encode(), stdout=PIPE, timeout=5)

@@ -1,0 +1,157 @@
+use source/subsystems/html/tokenizer/ascii.omg;
+
+// WHATWG HTML 13.2.5.15–31. The caller handles appropriate end tags,
+// character emission and NUL replacement. Feed each normalized input byte
+// exactly once, including speculative end-tag bytes, with no replay on failure.
+public data Phase [copy] {
+    case Data;
+    case LessThan;
+    case EscapeStart;
+    case EscapeStartDash;
+    case Body;
+    case Dash;
+    case DashDash;
+    case EscapedLessThan;
+    case Probe;
+}
+
+public data State
+    requires matched <= 6
+{
+    phase: Phase;
+    double_escaped: bool8;
+    matched: u64;
+}
+
+const LT: u8 = 60;
+const GT: u8 = 62;
+const DASH: u8 = 45;
+const SLASH: u8 = 47;
+const BANG: u8 = 33;
+
+public machine reset(
+    state: @mutable State
+)
+    reaches none
+{
+    state.phase = Phase::Data;
+    state.double_escaped = false;
+    state.matched = 0;
+}
+
+// EOF in an incomplete '<!--' opener still belongs to ordinary script data.
+public machine escaped(
+    state: @State
+) -> bool8
+    reaches none
+{
+    transition state.phase {
+        Phase::Data -> false,
+        Phase::LessThan -> false,
+        Phase::EscapeStart -> false,
+        Phase::EscapeStartDash -> false,
+        _ -> true
+    }
+}
+
+// Both escape depths share '-->' recovery. A mismatched keyword probe
+// returns here with its first nonmatching byte, which may itself be '<'.
+machine body(
+    state: @mutable State,
+    byte: u8
+)
+    reaches none
+{
+    match {
+        byte == LT -> {
+            state.phase = Phase::EscapedLessThan;
+        },
+        byte == DASH && ((state.phase in Phase::Dash) || (state.phase in Phase::DashDash)) -> {
+            state.phase = Phase::DashDash;
+        },
+        byte == DASH -> {
+            state.phase = Phase::Dash;
+        },
+        byte == GT && (state.phase in Phase::DashDash) -> {
+            state.double_escaped = false;
+            state.phase = Phase::Data;
+        },
+        _ -> {
+            state.phase = Phase::Body;
+        }
+    };
+}
+
+// The temporary buffer is used solely for an ASCII-insensitive exact match
+// against "script". After a mismatch, further letters are ordinary body text.
+machine probe(
+    state: @mutable State,
+    byte: u8
+)
+    reaches none
+{
+    let keyword: [u8; 6] = "script";
+    let i: u64 = state.matched;
+    match {
+        i < 6 && |ascii|::lower(byte) == keyword[i] -> {
+            state.matched = i + 1;
+            state.phase = Phase::Probe;
+        },
+        i == 6 && (byte == SLASH || byte == GT || |ascii|::space(byte)) -> {
+            state.double_escaped = !state.double_escaped;
+            state.phase = Phase::Body;
+        },
+        _ -> {
+            body(state, byte);
+        }
+    };
+}
+
+// A true result permits a candidate at the current '<'. The '<' opening
+// a double escape is eligible too, until the next byte rules out '/'.
+public machine push(
+    state: @mutable State,
+    byte: u8
+) -> bool8
+    reaches none
+{
+    let candidate: bool8 = byte == LT && !state.double_escaped;
+    match state.phase {
+        Phase::EscapedLessThan -> {
+            state.matched = 0;
+            match {
+                !state.double_escaped -> {
+                    probe(state, byte);
+                },
+                byte == SLASH -> {
+                    state.phase = Phase::Probe;
+                },
+                _ -> {
+                    body(state, byte);
+                }
+            };
+        },
+        Phase::Probe -> {
+            probe(state, byte);
+        },
+        Phase::Body -> {
+            body(state, byte);
+        },
+        Phase::Dash -> {
+            body(state, byte);
+        },
+        Phase::DashDash -> {
+            body(state, byte);
+        },
+        _ -> {
+            state.phase = match {
+                byte == LT -> Phase::LessThan,
+                byte == BANG && (state.phase in Phase::LessThan) -> Phase::EscapeStart,
+                byte == DASH && (state.phase in Phase::EscapeStart) -> Phase::EscapeStartDash,
+                byte == DASH && (state.phase in Phase::EscapeStartDash) -> Phase::DashDash,
+                _ -> Phase::Data
+            };
+        }
+    };
+    candidate
+}

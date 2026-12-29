@@ -443,6 +443,39 @@ class TokenTests(unittest.TestCase):
                                  ([["Character", prefix], ["StartTag", "x", attrs, True]],
                                   ["duplicate-attribute"]))
 
+    def test_script_data(self):
+        prefix = "A&amp;<!--<ScRiPt/>&#65;\0</script>--></scriptX>"
+        source = (prefix + "</sCrIpT><b>&amp;").encode()
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(source, initial="script", last_tag="script", psi=psi), ([
+                    ["Character", prefix.replace("\0", "�")], ["EndTag", "script"],
+                    ["StartTag", "b", {}], ["Character", "&"],
+                ], ["unexpected-null-character"]))
+
+    def test_script_eof(self):
+        for tail in ("", "-", "--", "<", "</", "</SCRIPT", "<scr", "<script>", "<script></s"):
+            source = "<!--" + tail
+            with self.subTest(tail=tail):
+                self.assertEqual(tokenize(source.encode(), initial="script", last_tag="script"),
+                                 ([["Character", source]], ["eof-in-script-html-comment-like-text"]))
+        for source in ("<", "</", "</sCrIpT", "<!", "<!-", "<!---->", "<!--<script>-->"):
+            with self.subTest(source=source):
+                self.assertEqual(tokenize(source.encode(), initial="script", last_tag="script"),
+                                 ([["Character", source]], []))
+        self.assertEqual(tokenize(b"<!--</script ", initial="script", last_tag="script"),
+                         ([["Character", "<!--"]], ["eof-in-tag"]))
+
+    def test_script_boundaries(self):
+        escaped = "<!--<SCRIPT\t></ScRiPt/><!--"
+        tail = escaped + "</script><p>"
+        for split in range(1, len(tail)):
+            prefix = "x" * (4096 - split)
+            with self.subTest(split=split):
+                self.assertEqual(tokenize((prefix + tail).encode(), initial="script", last_tag="script"),
+                                 ([["Character", prefix + escaped], ["EndTag", "script"],
+                                   ["StartTag", "p", {}]], []))
+
     def test_text_elements(self):
         source = "A&copy;<b>雪\0</TeXtAreA!></TeXtArEa><p>&amp;".encode()
         for initial, prefix in (("rcdata", "A©"), ("rawtext", "A&copy;")):
