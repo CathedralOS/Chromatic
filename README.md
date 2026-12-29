@@ -221,7 +221,8 @@ Processing instructions such as `<?pi>` emit a target and data. Invalid and rese
 
 ## Agent workflows
 
-The [offline agent example](tools/automation/README.md) selects Chromium explicitly,
-finds controls by accessibility role and name, edits a field, toggles a checkbox with Space
-and compares snapshots. Run `node --test tools/automation/*.test.mjs` to check
-handle scope, input, screenshots and isolation with the pinned browser.
+The [offline agent examples](tools/automation/README.md) select a backend
+explicitly. Both take viewport screenshots. The Chromium example also
+finds controls by accessibility role and name, edits a field, toggles a
+checkbox with Space and compares snapshots. Build the native executable and
+run `node --test tools/automation/*.test.mjs` to test both backends.

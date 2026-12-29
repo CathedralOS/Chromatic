@@ -1,6 +1,42 @@
 # Offline agent workflow
 
-Use Node 24 and sandboxed Chromium on Linux. Run this example from the repository root.
+Choose `native` or `chromium` explicitly with Node 24 on Linux. Both support
+`open`, `screenshot` and `close` on trusted static fixtures. A backend error
+propagates to the caller. No operation retries with the other backend.
+
+## Native screenshots
+
+Build [Chromatic](../../README.md) first. Run from the repository root.
+
+```sh
+node --input-type=module <<'JS'
+import {withBrowser} from './tools/automation/agent.mjs';
+import {writeFile} from 'node:fs/promises';
+
+await withBrowser({backend: 'native'}, async browser => {
+  const page = await browser.open(
+    '<!doctype html><main style="height:25px;background-color:teal">'
+  );
+  await writeFile('build/native.png', await page.screenshot());
+  await page.close();
+  console.log(browser.backend, browser.revision);
+});
+JS
+node --test tools/automation/native.test.mjs
+```
+
+The native adapter holds up to 1 MiB of UTF-8 HTML per document. A screenshot
+starts a fresh Omega process running `build/chromatic png` with a 10-second
+timeout and empty PATH. The revision identifies the binary by SHA-256.
+Use the [native block subset](../../README.md#native-block-geometry).
+Unsupported layout fails at capture. Native snapshots, clicks, typing and
+key presses currently reject. Closing a document clears the stored input.
+Ending the callback also cancels active processes. This temporary CLI
+transport has no persistent DOM or sandbox for untrusted HTML.
+
+## Chromium interactions
+
+Use sandboxed Chromium. Run this example from the repository root.
 The driver explicitly selects the Chromium reference backend. Each call to
 `open(html)` creates a new, isolated browser context for one trusted static
 fixture. The 60-second session deadline includes browser startup and cleanup.
@@ -28,7 +64,7 @@ JS
 node --test tools/automation/*.test.mjs
 ```
 
-## Contract and limits
+## Chromium contract and limits
 
 - The callback receives `backend`, `version`, `revision` and `open`. Await work
   inside the callback. The browser and remaining contexts close on return.
@@ -56,4 +92,4 @@ node --test tools/automation/*.test.mjs
 - This development adapter uses the [offline session](../reference/README.md).
   Page scripts and resource loading are disabled. Live navigation, keyboard
   shortcuts, arbitrary controls, network events and untrusted browsing remain
-  outside this fixture API. Native automation is pending.
+  outside this fixture API.
