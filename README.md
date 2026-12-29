@@ -60,3 +60,10 @@ python3 tests/blink.py -v
 The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. The markup checks compare ordered attributes, DOCTYPE fields, processing instructions and 1,029 comment tokens against Blink DOM data in static fixtures. A browser upgrade fails the pin check until the reference is reviewed.
 
 Processing instructions such as `<?pi>` emit a target and data. Invalid and reserved targets become comments. A known difference between stages is visible with `<?a x\0y>`, where `\0` denotes a NUL byte. The [HTML processing instruction data state](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-data-state) appends that byte to the token. Pinned Blink exposes U+FFFD in its DOM. The comparison records both results separately. Verify replacement at the native DOM boundary when that stage exists.
+
+## Agent workflows
+
+The [offline agent example](tools/automation/README.md) selects Chromium explicitly,
+finds controls by accessibility role and name, edits a field, toggles a checkbox
+and compares snapshots. Run `node --test tools/automation/*.test.mjs` to check
+handle scope, input, screenshots and isolation with the pinned browser.

@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {test} from 'node:test';
+import {withBrowser, delta} from './agent.mjs';
+
+const inventory = JSON.parse(readFileSync(new URL('../../docs/inventory.json', import.meta.url)));
+const backend = 'chromium';
+
+function find(snapshot, role, name) {
+  const matches = snapshot.nodes.filter(node => node.role === role && node.name === name);
+  assert.equal(matches.length, 1, JSON.stringify(snapshot));
+  return matches[0];
+}
+
+test('backend selection is mandatory and never falls back', async () => {
+  for (const backend of [undefined, 'native', 'bogus']) {
+    await assert.rejects(withBrowser({backend}, () => assert.fail()), /explicitly/);
+  }
+});
+
+test('AX handles survive edits, stay scoped and expire on close', async () => {
+  const html = '<input aria-label="Task"><input type=checkbox aria-label="Done">';
+  let retained;
+  await withBrowser({backend}, async browser => {
+    const pin = inventory.upstream.chromium;
+    assert.equal(browser.backend, backend);
+    assert.equal(browser.version.split('/')[1], pin.version);
+    assert.equal(browser.revision, '@' + pin.commit);
+    const first = await browser.open(html);
+    const second = await browser.open(html);
+    retained = second;
+    const before = await first.snapshot();
+    const other = await second.snapshot();
+    const field = find(before, 'textbox', 'Task');
+    const box = find(before, 'checkbox', 'Done');
+    assert.equal(before.backend, backend);
+    assert.throws(() => delta(before, other), /document scope/);
+    assert.equal(box.checked, 'false');
+    assert.notEqual(find(other, 'checkbox', 'Done').handle, box.handle);
+    await assert.rejects(second.click(box.handle), /stale handle/);
+    await assert.rejects(first.click('Done'), /stale handle/);
+
+    const text = '雪 🌍 <button>stay text</button>';
+    await first.insertText(field.handle, text);
+    await first.click(box.handle);
+    const after = await first.snapshot();
+    const changes = delta(before, after);
+    const edited = find(after, 'textbox', 'Task');
+    const toggled = find(after, 'checkbox', 'Done');
+    assert.equal(edited.handle, field.handle);
+    assert.equal(edited.value, text);
+    assert.equal(toggled.handle, box.handle);
+    assert.equal(toggled.checked, 'true');
+    assert.ok(changes.changed.includes(edited));
+    assert.ok(changes.changed.includes(toggled));
+    assert.deepEqual(changes.order, after.nodes.map(node => node.handle));
+    assert.deepEqual(await second.snapshot(), other);
+    const png = await first.screenshot();
+    assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.equal(png.readUInt32BE(16), 800);
+    assert.equal(png.readUInt32BE(20), 600);
+
+    await first.close();
+    await assert.rejects(first.click(box.handle), /Closed document/);
+    await assert.rejects(first.snapshot(), /Closed document/);
+    await second.click(find(other, 'checkbox', 'Done').handle);
+    assert.equal(find(await second.snapshot(), 'checkbox', 'Done').checked, 'true');
+  });
+  await assert.rejects(retained.snapshot(), /session ended/);
+});
+
+test('only enabled, visible, uncovered controls accept supported input', async () => {
+  await withBrowser({backend}, async ({open}) => {
+    const page = await open(`
+      <input type=checkbox aria-label="Locked" disabled>
+      <input readonly aria-label="Read">
+      <input type=checkbox aria-label="Covered" style="position:fixed;top:105px;left:5px">
+      <div style="position:fixed;top:100px;left:0;width:100px;height:100px"></div>
+      <input type=checkbox aria-label="Invisible" style="opacity:0">
+      <button aria-label="Other"></button>
+      <textarea aria-label="Note"></textarea>`);
+    const snap = await page.snapshot();
+    const handle = (role, name) => find(snap, role, name).handle;
+    await assert.rejects(page.click(handle('checkbox', 'Locked')), /Disabled/);
+    await assert.rejects(page.insertText(handle('textbox', 'Read'), 'ignored'), /Read-only/);
+    await assert.rejects(page.click(handle('checkbox', 'Covered')), /hidden or covered/);
+    await assert.rejects(page.click(handle('checkbox', 'Invisible')), /hidden or covered/);
+    await assert.rejects(page.click(handle('button', 'Other')), /Expected a checkbox/);
+    const note = handle('textbox', 'Note');
+    await assert.rejects(page.insertText(note, 3), /Expected text/);
+    await Promise.all([page.insertText(note, 'A'), page.insertText(note, 'B')]);
+    const after = await page.snapshot();
+    assert.equal(find(after, 'textbox', 'Note').value, 'AB');
+    for (const name of ['Locked', 'Invisible', 'Covered']) {
+      assert.equal(find(after, 'checkbox', name).checked, 'false');
+    }
+  });
+});
+
+test('deltas identify additions, removals, edits and ordering', () => {
+  const a = {handle: 'a', name: 'a'};
+  const b = {handle: 'b', name: 'b'};
+  const c = {handle: 'c', name: 'c'};
+  const edit = {...a, name: 'edited'};
+  assert.deepEqual(delta({scope: 's', nodes: [a, b]}, {scope: 's', nodes: [c, edit]}), {
+    added: [c], changed: [edit], removed: ['b'], order: ['c', 'a'],
+  });
+});

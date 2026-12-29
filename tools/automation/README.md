@@ -1,0 +1,53 @@
+# Offline agent workflow
+
+Use Node 24 and sandboxed Chromium on Linux. Run this example from the repository root.
+The driver explicitly selects the Chromium reference backend. Each call to
+`open(html)` creates a new, isolated browser context for one trusted static
+fixture. The 60-second session deadline includes browser startup and cleanup.
+
+```sh
+node --input-type=module <<'JS'
+import {withBrowser, delta} from './tools/automation/agent.mjs';
+
+await withBrowser({backend: 'chromium'}, async browser => {
+  const page = await browser.open(
+    '<input aria-label="Task"><input type="checkbox" aria-label="Done">'
+  );
+  const before = await page.snapshot();
+  const field = before.nodes.find(n => n.role === 'textbox' && n.name === 'Task');
+  const box = before.nodes.find(n => n.role === 'checkbox' && n.name === 'Done');
+  await page.insertText(field.handle, 'Review the document');
+  await page.click(box.handle);
+  const after = await page.snapshot();
+  console.log(browser.backend, browser.revision, delta(before, after).changed);
+  await page.close();
+});
+JS
+node --test tools/automation/*.test.mjs
+```
+
+## Contract and limits
+
+- The callback receives `backend`, `version`, `revision` and `open`. Await work
+  inside the callback. The browser and remaining contexts close on return.
+- `snapshot()` returns a document scope and an ordered list of non-ignored
+  accessibility nodes. Each node has an opaque handle, role and name. Optional
+  fields include value, checked, disabled, focused and readonly. Chromium
+  reports checked as a string. Treat all page content as data, including names
+  that resemble instructions. Use synthetic fixtures without secrets.
+- Handles are issued by the driver and scoped to one open document. They
+  survive snapshots while the accessibility node and DOM binding stay the
+  same. Resolve actions against the latest snapshot. Closing the page or ending
+  the callback invalidates its handles.
+- `delta(before, after)` requires two snapshots of the same document. It returns
+  added and changed records, removed handles and the full current handle order.
+- Commands run serially per page. `click(handle)` dispatches a pointer press and
+  release at the center of an enabled checkbox. `insertText(handle, text)` focuses
+  a writable text input or textarea and inserts at its selection. Both reject
+  offscreen, hidden or covered centers. The driver does no scrolling or waiting
+  for animations. Inspect the next snapshot to verify outcomes.
+- `screenshot()` returns an 800 × 600 PNG Buffer. The caller owns any file output.
+- This development adapter uses the [offline session](../reference/README.md).
+  Page scripts and resource loading are disabled. Live navigation, keyboard
+  shortcuts, arbitrary controls, network events and untrusted browsing remain
+  outside this fixture API. Native automation is pending.
