@@ -46,6 +46,22 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(tree(source, psi=psi), expected)
 
+    def test_framesets(self):
+        source = ("<frameset><frameset><frame></frameset><noframes>&amp;</noframes>"
+                  "</frameset>ignored<!--after--></html><!--outside-->")
+        expected = """| <html>
+|   <head>
+|   <frameset>
+|     <frameset>
+|       <frame>
+|     <noframes>
+|       "&amp;"
+|   <!-- after -->
+| <!-- outside -->"""
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->
