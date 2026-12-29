@@ -69,9 +69,9 @@ python3 tests/trees.py --backend native --check-baseline
 
 The Omega parser consumes tokenizer events directly, inserts implied html, head and body elements, selects text states and coalesces text across reads. It runs offline with scripting disabled. The diagnostic prints a WPT-style tree with a final LF. Attributes retain input order in storage and sort by name in the dump. Discard output on any nonzero exit.
 
-Run `python3 tests/trees.py --backend native` for strict conformance. The first native result is 71 passes and 41 mismatches across 112 documents in WPT’s `tests1.dat`. The optional regression check reports every mismatch and requires the recorded case numbers and digest of the actual failing trees. Even an improvement requires review and a baseline update.
+Run `python3 tests/trees.py --backend native` for strict conformance. The native result is 79 passes and 33 mismatches across 112 documents in WPT’s `tests1.dat`. The optional regression check reports every mismatch and requires the recorded case numbers and digest of the actual failing trees. Even an improvement requires review and a baseline update.
 
-This is an experimental parser for trusted fixtures. Table and frameset modes, misnested formatting, foreign content and templates are incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. Foster parenting of misplaced table content, frameset modes, misnested formatting, foreign content and templates are incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
 
 ## Headless reference
 

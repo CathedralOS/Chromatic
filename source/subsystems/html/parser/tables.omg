@@ -1,0 +1,176 @@
+use source/subsystems/dom/tree.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// Structural tags in the HTML table insertion modes. Use the nearest table
+// only. A nested table cannot close a row or cell in its enclosing table.
+data Context {
+    table: u64;
+    caption: u64;
+    columns: u64;
+    section: u64;
+    row: u64;
+    cell: u64;
+}
+
+machine section(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    name == "thead" || name == "tbody" || name == "tfoot"
+}
+
+public machine structural(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    name == "table" || name == "caption" || name == "colgroup" || name == "col" || section(name) || name == "tr" || name == "td" || name == "th"
+}
+
+machine record(
+    context: @mutable Context,
+    store: @|tree|::Store,
+    current: u64,
+    item: |tree|::Node
+) -> bool8
+    reaches none
+{
+    let bytes: @[u8] = |tree|::bytes(store);
+    let more: bool8 = match item.start <= item.name_end && item.name_end <= bytes.length {
+        false -> false,
+        true -> {
+            let name: @[u8] = @bytes[item.start..item.name_end];
+            match {
+                name == "table" -> {
+                    context.table = current;
+                },
+                name == "caption" -> {
+                    context.caption = current;
+                },
+                name == "colgroup" -> {
+                    context.columns = current;
+                },
+                section(name) -> {
+                    context.section = current;
+                },
+                name == "tr" -> {
+                    context.row = current;
+                },
+                name == "td" || name == "th" -> {
+                    context.cell = current;
+                },
+                _ -> {}
+            };
+            context.table == 0 && name != "template"
+        }
+    };
+    more
+}
+
+machine locate(
+    context: @mutable Context,
+    store: @|tree|::Store,
+    current: u64
+) -> bool8
+    terminates by current
+    reaches none
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    let found: bool8 = match current != 0 && current < items.length {
+        false -> false,
+        true -> {
+            let item: |tree|::Node = items[current];
+            match record(context, store, current, item) && item.parent < current {
+                true -> locate(context, store, item.parent),
+                false -> context.table != 0
+            }
+        }
+    };
+    found
+}
+
+public machine close(
+    store: @|tree|::Store,
+    current: u64,
+    name: @[u8]
+) -> u64
+    reaches none
+{
+    mutable context: Context;
+    let found: bool8 = locate(@mutable context, store, current);
+    let target: u64 = match {
+        !found -> 0,
+        name == "table" -> context.table,
+        name == "caption" -> context.caption,
+        name == "colgroup" -> context.columns,
+        section(name) && |tree|::named(store, context.section, name) -> context.section,
+        name == "tr" -> context.row,
+        (name == "td" || name == "th") && |tree|::named(store, context.cell, name) -> context.cell,
+        _ -> 0
+    };
+    transition target == 0 {
+        true -> current,
+        false -> |tree|::parent(store, target)
+    }
+}
+
+// Project the implicit closes for a structural start tag onto the target
+// parent, then supply any required missing ancestors in document order.
+machine container(
+    context: @Context,
+    store: @mutable |tree|::Store,
+    current: u64,
+    name: @[u8]
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    let result: u64 = match {
+        name == "table" && context.table != 0 && context.cell == 0 && context.caption == 0 -> |tree|::parent(store, context.table),
+        name == "table" -> current,
+        name == "col" && context.columns != 0 -> context.columns,
+        name == "col" -> |tree|::append(store, context.table, |tree|::Kind::Element, "colgroup\x00", 8),
+        name == "caption" || name == "colgroup" || section(name) -> context.table,
+        name != "tr" && context.row != 0 -> context.row,
+        _ -> {
+            let group: u64 = match context.section != 0 {
+                true -> context.section,
+                false -> |tree|::append(store, context.table, |tree|::Kind::Element, "tbody\x00", 5)
+            };
+            match group == 0 || name == "tr" {
+                true -> group,
+                false -> |tree|::append(store, group, |tree|::Kind::Element, "tr\x00", 2)
+            }
+        }
+    };
+    result
+}
+
+public machine open(
+    store: @mutable |tree|::Store,
+    current: u64,
+    fields: @[u8],
+    name: @[u8]
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable context: Context;
+    let found: bool8 = locate(@mutable context, store, current);
+    let result: u64 = match !found && name != "table" {
+        true -> current,
+        false -> {
+            let parent: u64 = container(@context, store, current, name);
+            match parent == 0 {
+                true -> 0,
+                false -> {
+                    let item: u64 = |tree|::append(store, parent, |tree|::Kind::Element, fields, name.length);
+                    match item != 0 && name == "col" {
+                        true -> parent,
+                        false -> item
+                    }
+                }
+            }
+        }
+    };
+    result
+}

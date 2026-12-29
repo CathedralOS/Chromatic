@@ -27,6 +27,25 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(tree(source, psi=psi), expected)
 
+    def test_table_insertion(self):
+        source = "<table id=x><th>A<td>B<tr><td>C</table>after"
+        expected = SHELL + """
+|     <table>
+|       id="x"
+|       <tbody>
+|         <tr>
+|           <th>
+|             "A"
+|           <td>
+|             "B"
+|         <tr>
+|           <td>
+|             "C"
+|     "after\""""
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->
