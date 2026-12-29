@@ -37,20 +37,9 @@ The default `tokens` command starts in HTML Data state and handles text, start a
 
 The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The system page allocator grows the name buffer on demand. Its capacity is reused across tags and released when the stream ends. Exit 71 indicates a name storage failure. The exact duplicate check scans previous names and may take quadratic time on tags with many distinct names. Address this before accepting untrusted input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
 
-The html5lib check verifies ten pinned files against their SHA-256 digests and caches them under `build/`. It compares tokens and ordered parse error codes, excluding source locations. Each fixture runs once per supported initial state. Across 6,491 fixtures all 6,717 initial-state combinations are required. The test runner checks the expected counts.
+The html5lib runner verifies the SHA-256 digest of each of the 13 HTML tokenizer suites in the [inventory](docs/inventory.json) and caches them under `build/`. Each fixture runs once per initial state. The runner compares tokens and ordered parse error codes, excluding source locations, and checks the fixture, initial-state and unsupported counts per suite.
 
-| Suite | Fixtures | Initial-state cases | Required passes | Skipped |
-|---|---:|---:|---:|---:|
-| test1.test | 69 | 69 | 69 | 0 |
-| numericEntities.test | 336 | 336 | 336 | 0 |
-| namedEntities.test | 4,210 | 4,210 | 4,210 | 0 |
-| entities.test | 80 | 80 | 80 | 0 |
-| test2.test | 46 | 46 | 46 | 0 |
-| test3.test | 1,606 | 1,802 | 1,802 | 0 |
-| test4.test | 85 | 85 | 85 | 0 |
-| contentModelFlags.test | 14 | 24 | 24 | 0 |
-| escapeFlag.test | 5 | 9 | 9 | 0 |
-| domjs.test | 40 | 56 | 56 | 0 |
+The pinned corpus contains 6,820 fixtures and 7,046 initial-state cases. All 7,042 cases with UTF-8 inputs must pass. Four inputs in `unicodeCharsProblematic.test` contain unpaired surrogates, which cannot be encoded on the diagnostic interface. The runner counts those separately without replacing them. The optional `xmlViolation.test` suite checks XML infoset coercion and remains outside the HTML tokenizer totals.
 
 The [named reference generator](tools/entities/README.md) produces the checked-in Omega data from a pinned WHATWG snapshot. Keep the [upstream notice](tools/entities/NOTICE.txt) with binary distributions. Building the engine does not require Python or network access to WHATWG.
 
