@@ -41,6 +41,12 @@ class TreeRunnerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 trees.tree({"context": "table", "html": ""})
 
+    def test_descriptions_preserve_case_numbers(self):
+        descriptions = DATA.replace(b"#data\n", b"#description\nline one\nline two\n#data\n")
+        self.assertEqual(trees.documents(descriptions, SUITE), trees.documents(DATA, SUITE))
+        with self.assertRaises(ValueError):
+            trees.documents(DATA + b"\n#description\nmissing data", SUITE)
+
     def test_unsupported_formats(self):
         for header in (b"#script-on", b"#script-off", b"#new-directive", b"#document-fragment"):
             with self.subTest(header=header), self.assertRaises(ValueError):

@@ -31,6 +31,7 @@ public data Phase [copy] {
 public data State {
     phase: Phase;
     fragment: bool8;
+    initial: |foreign_content|::Context;
     html: u64;
     head: u64;
     body: u64;
@@ -54,10 +55,54 @@ machine html(
     |open|::push(@mutable store.stack, state.html)
 }
 
-// A div context starts in the Data tokenizer state and in-body insertion
-// mode. Only the synthetic html element goes on the stack. The context
-// element is outside this tree, so a stray </div> cannot close it.
-public machine begin_div_fragment(
+// Context elements are detached and have no attributes or form ancestor.
+// No start tag was emitted for the context, so text modes have no last
+// start tag against which to recognize an appropriate end tag.
+public machine configure_fragment(
+    state: @mutable State,
+    lexer: @mutable |tokenizer|::Tokenizer,
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    let allowed: bool8 = match {
+        name == "div" -> true,
+        name == "textarea" || name == "title" -> |tokenizer|::begin_text(lexer, |text|::Kind::Rcdata, ""),
+        name == "style" || name == "xmp" -> |tokenizer|::begin_text(lexer, |text|::Kind::Rawtext, ""),
+        name == "script" -> |tokenizer|::begin_text(lexer, |text|::Kind::Script, ""),
+        name == "plaintext" -> {
+            lexer.mode = |tokenizer|::Mode::Plaintext;
+            true
+        },
+        name == "svg svg" || name == "svg path" -> {
+            state.initial = |foreign_content|::Context::Svg;
+            true
+        },
+        name == "svg desc" || name == "svg title" || name == "svg foreignObject" -> {
+            state.initial = |foreign_content|::Context::HtmlPoint;
+            true
+        },
+        name == "math math" || name == "math mfenced" || name == "math malignmark" -> {
+            state.initial = |foreign_content|::Context::Math;
+            true
+        },
+        name == "math mi" || name == "math mn" || name == "math mo" || name == "math ms" || name == "math mtext" -> {
+            state.initial = |foreign_content|::Context::TextPoint;
+            true
+        },
+        name == "math annotation-xml" -> {
+            state.initial = |foreign_content|::Context::Annotation;
+            true
+        },
+        _ -> false
+    };
+    state.fragment = allowed;
+    allowed
+}
+
+// Only the synthetic html element goes on the stack. All supported
+// contexts reset the insertion mode to in body.
+public machine begin_fragment(
     state: @mutable State,
     store: @mutable |storage|::Storage
 ) -> bool8
@@ -222,7 +267,8 @@ machine leading(
             state.skip_lf = false;
             match {
                 skip -> leading(state, store, payload, cursor + 1),
-                state.in_text || |foreign_content|::text(store) -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
+                state.in_text || |foreign_content|::text(store, state.initial) ->
+                    |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
                 (state.phase in Phase::InBody) && |tables|::accepts_pending(store) ->
                     |buffer|::extend_bytes_in_place(@mutable store.pending, @payload[cursor..]),
                 (state.phase in Phase::InBody) && |tree|::named(@store.tree, |open|::current(@store.stack), "colgroup") -> {
@@ -529,7 +575,7 @@ public machine tag(
         name_length == 0 || name_length >= fields.length -> false,
         !flush_table_text(store) -> false,
         _ -> {
-            match |foreign_content|::tag(store, fields, name_length, closing, empty) {
+            match |foreign_content|::tag(store, state.initial, fields, name_length, closing, empty) {
                 |foreign_content|::Action::Failed -> false,
                 |foreign_content|::Action::Done -> true,
                 |foreign_content|::Action::Html -> html_tag(state, store, lexer, fields, name_length, closing, empty)

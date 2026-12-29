@@ -41,21 +41,35 @@ wraps block children and updates both parser lists. All 112 documents in
 `tests1.dat` pass.
 
 Namespace-aware insertion and scope checks resolve the remaining SVG
-cases. The div fragment parser creates a synthetic html root and starts in
-the in-body insertion mode. All 225 whole documents and one fragment in the
-seven selected files pass on both backends with scripts disabled.
+cases. The fragment parser creates a synthetic html root. Supported contexts
+start in the in-body insertion mode with a context-specific tokenizer state.
+Foreign fragments use the detached context as the adjusted current node when
+only the synthetic root is on the stack.
 
-The [Blink tests](../tests/blink.py) record a separate difference for a NUL
-inside CDATA in SVG `desc`. Pinned Chromium and Python html5lib 1.1 emit
-U+FFFD. The [tree construction dispatcher](https://html.spec.whatwg.org/multipage/parsing.html#tree-construction)
-sends character tokens at an HTML integration point to HTML rules. The
-in-body rules ignore NUL. Chromatic follows those rules and the equivalent
-`foreignObject` example in pinned WPT `plain-text-unsafe.dat` case 26.
-That file is outside the seven-file count.
+### NUL handling
 
-1. Expand the WPT inventory, including `#description` directives, and add
-   context-sensitive tokenizer states and table modes to the fragment parser.
-2. Resolve qualified attribute namespaces and cover foreign fragments.
+Native passes all 346 selected WPT cases with scripts disabled. Pinned
+Chromium passes 341. Its five failures are in `plain-text-unsafe.dat`.
+The [runner](../tests/trees.py) checks both the indices and the digest of
+the failing trees. The [Blink tests](../tests/blink.py) also check minimized
+CDATA and RCDATA examples.
+
+| Case | HTML rule and native result | Pinned Chromium | Python html5lib 1.1 |
+| --- | --- | --- | --- |
+| 24 | In [foreign content](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inforeign), NUL leaves frameset eligibility unchanged. The following U+FFFD reference blocks replacement. | Replaces the body with a frameset | Keeps the body |
+| 25 | [Tag open](https://html.spec.whatwg.org/multipage/parsing.html#tag-open-state) emits a literal less-than sign and reconsumes NUL in Data. In-body processing ignores NUL. | Inserts U+FFFD | Ignores NUL |
+| 26 | The [dispatcher](https://html.spec.whatwg.org/multipage/parsing.html#tree-construction) sends CDATA character tokens at the SVG foreignObject integration point to HTML rules. In-body processing ignores NUL. | Inserts U+FFFD | Inserts U+FFFD |
+| 47, 48 | [RCDATA](https://html.spec.whatwg.org/multipage/parsing.html#rcdata-state) emits U+FFFD for NUL in detached textarea and title contexts. | Ignores NUL | Inserts U+FFFD |
+
+For the independent check use `html5lib.parse(source)` for whole documents
+and `html5lib.parseFragment(source, container=context)` for the fragments.
+The Python implementation is an optional cross-check outside the native build.
+
+### Next work
+
+1. Add table insertion modes to the fragment parser and cover the SVG and
+   MathML tests with detached table contexts.
+2. Resolve qualified attribute namespaces.
 3. Complete template handling, including template-specific foster insertion.
    Preserve DOCTYPE identifiers and select quirks mode.
 4. Before exposing node handles, verify that a discarded document's handles

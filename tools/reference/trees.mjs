@@ -2,10 +2,16 @@
 // HTML crosses CDP as a data value, never as part of JavaScript source.
 import {withChromium} from './session.mjs';
 
-function dumpTree(fragment) {
+function dumpTree(fragment, context) {
   let root = this;
   if (fragment !== undefined) {
-    root = this.createElement('div');
+    const [prefix, local] = context.split(' ');
+    if (local) {
+      const namespace = prefix === 'svg' ? 'http://www.w3.org/2000/svg' : 'http://www.w3.org/1998/Math/MathML';
+      root = this.createElementNS(namespace, local);
+    } else {
+      root = this.createElement(context);
+    }
     root.innerHTML = fragment;
   }
   const lines = [];
@@ -61,10 +67,17 @@ function dumpTree(fragment) {
   return lines.join('\n');
 }
 
+const contexts = new Set([
+  'div', 'textarea', 'title', 'style', 'xmp', 'script', 'plaintext',
+  'svg svg', 'svg path', 'svg desc', 'svg title', 'svg foreignObject',
+  'math math', 'math mfenced', 'math malignmark', 'math annotation-xml',
+  'math mi', 'math mn', 'math mo', 'math ms', 'math mtext',
+]);
+
 function validInput(input) {
   if (typeof input === 'string') return true;
   return input !== null && typeof input === 'object' && !Array.isArray(input)
-    && Object.keys(input).length === 2 && input.context === 'div' && typeof input.html === 'string';
+    && Object.keys(input).length === 2 && contexts.has(input.context) && typeof input.html === 'string';
 }
 
 async function capture(createPage, input) {
@@ -77,7 +90,7 @@ async function capture(createPage, input) {
     const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
       objectId: doc.result.objectId,
       functionDeclaration: dumpTree.toString(),
-      arguments: fragment ? [{value: input.html}] : [],
+      arguments: fragment ? [{value: input.html}, {value: input.context}] : [],
       returnByValue: true,
     });
     if (exceptionDetails || typeof result.value !== 'string') throw new Error('Tree capture failed');
@@ -89,7 +102,7 @@ async function capture(createPage, input) {
 
 const inputs = JSON.parse(await new Response(process.stdin).text());
 if (!Array.isArray(inputs) || !inputs.length || !inputs.every(validInput)) {
-  throw new Error('Expected a nonempty array of HTML strings or div fragment records');
+  throw new Error('Expected a nonempty array of HTML strings or supported fragment records');
 }
 const output = await withChromium(async ({version, revision, createPage}) => {
   const trees = [];

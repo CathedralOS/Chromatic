@@ -36,17 +36,18 @@ private and never forward page content as commands.
 ## WPT document trees
 
 Run `python3 tests/trees.py --backend chromium --check-baseline` to compare
-seven pinned WPT files with Blink. Use `--suite tests1.dat` to select a file.
+ten pinned WPT files with Blink. Use `--suite tests1.dat` to select a file.
 The runner fetches each file once, verifies its digest on each run and checks
 the browser revision and version against the [inventory](../../docs/inventory.json).
 
 The [tree adapter](trees.mjs) reads a JSON array. Supply a trusted HTML string for a
 document or `{"context":"div","html":"<b>x"}` for a fragment. It sets
-`innerHTML` on a detached div in a fresh standards-mode document. CDP passes
+`innerHTML` on a detached element in a fresh standards-mode document. The
+`fragment_contexts` inventory lists the supported HTML, SVG and MathML contexts. CDP passes
 the markup as an argument to a fixed function.
 Each fixture gets an isolated page with scripts disabled. It returns DOM
 dumps in input order using the WPT tree construction format, including
 implied elements, UTF-16 attribute sorting and literal newlines in text.
-The comparison covers documents and div fragments with scripting disabled.
+The comparison covers documents and detached fragments with scripting disabled.
 Parse error counts and script-enabled cases remain outside this comparison.
 Strict mode without `--check-baseline` exits nonzero on any unrun case or mismatch.

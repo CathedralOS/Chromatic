@@ -417,8 +417,32 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(empty=empty):
                 self.assertEqual(tree({"context": "div", "html": empty}), "")
 
+    def test_text_fragments(self):
+        for context in ("textarea", "title", "style", "xmp", "script", "plaintext"):
+            source = f"\n&amp;<b>\0</{context}>tail"
+            escaped = "&" if context in ("textarea", "title") else "&amp;"
+            with self.subTest(context=context):
+                self.assertEqual(tree({"context": context, "html": source}),
+                                 f'| "\n{escaped}<b>�</{context}>tail"')
+
+    def test_foreign_fragments(self):
+        cases = [
+            ("svg path", "<lineargradient/><p>A</p><image/>",
+             '| <svg linearGradient>\n| <p>\n|   "A"\n| <svg image>'),
+            ("svg title", "<![CDATA[&]]><image>", '| "&"\n| <img>'),
+            ("math mi", "<mglyph/><mark>x</mark><malignmark/>",
+             '| <math mglyph>\n| <mark>\n|   "x"\n| <math malignmark>'),
+            ("math annotation-xml", "<svg/><name/>", '| <svg svg>\n| <math name>'),
+        ]
+        for context, source, expected in cases:
+            with self.subTest(context=context):
+                record = {"context": context, "html": source}
+                self.assertEqual(tree(record), expected)
+                if context == "svg path":
+                    self.assertEqual(tree(record, psi=True), expected)
+
     def test_invalid_arguments(self):
-        for args in (["extra"], ["span"], ["div", "extra"], ["divx"], [""]):
+        for args in (["extra"], ["span"], ["div", "extra"], ["divx"], ["svg", "path"], ["math annotation-xmlz"], [""]):
             with self.subTest(args=args):
                 result = run([ROOT / "build/chromatic", "tree", *args], cwd=ROOT,
                              input=b"<p>", stdout=PIPE, timeout=5)
