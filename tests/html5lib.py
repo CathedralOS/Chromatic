@@ -4,6 +4,7 @@ Upstream MIT, copyright 2006–2013 James Graham, Geoffrey Sneddon and
 other contributors. License at BASE + "LICENSE". No corpus is vendored.
 Run "omega build build.omg" before this test.
 """
+from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -82,7 +83,7 @@ def unescape(value):
     return value
 
 
-def corpus(pin=PIN):
+def corpus(pin):
     cache = ROOT / "build" / f"html5lib-{REV}-{Path(pin['path']).name}"
     if cache.exists():
         data = cache.read_bytes()
@@ -211,43 +212,58 @@ COMMANDS = {
 }
 
 
+def report(suite, counts):
+    print(f"html5lib {suite}: {counts['fixtures']} fixtures, {counts['states']} initial-state cases, "
+          f"{counts['passed']} passed, {counts['failed']} failed, "
+          f"{counts['unsupported']} unsupported (unpaired surrogates)")
+
+
 def check(pin):
     suite = pin["path"]
     tests = corpus(pin)
-    if len(tests) != pin["cases"]:
-        raise ValueError(f"unexpected tokenizer corpus for {suite}")
-    passed = failed = skipped = 0
+    counts = Counter(fixtures=len(tests))
     for index, case in enumerate(tests, 1):
-        for state in case.get("initialStates", ["Data state"]):
+        states = case.get("initialStates", ["Data state"])
+        counts["states"] += len(states)
+        # UTF-8 cannot carry isolated surrogate code points. Never substitute
+        # U+FFFD or classify a tokenizer failure as an unsupported input.
+        try:
+            source = case["input"].encode("utf-8")
+        except UnicodeEncodeError:
+            counts["unsupported"] += len(states)
+            continue
+        for state in states:
             try:
                 command = [BINARY, "tokens", *COMMANDS[state]]
                 if state in ("RCDATA state", "RAWTEXT state", "Script data state") and "lastStartTag" in case:
                     command.append(case["lastStartTag"])
-                result = run(command,
-                             input=case["input"].encode(), stdout=PIPE, timeout=5)
+                result = run(command, input=source, stdout=PIPE, timeout=5)
                 if result.returncode:
                     raise ValueError(f"exit {result.returncode}")
                 expected = case["output"], [e["code"] for e in case.get("errors", [])]
                 actual = decode(result.stdout)
                 if actual != expected:
                     raise ValueError(f"expected {expected!r}, got {actual!r}")
-                passed += 1
+                counts["passed"] += 1
             except (TimeoutExpired, ValueError, KeyError) as error:
-                failed += 1
+                counts["failed"] += 1
                 print(f"FAIL {suite} #{index} {state} {case['description']}: {error}")
-    print(f"html5lib {suite}: {len(tests)} fixtures, {passed + failed + skipped} initial-state cases, "
-          f"{passed} passed, {failed} failed, {skipped} skipped")
-    if (passed + failed + skipped != pin.get("initial_states", pin["cases"])
-            or skipped != pin.get("skipped", 0)):
+    report(suite, counts)
+    if (counts["fixtures"] != pin["cases"]
+            or counts["states"] != pin.get("initial_states", pin["cases"])
+            or counts["unsupported"] != pin.get("unpaired_surrogates", 0)
+            or counts["states"] == counts["unsupported"]
+            or counts["passed"] + counts["failed"] + counts["unsupported"] != counts["states"]):
         raise ValueError(f"initial-state coverage changed for {suite}")
-    return int(failed != 0 or passed == 0)
+    return counts
 
 
 def main():
-    failed = 0
-    for pin in [PIN, *PIN["entity_suites"], *PIN["general_suites"]]:
-        failed |= check(pin)
-    return failed
+    total = Counter()
+    for pin in PIN["suites"]:
+        total.update(check(pin))
+    report("overall", total)
+    return int(total["failed"] != 0 or total["passed"] == 0)
 
 
 if __name__ == "__main__":
