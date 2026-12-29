@@ -303,6 +303,38 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_formatting_reconstruction(self):
+        inputs = [
+            '<p><b>A</p>B',
+            "<p><em title='A&amp;B'>a<p>b",
+            '<p><i>x</p><!--c--> y',
+            '<s><u>1</s>2</u>3',
+            '<p><b id=x><i data-z=2>x</p>y</b>z',
+            '<p><b><b><b><b><b>1</p>2',
+            '<p><b x=1 y=2><b y=2 x=1><b x=1 y=2><b y=2 x=1>1</p>2',
+            '<p><b id=a><b id=b><b id=c><b id=d>1</p>2',
+            '<p><b><span>A</p><br>B',
+            '<p><b>A</p><div>B</div>C',
+            '<a href=x>one<a href=y>two',
+            '<nobr>one<nobr>two',
+            '<button><b>X</button>Y',
+            '<object><b>X</object>Y',
+            '<marquee><b>X</marquee>Y',
+            '<table><td><b>X<td>Y</table>Z',
+            '<table><caption><i>A<tr><td>B</table>C',
+            '<table><i>one<tr><td>cell</td></tr>two</table>three',
+            '<p><b>A</p><input><img>B',
+            '<p><b>a</p><select><option>b</select>c',
+            '<p><b>1</p><textarea>2</textarea>3',
+            '<p><b>1</p><hr>2',
+            '<p><b>1</p></b>2',
+            '<b><i>1</b>2</i>3',
+            '<a><b>1<a>2',
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",

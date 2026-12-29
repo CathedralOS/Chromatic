@@ -1,0 +1,286 @@
+use source/subsystems/dom/fields.omg;
+use source/subsystems/dom/tree.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// List positions are one-based. A zero entry is a marker. All other
+// entries are stable element IDs, independent of the open element stack.
+public data List [linear] {
+    ids: |buffer|::DynamicBuffer<u64>;
+}
+
+public data Allocation {
+    case Ready(list: List);
+    case Failed;
+}
+
+public machine allocate(
+) -> Allocation
+    reaches |virtual_memory|::OsPageMemory
+{
+    let result: Allocation = match |buffer|::allocate::<u64>(0) {
+        |buffer|::CreateOutcome::Failed -> Allocation::Failed,
+        |buffer|::CreateOutcome::Ok { buffer as ids } -> Allocation::Ready { list: List { ids: move ids } }
+    };
+    result
+}
+
+public machine release(
+    list: List
+)
+    reaches |virtual_memory|::OsPageMemory
+{
+    |buffer|::release::<u64>(move list.ids);
+}
+
+public machine length(
+    list: @List
+) -> u64
+    reaches none
+{
+    list.ids.length
+}
+
+public machine at(
+    list: @List,
+    position: u64
+) -> u64
+    reaches none
+{
+    let ids: @[u64] = |buffer|::as_slice::<u64>(@list.ids);
+    transition position > 0 && position <= ids.length {
+        true -> ids[position - 1],
+        false -> 0
+    }
+}
+
+public machine marker(
+    list: @mutable List
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    |buffer|::push_in_place::<u64>(@mutable list.ids, 0)
+}
+
+machine retained(
+    ids: @[u64],
+    position: u64
+) -> u64
+    requires position <= ids.length
+    terminates by position
+    reaches none
+{
+    transition {
+        position == 0 -> 0,
+        ids[position - 1] == 0 -> position - 1,
+        _ -> retained(ids, position - 1)
+    }
+}
+
+// Clear through the latest marker, or clear everything if none exists.
+public machine clear_marker(
+    list: @mutable List
+)
+    reaches none
+{
+    let ids: @[u64] = |buffer|::as_slice::<u64>(@list.ids);
+    let keep: u64 = retained(ids, ids.length);
+    |buffer|::truncate::<u64>(@mutable list.ids, keep);
+}
+
+machine named(
+    ids: @[u64],
+    store: @|tree|::Store,
+    name: @[u8],
+    position: u64
+) -> u64
+    requires position <= ids.length
+    terminates by position
+    reaches none
+{
+    let found: u64 = match {
+        position == 0 || ids[position - 1] == 0 -> 0,
+        |tree|::named(store, ids[position - 1], name) -> position,
+        _ -> named(ids, store, name, position - 1)
+    };
+    found
+}
+
+public machine last_named(
+    list: @List,
+    store: @|tree|::Store,
+    name: @[u8]
+) -> u64
+    reaches none
+{
+    let ids: @[u64] = |buffer|::as_slice::<u64>(@list.ids);
+    named(ids, store, name, ids.length)
+}
+
+public machine replace(
+    list: @mutable List,
+    position: u64,
+    id: u64
+) -> bool8
+    reaches none
+{
+    let ids: @mutable [u64] = |buffer|::as_mut_slice::<u64>(@mutable list.ids);
+    let ok: bool8 = match {
+        id == 0 || position == 0 || position > ids.length || ids[position - 1] == 0 -> false,
+        _ -> {
+            ids[position - 1] = id;
+            true
+        }
+    };
+    ok
+}
+
+machine shift(
+    ids: @mutable [u64],
+    cursor: u64
+)
+    requires cursor > 0, cursor <= ids.length
+    terminates by ids.length - cursor
+    reaches none
+{
+    match cursor < ids.length {
+        true -> {
+            let next: u64 = ids[cursor];
+            ids[cursor - 1] = next;
+        },
+        false -> {}
+    };
+    transition cursor < ids.length {
+        true -> shift(ids, cursor + 1),
+        false -> {}
+    }
+}
+
+public machine remove(
+    list: @mutable List,
+    position: u64
+) -> bool8
+    reaches none
+{
+    let removed: bool8 = match {
+        position == 0 || position > list.ids.length || at(list, position) == 0 -> false,
+        _ -> {
+            let count: u64 = list.ids.length - 1;
+            shift(|buffer|::as_mut_slice::<u64>(@mutable list.ids), position);
+            |buffer|::truncate::<u64>(@mutable list.ids, count);
+            true
+        }
+    };
+    removed
+}
+
+// The tokenizer already guarantees unique keys. If every key and value
+// is present and both encodings have equal lengths, no extra pair fits.
+machine pairs(
+    left: @[u8],
+    right: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= left.length
+    terminates by left.length - cursor
+    reaches none
+{
+    let mid: u64 = |fields|::separator(left, cursor);
+    let same: bool8 = match {
+        cursor == left.length -> true,
+        mid == cursor || mid == left.length -> false,
+        _ -> {
+            let stop: u64 = |fields|::separator(left, mid + 1);
+            let start: u64 = |fields|::value(right, @left[cursor..mid], 0);
+            let end: u64 = |fields|::separator(right, start);
+            match {
+                stop == left.length || end == right.length -> false,
+                @left[mid + 1..stop] != @right[start..end] -> false,
+                _ -> pairs(left, right, stop + 1)
+            }
+        }
+    };
+    same
+}
+
+machine element(
+    node: |tree|::Node,
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    (node.kind in |tree|::Kind::Element) && node.start < node.name_end && node.name_end < node.stop && node.stop <= bytes.length && bytes[node.name_end] == 0
+}
+
+machine equivalent(
+    bytes: @[u8],
+    left: |tree|::Node,
+    right: |tree|::Node
+) -> bool8
+    reaches none
+{
+    let same: bool8 = match {
+        !element(left, bytes) || !element(right, bytes) -> false,
+        left.start >= left.name_end || left.name_end >= left.stop || left.stop > bytes.length -> false,
+        right.start >= right.name_end || right.name_end >= right.stop || right.stop > bytes.length -> false,
+        left.stop - left.start != right.stop - right.start -> false,
+        @bytes[left.start..left.name_end] != @bytes[right.start..right.name_end] -> false,
+        _ -> {
+            let a: @[u8] = @bytes[left.name_end + 1..left.stop];
+            let b: @[u8] = @bytes[right.name_end + 1..right.stop];
+            a == b || pairs(a, b, 0)
+        }
+    };
+    same
+}
+
+// Noah's Ark clause. Before adding a fourth equivalent entry, evict
+// the earliest of the three following the most recent marker.
+machine oldest(
+    ids: @[u64],
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    item: |tree|::Node,
+    position: u64,
+    needed: u64
+) -> u64
+    requires position <= ids.length, needed > 0
+    terminates by position
+    reaches none
+{
+    let found: u64 = match {
+        position < needed || ids[position - 1] == 0 -> 0,
+        _ -> {
+            let other: u64 = ids[position - 1];
+            match {
+                other >= nodes.length || !equivalent(bytes, nodes[other], item) -> oldest(ids, nodes, bytes, item, position - 1, needed),
+                needed == 1 -> position,
+                _ -> oldest(ids, nodes, bytes, item, position - 1, needed - 1)
+            }
+        }
+    };
+    found
+}
+
+public machine remember(
+    list: @mutable List,
+    store: @|tree|::Store,
+    id: u64
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let ids: @[u64] = |buffer|::as_slice::<u64>(@list.ids);
+    let ok: bool8 = match {
+        id == 0 || id >= nodes.length || !element(nodes[id], bytes) -> false,
+        _ -> {
+            let evict: u64 = oldest(ids, nodes, bytes, nodes[id], ids.length, 3);
+            match {
+                evict != 0 && !remove(list, evict) -> false,
+                _ -> |buffer|::push_in_place::<u64>(@mutable list.ids, id)
+            }
+        }
+    };
+    ok
+}
