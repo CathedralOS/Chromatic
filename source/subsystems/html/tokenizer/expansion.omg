@@ -1,0 +1,132 @@
+use source/subsystems/html/tokenizer/entity_table.omg as table;
+use source/subsystems/html/tokenizer/named.omg;
+use source/subsystems/html/tokenizer/reference.omg;
+
+// A named match emits up to two UTF-8 scalars and the unconsumed part of
+// the table spelling. Longer ambiguous runs arrive in separate steps.
+public const CAPACITY: u64 = |table|::MAX_LENGTH + 8;
+
+public data Bytes [copy]
+    requires length <= CAPACITY
+{
+    bytes: [u8; CAPACITY];
+    length: u64;
+    failed: bool8;
+}
+
+machine append_scalar(
+    out: @mutable Bytes,
+    value: u32
+)
+    reaches none
+{
+    let i: u64 = out.length;
+    let low: u8 = (128u32 | (value & 63u32)) as u8;
+    let middle: u8 = (128u32 | ((value >> 6u32) & 63u32)) as u8;
+    match {
+        value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) || i > CAPACITY - 4 -> {
+            out.failed = true;
+        },
+        value < 128 -> {
+            out.bytes[i] = value as u8;
+            out.length = i + 1;
+        },
+        value < 2048 -> {
+            out.bytes[i] = (192u32 | (value >> 6u32)) as u8;
+            out.bytes[i + 1] = low;
+            out.length = i + 2;
+        },
+        value < 65536 -> {
+            out.bytes[i] = (224u32 | (value >> 12u32)) as u8;
+            out.bytes[i + 1] = middle;
+            out.bytes[i + 2] = low;
+            out.length = i + 3;
+        },
+        _ -> {
+            out.bytes[i] = (240u32 | (value >> 18u32)) as u8;
+            out.bytes[i + 1] = (128u32 | ((value >> 12u32) & 63u32)) as u8;
+            out.bytes[i + 2] = middle;
+            out.bytes[i + 3] = low;
+            out.length = i + 4;
+        }
+    };
+}
+
+machine append_suffix(
+    out: @mutable Bytes,
+    output: @|named|::Output,
+    position: u64
+) -> bool8
+    requires position <= output.stop
+    terminates by output.stop - position
+    reaches none
+{
+    let ok: bool8 = match {
+        position == output.stop -> true,
+        out.length == CAPACITY -> false,
+        _ -> {
+            let byte: u8 = |named|::suffix_byte(output, position);
+            match byte == 0 {
+                true -> false,
+                false -> {
+                    out.bytes[out.length] = byte;
+                    out.length = out.length + 1;
+                    append_suffix(out, output, position + 1)
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Diagnostics and duplicate-attribute suppression are consumer decisions.
+// Return bytes only, preserving unmatched literal spelling and marker case.
+public machine expand(
+    step: |reference|::Step
+) -> Bytes
+    reaches none
+{
+    mutable out: Bytes;
+    match step {
+        |reference|::Step::Pending -> {},
+        |reference|::Step::EndAmbiguous { unknown as _ } -> {},
+        |reference|::Step::Literal { byte } -> {
+            out.bytes[0] = byte;
+            out.length = 1;
+        },
+        |reference|::Step::Ampersand -> {
+            out.bytes[0] = 38;
+            out.length = 1;
+        },
+        |reference|::Step::NoDigits { marker } -> {
+            out.bytes[0] = 38;
+            out.bytes[1] = 35;
+            out.bytes[2] = marker;
+            out.length = match marker == 0 {
+                true -> 2,
+                false -> 3
+            };
+        },
+        |reference|::Step::Scalar { value, problem as _, missing_semicolon as _ } -> {
+            append_scalar(@mutable out, value);
+        },
+        |reference|::Step::Named { output } -> {
+            append_scalar(@mutable out, output.first);
+            match output.second != 0 {
+                true -> {
+                    append_scalar(@mutable out, output.second);
+                },
+                false -> {}
+            };
+            let ok: bool8 = append_suffix(@mutable out, @output, output.start);
+            out.failed = out.failed || !ok;
+        }
+    };
+    match out.failed {
+        true -> {
+            out.length = 0;
+        },
+        false -> {}
+    };
+    out
+}
