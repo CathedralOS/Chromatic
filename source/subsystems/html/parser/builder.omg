@@ -16,6 +16,9 @@ public data Phase [copy] {
     case InBody;
     case AfterBody;
     case AfterHtml;
+    case InFrameset;
+    case AfterFrameset;
+    case AfterFramesetHtml;
 }
 
 public data State {
@@ -82,6 +85,14 @@ machine ensure_head(
     ok
 }
 
+machine frames(
+    phase: Phase
+) -> bool8
+    reaches none
+{
+    (phase in Phase::InFrameset) || (phase in Phase::AfterFrameset) || (phase in Phase::AfterFramesetHtml)
+}
+
 public machine finish(
     state: @mutable State,
     store: @mutable |tree|::Store
@@ -89,7 +100,7 @@ public machine finish(
     reaches |virtual_memory|::OsPageMemory
 {
     let ok: bool8 = match {
-        state.body != 0 -> true,
+        state.body != 0 || frames(state.phase) -> true,
         !ensure_head(state, store) -> false,
         _ -> body(state, store, "body\x00")
     };
@@ -145,6 +156,7 @@ machine leading(
                         _ -> leading(state, store, payload, cursor + 1)
                     }
                 },
+                frames(state.phase) -> leading(state, store, payload, cursor + 1),
                 !enter_body(state, store) -> false,
                 _ -> |tree|::characters(store, state.current, @payload[cursor..])
             }
@@ -166,6 +178,7 @@ public machine miscellaneous(
     let container: u64 = match state.phase {
         Phase::AfterBody -> state.html,
         Phase::AfterHtml -> 0,
+        Phase::AfterFramesetHtml -> 0,
         _ -> state.current
     };
     let ok: bool8 = match {
@@ -199,6 +212,24 @@ machine close_tag(
         state.text_parent != 0 -> {
             state.current = state.text_parent;
             state.text_parent = 0;
+            true
+        },
+        frames(state.phase) -> {
+            match {
+                (state.phase in Phase::InFrameset) && name == "frameset" -> {
+                    state.current = |tree|::parent(store, state.current);
+                    match state.current == state.html {
+                        true -> {
+                            state.phase = Phase::AfterFrameset;
+                        },
+                        false -> {}
+                    };
+                },
+                (state.phase in Phase::AfterFrameset) && name == "html" -> {
+                    state.phase = Phase::AfterFramesetHtml;
+                },
+                _ -> {}
+            };
             true
         },
         state.body == 0 && !early -> true,
@@ -333,11 +364,19 @@ public machine tag(
                 closing -> close_tag(state, store, name),
                 name == "html" -> state.html != 0 || html(state, store, fields),
                 state.html == 0 && !html(state, store, "html\x00") -> false,
+                frames(state.phase) && name == "noframes" -> open_element(state, store, lexer, state.current, fields, name),
+                (state.phase in Phase::InFrameset) && (name == "frame" || name == "frameset") -> open_element(state, store, lexer, state.current, fields, name),
+                frames(state.phase) -> true,
                 name == "head" -> state.head != 0 || head(state, store, fields),
                 !ensure_head(state, store) -> false,
+                name == "frameset" && state.body == 0 -> {
+                    state.phase = Phase::InFrameset;
+                    open_element(state, store, lexer, state.html, fields, name)
+                },
                 name == "body" -> state.body != 0 || body(state, store, fields),
                 state.body == 0 && |elements|::metadata(name) -> open_element(state, store, lexer, state.head, fields, name),
                 !enter_body(state, store) -> false,
+                name == "frameset" || name == "frame" -> true,
                 |tables|::structural(name) -> {
                     state.current = |tables|::open(store, state.current, fields, name);
                     state.current != 0

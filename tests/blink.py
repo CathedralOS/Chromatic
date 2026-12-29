@@ -135,6 +135,22 @@ class BlinkComparison(unittest.TestCase):
         expected.extend(["Comment", data] for data in reference["comments"])
         self.assertEqual(tokenize(source)[0], expected)
 
+    def test_frameset_modes(self):
+        inputs = [
+            '<!doctype html><title>T</title><frameset cols="*,*"><frame name=left /><frameset><frame name=top></frameset><frame name=right>',
+            '<frameset>x \t<div>y\n&#13;\x0c</div><!--inside--><body><frame/>z',
+            '<frameset><noframes><p>&amp;</p></NoFrames><frame></frameset><noframes>x&amp;</noframes>',
+            '<frameset></frameset> a<frame><!--one--></html>b\t<!--two--><noframes>tail</noframes><frameset>',
+            '<frameset></html><frameset/></frame></frameset><frame></frameset></frameset><frame>',
+            '<body><frameset><frame></frameset>ok',
+            'A<frameset><frame></frameset>B',
+            '<frame name=bad><p>after',
+            '<input type=text><frameset><frame>',
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",
