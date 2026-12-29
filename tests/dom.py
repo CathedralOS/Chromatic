@@ -149,6 +149,38 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual(tree("<svg><image></image></svg><image>"),
                          SHELL + "\n|     <svg>\n|       <image>\n|     <img>")
 
+    def test_form_removal(self):
+        # After </form>, the open div has a DOM parent absent from the stack.
+        source = "<form><div><p>x</form>y</div>z"
+        expected = SHELL + '''
+|     <form>
+|       <div>
+|         <p>
+|           "x"
+|         "y"
+|     "z"'''
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
+    def test_stale_form_pointer(self):
+        self.assertEqual(tree("<div><form></div><form id=ignored>x</form><form id=accepted>"),
+                         SHELL + '''
+|     <div>
+|       <form>
+|     "x"
+|     <form>
+|       id="accepted"''')
+
+    def test_table_form(self):
+        self.assertEqual(tree("<table><form><td>A</table>"), SHELL + '''
+|     <table>
+|       <form>
+|       <tbody>
+|         <tr>
+|           <td>
+|             "A"''')
+
     def test_comments(self):
         source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
         self.assertEqual(tree(source), '''| <!-- before -->
