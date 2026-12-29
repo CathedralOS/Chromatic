@@ -1,0 +1,78 @@
+"""Offline checks for the Omega style diagnostic. Build build.omg first."""
+from pathlib import Path
+from subprocess import PIPE, run
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def styles(source, *, psi=False):
+    command = ["omega", "run", "build.omg", "--"] if psi else [ROOT / "build/chromatic"]
+    result = run([*command, "style"], cwd=ROOT, input=source.encode(), stdout=PIPE,
+                 timeout=90 if psi else 10, check=True)
+    if not result.stdout.endswith(b"\n"):
+        raise ValueError("style diagnostic missing final LF")
+    records = []
+    for line in result.stdout[:-1].decode().split("\n"):
+        fg, bg, state, name = line.split(" ", 3)
+        if state not in ("ok", "partial"):
+            raise ValueError("invalid style status")
+        records.append((name, fg, bg, state))
+    return records
+
+
+def row(name, fg="#000000ff", bg="#00000000", state="ok"):
+    return name, fg, bg, state
+
+
+class StyleTests(unittest.TestCase):
+    def test_document_order(self):
+        source = ('<html style="color:red"><body style="background-color:#abc">'
+                  '<div style="color:#123;color:blue!important;color:lime"><!--hey-->'
+                  '<span style="background-color:currentColor">X</span></div>'
+                  '<p style="background-color:inherit;color:initial">sibling')
+        expected = [
+            row("html", "#ff0000ff"), row("head", "#ff0000ff"),
+            row("body", "#ff0000ff", "#aabbccff"), row("div", "#0000ffff"),
+            row("span", "#0000ffff", "#0000ffff"), row("p", bg="#aabbccff"),
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(styles(source, psi=psi), expected)
+
+    def test_reparented_descendants(self):
+        source = ('<b style="color:red"><div style="color:blue">'
+                  '<span style="background-color:currentcolor">inside</span></b>after</div>')
+        # The new b wrapping the span was allocated after its child.
+        expected = [row("html"), row("head"), row("body"), row("b", "#ff0000ff"),
+                    row("div", "#0000ffff"), row("b", "#ff0000ff"),
+                    row("span", "#ff0000ff", "#ff0000ff")]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(styles(source, psi=psi), expected)
+
+    def test_retired_body(self):
+        self.assertEqual(styles("<div style=color:red></div><frameset><frame>"),
+                         [row("html"), row("head"), row("frameset"), row("frame")])
+
+    def test_rejected_and_duplicate_attributes(self):
+        source = ('<div style="color:red; width:10px" style="color:blue">'
+                  '<span style="color:invalid"></span><b style="color:&#35;1234"></b>'
+                  '<i style="color:#FFF; color:blue !bad"></i></div>')
+        self.assertEqual(styles(source)[3:], [
+            row("div", "#ff0000ff", state="partial"), row("span", "#ff0000ff", state="partial"),
+            row("b", "#11223344"), row("i", "#ffffffff", state="partial"),
+        ])
+
+    def test_large_subtree_and_chunk_boundaries(self):
+        source = "<div style='" + " " * 4090 + "color:red'>" + "<span>" * 512
+        self.assertEqual(styles(source)[3:], [row("div", "#ff0000ff")] + [row("span", "#ff0000ff")] * 512)
+
+    def test_bad_arguments(self):
+        result = run([ROOT / "build/chromatic", "style", "div"], cwd=ROOT,
+                     input=b"<div>", stdout=PIPE, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (64, b""))
+
+
+if __name__ == "__main__":
+    unittest.main()

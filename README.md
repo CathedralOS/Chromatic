@@ -1,6 +1,6 @@
 # Chromatic
 
-Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The native pipeline normalizes HTML newlines, tokenizes HTML and builds partial document trees. Rendering is pending.
+Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The native pipeline normalizes HTML newlines, tokenizes HTML, builds partial document trees and resolves a subset of inline CSS colors. Rendering is pending.
 
 ## Linux x86-64 quick start
 
@@ -119,7 +119,27 @@ as the fixtures. Each executable also runs 37 local color checks and 25 declarat
 The declaration tests exercise inline `color` and `background-color` values,
 source order, `!important`, inheritance and recovery after invalid syntax.
 A flag reports rejected declarations. Recovery stops beyond 64 nested blocks.
-DOM style computation, CSSOM serialization and painting remain pending.
+### Inline document colors
+
+```sh
+printf '<div style="color:teal"><p style="background-color:currentColor">Hi' | build/chromatic style
+python3 tests/styles.py -v
+python3 tests/style_blink.py -v
+```
+
+The `style` diagnostic parses a trusted document in Omega and emits one row
+per attached element in document order. Each row contains foreground and
+background in `#rrggbbaa` form, an inline declaration status and the local
+element name. A row marked `partial` had at least one invalid or unsupported
+declaration. An `ok` row can have no inline style. The status covers only
+that element's style attribute.
+
+The initial foreground is black and the initial background is transparent.
+The diagnostic ignores style elements, external sheets, user agent rules and
+presentation attributes. CSSOM serialization and painting remain pending.
+The Blink comparisons use a separate script-disabled Chromium process under
+a light color scheme. They check computed values on selected fixtures,
+including reparented nodes and 256 alpha levels.
 
 ## Headless reference
 
