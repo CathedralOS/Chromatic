@@ -348,10 +348,76 @@ class TokenTests(unittest.TestCase):
                                   ["missing-semicolon-after-character-reference",
                                    "unknown-named-character-reference"]))
 
-    def test_unsupported(self):
-        for data in (b"<h a>", b"<h a='&amp;'>", b"<h a='&#65;'>", b"<a/b>"):
-            with self.subTest(data=data):
-                tokenize(data, status=65)
+    def test_attributes(self):
+        source = (
+            "<A HREF = 'x&amp;y' href='ignored' TITLE=\"雪\r\n&#x1F30D;\" Hidden>"
+            "<B value=&#65; data-x='&fjlig;' />"
+            "</A bad/>"
+        ).encode()
+        tokens = [
+            ["StartTag", "a", {"href": "x&y", "title": "雪\n🌍", "hidden": ""}],
+            ["StartTag", "b", {"value": "A", "data-x": "fj"}, True],
+            ["EndTag", "a"],
+        ]
+        errors = ["duplicate-attribute", "end-tag-with-attributes", "end-tag-with-trailing-solidus"]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(source, psi=psi), (tokens, errors))
+
+    def test_attribute_recovery(self):
+        for source, attrs, errors in [
+            ("<a =x>", {"=x": ""}, ["unexpected-equals-sign-before-attribute-name"]),
+            ("<a x'y<z>", {"x'y<z": ""}, ["unexpected-character-in-attribute-name"] * 2),
+            ("<a x=>", {"x": ""}, ["missing-attribute-value"]),
+            ("<a x=foo=bar<>", {"x": "foo=bar<"}, ["unexpected-character-in-unquoted-attribute-value"] * 2),
+            ("<a x='1'y=2>", {"x": "1", "y": "2"}, ["missing-whitespace-between-attributes"]),
+            ("<a/b>", {"b": ""}, ["unexpected-solidus-in-tag"]),
+            ("<a x=1/>", {"x": "1/"}, []),
+            ("<a \0=x\0 y='\0' z=\"\0\">", {"�": "x�", "y": "�", "z": "�"}, ["unexpected-null-character"] * 4),
+            ("<a a A='&bogus;' a=3 b>", {"a": "", "b": ""},
+             ["duplicate-attribute", "unknown-named-character-reference", "duplicate-attribute"]),
+            ("<a Å=1 å=2>", {"Å": "1", "å": "2"}, []),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(tokenize(source.encode()), ([["StartTag", "a", attrs]], errors))
+
+    def test_attribute_references(self):
+        source = (
+            b"<x a='&amp1 &notit; &not= &copy! &notin;' b=\"&copycat;&amp;&AMP\" "
+            b"c=&not= d=&noti; e=&#65&#66; f='&bogus;' g=&amp>"
+        )
+        attrs = {"a": "&amp1 &notit; &not= ©! ∉", "b": "&copycat;&&",
+                 "c": "&not=", "d": "&noti;", "e": "AB", "f": "&bogus;", "g": "&"}
+        missing = "missing-semicolon-after-character-reference"
+        errors = [missing, missing, "unexpected-character-in-unquoted-attribute-value",
+                  missing, "unknown-named-character-reference", missing]
+        self.assertEqual(tokenize(source), ([["StartTag", "x", attrs]], errors))
+
+    def test_attribute_eof(self):
+        for tail in (b" x", b" x ", b" x=", b" x='v", b' x="v', b" x=v", b" x='v'", b" x=&noti"):
+            with self.subTest(tail=tail):
+                self.assertEqual(tokenize(b"before<a" + tail),
+                                 ([["Character", "before"]], ["eof-in-tag"]))
+        self.assertEqual(tokenize(b"<a x X"), ([], ["duplicate-attribute", "eof-in-tag"]))
+
+    def test_long_attributes(self):
+        name = "a" * 16384
+        value = "雪" * 16384
+        source = f"<a {name}='{value}' {name}b=2 {name.upper()}=3><a {name}=4>"
+        self.assertEqual(tokenize(source.encode()), ([
+            ["StartTag", "a", {name: value, name + "b": "2"}],
+            ["StartTag", "a", {name: "4"}],
+        ], ["duplicate-attribute"]))
+
+    def test_attribute_chunk_boundaries(self):
+        markup = "<x A = '&notit;' a=2 b=\"&NotEqualTilde;\" c=&#65; />"
+        attrs = {"a": "&notit;", "b": "≂\u0338", "c": "A"}
+        for split in range(1, len(markup)):
+            prefix = "x" * (4096 - split)
+            with self.subTest(split=split):
+                self.assertEqual(tokenize((prefix + markup).encode()),
+                                 ([["Character", prefix], ["StartTag", "x", attrs, True]],
+                                  ["duplicate-attribute"]))
 
     def test_no_implicit_command(self):
         for args in ([], ["token"], ["tokens", "extra"], ["preprocess-extra"]):

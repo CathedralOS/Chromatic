@@ -15,15 +15,6 @@ BINARY = ROOT / "build/chromatic"
 PIN = json.loads((ROOT / "docs/inventory.json").read_bytes())["upstream"]["html5lib"]
 REV = PIN["commit"]
 BASE = f"https://raw.githubusercontent.com/html5lib/html5lib-tests/{REV}/"
-# A new pass must never compensate for silently dropping a previous case.
-REQUIRED = {"Single Start Tag", "Empty end tag", "Empty start tag",
-            "Start/End Tag", "Two unclosed start tags", "plaintext element",
-            "Ampersand EOF", "Ampersand ampersand EOF", "Ampersand space EOF",
-            "Ampersand, number sign", "Unfinished numeric entity",
-            "Non-ASCII character reference name", "ASCII decimal entity",
-            "ASCII hexadecimal entity", "Unfinished entity", "Partial entity match at end of file",
-            "Entity with trailing semicolon (1)", "Entity with trailing semicolon (2)",
-            "Entity without trailing semicolon (1)", "Entity without trailing semicolon (2)"}
 ERRORS = {
     "0": "eof-in-doctype",
     "1": "missing-whitespace-before-doctype-name",
@@ -53,6 +44,11 @@ ERRORS = {
     "S": "noncharacter-character-reference",
     "T": "control-character-reference",
     "U": "unknown-named-character-reference",
+    "V": "unexpected-equals-sign-before-attribute-name",
+    "W": "unexpected-character-in-attribute-name",
+    "X": "missing-attribute-value",
+    "Y": "unexpected-character-in-unquoted-attribute-value",
+    "Z": "missing-whitespace-between-attributes",
     "a": "abrupt-closing-of-empty-comment",
     "f": "eof-in-comment",
     "h": "incorrectly-closed-comment",
@@ -63,7 +59,10 @@ ERRORS = {
     "t": "eof-in-tag",
     "b": "eof-before-tag-name",
     "u": "unexpected-null-character",
+    "r": "duplicate-attribute",
     "x": "end-tag-with-trailing-solidus",
+    "y": "end-tag-with-attributes",
+    "z": "unexpected-solidus-in-tag",
 }
 
 
@@ -100,6 +99,8 @@ def decode(events):
             pending = op
             if op in ("s", "e"):
                 data.append(byte)
+                attributes = {}
+                key = value = None
             elif op == "T":
                 public_id = system_id = None
         elif op == "N" and pending == "T":
@@ -139,15 +140,33 @@ def decode(events):
             tokens.append(["Comment", data.decode()])
             data.clear()
             pending = None
-        elif op == "n" and pending in ("s", "e"):
-            data.append(byte)
-        elif op == ">" and pending in ("s", "e") and byte in (0, 1):
-            if pending == "s":
-                tokens.append(["StartTag", data.decode(), {}] + ([True] if byte else []))
+        elif pending in ("s", "e"):
+            if op == "n" and key is None and not attributes:
+                data.append(byte)
+            elif op == "a" and key is None and byte == 0:
+                key = bytearray()
+                value = None
+            elif op == "k" and key is not None:
+                key.append(byte)
+            elif op == "=" and key and byte in (0, 1):
+                name = key.decode()
+                if bool(byte) != (name in attributes):
+                    raise ValueError(f"invalid duplicate flag for {name!r}")
+                if not byte:
+                    value = attributes[name] = bytearray()
+                key = None
+            elif op == "w" and value is not None:
+                value.append(byte)
+            elif op == ">" and key is None and byte in (0, 1):
+                if pending == "s":
+                    attrs = {k: v.decode() for k, v in attributes.items()}
+                    tokens.append(["StartTag", data.decode(), attrs] + ([True] if byte else []))
+                else:
+                    tokens.append(["EndTag", data.decode()])
+                data.clear()
+                pending = None
             else:
-                tokens.append(["EndTag", data.decode()])
-            data.clear()
-            pending = None
+                raise ValueError(f"invalid tag event {(op, byte)!r}")
         else:
             raise ValueError(f"invalid tokenizer event {(op, byte)!r}")
     if pending == "[":
@@ -161,10 +180,8 @@ def decode(events):
     return tokens, errors  # Any uncommitted tag is discarded at EOF.
 
 
-def check(suite, tests, required):
-    passed = set()
-    pass_count = 0
-    failed = unsupported = other_state = 0
+def check(suite, tests):
+    passed = failed = other_state = 0
     for index, case in enumerate(tests, 1):
         label = case["description"]
         if "Data state" not in case.get("initialStates", ["Data state"]):
@@ -172,40 +189,30 @@ def check(suite, tests, required):
             continue
         try:
             result = run([BINARY, "tokens"], input=case["input"].encode(), stdout=PIPE, timeout=5)
-            if result.returncode == 65 and label not in required:
-                unsupported += 1
-                continue
             if result.returncode:
                 raise ValueError(f"exit {result.returncode}")
             expected = case["output"], [e["code"] for e in case.get("errors", [])]
             actual = decode(result.stdout)
             if actual != expected:
                 raise ValueError(f"expected {expected!r}, got {actual!r}")
-            passed.add(label)
-            pass_count += 1
+            passed += 1
         except (TimeoutExpired, ValueError, KeyError) as error:
             failed += 1
             print(f"FAIL {suite} #{index} {label}: {error}")
-    print(f"html5lib {suite}: {len(tests)} total, {pass_count} passed, "
-          f"{failed} failed, {unsupported + other_state} unsupported "
-          f"({other_state} other initial state, {unsupported} exit 65)")
-    return int(bool(failed or required - passed))
+    print(f"html5lib {suite}: {len(tests)} total, {passed} passed, "
+          f"{failed} failed, {other_state} other initial state")
+    return int(failed != 0 or passed == 0)
 
 
 def main():
     tests = corpus()
-    # The pinned file contains 17 comments and 5 DOCTYPEs in the Data state.
-    required = REQUIRED | {case["description"] for case in tests
-                           if any(token[0] in ("Comment", "DOCTYPE") for token in case["output"])}
-    failed = check("test1.test", tests, required)
+    failed = check("test1.test", tests)
     for pin in PIN["entity_suites"]:
         cases = corpus(pin)
-        # Exercise the complete suite, allowing exit 65 only for attribute fixtures.
-        text = [t for t in cases if not t["input"].startswith("<h a=")]
-        if (len(cases) != pin["cases"] or len(cases) - len(text) != pin["attributes"]
-                or any(t.get("initialStates") or t.get("doubleEscaped") for t in cases)):
+        if len(cases) != pin["cases"] or any(t.get("initialStates") or t.get("doubleEscaped")
+                                              for t in cases):
             raise ValueError(f"unexpected character reference corpus for {pin['path']}")
-        failed |= check(pin["path"], cases, {t["description"] for t in text})
+        failed |= check(pin["path"], cases)
     for pin in PIN["doctype_suites"]:
         # Scope by input and initial state only. No expected-output filtering.
         cases = [t for t in corpus(pin)
@@ -213,7 +220,7 @@ def main():
                  and "Data state" in t.get("initialStates", ["Data state"])]
         if len(cases) != pin["cases"] or any(t.get("doubleEscaped") for t in cases):
             raise ValueError(f"unexpected DOCTYPE selection for {pin['path']}")
-        failed |= check(pin["path"] + " DOCTYPE", cases, {t["description"] for t in cases})
+        failed |= check(pin["path"] + " DOCTYPE", cases)
     return failed
 
 

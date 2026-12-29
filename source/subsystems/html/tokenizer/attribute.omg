@@ -1,0 +1,326 @@
+use source/subsystems/html/tokenizer/ascii.omg;
+use source/subsystems/html/tokenizer/names.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// WHATWG attribute states. Only names live beyond the byte being consumed.
+// Keep parsing rejected values so their diagnostics remain observable.
+public data Phase [copy] {
+    case BeforeName;
+    case Name;
+    case AfterName;
+    case BeforeValue;
+    case Quoted;
+    case Unquoted;
+    case AfterQuoted;
+    case Slash;
+}
+
+public data State {
+    phase: Phase;
+    quote: u8;
+    start: u64;
+    seen: bool8;
+    discard: bool8;
+    end_tag: bool8;
+}
+
+public data Problem [copy] {
+    case None;
+    case Null;
+    case EqualsBeforeName;
+    case InvalidName;
+    case MissingValue;
+    case InvalidUnquoted;
+    case MissingSpace;
+    case UnexpectedSlash;
+}
+
+public data Decision [copy] {
+    case Pending;
+    case Accepted;
+    case Duplicate;
+}
+
+public data Action [copy] {
+    case Pending;
+    case Key(first: bool8, byte: u8);
+    case Value(byte: u8);
+    case Reference;
+    case Reconsume;
+    case Commit(end_tag: bool8, has_attributes: bool8, self_closing: bool8);
+    case Eof;
+    case AllocationFailed;
+}
+
+public data Step [copy] {
+    problem: Problem;
+    decision: Decision;
+    action: Action;
+}
+
+const SLASH: u8 = 47;
+const GT: u8 = 62;
+const EQUALS: u8 = 61;
+const DOUBLE: u8 = 34;
+const SINGLE: u8 = 39;
+const LT: u8 = 60;
+
+public machine begin(
+    state: @mutable State,
+    names: @mutable |buffer|::DynamicBuffer<u8>,
+    slash: bool8,
+    end_tag: bool8
+)
+    reaches none
+{
+    |buffer|::clear::<u8>(names);
+    state.phase = match slash {
+        true -> Phase::Slash,
+        false -> Phase::BeforeName
+    };
+    state.seen = false;
+    state.discard = false;
+    state.end_tag = end_tag;
+}
+
+machine commit(
+    state: @State,
+    slash: bool8
+) -> Action
+    reaches none
+{
+    Action::Commit {
+        end_tag: state.end_tag,
+        has_attributes: state.seen,
+        self_closing: slash
+    }
+}
+
+machine append_key(
+    names: @mutable |buffer|::DynamicBuffer<u8>,
+    byte: u8
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match byte == 0 {
+        true -> |names|::add_byte(names, 239) && |names|::add_byte(names, 191) && |names|::add_byte(names, 189),
+        false -> |names|::add_byte(names, byte)
+    };
+    ok
+}
+
+machine key(
+    state: @mutable State,
+    names: @mutable |buffer|::DynamicBuffer<u8>,
+    byte: u8,
+    first: bool8
+) -> Step
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable step: Step;
+    match first {
+        true -> {
+            state.seen = true;
+            state.start = names.length;
+            state.discard = false;
+            state.phase = Phase::Name;
+        },
+        false -> {}
+    };
+    step.problem = match {
+        byte == 0 -> Problem::Null,
+        byte == EQUALS -> Problem::EqualsBeforeName,
+        byte == DOUBLE || byte == SINGLE || byte == LT -> Problem::InvalidName,
+        _ -> Problem::None
+    };
+    let folded: u8 = |ascii|::lower(byte);
+    step.action = match append_key(names, folded) {
+        true -> Action::Key { first: first, byte: folded },
+        false -> Action::AllocationFailed
+    };
+    step
+}
+
+machine close_name(
+    state: @mutable State,
+    names: @mutable |buffer|::DynamicBuffer<u8>,
+    step: @mutable Step
+)
+    reaches |virtual_memory|::OsPageMemory
+{
+    match |names|::finish(names, state.start) {
+        |names|::Result::Accepted -> {
+            step.decision = Decision::Accepted;
+        },
+        |names|::Result::Duplicate -> {
+            step.decision = Decision::Duplicate;
+            state.discard = true;
+        },
+        |names|::Result::Failed -> {
+            step.action = Action::AllocationFailed;
+        }
+    };
+}
+
+machine name(
+    state: @mutable State,
+    names: @mutable |buffer|::DynamicBuffer<u8>,
+    byte: u8
+) -> Step
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable step: Step;
+    let active: bool8 = state.phase in Phase::Name;
+    match {
+        |ascii|::space(byte) -> {
+            match active {
+                true -> {
+                    state.phase = Phase::AfterName;
+                },
+                false -> {}
+            };
+        },
+        byte == GT -> {
+            step.action = commit(state, false);
+        },
+        byte == SLASH -> {
+            state.phase = Phase::Slash;
+        },
+        byte == EQUALS && !(state.phase in Phase::BeforeName) -> {
+            state.phase = Phase::BeforeValue;
+        },
+        _ -> {
+            step = key(state, names, byte, !active);
+        }
+    };
+    match active && (!(state.phase in Phase::Name) || byte == GT) {
+        true -> {
+            close_name(state, names, @mutable step);
+        },
+        false -> {}
+    };
+    step
+}
+
+machine value(
+    state: @mutable State,
+    byte: u8
+) -> Step
+    reaches none
+{
+    mutable step: Step;
+    let before: bool8 = state.phase in Phase::BeforeValue;
+    let quoted: bool8 = state.phase in Phase::Quoted;
+    match {
+        quoted && byte == state.quote -> {
+            state.phase = Phase::AfterQuoted;
+        },
+        !quoted && |ascii|::space(byte) -> {
+            match before {
+                true -> {},
+                false -> {
+                    state.phase = Phase::BeforeName;
+                }
+            };
+        },
+        before && (byte == SINGLE || byte == DOUBLE) -> {
+            state.quote = byte;
+            state.phase = Phase::Quoted;
+        },
+        !quoted && byte == GT -> {
+            match before {
+                true -> {
+                    step.problem = Problem::MissingValue;
+                },
+                false -> {}
+            };
+            step.action = commit(state, false);
+        },
+        _ -> {
+            match before {
+                true -> {
+                    state.phase = Phase::Unquoted;
+                },
+                false -> {}
+            };
+            step.problem = match {
+                byte == 0 -> Problem::Null,
+                !quoted && (byte == SINGLE || byte == DOUBLE || byte == LT || byte == EQUALS || byte == 96) -> Problem::InvalidUnquoted,
+                _ -> Problem::None
+            };
+            step.action = match {
+                byte == 38 -> Action::Reference,
+                state.discard -> Action::Pending,
+                _ -> Action::Value { byte: byte }
+            };
+        }
+    };
+    step
+}
+
+machine separator(
+    state: @mutable State,
+    byte: u8
+) -> Step
+    reaches none
+{
+    mutable step: Step;
+    let slash: bool8 = state.phase in Phase::Slash;
+    match {
+        byte == GT -> {
+            step.action = commit(state, slash);
+        },
+        !slash && byte == SLASH -> {
+            state.phase = Phase::Slash;
+        },
+        !slash && |ascii|::space(byte) -> {
+            state.phase = Phase::BeforeName;
+        },
+        _ -> {
+            step.problem = match slash {
+                true -> Problem::UnexpectedSlash,
+                false -> Problem::MissingSpace
+            };
+            state.phase = Phase::BeforeName;
+            step.action = Action::Reconsume;
+        }
+    };
+    step
+}
+
+public machine push(
+    state: @mutable State,
+    names: @mutable |buffer|::DynamicBuffer<u8>,
+    byte: u8
+) -> Step
+    reaches |virtual_memory|::OsPageMemory
+{
+    transition state.phase {
+        Phase::BeforeName -> name(state, names, byte),
+        Phase::Name -> name(state, names, byte),
+        Phase::AfterName -> name(state, names, byte),
+        Phase::BeforeValue -> value(state, byte),
+        Phase::Quoted -> value(state, byte),
+        Phase::Unquoted -> value(state, byte),
+        Phase::AfterQuoted -> separator(state, byte),
+        Phase::Slash -> separator(state, byte)
+    }
+}
+
+public machine finish(
+    state: @mutable State,
+    names: @mutable |buffer|::DynamicBuffer<u8>
+) -> Step
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable step: Step;
+    step.action = Action::Eof;
+    match state.phase in Phase::Name {
+        true -> {
+            close_name(state, names, @mutable step);
+        },
+        false -> {}
+    };
+    step
+}

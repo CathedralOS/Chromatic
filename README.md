@@ -29,18 +29,18 @@ python3 tests/tokens.py -v
 python3 tests/html5lib.py
 ```
 
-The CLI takes exactly one command. Exit 64 indicates invalid arguments. The `tokens` command starts in HTML Data state and handles text, simple start and end tags, ASCII case folding, self-closing tags, named and numeric character references in text, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names are provisional until the commit record. This trace is a diagnostic interface and may change.
+The CLI takes exactly one command. Exit 64 indicates invalid arguments. The `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
 
-Attributes and some recovery states are pending. Exit 65 indicates unsupported input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
+The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The system page allocator grows the name buffer on demand. Its capacity is reused across tags and released when the stream ends. Exit 71 indicates a name storage failure. The exact duplicate check scans previous names and may take quadratic time on tags with many distinct names. Address this before accepting untrusted input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
 
 The html5lib check verifies seven pinned files against their SHA-256 digests and caches them under `build/`. It compares tokens and ordered parse error codes, excluding source locations.
 
 | Selection | Required passes | Unsupported input | Other initial state |
 |---|---:|---:|---:|
-| test1.test | 42 | 14 | 13 |
+| test1.test | 56 | 0 | 13 |
 | numericEntities.test | 336 | 0 | 0 |
 | namedEntities.test | 4,210 | 0 | 0 |
-| entities.test | 71 | 9 | 0 |
+| entities.test | 80 | 0 | 0 |
 | test2–4, Data-state inputs starting with DOCTYPE | 849 | 0 | 0 |
 
 The [named reference generator](tools/entities/README.md) produces the checked-in Omega data from a pinned WHATWG snapshot. Keep the [upstream notice](tools/entities/NOTICE.txt) with binary distributions. Building the engine does not require Python or network access to WHATWG.
@@ -55,6 +55,6 @@ node --test tools/reference/chromium.test.mjs tests/reference.mjs
 python3 tests/blink.py -v
 ```
 
-The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. The markup checks compare DOCTYPE fields, processing instructions and 1,029 comment tokens against Blink DOM data in static fixtures. A browser upgrade fails the pin check until the reference is reviewed.
+The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. The markup checks compare ordered attributes, DOCTYPE fields, processing instructions and 1,029 comment tokens against Blink DOM data in static fixtures. A browser upgrade fails the pin check until the reference is reviewed.
 
 Processing instructions such as `<?pi>` emit a target and data. Invalid and reserved targets become comments. A known difference between stages is visible with `<?a x\0y>`, where `\0` denotes a NUL byte. The [HTML processing instruction data state](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-data-state) appends that byte to the token. Pinned Blink exposes U+FFFD in its DOM. The comparison records both results separately. Verify replacement at the native DOM boundary when that stage exists.
