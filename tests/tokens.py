@@ -299,8 +299,57 @@ class TokenTests(unittest.TestCase):
                                  ([["Character", prefix + "😀😀A!"]],
                                   ["missing-semicolon-after-character-reference"]))
 
+    def test_named_references(self):
+        source = (b"&lt;A&gt;&AMP;&Afr;&NotEqualTilde;&fjlig;&notin;&notit;"
+                  b"<p>&amP;&copy=&#65;&amp;lt;&no")
+        tokens = [
+            ["Character", "<A>&𝔄≂\u0338fj∉¬it;"],
+            ["StartTag", "p", {}],
+            ["Character", "&amP;©=A&lt;&no"],
+        ]
+        errors = ["missing-semicolon-after-character-reference",
+                  "unknown-named-character-reference",
+                  "missing-semicolon-after-character-reference"]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(source, psi=psi), (tokens, errors))
+
+    def test_longest_named_match(self):
+        missing = "missing-semicolon-after-character-reference"
+        unknown = "unknown-named-character-reference"
+        for source, text, errors in [
+            ("&notindot;", "⋵\u0338", []),
+            ("&notindot", "¬indot", [missing]),
+            ("&notinva;&notin", "∉¬in", [missing]),
+            ("&copycat;&copysr;", "©cat;℗", [missing]),
+            ("&frac12xy;", "½xy;", [missing]),
+            ("&lt&GT", "<>", [missing, missing]),
+            ("&1;&f&no;", "&1;&f&no;", [unknown, unknown]),
+            ("&unknown-name;&snow雪;", "&unknown-name;&snow雪;", []),
+            ("&unknown;;&amp;", "&unknown;;&", [unknown]),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(tokenize(source.encode()), ([["Character", text]], errors))
+
+    def test_long_ambiguous_ampersand(self):
+        run = b"Z9" * 32768
+        source = b"&" + run + b";&amp;<b>&" + run
+        tokens = [["Character", "&" + run.decode() + ";&"],
+                  ["StartTag", "b", {}], ["Character", "&" + run.decode()]]
+        self.assertEqual(tokenize(source), (tokens, ["unknown-named-character-reference"]))
+
+    def test_named_reference_chunk_boundaries(self):
+        markup = "&CounterClockwiseContourIntegral;&notit;&acE;&zzz;"
+        for split in range(1, len(markup)):
+            prefix = "a" * (4096 - split)
+            with self.subTest(split=split):
+                self.assertEqual(tokenize((prefix + markup).encode()),
+                                 ([["Character", prefix + "∳¬it;∾\u0333&zzz;"]],
+                                  ["missing-semicolon-after-character-reference",
+                                   "unknown-named-character-reference"]))
+
     def test_unsupported(self):
-        for data in (b"<h a>", b"&amp;", b"&1", b"&f", b"<h a='&#65;'>", b"<a/b>"):
+        for data in (b"<h a>", b"<h a='&amp;'>", b"<h a='&#65;'>", b"<a/b>"):
             with self.subTest(data=data):
                 tokenize(data, status=65)
 

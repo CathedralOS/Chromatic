@@ -29,11 +29,21 @@ python3 tests/tokens.py -v
 python3 tests/html5lib.py
 ```
 
-The CLI takes exactly one command. Exit 64 indicates invalid arguments. The `tokens` command starts in HTML Data state and handles text, simple start and end tags, ASCII case folding, self-closing tags, decimal and hexadecimal character references in text, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names are provisional until the commit record. This trace is a diagnostic interface and may change.
+The CLI takes exactly one command. Exit 64 indicates invalid arguments. The `tokens` command starts in HTML Data state and handles text, simple start and end tags, ASCII case folding, self-closing tags, named and numeric character references in text, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names are provisional until the commit record. This trace is a diagnostic interface and may change.
 
-Attributes, named character references and some recovery states are pending. Exit 65 indicates unsupported input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
+Attributes and some recovery states are pending. Exit 65 indicates unsupported input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
 
-The html5lib check downloads five MIT-licensed test files from the pinned revision, checks each SHA-256 digest and caches the files under `build/`. It compares tokens and ordered parse error codes, excluding source locations. In `test1.test`, 36 of 69 cases are required passes, 20 currently return unsupported and 13 require other initial states. In `test2.test` through `test4.test`, the runner selects all 849 Data-state cases starting with a case-insensitive `<!DOCTYPE`. All 849 must pass, along with all 336 cases in `numericEntities.test`. The offline tests also check native and Psi agreement on mixed markup and recovery.
+The html5lib check verifies seven pinned files against their SHA-256 digests and caches them under `build/`. It compares tokens and ordered parse error codes, excluding source locations.
+
+| Selection | Required passes | Unsupported input | Other initial state |
+|---|---:|---:|---:|
+| test1.test | 42 | 14 | 13 |
+| numericEntities.test | 336 | 0 | 0 |
+| namedEntities.test | 4,210 | 0 | 0 |
+| entities.test | 71 | 9 | 0 |
+| test2–4, Data-state inputs starting with DOCTYPE | 849 | 0 | 0 |
+
+The [named reference generator](tools/entities/README.md) produces the checked-in Omega data from a pinned WHATWG snapshot. Keep the [upstream notice](tools/entities/NOTICE.txt) with binary distributions. Building the engine does not require Python or network access to WHATWG.
 
 ## Headless reference
 

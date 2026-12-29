@@ -21,7 +21,9 @@ REQUIRED = {"Single Start Tag", "Empty end tag", "Empty start tag",
             "Ampersand EOF", "Ampersand ampersand EOF", "Ampersand space EOF",
             "Ampersand, number sign", "Unfinished numeric entity",
             "Non-ASCII character reference name", "ASCII decimal entity",
-            "ASCII hexadecimal entity"}
+            "ASCII hexadecimal entity", "Unfinished entity", "Partial entity match at end of file",
+            "Entity with trailing semicolon (1)", "Entity with trailing semicolon (2)",
+            "Entity without trailing semicolon (1)", "Entity without trailing semicolon (2)"}
 ERRORS = {
     "0": "eof-in-doctype",
     "1": "missing-whitespace-before-doctype-name",
@@ -50,6 +52,7 @@ ERRORS = {
     "R": "surrogate-character-reference",
     "S": "noncharacter-character-reference",
     "T": "control-character-reference",
+    "U": "unknown-named-character-reference",
     "a": "abrupt-closing-of-empty-comment",
     "f": "eof-in-comment",
     "h": "incorrectly-closed-comment",
@@ -195,12 +198,14 @@ def main():
     required = REQUIRED | {case["description"] for case in tests
                            if any(token[0] in ("Comment", "DOCTYPE") for token in case["output"])}
     failed = check("test1.test", tests, required)
-    numeric = PIN["numeric_suite"]
-    cases = corpus(numeric)
-    if len(cases) != numeric["cases"] or any(t.get("initialStates") or t.get("doubleEscaped")
-                                             for t in cases):
-        raise ValueError(f"unexpected numeric reference corpus for {numeric['path']}")
-    failed |= check(numeric["path"], cases, {t["description"] for t in cases})
+    for pin in PIN["entity_suites"]:
+        cases = corpus(pin)
+        # Exercise the complete suite, allowing exit 65 only for attribute fixtures.
+        text = [t for t in cases if not t["input"].startswith("<h a=")]
+        if (len(cases) != pin["cases"] or len(cases) - len(text) != pin["attributes"]
+                or any(t.get("initialStates") or t.get("doubleEscaped") for t in cases)):
+            raise ValueError(f"unexpected character reference corpus for {pin['path']}")
+        failed |= check(pin["path"], cases, {t["description"] for t in text})
     for pin in PIN["doctype_suites"]:
         # Scope by input and initial state only. No expected-output filtering.
         cases = [t for t in corpus(pin)

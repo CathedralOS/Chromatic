@@ -1,9 +1,12 @@
+use source/subsystems/html/tokenizer/named.omg;
 use source/subsystems/html/tokenizer/ascii.omg;
 
 // WHATWG HTML character reference states. Input is consumed once, even for
 // an arbitrarily long number. Only the prefix spelling is needed for recovery.
 public data Phase [copy] {
     case Ampersand;
+    case Named;
+    case Ambiguous;
     case Hash;
     case HexStart;
     case Digits;
@@ -11,6 +14,7 @@ public data Phase [copy] {
 
 public data State {
     phase: Phase;
+    search: |named|::Search;
     value: u32;
     // 0 for decimal, otherwise the original 'x' or 'X'.
     marker: u8;
@@ -27,7 +31,9 @@ public data Problem [copy] {
 
 public data Step [copy] {
     case Pending;
-    case Unsupported;
+    case Named(output: |named|::Output);
+    case Literal(byte: u8);
+    case EndAmbiguous(unknown: bool8);
     case Ampersand;
     case NoDigits(marker: u8);
     case Scalar(value: u32, problem: Problem, missing_semicolon: bool8);
@@ -88,12 +94,15 @@ public machine finish(
 ) -> Step
     reaches none
 {
-    transition state.phase {
+    let step: Step = match state.phase {
+        Phase::Named -> Step::Named { output: |named|::complete(@state.search, false, false) },
+        Phase::Ambiguous -> Step::Pending,
         Phase::Ampersand -> Step::Ampersand,
         Phase::Hash -> Step::NoDigits { marker: 0 },
         Phase::HexStart -> Step::NoDigits { marker: state.marker },
         Phase::Digits -> resolve(state.value, true)
-    }
+    };
+    step
 }
 
 public machine push(
@@ -104,14 +113,26 @@ public machine push(
 {
     let digit: bool8 = byte >= 48 && byte <= 57;
     let folded: u8 = |ascii|::lower(byte);
+    let alnum: bool8 = digit || (folded >= 97 && folded <= 122);
     let step: Step = match {
+        state.phase in Phase::Ambiguous -> {
+            match alnum {
+                true -> Step::Literal { byte: byte },
+                false -> Step::EndAmbiguous { unknown: byte == 59 }
+            }
+        },
+        state.phase in Phase::Named -> named_byte(state, byte, alnum),
         (state.phase in Phase::Ampersand) && byte == 35 -> {
             state.phase = Phase::Hash;
             Step::Pending
         },
         state.phase in Phase::Ampersand -> {
-            match digit || (folded >= 97 && folded <= 122) {
-                true -> Step::Unsupported,
+            match alnum {
+                true -> {
+                    state.phase = Phase::Named;
+                    |named|::begin(@mutable state.search);
+                    named_byte(state, byte, alnum)
+                },
                 false -> Step::Ampersand
             }
         },
@@ -150,9 +171,49 @@ public machine reconsume(
     reaches none
 {
     transition step {
+        Step::Named { output } -> output.retry,
+        Step::EndAmbiguous { unknown as _ } -> true,
         Step::Ampersand -> true,
         Step::NoDigits { marker as _ } -> true,
         Step::Scalar { value as _, problem as _, missing_semicolon } -> missing_semicolon,
+        _ -> false
+    }
+}
+
+// If no candidate matched, consume the rest of the alphanumeric run as
+// literal bytes. Only a following semicolon makes this an unknown name.
+machine named_byte(
+    state: @mutable State,
+    byte: u8,
+    alnum: bool8
+) -> Step
+    reaches none
+{
+    let step: Step = match |named|::push(@mutable state.search, byte) {
+        |named|::Result::More -> Step::Pending,
+        |named|::Result::Emit { output } -> {
+            match state.search.matched == 0 && alnum {
+                true -> {
+                    state.phase = Phase::Ambiguous;
+                },
+                false -> {}
+            };
+            Step::Named { output: output }
+        }
+    };
+    step
+}
+
+public machine continuing(
+    step: Step,
+    state: @State
+) -> bool8
+    reaches none
+{
+    transition step {
+        Step::Pending -> true,
+        Step::Literal { byte as _ } -> true,
+        Step::Named { output as _ } -> state.phase in Phase::Ambiguous,
         _ -> false
     }
 }

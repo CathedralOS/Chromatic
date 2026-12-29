@@ -1,4 +1,5 @@
 """Compare HTML token data with observations from pinned Blink."""
+from html.entities import html5
 from itertools import product
 import json
 from subprocess import PIPE, run
@@ -44,6 +45,15 @@ class BlinkComparison(unittest.TestCase):
                   0xD800, 0xFDD0, 0xFFFF, 0x1F30D, 0x10FFFF, 0x110000]
         source = "text:" + "".join(f"&#{n};&#x{n:X};" for n in points)
         encoded = (source + "&&#65!&#x;&#X1f600&").encode()
+        reference = self.capture(encoded)
+        self.assertTrue(reference["bodyText"].startswith("text:"))
+        self.assertEqual(tokenize(encoded)[0], [["Character", reference["bodyText"]]])
+
+    def test_named_references(self):
+        # Python supplies spellings only. Blink provides the expected values.
+        self.assertEqual(len(html5), 2231)
+        source = "text:" + "|".join("&" + name for name in sorted(html5))
+        encoded = (source + "|&notindot;&notinva;&notit;&copy=1&bogus;&amp;lt;&notin").encode()
         reference = self.capture(encoded)
         self.assertTrue(reference["bodyText"].startswith("text:"))
         self.assertEqual(tokenize(encoded)[0], [["Character", reference["bodyText"]]])
