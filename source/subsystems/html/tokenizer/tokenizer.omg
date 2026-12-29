@@ -1,9 +1,11 @@
+use source/subsystems/html/tokenizer/instruction.omg;
 use source/subsystems/html/tokenizer/comment.omg;
 // WHATWG HTML tokenizer in the Data state. Input is newline-normalized UTF-8.
 // Events stream a provisional tag name to the consumer. Only EmitTag commits it.
 public data Mode [copy] {
     case Data;
     case Comment;
+    case Instruction;
     case TagOpen;
     case EndOpen;
     case TagName;
@@ -14,11 +16,13 @@ public data Mode [copy] {
 public data Tokenizer {
     mode: Mode;
     comment: |comment|::State;
+    instruction: |instruction|::State;
     end_tag: bool8;
 }
 
 public data Event [copy] {
     case Pending;
+    case Instruction(step: |instruction|::Step);
     case Comment(change: |comment|::Change);
     case Character(byte: u8);
     case BeginTag(end_tag: bool8, first: u8);
@@ -57,6 +61,7 @@ public machine push(
 {
     transition state.mode {
         Mode::Comment -> in_comment(state, byte),
+        Mode::Instruction -> in_instruction(state, byte),
         Mode::Data -> in_data(state, byte),
         Mode::TagOpen -> open_tag(state, byte, false),
         Mode::EndOpen -> open_tag(state, byte, true),
@@ -108,7 +113,10 @@ machine open_tag(
                 change: |comment|::bogus(@mutable state.comment, |comment|::Problem::InvalidEnd)
             }
         },
-        byte == 63 -> Event::Unsupported,
+        byte == 63 -> {
+            state.mode = Mode::Instruction;
+            Event::Instruction { step: |instruction|::begin(@mutable state.instruction) }
+        },
         byte == 33 -> {
             state.mode = Mode::Comment;
             |comment|::reset(@mutable state.comment);
@@ -180,6 +188,7 @@ public machine finish(
 {
     let event: Event = match state.mode {
         Mode::Comment -> Event::Comment { change: |comment|::finish(@state.comment) },
+        Mode::Instruction -> Event::Instruction { step: |instruction|::Step::Eof },
         Mode::Data -> Event::Pending,
         Mode::TagOpen -> Event::EofBeforeName { end_tag: false },
         Mode::EndOpen -> Event::EofBeforeName { end_tag: true },
@@ -216,7 +225,28 @@ public machine reconsume(
 {
     transition event {
         Event::InvalidOpen -> true,
+        Event::Instruction { step } -> (step in |instruction|::Step::Convert) || (step in |instruction|::Step::RestoreQuestion),
         Event::Comment { change } -> change.retry,
         _ -> false
     }
+}
+
+machine in_instruction(
+    state: @mutable Tokenizer,
+    byte: u8
+) -> Event
+    reaches none
+{
+    let step: |instruction|::Step = |instruction|::push(@mutable state.instruction, byte);
+    match step {
+        |instruction|::Step::Commit -> {
+            state.mode = Mode::Data;
+        },
+        |instruction|::Step::Convert { problem as _ } -> {
+            state.mode = Mode::Comment;
+            state.comment.phase = |comment|::Phase::Bogus;
+        },
+        _ -> {}
+    };
+    Event::Instruction { step: step }
 }

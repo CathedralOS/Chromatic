@@ -76,9 +76,16 @@ async function capture(send) {
   const {result, exceptionDetails} = await page('Runtime.evaluate', {
     expression: `(() => {
       const comments = [];
-      const walker = document.createTreeWalker(document, NodeFilter.SHOW_COMMENT);
-      while (walker.nextNode()) comments.push(walker.currentNode.data);
-      return {title: document.title, bodyText: document.body?.textContent ?? null, comments};
+      const instructions = [];
+      const walker = document.createTreeWalker(document,
+        NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_PROCESSING_INSTRUCTION);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.nodeType === Node.COMMENT_NODE) comments.push(node.data);
+        else instructions.push({target: node.target, data: node.data});
+      }
+      return {title: document.title, bodyText: document.body?.textContent ?? null,
+              comments, instructions};
     })()`,
     returnByValue: true,
   });
