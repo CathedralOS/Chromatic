@@ -213,9 +213,13 @@ machine link(
 ) -> bool8
     reaches none
 {
-    let ok: bool8 = match pos.valid && pos.container < index && pos.previous < index && pos.next < index && index < items.length {
+    let ok: bool8 = match pos.valid && index != 0 && index < items.length && pos.container < items.length && pos.previous < items.length && pos.next < items.length
+            && index != pos.container && index != pos.previous && index != pos.next {
         false -> false,
         true -> {
+            items[index].parent = pos.container;
+            items[index].previous = pos.previous;
+            items[index].next = pos.next;
             match pos.previous == 0 {
                 true -> {
                     items[pos.container].first = index;
@@ -251,13 +255,10 @@ machine publish(
 {
     let index: u64 = store.nodes.length;
     let inserted: u64 = match {
-        !pos.valid || pos.container >= index -> 0,
+        !pos.valid || pos.container >= index || pos.previous >= index || pos.next >= index -> 0,
         start > stop || stop > store.bytes.length || name_length > stop - start -> 0,
         _ -> {
             mutable node: Node;
-            node.parent = pos.container;
-            node.previous = pos.previous;
-            node.next = pos.next;
             node.kind = kind;
             node.start = start;
             node.name_end = start + name_length;
@@ -565,4 +566,151 @@ public machine detach(
         }
     };
     ok
+}
+
+// After reparenting a parent may have a larger ID than its child.
+// Bound the walk by the number of allocated nodes and require an
+// unbroken chain to the document that never visits the excluded node.
+machine connected(
+    items: @[Node],
+    cursor: u64,
+    excluded: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        remaining == 0 || cursor >= items.length || cursor == excluded -> false,
+        cursor == 0 -> items[0].kind in Kind::Document,
+        !(items[cursor].kind in Kind::Element) -> false,
+        !attached(items, items[cursor].parent, cursor) -> false,
+        _ -> connected(items, items[cursor].parent, excluded, remaining - 1)
+    };
+    ok
+}
+
+public machine reparent(
+    store: @mutable Store,
+    node: u64,
+    container: u64,
+    before: u64
+) -> bool8
+    reaches none
+{
+    let pos: Position = match before == 0 {
+        true -> tail(store, container),
+        false -> in_front(store, before)
+    };
+    let items: @[Node] = nodes(store);
+    let ok: bool8 = match {
+        node == 0 || node >= items.length || !pos.valid || pos.container != container -> false,
+        !(items[node].kind in Kind::Element) || !attached(items, items[node].parent, node) -> false,
+        !connected(items, items[node].parent, node, items.length) -> false,
+        !connected(items, container, node, items.length) -> false,
+        // In the two adjacent cases removing the node would invalidate
+        // the saved position. Both already have the requested order.
+        pos.previous == node || before == node -> true,
+        _ -> {
+            let previous_parent: u64 = items[node].parent;
+            match detach(store, previous_parent, node) {
+                false -> false,
+                true -> link(|buffer|::as_mut_slice::<Node>(@mutable store.nodes), pos, node)
+            }
+        }
+    };
+    ok
+}
+
+// Check the whole child list before changing any of its parent links.
+machine children_valid(
+    items: @[Node],
+    container: u64,
+    cursor: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        cursor == 0 -> true,
+        cursor >= items.length || remaining == 0 || !attached(items, container, cursor) -> false,
+        _ -> children_valid(items, container, items[cursor].next, remaining - 1)
+    };
+    ok
+}
+
+machine adopt(
+    items: @mutable [Node],
+    wrapper: u64,
+    cursor: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        cursor == 0 -> true,
+        cursor >= items.length || remaining == 0 -> false,
+        _ -> {
+            let next: u64 = items[cursor].next;
+            items[cursor].parent = wrapper;
+            adopt(items, wrapper, next, remaining - 1)
+        }
+    };
+    ok
+}
+
+// clone_element has appended wrapper after the original children.
+// Move that entire range below wrapper without changing sibling order.
+machine wrap(
+    items: @mutable [Node],
+    container: u64,
+    wrapper: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        container >= items.length || wrapper == 0 || wrapper >= items.length -> false,
+        _ -> {
+            let first: u64 = items[container].first;
+            let last: u64 = items[wrapper].previous;
+            let budget: u64 = items.length;
+            match {
+                last == 0 -> first == wrapper,
+                last >= items.length -> false,
+                _ -> {
+                    items[last].next = 0;
+                    items[wrapper].previous = 0;
+                    items[container].first = wrapper;
+                    items[wrapper].first = first;
+                    items[wrapper].last = last;
+                    adopt(items, wrapper, first, budget)
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine wrap_children(
+    store: @mutable Store,
+    container: u64,
+    original: u64
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    let items: @[Node] = nodes(store);
+    let result: u64 = match {
+        container == 0 || container >= items.length || !(items[container].kind in Kind::Element) -> 0,
+        !children_valid(items, container, items[container].first, items.length) -> 0,
+        _ -> {
+            let wrapper: u64 = clone_element(store, original, container, 0);
+            match wrapper != 0 && wrap(|buffer|::as_mut_slice::<Node>(@mutable store.nodes), container, wrapper) {
+                true -> wrapper,
+                false -> 0
+            }
+        }
+    };
+    result
 }

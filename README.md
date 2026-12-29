@@ -71,7 +71,7 @@ python3 tests/tree_runner.py -v
 python3 tests/trees.py --backend native --check-baseline
 ```
 
-The stack tests exercise growth, lookup and removal of an open element while retaining its DOM descendants. They also check sibling links, insertion before an existing node and text coalescing on either side of a table. Formatting checks cover marker boundaries and the limit of three equivalent entries, including reordered attributes. The parser stores stable node indices and stack positions separately. Stack positions can change at every tag.
+The stack tests exercise growth, lookup and removal of an open element while retaining its DOM descendants. They also check sibling links, insertion before an existing node, text coalescing on either side of a table and reparenting with cycle rejection. Formatting checks cover marker boundaries and the limit of three equivalent entries, including reordered attributes. The parser stores stable node indices and stack positions separately. Stack positions can change at every tag.
 
 The Omega parser consumes tokenizer events directly, inserts implied html, head and body elements, selects text states and coalesces text across reads. It runs offline with scripting disabled. In HTML, a start tag spelled `image` produces a void `img` element. The tokenizer and `tags` command retain the original tag name. The diagnostic prints a WPT-style tree with a final LF. Attributes retain input order in storage and sort by name in the dump. Discard output on any nonzero exit.
 
@@ -79,18 +79,18 @@ Run `python3 tests/trees.py --backend native` for strict conformance. Any mismat
 
 | Pinned WPT file | Total | Native passes | Native failures | Chromium passes | Unrun on each |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| tests1.dat | 112 | 95 | 17 | 112 | 0 |
-| adoption01.dat | 18 | 6 | 11 | 17 | 1 |
-| adoption02.dat | 4 | 2 | 2 | 4 | 0 |
+| tests1.dat | 112 | 112 | 0 | 112 | 0 |
+| adoption01.dat | 18 | 16 | 1 | 17 | 1 |
+| adoption02.dat | 4 | 4 | 0 | 4 | 0 |
 | tables01.dat | 19 | 17 | 2 | 19 | 0 |
 | ruby.dat | 21 | 21 | 0 | 21 | 0 |
 | inbody01.dat | 4 | 4 | 0 | 4 | 0 |
 | blocks.dat | 48 | 48 | 0 | 48 | 0 |
-| **Total** | **226** | **193** | **32** | **225** | **1** |
+| **Total** | **226** | **222** | **3** | **225** | **1** |
 
 Both backends run whole documents with scripting disabled. Case 18 of `adoption01.dat` requires fragment parsing in a div context. Both runners count it as unrun. The comparison checks tree structure and content. Parse error positions and counts remain untested.
 
-This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Reparenting across blocks, foreign content and templates remain incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Foreign content and templates remain incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
 
 ## Headless reference
 

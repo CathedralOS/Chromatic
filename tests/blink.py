@@ -335,6 +335,32 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_adoption_agency(self):
+        inputs = [
+            f"<{fmt} class=one>A{inside}B<{block}>C</{fmt}>D</{block}>E"
+            for fmt, inside, block in product(
+                ("b", "a", "i"), ("", "<em id=x>", "<span>", "<u><i><em>"), ("div", "button", "p")
+            )
+        ]
+        inputs.extend([
+            '<a href=a>a<table><a href=b>b</table>x',
+            '<b><p>A</b>B</p>C',
+            '<b>1<i>2<div>3</b>4</i>5',
+            '<a href=x><p>one<a href=y>two</a>three',
+            '<nobr><p>X<nobr>Y',
+            '<table><b>1<p>2</b>3</p><tr><td>4</table>',
+            '<b>1<u>2<s>3<i>4<strong>5<div>6</b>7</div>8',
+            '<b><div><div><div><div><div><div><div><div><div><div>text</b>after',
+            '<a><div><p>foo<a>bar',
+            '<b><table><tr><td>A</b>B</table>C',
+            '<b><div><br><div><i>abc</b>def</i></div>tail',
+            '<b><div><!--one-->a<span>b</span>c</b>d',
+            '<p><a><b><i>1<div><em>2</a>3</b>4</i>5',
+        ])
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",
