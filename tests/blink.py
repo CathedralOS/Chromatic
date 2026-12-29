@@ -212,6 +212,32 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_implied_end_tags(self):
+        inputs = [
+            '<select><option>a<option>b',
+            '<select><optgroup><option>one<option>two<optgroup><option>three',
+            '<select><option>A<input value=x>B',
+            '<select><option>a<select>after',
+            '<select><optgroup><option>A<hr><option>B',
+            '<select><option><span>A<option>B',
+            '<select><option>A<textarea>B</textarea>',
+            '<select><p>one<option>two',
+            '<optgroup><option>A<optgroup>B',
+            '<option>one<option>two',
+            '<option><hr>',
+            '<input id=x>',
+            '<ruby>A<rt>one<rp>(<rt>two<rp>)',
+            '<ruby><rb>A<rb>B<rtc><rt>a<rt>b',
+            '<ruby><rtc><rt>x<rb>B',
+            '<ruby><rt><span>x<rp>y',
+            '<rt>x<rt>y',
+            '<ruby><p>one<rt>two',
+            '<select><optgroup><p>A<hr>B',
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",
