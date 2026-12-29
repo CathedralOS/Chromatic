@@ -43,6 +43,20 @@ The pinned corpus contains 6,820 fixtures and 7,046 initial-state cases. All 7,0
 
 The [named reference generator](tools/entities/README.md) produces the checked-in Omega data from a pinned WHATWG snapshot. Keep the [upstream notice](tools/entities/NOTICE.txt) with binary distributions. Building the engine does not require Python or network access to WHATWG.
 
+## Committed tags
+
+```sh
+printf '<a href="x&amp;y" HREF=ignored>text</a>' | build/chromatic tags | od -tc
+python3 tests/tags.py -v
+python3 tests/tags.py --corpus
+```
+
+The `tags` command feeds tokenizer events to an Omega tag assembler. It starts in Data and emits only completed tags, without tree construction or automatic text state changes. Each record starts with `s` for a start tag, `v` for a self-closing start tag, or `e` for an end tag. NUL-terminated UTF-8 fields follow in order, starting with the tag name and then accepted attribute name and value pairs. An empty name ends the list. End tags have no attributes.
+
+One reusable buffer holds the current tag, including attribute values. Storage grows with the largest tag seen. Exit 71 reports an allocation failure. As with `tokens`, discard the diagnostic stream on any nonzero exit.
+
+The corpus check compares tag records against all 6,700 representable Data-state cases. Of these, 447 cases expect 453 tags in total. The rest must emit no records. The four unpaired-surrogate cases remain unsupported.
+
 ## Headless reference
 
 Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted static fixture. This Node 24 tool is separate from the native engine. The comparison suite requires the exact Chromium version and CDP revision recorded in the inventory.

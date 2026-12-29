@@ -1,0 +1,174 @@
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+use source/subsystems/html/tokenizer/attribute.omg;
+use source/subsystems/html/tokenizer/expansion.omg;
+use source/subsystems/html/tokenizer/tokenizer.omg;
+
+// One scratch buffer owns the provisional tag name and ordered key/value
+// fields. Tokenization replaces U+0000 in all three, so a zero byte can
+// delimit fields without escaping. Only Ready makes the fields observable.
+// The caller must use or copy the result before the next begin tag event.
+public data State {
+    end_tag: bool8;
+    key_start: u64;
+    name_length: u64;
+}
+
+public data Result [copy] {
+    case Pending;
+    case Ready(end_tag: bool8, self_closing: bool8);
+    case Failed;
+}
+
+machine appended(
+    ok: bool8
+) -> Result
+    reaches none
+{
+    transition ok {
+        true -> Result::Pending,
+        false -> Result::Failed
+    }
+}
+
+machine put(
+    bytes: @mutable |buffer|::DynamicBuffer<u8>,
+    byte: u8
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    transition byte == 0 {
+        true -> |buffer|::extend_bytes_in_place(bytes, "\xef\xbf\xbd"),
+        false -> |buffer|::push_in_place::<u8>(bytes, byte)
+    }
+}
+
+machine begin(
+    state: @mutable State,
+    bytes: @mutable |buffer|::DynamicBuffer<u8>,
+    end_tag: bool8
+)
+    reaches none
+{
+    |buffer|::clear::<u8>(bytes);
+    state.end_tag = end_tag;
+    state.name_length = 0;
+}
+
+machine commit(
+    state: @mutable State,
+    bytes: @mutable |buffer|::DynamicBuffer<u8>,
+    self_closing: bool8
+) -> Result
+    reaches |virtual_memory|::OsPageMemory
+{
+    match state.name_length == 0 {
+        true -> {
+            state.name_length = bytes.length;
+        },
+        false -> {}
+    };
+    let ok: bool8 = |buffer|::push_in_place::<u8>(bytes, 0);
+    transition ok {
+        true -> Result::Ready {
+                end_tag: state.end_tag,
+                self_closing: !state.end_tag && self_closing
+            },
+        false -> Result::Failed
+    }
+}
+
+machine key(
+    state: @mutable State,
+    bytes: @mutable |buffer|::DynamicBuffer<u8>,
+    first: bool8,
+    byte: u8
+) -> Result
+    reaches |virtual_memory|::OsPageMemory
+{
+    match first {
+        true -> {
+            // A duplicate drops both its spelling and the leading separator.
+            state.key_start = bytes.length;
+            match state.name_length == 0 {
+                true -> {
+                    state.name_length = bytes.length;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let ok: bool8 = (!first || |buffer|::push_in_place::<u8>(bytes, 0)) && put(bytes, byte);
+    appended(ok)
+}
+
+machine collect_attribute(
+    state: @mutable State,
+    bytes: @mutable |buffer|::DynamicBuffer<u8>,
+    step: |attribute|::Step
+) -> Result
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match {
+        state.end_tag -> true,
+        step.decision in |attribute|::Decision::Duplicate -> {
+            |buffer|::truncate::<u8>(bytes, state.key_start);
+            true
+        },
+        step.decision in |attribute|::Decision::Accepted -> |buffer|::push_in_place::<u8>(bytes, 0),
+        _ -> true
+    };
+    let result_tag: Result = match ok {
+        false -> Result::Failed,
+        true -> {
+            match step.action {
+                |attribute|::Action::AllocationFailed -> Result::Failed,
+                |attribute|::Action::Commit { end_tag as _, has_attributes as _, self_closing } -> commit(state, bytes, self_closing),
+                |attribute|::Action::Key { first, byte } -> {
+                    match state.end_tag {
+                        true -> Result::Pending,
+                        false -> key(state, bytes, first, byte)
+                    }
+                },
+                |attribute|::Action::Value { byte } -> appended(state.end_tag || put(bytes, byte)),
+                _ -> Result::Pending
+            }
+        }
+    };
+    result_tag
+}
+
+public machine accept(
+    state: @mutable State,
+    bytes: @mutable |buffer|::DynamicBuffer<u8>,
+    event: |tokenizer|::Event
+) -> Result
+    reaches |virtual_memory|::OsPageMemory
+{
+    let result_tag: Result = match event {
+        |tokenizer|::Event::BeginTag { end_tag, first } -> {
+            begin(state, bytes, end_tag);
+            appended(put(bytes, first))
+        },
+        |tokenizer|::Event::AppropriateEnd { name } -> {
+            begin(state, bytes, true);
+            appended(|buffer|::extend_bytes_in_place(bytes, @name.bytes[..name.length]))
+        },
+        |tokenizer|::Event::NameByte { byte } -> appended(put(bytes, byte)),
+        |tokenizer|::Event::NullInName -> appended(put(bytes, 0)),
+        |tokenizer|::Event::EmitTag -> commit(state, bytes, false),
+        |tokenizer|::Event::Attribute { step } -> collect_attribute(state, bytes, step),
+        |tokenizer|::Event::Reference { step, value_context, discard, eof as _ } -> {
+            match value_context && !discard && !state.end_tag {
+                true -> {
+                    let value: |expansion|::Bytes = |expansion|::expand(step);
+                    appended(!value.failed && |buffer|::extend_bytes_in_place(bytes, @value.bytes[..value.length]))
+                },
+                false -> Result::Pending
+            }
+        },
+        _ -> Result::Pending
+    };
+    result_tag
+}
