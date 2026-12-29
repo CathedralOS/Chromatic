@@ -1,0 +1,211 @@
+// PNG (ISO/IEC 15948), RGB8, no interlace. The zlib data stream (RFC 1950)
+// contains one stored DEFLATE block per scanline (RFC 1951 section 3.2.4).
+// Even at the maximum width, one filter byte plus 12288 sample bytes fits
+// a stored block. Neither pass needs a scratch allocation.
+const LIMIT: u64 = 4096;
+
+public machine required(
+    width: u64,
+    height: u64
+) -> u64
+    reaches none
+{
+    // Signature, IHDR, IDAT framing, zlib header and checksum, and IEND
+    // cost 63 bytes. Each row adds a five-byte block header and filter 0.
+    transition {
+        width == 0 || width > LIMIT || height == 0 || height > LIMIT -> 0,
+        _ -> 63 + (3 * width + 6) * height
+    }
+}
+
+machine word(
+    output: @mutable [u8],
+    index: u64,
+    value: u32
+)
+    requires index <= output.length, output.length - index >= 4
+    reaches none
+{
+    output[index] = (value >> 24u32) as u8;
+    output[index + 1] = ((value >> 16u32) & 255u32) as u8;
+    output[index + 2] = ((value >> 8u32) & 255u32) as u8;
+    output[index + 3] = (value & 255u32) as u8;
+}
+
+// Four reflected polynomial steps (0xedb88320) for each nibble.
+const CRC: [u32; 16] = [
+    0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c, 0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0,
+    0x86d3d2d4, 0xa00ae278, 0xbdbdf21c
+];
+
+machine crc(
+    bytes: @[u8],
+    index: u64,
+    state: u32
+) -> u32
+    requires index <= bytes.length
+    terminates by bytes.length - index
+    reaches none
+{
+    let result: u32 = match index == bytes.length {
+        true -> state ^ 0xffffffff,
+        false -> {
+            let x: u32 = state ^ (bytes[index] as u32);
+            let y: u32 = (x >> 4u32) ^ CRC[(x & 15u32) as u64];
+            let next: u32 = (y >> 4u32) ^ CRC[(y & 15u32) as u64];
+            crc(bytes, index + 1, next)
+        }
+    };
+    result
+}
+
+machine header(
+    output: @mutable [u8],
+    width: u32,
+    height: u32
+)
+    requires output.length >= 63, output.length <= 0xffffffff
+    reaches none
+{
+    word(output, 0, 0x89504e47);
+    word(output, 4, 0x0d0a1a0a);
+    word(output, 8, 13);
+    word(output, 12, 0x49484452); // IHDR
+    word(output, 16, width);
+    word(output, 20, height);
+    word(output, 24, 0x08020000);
+    output[28] = 0;
+    let checksum: u32 = crc(@output[12..29], 0, 0xffffffff);
+    word(output, 29, checksum);
+    word(output, 33, (output.length - 57) as u32);
+    word(output, 37, 0x49444154); // IDAT
+    output[41] = 0x78;
+    output[42] = 0x01;
+}
+
+// Adler-32 covers the uncompressed bytes, including each filter byte.
+data Adler
+    requires low < 65521, high < 65521
+{
+    low: u32;
+    high: u32;
+}
+
+machine update(
+    sums: @mutable Adler,
+    byte: u8
+)
+    reaches none
+{
+    let low: u32 = (sums.low + (byte as u32)) % 65521u32;
+    sums.low = low;
+    sums.high = (sums.high + low) % 65521u32;
+}
+
+machine samples(
+    source: @[u8],
+    target: @mutable [u8],
+    sums: @mutable Adler,
+    index: u64
+)
+    requires index <= source.length, source.length == target.length
+    terminates by source.length - index
+    reaches none
+{
+    match index < source.length {
+        true -> {
+            let byte: u8 = source[index];
+            target [index] = byte;
+            update(sums, byte);
+        },
+        false -> {}
+    };
+    transition index < source.length {
+        true -> samples(source, target, sums, index + 1),
+        false -> {}
+    }
+}
+
+machine rows(
+    pixels: @[u8],
+    stream: @mutable [u8],
+    sums: @mutable Adler,
+    stride: u64,
+    src: u64,
+    dest: u64
+) -> bool8
+    requires src <= pixels.length, dest <= stream.length, stride > 0, stride <= 12288
+    terminates by pixels.length - src
+    reaches none
+{
+    let ok: bool8 = match {
+        src == pixels.length -> dest == stream.length,
+        stride > pixels.length - src || stride + 6 > stream.length - dest -> false,
+        _ -> {
+            // Stored blocks start on byte boundaries. LEN and NLEN are
+            // little-endian, unlike the surrounding PNG integer fields.
+            let size: u64 = stride + 1;
+            let inverse: u64 = 65535 - size;
+            stream[dest] = match src + stride == pixels.length {
+                true -> 1,
+                false -> 0
+            };
+            stream[dest + 1] = (size & 255u64) as u8;
+            stream[dest + 2] = (size >> 8u64) as u8;
+            stream[dest + 3] = (inverse & 255u64) as u8;
+            stream[dest + 4] = (inverse >> 8u64) as u8;
+            stream[dest + 5] = 0;
+            update(sums, 0);
+            samples(@pixels[src..src + stride], @mutable stream[dest + 6..dest + 6 + stride], sums, 0);
+            rows(pixels, stream, sums, stride, src + stride, dest + 6 + stride)
+        }
+    };
+    ok
+}
+
+machine finish(
+    output: @mutable [u8],
+    sums: @Adler
+)
+    requires output.length >= 63
+    reaches none
+{
+    let end: u64 = output.length - 12;
+    word(output, end - 8, (sums.high << 16u32) | sums.low);
+    let checksum: u32 = crc(@output[37..end - 4], 0, 0xffffffff);
+    word(output, end - 4, checksum);
+    word(output, end, 0);
+    word(output, end + 4, 0x49454e44); // IEND
+    word(output, end + 8, 0xae426082); // CRC-32 of IEND without data
+}
+
+// Tightly packed RGB bytes in top-to-bottom order. Validate both buffers
+// before writing any output, including when dimensions are invalid.
+public machine encode(
+    pixels: @[u8],
+    width: u64,
+    height: u64,
+    output: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        width == 0 || width > LIMIT || height == 0 || height > LIMIT -> false,
+        pixels.length != 3 * width * height -> false,
+        output.length != required(width, height) || output.length < 63 || output.length > 0xffffffff -> false,
+        _ -> {
+            mutable sums: Adler;
+            sums.low = 1;
+            header(output, width as u32, height as u32);
+            let stop: u64 = output.length - 20;
+            match rows(pixels, @mutable output[43..stop], @mutable sums, width * 3, 0, 0) {
+                true -> {
+                    finish(output, @sums);
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
