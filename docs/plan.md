@@ -20,12 +20,12 @@ It ignores text and discards incomplete tags. The `tags` diagnostic tests this
 contract separately from the provisional `tokens` trace.
 
 1. Collect character data for text nodes, including decoded references and
-   literal prefixes from failed end tag matches. Pin tree construction tests.
+   literal prefixes from failed end tag matches.
 2. Feed committed tags and character data to an Omega tree builder. Have the
    parser select text states and permit CDATA sections only in the appropriate
    foreign content. Keep the binary trace as a diagnostic consumer.
 3. Compare node order, text, attributes and implied elements on complete documents
-   with pinned tree construction fixtures and Blink. Verify that handles from a
+   with the 112 pinned WPT documents and Blink. Verify that handles from a
    discarded document cannot address a new tree.
 
 Before exposing this path to untrusted pages, bound duplicate attribute lookup
