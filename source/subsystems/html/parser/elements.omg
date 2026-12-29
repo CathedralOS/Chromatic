@@ -60,9 +60,44 @@ machine scope_boundary(
         || name == "applet" || name == "template" || (target == "p" && name == "button") || (target == "li" && (name == "ol" || name == "ul"))
 }
 
+// The generic end-tag algorithm stops at a special element. The scoped
+// rules for block ends, paragraphs and headings use different boundaries.
+machine special(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    empty(name) || metadata(name) || raw(name) || (closes_paragraph(name) && name != "dialog") || name == "applet" || name == "body" || name == "button"
+        || name == "caption" || name == "colgroup" || name == "frameset" || name == "head" || name == "html" || name == "marquee" || name == "noscript"
+        || name == "object" || name == "select" || name == "table" || name == "tbody" || name == "td" || name == "template" || name == "textarea"
+        || name == "tfoot" || name == "th" || name == "thead" || name == "tr"
+}
+
+data Search [copy] {
+    case Scope;
+    case Generic;
+    case ListStart;
+}
+
+machine boundary(
+    mode: Search,
+    name: @[u8],
+    target: @[u8]
+) -> bool8
+    reaches none
+{
+    let stop: bool8 = match mode {
+        Search::Scope -> scope_boundary(name, target),
+        Search::Generic -> special(name),
+        Search::ListStart -> name != "address" && name != "div" && name != "p" && special(name)
+    };
+    stop
+}
+
 // The append-only tree doubles as the open ancestor chain for ordinary
 // nesting. Each parent precedes the child, so the index bounds the walk.
-public machine find(
+machine scan(
+    mode: Search,
     store: @|tree|::Store,
     current: u64,
     target: @[u8]
@@ -82,14 +117,50 @@ public machine find(
                     let name: @[u8] = @bytes[node.start..node.name_end];
                     match {
                         name == target || (heading(name) && heading(target)) -> current,
-                        node.parent >= current || scope_boundary(name, target) -> 0,
-                        _ -> find(store, node.parent, target)
+                        (mode in Search::ListStart) && target != "li" && (name == "dd" || name == "dt") -> current,
+                        node.parent >= current || boundary(mode, name, target) -> 0,
+                        _ -> scan(mode, store, node.parent, target)
                     }
                 }
             }
         }
     };
     found
+}
+
+public machine find(
+    store: @|tree|::Store,
+    current: u64,
+    target: @[u8]
+) -> u64
+    reaches none
+{
+    scan(Search::Scope, store, current, target)
+}
+
+public machine start_item(
+    store: @|tree|::Store,
+    current: u64,
+    target: @[u8]
+) -> u64
+    reaches none
+{
+    let item: u64 = scan(Search::ListStart, store, current, target);
+    transition item == 0 {
+        true -> current,
+        false -> |tree|::parent(store, item)
+    }
+}
+
+// These end tags use the adoption agency algorithm. Keep the scoped
+// approximation separate from generic end tags until reparenting lands.
+machine formatting(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    name == "a" || name == "b" || name == "big" || name == "code" || name == "em" || name == "font" || name == "i" || name == "nobr" || name == "s"
+        || name == "small" || name == "strike" || name == "strong" || name == "tt" || name == "u"
 }
 
 public machine pop_through(
@@ -99,7 +170,13 @@ public machine pop_through(
 ) -> u64
     reaches none
 {
-    let item: u64 = find(store, current, target);
+    let scoped: bool8 = formatting(target) || closes_paragraph(target) || target == "button" || target == "select" || target == "applet" || target == "object"
+        || target == "marquee";
+    let mode: Search = match scoped {
+        true -> Search::Scope,
+        false -> Search::Generic
+    };
+    let item: u64 = scan(mode, store, current, target);
     transition item == 0 {
         true -> current,
         false -> |tree|::parent(store, item)
