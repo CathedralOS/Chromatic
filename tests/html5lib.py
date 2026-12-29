@@ -40,6 +40,7 @@ ERRORS = {
     "N": "null-character-reference",
     "O": "character-reference-outside-unicode-range",
     "P": "eof-in-processing-instruction",
+    "Q": "noncharacter-in-input-stream",
     "R": "surrogate-character-reference",
     "S": "noncharacter-character-reference",
     "T": "control-character-reference",
@@ -213,14 +214,13 @@ def main():
                                               for t in cases):
             raise ValueError(f"unexpected character reference corpus for {pin['path']}")
         failed |= check(pin["path"], cases)
-    for pin in PIN["doctype_suites"]:
-        # Scope by input and initial state only. No expected-output filtering.
-        cases = [t for t in corpus(pin)
-                 if t["input"][:9].lower() == "<!doctype"
-                 and "Data state" in t.get("initialStates", ["Data state"])]
-        if len(cases) != pin["cases"] or any(t.get("doubleEscaped") for t in cases):
-            raise ValueError(f"unexpected DOCTYPE selection for {pin['path']}")
-        failed |= check(pin["path"] + " DOCTYPE", cases)
+    for pin in PIN["general_suites"]:
+        cases = corpus(pin)
+        eligible = sum("Data state" in t.get("initialStates", ["Data state"]) for t in cases)
+        if (len(cases) != pin["cases"] or eligible != pin["data_cases"]
+                or any(t.get("doubleEscaped") for t in cases)):
+            raise ValueError(f"unexpected tokenizer corpus for {pin['path']}")
+        failed |= check(pin["path"], cases)
     return failed
 
 
