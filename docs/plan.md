@@ -41,7 +41,9 @@ wraps block children and updates both parser lists. All 112 documents in
 `tests1.dat` pass.
 
 Namespace-aware insertion and scope checks resolve the remaining SVG
-cases. All 225 whole documents in the seven selected files pass.
+cases. The div fragment parser creates a synthetic html root and starts in
+the in-body insertion mode. All 225 whole documents and one fragment in the
+seven selected files pass on both backends with scripts disabled.
 
 The [Blink tests](../tests/blink.py) record a separate difference for a NUL
 inside CDATA in SVG `desc`. Pinned Chromium and Python html5lib 1.1 emit
@@ -51,8 +53,8 @@ in-body rules ignore NUL. Chromatic follows those rules and the equivalent
 `foreignObject` example in pinned WPT `plain-text-unsafe.dat` case 26.
 That file is outside the seven-file count.
 
-1. Add explicit fragment parsing on both backends, starting with the div
-   context in `adoption01.dat` case 18. Keep scripting settings explicit.
+1. Expand the WPT inventory, including `#description` directives, and add
+   context-sensitive tokenizer states and table modes to the fragment parser.
 2. Resolve qualified attribute namespaces and cover foreign fragments.
 3. Complete template handling, including template-specific foster insertion.
    Preserve DOCTYPE identifiers and select quirks mode.

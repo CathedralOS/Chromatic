@@ -401,6 +401,21 @@ class BlinkComparison(unittest.TestCase):
         self.assertEqual(tree(source), expected)
         self.assertEqual(list(chromium([source])), [expected + '\n|         "�"'])
 
+    def test_div_fragments(self):
+        inputs = ["<p>document"]
+        inputs.extend({"context": "div", "html": html} for html in (
+            "", " \n", "</div><p>one<p>two", "<!doctype html><head>head</head><body>body",
+            "<!--first--><title>A&amp;B</title>", "<html><body>a</body></html><!--last-->",
+            "<p>before<table>text<tr><td>cell</table>", "<frameset><frame>",
+            "<script>document.body.textContent = 'changed'</script><b>after</b>",
+            "<noscript><div>disabled</div></noscript>", "<svg><![CDATA[<div>]]></svg>",
+            "\"'\x24{literal}\\\\\n雪", "<textarea>\ntext</textarea>", "<form><form>inside",
+        ))
+        inputs.append("")
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",

@@ -1,8 +1,13 @@
-// Fixed DOM serialization for trusted WPT fixtures. Only fixture data passes
-// into Page.setDocumentContent. Each case runs in its own offline context.
+// Fixed DOM serialization for trusted WPT fixtures in isolated offline contexts.
+// HTML crosses CDP as a data value, never as part of JavaScript source.
 import {withChromium} from './session.mjs';
 
-function dumpTree() {
+function dumpTree(fragment) {
+  let root = this;
+  if (fragment !== undefined) {
+    root = this.createElement('div');
+    root.innerHTML = fragment;
+  }
   const lines = [];
   const spaces = new Map([
     [null, ''],
@@ -52,15 +57,28 @@ function dumpTree() {
       }
     }
   }
-  children(document, '| ');
+  children(root, '| ');
   return lines.join('\n');
 }
 
-async function capture(createPage, html) {
-  const {page, close} = await createPage(html);
+function validInput(input) {
+  if (typeof input === 'string') return true;
+  return input !== null && typeof input === 'object' && !Array.isArray(input)
+    && Object.keys(input).length === 2 && input.context === 'div' && typeof input.html === 'string';
+}
+
+async function capture(createPage, input) {
+  const fragment = typeof input !== 'string';
+  // Fragment parsing inherits the document mode of the context element.
+  const {page, close} = await createPage(fragment ? '<!doctype html>' : input);
   try {
-    const {result, exceptionDetails} = await page('Runtime.evaluate', {
-      expression: '(' + dumpTree.toString() + ')()', returnByValue: true,
+    const doc = await page('Runtime.evaluate', {expression: 'document'});
+    if (doc.exceptionDetails || !doc.result.objectId) throw new Error('Missing document');
+    const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
+      objectId: doc.result.objectId,
+      functionDeclaration: dumpTree.toString(),
+      arguments: fragment ? [{value: input.html}] : [],
+      returnByValue: true,
     });
     if (exceptionDetails || typeof result.value !== 'string') throw new Error('Tree capture failed');
     return result.value;
@@ -70,14 +88,14 @@ async function capture(createPage, html) {
 }
 
 const inputs = JSON.parse(await new Response(process.stdin).text());
-if (!Array.isArray(inputs) || !inputs.length || !inputs.every(x => typeof x === 'string')) {
-  throw new Error('Expected a nonempty array of HTML strings');
+if (!Array.isArray(inputs) || !inputs.length || !inputs.every(validInput)) {
+  throw new Error('Expected a nonempty array of HTML strings or div fragment records');
 }
 const output = await withChromium(async ({version, revision, createPage}) => {
   const trees = [];
   for (let start = 0; start < inputs.length; start += 3) {
     const batch = inputs.slice(start, start + 3);
-    trees.push(...await Promise.all(batch.map(html => capture(createPage, html))));
+    trees.push(...await Promise.all(batch.map(input => capture(createPage, input))));
   }
   return {backend: 'chromium', version, revision, trees};
 }, {timeoutMs: 60000});

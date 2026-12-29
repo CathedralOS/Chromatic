@@ -1,4 +1,4 @@
-"""Check script-disabled document trees against a pinned WPT data file.
+"""Check script-disabled documents and fragments against a pinned WPT data file.
 
 WPT contributors, BSD-3-Clause. See LICENSE.md in the pinned revision.
 No upstream test data or test harness code is vendored.
@@ -50,16 +50,25 @@ def documents(data, suite):
             raise ValueError(f"unknown directive in {suite['path']} #{index}")
         if fragment:
             fragments.append(index)
+            if fragment[1] == "div":
+                cases.append((index, {"html": match[1], "context": "div"}, match[3]))
         else:
             cases.append((index, match[1], match[3]))
-    if not cases or len(blocks) != suite["cases"] or fragments != suite["fragments"]:
+    if not data or len(blocks) != suite["cases"] or fragments != suite["fragments"]:
         raise ValueError(f"unexpected WPT case inventory for {suite['path']}")
     return cases
 
 
 def tree(source, *, psi=False):
     command = ["omega", "run", "build.omg", "--"] if psi else [ROOT / "build/chromatic"]
-    result = run([*command, "tree"], cwd=ROOT, input=source.encode("utf-8"),
+    args = [*command, "tree"]
+    if isinstance(source, dict):
+        if (set(source) != {"html", "context"} or source["context"] != "div"
+                or not isinstance(source["html"], str)):
+            raise ValueError("unsupported fragment record")
+        args.append(source["context"])
+        source = source["html"]
+    result = run(args, cwd=ROOT, input=source.encode("utf-8"),
                  stdout=PIPE, check=True, timeout=60 if psi else 5)
     if not result.stdout.endswith(b"\n"):
         raise ValueError("missing LF after document tree")
@@ -111,18 +120,21 @@ def compare(suite, runner):
         if result != expected:
             if isinstance(result, str):
                 mismatches.append([index, result])
-            failures.append((len(source), index, source, difference(expected, result)))
+            size = len(source["html"]) if isinstance(source, dict) else len(source)
+            failures.append((size, index, source, difference(expected, result)))
 
     name = Path(suite["path"]).name
     for _, index, source, diff in sorted(failures):
         print(f"FAIL {name} #{index} {source!r} {diff}")
-    for index in suite["fragments"]:
-        print(f"SKIP {name} #{index} fragment parsing unsupported")
+    ran = {index for index, _, _ in cases}
+    skipped = [index for index in suite["fragments"] if index not in ran]
+    for index in skipped:
+        print(f"SKIP {name} #{index} unsupported fragment context")
     observed = {
         "total": suite["cases"],
         "passed": len(cases) - len(failures),
         "failed": len(failures),
-        "unrun": len(suite["fragments"]),
+        "unrun": len(skipped),
     }
     print(f"{name}: {summary(observed)}")
     if mismatches:
