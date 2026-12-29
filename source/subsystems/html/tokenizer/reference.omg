@@ -1,0 +1,158 @@
+use source/subsystems/html/tokenizer/ascii.omg;
+
+// WHATWG HTML character reference states. Input is consumed once, even for
+// an arbitrarily long number. Only the prefix spelling is needed for recovery.
+public data Phase [copy] {
+    case Ampersand;
+    case Hash;
+    case HexStart;
+    case Digits;
+}
+
+public data State {
+    phase: Phase;
+    value: u32;
+    // 0 for decimal, otherwise the original 'x' or 'X'.
+    marker: u8;
+}
+
+public data Problem [copy] {
+    case None;
+    case Null;
+    case OutsideRange;
+    case Surrogate;
+    case Noncharacter;
+    case Control;
+}
+
+public data Step [copy] {
+    case Pending;
+    case Unsupported;
+    case Ampersand;
+    case NoDigits(marker: u8);
+    case Scalar(value: u32, problem: Problem, missing_semicolon: bool8);
+}
+
+const MAX_SCALAR: u32 = 0x10ffff;
+const REPLACEMENT: u32 = 0xfffd;
+
+public machine begin(
+    state: @mutable State
+)
+    reaches none
+{
+    state.phase = Phase::Ampersand;
+    state.value = 0;
+    state.marker = 0;
+}
+
+// The HTML numeric character reference end state retains undefined C1
+// entries and remaps the remaining entries to their Windows-1252 values.
+machine remap(
+    value: u32
+) -> u32
+    requires value >= 128, value <= 159
+    reaches none
+{
+    let table: [u32; 32] = [
+        0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c,
+        0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178
+    ];
+    table[(value - 128) as u64]
+}
+
+machine resolve(
+    value: u32,
+    missing: bool8
+) -> Step
+    reaches none
+{
+    let problem: Problem = match {
+        value == 0 -> Problem::Null,
+        value > MAX_SCALAR -> Problem::OutsideRange,
+        value >= 0xd800 && value <= 0xdfff -> Problem::Surrogate,
+        (value >= 0xfdd0 && value <= 0xfdef) || (value & 0xffff) >= 0xfffe -> Problem::Noncharacter,
+        value <= 8 || value == 11 || (value >= 13 && value <= 31) || (value >= 127 && value <= 159) -> Problem::Control,
+        _ -> Problem::None
+    };
+    let scalar: u32 = match {
+        (problem in Problem::Null) || (problem in Problem::OutsideRange) || (problem in Problem::Surrogate) -> REPLACEMENT,
+        value >= 128 && value <= 159 -> remap(value),
+        _ -> value
+    };
+    Step::Scalar { value: scalar, problem: problem, missing_semicolon: missing }
+}
+
+public machine finish(
+    state: @State
+) -> Step
+    reaches none
+{
+    transition state.phase {
+        Phase::Ampersand -> Step::Ampersand,
+        Phase::Hash -> Step::NoDigits { marker: 0 },
+        Phase::HexStart -> Step::NoDigits { marker: state.marker },
+        Phase::Digits -> resolve(state.value, true)
+    }
+}
+
+public machine push(
+    state: @mutable State,
+    byte: u8
+) -> Step
+    reaches none
+{
+    let digit: bool8 = byte >= 48 && byte <= 57;
+    let folded: u8 = |ascii|::lower(byte);
+    let step: Step = match {
+        (state.phase in Phase::Ampersand) && byte == 35 -> {
+            state.phase = Phase::Hash;
+            Step::Pending
+        },
+        state.phase in Phase::Ampersand -> {
+            match digit || (folded >= 97 && folded <= 122) {
+                true -> Step::Unsupported,
+                false -> Step::Ampersand
+            }
+        },
+        (state.phase in Phase::Hash) && folded == 120 -> {
+            state.phase = Phase::HexStart;
+            state.marker = byte;
+            Step::Pending
+        },
+        digit || (state.marker != 0 && folded >= 97 && folded <= 102) -> {
+            // Once out of range, keep consuming digits without accumulating.
+            match state.value <= MAX_SCALAR {
+                true -> {
+                    let part: u32 = match digit {
+                        true -> (byte as u32) - 48,
+                        false -> (folded as u32) - 87
+                    };
+                    state.value = match state.marker == 0 {
+                        true -> state.value * 10 + part,
+                        false -> state.value * 16 + part
+                    };
+                },
+                false -> {}
+            };
+            state.phase = Phase::Digits;
+            Step::Pending
+        },
+        (state.phase in Phase::Digits) && byte == 59 -> resolve(state.value, false),
+        _ -> finish(state)
+    };
+    step
+}
+
+public machine reconsume(
+    step: Step
+) -> bool8
+    reaches none
+{
+    transition step {
+        Step::Ampersand -> true,
+        Step::NoDigits { marker as _ } -> true,
+        Step::Scalar { value as _, problem as _, missing_semicolon } -> missing_semicolon,
+        _ -> false
+    }
+}

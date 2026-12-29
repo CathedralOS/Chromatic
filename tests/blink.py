@@ -1,4 +1,4 @@
-"""Compare comment and processing instruction data with pinned Blink on a document of adjacent comments."""
+"""Compare HTML token data with observations from pinned Blink."""
 from itertools import product
 import json
 from subprocess import PIPE, run
@@ -37,6 +37,16 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(index=index):
                 self.assertEqual(token, ["Comment", expected])
 
+
+    def test_numeric_references(self):
+        # A visible sentinel avoids document-start whitespace handling.
+        points = [0, 9, 10, 12, 13, 32, 38, 60, *range(127, 160),
+                  0xD800, 0xFDD0, 0xFFFF, 0x1F30D, 0x10FFFF, 0x110000]
+        source = "text:" + "".join(f"&#{n};&#x{n:X};" for n in points)
+        encoded = (source + "&&#65!&#x;&#X1f600&").encode()
+        reference = self.capture(encoded)
+        self.assertTrue(reference["bodyText"].startswith("text:"))
+        self.assertEqual(tokenize(encoded)[0], [["Character", reference["bodyText"]]])
 
     def test_doctype(self):
         source = """<!DocType HtMl PuBLiC 'Case & 雪' "a\r\nb">""".encode()
