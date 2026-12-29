@@ -85,13 +85,15 @@ sRGB values with separate rules for foreground and background. Its named
 color table uses the RGB facts from the W3C CSS Color 4 snapshot pinned in
 the inventory. The test binary and WPT rows run independently of the browser.
 
-1. Parse inline declarations with source order, `!important` and recovery at
-   declaration boundaries. Preserve invalid declarations as diagnostics.
-2. Resolve foreground before background to support `currentColor`. Traverse
-   DOM parents before children even after parser reparenting.
-3. Compare used colors with pinned Blink under a controlled light theme.
+The inline declaration parser tracks priority separately for foreground and
+background. It resolves foreground first for `currentColor` and flags any
+unsupported or invalid declarations. Full CSS tokenization, property grammars,
+shorthands, custom properties and stylesheet cascade remain open.
+
+1. Traverse DOM parents before children even after parser reparenting.
+2. Compare used colors with pinned Blink under a controlled light theme.
    Keep those comparisons separate from the value tests.
-4. Compute block geometry, then paint solid backgrounds to a CPU surface
+3. Compute block geometry, then paint solid backgrounds to a CPU surface
    and encode a PNG. Measure each stage separately.
 
 ## Compiler follow-up

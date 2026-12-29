@@ -1,0 +1,214 @@
+use source/subsystems/css/color.omg;
+use source/subsystems/css/syntax.omg;
+
+data Slot [copy] {
+    value: |color|::Value;
+    important: bool8;
+}
+
+data Winners {
+    foreground: Slot;
+    background: Slot;
+    rejected: bool8;
+}
+
+public data Colors [copy] {
+    foreground: u32;
+    background: u32;
+}
+
+public data Result [copy] {
+    colors: Colors;
+    rejected: bool8;
+}
+
+machine assign(
+    slot: @mutable Slot,
+    value: |color|::Value,
+    important: bool8
+) -> bool8
+    reaches none
+{
+    match important || !slot.important {
+        true -> {
+            slot.value = value;
+            slot.important = important;
+        },
+        false -> {}
+    };
+    true
+}
+
+// A supported property or priority is a single unescaped ASCII identifier.
+machine equal(
+    input: @[u8],
+    word: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable lower: [u8; 16];
+    let matches: bool8 = match input.length == word.length && input.length <= lower.length {
+        false -> false,
+        true -> {
+            let size: u64 = |syntax|::fold(input, @mutable lower[..input.length], 0);
+            @lower[..size] == word
+        }
+    };
+    matches
+}
+
+machine priority(
+    input: @[u8],
+    start: u64
+) -> bool8
+    requires start < input.length
+    reaches none
+{
+    let word: u64 = |syntax|::skip(input, start + 1);
+    let stop: u64 = |syntax|::token_end(input, word);
+    input[start] == 33 && equal(@input[word..stop], "important") && |syntax|::skip(input, stop) == input.length
+}
+
+machine declaration(
+    winners: @mutable Winners,
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, 0);
+    let stop: u64 = |syntax|::token_end(input, start);
+    let colon: u64 = |syntax|::skip(input, stop);
+    let ok: bool8 = match {
+        start == input.length -> true,
+        start == stop || colon == input.length || input[colon] != 58 -> false,
+        _ -> {
+            let property: @[u8] = @input[start..stop];
+            let first: u64 = |syntax|::skip(input, colon + 1);
+            let end: u64 = |syntax|::token_end(input, first);
+            let rest: u64 = |syntax|::skip(input, end);
+            let value: |color|::Value = |color|::parse(@input[first..end]);
+            let important: bool8 = rest < input.length;
+            match {
+                value in |color|::Value::Invalid -> false,
+                rest < input.length && !priority(input, rest) -> false,
+                equal(property, "color") -> assign(@mutable winners.foreground, value, important),
+                equal(property, "background-color") -> assign(@mutable winners.background, value, important),
+                _ -> false
+            }
+        }
+    };
+    ok
+}
+
+// Ignore semicolons inside strings, comments and component-value blocks
+// when recovering past unsupported declarations. Stop on excessive nesting
+// instead of treating an inner declaration as a top-level one.
+data Scan {
+    quote: u8;
+    depth: u64;
+    closers: [u8; 64];
+}
+
+machine next(
+    scan: @mutable Scan,
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i < input.length
+    ensures i < result, result <= input.length
+    reaches none
+{
+    let byte: u8 = input[i];
+    let depth: u64 = scan.depth;
+    let end: u64 = match {
+        byte == 92 && input.length - i >= 3 && input[i + 1] == 13 && input[i + 2] == 10 -> i + 3,
+        byte == 92 && input.length - i >= 2 -> i + 2,
+        scan.quote != 0 -> {
+            match byte == scan.quote || byte == 10 || byte == 13 || byte == 12 {
+                true -> {
+                    scan.quote = 0;
+                },
+                false -> {}
+            };
+            i + 1
+        },
+        byte == 34 || byte == 39 -> {
+            scan.quote = byte;
+            i + 1
+        },
+        byte == 47 && input.length - i >= 2 && input[i + 1] == 42 -> {
+            let stop: u64 = |syntax|::skip(input, i);
+            match stop > i {
+                true -> stop,
+                false -> i + 1
+            }
+        },
+        byte == 40 || byte == 91 || byte == 123 -> {
+            match depth < scan.closers.length {
+                true -> {
+                    scan.closers[depth] = match byte {
+                        40 -> 41,
+                        91 -> 93,
+                        _ -> 125
+                    };
+                    scan.depth = depth + 1;
+                    i + 1
+                },
+                false -> input.length
+            }
+        },
+        depth > 0 && depth <= scan.closers.length && byte == scan.closers[depth - 1] -> {
+            scan.depth = depth - 1;
+            i + 1
+        },
+        _ -> i + 1
+    };
+    end
+}
+
+machine collect(
+    winners: @mutable Winners,
+    scan: @mutable Scan,
+    input: @[u8],
+    start: u64,
+    i: u64
+) -> bool8
+    requires start <= i, i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let complete: bool8 = i == input.length || (input[i] == 59 && scan.quote == 0 && scan.depth == 0);
+    let ok: bool8 = match complete {
+        true -> {
+            let accepted: bool8 = declaration(winners, @input[start..i]);
+            winners.rejected = winners.rejected || !accepted;
+            match i == input.length {
+                true -> !winners.rejected,
+                false -> collect(winners, scan, input, i + 1, i + 1)
+            }
+        },
+        false -> {
+            let cursor: u64 = next(scan, input, i);
+            collect(winners, scan, input, start, cursor)
+        }
+    };
+    ok
+}
+
+public machine resolve(
+    input: @[u8],
+    parent: Colors,
+    initial: u32
+) -> Result
+    reaches none
+{
+    mutable winners: Winners;
+    mutable scan: Scan;
+    let ok: bool8 = collect(@mutable winners, @mutable scan, input, 0, 0);
+    let foreground: u32 = |color|::foreground(winners.foreground.value, parent.foreground, initial);
+    let background: u32 = |color|::background(winners.background.value, parent.background, foreground);
+    Result {
+        colors: Colors { foreground: foreground, background: background },
+        rejected: !ok
+    }
+}
