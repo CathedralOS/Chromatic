@@ -9,13 +9,37 @@ import trees
 
 SUITE = {"path": "unit.dat", "cases": 3, "fragments": [2]}
 DATA = (b"#data\na\r\n\nb\n#errors\n#new-errors\n(1:2) err\n#document\n| a\n\n"
-        b"#data\nignored\n#errors\n#document-fragment\ndiv\n#document\n| fragment\n\n"
+        b"#data\n<b>\n#errors\n#document-fragment\ndiv\n#document\n| fragment\n\n"
         b"#data\nc\n#errors\n#document\n| c\n")
+
+
+FRAGMENT = {"html": "<b>", "context": "div"}
 
 
 class TreeRunnerTests(unittest.TestCase):
     def test_preserve_bytes_and_indices(self):
-        self.assertEqual(trees.documents(DATA, SUITE), [(1, "a\r\n\nb", "| a"), (3, "c", "| c")])
+        self.assertEqual(trees.documents(DATA, SUITE), [
+            (1, "a\r\n\nb", "| a"), (2, FRAGMENT, "| fragment"), (3, "c", "| c")
+        ])
+
+    def test_unsupported_fragment_counted(self):
+        cases = trees.documents(DATA.replace(b"\ndiv\n", b"\nsvg g\n"), SUITE)
+        with patch.object(trees, "fixtures", return_value=cases), redirect_stdout(StringIO()):
+            observed = trees.compare(SUITE, lambda inputs: iter(["| a", "| c"]))
+        self.assertEqual(observed, {"total": 3, "passed": 2, "failed": 0, "unrun": 1})
+
+    def test_fragment_framing(self):
+        with patch.object(trees, "run") as cli:
+            cli.return_value.stdout = b"\n"
+            self.assertEqual(trees.tree(FRAGMENT), "")
+            self.assertEqual(cli.call_args.args[0][-2:], ["tree", "div"])
+            cli.return_value.stdout = b""
+            with self.assertRaises(ValueError):
+                trees.tree(FRAGMENT)
+            with self.assertRaises(ValueError):
+                trees.tree("")
+            with self.assertRaises(ValueError):
+                trees.tree({"context": "table", "html": ""})
 
     def test_unsupported_formats(self):
         for header in (b"#script-on", b"#script-off", b"#new-directive", b"#document-fragment"):
@@ -29,7 +53,7 @@ class TreeRunnerTests(unittest.TestCase):
 
     def compare(self, results):
         def runner(inputs):
-            self.assertEqual(inputs, ["a\r\n\nb", "c"])
+            self.assertEqual(inputs, ["a\r\n\nb", FRAGMENT, "c"])
             return iter(results)
 
         with patch.object(trees, "fixtures", return_value=trees.documents(DATA, SUITE)):
@@ -37,23 +61,24 @@ class TreeRunnerTests(unittest.TestCase):
                 return trees.compare(SUITE, runner)
 
     def test_missing_or_extra_results(self):
-        for values in (["| a"], ["| a", "| c", "| extra"]):
+        for values in (["| a"], ["| a", "| fragment", "| c", "| extra"]):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.compare(values)
 
     def test_exact_mismatch_baseline(self):
-        recorded = self.compare(["| a", "| wrong"])
+        recorded = self.compare(["| a", "| fragment", "| wrong"])
         self.assertEqual(recorded["failures"], [3])
         self.assertEqual((recorded["total"], recorded["passed"], recorded["failed"], recorded["unrun"]),
-                         (3, 1, 1, 1))
-        self.assertTrue(trees.agrees(self.compare(["| a", "| wrong"]), recorded))
-        for results in (["| a", "| c"], ["| a", "| changed"], ["| wrong", "| c"]):
+                         (3, 2, 1, 0))
+        self.assertTrue(trees.agrees(self.compare(["| a", "| fragment", "| wrong"]), recorded))
+        for results in (["| a", "| fragment", "| c"], ["| a", "| fragment", "| changed"],
+                        ["| a", "| wrong", "| c"]):
             with self.subTest(results=results):
                 self.assertFalse(trees.agrees(self.compare(results), recorded))
 
     def test_execution_errors_cannot_be_baselined(self):
         for error in (TimeoutExpired("tree", 5), ValueError("truncated output")):
-            observed = self.compare(["| a", error])
+            observed = self.compare(["| a", error, "| c"])
             self.assertEqual(observed["failed"], 1)
             self.assertFalse(trees.agrees(observed, observed))
 

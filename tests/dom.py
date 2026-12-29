@@ -1,4 +1,4 @@
-"""Offline whole-document checks. Run omega build build.omg first."""
+"""Offline document and fragment checks. Run omega build build.omg first."""
 from subprocess import PIPE, run
 import unittest
 
@@ -395,10 +395,34 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual(tree("<input \ue000=1 🌍=2 a=3>"),
                          SHELL + '\n|     <input>\n|       a="3"\n|       🌍="2"\n|       \ue000="1"')
 
+    def test_div_fragment(self):
+        source = (" \n</div><!doctype html><head><title>&amp;</title></head>"
+                  "<body><p>before<table>text<tr><td>cell</table></body></html><!--end-->")
+        expected = """| " \n"
+| <title>
+|   "&"
+| <p>
+|   "before"
+| "text"
+| <table>
+|   <tbody>
+|     <tr>
+|       <td>
+|         "cell"
+| <!-- end -->"""
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree({"context": "div", "html": source}, psi=psi), expected)
+        for empty in ("", "<html><head></head><body>", "<!doctype html>", "<frameset><frame>"):
+            with self.subTest(empty=empty):
+                self.assertEqual(tree({"context": "div", "html": empty}), "")
+
     def test_invalid_arguments(self):
-        result = run([ROOT / "build/chromatic", "tree", "extra"], cwd=ROOT,
-                     input=b"<p>", stdout=PIPE, timeout=5)
-        self.assertEqual((result.returncode, result.stdout), (64, b""))
+        for args in (["extra"], ["span"], ["div", "extra"], ["divx"], [""]):
+            with self.subTest(args=args):
+                result = run([ROOT / "build/chromatic", "tree", *args], cwd=ROOT,
+                             input=b"<p>", stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (64, b""))
 
 
 if __name__ == "__main__":

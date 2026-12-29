@@ -30,6 +30,7 @@ public data Phase [copy] {
 
 public data State {
     phase: Phase;
+    fragment: bool8;
     html: u64;
     head: u64;
     body: u64;
@@ -51,6 +52,21 @@ machine html(
     state.html = |tree|::append(@mutable store.tree, 0, |tree|::Kind::Element, fields, 4);
     state.phase = Phase::BeforeHead;
     |open|::push(@mutable store.stack, state.html)
+}
+
+// A div context starts in the Data tokenizer state and in-body insertion
+// mode. Only the synthetic html element goes on the stack. The context
+// element is outside this tree, so a stray </div> cannot close it.
+public machine begin_div_fragment(
+    state: @mutable State,
+    store: @mutable |storage|::Storage
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = html(state, store, "html\x00");
+    state.phase = Phase::InBody;
+    state.frameset_blocked = true;
+    ok
 }
 
 machine head(
@@ -91,6 +107,7 @@ machine ensure_head(
 {
     let ok: bool8 = match {
         state.html == 0 && !html(state, store, "html\x00") -> false,
+        state.fragment -> true,
         state.head == 0 -> head(state, store, "head\x00"),
         _ -> true
     };
@@ -112,7 +129,7 @@ public machine finish(
     reaches |virtual_memory|::OsPageMemory
 {
     let ok: bool8 = match {
-        state.body != 0 || frames(state.phase) -> true,
+        state.fragment || state.body != 0 || frames(state.phase) -> true,
         !ensure_head(state, store) -> false,
         _ -> body(state, store, "body\x00")
     };
@@ -321,7 +338,7 @@ machine close_tag(
             };
             true
         },
-        state.body == 0 && !early -> true,
+        !state.fragment && state.body == 0 && !early -> true,
         !ensure_head(state, store) -> false,
         name == "head" -> {
             match state.phase in Phase::InHead {
@@ -379,7 +396,7 @@ machine prepare_body(
         name == "button" -> |elements|::pop_through(store, top, name),
         _ -> top
     };
-    let depth: u64 = match |elements|::closes_paragraph(name) {
+    let depth: u64 = match |elements|::closes_paragraph(name) || (name == "table" && state.fragment) {
         true -> |elements|::pop_through(store, after_item, "p"),
         false -> after_item
     };
@@ -548,7 +565,7 @@ machine html_tag(
         (state.phase in Phase::InFrameset) && (name == "frame" || name == "frameset") ->
             open_element(state, store, lexer, |open|::current(@store.stack), fields, name),
         frames(state.phase) -> true,
-        name == "head" -> state.head != 0 || head(state, store, fields),
+        name == "head" -> state.fragment || state.head != 0 || head(state, store, fields),
         !ensure_head(state, store) -> false,
         name == "frameset" && state.frameset_blocked -> true,
         name == "frameset" && state.body != 0 && !|tree|::detach(@mutable store.tree, state.html, state.body) -> false,
@@ -559,8 +576,8 @@ machine html_tag(
             state.phase = Phase::InFrameset;
             open_element(state, store, lexer, state.html, fields, name)
         },
-        name == "body" -> state.body != 0 || body(state, store, fields),
-        state.body == 0 && |elements|::metadata(name) -> open_element(state, store, lexer, state.head, fields, name),
+        name == "body" -> state.fragment || state.body != 0 || body(state, store, fields),
+        !state.fragment && state.body == 0 && |elements|::metadata(name) -> open_element(state, store, lexer, state.head, fields, name),
         !enter_body(state, store) -> false,
         name == "frame" -> true,
         name == "form" -> start_form(state, store, fields),
@@ -570,6 +587,8 @@ machine html_tag(
             let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), "select");
             |open|::keep(@mutable store.stack, depth)
         },
+        // The detached div belongs to a standards-mode document.
+        state.fragment && name == "table" && !prepare_body(state, store, name) -> false,
         |tables|::structural(name) -> |tables|::open(store, fields, name),
         !prepare_body(state, store, name) -> false,
         !|reconstruct|::before_start(store, name) -> false,

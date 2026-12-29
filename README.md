@@ -63,6 +63,7 @@ After building, try a trusted UTF-8 document and run the regression checks.
 
 ```sh
 printf '<title>A &amp; B</title><p>One<p>Two' | build/chromatic tree
+printf '<b>one<p>two</b>' | build/chromatic tree div
 omega build --build-dir build/stack stack_tests.omg </dev/null
 ./build/stack/stack_tests </dev/null
 omega run stack_tests.omg </dev/null
@@ -80,15 +81,15 @@ Run `python3 tests/trees.py --backend native` for strict conformance. Any mismat
 | Pinned WPT file | Total | Native passes | Native failures | Chromium passes | Unrun on each |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | tests1.dat | 112 | 112 | 0 | 112 | 0 |
-| adoption01.dat | 18 | 17 | 0 | 17 | 1 |
+| adoption01.dat | 18 | 18 | 0 | 18 | 0 |
 | adoption02.dat | 4 | 4 | 0 | 4 | 0 |
 | tables01.dat | 19 | 19 | 0 | 19 | 0 |
 | ruby.dat | 21 | 21 | 0 | 21 | 0 |
 | inbody01.dat | 4 | 4 | 0 | 4 | 0 |
 | blocks.dat | 48 | 48 | 0 | 48 | 0 |
-| **Total** | **226** | **225** | **0** | **225** | **1** |
+| **Total** | **226** | **226** | **0** | **226** | **0** |
 
-Both backends run whole documents with scripting disabled. Case 18 of `adoption01.dat` requires fragment parsing in a div context. Both runners count it as unrun. The comparison checks tree structure and content. Parse error positions and counts remain untested.
+Both backends run 225 whole documents and one div fragment with scripting disabled. Use `tree div` for the child nodes of a detached HTML div in standards mode. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
 
 This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Qualified attribute namespaces and template contents remain incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
 
