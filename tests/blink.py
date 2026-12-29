@@ -24,6 +24,18 @@ class BlinkComparison(unittest.TestCase):
         self.assertEqual(reference["version"].split("/")[1], pin["version"])
         return reference
 
+    def test_literal_text_states(self):
+        payload = "雪\r\n<strong>&amp; x]]y"
+        for mode, markup, data in (
+            ("plaintext", "<body><plaintext>" + payload, payload),
+            ("cdata", "<body><svg><![CDATA[" + payload + "]]></svg>", payload + "]]>"),
+        ):
+            with self.subTest(mode=mode):
+                expected = self.capture(markup.encode())["bodyText"]
+                self.assertEqual(expected, payload.replace("\r\n", "\n"))
+                self.assertEqual(tokenize(data.encode(), initial=mode),
+                                 ([["Character", expected]], []))
+
     def test_comments(self):
         # No '>' inside the generated payloads. Each fixture closes independently.
         payloads = ["".join(chars) for chars in product("-<!x", repeat=5)]
