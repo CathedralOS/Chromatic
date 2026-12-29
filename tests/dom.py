@@ -1,0 +1,120 @@
+"""Offline whole-document checks. Run omega build build.omg first."""
+from subprocess import PIPE, run
+import unittest
+
+from trees import ROOT, tree
+
+SHELL = "| <html>\n|   <head>\n|   <body>"
+
+
+class DocumentTests(unittest.TestCase):
+    def test_document_elements(self):
+        for source in ("", "<html>", "<head>", "<body>", "<html><head></head><body></body></html>"):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), SHELL)
+
+    def test_native_and_psi(self):
+        source = "<!doctype HTML><div>one &amp; two<br/>雪&#33;</div>"
+        expected = '''| <!DOCTYPE html>
+| <html>
+|   <head>
+|   <body>
+|     <div>
+|       "one & two"
+|       <br>
+|       "雪!"'''
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
+    def test_comments(self):
+        source = "<!--before--><html><head><!--in head--></head><body>a<!--inside-->b"
+        self.assertEqual(tree(source), '''| <!-- before -->
+| <html>
+|   <head>
+|     <!-- in head -->
+|   <body>
+|     "a"
+|     <!-- inside -->
+|     "b"''')
+
+    def test_adjacent_text(self):
+        source = "<body>a\0b\r\n&amp;&#60;&lt;&#0;z<br>x"
+        expected = SHELL + '\n|     "ab\n&<<�z"\n|     <br>\n|     "x"'
+        self.assertEqual(tree(source), expected)
+
+    def test_provisional_tags(self):
+        for tail in ("<div", "<span id='half", "</unfinished"):
+            with self.subTest(tail=tail):
+                self.assertEqual(tree("before" + tail), SHELL + '\n|     "before"')
+
+    def test_sorted_attributes_and_siblings(self):
+        source = "<DiV Z='last' a='A&amp;B' z=ignored disabled><span>x</span>y</div>z"
+        self.assertEqual(tree(source), SHELL + '''
+|     <div>
+|       a="A&B"
+|       disabled=""
+|       z="last"
+|       <span>
+|         "x"
+|       "y"
+|     "z"''')
+
+    def test_paragraph_end_omitted(self):
+        self.assertEqual(tree("<p>One<p>Two"),
+                         SHELL + '\n|     <p>\n|       "One"\n|     <p>\n|       "Two"')
+
+    def test_deep_tree_and_long_text(self):
+        depth = 96
+        text = "雪" * 8192
+        source = "<div>" * depth + text + "</div>" * depth + "tail"
+        lines = [SHELL]
+        for level in range(depth):
+            lines.append("|     " + "  " * level + "<div>")
+        lines.extend(["|     " + "  " * depth + f'"{text}"', '|     "tail"'])
+        self.assertEqual(tree(source), "\n".join(lines))
+
+    def test_text_modes(self):
+        source = ("<!doctype html><title>t&amp;x</title><style><b>&amp;</style>"
+                  "<script><!--<script>x</script>--></script>"
+                  "<textarea>\r\n&amp;<b></TEXTAREA><pre>\nline</pre>")
+        self.assertEqual(tree(source), '''| <!DOCTYPE html>
+| <html>
+|   <head>
+|     <title>
+|       "t&x"
+|     <style>
+|       "<b>&amp;"
+|     <script>
+|       "<!--<script>x</script>-->"
+|   <body>
+|     <textarea>
+|       "&<b>"
+|     <pre>
+|       "line"''')
+
+    def test_late_metadata(self):
+        # Head metadata interrupts storage while text under html stays adjacent.
+        source = "<head></head> <meta> <style>a</style> <link> "
+        self.assertEqual(tree(source), """| <html>
+|   <head>
+|     <meta>
+|     <style>
+|       "a"
+|     <link>
+|   "    "
+|   <body>""")
+        self.assertIn('|   "' + " " * 128 + '"\n', tree("<head></head>" + " <meta>" * 128))
+
+    def test_utf16_attribute_order(self):
+        self.assertEqual(tree("<input \ue000=1 🌍=2 a=3>"),
+                         SHELL + '\n|     <input>\n|       a="3"\n|       🌍="2"\n|       \ue000="1"')
+
+    def test_invalid_arguments(self):
+        result = run([ROOT / "build/chromatic", "tree", "extra"], cwd=ROOT,
+                     input=b"<p>", stdout=PIPE, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (64, b""))
+
+
+if __name__ == "__main__":
+    unittest.main()

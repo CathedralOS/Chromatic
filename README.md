@@ -1,6 +1,6 @@
 # Chromatic
 
-Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The native pipeline normalizes HTML newlines and tokenizes a subset of HTML. There is no native document parser or renderer yet.
+Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The native pipeline normalizes HTML newlines, tokenizes HTML and builds partial document trees. Rendering is pending.
 
 ## Linux x86-64 quick start
 
@@ -35,7 +35,7 @@ Use `tokens rcdata textarea`, `tokens rawtext style` or `tokens script script` t
 
 The default `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
 
-The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The system page allocator grows the name buffer on demand. Its capacity is reused across tags and released when the stream ends. Exit 71 indicates a name storage failure. The exact duplicate check scans previous names and may take quadratic time on tags with many distinct names. Address this before accepting untrusted input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
+The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The system page allocator grows the name buffer on demand. Its capacity is reused across tags and released when the stream ends. Exit 71 indicates a name storage failure. The exact duplicate check scans previous names and may take quadratic time on tags with many distinct names. Address this before accepting untrusted input. Discard the entire trace on any nonzero exit. Use the separate `tree` command for automatic text state changes.
 
 The html5lib runner verifies the SHA-256 digest of each of the 13 HTML tokenizer suites in the [inventory](docs/inventory.json) and caches them under `build/`. Each fixture runs once per initial state. The runner compares tokens and ordered parse error codes, excluding source locations, and checks the fixture, initial-state and unsupported counts per suite.
 
@@ -57,6 +57,22 @@ One reusable buffer holds the current tag, including attribute values. Storage g
 
 The corpus check compares tag records against all 6,700 representable Data-state cases. Of these, 447 cases expect 453 tags in total. The rest must emit no records. The four unpaired-surrogate cases remain unsupported.
 
+## Native document trees
+
+After building, try a trusted UTF-8 document and run the regression checks.
+
+```sh
+printf '<title>A &amp; B</title><p>One<p>Two' | build/chromatic tree
+python3 tests/dom.py -v
+python3 tests/trees.py --backend native --check-baseline
+```
+
+The Omega parser consumes tokenizer events directly, inserts implied html, head and body elements, selects text states and coalesces text across reads. It runs offline with scripting disabled. The diagnostic prints a WPT-style tree with a final LF. Attributes retain input order in storage and sort by name in the dump. Discard output on any nonzero exit.
+
+Run `python3 tests/trees.py --backend native` for strict conformance. The first native result is 71 passes and 41 mismatches across 112 documents in WPT’s `tests1.dat`. The optional regression check reports every mismatch and requires the recorded case numbers and digest of the actual failing trees. Even an improvement requires review and a baseline update.
+
+This is an experimental parser for trusted fixtures. Table and frameset modes, misnested formatting, foreign content and templates are incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+
 ## Headless reference
 
 Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted static fixture. This Node 24 tool is separate from the native engine. The comparison suite requires the exact Chromium version and CDP revision recorded in the inventory.
@@ -68,11 +84,11 @@ python3 tests/blink.py -v
 python3 tests/trees.py --backend chromium
 ```
 
-The WPT tree comparison checks all 112 documents in the pinned `tests1.dat` file against Chromium with scripting disabled. Native tree construction is pending.
+The WPT tree comparison checks all 112 documents in the pinned `tests1.dat` file against Chromium with scripting disabled.
 
 The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. The markup checks compare ordered attributes, DOCTYPE fields, processing instructions and 1,029 comment tokens against Blink DOM data in static fixtures. A browser upgrade fails the pin check until the reference is reviewed.
 
-Processing instructions such as `<?pi>` emit a target and data. Invalid and reserved targets become comments. A known difference between stages is visible with `<?a x\0y>`, where `\0` denotes a NUL byte. The [HTML processing instruction data state](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-data-state) appends that byte to the token. Pinned Blink exposes U+FFFD in its DOM. The comparison records both results separately. Verify replacement at the native DOM boundary when that stage exists.
+Processing instructions such as `<?pi>` emit a target and data. Invalid and reserved targets become comments. A known difference between stages is visible with `<?a x\0y>`, where `\0` denotes a NUL byte. The [HTML processing instruction data state](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-data-state) appends that byte to the token. Pinned Blink exposes U+FFFD in its DOM. The comparison checks both stages, including the same replacement at the native DOM boundary.
 
 ## Agent workflows
 
