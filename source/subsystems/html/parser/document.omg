@@ -1,7 +1,10 @@
 use source/subsystems/html/parser/storage.omg;
+use source/subsystems/html/parser/foreign_content.omg;
+use source/subsystems/html/tokenizer/comment.omg;
 use source/subsystems/dom/tree.omg;
 use source/subsystems/html/parser/builder.omg;
 use source/subsystems/html/parser/tag.omg;
+use source/subsystems/html/parser/open_elements.omg as open;
 use source/subsystems/html/tokenizer/doctype.omg;
 use source/subsystems/html/tokenizer/expansion.omg;
 use source/subsystems/html/tokenizer/instruction.omg;
@@ -74,6 +77,16 @@ machine instruction(
     ok
 }
 
+machine null_character(
+    state: @mutable State,
+    store: @mutable |storage|::Storage
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    state.builder.skip_lf = false;
+    !|foreign_content|::text(store) || |tree|::characters(@mutable store.tree, |open|::current(@store.stack), "\xef\xbf\xbd")
+}
+
 public machine accept(
     state: @mutable State,
     store: @mutable |storage|::Storage,
@@ -86,12 +99,20 @@ public machine accept(
     let ok: bool8 = match event {
         |tokenizer|::Event::Character { byte } -> {
             let single: [u8; 1] = [byte];
-            |builder|::characters(@mutable state.builder, store, @single[..])
+            match byte == 0 {
+                true -> null_character(state, store),
+                false -> |builder|::characters(@mutable state.builder, store, @single[..])
+            }
         },
         |tokenizer|::Event::NullInText -> |builder|::characters(@mutable state.builder, store, "\xef\xbf\xbd"),
-        |tokenizer|::Event::NullInData -> {
-            state.builder.skip_lf = false;
-            true
+        |tokenizer|::Event::NullInData -> null_character(state, store),
+        |tokenizer|::Event::CdataBrackets { count, eof as _ } -> {
+            match count {
+                0 -> true,
+                1 -> |builder|::characters(@mutable state.builder, store, "]"),
+                2 -> |builder|::characters(@mutable state.builder, store, "]]"),
+                _ -> false
+            }
         },
         |tokenizer|::Event::Reference { step, value_context, discard as _, eof as _ } -> {
             match value_context {
@@ -124,6 +145,10 @@ public machine accept(
                 false -> {}
             };
             match {
+                (change.problem in |comment|::Problem::CdataInHtml) && |foreign_content|::cdata(store) -> {
+                    lexer.mode = |tokenizer|::Mode::Cdata;
+                    true
+                },
                 !|buffer|::extend_bytes_in_place(fields, @change.bytes[..change.count]) -> false,
                 change.commit -> |builder|::miscellaneous(@mutable state.builder, store, |tree|::Kind::Comment, |buffer|::as_slice::<u8>(fields), 0),
                 _ -> true
@@ -148,8 +173,8 @@ machine collect_tag(
     let ok: bool8 = match |tag|::accept(@mutable state.tag, fields, event) {
         |tag|::Result::Failed -> false,
         |tag|::Result::Pending -> true,
-        |tag|::Result::Ready { end_tag, self_closing as _ } ->
-            |builder|::tag(@mutable state.builder, store, lexer, |buffer|::as_slice::<u8>(fields), state.tag.name_length, end_tag)
+        |tag|::Result::Ready { end_tag, self_closing } ->
+            |builder|::tag(@mutable state.builder, store, lexer, |buffer|::as_slice::<u8>(fields), state.tag.name_length, end_tag, self_closing)
     };
     ok
 }

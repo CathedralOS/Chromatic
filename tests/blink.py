@@ -361,6 +361,46 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_foreign_content(self):
+        inputs = [
+            "<svg><image></image></svg><image>",
+            '<svg><g /><path d="a"/><lineargradient gradientunits="1"><desc><i>ok</i></desc></lineargradient></svg>after',
+            '<math definitionurl="X"><ms>x<mglyph/><malignmark/><img><svg/></ms><mrow><b>',
+            "<math><annotation-xml><svg><circle/></svg></annotation-xml></math>",
+            "<svg><a><input><tr><td></a></svg>",
+            "<svg><title>Title<b>bold</b></title><script>var f = 1</script>",
+            "<svg><font face><image>", "<svg><font><image>", "<svg><font COLOR=red>hi",
+            "<math><font size=1>", "<svg><foreignobject><image></foreignObject><image/>",
+            "<html><![CDATA[<x>]]><svg><![CDATA[<g> &amp;\0]]>tail",
+            "<svg><script><![CDATA[x</script>]]></script><path/>",
+            "<table><svg>abc<g/></svg>xyz<tr><td>after", "<div><svg><g></div>X",
+            "<p><svg><desc><p>text</p></desc></svg>text",
+            "<svg><title><svg><desc><math><mn><b>x", "<svg><title><!--1--></title>2</svg><p>foo",
+            "<svg><g></p>tail", "<svg><g></br>tail", "<math><mi><mglyph><mglyph></mi><mo>+<div>",
+            "<svg><a><a>foo</a></a>", '<svg><a href="1"><path/><text>Hello</text></a><use/>',
+            "<svg><svg/></svg><math/><p/>ok", "<math><svg/><math/><mtext><svg/></mtext></math>",
+            "<svg><path><math/><foreignObject><math/></foreignObject></path></svg>",
+        ]
+        inputs.extend("<svg><![CDATA[" + item for item in (
+            "a]", "b]]", "c]]]]", "d]]a]b>e", "a]]]]>b", "e]]>f", "", "]]>", "\0x\0y]"
+        ))
+        inputs.extend(f"<math><annotation-xml encoding='{enc}'><custom></custom></annotation-xml>"
+                      for enc in ("text/html", "application/XHTML+xml", "TEXT/HTML", "other", ""))
+        for parent, points in (("svg", ("title", "desc", "foreignObject", "metadata")),
+                               ("math", ("mi", "mo", "mn", "ms", "mtext", "mglyph"))):
+            inputs.extend(f"<{parent}><{point}><x>hi</x></{point}><x/>" for point in points)
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
+    def test_integration_point_cdata_null_divergence(self):
+        # WPT plain-text-unsafe.dat and HTML tree construction ignore this NUL.
+        # Revisit the recorded difference on Chromium updates.
+        source = "<svg><desc><![CDATA[\0]]>"
+        expected = "| <html>\n|   <head>\n|   <body>\n|     <svg svg>\n|       <svg desc>"
+        self.assertEqual(tree(source), expected)
+        self.assertEqual(list(chromium([source])), [expected + '\n|         "�"'])
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",
