@@ -7,6 +7,7 @@ import unittest
 
 from html5lib import ROOT
 from tokens import tokenize
+from trees import tree
 
 
 class BlinkComparison(unittest.TestCase):
@@ -136,11 +137,12 @@ class BlinkComparison(unittest.TestCase):
 
     def test_instruction_null_boundary(self):
         # HTML 13.2.5.75 appends this code point to the token. Blink exposes
-        # U+FFFD in the DOM. Keep the two observations distinct until tree building.
+        # U+FFFD in the DOM. The native tree builder replaces it at that boundary.
         source = b"<?a x\x00y>"
         reference = self.capture(source)
         self.assertEqual(reference["instructions"], [{"target": "a", "data": "x�y"}])
         self.assertEqual(tokenize(source), ([["ProcessingInstruction", "a", "x\x00y"]], []))
+        self.assertEqual(tree(source.decode()).splitlines()[0], "| <?a x�y?>")
 
 
 if __name__ == "__main__":

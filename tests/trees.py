@@ -8,11 +8,12 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
-from subprocess import run, PIPE
+from subprocess import PIPE, run, SubprocessError
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM = json.loads((ROOT / "docs/inventory.json").read_bytes())["upstream"]
+INVENTORY = json.loads((ROOT / "docs/inventory.json").read_bytes())
+UPSTREAM = INVENTORY["upstream"]
 
 
 def fixtures():
@@ -45,6 +46,24 @@ def fixtures():
     return cases
 
 
+def tree(source, *, psi=False):
+    command = ["omega", "run", "build.omg", "--"] if psi else [ROOT / "build/chromatic"]
+    result = run([*command, "tree"], cwd=ROOT, input=source.encode("utf-8"),
+                 stdout=PIPE, check=True, timeout=60 if psi else 5)
+    if not result.stdout.endswith(b"\n"):
+        raise ValueError("missing LF after document tree")
+    return result.stdout[:-1].decode("utf-8")
+
+
+def native(inputs):
+    for source in inputs:
+        try:
+            yield tree(source)
+        except (SubprocessError, ValueError) as error:
+            # Report every failing fixture, including timeouts and invalid output.
+            yield error
+
+
 def chromium(inputs):
     pin = UPSTREAM["chromium"]
     # Keep sessions bounded on slower machines. Page contexts never cross cases.
@@ -61,21 +80,53 @@ def chromium(inputs):
         yield from output["trees"]
 
 
+def difference(expected, actual):
+    if isinstance(actual, Exception):
+        return str(actual)
+    wanted, got = expected.split("\n"), actual.split("\n")
+    for i in range(max(len(wanted), len(got))):
+        left = repr(wanted[i]) if i < len(wanted) else "EOF"
+        right = repr(got[i]) if i < len(got) else "EOF"
+        if left != right:
+            return f"line {i + 1}: expected {left}, got {right}"
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
-    runners = {"chromium": chromium}
+    runners = {"chromium": chromium, "native": native}
     parser.add_argument("--backend", required=True, choices=runners)
+    parser.add_argument("--check-baseline", action="store_true",
+                        help="require exact recorded native results, including the known mismatches")
     args = parser.parse_args()
+    if args.check_baseline and args.backend != "native":
+        parser.error("--check-baseline requires --backend native")
     cases = fixtures()
     actual = runners[args.backend]([source for source, _ in cases])
-    failed = 0
+    failures = []
+    mismatches = []
     for index, ((source, expected), tree) in enumerate(zip(cases, actual, strict=True), 1):
         if tree != expected:
-            print(f"FAIL #{index} {source!r}\nExpected\n{expected}\nActual\n{tree}")
-            failed += 1
+            if isinstance(tree, str):
+                mismatches.append([index, tree])
+            failures.append((len(source), index, source, difference(expected, tree)))
+    # Show the smallest reproductions first, preserving WPT's input and oracle.
+    for _, index, source, diff in sorted(failures):
+        print(f"FAIL #{index} {source!r} {diff}")
     print(f"WPT {UPSTREAM['wpt']['tree']['path']} ({args.backend}, scripting disabled): "
-          f"{len(cases)} total, {len(cases) - failed} passed, {failed} failed")
-    return int(failed != 0)
+          f"{len(cases)} total, {len(cases) - len(failures)} passed, {len(failures)} failed")
+    if args.check_baseline:
+        unit = next(t for t in INVENTORY["units"] if t["id"] == "compare.trees")
+        baseline = next(b for b in unit["baseline"] if b["backend"] == "native")
+        observed = sha256(json.dumps(mismatches).encode()).hexdigest()
+        if (len(cases) != baseline["total"] or len(failures) != baseline["failed"]
+                or len(cases) - len(failures) != baseline["passed"]
+                or [index for index, _ in mismatches] != baseline["failures"]
+                or observed != baseline["observed_sha256"]):
+            print("Native tree results changed. Inspect all differences against the pinned WPT data.")
+            return 1
+        print("Native results match the recorded baseline.")
+        return 0
+    return int(bool(failures))
 
 
 if __name__ == "__main__":

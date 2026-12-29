@@ -19,14 +19,21 @@ The native tag assembler now supplies complete tag names and ordered attributes.
 It ignores text and discards incomplete tags. The `tags` diagnostic tests this
 contract separately from the provisional `tokens` trace.
 
-1. Collect character data for text nodes, including decoded references and
-   literal prefixes from failed end tag matches.
-2. Feed committed tags and character data to an Omega tree builder. Have the
-   parser select text states and permit CDATA sections only in the appropriate
-   foreign content. Keep the binary trace as a diagnostic consumer.
-3. Compare node order, text, attributes and implied elements on complete documents
-   with the 112 pinned WPT documents and Blink. Verify that handles from a
-   discarded document cannot address a new tree.
+The `tree` command feeds tags and character data directly into an Omega document
+store. Node indices are internal to one document. Text states, decoded references
+and failed end tag prefixes are covered in [DOM tests](../tests/dom.py).
+The [tree runner](../tests/trees.py) compares native and pinned Chromium results
+separately against WPT. Review each changed mismatch before updating the inventory.
+
+1. Complete scope rules and table insertion modes. Track open elements separately
+   from parents for foster parenting and reparenting.
+2. Reconstruct active formatting elements and implement the adoption agency
+   algorithm. Complete frameset, template and foreign content handling, including
+   the tokenizer's CDATA permission.
+3. Preserve DOCTYPE identifiers and select quirks mode. Extend the pinned WPT
+   selection to more documents and fragments with explicit scripting settings.
+4. Before exposing node handles, verify that a discarded document's handles
+   cannot address a new tree.
 
 Before exposing this path to untrusted pages, bound duplicate attribute lookup
 cost on wide tags and measure allocations on adversarial input sizes.

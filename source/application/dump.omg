@@ -1,0 +1,292 @@
+use source/subsystems/dom/tree.omg;
+use source/application/trace.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+machine spaces(
+    depth: u64
+) -> i32
+    terminates by depth
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match {
+        depth == 0 -> 0,
+        |trace|::write("  ") != 0 -> 74,
+        _ -> spaces(depth - 1)
+    };
+    status
+}
+
+machine indent(
+    depth: u64
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match |trace|::write("| ") {
+        0 -> spaces(depth),
+        _ -> 74
+    };
+    status
+}
+
+// WPT orders attributes by name. The storage retains source order.
+// A zero-length key means no candidate. A real pair includes both NULs.
+data Pair [copy] {
+    start: u64;
+    mid: u64;
+    stop: u64;
+}
+
+machine separator(
+    bytes: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= bytes.length
+    ensures cursor <= result, result <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    transition {
+        cursor == bytes.length || bytes[cursor] == 0 -> cursor,
+        _ -> separator(bytes, cursor + 1)
+    }
+}
+
+// UTF-8 preserves scalar order, but in UTF-16 a surrogate pair precedes
+// U+E000..U+FFFF. Only those two lead bytes need to move past the pairs.
+machine rank(
+    byte: u8
+) -> u32
+    reaches none
+{
+    transition byte == 238 || byte == 239 {
+        true -> (byte as u32) + 256,
+        false -> byte as u32
+    }
+}
+
+machine before(
+    a: @[u8],
+    b: @[u8],
+    i: u64
+) -> bool8
+    requires i <= a.length, i <= b.length
+    terminates by a.length - i
+    reaches none
+{
+    let less: bool8 = match {
+        i == b.length -> false,
+        i == a.length -> true,
+        a[i] != b[i] -> rank(a[i]) < rank(b[i]),
+        _ -> before(a, b, i + 1)
+    };
+    less
+}
+
+machine choose(
+    attrs: @[u8],
+    cursor: u64,
+    lower: @[u8],
+    best: Pair
+) -> Pair
+    requires cursor <= attrs.length
+    terminates by attrs.length - cursor
+    reaches none
+{
+    let empty: Pair = Pair { start: 0, mid: 0, stop: 0 };
+    let mid: u64 = separator(attrs, cursor);
+    let chosen: Pair = match {
+        cursor == attrs.length -> best,
+        cursor == mid || mid == attrs.length -> empty,
+        best.start > best.mid || best.mid > attrs.length -> empty,
+        _ -> {
+            let stop: u64 = separator(attrs, mid + 1);
+            let key: @[u8] = @attrs[cursor..mid];
+            match {
+                stop == attrs.length -> empty,
+                before(lower, key, 0) && (best.mid == 0 || before(key, @attrs[best.start..best.mid], 0)) -> {
+                    let pair: Pair = Pair { start: cursor, mid: mid, stop: stop };
+                    choose(attrs, stop + 1, lower, pair)
+                },
+                _ -> choose(attrs, stop + 1, lower, best)
+            }
+        }
+    };
+    chosen
+}
+
+// Spend the exact byte length of each emitted pair. A repeated key or
+// truncated record cannot exhaust this budget and is a storage error.
+machine attributes(
+    attrs: @[u8],
+    depth: u64,
+    lower: Pair,
+    remaining: u64
+) -> i32
+    terminates by remaining
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match {
+        remaining == 0 -> 0,
+        lower.start > lower.mid || lower.mid > attrs.length -> 70,
+        _ -> {
+            let pair: Pair = choose(attrs, 0, @attrs[lower.start..lower.mid], Pair { start: 0, mid: 0, stop: 0 });
+            match {
+                pair.start >= pair.mid || pair.mid >= pair.stop || pair.stop >= attrs.length -> 70,
+                pair.stop - pair.start >= remaining -> 70,
+                indent(depth) != 0 -> 74,
+                |trace|::write(@attrs[pair.start..pair.mid]) != 0 -> 74,
+                |trace|::write("=\"") != 0 -> 74,
+                |trace|::write(@attrs[pair.mid + 1..pair.stop]) != 0 -> 74,
+                |trace|::write("\"\n") != 0 -> 74,
+                _ -> attributes(attrs, depth, pair, remaining - (pair.stop - pair.start) - 1)
+            }
+        }
+    };
+    status
+}
+
+machine line(
+    open: @[u8],
+    body: @[u8],
+    close: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let code: i32 = match {
+        |trace|::write(open) != 0 -> 74,
+        |trace|::write(body) != 0 -> 74,
+        _ -> |trace|::write(close)
+    };
+    code
+}
+
+machine record(
+    node: |tree|::Node,
+    bytes: @[u8],
+    depth: u64
+) -> i32
+    requires depth < 18446744073709551615
+    reaches |process|::StandardOutput
+{
+    let code: i32 = match {
+        node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> 70,
+        node.first != 0 && !(node.kind in |tree|::Kind::Element) -> 70,
+        indent(depth) != 0 -> 74,
+        _ -> {
+            let payload: @[u8] = @bytes[node.start..node.stop];
+            let name: @[u8] = @bytes[node.start..node.name_end];
+            match node.kind {
+                |tree|::Kind::Document -> 70,
+                |tree|::Kind::Text -> line("\"", payload, "\"\n"),
+                |tree|::Kind::Comment -> line("<!-- ", payload, " -->\n"),
+                |tree|::Kind::Doctype -> line("<!DOCTYPE ", payload, ">\n"),
+                |tree|::Kind::Instruction -> {
+                    match line("<?", name, " ") {
+                        0 -> line("", @bytes[node.name_end..node.stop], "?>\n"),
+                        _ -> 74
+                    }
+                },
+                |tree|::Kind::Element -> {
+                    match {
+                        name.length == 0 || node.name_end == node.stop || bytes[node.name_end] != 0 -> 70,
+                        separator(name, 0) != name.length -> 70,
+                        line("<", name, ">\n") != 0 -> 74,
+                        _ -> {
+                            let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
+                            attributes(attrs, depth + 1, Pair { start: 0, mid: 0, stop: 0 }, attrs.length)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    code
+}
+
+// Follow parent links after a subtree, stopping at the nearest sibling.
+// Depth bounds the climb even if links are corrupt.
+data Position [copy] {
+    index: u64;
+    depth: u64;
+    failed: bool8;
+}
+
+machine advance(
+    nodes: @[|tree|::Node],
+    index: u64,
+    depth: u64
+) -> Position
+    terminates by depth
+    reaches none
+{
+    let failed: Position = Position { index: 0, depth: 0, failed: true };
+    let position: Position = match {
+        index == 0 || index >= nodes.length -> failed,
+        _ -> {
+            let node: |tree|::Node = nodes[index];
+            match {
+                node.parent >= nodes.length || node.next >= nodes.length -> failed,
+                (node.next == 0) != (nodes[node.parent].last == index) -> failed,
+                node.next != 0 && nodes[node.next].parent != node.parent -> failed,
+                node.next != 0 -> Position { index: node.next, depth: depth, failed: false },
+                depth == 0 -> Position { index: 0, depth: 0, failed: node.parent != 0 },
+                _ -> advance(nodes, node.parent, depth - 1)
+            }
+        }
+    };
+    position
+}
+
+// Every reachable node consumes one step. This catches cycles and
+// disconnected nodes without recursion over the nesting structure.
+machine walk(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    pos: Position,
+    remaining: u64
+) -> i32
+    terminates by remaining
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match {
+        pos.failed -> 70,
+        pos.index == 0 && remaining == 0 -> 0,
+        pos.index == 0 || pos.index >= nodes.length || remaining == 0 || pos.depth >= nodes.length -> 70,
+        _ -> {
+            let node: |tree|::Node = nodes[pos.index];
+            let code: i32 = record(node, bytes, pos.depth);
+            match {
+                code != 0 -> code,
+                (node.first == 0) != (node.last == 0) -> 70,
+                node.first == 0 -> walk(nodes, bytes, advance(nodes, pos.index, pos.depth), remaining - 1),
+                node.first >= nodes.length || nodes[node.first].parent != pos.index -> 70,
+                _ -> {
+                    let next: Position = Position { index: node.first, depth: pos.depth + 1, failed: false };
+                    walk(nodes, bytes, next, remaining - 1)
+                }
+            }
+        }
+    };
+    status
+}
+
+public machine document(
+    nodes: @[|tree|::Node],
+    bytes: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let code: i32 = match {
+        nodes.length == 0 -> 70,
+        _ -> {
+            let root: |tree|::Node = nodes[0];
+            match {
+                !(root.kind in |tree|::Kind::Document) || root.parent != 0 || root.next != 0 -> 70,
+                (root.first == 0) != (root.last == 0) -> 70,
+                root.first >= nodes.length || nodes[root.first].parent != 0 -> 70,
+                _ -> walk(nodes, bytes, Position { index: root.first, depth: 0, failed: false }, nodes.length - 1)
+            }
+        }
+    };
+    code
+}

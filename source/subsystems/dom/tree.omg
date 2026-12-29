@@ -1,0 +1,319 @@
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+public data Kind [copy] {
+    case Document;
+    case Element;
+    case Text;
+    case Comment;
+    case Doctype;
+    case Instruction;
+}
+
+// Node indices are stable for the life of this document. Slot zero holds
+// the document and is the sentinel for absent child and sibling links.
+// All spans refer to the document byte buffer, never to tokenizer scratch.
+public data Node [copy] {
+    kind: Kind;
+    parent: u64;
+    first: u64;
+    last: u64;
+    next: u64;
+    start: u64;
+    name_end: u64;
+    stop: u64;
+    limit: u64;
+}
+
+public data Store [linear] {
+    nodes: |buffer|::DynamicBuffer<Node>;
+    bytes: |buffer|::DynamicBuffer<u8>;
+}
+
+public data Allocation {
+    case Ready(store: Store);
+    case Failed;
+}
+
+public machine allocate(
+) -> Allocation
+    reaches |virtual_memory|::OsPageMemory
+{
+    let allocated: Allocation = match |buffer|::allocate::<Node>(0) {
+        |buffer|::CreateOutcome::Failed -> Allocation::Failed,
+        |buffer|::CreateOutcome::Ok { buffer as nodes } -> {
+            match |buffer|::allocate::<u8>(0) {
+                |buffer|::CreateOutcome::Failed -> {
+                    |buffer|::release::<Node>(move nodes);
+                    Allocation::Failed
+                },
+                |buffer|::CreateOutcome::Ok { buffer as bytes } -> {
+                    Allocation::Ready { store: Store { nodes: move nodes, bytes: move bytes } }
+                }
+            }
+        }
+    };
+    allocated
+}
+
+public machine release(
+    store: Store
+)
+    reaches |virtual_memory|::OsPageMemory
+{
+    |buffer|::release::<Node>(move store.nodes);
+    |buffer|::release::<u8>(move store.bytes);
+}
+
+public machine begin(
+    store: @mutable Store
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable root: Node;
+    root.kind = Kind::Document;
+    store.nodes.length == 0 && |buffer|::push_in_place::<Node>(@mutable store.nodes, root)
+}
+
+public machine nodes<'view>(
+    store: @'view Store
+) -> @'view [Node]
+    reaches none
+{
+    |buffer|::as_slice::<Node>(@store.nodes)
+}
+
+public machine bytes<'view>(
+    store: @'view Store
+) -> @'view [u8]
+    reaches none
+{
+    |buffer|::as_slice::<u8>(@store.bytes)
+}
+
+public machine parent(
+    store: @Store,
+    index: u64
+) -> u64
+    reaches none
+{
+    let items: @[Node] = nodes(store);
+    transition index < items.length {
+        true -> items[index].parent,
+        false -> 0
+    }
+}
+
+public machine named(
+    store: @Store,
+    index: u64,
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    let items: @[Node] = nodes(store);
+    let data_bytes: @[u8] = bytes(store);
+    let found: bool8 = match index < items.length {
+        true -> {
+            let item: Node = items[index];
+            (item.kind in Kind::Element) && item.start <= item.name_end && item.name_end <= data_bytes.length && @data_bytes[item.start..item.name_end] == name
+        },
+        false -> false
+    };
+    found
+}
+
+machine link(
+    items: @mutable [Node],
+    container: u64,
+    index: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match container < index && index < items.length {
+        false -> false,
+        true -> {
+            let last: u64 = items[container].last;
+            match last < index {
+                false -> false,
+                true -> {
+                    match last == 0 {
+                        true -> {
+                            items[container].first = index;
+                        },
+                        false -> {
+                            items[last].next = index;
+                        }
+                    };
+                    items[container].last = index;
+                    true
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Return zero on failure. The caller then retires the entire partial tree.
+public machine append(
+    store: @mutable Store,
+    container: u64,
+    kind: Kind,
+    payload: @[u8],
+    name_length: u64
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    let start: u64 = store.bytes.length;
+    let index: u64 = store.nodes.length;
+    let inserted: u64 = match {
+        container >= index || name_length > payload.length -> 0,
+        !|buffer|::extend_bytes_in_place(@mutable store.bytes, payload) -> 0,
+        start > store.bytes.length || name_length > store.bytes.length - start -> 0,
+        _ -> {
+            mutable node: Node;
+            node.parent = container;
+            node.kind = kind;
+            node.start = start;
+            node.name_end = start + name_length;
+            node.stop = store.bytes.length;
+            node.limit = node.stop;
+            match |buffer|::push_in_place::<Node>(@mutable store.nodes, node) && link(|buffer|::as_mut_slice::<Node>(@mutable store.nodes), container, index) {
+                true -> index,
+                false -> 0
+            }
+        }
+    };
+    inserted
+}
+
+machine copy_run(
+    bytes: @mutable [u8],
+    source: u64,
+    stop: u64,
+    destination: u64
+) -> bool8
+    requires source <= stop
+    terminates by stop - source
+    reaches none
+{
+    let ok: bool8 = match {
+        source == stop -> true,
+        source >= bytes.length || destination >= bytes.length -> false,
+        _ -> {
+            bytes[destination] = bytes[source];
+            copy_run(bytes, source + 1, stop, destination + 1)
+        }
+    };
+    ok
+}
+
+machine fill(
+    bytes: @mutable [u8],
+    destination: u64,
+    payload: @[u8],
+    index: u64
+) -> bool8
+    requires index <= payload.length
+    terminates by payload.length - index
+    reaches none
+{
+    let ok: bool8 = match {
+        index == payload.length -> true,
+        destination >= bytes.length -> false,
+        _ -> {
+            bytes[destination] = payload[index];
+            fill(bytes, destination + 1, payload, index + 1)
+        }
+    };
+    ok
+}
+
+// Metadata after </head> can insert into an earlier subtree between two
+// adjacent text tokens. Relocate a non-tail run with spare capacity so
+// repeated interleaving consumes only linear total storage.
+machine relocate(
+    bytes: @mutable |buffer|::DynamicBuffer<u8>,
+    item: @mutable Node,
+    extra: u64
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let start: u64 = bytes.length;
+    let ok: bool8 = match {
+        item.start > item.stop || item.stop > start -> false,
+        _ -> {
+            let length: u64 = item.stop - item.start;
+            match {
+                extra > 18446744073709551615u64 - start -> false,
+                length > 18446744073709551615u64 - start - extra -> false,
+                length > 18446744073709551615u64 - start - extra - length -> false,
+                _ -> {
+                    let limit: u64 = start + extra + length + length;
+                    match {
+                        !|buffer|::resize_zeroed_in_place::<u8>(bytes, limit) -> false,
+                        !copy_run(|buffer|::as_mut_slice::<u8>(bytes), item.start, item.stop, start) -> false,
+                        _ -> {
+                            item.start = start;
+                            item.name_end = start;
+                            item.stop = start + length;
+                            item.limit = limit;
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine extend_text(
+    bytes: @mutable |buffer|::DynamicBuffer<u8>,
+    item: @mutable Node,
+    payload: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match {
+        item.stop == bytes.length -> {
+            let added: bool8 = |buffer|::extend_bytes_in_place(bytes, payload);
+            item.stop = bytes.length;
+            item.limit = item.stop;
+            added
+        },
+        item.stop > item.limit -> false,
+        payload.length > item.limit - item.stop && !relocate(bytes, item, payload.length) -> false,
+        item.stop > item.limit || payload.length > item.limit - item.stop -> false,
+        !fill(|buffer|::as_mut_slice::<u8>(bytes), item.stop, payload, 0) -> false,
+        _ -> {
+            item.stop = item.stop + payload.length;
+            true
+        }
+    };
+    ok
+}
+
+// Coalesce successive character tokens, even across tokenizer reads.
+public machine characters(
+    store: @mutable Store,
+    container: u64,
+    payload: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let items: @[Node] = nodes(store);
+    let last: u64 = match container < items.length {
+        true -> items[container].last,
+        false -> 0
+    };
+    let ok: bool8 = match {
+        payload.length == 0 -> true,
+        last == 0 || last >= items.length || !(items[last].kind in Kind::Text) -> append(store, container, Kind::Text, payload, 0) != 0,
+        _ -> {
+            let records: @mutable [Node] = |buffer|::as_mut_slice::<Node>(@mutable store.nodes);
+            last < records.length && extend_text(@mutable store.bytes, @mutable records[last], payload)
+        }
+    };
+    ok
+}

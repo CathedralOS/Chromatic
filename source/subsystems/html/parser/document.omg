@@ -1,0 +1,163 @@
+use source/subsystems/dom/tree.omg;
+use source/subsystems/html/parser/builder.omg;
+use source/subsystems/html/parser/tag.omg;
+use source/subsystems/html/tokenizer/doctype.omg;
+use source/subsystems/html/tokenizer/expansion.omg;
+use source/subsystems/html/tokenizer/instruction.omg;
+use source/subsystems/html/tokenizer/tokenizer.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// The tokenizer has at most one provisional markup token. Comments,
+// instructions, doctypes and element tags can share one scratch buffer.
+public data State {
+    builder: |builder|::State;
+    tag: |tag|::State;
+    target_length: u64;
+}
+
+machine doctype(
+    state: @mutable State,
+    store: @mutable |tree|::Store,
+    fields: @mutable |buffer|::DynamicBuffer<u8>,
+    action: |doctype|::Action
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match action {
+        |doctype|::Action::Begin -> {
+            |buffer|::clear::<u8>(fields);
+            true
+        },
+        |doctype|::Action::NameByte { byte } -> |buffer|::push_in_place::<u8>(fields, byte),
+        |doctype|::Action::NullInName -> |buffer|::extend_bytes_in_place(fields, "\xef\xbf\xbd"),
+        |doctype|::Action::Commit { force_quirks as _ } ->
+            |builder|::miscellaneous(@mutable state.builder, store, |tree|::Kind::Doctype, |buffer|::as_slice::<u8>(fields), fields.length),
+        _ -> true
+    };
+    ok
+}
+
+machine instruction(
+    state: @mutable State,
+    store: @mutable |tree|::Store,
+    fields: @mutable |buffer|::DynamicBuffer<u8>,
+    step: |instruction|::Step
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match step {
+        |instruction|::Step::Begin -> {
+            // Keep the leading question mark for conversion to a bogus comment.
+            |buffer|::clear::<u8>(fields);
+            state.target_length = 0;
+            |buffer|::push_in_place::<u8>(fields, 63)
+        },
+        |instruction|::Step::TargetByte { byte } -> {
+            state.target_length = fields.length;
+            |buffer|::push_in_place::<u8>(fields, byte)
+        },
+        |instruction|::Step::DataByte { byte } -> {
+            match byte == 0 {
+                true -> |buffer|::extend_bytes_in_place(fields, "\xef\xbf\xbd"),
+                false -> |buffer|::push_in_place::<u8>(fields, byte)
+            }
+        },
+        |instruction|::Step::RestoreQuestion -> |buffer|::push_in_place::<u8>(fields, 63),
+        |instruction|::Step::Commit -> {
+            let data_bytes: @[u8] = |buffer|::as_slice::<u8>(fields);
+            data_bytes.length != 0 && |builder|::miscellaneous(@mutable state.builder, store, |tree|::Kind::Instruction, @data_bytes[1..], state.target_length)
+        },
+        _ -> true
+    };
+    ok
+}
+
+public machine accept(
+    state: @mutable State,
+    store: @mutable |tree|::Store,
+    lexer: @mutable |tokenizer|::Tokenizer,
+    fields: @mutable |buffer|::DynamicBuffer<u8>,
+    event: |tokenizer|::Event
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match event {
+        |tokenizer|::Event::Character { byte } -> {
+            let single: [u8; 1] = [byte];
+            |builder|::characters(@mutable state.builder, store, @single[..])
+        },
+        |tokenizer|::Event::NullInText -> |builder|::characters(@mutable state.builder, store, "\xef\xbf\xbd"),
+        |tokenizer|::Event::NullInData -> {
+            state.builder.skip_lf = false;
+            true
+        },
+        |tokenizer|::Event::Reference { step, value_context, discard as _, eof as _ } -> {
+            match value_context {
+                true -> collect_tag(state, store, lexer, fields, event),
+                false -> {
+                    let value: |expansion|::Bytes = |expansion|::expand(step);
+                    !value.failed && |builder|::characters(@mutable state.builder, store, @value.bytes[..value.length])
+                }
+            }
+        },
+        |tokenizer|::Event::InvalidOpen -> |builder|::characters(@mutable state.builder, store, "<"),
+        |tokenizer|::Event::EofBeforeName { end_tag } -> {
+            match end_tag {
+                true -> |builder|::characters(@mutable state.builder, store, "</"),
+                false -> |builder|::characters(@mutable state.builder, store, "<")
+            }
+        },
+        |tokenizer|::Event::LiteralPrefix { slash, spelling, retry as _, escaped_eof as _ } -> {
+            let prefix: bool8 = match slash {
+                true -> |builder|::characters(@mutable state.builder, store, "</"),
+                false -> |builder|::characters(@mutable state.builder, store, "<")
+            };
+            prefix && |builder|::characters(@mutable state.builder, store, @spelling.bytes[..spelling.length])
+        },
+        |tokenizer|::Event::Comment { change } -> {
+            match change.begin {
+                true -> {
+                    |buffer|::clear::<u8>(fields);
+                },
+                false -> {}
+            };
+            match {
+                !|buffer|::extend_bytes_in_place(fields, @change.bytes[..change.count]) -> false,
+                change.commit -> |builder|::miscellaneous(@mutable state.builder, store, |tree|::Kind::Comment, |buffer|::as_slice::<u8>(fields), 0),
+                _ -> true
+            }
+        },
+        |tokenizer|::Event::Doctype { step } -> doctype(state, store, fields, step.action),
+        |tokenizer|::Event::Instruction { step } -> instruction(state, store, fields, step),
+        _ -> collect_tag(state, store, lexer, fields, event)
+    };
+    ok
+}
+
+machine collect_tag(
+    state: @mutable State,
+    store: @mutable |tree|::Store,
+    lexer: @mutable |tokenizer|::Tokenizer,
+    fields: @mutable |buffer|::DynamicBuffer<u8>,
+    event: |tokenizer|::Event
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match |tag|::accept(@mutable state.tag, fields, event) {
+        |tag|::Result::Failed -> false,
+        |tag|::Result::Pending -> true,
+        |tag|::Result::Ready { end_tag, self_closing as _ } ->
+            |builder|::tag(@mutable state.builder, store, lexer, |buffer|::as_slice::<u8>(fields), state.tag.name_length, end_tag)
+    };
+    ok
+}
+
+public machine finish(
+    state: @mutable State,
+    store: @mutable |tree|::Store
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    |builder|::finish(@mutable state.builder, store)
+}
