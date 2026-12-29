@@ -25,9 +25,13 @@ and failed end tag prefixes are covered in [DOM tests](../tests/dom.py).
 The [tree runner](../tests/trees.py) compares native and pinned Chromium results
 separately against WPT. Review each changed mismatch before updating the inventory.
 
-1. Use the independent stack of open elements for form pointer handling,
-   foster parenting of misplaced table content and reparenting. Buffer pending
-   table text across input chunks before deciding where it belongs.
+The parser now uses a form element pointer and removes an open form without
+closing unrelated descendants. Form ownership of controls and template parsing
+are separate tasks.
+
+1. Use the independent stack of open elements for foster parenting of misplaced
+   table content and reparenting. Buffer pending table text across input chunks
+   before deciding where it belongs.
 2. Reconstruct active formatting elements and implement the adoption agency
    algorithm. WPT cases 30 and 100 require a formatting element to be
    reconstructed after a nested select closes the first select.

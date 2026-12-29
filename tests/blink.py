@@ -245,6 +245,32 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_form_pointer(self):
+        inputs = [
+            '<form id=a><div>one</form>two</div>after',
+            '<form><p>A</form>B',
+            '<form><div><p>x</form>y</div>Z',
+            '<form><form id=inner><input></form><form id=next>',
+            '<form><p>a<form>b',
+            '<form><div></form><form id=b>x</form>tail',
+            '<div><form></div><form id=ignored>x</form><form id=accepted>',
+            '<form><table><td></form></table><form>after',
+            '<table><form id=first><tr><td>cell</td></tr></form></table><form id=second>',
+            '<table><tr><form><td>a</td><td>b</td></table>',
+            '<table><td><form><div>1</form>2',
+            '<table><colgroup><form><td>a',
+            '<form><fieldset><input></form>tail',
+            '<form><object></form></object><form id=new>',
+            '<p>before<form>after',
+            '<form><span>one</form>two</span>three',
+            '<form><div><span>one</form>two</span>three</div>end',
+            '</form>text',
+            '<form><dl><dt>1</form>2',
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",
