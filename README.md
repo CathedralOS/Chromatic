@@ -64,6 +64,7 @@ After building, try a trusted UTF-8 document and run the regression checks.
 ```sh
 printf '<title>A &amp; B</title><p>One<p>Two' | build/chromatic tree
 printf '<b>one<p>two</b>' | build/chromatic tree div
+printf '<lineargradient/><path/>' | build/chromatic tree 'svg path'
 omega build --build-dir build/stack stack_tests.omg </dev/null
 ./build/stack/stack_tests </dev/null
 omega run stack_tests.omg </dev/null
@@ -87,9 +88,14 @@ Run `python3 tests/trees.py --backend native` for strict conformance. Any mismat
 | ruby.dat | 21 | 21 | 0 | 21 | 0 |
 | inbody01.dat | 4 | 4 | 0 | 4 | 0 |
 | blocks.dat | 48 | 48 | 0 | 48 | 0 |
-| **Total** | **226** | **226** | **0** | **226** | **0** |
+| namespace-sensitivity.dat | 1 | 1 | 0 | 1 | 0 |
+| plain-text-unsafe.dat | 53 | 53 | 0 | 48 | 0 |
+| foreign-fragment.dat | 66 | 66 | 0 | 66 | 0 |
+| **Total** | **346** | **346** | **0** | **341** | **0** |
 
-Both backends run 225 whole documents and one div fragment with scripting disabled. Use `tree div` for the child nodes of a detached HTML div in standards mode. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
+Both backends run 268 whole documents and 78 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](docs/inventory.json) lists the 21 supported contexts. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
+
+The five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. See the [case analysis](docs/plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
 
 This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Qualified attribute namespaces and template contents remain incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
 

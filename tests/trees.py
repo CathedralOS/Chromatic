@@ -14,6 +14,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 INVENTORY = json.loads((ROOT / "docs/inventory.json").read_bytes())
 UPSTREAM = INVENTORY["upstream"]
+CONTEXTS = UPSTREAM["wpt"]["tree"]["fragment_contexts"]
 
 
 def fixtures(suite):
@@ -39,8 +40,13 @@ def documents(data, suite):
     # Preserve CR, embedded blank lines and the source numbers of skipped cases.
     cases = []
     fragments = []
-    blocks = re.split(r"\n\n(?=#data\n)", data.decode().removesuffix("\n"))
+    blocks = re.split(r"\n\n(?=#(?:description|data)\n)", data.decode().removesuffix("\n"))
     for index, block in enumerate(blocks, 1):
+        if block.startswith("#description\n"):
+            _, marker, body = block.partition("\n#data\n")
+            if not marker:
+                raise ValueError(f"missing WPT data in {suite['path']} #{index}")
+            block = "#data\n" + body
         match = re.fullmatch(r"#data\n(.*?)\n#errors\n(.*?)^#document\n(.*)", block, re.S | re.M)
         if not match or re.search(r"^#script-", match[2], re.M):
             raise ValueError(f"unsupported WPT format in {suite['path']} #{index}")
@@ -50,8 +56,8 @@ def documents(data, suite):
             raise ValueError(f"unknown directive in {suite['path']} #{index}")
         if fragment:
             fragments.append(index)
-            if fragment[1] == "div":
-                cases.append((index, {"html": match[1], "context": "div"}, match[3]))
+            if fragment[1] in CONTEXTS:
+                cases.append((index, {"html": match[1], "context": fragment[1]}, match[3]))
         else:
             cases.append((index, match[1], match[3]))
     if not data or len(blocks) != suite["cases"] or fragments != suite["fragments"]:
@@ -63,7 +69,7 @@ def tree(source, *, psi=False):
     command = ["omega", "run", "build.omg", "--"] if psi else [ROOT / "build/chromatic"]
     args = [*command, "tree"]
     if isinstance(source, dict):
-        if (set(source) != {"html", "context"} or source["context"] != "div"
+        if (set(source) != {"html", "context"} or source["context"] not in CONTEXTS
                 or not isinstance(source["html"], str)):
             raise ValueError("unsupported fragment record")
         args.append(source["context"])

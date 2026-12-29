@@ -401,6 +401,23 @@ class BlinkComparison(unittest.TestCase):
         self.assertEqual(tree(source), expected)
         self.assertEqual(list(chromium([source])), [expected + '\n|         "�"'])
 
+    def test_text_fragments(self):
+        inputs = [
+            {"context": name, "html": f"\n&amp;<b></{name}>tail"}
+            for name in ("textarea", "title", "style", "xmp", "script", "plaintext")
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
+    def test_rcdata_fragment_null_divergence(self):
+        # The RCDATA tokenizer emits a replacement character. Blink drops
+        # the NUL in these fragment contexts (plain-text-unsafe.dat 47–48).
+        inputs = [{"context": name, "html": "\0"} for name in ("textarea", "title")]
+        self.assertEqual(list(chromium(inputs)), ["", ""])
+        for source in inputs:
+            self.assertEqual(tree(source), '| "�"')
+
     def test_div_fragments(self):
         inputs = ["<p>document"]
         inputs.extend({"context": "div", "html": html} for html in (
