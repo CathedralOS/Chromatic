@@ -1,0 +1,273 @@
+use source/subsystems/dom/tree.omg;
+use source/subsystems/dom/fields.omg;
+use source/subsystems/css/computed.omg;
+use source/subsystems/css/size.omg;
+
+// Coordinates and lengths in 1/64 CSS pixel units. Constrain each
+// individual dimension and vertical offset to the signed layout range.
+const LIMIT: u64 = 2147483647;
+const BODY_MARGIN: u64 = 512;
+
+public data Box [copy] {
+    visible: bool8;
+    body: bool8;
+    nonempty: bool8;
+    x: u64;
+    y: u64;
+    width: u64;
+    height: u64;
+    previous: u64;
+    cursor: u64;
+}
+
+machine length(
+    specified: |size|::Length,
+    automatic: u64
+) -> u64
+    reaches none
+{
+    transition specified {
+        |size|::Length::Fixed { units } -> units as u64,
+        |size|::Length::Auto -> automatic
+    }
+}
+
+machine whitespace(
+    text: @[u8],
+    i: u64
+) -> bool8
+    requires i <= text.length
+    terminates by text.length - i
+    reaches none
+{
+    transition {
+        i == text.length -> true,
+        text[i] == 32 || text[i] == 9 || text[i] == 10 || text[i] == 13 || text[i] == 12 -> whitespace(text, i + 1),
+        _ -> false
+    }
+}
+
+machine block(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    name == "div" || name == "section" || name == "article" || name == "aside" || name == "main" || name == "header" || name == "footer" || name == "nav"
+}
+
+machine prepare(
+    node: |tree|::Node,
+    bytes: @[u8],
+    style: |computed|::Row,
+    parent: Box,
+    box: @mutable Box
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> false,
+        node.kind in |tree|::Kind::Text -> !parent.visible || whitespace(@bytes[node.start..node.stop], 0),
+        !(node.kind in |tree|::Kind::Element) -> true,
+        !(node.space in |tree|::Space::Html) || node.name_end == node.stop -> false,
+        _ -> {
+            let name: @[u8] = @bytes[node.start..node.name_end];
+            let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
+            let body: bool8 = name == "body";
+            match {
+                name == "style" || name == "link" -> false,
+                name == "head" || name == "meta" || name == "title" -> true,
+                !parent.visible -> true,
+                style.rejected || |fields|::value(attrs, "hidden", 0) < attrs.length || |fields|::value(attrs, "dir", 0) < attrs.length -> false,
+                !body && name != "html" && !block(name) -> false,
+                _ -> {
+                    let available: u64 = match {
+                        !body -> parent.width,
+                        parent.width <= BODY_MARGIN * 2 -> 0,
+                        _ -> parent.width - BODY_MARGIN * 2
+                    };
+                    box.width = length(style.style.width, available);
+                    box.body = body;
+                    box.visible = true;
+                    box.x = match body {
+                        true -> BODY_MARGIN,
+                        false -> parent.x
+                    };
+                    box.width <= LIMIT
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Traverse in preorder for available widths. Link in reverse for
+// intrinsic heights. The document row provides the containing block.
+machine widths(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    id: u64,
+    previous: u64,
+    remaining: u64
+) -> u64
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let last: u64 = match {
+        id == 0 -> previous,
+        id >= nodes.length || remaining == 0 || !styles[id].visited -> 0,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            match node.parent < boxes.length {
+                false -> 0,
+                true -> {
+                    let parent: Box = boxes[node.parent];
+                    boxes[id].previous = previous;
+                    match prepare(node, bytes, styles[id], parent, @mutable boxes[id]) {
+                        true -> widths(nodes, bytes, styles, boxes, styles[id].next, id, remaining - 1),
+                        false -> 0
+                    }
+                }
+            }
+        }
+    };
+    last
+}
+
+// An empty zero-height body collapses its adjoining margins. A fixed
+// height limits its contribution even when descendants overflow.
+machine heights(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> true,
+        id >= nodes.length || remaining == 0 -> false,
+        !boxes[id].visible -> heights(nodes, styles, boxes, boxes[id].previous, remaining - 1),
+        _ -> {
+            let box: Box = boxes[id];
+            let parent: u64 = nodes[id].parent;
+            let height: u64 = length(styles[id].style.height, box.height);
+            let margin: u64 = match {
+                !box.body -> 0,
+                height == 0 && !box.nonempty -> BODY_MARGIN,
+                _ -> BODY_MARGIN * 2
+            };
+            match {
+                parent >= boxes.length -> false,
+                _ -> {
+                    let current: u64 = boxes[parent].height;
+                    match {
+                        current > LIMIT || height > LIMIT || margin > LIMIT -> false,
+                        _ -> {
+                            let total: u64 = current + height + margin;
+                            boxes[id].height = height;
+                            boxes[parent].nonempty = boxes[parent].nonempty || box.nonempty || height != 0;
+                            boxes[parent].height = total;
+                            heights(nodes, styles, boxes, box.previous, remaining - 1)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine offsets(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> true,
+        id >= nodes.length || remaining == 0 -> false,
+        !boxes[id].visible -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
+        _ -> {
+            let parent: u64 = nodes[id].parent;
+            let height: u64 = boxes[id].height;
+            match {
+                parent >= boxes.length || boxes[parent].cursor > LIMIT || height > LIMIT -> false,
+                _ -> {
+                    let y: u64 = match boxes[id].body {
+                        true -> BODY_MARGIN,
+                        false -> boxes[parent].cursor
+                    };
+                    match y <= LIMIT {
+                        false -> false,
+                        true -> {
+                            boxes[id].y = y;
+                            boxes[id].cursor = y;
+                            boxes[parent].cursor = y + height;
+                            offsets(nodes, styles, boxes, styles[id].next, remaining - 1)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// The tree currently retains only the DOCTYPE name. Restrict this
+// diagnostic to fixtures with an HTML doctype until mode selection lands.
+machine html_doctype(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let found: bool8 = match {
+        id == 0 || remaining == 0 || id >= nodes.length -> false,
+        nodes[id].kind in |tree|::Kind::Element -> false,
+        nodes[id].kind in |tree|::Kind::Doctype -> {
+            let node: |tree|::Node = nodes[id];
+            node.start <= node.stop && node.stop <= bytes.length && @bytes[node.start..node.stop] == "html"
+        },
+        _ -> html_doctype(nodes, bytes, nodes[id].next, remaining - 1)
+    };
+    found
+}
+
+// Use a fresh zeroed output table with a slot for every DOM node.
+public machine layout(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    viewport_width: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length -> false,
+        !styles[0].visited || viewport_width > LIMIT -> false,
+        !html_doctype(nodes, bytes, nodes[0].first, nodes.length) -> false,
+        _ -> {
+            boxes[0].visible = true;
+            boxes[0].width = viewport_width;
+            let first: u64 = styles[0].next;
+            let last: u64 = widths(nodes, bytes, styles, boxes, first, 0, nodes.length - 1);
+            last != 0 && heights(nodes, styles, boxes, last, nodes.length - 1) && offsets(nodes, styles, boxes, first, nodes.length - 1)
+        }
+    };
+    ok
+}

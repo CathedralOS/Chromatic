@@ -61,3 +61,8 @@ document order. Each result is a triple of local name, foreground and
 background. Colors use straight sRGB bytes in `#rrggbbaa` form. Unsupported
 serializations fail the batch. Run `python3 tests/style_blink.py -v` to
 compare the native `style` diagnostic to the pinned browser.
+
+The [block adapter](boxes.mjs) takes the same JSON input and reads
+`getBoundingClientRect()` in document order, excluding subtrees with
+`display:none`. It fails on bounds outside the 1/64 CSS pixel grid.
+Run `python3 tests/box_blink.py -v` to compare against native layout.

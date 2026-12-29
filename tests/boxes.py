@@ -1,0 +1,79 @@
+"""Native block geometry diagnostics, in 1/64 CSS pixel units."""
+from subprocess import PIPE, run
+import unittest
+
+from wpt import ROOT
+
+DOCTYPE = "<!doctype html>"
+
+
+def boxes(source, *, psi=False):
+    command = ["omega", "run", "build.omg", "--"] if psi else [ROOT / "build/chromatic"]
+    result = run([*command, "boxes"], cwd=ROOT, input=source.encode(), stdout=PIPE,
+                 timeout=90 if psi else 10, check=True)
+    if not result.stdout.endswith(b"\n"):
+        raise ValueError("box diagnostic missing final LF")
+    rows = []
+    for line in result.stdout[:-1].decode().split("\n"):
+        x, y, width, height, name = line.split(" ")
+        rows.append([name, int(x), int(y), int(width), int(height)])
+    return rows
+
+
+class BlockTests(unittest.TestCase):
+    def test_empty_body_margins(self):
+        self.assertEqual(boxes("<!---->" + DOCTYPE + "<title>Hidden</title>"), [
+            ["html", 0, 0, 51200, 512], ["body", 512, 512, 50176, 0],
+        ])
+
+    def test_nested(self):
+        source = DOCTYPE + """
+            <main style="width:120px">
+              <div style="height:10.5px;width:inherit"></div>
+              <section style="height:0.3px"></section>
+            </main>
+            <footer style="height:1.999px;width:0"></footer>"""
+        expected = [
+            ["html", 0, 0, 51200, 1842],
+            ["body", 512, 512, 50176, 818],
+            ["main", 512, 512, 7680, 691],
+            ["div", 512, 512, 7680, 672],
+            ["section", 512, 1184, 7680, 19],
+            ["footer", 512, 1203, 0, 127],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+
+    def test_fixed_height_limits_contribution(self):
+        source = DOCTYPE + ("<div style='height:1px'><div style='height:100px'></div></div>"
+                            "<div style='height:30px'></div>")
+        self.assertEqual(boxes(source)[1:], [
+            ["body", 512, 512, 50176, 1984],
+            ["div", 512, 512, 50176, 64],
+            ["div", 512, 512, 50176, 6400],
+            ["div", 512, 576, 50176, 1920],
+        ])
+
+    def test_zero_height_with_overflow(self):
+        source = DOCTYPE + "<div style=height:0><div style=height:5px>"
+        self.assertEqual(boxes(source)[:2], [
+            ["html", 0, 0, 51200, 1024], ["body", 512, 512, 50176, 0],
+        ])
+
+    def test_deep_subtree(self):
+        source = DOCTYPE + "<div>" * 512 + "<div style=height:1px>"
+        self.assertEqual(boxes(source)[2:], [["div", 512, 512, 50176, 64]] * 513)
+
+    def test_unsupported(self):
+        for source in ("<div>", "<!doctype svg>", DOCTYPE + "visible text",
+                       DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>div{}</style>",
+                       DOCTYPE + "<div style='margin:0'>", DOCTYPE + "<div style='height:20%'>"):
+            with self.subTest(source=source):
+                result = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT,
+                             input=source.encode(), stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+
+
+if __name__ == "__main__":
+    unittest.main()
