@@ -3,6 +3,7 @@ use source/subsystems/html/parser/formatting.omg as active;
 use source/subsystems/html/parser/reconstruct.omg;
 use {system}/virtual_memory/dynamic_buffer.omg as buffer;
 use source/subsystems/html/parser/storage.omg;
+use source/subsystems/html/parser/foreign_content.omg;
 use source/subsystems/html/parser/open_elements.omg as open;
 use source/subsystems/dom/tree.omg;
 use source/subsystems/html/parser/elements.omg;
@@ -204,7 +205,7 @@ machine leading(
             state.skip_lf = false;
             match {
                 skip -> leading(state, store, payload, cursor + 1),
-                state.in_text -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
+                state.in_text || |foreign_content|::text(store) -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
                 (state.phase in Phase::InBody) && |tables|::accepts_pending(store) ->
                     |buffer|::extend_bytes_in_place(@mutable store.pending, @payload[cursor..]),
                 (state.phase in Phase::InBody) && |tree|::named(@store.tree, |open|::current(@store.stack), "colgroup") -> {
@@ -501,63 +502,80 @@ public machine tag(
     lexer: @mutable |tokenizer|::Tokenizer,
     fields: @[u8],
     name_length: u64,
-    closing: bool8
+    closing: bool8,
+    empty: bool8
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
     state.skip_lf = false;
-    let ok: bool8 = match name_length != 0 && name_length < fields.length {
-        false -> false,
-        true -> {
-            let name: @[u8] = @fields[..name_length];
-            // An explicit body and selected body tokens rule out replacement.
-            // A stray </br> has the same effect as a start tag.
-            state.frameset_blocked = state.frameset_blocked || (closing && name == "br") || (!closing && |elements|::blocks_frameset(
-                name,
-                @fields[name_length + 1..]
-            ));
-            match {
-                !flush_table_text(store) -> false,
-                name != "col" && name != "colgroup" && name != "template" && (closing || name != "html") && |tree|::named(@store.tree, |open|::current(@store.stack), "colgroup") && !|tables|::close(store, "colgroup") ->
-                    false,
-                closing -> close_tag(state, store, name),
-                name == "html" -> state.html != 0 || html(state, store, fields),
-                state.html == 0 && !html(state, store, "html\x00") -> false,
-                frames(state.phase) && name == "noframes" -> open_element(state, store, lexer, |open|::current(@store.stack), fields, name),
-                (state.phase in Phase::InFrameset) && (name == "frame" || name == "frameset") ->
-                    open_element(state, store, lexer, |open|::current(@store.stack), fields, name),
-                frames(state.phase) -> true,
-                name == "head" -> state.head != 0 || head(state, store, fields),
-                !ensure_head(state, store) -> false,
-                name == "frameset" && state.frameset_blocked -> true,
-                name == "frameset" && state.body != 0 && !|tree|::detach(@mutable store.tree, state.html, state.body) -> false,
-                name == "frameset" && !|open|::keep(@mutable store.stack, 1) -> false,
-                name == "frameset" -> {
-                    state.retired_body = state.body;
-                    state.body = 0;
-                    state.phase = Phase::InFrameset;
-                    open_element(state, store, lexer, state.html, fields, name)
-                },
-                name == "body" -> state.body != 0 || body(state, store, fields),
-                state.body == 0 && |elements|::metadata(name) -> open_element(state, store, lexer, state.head, fields, name),
-                !enter_body(state, store) -> false,
-                name == "frame" -> true,
-                name == "form" -> start_form(state, store, fields),
-                // The historical image alias belongs to HTML tree construction.
-                // Keep the token spelling in foreign subtrees until namespace
-                // and integration point handling is available.
-                name == "image" && |elements|::find(store, |open|::depth(@store.stack), "svg") == 0 && |elements|::find(store, |open|::depth(@store.stack), "math") == 0 ->
-                    |reconstruct|::resume(store) && image(store, @fields[name_length + 1..]),
-                name == "select" && |elements|::find(store, |open|::depth(@store.stack), "select") != 0 -> {
-                    let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), "select");
-                    |open|::keep(@mutable store.stack, depth)
-                },
-                |tables|::structural(name) -> |tables|::open(store, fields, name),
-                !prepare_body(state, store, name) -> false,
-                !|reconstruct|::before_start(store, name) -> false,
-                _ -> open_element(state, store, lexer, |open|::current(@store.stack), fields, name)
+    let ok: bool8 = match {
+        name_length == 0 || name_length >= fields.length -> false,
+        !flush_table_text(store) -> false,
+        _ -> {
+            match |foreign_content|::tag(store, fields, name_length, closing, empty) {
+                |foreign_content|::Action::Failed -> false,
+                |foreign_content|::Action::Done -> true,
+                |foreign_content|::Action::Html -> html_tag(state, store, lexer, fields, name_length, closing, empty)
             }
         }
+    };
+    ok
+}
+
+machine html_tag(
+    state: @mutable State,
+    store: @mutable |storage|::Storage,
+    lexer: @mutable |tokenizer|::Tokenizer,
+    fields: @[u8],
+    name_length: u64,
+    closing: bool8,
+    empty: bool8
+) -> bool8
+    requires name_length < fields.length
+    reaches |virtual_memory|::OsPageMemory
+{
+    let name: @[u8] = @fields[..name_length];
+    // An explicit body and selected body tokens rule out replacement.
+    // A stray </br> has the same effect as a start tag.
+    state.frameset_blocked = state.frameset_blocked || (closing && name == "br") || (!closing && |elements|::blocks_frameset(name, @fields[name_length + 1..]));
+    let ok: bool8 = match {
+        name != "col" && name != "colgroup" && name != "template" && (closing || name != "html") && |tree|::named(@store.tree, |open|::current(@store.stack), "colgroup") && !|tables|::close(store, "colgroup") ->
+            false,
+        closing -> close_tag(state, store, name),
+        name == "html" -> state.html != 0 || html(state, store, fields),
+        state.html == 0 && !html(state, store, "html\x00") -> false,
+        frames(state.phase) && name == "noframes" -> open_element(state, store, lexer, |open|::current(@store.stack), fields, name),
+        (state.phase in Phase::InFrameset) && (name == "frame" || name == "frameset") ->
+            open_element(state, store, lexer, |open|::current(@store.stack), fields, name),
+        frames(state.phase) -> true,
+        name == "head" -> state.head != 0 || head(state, store, fields),
+        !ensure_head(state, store) -> false,
+        name == "frameset" && state.frameset_blocked -> true,
+        name == "frameset" && state.body != 0 && !|tree|::detach(@mutable store.tree, state.html, state.body) -> false,
+        name == "frameset" && !|open|::keep(@mutable store.stack, 1) -> false,
+        name == "frameset" -> {
+            state.retired_body = state.body;
+            state.body = 0;
+            state.phase = Phase::InFrameset;
+            open_element(state, store, lexer, state.html, fields, name)
+        },
+        name == "body" -> state.body != 0 || body(state, store, fields),
+        state.body == 0 && |elements|::metadata(name) -> open_element(state, store, lexer, state.head, fields, name),
+        !enter_body(state, store) -> false,
+        name == "frame" -> true,
+        name == "form" -> start_form(state, store, fields),
+        // The historical image alias belongs to HTML tree construction.
+        name == "image" -> |reconstruct|::resume(store) && image(store, @fields[name_length + 1..]),
+        name == "select" && |elements|::find(store, |open|::depth(@store.stack), "select") != 0 -> {
+            let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), "select");
+            |open|::keep(@mutable store.stack, depth)
+        },
+        |tables|::structural(name) -> |tables|::open(store, fields, name),
+        !prepare_body(state, store, name) -> false,
+        !|reconstruct|::before_start(store, name) -> false,
+        name == "svg" -> |foreign_content|::insert(store, fields, name_length, |tree|::Space::Svg, empty),
+        name == "math" -> |foreign_content|::insert(store, fields, name_length, |tree|::Space::Math, empty),
+        _ -> open_element(state, store, lexer, |open|::current(@store.stack), fields, name)
     };
     ok
 }

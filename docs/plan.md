@@ -30,8 +30,7 @@ closing unrelated descendants. Form ownership of controls and template parsing
 are separate tasks.
 
 Table foster parenting uses a pending text buffer and insertion before an
-existing sibling. The DOM has bidirectional sibling links. The two remaining
-`tables01.dat` mismatches (17 and 18) involve SVG integration points.
+existing sibling. The DOM has bidirectional sibling links.
 
 Active formatting reconstruction now covers nested select closure in
 `tests1.dat` cases 30 and 100. Reconstructed elements share immutable name
@@ -41,14 +40,22 @@ The HTML adoption agency implementation moves existing nodes, rejects cycles,
 wraps block children and updates both parser lists. All 112 documents in
 `tests1.dat` pass.
 
-1. Dispatch foreign content by namespace and integration point, including
-   the tokenizer's CDATA permission. The three current mismatches involve SVG
-   in `adoption01.dat` case 13 and `tables01.dat` cases 17 and 18.
-2. Complete template handling, including the template-specific foster
-   insertion rules.
-3. Preserve DOCTYPE identifiers and select quirks mode. Add fragment parsing
-   to both backends, starting with `adoption01.dat` case 18. Keep fragment
-   context and scripting settings explicit in the fixture runner.
+Namespace-aware insertion and scope checks resolve the remaining SVG
+cases. All 225 whole documents in the seven selected files pass.
+
+The [Blink tests](../tests/blink.py) record a separate difference for a NUL
+inside CDATA in SVG `desc`. Pinned Chromium and Python html5lib 1.1 emit
+U+FFFD. The [tree construction dispatcher](https://html.spec.whatwg.org/multipage/parsing.html#tree-construction)
+sends character tokens at an HTML integration point to HTML rules. The
+in-body rules ignore NUL. Chromatic follows those rules and the equivalent
+`foreignObject` example in pinned WPT `plain-text-unsafe.dat` case 26.
+That file is outside the seven-file count.
+
+1. Add explicit fragment parsing on both backends, starting with the div
+   context in `adoption01.dat` case 18. Keep scripting settings explicit.
+2. Resolve qualified attribute namespaces and cover foreign fragments.
+3. Complete template handling, including template-specific foster insertion.
+   Preserve DOCTYPE identifiers and select quirks mode.
 4. Before exposing node handles, verify that a discarded document's handles
    cannot address a new tree.
 

@@ -1,0 +1,253 @@
+use source/subsystems/dom/tree.omg;
+use source/subsystems/dom/fields.omg;
+use source/subsystems/html/parser/adjust.omg;
+use source/subsystems/html/parser/elements.omg;
+use source/subsystems/html/parser/storage.omg;
+use source/subsystems/html/parser/open_elements.omg as stack;
+use source/subsystems/html/parser/tables.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+public data Action [copy] {
+    case Html;
+    case Done;
+    case Failed;
+}
+
+data Context [copy] {
+    case Html;
+    case Svg;
+    case Math;
+    case TextPoint;
+    case Annotation;
+    case HtmlPoint;
+}
+
+machine context(
+    store: @|tree|::Store,
+    id: u64
+) -> Context
+    reaches none
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let result: Context = match id == 0 || id >= items.length {
+        true -> Context::Html,
+        false -> {
+            let item: |tree|::Node = items[id];
+            match {
+                item.space in |tree|::Space::Html -> Context::Html,
+                item.start > item.name_end || item.name_end >= item.stop || item.stop > bytes.length -> Context::Html,
+                _ -> {
+                    let name: @[u8] = @bytes[item.start..item.name_end];
+                    match {
+                        !|elements|::foreign_boundary(item.space, name) -> {
+                            match item.space in |tree|::Space::Svg {
+                                true -> Context::Svg,
+                                false -> Context::Math
+                            }
+                        },
+                        item.space in |tree|::Space::Svg -> Context::HtmlPoint,
+                        name == "annotation-xml" -> {
+                            let attrs: @[u8] = @bytes[item.name_end + 1..item.stop];
+                            let start: u64 = |fields|::value(attrs, "encoding", 0);
+                            let stop: u64 = |fields|::separator(attrs, start);
+                            let value: @[u8] = @attrs[start..stop];
+                            match |elements|::keyword(value, "text/html", 0) || |elements|::keyword(value, "application/xhtml+xml", 0) {
+                                true -> Context::HtmlPoint,
+                                false -> Context::Annotation
+                            }
+                        },
+                        _ -> Context::TextPoint
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine cdata(
+    doc: @|storage|::Storage
+) -> bool8
+    reaches none
+{
+    let kind: Context = context(@doc.tree, |stack|::current(@doc.stack));
+    !(kind in Context::Html)
+}
+
+public machine text(
+    doc: @|storage|::Storage
+) -> bool8
+    reaches none
+{
+    let kind: Context = context(@doc.tree, |stack|::current(@doc.stack));
+    (kind in Context::Svg) || (kind in Context::Math) || (kind in Context::Annotation)
+}
+
+machine breakout(
+    name: @[u8],
+    attrs: @[u8]
+) -> bool8
+    reaches none
+{
+    name == "b" || name == "big" || name == "blockquote" || name == "body" || name == "br" || name == "center" || name == "code" || name == "dd"
+        || name == "div" || name == "dl" || name == "dt" || name == "em" || name == "embed" || |elements|::heading(name) || name == "head" || name == "hr"
+        || name == "i" || name == "img" || name == "li" || name == "listing" || name == "menu" || name == "meta" || name == "nobr" || name == "ol"
+        || name == "p" || name == "pre" || name == "ruby" || name == "s" || name == "small" || name == "span" || name == "strong" || name == "strike"
+        || name == "sub" || name == "sup" || name == "table" || name == "tt" || name == "u" || name == "ul" || name == "var" || (name == "font"
+        && (|fields|::value(attrs, "color", 0) < attrs.length || |fields|::value(attrs, "face", 0) < attrs.length || |fields|::value(attrs, "size", 0) < attrs.length))
+}
+
+machine html_parent(
+    doc: @|storage|::Storage,
+    depth: u64
+) -> u64
+    terminates by depth
+    reaches none
+{
+    let kind: Context = context(@doc.tree, |stack|::at(@doc.stack, depth));
+    transition {
+        depth == 0 || (kind in Context::Html) || (kind in Context::HtmlPoint) || (kind in Context::TextPoint) -> depth,
+        _ -> html_parent(doc, depth - 1)
+    }
+}
+
+machine matches(
+    doc: @|storage|::Storage,
+    id: u64,
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    let items: @[|tree|::Node] = |tree|::nodes(@doc.tree);
+    let bytes: @[u8] = |tree|::bytes(@doc.tree);
+    let same: bool8 = match id != 0 && id < items.length {
+        false -> false,
+        true -> {
+            let item: |tree|::Node = items[id];
+            item.start <= item.name_end && item.name_end <= bytes.length && |elements|::keyword(@bytes[item.start..item.name_end], name, 0)
+        }
+    };
+    same
+}
+
+machine close(
+    doc: @mutable |storage|::Storage,
+    name: @[u8],
+    depth: u64
+) -> Action
+    terminates by depth
+    reaches none
+{
+    let id: u64 = |stack|::at(@doc.stack, depth);
+    let kind: Context = context(@doc.tree, id);
+    let result: Action = match {
+        depth == 0 || (kind in Context::Html) -> Action::Html,
+        matches(doc, id, name) -> {
+            match |stack|::keep(@mutable doc.stack, depth - 1) {
+                true -> Action::Done,
+                false -> Action::Failed
+            }
+        },
+        _ -> close(doc, name, depth - 1)
+    };
+    result
+}
+
+// Adjust the owned copy of the element. Token diagnostics and the tag
+// assembler always keep the spelling delivered by the tokenizer.
+machine adjust_element(
+    store: @mutable |tree|::Store,
+    id: u64,
+    space: |tree|::Space
+) -> bool8
+    reaches none
+{
+    let items: @mutable [|tree|::Node] = |buffer|::as_mut_slice::<|tree|::Node>(@mutable store.nodes);
+    let bytes: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable store.bytes);
+    let ok: bool8 = match id > 0 && id < items.length {
+        false -> false,
+        true -> {
+            items[id].space = space;
+            let item: |tree|::Node = items[id];
+            match item.start <= item.name_end && item.name_end < item.stop && item.stop <= bytes.length {
+                false -> false,
+                true -> {
+                    let fields: @mutable [u8] = @mutable bytes[item.start..item.stop];
+                    match space {
+                        |tree|::Space::Svg -> |adjust|::svg(fields, item.name_end - item.start),
+                        |tree|::Space::Math -> |adjust|::math(fields, item.name_end - item.start),
+                        |tree|::Space::Html -> false
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine insert(
+    doc: @mutable |storage|::Storage,
+    fields: @[u8],
+    length: u64,
+    space: |tree|::Space,
+    empty: bool8
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let parent: u64 = |stack|::current(@doc.stack);
+    let item: u64 = match |tables|::accepts_pending(doc) {
+        true -> {
+            let before: u64 = |tables|::nearest(doc);
+            |tree|::append_before(@mutable doc.tree, before, |tree|::Kind::Element, fields, length)
+        },
+        false -> |tree|::append(@mutable doc.tree, parent, |tree|::Kind::Element, fields, length)
+    };
+    let ok: bool8 = match {
+        !adjust_element(@mutable doc.tree, item, space) -> false,
+        empty -> true,
+        _ -> |stack|::push(@mutable doc.stack, item)
+    };
+    ok
+}
+
+public machine tag(
+    doc: @mutable |storage|::Storage,
+    fields: @[u8],
+    length: u64,
+    closing: bool8,
+    empty: bool8
+) -> Action
+    requires length < fields.length
+    reaches |virtual_memory|::OsPageMemory
+{
+    let kind: Context = context(@doc.tree, |stack|::current(@doc.stack));
+    let name: @[u8] = @fields[..length];
+    let depth: u64 = |stack|::depth(@doc.stack);
+    let result: Action = match {
+        kind in Context::Html -> Action::Html,
+        !closing && (kind in Context::HtmlPoint) -> Action::Html,
+        !closing && (kind in Context::TextPoint) && name != "mglyph" && name != "malignmark" -> Action::Html,
+        !closing && (kind in Context::Annotation) && name == "svg" -> Action::Html,
+        (closing && (name == "br" || name == "p")) || (!closing && breakout(name, @fields[length + 1..])) -> {
+            let keep: u64 = html_parent(doc, depth);
+            match |stack|::keep(@mutable doc.stack, keep) {
+                true -> Action::Html,
+                false -> Action::Failed
+            }
+        },
+        closing -> close(doc, name, depth),
+        _ -> {
+            let space: |tree|::Space = match kind in Context::Svg {
+                true -> |tree|::Space::Svg,
+                false -> |tree|::Space::Math
+            };
+            match insert(doc, fields, length, space, empty) {
+                true -> Action::Done,
+                false -> Action::Failed
+            }
+        }
+    };
+    result
+}

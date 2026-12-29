@@ -144,10 +144,43 @@ class DocumentTests(unittest.TestCase):
 |         alt="A & B"
 |         z="last"
 |       "after"''')
-        # The diagnostic still lacks namespaces, but the HTML alias should
-        # leave the element name alone in a directly enclosing SVG subtree.
         self.assertEqual(tree("<svg><image></image></svg><image>"),
-                         SHELL + "\n|     <svg>\n|       <image>\n|     <img>")
+                         SHELL + "\n|     <svg svg>\n|       <svg image>\n|     <img>")
+
+    def test_foreign_integration_points(self):
+        source = ('<svg viewbox="0 0 2 2"><lineargradient/><foreignObject><image>'
+                  '</foreignObject><image/></svg><math definitionurl="x"><mi><mglyph/>'
+                  '<mark>m</mark></mi></math>')
+        expected = SHELL + """
+|     <svg svg>
+|       viewBox="0 0 2 2"
+|       <svg linearGradient>
+|       <svg foreignObject>
+|         <img>
+|       <svg image>
+|     <math math>
+|       definitionURL="x"
+|       <math mi>
+|         <math mglyph>
+|         <mark>
+|           "m\""""
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
+    def test_foreign_cdata(self):
+        source = "<svg>x\0y<desc>x\0y<![CDATA[<x>\0y&]]></desc><![CDATA[a]b]]"
+        expected = SHELL + """
+|     <svg svg>
+|       "x�y"
+|       <svg desc>
+|         "xy<x>y&"
+|       "a]b]]\""""
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+        self.assertEqual(tree("<svg><![CDATA[\0]]></svg><frameset>"),
+                         "| <html>\n|   <head>\n|   <frameset>")
 
     def test_form_removal(self):
         # After </form>, the open div has a DOM parent absent from the stack.
