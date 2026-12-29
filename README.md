@@ -65,7 +65,10 @@ Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted st
 printf '<title>Example</title><button>Next</button>' | node tools/reference/chromium.mjs
 node --test tools/reference/*.test.mjs tests/reference.mjs
 python3 tests/blink.py -v
+python3 tests/trees.py --backend chromium
 ```
+
+The WPT tree comparison checks all 112 documents in the pinned `tests1.dat` file against Chromium with scripting disabled. Native tree construction is pending.
 
 The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. The markup checks compare ordered attributes, DOCTYPE fields, processing instructions and 1,029 comment tokens against Blink DOM data in static fixtures. A browser upgrade fails the pin check until the reference is reviewed.
 
