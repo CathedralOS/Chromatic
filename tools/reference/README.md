@@ -5,7 +5,7 @@ Run from the repository root on Linux with Node 24 and sandboxed `chromium` on P
 ```sh
 printf '<title>Example</title><button>Next</button>' |
   node tools/reference/chromium.mjs --screenshot /tmp/viewport.png
-node --test tools/reference/chromium.test.mjs
+node --test tools/reference/*.test.mjs
 ```
 
 This reference adapter accepts one trusted, static UTF-8 HTML fixture on stdin.
@@ -23,3 +23,12 @@ entry contains the local `name` and ordered `attributes` pairs of the form
 This captures Chromium behavior after parsing, without testing transport, HTML
 encoding sniffing, external resources or asynchronous page readiness. Record
 the reported revision with each comparison. Font availability can affect pixels.
+
+
+The internal [session module](session.mjs) shares one browser process across a
+bounded callback. Each call to `createPage(html)` puts a trusted fixture in a new
+incognito context. The caller can dispose a context early with `await close()`.
+Remaining contexts and temporary files are cleaned up on return, error or timeout.
+The default deadline is 15 seconds and the maximum is 60 seconds. The callback
+runs trusted test code with direct CDP access. Keep the protocol connection
+private and never forward page content as commands.

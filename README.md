@@ -53,7 +53,7 @@ Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted st
 
 ```sh
 printf '<title>Example</title><button>Next</button>' | node tools/reference/chromium.mjs
-node --test tools/reference/chromium.test.mjs tests/reference.mjs
+node --test tools/reference/*.test.mjs tests/reference.mjs
 python3 tests/blink.py -v
 ```
 
