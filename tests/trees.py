@@ -16,9 +16,8 @@ INVENTORY = json.loads((ROOT / "docs/inventory.json").read_bytes())
 UPSTREAM = INVENTORY["upstream"]
 
 
-def fixtures():
+def fixtures(suite):
     pin = UPSTREAM["wpt"]
-    suite = pin["tree"]
     path = suite["path"]
     cache = ROOT / "build" / f"wpt-{pin['commit']}-{Path(path).name}"
     if cache.exists():
@@ -33,16 +32,28 @@ def fixtures():
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_bytes(data)
 
-    # Read bytes before decoding to preserve CR and remove only the framing LF.
-    # This selected file has complete documents with no scripting directives.
+    return documents(data, suite)
+
+
+def documents(data, suite):
+    # Preserve CR, embedded blank lines and the source numbers of skipped cases.
     cases = []
-    for block in re.split(r"\n\n(?=#data\n)", data.decode().removesuffix("\n")):
+    fragments = []
+    blocks = re.split(r"\n\n(?=#data\n)", data.decode().removesuffix("\n"))
+    for index, block in enumerate(blocks, 1):
         match = re.fullmatch(r"#data\n(.*?)\n#errors\n(.*?)^#document\n(.*)", block, re.S | re.M)
-        if not match or re.search(r"^#(script-|document-fragment)", match[2], re.M):
-            raise ValueError(f"unsupported WPT document format in case {len(cases) + 1}")
-        cases.append((match[1], match[3]))
-    if not cases or len(cases) != suite["cases"]:
-        raise ValueError(f"unexpected WPT case count for {path}")
+        if not match or re.search(r"^#script-", match[2], re.M):
+            raise ValueError(f"unsupported WPT format in {suite['path']} #{index}")
+        fragment = re.search(r"^#document-fragment\n([^\n]+)\n\Z", match[2], re.M)
+        errors = match[2][:fragment.start()] if fragment else match[2]
+        if re.search(r"^#(?!new-errors$)", errors, re.M):
+            raise ValueError(f"unknown directive in {suite['path']} #{index}")
+        if fragment:
+            fragments.append(index)
+        else:
+            cases.append((index, match[1], match[3]))
+    if not cases or len(blocks) != suite["cases"] or fragments != suite["fragments"]:
+        raise ValueError(f"unexpected WPT case inventory for {suite['path']}")
     return cases
 
 
@@ -91,42 +102,79 @@ def difference(expected, actual):
             return f"line {i + 1}: expected {left}, got {right}"
 
 
+def compare(suite, runner):
+    cases = fixtures(suite)
+    actual = runner([source for _, source, _ in cases])
+    failures = []
+    mismatches = []
+    for (index, source, expected), result in zip(cases, actual, strict=True):
+        if result != expected:
+            if isinstance(result, str):
+                mismatches.append([index, result])
+            failures.append((len(source), index, source, difference(expected, result)))
+
+    name = Path(suite["path"]).name
+    for _, index, source, diff in sorted(failures):
+        print(f"FAIL {name} #{index} {source!r} {diff}")
+    for index in suite["fragments"]:
+        print(f"SKIP {name} #{index} fragment parsing unsupported")
+    observed = {
+        "total": suite["cases"],
+        "passed": len(cases) - len(failures),
+        "failed": len(failures),
+        "unrun": len(suite["fragments"]),
+    }
+    print(f"{name}: {summary(observed)}")
+    if mismatches:
+        observed["failures"] = [index for index, _ in mismatches]
+        observed["observed_sha256"] = sha256(json.dumps(mismatches).encode()).hexdigest()
+    return observed
+
+
+def agrees(observed, expected):
+    # A failure without an actual tree is an execution error. It can never
+    # qualify as a known mismatch, even if the recorded counts are identical.
+    return observed == expected and len(observed.get("failures", [])) == observed["failed"]
+
+
+def summary(counts):
+    return ", ".join(f"{counts[key]} {key}" for key in ("total", "passed", "failed", "unrun"))
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     runners = {"chromium": chromium, "native": native}
+    suites = {Path(s["path"]).name: s for s in UPSTREAM["wpt"]["tree"]["suites"]}
+    if not suites or len(suites) != len(UPSTREAM["wpt"]["tree"]["suites"]):
+        raise ValueError("missing or duplicate WPT suite names")
     parser.add_argument("--backend", required=True, choices=runners)
+    parser.add_argument("--suite", choices=suites, help="run just one pinned WPT file")
     parser.add_argument("--check-baseline", action="store_true",
-                        help="require exact recorded native results, including the known mismatches")
+                        help="require exact recorded results, including known mismatches")
     args = parser.parse_args()
-    if args.check_baseline and args.backend != "native":
-        parser.error("--check-baseline requires --backend native")
-    cases = fixtures()
-    actual = runners[args.backend]([source for source, _ in cases])
-    failures = []
-    mismatches = []
-    for index, ((source, expected), tree) in enumerate(zip(cases, actual, strict=True), 1):
-        if tree != expected:
-            if isinstance(tree, str):
-                mismatches.append([index, tree])
-            failures.append((len(source), index, source, difference(expected, tree)))
-    # Show the smallest reproductions first, preserving WPT's input and oracle.
-    for _, index, source, diff in sorted(failures):
-        print(f"FAIL #{index} {source!r} {diff}")
-    print(f"WPT {UPSTREAM['wpt']['tree']['path']} ({args.backend}, scripting disabled): "
-          f"{len(cases)} total, {len(cases) - len(failures)} passed, {len(failures)} failed")
+    unit = next(t for t in INVENTORY["units"] if t["id"] == "compare.trees")
+    baseline = next(b for b in unit["baseline"] if b["backend"] == args.backend)
+    if args.check_baseline and suites.keys() != baseline["suites"].keys():
+        raise ValueError("WPT suite baseline inventory changed")
+    totals = dict(total=0, passed=0, failed=0, unrun=0)
+    changed = False
+    for name in ([args.suite] if args.suite else suites):
+        observed = compare(suites[name], runners[args.backend])
+        for key in totals:
+            totals[key] += observed[key]
+        if args.check_baseline:
+            if not agrees(observed, baseline["suites"][name]):
+                print(f"Tree results changed or execution failed in {name}.")
+                changed = True
+    print(f"WPT ({args.backend}, scripting disabled): {summary(totals)}")
     if args.check_baseline:
-        unit = next(t for t in INVENTORY["units"] if t["id"] == "compare.trees")
-        baseline = next(b for b in unit["baseline"] if b["backend"] == "native")
-        observed = sha256(json.dumps(mismatches).encode()).hexdigest()
-        if (len(cases) != baseline["total"] or len(failures) != baseline["failed"]
-                or len(cases) - len(failures) != baseline["passed"]
-                or [index for index, _ in mismatches] != baseline["failures"]
-                or observed != baseline["observed_sha256"]):
-            print("Native tree results changed. Inspect all differences against the pinned WPT data.")
+        if not args.suite and any(totals[key] != baseline[key] for key in totals):
+            print("Aggregate tree results changed.")
             return 1
-        print("Native results match the recorded baseline.")
-        return 0
-    return int(bool(failures))
+        if not changed:
+            print("Results match the recorded baseline.")
+        return int(changed)
+    return int(bool(totals["failed"] or totals["unrun"]))
 
 
 if __name__ == "__main__":

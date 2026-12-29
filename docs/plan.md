@@ -32,8 +32,9 @@ separately against WPT. Review each changed mismatch before updating the invento
    reconstructed after a nested select closes the first select.
    Complete template and foreign content handling, including
    the tokenizer's CDATA permission.
-3. Preserve DOCTYPE identifiers and select quirks mode. Extend the pinned WPT
-   selection to more documents and fragments with explicit scripting settings.
+3. Preserve DOCTYPE identifiers and select quirks mode. Add fragment parsing
+   to both backends, starting with `adoption01.dat` case 18. Keep fragment
+   context and scripting settings explicit in the fixture runner.
 4. Before exposing node handles, verify that a discarded document's handles
    cannot address a new tree.
 
