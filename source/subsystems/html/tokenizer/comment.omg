@@ -1,0 +1,308 @@
+// WHATWG HTML, markup declaration open through comment end bang. This
+// tokenizer has an HTML context only (no foreign-content tree builder yet).
+public data Phase [copy] {
+    case Declaration;
+    case Start;
+    case StartDash;
+    case Body;
+    case LessThan;
+    case Bang;
+    case BangDash;
+    case NestedEnd;
+    case EndDash;
+    case End;
+    case EndBang;
+    case Bogus;
+}
+
+public data State
+    requires matched <= 6
+{
+    phase: Phase;
+    // Preserve spelling until a declaration matches or becomes a bogus comment.
+    prefix: [u8; 7];
+    matched: u64;
+}
+
+public data Problem [copy] {
+    case None;
+    case IncorrectOpen;
+    case InvalidEnd;
+    case CdataInHtml;
+    case AbruptClose;
+    case IncorrectClose;
+    case Nested;
+    case UnexpectedNull;
+    case Eof;
+}
+
+// A single transition releases at most one declaration keyword (7 bytes).
+// Comment content itself is unbounded. A retry always enters Body or Bogus,
+// which consume the byte unconditionally.
+public data Change [copy]
+    requires count <= 7
+{
+    problem: Problem;
+    begin: bool8;
+    commit: bool8;
+    retry: bool8;
+    bytes: [u8; 7];
+    count: u64;
+    doctype: bool8;
+}
+
+const LT: u8 = 60;
+const GT: u8 = 62;
+const DASH: u8 = 45;
+const BANG: u8 = 33;
+
+public machine reset(
+    state: @mutable State
+)
+    reaches none
+{
+    state.phase = Phase::Declaration;
+    state.matched = 0;
+}
+
+public machine bogus(
+    state: @mutable State,
+    problem: Problem
+) -> Change
+    reaches none
+{
+    mutable change: Change;
+    state.phase = Phase::Bogus;
+    change.problem = problem;
+    change.begin = true;
+    change.retry = true;
+    change
+}
+
+machine declaration(
+    state: @mutable State,
+    byte: u8
+) -> Change
+    reaches none
+{
+    let doctype: [u8; 7] = "doctype";
+    let cdata: [u8; 7] = "[CDATA[";
+    let i: u64 = state.matched;
+    let folded: u8 = match byte >= 65 && byte <= 90 {
+        true -> byte + 32,
+        false -> byte
+    };
+    mutable change: Change;
+    match {
+        i == 0 && byte == DASH -> {
+            state.prefix[0] = DASH;
+            state.matched = 1;
+        },
+        i == 1 && state.prefix[0] == DASH && byte == DASH -> {
+            change.begin = true;
+            state.phase = Phase::Start;
+        },
+        (i == 0 || state.prefix[0] == 68 || state.prefix[0] == 100) && folded == doctype[i] -> {
+            state.prefix[i] = byte;
+            match i == 6 {
+                true -> {
+                    change.doctype = true;
+                },
+                false -> {
+                    state.matched = i + 1;
+                }
+            }
+        },
+        (i == 0 || state.prefix[0] == 91) && byte == cdata[i] -> {
+            state.prefix[i] = byte;
+            match i == 6 {
+                true -> {
+                    state.phase = Phase::Bogus;
+                    change.problem = Problem::CdataInHtml;
+                    change.begin = true;
+                    change.bytes = cdata;
+                    change.count = 7;
+                },
+                false -> {
+                    state.matched = i + 1;
+                }
+            }
+        },
+        _ -> {
+            change = bogus(state, Problem::IncorrectOpen);
+            change.bytes = state.prefix;
+            change.count = i;
+        }
+    };
+    change
+}
+
+machine append_byte(
+    change: @mutable Change,
+    byte: u8
+)
+    reaches none
+{
+    match byte == 0 {
+        true -> {
+            change.problem = Problem::UnexpectedNull;
+            change.bytes[0] = 239;
+            change.bytes[1] = 191;
+            change.bytes[2] = 189;
+            change.count = 3;
+        },
+        false -> {
+            change.bytes[0] = byte;
+            change.count = 1;
+        }
+    };
+}
+
+machine body(
+    state: @mutable State,
+    byte: u8
+) -> Change
+    reaches none
+{
+    mutable change: Change;
+    match {
+        byte == DASH -> {
+            state.phase = Phase::EndDash;
+        },
+        byte == BANG && (state.phase in Phase::LessThan) -> {
+            state.phase = Phase::Bang;
+            append_byte(@mutable change, byte);
+        },
+        _ -> {
+            state.phase = match byte == LT {
+                true -> Phase::LessThan,
+                false -> Phase::Body
+            };
+            append_byte(@mutable change, byte);
+        }
+    };
+    change
+}
+
+// A pending '-', '--' or '--!' belongs to the content only when the
+// delimiter fails. EOF discards these pending bytes.
+machine delimiter(
+    state: @mutable State,
+    byte: u8
+) -> Change
+    reaches none
+{
+    mutable change: Change;
+    let single: bool8 = (state.phase in Phase::StartDash) || (state.phase in Phase::EndDash) || (state.phase in Phase::BangDash);
+    let bang: bool8 = state.phase in Phase::EndBang;
+    match (state.phase in Phase::NestedEnd) && byte != GT {
+        true -> {
+            change.problem = Problem::Nested;
+        },
+        false -> {}
+    };
+    match {
+        byte == GT && (state.phase in Phase::StartDash) -> {
+            change.problem = Problem::AbruptClose;
+            change.commit = true;
+        },
+        single && byte == DASH -> {
+            state.phase = match state.phase in Phase::BangDash {
+                true -> Phase::NestedEnd,
+                false -> Phase::End
+            };
+        },
+        !single && byte == GT -> {
+            change.commit = true;
+            match bang {
+                true -> {
+                    change.problem = Problem::IncorrectClose;
+                },
+                false -> {}
+            }
+        },
+        !single && !bang && byte == BANG -> {
+            state.phase = Phase::EndBang;
+        },
+        !single && !bang && byte == DASH -> {
+            state.phase = Phase::End;
+            append_byte(@mutable change, DASH);
+        },
+        _ -> {
+            state.phase = Phase::Body;
+            change.bytes[0] = DASH;
+            change.bytes[1] = DASH;
+            change.bytes[2] = BANG;
+            change.count = match {
+                single -> 1,
+                bang -> 3,
+                _ -> 2
+            };
+            change.retry = true;
+        }
+    };
+    change
+}
+
+public machine push(
+    state: @mutable State,
+    byte: u8
+) -> Change
+    reaches none
+{
+    mutable change: Change;
+    match {
+        state.phase in Phase::Declaration -> {
+            change = declaration(state, byte);
+        },
+        state.phase in Phase::Bogus -> {
+            match byte == GT {
+                true -> {
+                    change.commit = true;
+                },
+                false -> {
+                    append_byte(@mutable change, byte);
+                }
+            }
+        },
+        (state.phase in Phase::Start) && byte == GT -> {
+            change.problem = Problem::AbruptClose;
+            change.commit = true;
+        },
+        (state.phase in Phase::Start) && byte == DASH -> {
+            state.phase = Phase::StartDash;
+        },
+        (state.phase in Phase::Bang) && byte == DASH -> {
+            state.phase = Phase::BangDash;
+        },
+        (state.phase in Phase::Body) || (state.phase in Phase::Start) || (state.phase in Phase::LessThan) || (state.phase in Phase::Bang) -> {
+            change = body(state, byte);
+        },
+        _ -> {
+            change = delimiter(state, byte);
+        }
+    };
+    change
+}
+
+public machine finish(
+    state: @State
+) -> Change
+    reaches none
+{
+    mutable change: Change;
+    change.commit = true;
+    match state.phase {
+        Phase::Declaration -> {
+            change.begin = true;
+            change.bytes = state.prefix;
+            change.count = state.matched;
+            change.problem = Problem::IncorrectOpen;
+        },
+        Phase::Bogus -> {},
+        _ -> {
+            change.problem = Problem::Eof;
+        }
+    };
+    change
+}

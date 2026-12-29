@@ -15,7 +15,7 @@ disabled. It never attaches to an existing browser. Use the optional screenshot
 flag for a PNG of the 800 × 600 CSS pixel viewport at scale 1.
 
 Stdout contains one JSON object with the browser version and revision, document
-title, body text content and a flat list of non-ignored accessibility roles and
+title, body text content, document comments in tree order and a flat list of non-ignored accessibility roles and
 names. Body text includes hidden descendants and can differ from visible text.
 This captures Chromium behavior after parsing, without testing transport, HTML
 encoding sniffing, external resources or asynchronous page readiness. Record

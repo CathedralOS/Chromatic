@@ -48,8 +48,51 @@ class TokenTests(unittest.TestCase):
             self.assertEqual(tokenize(b"before" + tail),
                              ([["Character", "before"]], ["eof-in-tag"]))
 
+    def test_comments(self):
+        source = "a<!--雪\r\n\0<!--x--!></1></\0>b".encode()
+        tokens = [
+            ["Character", "a"], ["Comment", "雪\n�<!--x"],
+            ["Comment", "1"], ["Comment", "�"], ["Character", "b"],
+        ]
+        errors = [
+            "unexpected-null-character", "nested-comment", "incorrectly-closed-comment",
+            "invalid-first-character-of-tag-name",
+            "invalid-first-character-of-tag-name", "unexpected-null-character",
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tokenize(source, psi=psi), (tokens, errors))
+
+    def test_comment_recovery(self):
+        for source, data, error in [
+            (b"<!-->", "", "abrupt-closing-of-empty-comment"),
+            (b"<!--", "", "eof-in-comment"),
+            (b"<!--x-", "x", "eof-in-comment"),
+            (b"<!--x--", "x", "eof-in-comment"),
+            (b"<!--x--!", "x", "eof-in-comment"),
+            (b"<!-- <!--", " <!", "eof-in-comment"),
+            (b"<!-", "-", "incorrectly-opened-comment"),
+            (b"<!DOC>", "DOC", "incorrectly-opened-comment"),
+            (b"</1>", "1", "invalid-first-character-of-tag-name"),
+            (b"</1", "1", "invalid-first-character-of-tag-name"),
+            (b"<![CDATA[<&]]>", "[CDATA[<&]]", "cdata-in-html-content"),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(tokenize(source), ([["Comment", data]], [error]))
+
+    def test_comment_chunk_boundaries(self):
+        for markup, data, errors in [
+            ("<!--x-->", "x", []),
+            ("<![CDATA[&x]]>", "[CDATA[&x]]", ["cdata-in-html-content"]),
+        ]:
+            for split in range(1, len(markup)):
+                prefix = "a" * (4096 - split)
+                with self.subTest(markup=markup, split=split):
+                    self.assertEqual(tokenize((prefix + markup).encode()),
+                                     ([["Character", prefix], ["Comment", data]], errors))
+
     def test_unsupported(self):
-        for data in (b"<h a>", b"<?pi>", b"</1>", b"&amp;", b"<!--", b"<a/b>"):
+        for data in (b"<?pi>", b"<h a>", b"&amp;", b"<!DOCTYPE html>", b"<!dOcTyPe h>", b"<a/b>"):
             with self.subTest(data=data):
                 tokenize(data, status=65)
 

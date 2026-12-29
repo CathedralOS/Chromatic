@@ -29,11 +29,11 @@ python3 tests/tokens.py -v
 python3 tests/html5lib.py
 ```
 
-The CLI takes exactly one command. Exit 64 indicates invalid arguments. The `tokens` command starts in HTML Data state and handles text, simple start and end tags, ASCII case folding, self-closing tags and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names are provisional until the commit record. This trace is a diagnostic interface and may change.
+The CLI takes exactly one command. Exit 64 indicates invalid arguments. The `tokens` command starts in HTML Data state and handles text, simple start and end tags, ASCII case folding, self-closing tags, comments, bogus comments and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](tests/html5lib.py) for tag assembly and error names. Tag names are provisional until the commit record. This trace is a diagnostic interface and may change.
 
-Attributes, comments, declarations, character references and some recovery states are pending. Exit 65 indicates unsupported input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
+Processing instructions, attributes, DOCTYPE, character references and some recovery states are pending. Exit 65 indicates unsupported input. Discard the entire trace on any nonzero exit. No tree builder selects other tokenizer states yet.
 
-The html5lib check downloads one MIT-licensed test file from the pinned revision, checks its SHA-256 and caches it under `build/`. It compares tokens and ordered parse error codes, excluding source locations. Of 69 cases, six are required passes, 50 currently return unsupported and 13 require other initial states. The offline tests also check native and Psi agreement on mixed markup and recovery.
+The html5lib check downloads one MIT-licensed test file from the pinned revision, checks its SHA-256 and caches it under `build/`. It compares tokens and ordered parse error codes, excluding source locations. Of 69 cases, 23 are required passes, 33 currently return unsupported and 13 require other initial states. The offline tests also check native and Psi agreement on mixed markup and recovery.
 
 ## Headless reference
 
@@ -42,6 +42,7 @@ Run the [Chromium adapter](tools/reference/README.md) explicitly on a trusted st
 ```sh
 printf '<title>Example</title><button>Next</button>' | node tools/reference/chromium.mjs
 node --test tools/reference/chromium.test.mjs tests/reference.mjs
+python3 tests/comments.py -v
 ```
 
-The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. A browser upgrade fails the pin check until the reference is reviewed.
+The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. The comment check compares 1,029 comment tokens against Blink DOM data in one static document. A browser upgrade fails the pin check until the reference is reviewed.

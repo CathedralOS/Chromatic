@@ -74,7 +74,12 @@ async function capture(send) {
   const {frameTree} = await page('Page.getFrameTree');
   await page('Page.setDocumentContent', {frameId: frameTree.frame.id, html});
   const {result, exceptionDetails} = await page('Runtime.evaluate', {
-    expression: '({title: document.title, bodyText: document.body?.textContent ?? null})',
+    expression: `(() => {
+      const comments = [];
+      const walker = document.createTreeWalker(document, NodeFilter.SHOW_COMMENT);
+      while (walker.nextNode()) comments.push(walker.currentNode.data);
+      return {title: document.title, bodyText: document.body?.textContent ?? null, comments};
+    })()`,
     returnByValue: true,
   });
   if (exceptionDetails) throw new Error(exceptionDetails.text);
