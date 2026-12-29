@@ -1,6 +1,8 @@
 use source/subsystems/dom/fields.omg;
 use source/subsystems/html/tokenizer/ascii.omg;
 use source/subsystems/dom/tree.omg;
+use source/subsystems/html/parser/storage.omg;
+use source/subsystems/html/parser/open_elements.omg as stack;
 
 // HTML category predicates used by the initial document insertion modes.
 public machine heading(
@@ -94,34 +96,62 @@ machine boundary(
     stop
 }
 
-// The append-only tree doubles as the open ancestor chain for ordinary
-// nesting. Each parent precedes the child, so the index bounds the walk.
-machine scan(
+data Decision [copy] {
+    case Found;
+    case Stop;
+    case Continue;
+}
+
+machine inspect(
     mode: Search,
-    store: @|tree|::Store,
-    current: u64,
+    doc: @|storage|::Storage,
+    depth: u64,
     target: @[u8]
-) -> u64
-    terminates by current
+) -> Decision
     reaches none
 {
-    let items: @[|tree|::Node] = |tree|::nodes(store);
-    let bytes: @[u8] = |tree|::bytes(store);
-    let found: u64 = match current != 0 && current < items.length {
-        false -> 0,
+    let id: u64 = |stack|::at(@doc.stack, depth);
+    let items: @[|tree|::Node] = |tree|::nodes(@doc.tree);
+    let bytes: @[u8] = |tree|::bytes(@doc.tree);
+    let result: Decision = match id != 0 && id < items.length {
+        false -> Decision::Stop,
         true -> {
-            let node: |tree|::Node = items[current];
+            let node: |tree|::Node = items[id];
             match node.start <= node.name_end && node.name_end <= bytes.length {
-                false -> 0,
+                false -> Decision::Stop,
                 true -> {
                     let name: @[u8] = @bytes[node.start..node.name_end];
                     match {
-                        name == target || (heading(name) && heading(target)) -> current,
-                        (mode in Search::ListStart) && target != "li" && (name == "dd" || name == "dt") -> current,
-                        node.parent >= current || boundary(mode, name, target) -> 0,
-                        _ -> scan(mode, store, node.parent, target)
+                        name == target || (heading(name) && heading(target)) -> Decision::Found,
+                        (mode in Search::ListStart) && target != "li" && (name == "dd" || name == "dt") -> Decision::Found,
+                        boundary(mode, name, target) -> Decision::Stop,
+                        _ -> Decision::Continue
                     }
                 }
+            }
+        }
+    };
+    result
+}
+
+// Return a one-based position. Scope follows open elements even when
+// their DOM parents differ from the preceding entries on the stack.
+machine scan(
+    mode: Search,
+    doc: @|storage|::Storage,
+    depth: u64,
+    target: @[u8]
+) -> u64
+    terminates by depth
+    reaches none
+{
+    let found: u64 = match depth == 0 {
+        true -> 0,
+        false -> {
+            match inspect(mode, doc, depth, target) {
+                Decision::Found -> depth,
+                Decision::Stop -> 0,
+                Decision::Continue -> scan(mode, doc, depth - 1, target)
             }
         }
     };
@@ -129,26 +159,26 @@ machine scan(
 }
 
 public machine find(
-    store: @|tree|::Store,
-    current: u64,
+    doc: @|storage|::Storage,
+    depth: u64,
     target: @[u8]
 ) -> u64
     reaches none
 {
-    scan(Search::Scope, store, current, target)
+    scan(Search::Scope, doc, depth, target)
 }
 
 public machine start_item(
-    store: @|tree|::Store,
-    current: u64,
+    doc: @|storage|::Storage,
+    depth: u64,
     target: @[u8]
 ) -> u64
     reaches none
 {
-    let item: u64 = scan(Search::ListStart, store, current, target);
+    let item: u64 = scan(Search::ListStart, doc, depth, target);
     transition item == 0 {
-        true -> current,
-        false -> |tree|::parent(store, item)
+        true -> depth,
+        false -> item - 1
     }
 }
 
@@ -164,8 +194,8 @@ machine formatting(
 }
 
 public machine pop_through(
-    store: @|tree|::Store,
-    current: u64,
+    doc: @|storage|::Storage,
+    depth: u64,
     target: @[u8]
 ) -> u64
     reaches none
@@ -176,10 +206,10 @@ public machine pop_through(
         true -> Search::Scope,
         false -> Search::Generic
     };
-    let item: u64 = scan(mode, store, current, target);
+    let item: u64 = scan(mode, doc, depth, target);
     transition item == 0 {
-        true -> current,
-        false -> |tree|::parent(store, item)
+        true -> depth,
+        false -> item - 1
     }
 }
 
@@ -234,63 +264,75 @@ machine implied(
         || name == "rtc"
 }
 
-machine pop_implied(
-    store: @|tree|::Store,
-    current: u64,
+machine may_pop(
+    doc: @|storage|::Storage,
+    depth: u64,
     except: @[u8]
-) -> u64
-    terminates by current
+) -> bool8
     reaches none
 {
-    let items: @[|tree|::Node] = |tree|::nodes(store);
-    let bytes: @[u8] = |tree|::bytes(store);
-    let result: u64 = match current != 0 && current < items.length {
-        false -> current,
+    let id: u64 = |stack|::at(@doc.stack, depth);
+    let items: @[|tree|::Node] = |tree|::nodes(@doc.tree);
+    let bytes: @[u8] = |tree|::bytes(@doc.tree);
+    let allowed: bool8 = match id != 0 && id < items.length {
+        false -> false,
         true -> {
-            let node: |tree|::Node = items[current];
+            let node: |tree|::Node = items[id];
             match node.start <= node.name_end && node.name_end <= bytes.length {
-                false -> current,
+                false -> false,
                 true -> {
                     let name: @[u8] = @bytes[node.start..node.name_end];
-                    match node.parent < current && name != except && implied(name) {
-                        true -> pop_implied(store, node.parent, except),
-                        false -> current
-                    }
+                    name != except && implied(name)
                 }
             }
         }
     };
-    result
+    allowed
+}
+
+machine pop_implied(
+    doc: @|storage|::Storage,
+    depth: u64,
+    except: @[u8]
+) -> u64
+    terminates by depth
+    reaches none
+{
+    let kept: u64 = match depth > 0 && may_pop(doc, depth, except) {
+        true -> pop_implied(doc, depth - 1, except),
+        false -> depth
+    };
+    kept
 }
 
 public machine options(
-    store: @|tree|::Store,
-    current: u64,
+    doc: @|storage|::Storage,
+    depth: u64,
     name: @[u8]
 ) -> u64
     reaches none
 {
     let result: u64 = match {
-        name == "input" -> pop_through(store, current, "select"),
-        name == "option" && find(store, current, "select") != 0 -> pop_implied(store, current, "optgroup"),
-        (name == "optgroup" || name == "hr") && find(store, current, "select") != 0 -> pop_implied(store, current, ""),
-        (name == "option" || name == "optgroup") && |tree|::named(store, current, "option") -> |tree|::parent(store, current),
-        _ -> current
+        name == "input" -> pop_through(doc, depth, "select"),
+        name == "option" && find(doc, depth, "select") != 0 -> pop_implied(doc, depth, "optgroup"),
+        (name == "optgroup" || name == "hr") && find(doc, depth, "select") != 0 -> pop_implied(doc, depth, ""),
+        depth > 0 && (name == "option" || name == "optgroup") && |tree|::named(@doc.tree, |stack|::at(@doc.stack, depth), "option") -> depth - 1,
+        _ -> depth
     };
     result
 }
 
 public machine ruby(
-    store: @|tree|::Store,
-    current: u64,
+    doc: @|storage|::Storage,
+    depth: u64,
     name: @[u8]
 ) -> u64
     reaches none
 {
     let result: u64 = match {
-        find(store, current, "ruby") == 0 -> current,
-        name == "rp" || name == "rt" -> pop_implied(store, current, "rtc"),
-        _ -> pop_implied(store, current, "")
+        find(doc, depth, "ruby") == 0 -> depth,
+        name == "rp" || name == "rt" -> pop_implied(doc, depth, "rtc"),
+        _ -> pop_implied(doc, depth, "")
     };
     result
 }

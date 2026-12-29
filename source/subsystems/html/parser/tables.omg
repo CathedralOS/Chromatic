@@ -1,8 +1,11 @@
 use source/subsystems/dom/tree.omg;
+use source/subsystems/html/parser/storage.omg;
+use source/subsystems/html/parser/open_elements.omg as stack;
 use {system}/virtual_memory/virtual_memory.omg;
 
 // Structural tags in the HTML table insertion modes. Use the nearest table
 // only. A nested table cannot close a row or cell in its enclosing table.
+// All entries are stack positions. Zero means absent.
 data Context {
     table: u64;
     caption: u64;
@@ -30,35 +33,35 @@ public machine structural(
 
 machine record(
     context: @mutable Context,
-    store: @|tree|::Store,
-    current: u64,
+    doc: @|storage|::Storage,
+    depth: u64,
     item: |tree|::Node
 ) -> bool8
     reaches none
 {
-    let bytes: @[u8] = |tree|::bytes(store);
+    let bytes: @[u8] = |tree|::bytes(@doc.tree);
     let more: bool8 = match item.start <= item.name_end && item.name_end <= bytes.length {
         false -> false,
         true -> {
             let name: @[u8] = @bytes[item.start..item.name_end];
             match {
                 name == "table" -> {
-                    context.table = current;
+                    context.table = depth;
                 },
                 name == "caption" -> {
-                    context.caption = current;
+                    context.caption = depth;
                 },
                 name == "colgroup" -> {
-                    context.columns = current;
+                    context.columns = depth;
                 },
                 section(name) -> {
-                    context.section = current;
+                    context.section = depth;
                 },
                 name == "tr" -> {
-                    context.row = current;
+                    context.row = depth;
                 },
                 name == "td" || name == "th" -> {
-                    context.cell = current;
+                    context.cell = depth;
                 },
                 _ -> {}
             };
@@ -70,19 +73,20 @@ machine record(
 
 machine locate(
     context: @mutable Context,
-    store: @|tree|::Store,
-    current: u64
+    doc: @|storage|::Storage,
+    depth: u64
 ) -> bool8
-    terminates by current
+    terminates by depth
     reaches none
 {
-    let items: @[|tree|::Node] = |tree|::nodes(store);
-    let found: bool8 = match current != 0 && current < items.length {
+    let id: u64 = |stack|::at(@doc.stack, depth);
+    let items: @[|tree|::Node] = |tree|::nodes(@doc.tree);
+    let found: bool8 = match depth > 0 && id != 0 && id < items.length {
         false -> false,
         true -> {
-            let item: |tree|::Node = items[current];
-            match record(context, store, current, item) && item.parent < current {
-                true -> locate(context, store, item.parent),
+            let item: |tree|::Node = items[id];
+            match record(context, doc, depth, item) {
+                true -> locate(context, doc, depth - 1),
                 false -> context.table != 0
             }
         }
@@ -91,86 +95,106 @@ machine locate(
 }
 
 public machine close(
-    store: @|tree|::Store,
-    current: u64,
+    doc: @mutable |storage|::Storage,
     name: @[u8]
-) -> u64
+) -> bool8
     reaches none
 {
     mutable context: Context;
-    let found: bool8 = locate(@mutable context, store, current);
+    let depth: u64 = |stack|::depth(@doc.stack);
+    let found: bool8 = locate(@mutable context, doc, depth);
     let target: u64 = match {
         !found -> 0,
         name == "table" -> context.table,
         name == "caption" -> context.caption,
         name == "colgroup" -> context.columns,
-        section(name) && |tree|::named(store, context.section, name) -> context.section,
+        section(name) && |tree|::named(@doc.tree, |stack|::at(@doc.stack, context.section), name) -> context.section,
         name == "tr" -> context.row,
-        (name == "td" || name == "th") && |tree|::named(store, context.cell, name) -> context.cell,
+        (name == "td" || name == "th") && |tree|::named(@doc.tree, |stack|::at(@doc.stack, context.cell), name) -> context.cell,
         _ -> 0
     };
     transition target == 0 {
-        true -> current,
-        false -> |tree|::parent(store, target)
+        true -> true,
+        false -> |stack|::keep(@mutable doc.stack, target -1)
     }
 }
 
-// Project the implicit closes for a structural start tag onto the target
-// parent, then supply any required missing ancestors in document order.
-machine container(
-    context: @Context,
-    store: @mutable |tree|::Store,
-    current: u64,
-    name: @[u8]
-) -> u64
+// The only void structural tag is col. Implied elements and explicit
+// elements follow the same append and push path.
+machine insert(
+    doc: @mutable |storage|::Storage,
+    fields: @[u8],
+    length: u64,
+    column: bool8
+) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    let result: u64 = match {
-        name == "table" && context.table != 0 && context.cell == 0 && context.caption == 0 -> |tree|::parent(store, context.table),
-        name == "table" -> current,
-        name == "col" && context.columns != 0 -> context.columns,
-        name == "col" -> |tree|::append(store, context.table, |tree|::Kind::Element, "colgroup\x00", 8),
-        name == "caption" || name == "colgroup" || section(name) -> context.table,
-        name != "tr" && context.row != 0 -> context.row,
-        _ -> {
-            let group: u64 = match context.section != 0 {
-                true -> context.section,
-                false -> |tree|::append(store, context.table, |tree|::Kind::Element, "tbody\x00", 5)
-            };
-            match group == 0 || name == "tr" {
-                true -> group,
-                false -> |tree|::append(store, group, |tree|::Kind::Element, "tr\x00", 2)
+    let parent: u64 = |stack|::current(@doc.stack);
+    let ok: bool8 = match parent == 0 {
+        true -> false,
+        false -> {
+            let id: u64 = |tree|::append(@mutable doc.tree, parent, |tree|::Kind::Element, fields, length);
+            match {
+                id == 0 -> false,
+                column -> true,
+                _ -> |stack|::push(@mutable doc.stack, id)
             }
         }
     };
-    result
+    ok
+}
+
+// First close any intervening elements, then supply missing ancestors
+// in document order. Retained positions stay valid after truncation.
+machine container(
+    context: @Context,
+    doc: @mutable |storage|::Storage,
+    name: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match {
+        name == "table" && context.table != 0 && context.cell == 0 && context.caption == 0 -> |stack|::keep(@mutable doc.stack, context.table - 1),
+        name == "table" -> true,
+        name == "col" && context.columns != 0 -> |stack|::keep(@mutable doc.stack, context.columns),
+        name == "col" -> {
+            match |stack|::keep(@mutable doc.stack, context.table) {
+                true -> insert(doc, "colgroup\x00", 8, false),
+                false -> false
+            }
+        },
+        name == "caption" || name == "colgroup" || section(name) -> |stack|::keep(@mutable doc.stack, context.table),
+        name != "tr" && context.row != 0 -> |stack|::keep(@mutable doc.stack, context.row),
+        _ -> {
+            let group: bool8 = match {
+                context.section != 0 -> |stack|::keep(@mutable doc.stack, context.section),
+                !|stack|::keep(@mutable doc.stack, context.table) -> false,
+                _ -> insert(doc, "tbody\x00", 5, false)
+            };
+            match {
+                !group -> false,
+                name == "tr" -> true,
+                _ -> insert(doc, "tr\x00", 2, false)
+            }
+        }
+    };
+    ok
 }
 
 public machine open(
-    store: @mutable |tree|::Store,
-    current: u64,
+    doc: @mutable |storage|::Storage,
     fields: @[u8],
     name: @[u8]
-) -> u64
+) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
     mutable context: Context;
-    let found: bool8 = locate(@mutable context, store, current);
-    let result: u64 = match !found && name != "table" {
-        true -> current,
-        false -> {
-            let parent: u64 = container(@context, store, current, name);
-            match parent == 0 {
-                true -> 0,
-                false -> {
-                    let item: u64 = |tree|::append(store, parent, |tree|::Kind::Element, fields, name.length);
-                    match item != 0 && name == "col" {
-                        true -> parent,
-                        false -> item
-                    }
-                }
-            }
-        }
+    let depth: u64 = |stack|::depth(@doc.stack);
+    let found: bool8 = locate(@mutable context, doc, depth);
+    let ok: bool8 = match {
+        !found && name != "table" -> true,
+        !container(@context, doc, name) -> false,
+        _ -> insert(doc, fields, name.length, name == "col")
     };
-    result
+    ok
 }

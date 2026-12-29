@@ -1,3 +1,5 @@
+use source/subsystems/html/parser/storage.omg;
+use source/subsystems/html/parser/open_elements.omg as open;
 use source/subsystems/dom/tree.omg;
 use source/subsystems/html/parser/elements.omg;
 use source/subsystems/html/parser/tables.omg;
@@ -6,8 +8,8 @@ use source/subsystems/html/tokenizer/text.omg;
 use source/subsystems/html/tokenizer/tokenizer.omg;
 use {system}/virtual_memory/virtual_memory.omg;
 
-// The parser controls tokenizer text modes. A nonzero text_parent saves
-// the insertion point until an appropriate end tag or EOF restores it.
+// The open stack supplies the insertion point, independently of the DOM.
+// Saved element pointers are node IDs, never stack positions.
 public data Phase [copy] {
     case BeforeHtml;
     case BeforeHead;
@@ -26,8 +28,7 @@ public data State {
     html: u64;
     head: u64;
     body: u64;
-    current: u64;
-    text_parent: u64;
+    in_text: bool8;
     skip_lf: bool8;
     doctype_seen: bool8;
     frameset_blocked: bool8;
@@ -36,46 +37,49 @@ public data State {
 
 machine html(
     state: @mutable State,
-    store: @mutable |tree|::Store,
+    store: @mutable |storage|::Storage,
     fields: @[u8]
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    state.html = |tree|::append(store, 0, |tree|::Kind::Element, fields, 4);
-    state.current = state.html;
+    state.html = |tree|::append(@mutable store.tree, 0, |tree|::Kind::Element, fields, 4);
     state.phase = Phase::BeforeHead;
-    state.html != 0
+    |open|::push(@mutable store.stack, state.html)
 }
 
 machine head(
     state: @mutable State,
-    store: @mutable |tree|::Store,
+    store: @mutable |storage|::Storage,
     fields: @[u8]
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    state.head = |tree|::append(store, state.html, |tree|::Kind::Element, fields, 4);
-    state.current = state.head;
+    state.head = |tree|::append(@mutable store.tree, state.html, |tree|::Kind::Element, fields, 4);
     state.phase = Phase::InHead;
-    state.head != 0
+    |open|::push(@mutable store.stack, state.head)
 }
 
 machine body(
     state: @mutable State,
-    store: @mutable |tree|::Store,
+    store: @mutable |storage|::Storage,
     fields: @[u8]
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    state.body = |tree|::append(store, state.html, |tree|::Kind::Element, fields, 4);
-    state.current = state.body;
-    state.phase = Phase::InBody;
-    state.body != 0
+    let ok: bool8 = match |open|::keep(@mutable store.stack, 1) {
+        false -> false,
+        true -> {
+            state.body = |tree|::append(@mutable store.tree, state.html, |tree|::Kind::Element, fields, 4);
+            state.phase = Phase::InBody;
+            |open|::push(@mutable store.stack, state.body)
+        }
+    };
+    ok
 }
 
 machine ensure_head(
     state: @mutable State,
-    store: @mutable |tree|::Store
+    store: @mutable |storage|::Storage
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
@@ -97,7 +101,7 @@ machine frames(
 
 public machine finish(
     state: @mutable State,
-    store: @mutable |tree|::Store
+    store: @mutable |storage|::Storage
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
@@ -111,7 +115,7 @@ public machine finish(
 
 machine enter_body(
     state: @mutable State,
-    store: @mutable |tree|::Store
+    store: @mutable |storage|::Storage
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
@@ -138,12 +142,12 @@ machine non_space(
 
 public machine characters(
     state: @mutable State,
-    store: @mutable |tree|::Store,
+    store: @mutable |storage|::Storage,
     data_bytes: @[u8]
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    state.frameset_blocked = state.frameset_blocked || (state.text_parent == 0 && non_space(data_bytes, 0));
+    state.frameset_blocked = state.frameset_blocked || (!state.in_text && non_space(data_bytes, 0));
     leading(state, store, data_bytes, 0)
 }
 
@@ -151,7 +155,7 @@ public machine characters(
 // remaining run. References may emit more than one character in a step.
 machine leading(
     state: @mutable State,
-    store: @mutable |tree|::Store,
+    store: @mutable |storage|::Storage,
     payload: @[u8],
     cursor: u64
 ) -> bool8
@@ -167,17 +171,17 @@ machine leading(
             state.skip_lf = false;
             match {
                 skip -> leading(state, store, payload, cursor + 1),
-                state.text_parent != 0 || (state.phase in Phase::InBody) -> |tree|::characters(store, state.current, @payload[cursor..]),
+                state.in_text || (state.phase in Phase::InBody) -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
                 |ascii|::space(byte) || byte == 13 -> {
                     match {
                         (state.phase in Phase::BeforeHtml) || (state.phase in Phase::BeforeHead) -> leading(state, store, payload, cursor + 1),
-                        !|tree|::characters(store, state.current, @payload[cursor..cursor + 1]) -> false,
+                        !|tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..cursor + 1]) -> false,
                         _ -> leading(state, store, payload, cursor + 1)
                     }
                 },
                 frames(state.phase) -> leading(state, store, payload, cursor + 1),
                 !enter_body(state, store) -> false,
-                _ -> |tree|::characters(store, state.current, @payload[cursor..])
+                _ -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..])
             }
         }
     };
@@ -186,7 +190,7 @@ machine leading(
 
 public machine miscellaneous(
     state: @mutable State,
-    store: @mutable |tree|::Store,
+    store: @mutable |storage|::Storage,
     kind: |tree|::Kind,
     payload: @[u8],
     name_length: u64
@@ -198,46 +202,36 @@ public machine miscellaneous(
         Phase::AfterBody -> state.html,
         Phase::AfterHtml -> 0,
         Phase::AfterFramesetHtml -> 0,
-        _ -> state.current
+        _ -> |open|::current(@store.stack)
     };
     let ok: bool8 = match {
         (kind in |tree|::Kind::Doctype) && (state.doctype_seen || state.html != 0) -> true,
         _ -> {
             state.doctype_seen = state.doctype_seen || (kind in |tree|::Kind::Doctype);
-            |tree|::append(store, container, kind, payload, name_length) != 0
+            |tree|::append(@mutable store.tree, container, kind, payload, name_length) != 0
         }
     };
     ok
 }
 
-machine close_head(
-    state: @mutable State
-)
-    reaches none
-{
-    state.current = state.html;
-    state.phase = Phase::AfterHead;
-}
-
 machine close_tag(
     state: @mutable State,
-    store: @mutable |tree|::Store,
+    store: @mutable |storage|::Storage,
     name: @[u8]
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
     let early: bool8 = name == "head" || name == "body" || name == "html" || name == "br";
     let ok: bool8 = match {
-        state.text_parent != 0 -> {
-            state.current = state.text_parent;
-            state.text_parent = 0;
-            true
+        state.in_text -> {
+            state.in_text = false;
+            |open|::pop(@mutable store.stack) != 0
         },
         frames(state.phase) -> {
             match {
                 (state.phase in Phase::InFrameset) && name == "frameset" -> {
-                    state.current = |tree|::parent(store, state.current);
-                    match state.current == state.html {
+                    _ = |open|::pop(@mutable store.stack);
+                    match |open|::current(@store.stack) == state.html {
                         true -> {
                             state.phase = Phase::AfterFrameset;
                         },
@@ -256,18 +250,16 @@ machine close_tag(
         name == "head" -> {
             match state.phase in Phase::InHead {
                 true -> {
-                    close_head(state);
+                    _ = |open|::pop(@mutable store.stack);
+                    state.phase = Phase::AfterHead;
                 },
                 false -> {}
             };
             true
         },
         !enter_body(state, store) -> false,
-        |tables|::structural(name) -> {
-            state.current = |tables|::close(store, state.current, name);
-            true
-        },
-        (name == "body" || name == "html") && |elements|::find(store, state.current, "body") == 0 -> true,
+        |tables|::structural(name) -> |tables|::close(store, name),
+        (name == "body" || name == "html") && |elements|::find(store, |open|::depth(@store.stack), "body") == 0 -> true,
         name == "html" -> {
             state.phase = Phase::AfterHtml;
             true
@@ -276,11 +268,12 @@ machine close_tag(
             state.phase = Phase::AfterBody;
             true
         },
-        name == "br" -> |tree|::append(store, state.current, |tree|::Kind::Element, "br\x00", 2) != 0,
-        name == "p" && |elements|::find(store, state.current, name) == 0 -> |tree|::append(store, state.current, |tree|::Kind::Element, "p\x00", 1) != 0,
+        name == "br" -> |tree|::append(@mutable store.tree, |open|::current(@store.stack), |tree|::Kind::Element, "br\x00", 2) != 0,
+        name == "p" && |elements|::find(store, |open|::depth(@store.stack), name) == 0 ->
+            |tree|::append(@mutable store.tree, |open|::current(@store.stack), |tree|::Kind::Element, "p\x00", 1) != 0,
         _ -> {
-            state.current = |elements|::pop_through(store, state.current, name);
-            true
+            let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), name);
+            |open|::keep(@mutable store.stack, depth)
         }
     };
     ok
@@ -288,45 +281,35 @@ machine close_tag(
 
 machine prepare_body(
     state: @mutable State,
-    store: @|tree|::Store,
+    store: @mutable |storage|::Storage,
     name: @[u8]
-)
+) -> bool8
     reaches none
 {
-    match {
-        name == "li" || name == "dd" || name == "dt" -> {
-            state.current = |elements|::start_item(store, state.current, name);
-        },
-        name == "button" -> {
-            state.current = |elements|::pop_through(store, state.current, name);
-        },
-        _ -> {}
+    // Calculate the depth after all implied ends, then truncate once.
+    let top: u64 = |open|::depth(@store.stack);
+    let after_item: u64 = match {
+        name == "li" || name == "dd" || name == "dt" -> |elements|::start_item(store, top, name),
+        name == "button" -> |elements|::pop_through(store, top, name),
+        _ -> top
     };
-    match |elements|::closes_paragraph(name) {
-        true -> {
-            state.current = |elements|::pop_through(store, state.current, "p");
-        },
-        false -> {}
+    let depth: u64 = match |elements|::closes_paragraph(name) {
+        true -> |elements|::pop_through(store, after_item, "p"),
+        false -> after_item
     };
-    let current: u64 = state.current;
-    match {
-        |elements|::heading(name) && |elements|::find(store, current, name) == current -> {
-            state.current = |tree|::parent(store, current);
-        },
-        name == "input" || name == "option" || name == "optgroup" || name == "hr" -> {
-            state.current = |elements|::options(store, current, name);
-        },
-        name == "rb" || name == "rp" || name == "rt" || name == "rtc" -> {
-            state.current = |elements|::ruby(store, current, name);
-        },
-        _ -> {}
+    let keep: u64 = match {
+        depth != 0 && |elements|::heading(name) && |elements|::find(store, depth, name) == depth -> depth - 1,
+        name == "input" || name == "option" || name == "optgroup" || name == "hr" -> |elements|::options(store, depth, name),
+        name == "rb" || name == "rp" || name == "rt" || name == "rtc" -> |elements|::ruby(store, depth, name),
+        _ -> depth
     };
     state.skip_lf = name == "pre" || name == "listing" || name == "textarea";
+    |open|::keep(@mutable store.stack, keep)
 }
 
 machine open_element(
     state: @mutable State,
-    store: @mutable |tree|::Store,
+    store: @mutable |storage|::Storage,
     lexer: @mutable |tokenizer|::Tokenizer,
     container: u64,
     fields: @[u8],
@@ -334,28 +317,27 @@ machine open_element(
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    let previous: u64 = state.current;
-    let index: u64 = |tree|::append(store, container, |tree|::Kind::Element, fields, name.length);
+    let index: u64 = |tree|::append(@mutable store.tree, container, |tree|::Kind::Element, fields, name.length);
     let ok: bool8 = match {
         index == 0 -> false,
         |elements|::empty(name) -> true,
+        !|open|::push(@mutable store.stack, index) -> false,
         _ -> {
-            state.current = index;
             match {
                 name == "plaintext" -> {
                     lexer.mode = |tokenizer|::Mode::Plaintext;
                     true
                 },
                 name == "textarea" || name == "title" -> {
-                    state.text_parent = previous;
+                    state.in_text = true;
                     |tokenizer|::begin_text(lexer, |text|::Kind::Rcdata, name)
                 },
                 |elements|::raw(name) -> {
-                    state.text_parent = previous;
+                    state.in_text = true;
                     |tokenizer|::begin_text(lexer, |text|::Kind::Rawtext, name)
                 },
                 name == "script" -> {
-                    state.text_parent = previous;
+                    state.in_text = true;
                     |tokenizer|::begin_text(lexer, |text|::Kind::Script, name)
                 },
                 _ -> true
@@ -367,7 +349,7 @@ machine open_element(
 
 public machine tag(
     state: @mutable State,
-    store: @mutable |tree|::Store,
+    store: @mutable |storage|::Storage,
     lexer: @mutable |tokenizer|::Tokenizer,
     fields: @[u8],
     name_length: u64,
@@ -390,13 +372,15 @@ public machine tag(
                 closing -> close_tag(state, store, name),
                 name == "html" -> state.html != 0 || html(state, store, fields),
                 state.html == 0 && !html(state, store, "html\x00") -> false,
-                frames(state.phase) && name == "noframes" -> open_element(state, store, lexer, state.current, fields, name),
-                (state.phase in Phase::InFrameset) && (name == "frame" || name == "frameset") -> open_element(state, store, lexer, state.current, fields, name),
+                frames(state.phase) && name == "noframes" -> open_element(state, store, lexer, |open|::current(@store.stack), fields, name),
+                (state.phase in Phase::InFrameset) && (name == "frame" || name == "frameset") ->
+                    open_element(state, store, lexer, |open|::current(@store.stack), fields, name),
                 frames(state.phase) -> true,
                 name == "head" -> state.head != 0 || head(state, store, fields),
                 !ensure_head(state, store) -> false,
                 name == "frameset" && state.frameset_blocked -> true,
-                name == "frameset" && state.body != 0 && !|tree|::detach(store, state.html, state.body) -> false,
+                name == "frameset" && state.body != 0 && !|tree|::detach(@mutable store.tree, state.html, state.body) -> false,
+                name == "frameset" && !|open|::keep(@mutable store.stack, 1) -> false,
                 name == "frameset" -> {
                     state.retired_body = state.body;
                     state.body = 0;
@@ -410,20 +394,15 @@ public machine tag(
                 // The historical image alias belongs to HTML tree construction.
                 // Keep the token spelling in foreign subtrees until namespace
                 // and integration point handling is available.
-                name == "image" && |elements|::find(store, state.current, "svg") == 0 && |elements|::find(store, state.current, "math") == 0 ->
-                    |tree|::element(store, state.current, "img", @fields[name_length + 1..]) != 0,
-                name == "select" && |elements|::find(store, state.current, "select") != 0 -> {
-                    state.current = |elements|::pop_through(store, state.current, "select");
-                    true
+                name == "image" && |elements|::find(store, |open|::depth(@store.stack), "svg") == 0 && |elements|::find(store, |open|::depth(@store.stack), "math") == 0 ->
+                    |tree|::element(@mutable store.tree, |open|::current(@store.stack), "img", @fields[name_length + 1..]) != 0,
+                name == "select" && |elements|::find(store, |open|::depth(@store.stack), "select") != 0 -> {
+                    let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), "select");
+                    |open|::keep(@mutable store.stack, depth)
                 },
-                |tables|::structural(name) -> {
-                    state.current = |tables|::open(store, state.current, fields, name);
-                    state.current != 0
-                },
-                _ -> {
-                    prepare_body(state, store, name);
-                    open_element(state, store, lexer, state.current, fields, name)
-                }
+                |tables|::structural(name) -> |tables|::open(store, fields, name),
+                !prepare_body(state, store, name) -> false,
+                _ -> open_element(state, store, lexer, |open|::current(@store.stack), fields, name)
             }
         }
     };

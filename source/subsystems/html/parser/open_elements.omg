@@ -1,0 +1,172 @@
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// One parser owns the stack. Entries are stable DOM node IDs. Stack
+// positions start at one. Depth is the top. Zero means absent.
+// Neither the order of IDs nor their parent links constrain stack order.
+public data Stack [linear] {
+    ids: |buffer|::DynamicBuffer<u64>;
+}
+
+public data Allocation {
+    case Ready(stack: Stack);
+    case Failed;
+}
+
+public machine allocate(
+) -> Allocation
+    reaches |virtual_memory|::OsPageMemory
+{
+    let result: Allocation = match |buffer|::allocate::<u64>(0) {
+        |buffer|::CreateOutcome::Failed -> Allocation::Failed,
+        |buffer|::CreateOutcome::Ok { buffer as ids } -> Allocation::Ready { stack: Stack { ids: move ids } }
+    };
+    result
+}
+
+public machine release(
+    stack: Stack
+)
+    reaches |virtual_memory|::OsPageMemory
+{
+    |buffer|::release::<u64>(move stack.ids);
+}
+
+public machine depth(
+    stack: @Stack
+) -> u64
+    reaches none
+{
+    stack.ids.length
+}
+
+public machine at(
+    stack: @Stack,
+    position: u64
+) -> u64
+    reaches none
+{
+    let ids: @[u64] = |buffer|::as_slice::<u64>(@stack.ids);
+    transition position > 0 && position <= ids.length {
+        true -> ids[position - 1],
+        false -> 0
+    }
+}
+
+public machine current(
+    stack: @Stack
+) -> u64
+    reaches none
+{
+    at(stack, stack.ids.length)
+}
+
+machine scan(
+    ids: @[u64],
+    node: u64,
+    position: u64
+) -> u64
+    requires position <= ids.length
+    ensures result <= position
+    terminates by position
+    reaches none
+{
+    transition {
+        position == 0 -> 0,
+        ids[position - 1] == node -> position,
+        _ -> scan(ids, node, position - 1)
+    }
+}
+
+// Resolve a saved pointer (for instance, the form element pointer) only
+// when needed. Do not carry positions across stack changes.
+public machine find(
+    stack: @Stack,
+    node: u64
+) -> u64
+    reaches none
+{
+    let ids: @[u64] = |buffer|::as_slice::<u64>(@stack.ids);
+    scan(ids, node, ids.length)
+}
+
+public machine push(
+    stack: @mutable Stack,
+    node: u64
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    transition node == 0 {
+        true -> false,
+        false -> |buffer|::push_in_place::<u64>(@mutable stack.ids, node)
+    }
+}
+
+// Retain the bottom count entries. To pop through a matched position p,
+// use keep(stack, p - 1) after checking that p is nonzero.
+public machine keep(
+    stack: @mutable Stack,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = count <= stack.ids.length;
+    |buffer|::truncate::<u64>(@mutable stack.ids, count);
+    ok
+}
+
+public machine pop(
+    stack: @mutable Stack
+) -> u64
+    reaches none
+{
+    let node: u64 = current(stack);
+    match stack.ids.length > 0 {
+        true -> {
+            let count: u64 = stack.ids.length - 1;
+            |buffer|::truncate::<u64>(@mutable stack.ids, count);
+        },
+        false -> {}
+    };
+    node
+}
+
+machine shift(
+    ids: @mutable [u64],
+    cursor: u64
+)
+    requires cursor > 0, cursor <= ids.length
+    terminates by ids.length - cursor
+    reaches none
+{
+    match cursor < ids.length {
+        true -> {
+            let next: u64 = ids[cursor];
+            ids[cursor - 1] = next;
+        },
+        false -> {}
+    };
+    transition cursor < ids.length {
+        true -> shift(ids, cursor + 1),
+        false -> {}
+    }
+}
+
+// Remove exactly one entry. The nodes above it stay open and the DOM is
+// unchanged, including nodes whose DOM parent is the removed element.
+public machine remove(
+    stack: @mutable Stack,
+    position: u64
+) -> bool8
+    reaches none
+{
+    let removed: bool8 = match position > 0 && position <= stack.ids.length {
+        false -> false,
+        true -> {
+            let count: u64 = stack.ids.length - 1;
+            shift(|buffer|::as_mut_slice::<u64>(@mutable stack.ids), position);
+            keep(stack, count)
+        }
+    };
+    removed
+}
