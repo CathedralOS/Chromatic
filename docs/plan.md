@@ -206,6 +206,10 @@ invalid cases on both operations. The element matching probe passes
 328/328 assertions on each backend across 150 HTML rows. Row 12 awaits
 namespace mutation and row 109 has no element assertions. Both backends
 refuse 34/34 invalid selectors on element handles.
+The element-rooted search matrix has 199 HTML rows. Both backends
+pass 194 static rows, the fragment row and 34 invalid-selector checks
+on first and all descendant searches. The same four namespace mutation
+rows remain unrun.
 Typed and untyped child positions agree on 378/378
 additional queries, including negative strides and foster parenting.
 Language selection matches 228/228 local Blink comparisons over 12

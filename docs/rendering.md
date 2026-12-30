@@ -513,6 +513,22 @@ contexts, detached roots, error types or NodeList lifetime.
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 1 | 4 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 1 | 4 |
 
+For searches within an element, the runner filters `TEST_QSA` by
+the HTML element context. It follows the
+[WPT in-document setup](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/dom/nodes/ParentNode-querySelector-All.html)
+by appending a second copy of the root markup outside the search scope.
+The parser creates both subtrees from bytes. This measures query scope
+on a static document and leaves `cloneNode` itself untested. IDs occur
+in both copies. Every result ordinal must fall strictly between the two
+root ordinals. A failed recovery lookup after invalid selectors also
+fails the run.
+
+There are 199 eligible element rows. Each backend passes 194 static
+cases for both `queryWithin` and `queryAllWithin`, plus row 113 with
+the target fragment. Both operations reject 34 of 34 invalid selectors.
+The same four namespace mutation rows remain unrun. The JSON report
+keeps these numbers under `within`.
+
 The [element probe](../tests/css/matches.mjs) loads a fresh copy of
 the fixture, sets the fragment to `target` and reuses handles obtained
 by literal ID. It follows the in-document `validSelectors` checks in

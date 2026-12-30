@@ -3,7 +3,7 @@
 import {readFileSync} from 'node:fs';
 import {withBrowser} from '../../tools/automation/agent.mjs';
 
-const {backend, html, selectors, targets = [], invalid, svg} = JSON.parse(readFileSync(0, 'utf8'));
+const {backend, html, selectors, targets = [], invalid, svg, within = false} = JSON.parse(readFileSync(0, 'utf8'));
 
 async function observe(page, selector, first) {
   try {
@@ -73,25 +73,52 @@ async function svgObservations(browser) {
   return {not_root: notRoot, class: one, namespace};
 }
 
+// The two copies have identical IDs. Use document ordinals to exclude
+// false positives in the copy, the parent itself and preceding elements.
+async function searchRoot(page) {
+  const pair = (await page.queryAll('#root')).nodes;
+  if (pair.length !== 2) throw new Error('Missing duplicate search roots');
+  const [parent, outside] = pair;
+  function checked(node) {
+    if (node && !(node.ordinal > parent.ordinal && node.ordinal < outside.ordinal)) {
+      throw new Error('Query returned a node outside its search root');
+    }
+    return node;
+  }
+  return {
+    query: async selector => checked(await page.queryWithin(parent.handle, selector)),
+    queryAll: async selector => {
+      const result = await page.queryAllWithin(parent.handle, selector);
+      result.nodes.forEach(checked);
+      return result;
+    },
+    getAttribute: (handle, name) => page.getAttribute(handle, name),
+  };
+}
+
 await withBrowser({backend}, async browser => {
   const page = await browser.open(html);
-  const rows = await observations(page, selectors);
+  const root = within ? await searchRoot(page) : page;
+  const rows = await observations(root, selectors);
   const refusals = [];
   for (const selector of invalid) {
-    refusals.push({first: (await observe(page, selector, true)) === null,
-                   all: (await observe(page, selector, false)) === null});
+    refusals.push({first: (await observe(root, selector, true)) === null,
+                   all: (await observe(root, selector, false)) === null});
   }
   // A closed or unusable document cannot pass the rejection checks.
-  if ((await page.query('html'))?.ordinal !== 0 || (await page.queryAll('html')).nodes.length !== 1) {
+  const recovery = within ? '#target' : 'html';
+  const first = await root.query(recovery);
+  const all = await root.queryAll(recovery);
+  if (!first || (!within && first.ordinal !== 0) || all.nodes.length !== 1 || all.nodes[0].handle !== first.handle) {
     throw new Error('Document lost after query refusals');
   }
   const targetRows = [];
   if (targets.length) {
     await page.setFragment('target');
-    targetRows.push(...await observations(page, targets));
+    targetRows.push(...await observations(root, targets));
   }
   await page.close();
-  const svgRows = await svgObservations(browser);
+  const svgRows = within ? null : await svgObservations(browser);
   const {version, revision} = browser;
   process.stdout.write(JSON.stringify({backend, version, revision, rows, targetRows, refusals, svgRows}));
 });
