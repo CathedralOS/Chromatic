@@ -70,9 +70,14 @@ function startupField(value) {
 }
 
 function stylesheetAsset(origin, http3Source, asset) {
+  if (!asset || typeof asset !== 'object') throw new TypeError('Invalid stylesheet asset grant');
   const names = ['url', 'peer', 'integrity'];
-  if (!asset || typeof asset !== 'object' || Reflect.ownKeys(asset).length !== names.length ||
-      !names.every(name => Object.hasOwn(asset, name))) throw new TypeError('Invalid stylesheet asset grant');
+  if ('revalidate' in asset) names.push('revalidate');
+  if (Reflect.ownKeys(asset).length !== names.length || !names.every(name => Object.hasOwn(asset, name))) {
+    throw new TypeError('Invalid stylesheet asset grant');
+  }
+  const revalidate = Object.hasOwn(asset, 'revalidate') ? asset.revalidate : false;
+  if (typeof revalidate !== 'boolean') throw new TypeError('Invalid stylesheet revalidation grant');
   const {url, peer, integrity} = asset;
   const target = boundedText(url, 4096) && URL.parse(url);
   if (!target || target.protocol !== 'https:' || target.origin === origin || target.href !== url ||
@@ -83,7 +88,10 @@ function stylesheetAsset(origin, http3Source, asset) {
   if (pin.length !== 32 || 'sha256-' + pin.toString('base64') !== integrity) {
     throw new TypeError('Invalid stylesheet integrity grant');
   }
-  return Buffer.concat([startupField(url), startupField(peer), startupField(pin)]);
+  return {
+    mode: revalidate ? 'refresh-asset' : 'asset-styles',
+    setup: Buffer.concat([startupField(url), startupField(peer), startupField(pin)]),
+  };
 }
 
 export function authorizeOrigin(options) {
@@ -179,7 +187,7 @@ export function authorizeOrigin(options) {
     if (alternate) args.push('alt=' + http3AlternativePort);
   }
   if (sites) args.push(...sites.args);
-  else if (sheet) args.push('asset-styles');
+  else if (sheet) args.push(sheet.mode);
   else if (pageCache && resolver) args.push(stylesheets ? 'signed-styles' : 'signed-cache');
   else if (pageCache && stylesheets) args.push(credentials === 'omit' ? 'cached-styles' : 'private-styles');
   else if (pageCache) args.push('page-cache');
@@ -196,7 +204,7 @@ export function authorizeOrigin(options) {
   const worker = doq ? 'quicConfirmed' : http3 ? (resolver ? 'quicValidated' : 'quic') : (resolver ? 'validated' : 'https');
   const protocol = pageCache ? (stylesheets ? 'CHC2' : 'CHC1') : (stylesheets ? 'CHO2' : 'CHO1');
   const setup = shared || subscription ? startupField(subscription ? profileEventSource : profileSocket)
-    : cors?.setup ?? transfer?.setup ?? sheet;
+    : cors?.setup ?? transfer?.setup ?? sheet?.setup;
 
   // Pools require direct transport. Ordered batches can use an explicit
   // proxy, while signed profiles revalidate authority between page loads.

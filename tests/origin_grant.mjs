@@ -74,10 +74,17 @@ const asset = grant(styled, 'https', ['asset-styles'], 'CHC2');
 assert.equal(address(asset.setup), stylesheetAsset.url);
 assert.deepEqual(asset.setup.subarray(-32), Buffer.alloc(32, 25));
 grant({...styled, ...http3}, 'quic', [http3.http3Source, 'asset-styles'], 'CHC2');
+const conditional = {...styled, stylesheetAsset: {...stylesheetAsset, revalidate: true}};
+assert.deepEqual(grant(conditional, 'https', ['refresh-asset'], 'CHC2').setup, asset.setup);
+grant({...conditional, ...http3}, 'quic', [http3.http3Source, 'refresh-asset'], 'CHC2');
+grant({...styled, stylesheetAsset: {...stylesheetAsset, revalidate: false}}, 'https', ['asset-styles'], 'CHC2');
 
 for (const invalid of [
   {...personal, ...dnssec}, {...personal, ...sites}, {...personal, ...proxy},
   {...personal, ...http3, ...doq}, {...personal, ...http3, http3AlternativePort: 8443},
+  {...conditional, ...dnssec}, {...conditional, ...stream}, {...conditional, credentials: 'same-origin'},
+  {...styled, stylesheetAsset: {...stylesheetAsset, revalidate: undefined}},
+  {...styled, stylesheetAsset: {...stylesheetAsset, revalidate: 1}},
   {stylesheetAsset}, {...styles, stylesheetAsset}, {...pageCache, stylesheetAsset},
   {...styled, ...dnssec}, {...styled, ...proxy}, {...styled, ...sites}, {...styled, ...stream},
   {...styled, credentials: 'same-origin'}, {...styled, ...http3, stylesheetAsset: {...stylesheetAsset, peer: '::1'}},

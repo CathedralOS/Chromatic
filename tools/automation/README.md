@@ -846,6 +846,9 @@ For an anonymous grant, to separate one pinned asset from the document server, c
 [the exact URL, numeric peer and SHA-256 pin](../../docs/origin.md#one-stylesheet-on-a-separate-origin)
 from a trusted release manifest. The link needs `crossorigin="anonymous"`
 and that same `integrity` value. The worker verifies the bytes on each use.
+Only add [`revalidate: true`](../../docs/origin.md#conditional-access-to-the-same-asset)
+to `stylesheetAsset` if the named server may also receive OPTIONS and
+an exposed ETag in a conditional GET.
 
 ```js
 await withOrigin({
