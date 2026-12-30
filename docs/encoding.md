@@ -3,14 +3,15 @@
 The optional [encoding target](../targets/encoding/build.omg) reads up to
 65,536 bytes of trusted input through EOF. It outputs decoded UTF-8 or sends
 those same bytes to the offline PNG renderer. It performs no network
-requests or document restarts. The default browser still accepts UTF-8.
+requests. It can restart once from memory. The default browser still accepts UTF-8.
 
 | Command | Meaning of the required label | Result |
 | --- | --- | --- |
 | `decode-raw` | Codec | UTF-8 without signature handling |
 | `decode`, `png` | Known transport charset | UTF-8 or PNG, with a leading signature taking precedence |
-| `sniff` | Fallback | Effective encoding name after signature detection and HTML prescan |
-| `html`, `html-png` | Fallback | UTF-8 or PNG using the same choice as `sniff` |
+| `sniff` | Fallback | Initial encoding after signature detection and HTML prescan |
+| `charset` | Fallback | Final encoding after checking parsed declarations |
+| `html`, `html-png` | Fallback | UTF-8 or PNG using the same choice as `charset` |
 
 Use a clean sibling checkout of [Strings](https://github.com/CathedralOS/Strings)
 at the [inventory revision](inventory.json). From the Chromatic root run
@@ -82,8 +83,8 @@ leading U+FEFF.
 
 Bad arguments or excess input exit with 64. I/O errors exit with 74.
 When the scanner selects a recognized but unavailable decoder, `sniff`
-reports the name and both HTML decode commands exit with 65 before
-writing anything. They never silently decode with the fallback.
+reports the name. The commands `charset`, `html` and `html-png` exit with
+65 before writing anything if either pass selects an unavailable decoder. They never silently decode with the fallback.
 Rendering inherits the offline browser's fixture limits and rejection codes.
 Successful decoding alone does not guarantee a renderable document.
 
@@ -124,14 +125,48 @@ build/tests/prescan/prescan_tests </dev/null
 omega run --profile prescan tests/omega/build.omg </dev/null
 ```
 
+## Confirming the encoding
+
+The [provisional pass](../targets/encoding/restart.omg) runs only for
+tentative HTML decoding. A signature, an explicit transport charset or
+an active UTF-16 decoder prevents a switch. Otherwise the target feeds
+the decoded text to the HTML parser in chunks of at most 4,096 bytes.
+The parser normalizes newlines in scratch space. Both the input and the
+decoded output retain their original line endings.
+
+After each chunk the pass checks newly created HTML meta elements in
+parser order. This avoids interpreting comments or script text as tags.
+The parser has already resolved character references. Unlike the byte
+prescan, an unrecognized direct label allows a pragma on the same tag.
+The first recognized declaration confirms or changes the encoding. The
+provisional DOM and tokenizer storage are released before any output.
+A change causes one new decode from the complete original bytes. The
+[restart budget](../targets/encoding/main.omg) then reaches zero, so a
+later declaration cannot trigger another pass. PNG rendering starts from
+the final UTF-8 bytes.
+
+For example, compare the two decisions for a late declaration.
+
+```sh
+for mode in sniff charset; do
+  printf '%1100s<meta charset=iso-8859-2>' '' |
+    build/targets/encoding/encoded_document "$mode" windows-1252
+  printf '\n'
+done
+```
+
+The initial name is windows-1252 and the final name is ISO-8859-2.
+This is the [in-memory restart](https://html.spec.whatwg.org/multipage/parsing.html#change-the-encoding)
+for offline fixtures. It has no network, history or scripting effects.
+
 ## Evidence
 
 * The two pinned html5lib encoding files contain 81 cases. With a
-  windows-1252 fallback, selection agrees with 74 final encoding names.
+  windows-1252 fallback, the prescan agrees with 74 final encoding names.
   Cases 48–54 of `encoding/tests1.dat` expect ISO-8859-2. Their declarations
   begin at offsets 2,020 through 8,317, beyond the prescan window. The
-  target retains windows-1252. Tests require this exact set of seven
-  differences. Full parsing and a possible encoding restart remain open.
+  prescan retains windows-1252. Tests require this exact set of seven
+  initial differences and all 81 final names to match after parsing.
 * All 228 web labels are checked as meta declarations, including the
   unsupported codecs and the HTML-specific remappings.
 * [Native tests](../tests/encoding.py) check all 256 bytes for each of 29

@@ -1,0 +1,172 @@
+// HTML §13.2.3.4. A tentative decode can be superseded by the first
+// recognized declaration in the parser. This pass owns its storage and
+// has no renderer, output, script execution or network capability.
+use selection.omg;
+use {strings}/encodings/domains.omg;
+use {strings}/encodings/registry.omg;
+use {chromatic_engine}/subsystems/dom/fields.omg;
+use {chromatic_engine}/subsystems/dom/tree.omg;
+use {chromatic_engine}/subsystems/html/encoding/declaration.omg;
+use {chromatic_engine}/subsystems/html/parser/storage.omg;
+use {chromatic_engine}/subsystems/html/parser/stream.omg;
+use {chromatic_engine}/subsystems/infra/ascii.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+
+public data Decision [copy] {
+    case Keep;
+    case Change(codec: |domains|::EncodingId);
+    case Failed;
+}
+
+// Unlike the byte prescan, the parsed meta algorithm tries the pragma
+// when the direct attribute exists but its decoded value is unknown.
+machine pragma(
+    attrs: @[u8]
+) -> |registry|::EncodingLookup
+    reaches none
+{
+    let a: u64 = |fields|::value(attrs, "http-equiv", 0);
+    let b: u64 = |fields|::separator(attrs, a);
+    let c: u64 = |fields|::value(attrs, "content", 0);
+    let d: u64 = |fields|::separator(attrs, c);
+    let found: |registry|::EncodingLookup = match {
+        c == d || !|ascii|::matches_lower(@attrs[a..b], "content-type", 0) -> |registry|::EncodingLookup::Unknown,
+        _ -> {
+            let bytes: @[u8] = @attrs[c..d];
+            let span: |declaration|::Span = |declaration|::content(bytes);
+            match {
+                span.start >= span.stop || span.stop > bytes.length -> |registry|::EncodingLookup::Unknown,
+                _ -> |selection|::web_label(@bytes[span.start..span.stop])
+            }
+        }
+    };
+    found
+}
+
+machine meta(
+    attrs: @[u8]
+) -> |registry|::EncodingLookup
+    reaches none
+{
+    let start: u64 = |fields|::value(attrs, "charset", 0);
+    let stop: u64 = |fields|::separator(attrs, start);
+    let direct: |registry|::EncodingLookup = |selection|::web_label(@attrs[start..stop]);
+    let choice: |registry|::EncodingLookup = match direct {
+        |registry|::EncodingLookup::Found { .. } -> direct,
+        |registry|::EncodingLookup::Unknown -> pragma(attrs)
+    };
+    choice
+}
+
+// Inspect newly allocated HTML elements in parser order. A DOM walk can
+// see a different order after foster parenting. No handles escape this pass.
+machine inspect(
+    store: @|tree|::Store,
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    i: u64
+) -> |registry|::EncodingLookup
+    requires i <= nodes.length
+    terminates by nodes.length - i
+    reaches none
+{
+    let choice: |registry|::EncodingLookup = match {
+        i == nodes.length -> |registry|::EncodingLookup::Unknown,
+        !|tree|::named(store, i, "meta") -> inspect(store, nodes, bytes, i + 1),
+        _ -> {
+            let node: |tree|::Node = nodes[i];
+            match {
+                node.name_end >= node.stop || node.stop > bytes.length -> |registry|::EncodingLookup::Unknown,
+                _ ->
+                    match meta(@bytes[node.name_end + 1..node.stop]) {
+                        |registry|::EncodingLookup::Found { encoding } -> |registry|::EncodingLookup::Found { encoding: |selection|::declared(encoding, true) },
+                        |registry|::EncodingLookup::Unknown -> inspect(store, nodes, bytes, i + 1)
+                    }
+            }
+        }
+    };
+    choice
+}
+
+// feed normalizes newlines in place. Keep the original decoded output
+// intact so confirming the current encoding needs no second conversion.
+machine probe(
+    state: @mutable |stream|::State,
+    document: @mutable |storage|::Storage,
+    scratch: @mutable |stream|::Scratch,
+    input: @[u8],
+    i: u64,
+    buffer: @mutable [u8],
+    current: |domains|::EncodingId
+) -> Decision
+    requires i <= input.length, buffer.length > 0
+    terminates by input.length - i
+    reaches |virtual_memory|::OsPageMemory
+{
+    let first: u64 = |tree|::nodes(@document.tree).length;
+    let remaining: u64 = input.length - i;
+    let size: u64 = match remaining < buffer.length {
+        true -> remaining,
+        false -> buffer.length
+    };
+    let decision: Decision = match {
+        remaining == 0 -> Decision::Keep,
+        size == 0 || size > remaining || size > buffer.length -> Decision::Failed,
+        !|slice|::copy_bytes_range(input, buffer, i, 0, size) -> Decision::Failed,
+        !|stream|::feed(state, document, scratch, @mutable buffer[..size]) -> Decision::Failed,
+        i + size == input.length && !|stream|::finish(state, document, scratch) -> Decision::Failed,
+        _ -> {
+            let nodes: @[|tree|::Node] = |tree|::nodes(@document.tree);
+            match {
+                first > nodes.length -> Decision::Failed,
+                _ ->
+                    match inspect(@document.tree, nodes, |tree|::bytes(@document.tree), first) {
+                        |registry|::EncodingLookup::Unknown -> probe(state, document, scratch, input, i + size, buffer, current),
+                        |registry|::EncodingLookup::Found { encoding } ->
+                            match |registry|::encoding_name(encoding) == |registry|::encoding_name(current) {
+                                true -> Decision::Keep,
+                                false -> Decision::Change { codec: encoding }
+                            }
+                    }
+            }
+        }
+    };
+    decision
+}
+
+public machine decide(
+    input: @[u8],
+    current: |domains|::EncodingId
+) -> Decision
+    reaches |virtual_memory|::OsPageMemory
+{
+    let result: Decision = match {
+        current in |domains|::EncodingId::Utf16Le -> Decision::Keep,
+        current in |domains|::EncodingId::Utf16Be -> Decision::Keep,
+        _ ->
+            match |storage|::allocate() {
+                |storage|::Allocation::Failed -> Decision::Failed,
+                |storage|::Allocation::Ready { storage as owned } -> {
+                    mutable document: |storage|::Storage = move owned;
+                    let result: Decision = match |stream|::allocate() {
+                        |stream|::Allocation::Failed -> Decision::Failed,
+                        |stream|::Allocation::Ready { scratch as resources } -> {
+                            mutable scratch: |stream|::Scratch = move resources;
+                            mutable state: |stream|::State;
+                            mutable buffer: [u8; 4096];
+                            let parsed: Decision = match |stream|::begin(@mutable state, @mutable document) {
+                                false -> Decision::Failed,
+                                true -> probe(@mutable state, @mutable document, @mutable scratch, input, 0, @mutable buffer[..], current)
+                            };
+                            |stream|::release(move scratch);
+                            parsed
+                        }
+                    };
+                    |storage|::release(move document);
+                    result
+                }
+            }
+    };
+    result
+}
