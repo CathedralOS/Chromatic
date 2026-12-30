@@ -1,3 +1,4 @@
+import {accessibilityOrder} from './accessibility.mjs';
 import {randomUUID} from 'node:crypto';
 
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
@@ -33,22 +34,13 @@ export function decodeLinks(bytes) {
   return rows;
 }
 
-// CDP returns a flat array in breadth-first order. Follow child IDs,
-// including ignored ancestors, to compare links in tree order.
 export function accessibilityLinks(nodes) {
-  const byId = new Map(nodes.map(node => [node.nodeId, node]));
-  const pending = nodes.filter(node => !node.parentId).reverse();
   const rows = [];
-  while (pending.length) {
-    const node = pending.pop();
-    if (!node || !byId.delete(node.nodeId)) throw new Error('Invalid AX tree');
-    const children = node.childIds ?? [];
-    for (let i = children.length - 1; i >= 0; i--) pending.push(byId.get(children[i]));
+  for (const node of accessibilityOrder(nodes)) {
     if (node.ignored || node.role?.value !== 'link') continue;
     const href = node.properties?.find(field => field.name === 'url')?.value.value;
     rows.push({id: node.backendDOMNodeId, name: node.name?.value ?? '', href});
   }
-  if (byId.size) throw new Error('Incomplete AX tree');
   return rows;
 }
 

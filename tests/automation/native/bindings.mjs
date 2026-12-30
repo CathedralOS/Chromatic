@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {accessibilityOrder} from '../../../tools/automation/accessibility.mjs';
 import {decodeLinks, linkRequest, linkSnapshots} from '../../../tools/automation/links.mjs';
 import {delta, withBrowser} from '../../../tools/automation/agent.mjs';
 
@@ -164,4 +165,19 @@ test('element namespace frames have two UTF-8 fields without a handle', async ()
   assert.deepEqual([...tagNSRequest(null, '*')], [85, 0, 0, 0, 0, 0, 0, 0, 1, 42]);
   assert.deepEqual([...tagNSRequest('*', 'é')], [85, 0, 0, 0, 1, 42, 0, 0, 0, 2, 195, 169]);
   assert.throws(() => tagNSRequest('*', 'é'.repeat(513)), RangeError);
+});
+
+test('AX child order crosses ignored ancestors and rejects malformed trees', () => {
+  const root = {nodeId: 'r', childIds: ['a', 'b']};
+  const a = {nodeId: 'a', parentId: 'r', ignored: true, childIds: ['c']};
+  const b = {nodeId: 'b', parentId: 'r'};
+  const c = {nodeId: 'c', parentId: 'a'};
+  assert.deepEqual(accessibilityOrder([root, a, b, c]), [root, a, c, b]);
+  assert.deepEqual(accessibilityOrder([b, a, root, c]), [root, a, c, b]);
+  for (const malformed of [
+    [], [root, a, b], [root, a, b, c, c], [root, a, b, {...c, parentId: 'b'}],
+    [root, a, b, c, {nodeId: 'd'}], [root, a, b, c, {nodeId: 'd', parentId: 'c'}],
+    [root, {...a, childIds: ['c', 'c']}, b, c], [root, a, b, {...c, childIds: ['a']}],
+    [root, {...a, childIds: 'c'}, b, c],
+  ]) assert.throws(() => accessibilityOrder(malformed), /AX/);
 });

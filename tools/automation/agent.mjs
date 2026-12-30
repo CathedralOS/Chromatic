@@ -1,5 +1,6 @@
 // Bounded automation of trusted, offline fixtures. The callback never gets
 // a debugger connection or an interface for executing page-provided code.
+import {accessibilityOrder} from './accessibility.mjs';
 import {chromiumQueries} from './queries.mjs';
 import {accessibilityLinks, linkSnapshots} from './links.mjs';
 import {openPage} from './page.mjs';
@@ -81,7 +82,7 @@ function documentSession({page, close}) {
   }
 
   async function snapshot() {
-    const nodes = await tree();
+    const nodes = accessibilityOrder(await tree());
     const current = new Map();
     const records = [];
     for (const node of nodes) {
