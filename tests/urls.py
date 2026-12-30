@@ -116,7 +116,7 @@ def decode(payload, count):
             protocol = href[:user]
             if (not user == split == host == name_end <= path
                     or not re.fullmatch(r"[a-z][a-z0-9+.-]*:", protocol)
-                    or protocol in ("http:", "https:", "ws:", "wss:", "ftp:", "file:", "blob:")):
+                    or protocol in ("http:", "https:", "ws:", "wss:", "ftp:", "file:")):
                 raise ValueError("Malformed hostless URL spans")
             pathname = href[path:path_end]
             guard = "/." if pathname.startswith("//") else ""
@@ -136,7 +136,7 @@ def decode(payload, count):
                 expected_origin = href[:user] + href[host:path]
             else:
                 if (not re.fullmatch(r"[a-z][a-z0-9+.-]*://", href[:user])
-                        or protocol in ("http:", "https:", "ws:", "wss:", "ftp:", "file:", "blob:")
+                        or protocol in ("http:", "https:", "ws:", "wss:", "ftp:", "file:")
                         or (host == name_end and (user != host or path != host))):
                     raise ValueError("Malformed non-special authority")
                 expected_origin = "null"
@@ -145,7 +145,10 @@ def decode(payload, count):
                 raise ValueError("Malformed credential spans")
         form = ascii_field(stream, lengths(stream, 1)[0])
         origin = ascii_field(stream, lengths(stream, 1)[0])
-        if origin != expected_origin:
+        if protocol == "blob:":
+            if origin != "null" and not re.fullmatch(r"https?://[^/?#@\s]+", origin):
+                raise ValueError("Malformed blob origin")
+        elif origin != expected_origin:
             raise ValueError("Invalid serialized origin")
         query = href[path_end:query_end]
         fragment = href[query_end:end]

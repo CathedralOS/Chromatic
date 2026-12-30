@@ -101,10 +101,13 @@ components run without network authority.
 
 The [absolute URL record](source/subsystems/url/absolute.omg) indexes
 the canonical URL in an output buffer. The href may contain credentials.
-Use `origin` with that record and its matching buffer to serialize only
+Use [origin serialization](source/subsystems/url/origin.omg) with that
+record and its matching buffer to serialize only
 the scheme, host and optional port for network URLs. For supported non-special URLs
 such as `data:text/plain,x` and `sc://Host` the serialized origin is `null`. Never use
-that string as an identity or permission. Parsing credentials grants no
+that string as an identity or permission. For offline `blob:` URLs,
+the serializer uses a second pair of scratch buffers to parse the
+payload once. There is no live blob registry. Parsing credentials grants no
 permission to transmit them. The diagnostic accepts length-prefixed
 UTF-8 inputs. A null base selects absolute parsing. An explicit empty
 base fails even with an absolute input. A supported base enables
