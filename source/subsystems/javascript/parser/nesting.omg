@@ -2,12 +2,19 @@ use subsystems/javascript/parser/grammar.omg;
 
 // Calls and blocks use counters. Groups, conditions and computed keys
 // remember the opening call depth so nested calls own their commas.
-public data Frame [copy] {
+data Frame [copy] {
     calls: u64;
     kind: |grammar|::Enclosure;
 }
 
+public data Stack {
+    frames: [Frame; 128];
+    consequents: [u64; 128];
+}
+
 public data Cursor [copy] {
+    branches: u64;
+    eligible: bool8;
     calls: u64;
     blocks: u64;
     used: u64;
@@ -16,18 +23,19 @@ public data Cursor [copy] {
 }
 
 public machine enclosure(
-    frames: @[Frame],
+    stack: @Stack,
     current: Cursor,
     declaration: bool8
 ) -> |grammar|::Enclosure
-    requires current.used <= frames.length
+    requires current.used <= stack.frames.length
     reaches none
 {
     let n: u64 = current.used;
     let result: |grammar|::Enclosure = match {
-        n > 0 && frames[n - 1].calls == current.calls -> frames[n - 1].kind,
+        n > 0 && stack.frames[n - 1].calls == current.calls -> stack.frames[n - 1].kind,
         current.calls > 0 -> |grammar|::Enclosure::Call,
         declaration -> |grammar|::Enclosure::Declaration,
+        current.eligible -> |grammar|::Enclosure::AfterIf,
         _ -> |grammar|::Enclosure::Statement
     };
     result
@@ -37,32 +45,39 @@ public machine enclosure(
 // only a single reference can remain assignable. Commas, assignment
 // operators and binary operators produce values at the current level.
 public machine advance(
-    frames: @mutable [Frame],
+    stack: @mutable Stack,
     current: Cursor,
     context: |grammar|::Enclosure,
     declaration: bool8,
+    phase: |grammar|::Phase,
     raw: @[u8],
     next: |grammar|::Phase,
     stop: u64
 ) -> Cursor
-    requires current.used <= frames.length
+    requires current.used <= stack.frames.length
     reaches none
 {
     mutable after: Cursor = current;
+    // Only the very next token after a consequent can be its else.
+    // Remember block depths solely for braced consequents. Ordinary
+    // blocks, alternatives and empty statements need no slots.
+    let count: u64 = current.branches;
+    let body: bool8 = phase in |grammar|::Phase::Body;
+    after.eligible = body && raw == ";";
     after.declaration = declaration || (next in |grammar|::Phase::Binding);
     let n: u64 = current.used;
     let group: bool8 = context in |grammar|::Enclosure::Group;
     let condition: bool8 = context in |grammar|::Enclosure::Condition;
     match {
         raw == "[" || (raw == "(" && !(next in |grammar|::Phase::Arguments)) ->
-            match n < frames.length {
+            match n < stack.frames.length {
                 true -> {
                     let kind: |grammar|::Enclosure = match {
                         raw == "[" -> |grammar|::Enclosure::Member,
                         next in |grammar|::Phase::Group -> |grammar|::Enclosure::Group { composite: false },
                         _ -> |grammar|::Enclosure::Condition
                     };
-                    frames[n] = Frame { calls: current.calls, kind: kind };
+                    stack.frames[n] = Frame { calls: current.calls, kind: kind };
                     after.used = n + 1;
                 },
                 false -> {
@@ -80,12 +95,29 @@ public machine advance(
         },
         raw == "{" && current.blocks < stop -> {
             after.blocks = current.blocks + 1;
+            match {
+                !body -> {},
+                count < stack.consequents.length -> {
+                    stack.consequents[count] = after.blocks;
+                    after.branches = count + 1;
+                },
+                _ -> {
+                    after.limit = true;
+                }
+            };
         },
         raw == "}" && current.blocks > 0 -> {
             after.blocks = current.blocks - 1;
+            match count > 0 && count <= stack.consequents.length && stack.consequents[count - 1] == current.blocks {
+                true -> {
+                    after.branches = count - 1;
+                    after.eligible = true;
+                },
+                false -> {}
+            };
         },
         group && n > 0 && (raw == "," || (next in |grammar|::Phase::Initializer)) -> {
-            frames[n - 1].kind = |grammar|::Enclosure::Group { composite: true };
+            stack.frames[n - 1].kind = |grammar|::Enclosure::Group { composite: true };
         },
         _ -> {}
     };
