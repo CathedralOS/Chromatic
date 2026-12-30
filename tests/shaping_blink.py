@@ -2,7 +2,7 @@
 from subprocess import check_output
 import json
 
-from shaping import CRYPTO, FONT, HB, ROOT, corpus, native, verified
+from shaping import CRYPTO, FONT, HB, ROOT, corpus, measure, verified
 
 
 def check():
@@ -18,13 +18,9 @@ def check():
     failed = 0
     total = 0
     for i, (text, observed) in enumerate(zip(words, result["rows"], strict=True)):
-        glyphs = native(font, text.encode())
-        total += len(glyphs)
-        width = sum(g[4] for g in glyphs)
-        # Compare at full precision on canvas. Blink lays out each
-        # unbroken run at the next representable 1/64px boundary.
-        units = (width + 7) // 8
-        expected = dict(canvas512=width, range64=units, block64=units, glyphs=len(glyphs))
+        width, units, origins = measure(font, text.encode())
+        total += len(origins)
+        expected = dict(canvas512=width, range64=units, block64=units, glyphs=len(origins))
         if observed != expected:
             failed += 1
             print(i, repr(text), "native", expected, "chromium", observed)

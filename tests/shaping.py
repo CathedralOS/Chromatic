@@ -89,14 +89,26 @@ def oracle(font_bytes, words):
         function("blob_destroy", None, ptr)(blob)
 
 
-def native(font, text, code=0):
+def invoke(font, text, code, *args):
     with TemporaryDirectory() as cwd:
-        process = run([ROOT / "build/shaping/shape"], cwd=cwd, input=font + text,
+        process = run([ROOT / "build/shaping/shape", *args], cwd=cwd, input=font + text,
                       env={}, stdout=PIPE, timeout=10)
     if process.returncode != code or (code and process.stdout):
         raise ValueError(f"Input {text!r}, expected status {code}, got {process.returncode}, "
                          f"{len(process.stdout)} output bytes")
-    return list(struct.iter_unpack(">IIiiii", process.stdout))
+    return process.stdout
+
+
+def native(font, text, code=0):
+    return list(struct.iter_unpack(">IIiiii", invoke(font, text, code)))
+
+
+def measure(font, text):
+    data = invoke(font, text, 0, "measure")
+    count, advance, layout = struct.unpack_from(">III", data)
+    if not 0 < count <= 256 or len(data) != 12 + 8 * count:
+        raise ValueError("Invalid native measurement")
+    return advance, layout, list(struct.iter_unpack(">ii", data[12:]))
 
 
 def corpus():
@@ -118,6 +130,15 @@ def check():
         observed = native(font, word.encode())
         if observed != expected or (word in EXPECTED and observed != EXPECTED[word]):
             raise ValueError((word, observed, expected, EXPECTED.get(word)))
+        pen = 0
+        origins = []
+        for _, _, x, y, advance, _ in expected:
+            origins.append((pen + x, y))
+            pen += advance
+        if measure(font, word.encode()) != (pen, (pen + 7) // 8, origins):
+            raise ValueError(f"Run placement drift for {word!a}")
+    invoke(font, b"a", 64, "unknown")
+    invoke(font, b"a", 64, "measure", "extra")
     errors = {
         64: [b"", b"\x80", b"\xe3\x80", b"\xc0\x81", b"\xed\xa0\x80"],
         65: [b"\x00", b"A\nB", "سلام".encode(), "👩".encode(), "漢".encode()],
@@ -126,9 +147,12 @@ def check():
     for code, cases in errors.items():
         for text in cases:
             native(font, text, code)
+            invoke(font, text, code, "measure")
     native(font[:-1] + bytes([font[-1] ^ 1]), b"office", 66)
     native(font[:-1], b"", 64)
-    rejected = sum(map(len, errors.values())) + 2
+    invoke(font[:-1] + bytes([font[-1] ^ 1]), b"office", 66, "measure")
+    invoke(font[:-1], b"", 64, "measure")
+    rejected = 2 * (sum(map(len, errors.values())) + 2) + 2
     print(f"Native HarfBuzz 10.2.0, {len(words)} matching runs, {rejected} expected rejections, "
           "0 failed, 0 unrun")
 

@@ -1,3 +1,5 @@
+use source/subsystems/layout/shaped.omg;
+use {system}/arguments/arguments.omg;
 use source/subsystems/text/glyphs.omg;
 use source/subsystems/text/harfbuzz.omg;
 use {omega}/language/core/authority/process_authority.omg as process;
@@ -103,9 +105,82 @@ machine record(
     result
 }
 
-machine entry_start()
+machine positions(
+    origins: @[|shaped|::Origin],
+    bytes: @mutable [u8],
+    i: u64,
+    used: u64
+) -> i32
+    requires i <= origins.length, used <= bytes.length
+    terminates by origins.length - i
+    reaches |process|::StandardOutput
+{
+    let result: i32 = match {
+        i == origins.length -> write(@bytes[..used]),
+        bytes.length - used < 8 -> 70,
+        _ -> {
+            word(bytes, used, bits(origins[i].x));
+            word(bytes, used + 4, bits(origins[i].y));
+            positions(origins, bytes, i + 1, used + 8)
+        }
+    };
+    result
+}
+
+machine measure(
+    glyphs: @[|glyphs|::Glyph],
+    bytes: @mutable [u8]
+) -> i32
+    requires glyphs.length <= 256, bytes.length >= 12
+    reaches |process|::StandardOutput
+{
+    mutable origins: [|shaped|::Origin; 256];
+    let result: i32 = match |shaped|::measure(glyphs, @mutable origins[..]) {
+        |shaped|::Measurement::Invalid -> 70,
+        |shaped|::Measurement::Ready { advance, layout } -> {
+            word(bytes, 0, glyphs.length as u32);
+            word(bytes, 4, advance);
+            word(bytes, 8, layout);
+            positions(@origins[..glyphs.length], bytes, 0, 12)
+        }
+    };
+    result
+}
+
+data Mode [copy] {
+    case Invalid;
+    case Glyphs;
+    case Measure;
+}
+
+machine mode(
+) -> Mode
+    reaches |process|::ProcessArguments
+{
+    mutable arg: [u8; 8];
+    let selected: Mode = match |arguments|::ProcessArgumentReader::read_argument(1, @mutable arg[..]) {
+        |arguments|::ArgumentRead::End -> Mode::Glyphs,
+        |arguments|::ArgumentRead::Ok { length } -> {
+            match length == 7 && @arg[..7] == "measure" {
+                false -> Mode::Invalid,
+                true -> {
+                    match |arguments|::ProcessArgumentReader::read_argument(2, @mutable arg[..]) {
+                        |arguments|::ArgumentRead::End -> Mode::Measure,
+                        _ -> Mode::Invalid
+                    }
+                }
+            }
+        },
+        _ -> Mode::Invalid
+    };
+    selected
+}
+
+machine run(
+    selected: Mode
+) -> i32
     blocks?
-    reaches |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |harfbuzz|::Shaping
+    reaches |process|::StandardInput + |process|::StandardOutput + |harfbuzz|::Shaping
 {
     mutable font: [u8; 759720];
     mutable text: [u8; 257];
@@ -123,11 +198,24 @@ machine entry_start()
                 |harfbuzz|::Result::Capacity -> 67,
                 |harfbuzz|::Result::Unavailable -> 70,
                 |harfbuzz|::Result::Ready { count } ->
-                    match count > 0 && count <= 256 {
-                        false -> 70,
-                        true -> record(@output[..count], @mutable bytes[..], 0, 0)
+                    match {
+                        count == 0 || count > 256 -> 70,
+                        selected in Mode::Measure -> measure(@output[..count], @mutable bytes[..]),
+                        _ -> record(@output[..count], @mutable bytes[..], 0, 0)
                     }
             }
     };
-    |process_exit|::ProcessExit::exit_process(status);
+    status
+}
+
+machine entry_start()
+    blocks?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |harfbuzz|::Shaping
+{
+    let selected: Mode = mode();
+    let code: i32 = match selected in Mode::Invalid {
+        true -> 64,
+        false -> blocks? run(selected)
+    };
+    |process_exit|::ProcessExit::exit_process(code);
 }
