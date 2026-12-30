@@ -73,20 +73,32 @@ machine metadata(
     last < attrs.length && (rel == "author" || rel == "help" || rel == "match" || rel == "mismatch")
 }
 
+machine matches(
+    selected: |declarations|::Face,
+    fixture: |declarations|::Face
+) -> bool8
+    reaches none
+{
+    transition selected {
+        |declarations|::Face::Ahem -> fixture in |declarations|::Face::Ahem,
+        |declarations|::Face::DejaVuSans -> fixture in |declarations|::Face::DejaVuSans,
+        |declarations|::Face::Default -> false
+    }
+}
+
 machine prepare(
     node: |tree|::Node,
     bytes: @[u8],
     style: |computed|::Row,
     parent: Box,
-    fixture: bool8,
+    fixture: |declarations|::Face,
     box: @mutable Box
 ) -> bool8
     reaches none
 {
     let ok: bool8 = match {
         node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> false,
-        node.kind in |tree|::Kind::Text ->
-            !parent.visible || (fixture && (style.style.face in |declarations|::Face::Ahem)) || whitespace(@bytes[node.start..node.stop], 0),
+        node.kind in |tree|::Kind::Text -> !parent.visible || matches(style.style.face, fixture) || whitespace(@bytes[node.start..node.stop], 0),
         !(node.kind in |tree|::Kind::Element) -> true,
         !(node.space in |tree|::Space::Html) || node.name_end == node.stop -> false,
         _ -> {
@@ -97,8 +109,7 @@ machine prepare(
                 name == "link" -> (style.loaded_sheet || metadata(attrs)) && !(style.style.display in |declarations|::Display::Block),
                 name == "head" || name == "meta" || name == "title" || name == "style" -> !(style.style.display in |declarations|::Display::Block),
                 !parent.visible -> true,
-                style.rejected || (style.style.face in |declarations|::Face::DejaVuSans) || (!fixture && (style.style.face in |declarations|::Face::Ahem)) ->
-                    false,
+                style.rejected || (!(style.style.face in |declarations|::Face::Default) && !matches(style.style.face, fixture)) -> false,
                 style.style.display in |declarations|::Display::None -> {
                     box.suppressed_canvas = body || name == "html";
                     true
@@ -135,7 +146,7 @@ machine widths(
     boxes: @mutable [Box],
     id: u64,
     previous: u64,
-    fixture: bool8,
+    fixture: |declarations|::Face,
     remaining: u64
 ) -> u64
     requires nodes.length == styles.length, nodes.length == boxes.length
@@ -352,6 +363,47 @@ machine html_doctype(
     found
 }
 
+// A separate text pass may now use available widths and initialize
+// intrinsic heights before the reverse pass. Supply a zeroed table.
+// A zero result means failure. Otherwise retain the last visited ID.
+public machine begin(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    viewport_width: u64,
+    fixture: |declarations|::Face
+) -> u64
+    reaches none
+{
+    let last: u64 = match {
+        nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length -> 0,
+        !styles[0].visited || viewport_width > LIMIT -> 0,
+        !html_doctype(nodes, bytes, nodes[0].first, nodes.length) -> 0,
+        _ -> {
+            boxes[0].visible = true;
+            boxes[0].width = viewport_width;
+            widths(nodes, bytes, styles, boxes, styles[0].next, 0, fixture, nodes.length - 1)
+        }
+    };
+    last
+}
+
+public machine finish(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    last: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length || last == 0 -> false,
+        _ -> heights(nodes, styles, boxes, last, nodes.length - 1) && offsets(nodes, styles, boxes, styles[0].next, nodes.length - 1)
+    };
+    ok
+}
+
 // Use a fresh zeroed output table with a slot for every DOM node.
 // A nonempty glyph buffer explicitly enables the controlled Ahem face.
 public machine layout(
@@ -364,23 +416,15 @@ public machine layout(
 ) -> bool8
     reaches none
 {
+    let fixture: |declarations|::Face = match glyphs.length > 0 {
+        true -> |declarations|::Face::Ahem,
+        false -> |declarations|::Face::Default
+    };
+    let last: u64 = begin(nodes, bytes, styles, boxes, viewport_width, fixture);
     let ok: bool8 = match {
-        nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length -> false,
-        !styles[0].visited || viewport_width > LIMIT -> false,
-        !html_doctype(nodes, bytes, nodes[0].first, nodes.length) -> false,
-        _ -> {
-            boxes[0].visible = true;
-            boxes[0].width = viewport_width;
-            let first: u64 = styles[0].next;
-            let last: u64 = widths(nodes, bytes, styles, boxes, first, 0, glyphs.length > 0, nodes.length - 1);
-            last != 0 && (glyphs.length == 0 || runs(nodes, bytes, styles, boxes, glyphs, 0, first, nodes.length - 1)) && heights(
-                nodes,
-                styles,
-                boxes,
-                last,
-                nodes.length - 1
-            ) && offsets(nodes, styles, boxes, first, nodes.length - 1)
-        }
+        last == 0 || nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length -> false,
+        glyphs.length != 0 && !runs(nodes, bytes, styles, boxes, glyphs, 0, styles[0].next, nodes.length - 1) -> false,
+        _ -> finish(nodes, styles, boxes, last)
     };
     ok
 }
