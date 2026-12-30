@@ -76,9 +76,10 @@ await withOrigin(grant, async browser => {
     return;
   }
   if (grant.stylesheets) {
-    const page = await browser.openURL(origin + '/layout');
+    const page = await browser.openURL(origin + (mode === 'styled' ? '/sheet-start' : '/layout'));
     const before = await page.navigation();
     assert.equal(before.stylesheets, 2);
+    assert.equal(before.redirects, mode === 'styled' ? 1 : 0);
     const inline = await browser.open('<!doctype html><style>body{background-color:navy}div{height:40px;background-color:gold}</style>' +
       '<style>div{background-color:lime}</style><style>div{height:20px;background-color:blue}</style><body><div></div>');
     const expected = await inline.screenshot();
@@ -90,6 +91,10 @@ await withOrigin(grant, async browser => {
       assert.equal(await page.navigation(), before);
     }
     assert.deepEqual(await page.screenshot(), expected);
+    if (mode === 'styled') {
+      await page.navigateURL(origin + '/bare');
+      assert.equal((await page.navigation()).stylesheets, 0);
+    }
     await page.replaceContent('<!doctype html><body><div></div>');
     assert.notDeepEqual(await page.screenshot(), expected);
     await page.close();
