@@ -1,3 +1,5 @@
+use subsystems/html/parser/templates.omg;
+use subsystems/html/parser/insertion.omg;
 use subsystems/html/parser/compatibility.omg;
 use subsystems/html/parser/fragment.omg;
 use subsystems/html/parser/adoption.omg;
@@ -147,7 +149,7 @@ machine enter_body(
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    let ok: bool8 = finish(state, store);
+    let ok: bool8 = store.templates.length != 0 || finish(state, store);
     state.phase = Phase::InBody;
     ok
 }
@@ -191,6 +193,14 @@ public machine characters(
 
 // Handle whitespace at insertion-mode boundaries before forwarding the
 // remaining run. References may emit more than one character in a step.
+machine current_target(
+    store: @|storage|::Storage
+) -> u64
+    reaches none
+{
+    |insertion|::target (@store.tree, |open|::current(@store.stack))
+}
+
 machine leading(
     state: @mutable State,
     store: @mutable |storage|::Storage,
@@ -210,10 +220,10 @@ machine leading(
             match {
                 skip -> leading(state, store, payload, cursor + 1),
                 state.in_text || |foreign_content|::text(store, state.context.initial) ->
-                    |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
-                (state.context.table_mode in |tables|::Initial::Columns) -> {
+                    |tree|::characters(@mutable store.tree, current_target(store), @payload[cursor..]),
+                (state.context.mode in |insertion|::Mode::Columns) -> {
                     match {
-                        |ascii|::space(byte) && !|tree|::characters(@mutable store.tree, state.html, @payload[cursor..cursor + 1]) -> false,
+                        |ascii|::space(byte) && !|tree|::characters(@mutable store.tree, current_target(store), @payload[cursor..cursor + 1]) -> false,
                         _ -> leading(state, store, payload, cursor + 1)
                     }
                 },
@@ -222,7 +232,7 @@ machine leading(
                 (state.phase in Phase::InBody) && |tree|::named(@store.tree, |open|::current(@store.stack), "colgroup") -> {
                     match {
                         |ascii|::space(byte) -> {
-                            match |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..cursor + 1]) {
+                            match |tree|::characters(@mutable store.tree, current_target(store), @payload[cursor..cursor + 1]) {
                                 true -> leading(state, store, payload, cursor + 1),
                                 false -> false
                             }
@@ -232,18 +242,18 @@ machine leading(
                     }
                 },
                 (state.phase in Phase::InBody) && !|reconstruct|::resume(store) -> false,
-                (state.phase in Phase::InBody) -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
+                (state.phase in Phase::InBody) -> |tree|::characters(@mutable store.tree, current_target(store), @payload[cursor..]),
                 |ascii|::space(byte) -> {
                     match {
                         (state.phase in Phase::Initial) || (state.phase in Phase::BeforeHtml) || (state.phase in Phase::BeforeHead) ->
                             leading(state, store, payload, cursor + 1),
-                        !|tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..cursor + 1]) -> false,
+                        !|tree|::characters(@mutable store.tree, current_target(store), @payload[cursor..cursor + 1]) -> false,
                         _ -> leading(state, store, payload, cursor + 1)
                     }
                 },
                 frames(state.phase) -> leading(state, store, payload, cursor + 1),
                 !enter_body(state, store) || !|reconstruct|::resume(store) -> false,
-                _ -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..])
+                _ -> |tree|::characters(@mutable store.tree, current_target(store), @payload[cursor..])
             }
         }
     };
@@ -292,7 +302,7 @@ public machine miscellaneous(
         Phase::AfterBody -> state.html,
         Phase::AfterHtml -> 0,
         Phase::AfterFramesetHtml -> 0,
-        _ -> |open|::current(@store.stack)
+        _ -> current_target(store)
     };
     let ok: bool8 = match {
         !flush_table_text(store) -> false,
@@ -357,7 +367,26 @@ machine close_tag(
             };
             true
         },
-        !|fragment|::omit_wrappers(@state.context) && state.body == 0 && !early -> true,
+        name == "template" && store.templates.length == 0 -> true,
+        name == "template" -> {
+            let closed: bool8 = |templates|::close(store, @mutable state.context);
+            state.phase = match {
+                store.templates.length != 0 || state.body != 0 || |fragment|::omit_wrappers(@state.context) -> Phase::InBody,
+                |open|::current(@store.stack) == state.head -> Phase::InHead,
+                _ -> Phase::AfterHead
+            };
+            // The next implied body resets frameset eligibility. Do it
+            // before processing the token that triggers body insertion.
+            match (state.phase in Phase::InHead) || (state.phase in Phase::AfterHead) {
+                true -> {
+                    state.frameset_blocked = false;
+                },
+                false -> {}
+            };
+            closed
+        },
+        state.context.mode in |insertion|::Mode::Template -> true,
+        store.templates.length == 0 && !|fragment|::omit_wrappers(@state.context) && state.body == 0 && !early -> true,
         !ensure_head(state, store) -> false,
         name == "head" -> {
             match state.phase in Phase::InHead {
@@ -370,6 +399,10 @@ machine close_tag(
             true
         },
         !enter_body(state, store) -> false,
+        name == "form" && |templates|::parsing_contents(store, @state.context) -> {
+            let position: u64 = |elements|::find(store, |open|::depth(@store.stack), name);
+            position == 0 || |open|::keep(@mutable store.stack, position - 1)
+        },
         name == "form" -> close_form(state, store),
         |tables|::structural(name) -> |tables|::close(store, name),
         (name == "body" || name == "html") && |elements|::find(store, |open|::depth(@store.stack), "body") == 0 -> true,
@@ -508,17 +541,24 @@ machine start_form(
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    let table: bool8 = |tables|::in_table(store, state.context.table_mode);
+    let table: bool8 = |tables|::in_table(store, state.context.mode);
+    let contents: bool8 = |templates|::parsing_contents(store, @state.context);
     let ok: bool8 = match {
-        state.form != 0 -> true,
+        !contents && state.form != 0 -> true,
         !table && !prepare_body(state, store, "form") -> false,
         _ -> {
-            let parent: u64 = |open|::current(@store.stack);
-            state.form = |tree|::append(@mutable store.tree, parent, |tree|::Kind::Element, fields, 4);
+            let parent: u64 = current_target(store);
+            let form: u64 = |tree|::append(@mutable store.tree, parent, |tree|::Kind::Element, fields, 4);
+            match !contents {
+                true -> {
+                    state.form = form;
+                },
+                false -> {}
+            };
             match {
-                state.form == 0 -> false,
+                form == 0 -> false,
                 table -> true,
-                _ -> |open|::push(@mutable store.stack, state.form)
+                _ -> |open|::push(@mutable store.stack, form)
             }
         }
     };
@@ -570,11 +610,17 @@ machine html_tag(
         },
         false -> {}
     };
+    match !closing && (state.context.mode in |insertion|::Mode::Template) {
+        true -> {
+            state.context.mode = |templates|::select_mode(state.context.mode, name);
+        },
+        false -> {}
+    };
     // An explicit body and selected body tokens rule out replacement.
     // A stray </br> has the same effect as a start tag.
     state.frameset_blocked = state.frameset_blocked || (closing && name == "br") || (!closing && |elements|::blocks_frameset(name, @fields[name_length + 1..]));
     let ok: bool8 = match {
-        (state.context.table_mode in |tables|::Initial::Columns) && (closing || name != "col") -> true,
+        (state.context.mode in |insertion|::Mode::Columns) && name != "template" && (closing || name != "col") -> true,
         name != "col" && name != "colgroup" && name != "template" && (closing || name != "html") && |tree|::named(@store.tree, |open|::current(@store.stack), "colgroup") && !|tables|::close(store, "colgroup") ->
             false,
         closing -> close_tag(state, store, name),
@@ -586,6 +632,15 @@ machine html_tag(
         frames(state.phase) -> true,
         name == "head" -> |fragment|::omit_wrappers(@state.context) || state.head != 0 || head(state, store, fields),
         !ensure_head(state, store) -> false,
+        name == "template" -> {
+            let parent: u64 = match store.templates.length == 0 && state.body == 0 && state.head != 0 {
+                true -> state.head,
+                false -> |open|::current(@store.stack)
+            };
+            state.phase = Phase::InBody;
+            |templates|::start(store, @mutable state.context, parent, fields)
+        },
+        store.templates.length != 0 && name == "body" -> true,
         name == "frameset" && state.frameset_blocked -> true,
         name == "frameset" && state.body != 0 && !|tree|::detach(@mutable store.tree, state.html, state.body) -> false,
         name == "frameset" && !|open|::keep(@mutable store.stack, 1) -> false,
@@ -596,7 +651,7 @@ machine html_tag(
             open_element(state, store, lexer, state.html, fields, name)
         },
         name == "body" -> |fragment|::omit_wrappers(@state.context) || state.body != 0 || body(state, store, fields),
-        !|fragment|::omit_wrappers(@state.context) && state.body == 0 && |elements|::metadata(name) ->
+        store.templates.length == 0 && !|fragment|::omit_wrappers(@state.context) && state.body == 0 && |elements|::metadata(name) ->
             open_element(state, store, lexer, state.head, fields, name),
         !enter_body(state, store) -> false,
         name == "frame" -> true,
@@ -605,15 +660,15 @@ machine html_tag(
         name == "image" -> |reconstruct|::resume(store) && image(store, @fields[name_length + 1..]),
         // A detached select is never on the open stack. Its input and
         // nested select tokens cannot pop a real select ancestor.
-        (state.context.kind in |fragment|::Context::Select) && (name == "input" || name == "select") -> true,
+        store.templates.length == 0 && (state.context.kind in |fragment|::Context::Select) && (name == "input" || name == "select") -> true,
         name == "select" && |elements|::find(store, |open|::depth(@store.stack), "select") != 0 -> {
             let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), "select");
             |open|::keep(@mutable store.stack, depth)
         },
         // A table ignored in table mode cannot close a paragraph.
-        !(store.tree.mode in |tree|::Mode::Quirks) && name == "table" && !|tables|::in_table(store, state.context.table_mode) && !prepare_body(state, store, name) ->
+        !(store.tree.mode in |tree|::Mode::Quirks) && name == "table" && !|tables|::in_table(store, state.context.mode) && !prepare_body(state, store, name) ->
             false,
-        |tables|::structural(name) -> |tables|::open(store, state.context.table_mode, fields, name),
+        |tables|::structural(name) -> |tables|::open(store, state.context.mode, fields, name),
         !prepare_body(state, store, name) -> false,
         !|reconstruct|::before_start(store, name) -> false,
         name == "svg" -> |foreign_content|::insert(store, fields, name_length, |tree|::Space::Svg, empty),

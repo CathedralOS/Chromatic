@@ -536,6 +536,26 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_templates(self):
+        inputs = [
+            '<template><tr><td>A<template><col></template>B</template><p>C',
+            '<table><template><tr>foster<td>x</template><td>y',
+            '<body><b><template><i><object><b>x</template>y',
+            '<template><style>p{color:red}</style><td>x',
+            '<form><template><form><form></template><form>',
+            '<template><svg><template/></svg></template>',
+            {'context': 'template', 'html': '<template><tr></template><td>x'},
+            {'context': 'template', 'html': 'a<!--b--><col>c'},
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
+    def test_template_fragment_form_divergence(self):
+        inputs = [{'context': 'template', 'html': s} for s in ('<form><form>', '<form><div></form>x')]
+        self.assertEqual([tree(s) for s in inputs], ['| <form>\n|   <form>', '| <form>\n|   <div>\n| "x"'])
+        self.assertEqual(list(chromium(inputs)), ['| <form>', '| <form>\n|   <div>\n|     "x"'])
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",

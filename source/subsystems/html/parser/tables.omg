@@ -1,23 +1,15 @@
+use subsystems/html/parser/insertion.omg;
 use subsystems/html/parser/formatting.omg as active;
 use subsystems/dom/tree.omg;
 use subsystems/html/parser/storage.omg;
 use subsystems/html/parser/open_elements.omg as stack;
 use {system}/virtual_memory/virtual_memory.omg;
 
-// WHATWG HTML, reset the insertion mode appropriately. A detached
-// context supplies a mode but is never itself in table scope.
-public data Initial [copy] {
-    case Body;
-    case Table;
-    case Section;
-    case Row;
-    case Columns;
-}
-
 // Structural tags in the HTML table insertion modes. Use the nearest table
 // only. A nested table cannot close a row or cell in its enclosing table.
 // All entries are stack positions. Zero means absent.
 data Context {
+    boundary: u64;
     table: u64;
     caption: u64;
     columns: u64;
@@ -56,6 +48,9 @@ machine record(
         true -> {
             let name: @[u8] = @bytes[item.start..item.name_end];
             match {
+                name == "template" -> {
+                    context.boundary = depth;
+                },
                 name == "table" -> {
                     context.table = depth;
                 },
@@ -151,7 +146,7 @@ machine insert(
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    let parent: u64 = |stack|::current(@doc.stack);
+    let parent: u64 = |insertion|::target (@doc.tree, |stack|::current(@doc.stack));
     let ok: bool8 = match parent == 0 {
         true -> false,
         false -> {
@@ -170,24 +165,28 @@ machine insert(
 // in document order. Retained positions stay valid after truncation.
 machine container(
     context: @Context,
-    initial: Initial,
+    initial: |insertion|::Mode,
     doc: @mutable |storage|::Storage,
     name: @[u8]
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
-    // If no table is open, keep the synthetic root. Supply positions
+    // Keep the nearest template or synthetic root. Supply positions
     // for insertion here only. End-tag scope uses the real stack.
-    let table: u64 = match context.table == 0 {
+    let boundary: u64 = match context.boundary == 0 {
         true -> 1,
+        false -> context.boundary
+    };
+    let table: u64 = match context.table == 0 {
+        true -> boundary,
         false -> context.table
     };
-    let group: u64 = match context.table == 0 && (initial in Initial::Section) {
-        true -> 1,
+    let group: u64 = match context.table == 0 && (initial in |insertion|::Mode::Section) {
+        true -> boundary,
         false -> context.section
     };
-    let row: u64 = match context.table == 0 && (initial in Initial::Row) {
-        true -> 1,
+    let row: u64 = match context.table == 0 && (initial in |insertion|::Mode::Row) {
+        true -> boundary,
         false -> context.row
     };
     let ok: bool8 = match {
@@ -237,7 +236,7 @@ machine blocked(
 
 public machine open(
     doc: @mutable |storage|::Storage,
-    initial: Initial,
+    initial: |insertion|::Mode,
     fields: @[u8],
     name: @[u8]
 ) -> bool8
@@ -246,7 +245,7 @@ public machine open(
     mutable context: Context;
     let depth: u64 = |stack|::depth(@doc.stack);
     let found: bool8 = locate(@mutable context, doc, depth);
-    let detached: bool8 = !found && !(initial in Initial::Body);
+    let detached: bool8 = !found && !(initial in |insertion|::Mode::Body);
     match name != "table" && (context.cell != 0 || context.caption != 0) {
         true -> {
             |active|::clear_marker(@mutable doc.active);
@@ -254,10 +253,10 @@ public machine open(
         false -> {}
     };
     let ok: bool8 = match {
-        detached && (initial in Initial::Columns) -> name != "col" || insert(doc, fields, name.length, true),
+        detached && (initial in |insertion|::Mode::Columns) -> name != "col" || insert(doc, fields, name.length, true),
         detached && name == "table" && context.cell == 0 && context.caption == 0 -> true,
-        detached && name != "table" && name != "td" && name != "th" && (initial in Initial::Row) -> blocked(doc, @context),
-        detached && name != "table" && name != "td" && name != "th" && name != "tr" && (initial in Initial::Section) -> blocked(doc, @context),
+        detached && name != "table" && name != "td" && name != "th" && (initial in |insertion|::Mode::Row) -> blocked(doc, @context),
+        detached && name != "table" && name != "td" && name != "th" && name != "tr" && (initial in |insertion|::Mode::Section) -> blocked(doc, @context),
         !found && !detached && name != "table" -> true,
         !container(@context, initial, doc, name) -> false,
         !insert(doc, fields, name.length, name == "col") -> false,
@@ -271,13 +270,13 @@ public machine open(
 // A caption or cell resumes ordinary body handling.
 public machine in_table(
     doc: @|storage|::Storage,
-    initial: Initial
+    initial: |insertion|::Mode
 ) -> bool8
     reaches none
 {
     mutable context: Context;
     let found: bool8 = locate(@mutable context, doc, |stack|::depth(@doc.stack));
-    (found || !(initial in Initial::Body)) && context.cell == 0 && context.caption == 0
+    (found || !(initial in |insertion|::Mode::Body)) && context.cell == 0 && context.caption == 0
 }
 
 // Pending table text applies only to these current elements. Once a
@@ -314,19 +313,6 @@ machine target(
     result
 }
 
-machine nearest(
-    doc: @|storage|::Storage
-) -> u64
-    reaches none
-{
-    mutable context: Context;
-    let found: bool8 = locate(@mutable context, doc, |stack|::depth(@doc.stack));
-    transition found {
-        true -> |stack|::at(@doc.stack, context.table),
-        false -> 0
-    }
-}
-
 // WHATWG HTML, appropriate place for inserting a node. Without a real
 // table in a fragment, fostered content belongs at the end of the
 // synthetic root. With a table it belongs immediately before that node.
@@ -343,12 +329,22 @@ public machine place(
     reaches none
 {
     let result: Placement = match foster && target (doc, parent) {
-        false -> Placement { parent: parent, before: 0 },
+        false -> Placement { parent: |insertion|::target (@doc.tree, parent), before: 0 },
         true -> {
-            let table: u64 = nearest(doc);
-            match table == 0 {
-                true -> Placement { parent: |stack|::at(@doc.stack, 1), before: 0 },
-                false -> Placement { parent: |tree|::parent(@doc.tree, table), before: table }
+            mutable context: Context;
+            match locate(@mutable context, doc, |stack|::depth(@doc.stack)) {
+                false -> {
+                    let depth: u64 = match context.boundary == 0 {
+                        true -> 1,
+                        false -> context.boundary
+                    };
+                    let host: u64 = |stack|::at(@doc.stack, depth);
+                    Placement { parent: |insertion|::target (@doc.tree, host), before: 0 }
+                },
+                true -> {
+                    let table: u64 = |stack|::at(@doc.stack, context.table);
+                    Placement { parent: |tree|::parent(@doc.tree, table), before: table }
+                }
             }
         }
     };

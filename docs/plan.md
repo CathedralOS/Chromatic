@@ -26,8 +26,7 @@ The [tree runner](../tests/trees.py) compares native and pinned Chromium results
 separately against WPT. Review each changed mismatch before updating the inventory.
 
 The parser now uses a form element pointer and removes an open form without
-closing unrelated descendants. Form ownership of controls and template parsing
-are separate tasks.
+closing unrelated descendants. Form ownership of controls remains open.
 
 Table foster parenting uses a pending text buffer and insertion before an
 existing sibling. The DOM has bidirectional sibling links.
@@ -52,8 +51,8 @@ only the synthetic root is on the stack.
 
 ### NUL handling
 
-Native passes all 613 selected WPT cases with scripts disabled. Pinned
-Chromium passes 607. Five failures are in `plain-text-unsafe.dat`.
+Native passes all 740 selected WPT cases with scripts disabled. Pinned
+Chromium passes 732. Five failures are in `plain-text-unsafe.dat`.
 The [runner](../tests/trees.py) checks both the indices and the digest of
 the failing trees. The [Blink tests](../tests/blink.py) also check minimized
 CDATA and RCDATA examples.
@@ -79,14 +78,35 @@ The [regression test](../tests/blink.py) also checks the token under a
 div inside the same context. In a full document the input rule can pop
 an open select and insert the input outside it.
 
+### Template contents
+
+[Native template parsing](html.md#template-contents) passes all 127 cases
+in `template.dat`, including four detached fragments. Pinned Chromium
+passes 125. The HTML [definition of parsing template contents](https://html.spec.whatwg.org/multipage/parsing.html#parsing-template-contents)
+includes a detached template context. Under the [in body rules](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody)
+form start tags in that context leave the document form pointer alone.
+A form end tag pops through the scoped form.
+
+| WPT case | Minimized fragment | Native and WPT | Pinned Chromium and parse5 8.0.0 |
+| --- | --- | --- | --- |
+| 120 | `<form><form>` | Nested forms | One form |
+| 124 | `<form><div></form>x` | Text follows the form | Text stays in the div |
+
+The [Blink regressions](../tests/blink.py) check each output separately.
+The independent check used parse5 8.0.0 with
+`defaultTreeAdapter.createElement('template', html.NS.HTML, [])` as the
+first argument to `parseFragment`, the fragment as the second and
+`{scriptingEnabled: false}` as the third. This is an optional diagnostic.
+
 ### Next work
 
 The parser now selects [document mode](html.md#document-compatibility-mode)
 once for style and layout. The DOM resolves [foreign attributes](html.md#foreign-attributes)
 on demand for parsed elements. The next independent steps are
 
-1. Complete template handling, including template-specific foster insertion
-   and separate, inert document fragments for template contents.
+1. Verify inert template contents across stylesheet collection, semantic
+   snapshots and user input. Keep template owners and cloning explicit
+   when introducing multiple documents.
 2. Add quirks-specific selector matching before extending the renderer to
    legacy documents.
 3. Preserve explicit namespace, prefix and local name on future DOM

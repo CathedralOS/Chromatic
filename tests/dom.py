@@ -43,6 +43,52 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(tree(source, psi=psi), expected)
 
+    def test_template_modes(self):
+        source = '<template><tr><td>A<template><col></template>B</template><p>C'
+        expected = '''| <html>
+|   <head>
+|     <template>
+|       content
+|         <tr>
+|           <td>
+|             "A"
+|             <template>
+|               content
+|                 <col>
+|             "B"
+|   <body>
+|     <p>
+|       "C"'''
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
+    def test_template_foster_boundary(self):
+        self.assertEqual(tree('<table><template><tr>foster<td>x</template><td>y'), SHELL + '''
+|     <table>
+|       <template>
+|         content
+|           <tr>
+|             <td>
+|               "x"
+|           "foster"
+|       <tbody>
+|         <tr>
+|           <td>
+|             "y"''')
+
+    def test_template_formatting_boundary(self):
+        self.assertEqual(tree('<body><b><template><i><object><b>x</template>y'), SHELL + '''
+|     <b>
+|       <template>
+|         content
+|           <i>
+|             <object>
+|               <b>
+|                 "x"
+|       <i>
+|         "y"''')
+
     def test_table_insertion(self):
         source = "<table id=x><th>A<td>B<tr><td>C</table>after"
         expected = SHELL + """
