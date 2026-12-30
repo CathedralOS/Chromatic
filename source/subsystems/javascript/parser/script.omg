@@ -1,6 +1,6 @@
 use subsystems/javascript/tokens.omg as lex;
 use subsystems/javascript/identifiers.omg as names;
-use subsystems/javascript/words.omg;
+use subsystems/javascript/parser/grammar.omg;
 use subsystems/javascript/trivia.omg;
 use subsystems/javascript/punctuation.omg as punct;
 use subsystems/javascript/directives.omg;
@@ -19,138 +19,22 @@ public data Result [copy] {
     strict: bool8;
 }
 
-data Phase [copy] {
-    case Statement;
-    case Binding;
-    case Bound;
-    case Initializer;
-    case Reference;
-    case Arguments;
-    case End;
-    case StringStatement(start: u64);
-}
-
-data Action [copy] {
-    case Advance(phase: Phase);
-    case Invalid;
-    case Unsupported;
-}
-
-machine context(
-    strict: bool8
-) -> |words|::Context
-    reaches none
-{
-    |words|::Context {
-        strict: strict,
-        module_code: false,
-        yield_parameter: false,
-        await_parameter: false
-    }
-}
-
-machine binding(
-    kind: |lex|::Kind,
-    raw: @[u8],
-    strict: bool8
-) -> Action
-    reaches none
-{
-    let action: Action = match kind {
-        |lex|::Kind::Identifier { escaped } -> {
-            let word: |words|::Class = |words|::classify(raw, escaped);
-            match |words|::binding_identifier(word, context(strict)) {
-                true -> Action::Advance { phase: Phase::Bound },
-                false -> Action::Invalid
-            }
-        },
-        |lex|::Kind::Punctuation ->
-            match raw == "[" || raw == "{" {
-                true -> Action::Unsupported,
-                false -> Action::Invalid
-            },
-        _ -> Action::Invalid
-    };
-    action
-}
-
-machine primary(
-    kind: |lex|::Kind,
-    raw: @[u8],
-    start: u64,
-    statement: bool8,
-    strict: bool8
-) -> Action
-    reaches none
-{
-    let complete: Action = Action::Advance { phase: Phase::End };
-    let action: Action = match kind {
-        |lex|::Kind::Identifier { escaped } -> {
-            let word: |words|::Class = |words|::classify(raw, escaped);
-            let reference: bool8 = |words|::identifier_reference(word, context(strict));
-            match {
-                statement && raw == "var" -> Action::Advance { phase: Phase::Binding },
-                raw == "true" || raw == "false" || raw == "null" -> complete,
-                reference -> Action::Advance { phase: Phase::Reference },
-                _ -> Action::Unsupported
-            }
-        },
-        |lex|::Kind::Numeric { form as _, bigint as _ } -> complete,
-        |lex|::Kind::Quoted { escaped as _, legacy as _ } ->
-            match statement {
-                true -> Action::Advance { phase: Phase::StringStatement { start: start } },
-                false -> complete
-            },
-        _ -> Action::Unsupported
-    };
-    action
-}
-
-// A line boundary may have already terminated the previous statement.
-// Commit a string directive only after deciding its terminator.
-machine step(
-    phase: Phase,
-    token: |lex|::Token,
-    raw: @[u8],
-    strict: bool8
-) -> Action
-    reaches none
-{
-    let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";";
-    let action: Action = match {
-        phase in Phase::Binding -> binding(token.kind, raw, strict),
-        phase in Phase::Arguments ->
-            match {
-                raw == ")" -> Action::Advance { phase: Phase::End },
-                terminator -> Action::Invalid,
-                _ -> Action::Unsupported
-            },
-        (phase in Phase::Initializer) && terminator -> Action::Invalid,
-        terminator -> Action::Advance { phase: Phase::Statement },
-        (phase in Phase::Bound) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
-        (phase in Phase::Reference) && raw == "(" -> Action::Advance { phase: Phase::Arguments },
-        (phase in Phase::Statement) || (phase in Phase::Initializer) -> primary(token.kind, raw, token.start, phase in Phase::Statement, strict),
-        _ -> Action::Unsupported
-    };
-    action
-}
-
 machine update(
     input: @[u8],
     end: u64,
-    phase: Phase,
-    next: Phase,
+    phase: |grammar|::Phase,
+    next: |grammar|::Phase,
     scope: |directives|::Prologue
 ) -> |directives|::Prologue
     requires end <= input.length
     reaches none
 {
-    let result: |directives|::Prologue = match next in Phase::StringStatement {
+    let result: |directives|::Prologue = match next in |grammar|::Phase::StringStatement {
         true -> scope,
         false ->
             match phase {
-                Phase::StringStatement { start } ->
-                    match start <= end {
+                |grammar|::Phase::StringStatement { start } ->
+                    match (next in |grammar|::Phase::Statement) && start <= end {
                         true -> |directives|::expression(scope, input, start, end),
                         false -> |directives|::finish(scope)
                     },
@@ -160,48 +44,30 @@ machine update(
     result
 }
 
-// These tokens cannot continue a literal, call or completed binding.
-// Defer operators, calls, computed members and tagged templates.
-// A bare reference can still be a contextual declaration introducer.
-machine separates(
-    phase: Phase,
-    token: |lex|::Token,
-    raw: @[u8]
-) -> bool8
-    reaches none
-{
-    transition {
-        !token.line -> false,
-        !((phase in Phase::StringStatement) || (phase in Phase::End) || (phase in Phase::Bound)) -> false,
-        (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) -> true,
-        token.kind in |lex|::Kind::Identifier -> raw != "in" && raw != "instanceof",
-        _ -> false
-    }
-}
-
 machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     input: @[u8],
     i: u64,
-    previous: Phase,
+    previous: |grammar|::Phase,
+    depth: u64,
     before: |directives|::Prologue
 ) -> Result
-    requires i <= input.length
+    requires depth <= i, i <= input.length
     ensures result.next <= input.length
     terminates by input.length - i
     reaches none
 {
-    let goal: |punct|::Goal = match (previous in Phase::Statement) || (previous in Phase::Initializer) {
+    let goal: |punct|::Goal = match (previous in |grammar|::Phase::Statement) || (previous in |grammar|::Phase::Initializer) || (previous in |grammar|::Phase::Arguments) {
         true -> |punct|::Goal::RegExp,
         false -> |punct|::Goal::Div
     };
     let look: |lex|::Token = |lex|::scan_with::<Read, Check>(input, i, |trivia|::Goal::Script, goal, before.strict);
-    let insert: bool8 = separates(previous, look, @input[look.start..look.next]);
-    let phase: Phase = match insert {
-        true -> Phase::Statement,
+    let insert: bool8 = depth == 0 && |grammar|::separates(previous, look, @input[look.start..look.next]);
+    let phase: |grammar|::Phase = match insert {
+        true -> |grammar|::Phase::Statement,
         false -> previous
     };
     let scope: |directives|::Prologue = match insert {
-        true -> update(input, i, previous, Phase::Statement, before),
+        true -> update(input, i, previous, |grammar|::Phase::Statement, before),
         false -> before
     };
     // The first token after a strict directive may itself contain
@@ -209,6 +75,12 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     let token: |lex|::Token = match scope.strict != before.strict {
         true -> |lex|::scan_with::<Read,
         Check>(input, i, |trivia|::Goal::Script, |punct|::Goal::RegExp, scope.strict), false -> look
+    };
+    let raw: @[u8] = @input[token.start..token.next];
+    let level: u64 = match {
+        raw == "(" && depth < input.length -> depth + 1,
+        raw == ")" && depth > 0 -> depth - 1,
+        _ -> depth
     };
     let unsupported: Result = Result {
         status: Status::Unsupported,
@@ -232,14 +104,14 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
             },
         token.kind in |lex|::Kind::Unsupported -> unsupported,
         _ ->
-            match step(phase, token, @input[token.start..token.next], scope.strict) {
-                Action::Unsupported -> unsupported,
-                Action::Invalid -> Result {
+            match |grammar|::step(phase, token, raw, scope.strict, depth) {
+                |grammar|::Action::Unsupported -> unsupported,
+                |grammar|::Action::Invalid -> Result {
                         status: Status::Invalid,
                         next: token.start,
                         strict: scope.strict
                     },
-                Action::Advance { phase as next } -> {
+                |grammar|::Action::Advance { phase as next } -> {
                     let state: |directives|::Prologue = update(input, i, phase, next, scope);
                     match state.phase {
                         |directives|::Phase::Invalid { offset } ->
@@ -254,9 +126,9 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
                                         next: input.length,
                                         strict: state.strict
                                     },
-                                token.next == i -> unsupported,
+                                token.next == i || level > token.next -> unsupported,
                                 _ -> run::<Read,
-                                Check>(input, token.next, next, state)
+                                Check>(input, token.next, next, level, state)
                             }
                     }
                 }
@@ -271,7 +143,7 @@ public machine parse_with<const Read: |lex|::NameReader, const Check: |names|::L
     ensures result.next <= input.length
     reaches none
 {
-    run::<Read, Check>(input, 0, Phase::Statement, |directives|::begin(false))
+    run::<Read, Check>(input, 0, |grammar|::Phase::Statement, 0, |directives|::begin(false))
 }
 
 public machine parse(

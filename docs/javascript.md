@@ -209,11 +209,16 @@ prologue. It has no access to a page, realm or external services.
 
 - A statement may be empty, an expression or a single `var` binding.
 - An expression or initializer may be a number, quoted string, boolean,
-  `null`, identifier reference or zero-argument call to a name.
+  `null` or identifier reference. The [grammar](../source/subsystems/javascript/parser/grammar.omg)
+  also handles repeated dot access and calls on those expressions.
+  Properties accept IdentifierName, including reserved words. Calls
+  can nest and take a trailing comma after the last argument. Defer
+  computed properties, spread arguments and private names.
 - End a statement at a semicolon or EOF. A line break after a literal,
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
-  breaks inside comments count. Defer ambiguous continuations such
+  breaks inside comments count. Never insert inside a call argument
+  list. Defer ambiguous continuations such
   as a computed property or an operator.
 - A standalone quoted expression can enable strict mode only after its
   statement terminator is known. The next token sees the new strictness.
@@ -229,7 +234,15 @@ No result implies that the script was executed.
 
 ## Verification
 
-Run the integration checks with the `syntax` profile.
+Run the Script grammar cases with the `parser` profile.
+
+```sh
+omega build --build-dir build/tests/parser --profile parser tests/omega/build.omg </dev/null
+build/tests/parser/parser_tests </dev/null
+omega run --profile parser tests/omega/build.omg </dev/null
+```
+
+Run scanner integration checks with the `syntax` profile.
 
 ```sh
 omega build --build-dir build/tests/syntax --profile syntax tests/omega/build.omg </dev/null
