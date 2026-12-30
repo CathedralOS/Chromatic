@@ -1,5 +1,6 @@
 use subsystems/javascript/tokens.omg as lex;
 use subsystems/javascript/words.omg;
+use subsystems/javascript/templates.omg;
 
 public data Phase [copy] {
     case Statement;
@@ -16,6 +17,7 @@ public data Phase [copy] {
 public data Action [copy] {
     case Advance(phase: Phase);
     case Invalid;
+    case InvalidAt(offset: u64);
     case Unsupported;
 }
 
@@ -57,6 +59,31 @@ machine binding(
     action
 }
 
+// An invalid escape prevents an untagged template from becoming an
+// expression. Tags receive undefined in the cooked slot instead.
+machine template(
+    kind: |lex|::Kind,
+    tagged: bool8
+) -> Action
+    reaches none
+{
+    let complete: Action = Action::Advance { phase: Phase::End };
+    let action: Action = match kind {
+        |lex|::Kind::Template { form, cooking } ->
+            match {
+                !(form in |templates|::Form::Whole) -> Action::Unsupported,
+                tagged -> complete,
+                _ ->
+                    match cooking {
+                        |templates|::Cooking::Undefined { offset } -> Action::InvalidAt { offset: offset },
+                        |templates|::Cooking::Valid -> complete
+                    }
+            },
+        _ -> Action::Unsupported
+    };
+    action
+}
+
 machine primary(
     kind: |lex|::Kind,
     raw: @[u8],
@@ -78,6 +105,7 @@ machine primary(
                 _ -> Action::Unsupported
             }
         },
+        |lex|::Kind::Template { form as _, cooking as _ } -> template(kind, false),
         |lex|::Kind::Numeric { form as _, bigint as _ } -> complete,
         |lex|::Kind::Quoted { escaped as _, legacy as _ } ->
             match statement {
@@ -121,6 +149,7 @@ public machine step(
         (phase in Phase::Initializer) && terminator -> Action::Invalid,
         terminator -> Action::Advance { phase: Phase::Statement },
         (phase in Phase::Bound) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
+        complete && (token.kind in |lex|::Kind::Template) -> template(token.kind, true),
         complete && raw == "." -> Action::Advance { phase: Phase::Property },
         complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
         complete && depth > 0 && raw == "," -> Action::Advance { phase: Phase::Arguments },
@@ -132,7 +161,7 @@ public machine step(
 }
 
 // These tokens cannot continue a literal, call or completed binding.
-// Defer operators, calls, computed members and tagged templates.
+// Allow operators, calls, computed members and template tags to continue.
 // A bare reference can still be a contextual declaration introducer.
 public machine separates(
     phase: Phase,
