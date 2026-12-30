@@ -28,10 +28,12 @@ def checks():
     yield "native", "python3 tests/reftests.py -v"
     yield "native", "python3 tests/html5lib.py"
     yield "native", "python3 tests/tags.py --corpus"
+    yield "native", "python3 tests/ahem_font.py"
     for directory, plan, binary in (
         ("stack", "stack_tests", "./build/stack/stack_tests"),
         ("accessibility", "semantics_tests", "build/accessibility/semantics"),
         ("control-row", "control_row_tests", "build/control-row/control_row"),
+        ("lines", "lines_tests", "build/lines/lines_tests"),
         ("opaque", "opaque_tests", "build/opaque/opaque_tests"),
         ("params", "params_tests", "build/params/params_tests"),
         ("ipv6", "ipv6_tests", "build/ipv6/ipv6_tests"),
