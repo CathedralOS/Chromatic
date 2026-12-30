@@ -75,11 +75,14 @@ function stylesheetAsset(origin, http3Source, asset) {
   if (!asset || typeof asset !== 'object') throw new TypeError('Invalid stylesheet asset grant');
   const names = ['url', 'peer', 'integrity'];
   if ('revalidate' in asset) names.push('revalidate');
+  if ('allowLocalSheets' in asset) names.push('allowLocalSheets');
   if (Reflect.ownKeys(asset).length !== names.length || !names.every(name => Object.hasOwn(asset, name))) {
     throw new TypeError('Invalid stylesheet asset grant');
   }
   const revalidate = Object.hasOwn(asset, 'revalidate') ? asset.revalidate : false;
   if (typeof revalidate !== 'boolean') throw new TypeError('Invalid stylesheet revalidation grant');
+  const mixed = Object.hasOwn(asset, 'allowLocalSheets') ? asset.allowLocalSheets : false;
+  if (typeof mixed !== 'boolean') throw new TypeError('Invalid local stylesheet grant');
   const {url, peer, integrity} = asset;
   const target = boundedText(url, 4096) && URL.parse(url);
   if (!target || target.protocol !== 'https:' || target.origin === origin || target.href !== url ||
@@ -91,7 +94,7 @@ function stylesheetAsset(origin, http3Source, asset) {
     throw new TypeError('Invalid stylesheet integrity grant');
   }
   return {
-    mode: revalidate ? 'refresh-asset' : 'asset-styles',
+    mode: mixed ? (revalidate ? 'mixed-refresh' : 'mixed-asset') : (revalidate ? 'refresh-asset' : 'asset-styles'),
     setup: Buffer.concat([startupField(url), startupField(peer), startupField(pin)]),
   };
 }

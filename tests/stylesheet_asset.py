@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 import gzip
 import os
 import socket
@@ -28,7 +28,25 @@ FIELDS = ("Origin", "Cookie", "Authorization", "If-None-Match",
 
 def documents(asset):
     link = f'<link rel=stylesheet crossorigin=anonymous integrity="{PIN}" href="{asset}/status.css">'
+    layout = '<link rel=stylesheet href="/layout.css">'
+    theme = '<link rel=stylesheet href="/theme.css">'
+    combined = layout + link + theme
     variants = {
+        "first": link + layout,
+        "middle": combined,
+        "last": layout + theme + link,
+        "refresh-mixed": combined.replace("status.css", "conditional.css"),
+        "altered-mixed": combined.replace("status.css", "replaced.css"),
+        "one-budget": combined.replace("layout.css", "before.css").replace("status.css", "delayed.css"),
+        "failure-mixed": '<link rel=stylesheet href="/invalid-type">' + link,
+        "duplicated-mixed": combined + link,
+        "wrong-last": layout + link.replace(PIN, "sha256-" + b64encode(bytes(32)).decode()),
+        "wrong-mixed": combined.replace(PIN, "sha256-" + b64encode(bytes(32)).decode()),
+        "ungranted-mixed": combined + '<link rel=stylesheet href="https://elsewhere.invalid/late.css">',
+        "oversize-mixed": combined + layout * 6,
+        "mode-mixed": combined.replace("anonymous", "use-credentials"),
+        "query-mixed": combined.replace("status.css", "status.css?v=2"),
+
         "status": link, "inactive": link.replace("rel=", "disabled rel="),
         "wrong": link.replace(PIN, "sha256-" + b64encode(bytes(32)).decode()),
         "other": link.replace(asset, "https://elsewhere.invalid"),
@@ -43,8 +61,13 @@ def documents(asset):
     }
     for name in ["private", "replaced", "wild", "moved", "absent", *REFRESH]:
         variants[name] = link.replace("status.css", name + ".css")
-    return {"/local.css": CSS} | {"/" + key: ("<!doctype html>" + value + "<body><div></div>").encode()
-                                  for key, value in variants.items()}
+    sheets = {
+        "/local.css": CSS, "/invalid-type": CSS, "/before.css": CSS,
+        "/layout.css": b"div{background-color:red;height:15px}",
+        "/theme.css": b"div{background-color:gold;height:41px}",
+    }
+    return sheets | {"/" + key: ("<!doctype html>" + value + "<body><div></div>").encode()
+                     for key, value in variants.items()}
 
 
 @contextmanager
@@ -84,7 +107,7 @@ def raw_refusals(test, ca, origin, asset, quic):
     ]:
         fields = [address.encode(), peer.encode(), pin]
         startup = b"".join(len(field).to_bytes(4, "big") + field for field in fields)
-        for mode in "asset-styles", "refresh-asset":
+        for mode in "asset-styles", "refresh-asset", "mixed-asset", "mixed-refresh":
             command = [worker, origin, PAGE_PEER, ca, credentials, *route, mode, *extra]
             attempt = subprocess.run(command, cwd=ROOT, input=startup, capture_output=True, timeout=5)
             test.assertEqual((attempt.returncode, attempt.stdout), (64, b""))
@@ -99,7 +122,7 @@ def visit(test, ca, origin, asset, quic):
     test.assertEqual(result.returncode, 0, result.stderr[-1800:])
 
 
-def transcript(origin, asset):
+def transcript(origin, asset, delayed=False):
     def page(path):
         return (origin[8:], PAGE_PEER, "GET", "/" + path, "", "", "", "", "", "")
 
@@ -131,11 +154,24 @@ def transcript(origin, asset):
             expected.append(page(name))
         elif name != "stale":
             expected += [page(name), sheet(name)]
+    layout, theme = page("layout.css"), page("theme.css")
+    expected += [page("middle"), layout, sheet("status"), theme, page("first"), layout,
+                 page("last"), layout, theme, page("last"), layout, theme, sheet("status")]
+    expected.append(page("wrong-last"))
+    expected += [page(name + "-mixed") for name in ("duplicated", "wrong", "ungranted", "oversize", "mode", "query")]
+    expected += [page("failure-mixed"), page("invalid-type"),
+                 page("local"), page("local.css"), page("altered-mixed"), layout, sheet("replaced")]
+    expected += [page("refresh-mixed"), layout, sheet("conditional"), theme,
+                 page("refresh-mixed"), layout, preflight("conditional"), sheet("conditional", TAG), theme]
+    if delayed:
+        expected += [page("one-budget"), page("before.css"), sheet("delayed")]
     return expected
 
 
 def run_tcp(test, ca, key):
     observed = []
+    closed = []
+    observed_close = Event()
 
     class Peer(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -177,10 +213,25 @@ def run_tcp(test, ca, key):
         def do_GET(self):
             self.record()
             if self.server is pages:
+                if self.path == "/before.css":
+                    time.sleep(3.4)
                 body = content.get(self.path, b"")
                 self.send_response(200)
-                self.send_header("Content-Type", "text/css" if self.path == "/local.css" else "text/html")
+                self.send_header("Content-Type", "text/css" if self.path in ("/local.css", "/layout.css", "/theme.css", "/before.css") else "text/html")
                 self.send_header("Cache-Control", "no-store")
+            elif self.path == "/delayed.css":
+                # Without a shared deadline the header timeout alone
+                # would keep this socket open for three seconds.
+                self.connection.settimeout(2.7)
+                self.close_connection = True
+                try:
+                    closed.append(self.connection.recv(1) == b"")
+                except (ConnectionResetError, BrokenPipeError):
+                    closed.append(True)
+                except TimeoutError:
+                    closed.append(False)
+                observed_close.set()
+                return
             elif self.path[1:-4] in REFRESH:
                 self.validate()
                 return
@@ -209,7 +260,9 @@ def run_tcp(test, ca, key):
             Thread(target=server.serve_forever, daemon=True).start()
         try:
             visit(test, ca, origin, asset, False)
-            test.assertEqual(observed, transcript(origin, asset))
+            test.assertEqual(observed, transcript(origin, asset, delayed=True))
+            test.assertTrue(observed_close.wait(3))
+            test.assertEqual(closed, [True])
         finally:
             pages.shutdown()
             sheets.shutdown()

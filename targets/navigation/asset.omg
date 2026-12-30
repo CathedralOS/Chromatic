@@ -6,6 +6,7 @@ use {network_url}/target.omg as url;
 use {network_racing}/race.omg;
 use {network_navigation}/session.omg as nav;
 use {omega}/language/core/collections/slice.omg;
+use {system}/time/time_host.omg as timer;
 use grants.omg;
 use styles.omg;
 
@@ -22,6 +23,17 @@ public data Permission {
     revalidate: bool8;
     origin_length: u64;
     peer: |race|::Candidate;
+}
+
+// Each startup mode grants precisely one asset. Only the two mixed
+// modes permit local sheets anywhere in that document's active list.
+public machine mode(
+    permission: @mutable Permission,
+    option: @[u8]
+) -> bool8 {
+    permission.revalidate = option == "refresh-asset" || option == "mixed-refresh";
+    permission.key.allow_local_sheets = option == "mixed-asset" || option == "mixed-refresh";
+    permission.revalidate || permission.key.allow_local_sheets || option == "asset-styles"
 }
 
 public machine bind(
@@ -136,4 +148,86 @@ public machine split<'request>(
         false -> Destination { origin: "", path: "", pin: "" }
     };
     result
+}
+
+// The discovery pass has already resolved every local URL against the
+// document origin. One external row divides the list into at most three
+// consecutive stages. A malformed selection never produces a schedule.
+public data Plan [copy] {
+    count: u64;
+    external_index: u64;
+    deadline: u64;
+}
+
+public machine schedule(
+    permission: @Permission,
+    batch: @|styles|::Batch
+) -> Plan {
+    let count: u64 = batch.discovery.links.count;
+    let external_index: u64 = batch.discovery.links.external_index;
+    let size: u64 = permission.key.length;
+    let started: u64 = now();
+    let ready: bool8 = started > 0 && batch.discovery.links.external && !batch.discovery.links.refused && external_index < count && count <= 8
+        && (count == 1 || permission.key.allow_local_sheets) && size > 0 && size <= 4096 && batch.jobs[external_index].size == size && batch.discovery.links.rows[external_index].anonymous
+        && |slice|::bytes_equal(@permission.key.address[..size], @batch.jobs[external_index].address[..size]) && |subresource|::pinned(
+        @batch.discovery.links.rows[external_index].metadata,
+        @permission.key.pin[..]
+    );
+    transition ready {
+        true -> Plan {
+                count: count,
+                external_index: external_index,
+                deadline: started +| (TOTAL_MS as u64)
+            },
+        false -> Plan { .. }
+    }
+}
+
+machine now(
+) -> u64 {
+    let ticks: u64 = |timer|::TimeHost::monotonic_ticks();
+    let rate: u64 = |timer|::TimeHost::monotonic_ticks_per_second();
+    transition rate == 1000000000 {
+        true -> ticks / 1000000,
+        false -> 0
+    }
+}
+
+public machine remaining(
+    plan: Plan
+) -> u32 {
+    let current: u64 = now();
+    let left: u64 = plan.deadline -| current;
+    transition current > 0 && left <= 5000 {
+        true -> left as u32,
+        false -> 0
+    }
+}
+
+public machine stage_end(
+    plan: Plan,
+    first: u64
+) -> u64 {
+    transition {
+        first < plan.external_index -> plan.external_index,
+        first == plan.external_index -> first +| 1,
+        _ -> plan.count
+    }
+}
+
+// A failed media or integrity check on an earlier stage suppresses
+// all subsequent contacts. The renderer also validates the final group.
+public machine accepted(
+    batch: @|styles|::Batch,
+    first: u64,
+    end: u64
+) -> bool8
+    terminates by 8u64 -| first
+{
+    let valid: bool8 = first < 8 && first < end && |styles|::accepted(batch, first);
+    transition {
+        first == end -> true,
+        !valid || first >= 8 -> false,
+        _ -> accepted(batch, first + 1, end)
+    }
 }

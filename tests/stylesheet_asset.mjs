@@ -11,7 +11,7 @@ const setup = {
 for (const invalid of [
   {stylesheets: false}, {pageCache: false}, {credentials: 'same-origin'}, {stylesheetAsset: undefined},
   ...[{url: origin + '/status.css'}, {url: asset + '/a/../status.css'}, {url: asset + '/status.css#copy'},
-    {peer: 'localhost'}, {integrity: 'sha256-abcd'}, {allowOptions: true}].map(change =>
+    {peer: 'localhost'}, {integrity: 'sha256-abcd'}, {allowOptions: true}, {allowLocalSheets: 1}, {allowLocalSheets: undefined}].map(change =>
       ({stylesheetAsset: {...stylesheetAsset, ...change}})),
 ]) {
   await assert.rejects(withOrigin({...setup, ...invalid}, assert.fail), /grant/);
@@ -86,5 +86,67 @@ for (const name of ['conditional', 'stale', 'blocked', 'revoked', 'retagged', 'c
     }
     assert.deepEqual(await page.screenshot(), pixels);
     await page.close();
+  });
+}
+
+// A single explicit cross-origin sheet may now be placed before, after,
+// or between local sheets. Later declarations must win in source order.
+const mixed = {...stylesheetAsset, allowLocalSheets: true};
+await withOrigin({...setup, stylesheetAsset: mixed}, async browser => {
+  assert.equal(browser.withPagePool, undefined);
+  const page = await browser.openURL(origin + '/middle');
+  async function check(count, color, height) {
+    const comparison = await browser.open(`<!doctype html><style>div{background-color:${color};height:${height}px}</style><body><div></div>`);
+    assert.equal((await page.navigation()).stylesheets, count);
+    assert.deepEqual(await page.screenshot(), await comparison.screenshot());
+    await comparison.close();
+  }
+  await check(3, 'gold', 41);
+  await page.navigateURL(origin + '/first');
+  await check(2, 'red', 15);
+  await page.navigateURL(origin + '/last');
+  await check(3, 'navy', 23);
+  await page.reload();
+  await check(3, 'navy', 23);
+  const previous = await page.navigation();
+  await assert.rejects(page.navigateURL(origin + '/wrong-last'), /refused/);
+  assert.deepEqual(await page.navigation(), previous);
+  await check(3, 'navy', 23);
+  for (const denied of ['duplicated', 'wrong', 'ungranted', 'oversize', 'mode', 'query']) {
+    await assert.rejects(page.navigateURL(origin + '/' + denied + '-mixed'), /refused/);
+    assert.deepEqual(await page.navigation(), previous);
+  }
+  await check(3, 'navy', 23);
+  await page.close();
+});
+
+await withOrigin({...setup, stylesheetAsset: mixed}, async browser => {
+  await assert.rejects(browser.openURL(origin + '/failure-mixed'), /refused/);
+});
+const changed = {...mixed, url: asset + '/replaced.css'};
+await withOrigin({...setup, stylesheetAsset: changed}, async browser => {
+  const page = await browser.openURL(origin + '/local');
+  const previous = await page.navigation();
+  const pixels = await page.screenshot();
+  await assert.rejects(page.navigateURL(origin + '/altered-mixed'), /refused/);
+  assert.deepEqual(await page.navigation(), previous);
+  assert.deepEqual(await page.screenshot(), pixels);
+  await page.close();
+});
+const refreshed = {...mixed, url: asset + '/conditional.css', revalidate: true};
+await withOrigin({...setup, stylesheetAsset: refreshed}, async browser => {
+  const page = await browser.openURL(origin + '/refresh-mixed');
+  const expected = await page.screenshot();
+  await page.reload();
+  assert.deepEqual(await page.screenshot(), expected);
+  await page.close();
+});
+
+// The first local read consumes most of the total. The TLS fixture
+// observes the second socket close before a fresh header timeout.
+if (!http3Source) {
+  const delayed = {...mixed, url: asset + '/delayed.css'};
+  await withOrigin({...setup, stylesheetAsset: delayed}, async browser => {
+    await assert.rejects(browser.openURL(origin + '/one-budget'), /refused/);
   });
 }
