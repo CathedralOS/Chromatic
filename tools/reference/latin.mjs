@@ -8,14 +8,14 @@ const font = readFileSync('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf');
 if (createHash('sha256').update(font).digest('hex') !== upstream.latin_shaping.sha256['DejaVuSans.ttf']) {
   throw new Error('Unexpected font');
 }
-const {inputs} = JSON.parse(await new Response(process.stdin).text());
-if (!Array.isArray(inputs) || !inputs.length || inputs.length > 64 ||
+const {inputs, pixels = false} = JSON.parse(await new Response(process.stdin).text());
+if (typeof pixels !== 'boolean' || !Array.isArray(inputs) || !inputs.length || inputs.length > 64 ||
     !inputs.every(html => typeof html === 'string' && html.isWellFormed() && Buffer.byteLength(html) <= 65536)) {
   throw new Error('Invalid Latin fixture batch');
 }
 
 async function measure(data) {
-  const face = new FontFace('DejaVuSans', new Uint8Array(data));
+  const face = new FontFace('DejaVuSans', Uint8Array.fromBase64(data));
   document.fonts.add(face);
   await face.load();
   void document.body.offsetHeight;
@@ -37,7 +37,18 @@ async function measure(data) {
         style.lineHeight !== '20px')) throw new Error('Unexpected font style');
     runs.push(active);
   }
-  return {boxes, runs};
+  // The bottom of an empty inline block lies on the line baseline.
+  // Remove the probe before the screenshot and platform font queries.
+  const probe = document.createElement('div');
+  probe.style.cssText = 'font:20px/20px DejaVuSans;width:300px';
+  probe.textContent = 'Hq';
+  const marker = document.createElement('span');
+  marker.style.cssText = 'display:inline-block;width:0;height:0';
+  probe.append(marker);
+  document.body.append(probe);
+  const baseline = marker.getBoundingClientRect().y - probe.getBoundingClientRect().y;
+  probe.remove();
+  return {boxes, runs, baseline};
 }
 
 async function capture(createPage, html) {
@@ -49,11 +60,12 @@ async function capture(createPage, html) {
     });
     const {result: {objectId}} = await page('Runtime.evaluate', {expression: 'document'});
     const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
-      objectId, functionDeclaration: measure.toString(), arguments: [{value: [...font]}],
+      objectId, functionDeclaration: measure.toString(), arguments: [{value: font.toString('base64')}],
       awaitPromise: true, returnByValue: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? 'Measurement failed');
-    const {boxes, runs} = result.value;
+    const {boxes, runs, baseline} = result.value;
+    if (baseline !== 17) throw new Error('Unexpected line baseline ' + baseline);
     await page('DOM.enable');
     await page('CSS.enable');
     const {root} = await page('DOM.getDocument');
@@ -66,7 +78,11 @@ async function capture(createPage, html) {
         throw new Error('Unexpected font usage ' + JSON.stringify(fonts));
       }
     }
-    return {boxes};
+    if (!pixels) return {boxes};
+    const {data} = await page('Page.captureScreenshot', {
+      format: 'png', fromSurface: true, captureBeyondViewport: false,
+    });
+    return {boxes, png: data};
   } finally {
     await close();
   }
