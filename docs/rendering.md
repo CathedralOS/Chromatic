@@ -262,9 +262,15 @@ elements can satisfy the child step of that branch. A separate
 `> em` step marks its own parents. Either leading bit suffices for
 the outer `div`. A malformed alternative rejects the whole query.
 
-Native rejects nested `:has()`, pseudo-elements in the argument,
-repeated `:has()` within one outer compound and more than 64 relative
-compounds across the entire selector list. Each argument
+For repeated predicates, the planner records the first bit of each
+argument and the bits for its alternatives. The compound matcher
+consumes the corresponding group of results at each `:has()`, including
+inside `:is()` and `:not()`. For example, `div:has(i):has(b)` requires
+both descendants while `div:has(i, b)` requires either one. They can
+appear in either tree order.
+
+Native rejects nested `:has()`, pseudo-elements in the argument
+and more than 64 relative compounds across the entire selector list. Each argument
 must close with a parenthesis. Stylesheets do not yet support `:has()`.
 
 Document queries support [namespace prefixes](https://drafts.csswg.org/selectors-4/#type-ns)

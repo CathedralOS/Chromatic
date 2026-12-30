@@ -307,6 +307,8 @@ test('relative selectors retain the original scope and the full active tree', as
       const parent = await page.query('#b');
       const leaf = await page.query('#leaf');
       assert.deepEqual(await page.closest(leaf.handle, ':has(> :scope)'), parent);
+      assert.deepEqual(await page.closest(leaf.handle, ':has(> :scope):has(+ template)'), parent);
+      assert.equal(await page.closest(leaf.handle, ':has(> :scope):has(+ svg)'), null);
       assert.deepEqual(await page.closest(leaf.handle, 'main:has(:scope)'), await page.query('main'));
       assert.equal(await page.matches(parent.handle, 'div:has(:scope)'), false);
       assert.equal(await page.matches(first.handle, 'div:has(+ #b)'), true);
