@@ -126,6 +126,10 @@ python3 tests/urls.py --backend psi --check-baseline
 
 ## URL constructor comparison
 
+Run `python3 tests/file_urls.py` after the URL build to compare 10,440
+file URL inputs against Node. It exercises drive replacement, dot
+segments, host inheritance and mixed separators without opening paths.
+
 ```sh
 python3 tests/urls.py --backend node
 python3 tests/urls.py --backend chromium --check-baseline

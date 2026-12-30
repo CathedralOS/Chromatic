@@ -212,8 +212,8 @@ a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 588 valid and 290 invalid cases, with zero failures and
-109 unrun due to unsupported syntax or bases. The runner checks the
+Native and Psi match 664 valid and 290 invalid cases, with zero failures and
+33 unrun due to unsupported syntax or bases. The runner checks the
 digest of unrun indices so changes in coverage are visible. Invalid
 syntax, unsupported behavior and exhausted storage have separate outcomes.
 
@@ -290,8 +290,16 @@ letter becomes a path segment. A drive such as `D|` is normalized to
 `D:` only at the root, including after dot removal exposes it. Shortening
 the path preserves that drive. The serialized file origin is `null`.
 
-Of the 109 unrun cases, 76 use file bases and 33 involve Unicode
-domains. Parsing alone grants no filesystem or network authority.
+Against `file://host/C:/dir/name`, `/x` keeps the host and drive,
+`D|/x` replaces the drive, and `//D:/x` replaces the entire authority.
+The [file matrix](../tests/file_urls.py) compares 1,200 absolute inputs
+and 9,240 references with bases against Node offline. The native backend
+matches all 10,440 distinct pairs, including 644 rejections. These
+generated pairs have their own denominator outside WPT.
+
+All 33 unrun constructor cases involve Unicode domains. Of these,
+18 expect a successful URL and 15 expect failure. Parsing alone grants
+no filesystem or network authority.
 
 ### Internationalized domain names
 

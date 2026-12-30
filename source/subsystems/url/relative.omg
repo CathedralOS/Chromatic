@@ -1,3 +1,4 @@
+use source/subsystems/url/components.omg;
 use source/subsystems/url/absolute.omg;
 use source/subsystems/url/authority.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
@@ -35,6 +36,55 @@ machine directory(
     }
 }
 
+// A drive at the beginning of a reference must end at a path,
+// query or fragment boundary. "D|tail" is an ordinary segment.
+machine starts_drive(
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let yes: bool8 = match {
+        input.length < 2 -> false,
+        input.length > 2 && input[2] != 47 && input[2] != 92 && input[2] != 63 && input[2] != 35 -> false,
+        _ -> |components|::drive_letter(@input[..2])
+    };
+    yes
+}
+
+// File state after handling empty references, queries, fragments and
+// double slashes. A single slash keeps the drive unless replaced. A new
+// drive keeps the base host but starts the path over.
+machine file_prefix(
+    base: @[u8],
+    row: |absolute|::Record,
+    input: @[u8]
+) -> u64
+    requires row.path_end <= base.length
+    reaches none
+{
+    let end: u64 = match {
+        input.length == 0 || row.path >= row.path_end -> 0,
+        _ -> {
+            let slash: bool8 = input[0] == 47 || input[0] == 92;
+            let first: u64 = match slash {
+                true -> 1,
+                false -> 0
+            };
+            let root: @[u8] = @base[row.path + 1..row.path_end];
+            let drive: bool8 = starts_drive(root);
+            let replace: bool8 = starts_drive(@input[first..]);
+            match {
+                replace && slash -> row.path,
+                replace -> row.path + 1,
+                drive && root.length >= 2 && (slash || root.length == 2) -> row.path + 3,
+                slash -> row.path,
+                _ -> directory(base, row.path_end)
+            }
+        }
+    };
+    end
+}
+
 // WHATWG URL relative state and relative slash state. Only keep
 // canonical base bytes ending on a component or directory boundary.
 machine prefix(
@@ -53,8 +103,28 @@ machine prefix(
         (row.protocol in |authority|::Scheme::Other) && (input[0] == 47 || row.path == row.path_end) -> row.path,
         (row.protocol in |authority|::Scheme::Other) -> directory(base, row.path_end),
         input.length >= 2 && (input[0] == 47 || input[0] == 92) && (input[1] == 47 || input[1] == 92) -> |authority|::width(row.protocol),
+        row.protocol in |authority|::Scheme::File -> file_prefix(base, row, input),
         input[0] == 47 || input[0] == 92 -> row.path,
         _ -> directory(base, row.path_end)
+    }
+}
+
+// Normally the retained directory includes its trailing slash. The two
+// exceptions are an authority with no path and a bare drive root.
+machine needs_slash(
+    base: @[u8],
+    row: |absolute|::Record,
+    end: u64,
+    input: @[u8]
+) -> bool8
+    requires end > 0, end <= base.length
+    reaches none
+{
+    transition {
+        !row.has_authority || end != row.path_end || input.length == 0 -> false,
+        input[0] == 47 || input[0] == 63 || input[0] == 35 -> false,
+        row.protocol in |authority|::Scheme::File -> input[0] != 92 && base[end - 1] == 58,
+        _ -> row.path == row.path_end
     }
 }
 
@@ -72,7 +142,7 @@ machine combine(
     let length: u64 = match {
         end == 0 || end > base.length || end > joined.length -> 0,
         |absolute|::put(joined, 0, @base[..end], 0) != end -> 0,
-        row.has_authority && row.path == row.path_end && input.length > 0 && input[0] != 47 && input[0] != 63 && input[0] != 35 -> {
+        needs_slash(base, row, end, input) -> {
             match end == joined.length {
                 true -> 0,
                 false -> {
@@ -121,7 +191,6 @@ public machine resolve(
             match {
                 scheme > size -> failure(|authority|::Status::Unsupported),
                 !same(protocol, row.protocol) && |authority|::scheme_end(@work[..size], 0) > 0 -> |absolute|::parse(input, work, output),
-                row.protocol in |authority|::Scheme::File -> failure(|authority|::Status::Unsupported),
                 row.opaque_path && (size == 0 || work[0] != 35) -> failure(|authority|::Status::Invalid),
                 _ -> {
                     let count: u64 = combine(@output[..row.end], row, @work[scheme..size], joined);
