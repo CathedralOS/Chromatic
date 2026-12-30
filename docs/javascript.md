@@ -210,9 +210,11 @@ prologue. It has no access to a page, realm or external services.
 - A statement may be empty, an expression or a single `var` binding.
 - An expression or initializer may be a number, quoted string, boolean,
   `null`, identifier reference or zero-argument call to a name.
-- Terminate statements with a semicolon or the end of the script.
-  The parser defers other semicolon insertion decisions, including
-  a line break followed by an operator.
+- End a statement at a semicolon or EOF. A line break after a literal,
+  call or uninitialized binding can also separate statements before a
+  number, quoted string or name other than `in` or `instanceof`. Line
+  breaks inside comments count. Defer ambiguous continuations such
+  as a computed property or an operator.
 - A standalone quoted expression can enable strict mode only after its
   statement terminator is known. The next token sees the new strictness.
   A previous legacy escape can instead cause a retrospective error.
