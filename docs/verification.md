@@ -26,8 +26,9 @@ Chromium dependency. The reference profile runs comparisons and shared
 automation tests. The optional `icu` profile builds separate Linux x86-64
 native tests against the system ICU 76.1 library with matching data
 (tested with Debian `libicu76` 76.1-4). The combined profile runs all
-three. Only the separate [hosted profile](hosted.md)
-runs the network-enabled HTTPS fixture target. The [encoding profile](encoding.md)
+three. The separate [hosted](hosted.md) and
+[QUIC](hosted.md#http3-loopback-fixtures) profiles exercise network-enabled
+HTTPS fixtures. The [encoding profile](encoding.md)
 decodes labelled HTML with the optional Strings package. The separate
 [shaping profile](shaping.md) exercises a Linux x86-64 native
 HarfBuzz boundary with pinned DejaVu Sans. Run `python3 tools/verify.py shaping`

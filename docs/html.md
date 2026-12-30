@@ -127,6 +127,6 @@ the NUL early enough to honor the DOCTYPE and makes the table a sibling.
 This separate probe is outside the 532-case WPT tree inventory.
 
 The in-body table rule closes an open paragraph in both standards modes.
-In quirks mode the paragraph stays open. This is a tree-construction
-distinction. CSS and layout still target modern HTML fixtures. Iframe
+In quirks mode the paragraph stays open. [Stylesheets and block layout](rendering.md#embedded-stylesheets)
+only support no-quirks documents. Iframe
 srcdoc documents and dynamic changes to the document are outside this test.

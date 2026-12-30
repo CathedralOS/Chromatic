@@ -212,8 +212,7 @@ def main():
     args = parser.parse_args()
     data = json.loads(INVENTORY.read_bytes())
     validate(data)
-    # The hosted executable gets separate network and filesystem
-    # permissions. No general verification profile may launch it.
+    # Only the explicit hosted and QUIC profiles may launch a network target.
     selected = {args.suite}
     if args.suite == "latin-pixels-reference":
         selected.add("latin-pixels")

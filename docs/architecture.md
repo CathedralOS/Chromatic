@@ -12,7 +12,9 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [source/application](../source/application) | Offline process entry, fixture parsing, session protocol, style and paint orchestration. |
 | [source/tests](../source/tests) | White-box checks requiring private engine declarations. |
 | [targets/encoding](../targets/encoding) | Labelled document input and byte order mark policy. Strings receives no process services. |
-| [targets/hosted](../targets/hosted) | HTTPS fixture policy, Network and Cryptography integration. This target alone grants network services. |
+| [targets/fixture](../targets/fixture) | Shared fixture policy, integrity checks and stylesheet discovery. No network services. |
+| [targets/hosted](../targets/hosted) | HTTPS over TCP through Network, including HTTP/2 stylesheet requests. |
+| [targets/quic](../targets/quic) | Loopback HTTP/3 over UDP through Network with an explicit native provider. |
 | [targets/text](../targets/text) | Pinned face, HarfBuzz and integrity bindings, Latin layout and painting, font probes. Pure layout, outline decoding, scan conversion and compositing live in the engine. |
 | [targets/url](../targets/url) | URL corpus protocol, optional ICU provider and internationalized URL applications. Pure URL algorithms live in the engine. |
 | [tests/omega](../tests/omega) | Standalone subsystem checks against the engine package. Each profile chooses one test program and its required services. |
@@ -49,9 +51,9 @@ README covers the quick start, agent entry point and navigation.
 Keep reusable code in the engine. The engine has no dependency on a
 consumer, reference browser or optional native provider. Keep provider
 bindings with the target that admits their services. Delegate only the
-services needed by that dependency. In particular, the hosted target
-passes network services to Network and passes no network services to
-the renderer.
+services needed by that dependency. Only the hosted and QUIC targets
+grant network services. Both delegate transport to Network. The renderer
+and shared fixture policy receive no network services.
 
 For another standalone test, add its source under the appropriate
 subsystem in `tests/omega/` and register a named profile in the same
