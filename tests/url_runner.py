@@ -36,6 +36,21 @@ class URLBatch(unittest.TestCase):
         self.assertEqual(base["href"], "https://a/x")
         self.assertEqual(invalid, {"failure": True})
 
+    def test_ipv4(self):
+        rows = native("native", [
+            ("https://0x7f.01:0443/x", None),
+            ("../b", "http://0177.1:8080/a"),
+            ("//4294967295", "http://base"),
+            ("https://example.09", None), ("http://4294967296", None),
+            ("http://abc.123site", None),
+        ])
+        self.assertEqual(rows[0]["href"], "https://127.0.0.1/x")
+        self.assertEqual(rows[0]["origin"], "https://127.0.0.1")
+        self.assertEqual(rows[1]["href"], "http://127.0.0.1:8080/b")
+        self.assertEqual(rows[2]["hostname"], "255.255.255.255")
+        self.assertEqual(rows[3:5], [{"failure": True}, {"failure": True}])
+        self.assertEqual(rows[5]["hostname"], "abc.123site")
+
     def test_relative(self):
         base = "HTTPS://EXAMPLE.org:0443/x/y?q#f"
         cases = [

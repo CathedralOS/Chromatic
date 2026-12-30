@@ -54,6 +54,9 @@ revision-specific results and exclusions.
 ## Native URL components
 
 ```sh
+omega build --build-dir build/ipv4 ipv4_tests.omg </dev/null
+build/ipv4/ipv4_tests </dev/null
+omega run ipv4_tests.omg </dev/null
 omega build --build-dir build/authority authority_tests.omg </dev/null
 build/authority/authority_tests </dev/null
 omega run authority_tests.omg </dev/null
@@ -64,9 +67,11 @@ omega run component_tests.omg </dev/null
 
 The [authority parser](source/subsystems/url/authority.omg) uses a caller
 buffer at least as large as the UTF-8 input. It handles absolute HTTP(S)
-with simple ASCII domains and decimal ports. Credentials, encoded hosts,
-IDNA, bracketed hosts and final labels starting with a digit are outside
-this subset. Only use spans returned with `Ready`.
+with simple ASCII domains, IPv4 and decimal ports. A numeric final label
+selects the IPv4 parser, including short forms and hexadecimal or octal
+numbers. The URL serializer writes four decimal octets. Credentials,
+percent-encoded hosts, IDNA and bracketed addresses remain unsupported.
+Only use spans returned with `Ready`.
 
 The [serializer](source/subsystems/url/components.omg) accepts a
 preprocessed suffix after the authority. Its three offsets separate path,
