@@ -113,7 +113,7 @@ def checks():
     yield "shaping", "python3 tests/shaping.py"
     yield "shaping-reference", "python3 tests/shaping_blink.py"
     yield "shaping-reference", "python3 tests/wrap_blink.py"
-    yield "unicode-identifiers", "omega build --build-dir build/targets/javascript --compare-tests targets/javascript/build.omg </dev/null"
+    yield "javascript-unicode", "omega build --build-dir build/targets/javascript --compare-tests targets/javascript/build.omg </dev/null"
     yield "encoding", "omega build --build-dir build/targets/encoding targets/encoding/build.omg </dev/null"
     yield "encoding", "python3 tests/encoding.py -v"
     yield "encoding-reference", "python3 tests/encoding_blink.py --check-baseline"
@@ -198,7 +198,7 @@ def check_dependencies(suite, upstream):
     # choose a path from metadata. Check before running either build plan.
     siblings = {"quic-doq": ("Network", "Cryptography"), "quic-dnssec": ("Network", "Cryptography"), "dnssec": ("Network", "Cryptography"),
                 "quic": ("Network", "Cryptography"), "hosted": ("Network", "Cryptography"), "encoding": ("Strings",),
-                "encoding-reference": ("Strings",), "unicode-identifiers": ("Strings",)}
+                "encoding-reference": ("Strings",), "javascript-unicode": ("Strings",)}
     for name in siblings.get(suite, ()):
         path = ROOT.parent / name
         pin = upstream[name.lower()]["commit"]
@@ -211,7 +211,7 @@ def check_dependencies(suite, upstream):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
-        "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions",
+        "javascript-unicode", "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions",
         "literal-reference", "numeric-reference",
         "test262-index", "test262-reference",
         "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
@@ -219,6 +219,8 @@ def main():
     ))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
     args = parser.parse_args()
+    if args.suite == "unicode-identifiers":
+        args.suite = "javascript-unicode"
     data = json.loads(INVENTORY.read_bytes())
     validate(data)
     # Only explicit hosted transport profiles may launch a network target.
