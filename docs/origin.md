@@ -298,6 +298,15 @@ marks a skipped tail. Status 3 includes redirects in this command. The
 hops on success. A malformed count, oversized URL or truncated tail ends
 the worker.
 
+For `cors` startup, send four length-prefixed fields before the CHO1
+greeting. They contain the URL, numeric peer, one raw byte granting
+OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
+word 65,533 has no arguments. A successful reply begins with four-byte
+status and header length values, followed by at most 8,192 bytes of
+exposed CRLF header lines and up to 65,536 body bytes. A refused read
+has envelope status 1 and zero payload. Invalid command scope or framing
+ends the session.
+
 The optional final argument `styles` selects CHO2. Success now includes a
 four-byte HTML length before the HTML and a four-byte stylesheet count
 after it. Each attachment has a four-byte node ID and four-byte length
@@ -340,6 +349,43 @@ the whole redirect chain. Up to 128 events wait for the reader. A slow
 reader loses the oldest events and sees the loss count as `missed` on
 the next event. Call `await events.return()` to unsubscribe. Session exit
 drops unread events and completes a pending read.
+
+## Anonymous CORS reads
+
+The [CORS worker](../targets/origin/cors.omg) allows a trusted application
+to read one exact resource on a second HTTPS origin. Configure it only
+on the direct numeric TCP profile with ordinary, unstyled navigation.
+The [launcher](../tools/automation/cors.mjs) snapshots the fixed `cors`
+grant at startup. Never derive this grant from page content.
+
+| Input | Permission |
+| --- | --- |
+| `url` | One canonical HTTPS URL including the exact path and query, on a different origin with a DNS hostname |
+| `peer` | The independent numeric IPv4 or IPv6 destination for that URL |
+| `allowOptions` | Explicit boolean permission for an OPTIONS preflight when required |
+| `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
+
+After a successful source visit, call `await browser.fetchCors(url)`.
+The URL must equal the startup string. The native command carries no
+new address or header. It counts toward the profile's 1,024 operations
+and shares the navigation queue and cancellation signal. Start a new
+profile to change the grant.
+
+[Network](https://github.com/CathedralOS/Network/tree/f5d9e68034ffc998bac66697f13c06c0c90278b2/hosted/cors)
+checks the source partition and HSTS policy and applies the profile CA
+bundle to the destination's TLS identity. Both the optional OPTIONS and
+the GET reach the approved numeric peer with the source Origin and
+without credentials. Redirects are refused. Neither response updates
+the source jar, HSTS rules or cache.
+
+The result contains the HTTP `status`, ordered `headers` pairs with
+lowercase names, and a `Uint8Array` body. Only CORS-exposed fields can
+reach the caller. Repeated fields stay separate. A shared HTTP error
+such as 403 can be read. Transport, sharing and preflight failures return
+a generic rejection with no response bytes. The adapter records no
+cross-origin response in page history or the navigation event journal.
+See the [automation example](../tools/automation/README.md#read-a-cross-origin-resource)
+and [two-peer isolation tests](../tests/origin_cors.py).
 
 ## Server-sent events
 

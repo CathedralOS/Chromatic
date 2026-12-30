@@ -11,6 +11,7 @@ import {networkJournal} from './events.mjs';
 import {eventSources} from './event-source.mjs';
 import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
+import {authorizeCors, readCors} from './cors.mjs';
 import {encodePages, readPages} from './batch.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
@@ -116,6 +117,10 @@ export async function withOrigin(options, run) {
       /[\0-\x20#]/.test(profileSocket) || URL.parse(profileSocket)?.href !== profileSocket)) {
     throw new TypeError('Invalid profile socket grant');
   }
+  const cors = 'cors' in options ? authorizeCors(origin, options.cors, numeric) : undefined;
+  if (cors && (tunnel || http3 || resolver || shared || stylesheets || serverEvents || webSockets)) {
+    throw new TypeError('Incompatible CORS grant');
+  }
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
@@ -124,6 +129,7 @@ export async function withOrigin(options, run) {
   signal?.throwIfAborted();
   const args = [origin, tunnel ? connectProxy : peer, caFile, credentials];
   if (tunnel) args.push('proxy');
+  if (cors) args.push('cors');
   if (resolver) args.push(...resolver);
   const env = {PATH: ''};
   if (http3) {
@@ -249,6 +255,19 @@ export async function withOrigin(options, run) {
     });
   }
 
+  async function fetchCors(url) {
+    if (url !== cors.url) throw new TypeError('CORS URL outside grant');
+    if (!visited) throw new Error('Visit a page before a CORS request');
+    return enqueue(async () => {
+      const response = await guarded(() => {
+        child.stdin.write(Buffer.of(0, 0, 255, 253));
+        return readCors(read);
+      });
+      if (!response) throw new Error('CORS request failed');
+      return response;
+    });
+  }
+
   async function withProfileSocket(callback) {
     if (!active || failed) throw new Error('Origin session ended');
     if (!visited) throw new Error('Visit a page before opening a profile socket');
@@ -266,6 +285,7 @@ export async function withOrigin(options, run) {
 
   try {
     await guarded(async () => {
+      if (cors) child.stdin.write(cors.setup);
       if (shared) {
         const bytes = Buffer.from(profileSocket);
         const size = Buffer.alloc(4);
@@ -276,7 +296,8 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      loadPages: !shared && !resolver && !stylesheets && loadPages,
+      loadPages: !cors && !shared && !resolver && !stylesheets && loadPages,
+      fetchCors: cors && fetchCors,
       withProfileSocket: shared && withProfileSocket,
       withSocket: sockets && sockets.withSocket, eventSource: streams && streams.open,
     });

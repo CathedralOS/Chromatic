@@ -38,6 +38,7 @@ data Grant {
     proxy: [u8; 64];
     proxy_length: u64;
     profile_socket: bool8;
+    cors: bool8;
     events: bool8;
     styles: bool8;
     ordered: bool8;
@@ -103,21 +104,25 @@ machine authorize(
         |args|::ArgumentRead::Ok { length } -> (length == 7 && @sheets[..7] == "profile") || (length == 14 && @sheets[..14] == "profile-styles"),
         _ -> false
     };
+    grant.cors = match option {
+        |args|::ArgumentRead::Ok { length } -> option_index == 5 && length == 4 && @sheets[..4] == "cors",
+        _ -> false
+    };
     grant.styles = match option {
         |args|::ArgumentRead::Ok { length } -> (length == 6 && @sheets[..6] == "styles") || (length == 14 && grant.profile_socket),
         _ -> false
     };
-    grant.ordered = option_index == 5 && !grant.styles && !grant.socket && !grant.events && !grant.profile_socket;
+    grant.ordered = option_index == 5 && !grant.styles && !grant.socket && !grant.events && !grant.profile_socket && !grant.cors;
     let tunnel: bool8 = match option {
         |args|::ArgumentRead::Ok { length } -> option_index == 5 && length == 5 && @sheets[..5] == "proxy",
         _ -> false
     };
-    let complete: bool8 = match grant.styles || grant.profile_socket || tunnel {
+    let complete: bool8 = match grant.styles || grant.profile_socket || grant.cors || tunnel {
         true -> |args|::ProcessArgumentReader::read_argument(option_index +| 1, @mutable sheets[..]) in |args|::ArgumentRead::End,
         false -> option in |args|::ArgumentRead::End
     };
     let status: i32 = match {
-        !complete || ((grant.socket || grant.events) && (grant.styles || grant.profile_socket || tunnel)) || (!grant.socket && !grant.events && grant.credentials == 255) ->
+        !complete || ((grant.socket || grant.events) && (grant.styles || grant.profile_socket || grant.cors || tunnel)) || (!grant.socket && !grant.events && grant.credentials == 255) ->
             64,
         origin_length == 0 || origin_length >= 268 || address_length == 0 || address_length >= 64 || ca_length == 0 || ca_length >= 4096 || grant.ca[0] != 47 ->
             64,
@@ -162,7 +167,7 @@ trait Transport<Settings, Profile> {
         profile: @mutable Profile
     );
 
-    machine upgrade(
+    machine profile_command(
         settings: @Settings,
         app: @mutable Profile,
         grant: @Grant
@@ -223,12 +228,14 @@ machine session<Settings, Profile, const Sender: Transport<Settings, Profile>>(
     };
     let next: i32 = match {
         step == 0 -> blocks? |exchange|::read(request, budget),
-        step == |exchange|::UPGRADE && grant.profile_socket -> blocks? Sender::upgrade(settings, app, grant),
         step == |exchange|::BATCH && pages > 0 && pages <= 8 && pages <= budget && origin_length < 268 -> {
             let status: u8 = blocks? Sender::submit(settings, app, grant, Operation::Ordered { count: pages }, request);
             |frames|::send(request, @grant.origin[..origin_length], pages, status, false)
         },
         step == |exchange|::BATCH -> 64,
+        step == |exchange|::UPGRADE && grant.profile_socket -> blocks? Sender::profile_command(settings, app, grant),
+        step == |exchange|::CORS && grant.cors && request.loaded -> blocks? Sender::profile_command(settings, app, grant),
+        step == |exchange|::CORS -> 64,
         step == |exchange|::FETCH && origin_length < 268 -> {
             let status: u8 = blocks? Sender::submit(settings, app, grant, Operation::Page, request);
             blocks? |exchange|::page(request, @grant.origin[..origin_length], status)
