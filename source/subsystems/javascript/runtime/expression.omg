@@ -1,6 +1,7 @@
 use subsystems/javascript/parser/expression/lower.omg;
 use subsystems/javascript/parser/expression/tree.omg;
 use subsystems/javascript/runtime/primitive.omg;
+use subsystems/javascript/runtime/type_name.omg;
 use subsystems/javascript/runtime/literal.omg;
 use subsystems/javascript/source_text.omg as text;
 use subsystems/javascript/string_value.omg as quoted;
@@ -131,6 +132,36 @@ machine finish(
     deliver(result, offset)
 }
 
+// A type name replaces the operand at the original frame base.
+// This keeps adjacent string concatenation valid even for nested typeof.
+machine describe(
+    value: |primitive|::Value,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    base: u64,
+    offset: u64
+) -> Step
+    reaches none
+{
+    let limit: Step = Step::Stop { result: Result::Limit };
+    let step: Step = match {
+        base > units.length -> limit,
+        _ -> match |type_name|::store(value, @mutable units[base..]) {
+            |type_name|::Result::Full -> limit,
+            |type_name|::Result::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+            |type_name|::Result::Written { count } -> match count <= units.length - base {
+                true -> {
+                    let stop: u64 = base + count;
+                    $cursor = stop;
+                    Step::Return { value: |primitive|::Value::String { start: base, stop: stop } }
+                },
+                false -> limit
+            }
+        }
+    };
+    step
+}
+
 // Complete a parent, or replace its first-child frame before entering
 // the right subtree. Unselected operands never reach literal conversion.
 machine resume(
@@ -138,7 +169,7 @@ machine resume(
     nodes: @[|tree|::Node],
     value: |primitive|::Value,
     frame: @mutable Frame,
-    units: @[u16],
+    units: @mutable [u16],
     cursor: @mutable u64
 ) -> Step
     reaches none
@@ -161,11 +192,12 @@ machine resume(
                     match saved {
                         Frame::Forward { parent as _ } -> Step::Return { value: value },
                         Frame::Second { base, left,.. } -> {
-                            let result: |primitive|::Value = |primitive|::binary(op, left, value, units);
+                            let result: |primitive|::Value = |primitive|::binary(op, left, value, @units[..]);
                             finish(result, node.start, cursor, base)
                         },
                         Frame::First { base,.. } ->
                             match {
+                                (node.form in |tree|::Form::Prefix) && op == "typeof" -> describe(value, units, cursor, base, node.start),
                                 node.form in |tree|::Form::Prefix -> finish(|primitive|::prefix(op, value), node.start, cursor, base),
                                 node.form in |tree|::Form::Conditional -> {
                                     let alternate: u64 = nodes[index - 1].first;
@@ -229,7 +261,7 @@ machine run<const Read: |text|::Decode>(
                     match {
                         depth == 0 -> Result::Ready { value: value },
                         _ -> {
-                            let next: Step = resume(source, nodes, value, @mutable frames[depth - 1], @units[..], cursor);
+                            let next: Step = resume(source, nodes, value, @mutable frames[depth - 1], units, cursor);
                             match next in Step::Enter {
                                 true -> run::<Read>(source, nodes, frames, units, cursor, depth, next, remaining - 1),
                                 false -> run::<Read>(source, nodes, frames, units, cursor, depth - 1, next, remaining - 1)

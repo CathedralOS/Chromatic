@@ -561,6 +561,17 @@ For example, `'a' + ('x' ? 'b' : 'unused')` fits in two UTF-16 slots
 because the selected string replaces `'x'`. A skipped subtree still
 uses tree nodes, but consumes no evaluation frames or string slots.
 
+For [`typeof`](https://tc39.es/ecma262/#sec-typeof-operator), the
+[type name writer](../source/subsystems/javascript/runtime/type_name.omg)
+replaces an evaluated operand with its name in the UTF-16 buffer.
+Numbers (including NaN), strings, booleans and undefined yield
+`"number"`, `"string"`, `"boolean"` and `"undefined"` respectively.
+The result for null is `"object"`. A nested `typeof typeof null` yields
+`"string"`. The primitive `prefix` API has no output buffer and
+continues to report this operation as unsupported. The evaluator
+has no environment for resolving names, so `typeof missing` remains
+unsupported at the identifier.
+
 [Literal conversion](../source/subsystems/javascript/runtime/literal.omg)
 supports booleans, null and selected Number literals. Numeric separators
 are allowed. Negation is a separate operation, so
