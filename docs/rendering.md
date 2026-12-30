@@ -25,10 +25,10 @@ The separate color and declaration suite uses the following commands.
 
 ```sh
 omega build --build-dir build/tests/colors --profile color tests/omega/build.omg </dev/null
-python3 tests/colors.py
+python3 -m tests.css.colors
 ```
 
-The [runner](../tests/colors.py) reads 685 data rows from five pinned CSS Color
+The [runner](../tests/css/colors.py) reads 685 data rows from five pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
 as the fixtures. Each executable also runs 37 local color checks, 40 declaration
@@ -430,8 +430,8 @@ Unrelated driver, browser and attribute errors always fail the run.
 
 ```sh
 printf '<!doctype html><style>.sky{height:40px;background-color:teal}</style><div class=sky>' | build/chromatic png >build/sky.png
-python3 tests/sheets.py -v
-python3 tests/sheet_blink.py -v
+python3 -m tests.css.sheets -v
+python3 -m tests.css.sheet_blink -v
 ```
 
 Use trusted [no-quirks documents](html.md#document-compatibility-mode) with attribute-free `<style>` elements
@@ -450,8 +450,8 @@ elements give exit 65 before `style`, `boxes` or `png` writes any output.
 
 ```sh
 printf '<div style="color:teal"><p style="background-color:currentColor">Hi' | build/chromatic style
-python3 tests/styles.py -v
-python3 tests/style_blink.py -v
+python3 -m tests.css.styles -v
+python3 -m tests.css.style_blink -v
 ```
 
 The `style` diagnostic parses a trusted document in Omega and emits one row
@@ -472,8 +472,8 @@ including reparented nodes and 256 alpha levels.
 
 ```sh
 printf '<!doctype html><div style="width:50.5px;height:20px"></div>' | build/chromatic boxes
-python3 tests/boxes.py -v
-python3 tests/box_blink.py -v
+python3 -m tests.rendering.boxes -v
+python3 -m tests.rendering.box_blink -v
 ```
 
 Each line gives `x y width height name` in document order. All four numbers
@@ -535,7 +535,7 @@ Chromium command to reproduce two known differences.
 ```sh
 printf '<!doctype html><body style="background-color:navy"><div style="height:40px;background-color:gold">' | build/chromatic png >build/example.png
 python3 tests/paint.py -v
-python3 tests/paint_blink.py -v
+python3 -m tests.rendering.paint_blink -v
 ```
 
 The `png` command takes the same trusted inputs as `boxes` and writes

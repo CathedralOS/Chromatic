@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from subprocess import PIPE, run
 
-from corpus import ROOT, UPSTREAM, wpt_file
+from ..corpus import ROOT, UPSTREAM, wpt_file
 
 
 def rows(suite):

@@ -7,7 +7,7 @@ import unittest
 
 from encoder import decode
 from paint import invoke
-from corpus import UPSTREAM, wpt_file
+from corpus import ROOT, UPSTREAM, wpt_file
 
 
 class Metadata(HTMLParser):
@@ -88,8 +88,9 @@ class Reftests(unittest.TestCase):
             inputs = [wpt_file(item).decode("utf-8") for item in [ref, *group["cases"]]]
             images = [render(source) for source in inputs]
             if compare_chromium:
-                from paint_blink import decode as read_image, reference
-                for source, actual, png in zip(inputs, images, reference(inputs), strict=True):
+                from rendering.reference import capture, decode as read_image
+                captures = capture("pixels", inputs, root=ROOT, pin=UPSTREAM["chromium"])
+                for source, actual, png in zip(inputs, images, captures, strict=True):
                     with self.subTest(chromium=source[:80]):
                         self.assertEqual(difference(actual, read_image(png).tobytes()), (0, 0))
             for case, source, image in zip(group["cases"], inputs[1:], images[1:], strict=True):

@@ -2,9 +2,8 @@
 from subprocess import PIPE, run
 import unittest
 
-from corpus import ROOT
-
-DOCTYPE = "<!doctype html>"
+from ..corpus import ROOT
+from . import DOCTYPE
 
 
 def boxes(source, *, psi=False):

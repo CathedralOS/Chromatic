@@ -81,7 +81,7 @@ def native(inputs):
 
 
 def chromium(inputs, font, platform):
-    from paint_blink import decode as screenshot
+    from rendering.reference import decode as screenshot
     batch = {"font": b64encode(font).decode(), "inputs": inputs, "platformScrollbars": platform}
     result = run(["node", "tools/reference/ahem.mjs"], cwd=ROOT, input=json.dumps(batch).encode(),
                  stdout=PIPE, timeout=75, check=True)

@@ -1,13 +1,13 @@
 """Compare computed colors against pinned Chromium."""
 import unittest
 
-from corpus import ROOT, UPSTREAM
-from css.reference import capture
-from styles import styles
+from ..corpus import ROOT, UPSTREAM
+from ..rendering.reference import capture
+from .styles import styles
 
 
 def reference(inputs):
-    return capture(inputs, root=ROOT, pin=UPSTREAM["chromium"], queries=False)
+    return capture("styles", inputs, root=ROOT, pin=UPSTREAM["chromium"])
 
 
 class ComputedColors(unittest.TestCase):

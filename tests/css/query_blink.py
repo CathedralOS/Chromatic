@@ -5,7 +5,7 @@ import unittest
 
 from ..corpus import ROOT, UPSTREAM
 from .queries import query
-from .reference import capture
+from ..rendering.reference import capture
 
 
 class DocumentQueries(unittest.TestCase):
@@ -361,7 +361,7 @@ class DocumentQueries(unittest.TestCase):
         self.compare([{"html": html, "selectors": queries}])
 
     def compare(self, inputs):
-        expected_rows = capture(inputs, root=ROOT, pin=UPSTREAM["chromium"], queries=True)
+        expected_rows = capture("queries", inputs, root=ROOT, pin=UPSTREAM["chromium"])
         for item, rows in zip(inputs, expected_rows, strict=True):
             for selector, expected in zip(item["selectors"], rows, strict=True):
                 with self.subTest(source=item["html"], selector=selector):

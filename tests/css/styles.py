@@ -1,9 +1,8 @@
 """Offline checks for the Omega style diagnostic. Build build.omg first."""
-from pathlib import Path
 from subprocess import PIPE, run
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+from ..corpus import ROOT
 
 
 def styles(source, *, psi=False):
