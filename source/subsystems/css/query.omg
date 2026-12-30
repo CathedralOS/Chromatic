@@ -5,7 +5,7 @@ use subsystems/dom/input_state.omg;
 use subsystems/html/forms/state.omg as forms;
 use subsystems/css/matching/sibling_index.omg as ranks;
 use subsystems/css/matching/complex.omg;
-use subsystems/css/matching/relationships.omg;
+use subsystems/css/matching/candidates.omg;
 use subsystems/css/selectors.omg;
 use subsystems/dom/traversal.omg;
 use subsystems/dom/tree.omg;
@@ -25,6 +25,7 @@ public data Options [copy] {
 data Phase [copy] {
     case Collect;
     case SeekSubject;
+    case SeekClosest;
     case SeekParent;
 }
 
@@ -92,29 +93,34 @@ machine visit(
                     visit(store, selector, positions, types, choices, parts, results, inside, |traversal|::children(nodes, id), ordinal + 1, remaining - 1)
                 },
                 _ -> {
-                    let rank: u64 = match parts.length == 0 {
-                        true -> {
-                            mutable ignored: |structural|::Needs;
-                            mutable direct: |structural|::Context;
-                            direct.space = node.space;
-                            |selectors|::match_at(
-                                @mutable ignored,
-                                direct,
-                                "",
-                                store.mode,
-                                selector,
-                                @bytes[node.start..node.name_end],
-                                @bytes[node.name_end + 1..node.stop]
-                            )
-                        },
-                        false -> |relationships|::matches(store, selector, positions, types, choices, options.anchors, parts, id)
+                    let climb: bool8 = options.phase in Phase::SeekClosest;
+                    let candidate: |candidates|::Result = |candidates|::evaluate(
+                        store,
+                        selector,
+                        positions,
+                        types,
+                        choices,
+                        options.anchors,
+                        parts,
+                        id,
+                        ordinal,
+                        climb,
+                        nodes.length
+                    );
+                    let saved: Status = match candidate {
+                        |candidates|::Result::Invalid -> Status::InvalidTree,
+                        |candidates|::Result::Unsupported -> Status::Unsupported,
+                        |candidates|::Result::Miss -> Status::Ready,
+                        |candidates|::Result::Found { hit } ->
+                            match {
+                                results.length >= options.limit -> Status::Limit,
+                                !|buffer|::push_in_place::<Hit>(results, hit) -> Status::Exhausted,
+                                _ -> Status::Ready
+                            }
                     };
-                    match {
-                        rank == 0 -> Status::Unsupported,
-                        rank > 1 && results.length >= options.limit -> Status::Limit,
-                        rank > 1 && !|buffer|::push_in_place::<Hit>(results, Hit { id: id, ordinal: ordinal }) -> Status::Exhausted,
-                        options.phase in Phase::SeekSubject -> Status::Ready,
-                        _ -> visit(store, selector, positions, types, choices, parts, results, options, next, ordinal + 1, remaining - 1)
+                    match collecting && (saved in Status::Ready) {
+                        false -> saved,
+                        true -> visit(store, selector, positions, types, choices, parts, results, options, next, ordinal + 1, remaining - 1)
                     }
                 }
             }
@@ -356,6 +362,22 @@ public machine select_element(
 {
     let anchors: |structural|::Anchors = |structural|::Anchors { scope: id, target: target };
     search(live, store, selector, results, Search { phase: Phase::SeekSubject, anchors: anchors, limit: 1, first_only: true })
+}
+
+// DOM Element.closest includes the subject itself. The scoping root
+// remains the original subject across every ancestor evaluation.
+public machine closest(
+    live: @[|input_state|::Row],
+    store: @|tree|::Store,
+    selector: @[u8],
+    results: @mutable |buffer|::DynamicBuffer<Hit>,
+    target: u64,
+    id: u64
+) -> Status
+    reaches |virtual_memory|::OsPageMemory
+{
+    let anchors: |structural|::Anchors = |structural|::Anchors { scope: id, target: target };
+    search(live, store, selector, results, Search { phase: Phase::SeekClosest, anchors: anchors, limit: 1, first_only: true })
 }
 
 public machine select_first(
