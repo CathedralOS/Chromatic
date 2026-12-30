@@ -19,12 +19,12 @@ def digest(data):
     return sha256(json.dumps(data, separators=(',', ':')).encode()).hexdigest()
 
 
-def evaluate(command, sources):
+def evaluate(command, sources, *, script=False):
     result = run(command, cwd=ROOT, input=pack(sources), stdout=PIPE, timeout=300, check=True)
-    return decode(result.stdout, sources)
+    return decode(result.stdout, sources, script=script)
 
 
-def decode(data, sources):
+def decode(data, sources, *, script=False):
     cursor = 0
     values = []
     for source in sources:
@@ -32,6 +32,11 @@ def decode(data, sources):
             raise ValueError("Incomplete value batch")
         tag, payload = RESPONSE.unpack_from(data, cursor)
         cursor += RESPONSE.size
+        thrown = bool(tag & 16)
+        if thrown:
+            if not script or tag not in (16, 17, 18, 19, 20, 24):
+                raise ValueError("Invalid throw tag")
+            tag -= 16
         if tag < len(CONSTANTS) and not any(payload):
             values.append(CONSTANTS[tag])
         elif tag == 4:
@@ -52,6 +57,8 @@ def decode(data, sources):
             cursor = stop
         else:
             raise ValueError("Invalid value response")
+        if thrown:
+            values[-1] = ["throw", values[-1]]
     if cursor != len(data):
         raise ValueError("Trailing value response")
     return values

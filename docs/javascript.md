@@ -412,7 +412,9 @@ prologue. It has no access to a page, realm or external services.
 - End a statement at a semicolon, a closing block brace or EOF. A line break after a literal,
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
-  breaks inside comments count. Never insert inside a call argument
+  breaks inside comments count. A numeric or quoted literal on the next
+  line also ends an ordinary reference, including the last operand of
+  a throw expression. Never insert inside a call argument
   list, computed key, condition or group. Bracket access can continue a quoted
   expression across a line break, preventing it from acting as a
   directive. Defer ambiguous operator continuations.
@@ -577,11 +579,22 @@ completion. The initial result is Undefined. For example, `1; {2;} {};`
 returns two, while `1; void 0;` returns Undefined. An expression may
 reuse the previous value's storage because failure publishes no value.
 Each expression sees the same immutable [initial values](../source/subsystems/javascript/runtime/bindings.omg).
-Each new Script starts with fresh scratch state. No declarations, calls,
-exception handling, event dispatch or page access are available.
+Each new Script starts with fresh scratch state.
+
+A [throw statement](https://tc39.es/ecma262/#sec-throw-statement)
+evaluates its operand once. A primitive result ends the Script with a
+Throw completion, even when that result is Undefined. The caller keeps
+the same UTF-16 buffer live for a thrown string as for a normal one.
+For example, `throw 'stop'; missing` throws the string without reading
+the name. A later syntax error still prevents execution. Declarations
+and control flow that the statement recorder cannot represent stop
+the entire Script before evaluation. Calls, error objects, catch and
+finally clauses, event dispatch and page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
-separate build profile and uses the expression probe's wire format.
+separate build profile. It uses the expression wire format for normal
+values and sets bit 4 of a primitive tag for a thrown value. The decoder
+rejects this bit on diagnostics and on every expression-only response.
 Run [the raw Script checks](verification.md#raw-script-execution)
 for native and Psi results. These checks include synthetic control cases
 for evaluation order, resource limits and string storage reuse.
