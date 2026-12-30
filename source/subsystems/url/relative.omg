@@ -1,0 +1,129 @@
+use source/subsystems/url/absolute.omg;
+use source/subsystems/url/authority.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+// A scheme other than HTTP(S) is outside this parser. Never treat its
+// colon as part of a relative path and retain the base origin.
+machine has_scheme(
+    input: @[u8],
+    i: u64
+) -> bool8
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let found: bool8 = match i == input.length {
+        true -> false,
+        false -> {
+            let b: u8 = input[i];
+            match {
+                (b >= 65 && b <= 90) || (b >= 97 && b <= 122) -> has_scheme(input, i + 1),
+                i == 0 -> false,
+                b == 43 || b == 45 || b == 46 || (b >= 48 && b <= 57) -> has_scheme(input, i + 1),
+                _ -> b == 58
+            }
+        }
+    };
+    found
+}
+
+machine directory(
+    base: @[u8],
+    end: u64
+) -> u64
+    requires end <= base.length
+    ensures result <= base.length
+    terminates by end
+    reaches none
+{
+    transition {
+        end == 0 || base[end - 1] == 47 -> end,
+        _ -> directory(base, end - 1)
+    }
+}
+
+// WHATWG URL relative state and relative slash state. Only keep
+// canonical base bytes ending on a component or directory boundary.
+machine prefix(
+    base: @[u8],
+    row: |absolute|::Record,
+    input: @[u8]
+) -> u64
+    requires row.path_end <= base.length
+    reaches none
+{
+    transition {
+        input.length == 0 || input[0] == 35 -> row.query_end,
+        input[0] == 63 -> row.path_end,
+        input.length >= 2 && (input[0] == 47 || input[0] == 92) && (input[1] == 47 || input[1] == 92) -> |authority|::scheme(base),
+        input[0] == 47 || input[0] == 92 -> row.path,
+        _ -> directory(base, row.path_end)
+    }
+}
+
+machine combine(
+    base: @[u8],
+    row: |absolute|::Record,
+    input: @[u8],
+    joined: @mutable [u8]
+) -> u64
+    requires row.path_end <= base.length
+    ensures result <= joined.length
+    reaches none
+{
+    let end: u64 = prefix(base, row, input);
+    let length: u64 = match {
+        end == 0 || end > base.length || end > joined.length -> 0,
+        |absolute|::put(joined, 0, @base[..end], 0) != end -> 0,
+        _ -> |absolute|::put(joined, end, input, 0)
+    };
+    length
+}
+
+machine failure(
+    status: |authority|::Status
+) -> |absolute|::Record
+    reaches none
+{
+    mutable row: |absolute|::Record;
+    row.status = status;
+    row
+}
+
+// Parse the base even when the input appears absolute. An explicit
+// empty base is invalid. The result owns no buffers and indexes output.
+// Work must fit both inputs and the resolved preprocessed absolute URL.
+public machine resolve(
+    input: @[u8],
+    base: @[u8],
+    work: @mutable [u8],
+    joined: @mutable [u8],
+    output: @mutable [u8]
+) -> |absolute|::Record
+    reaches none
+{
+    let row: |absolute|::Record = |absolute|::parse(base, work, output);
+    let result: |absolute|::Record = match {
+        base.length == 0 -> failure(|authority|::Status::Invalid),
+        !(row.status in |authority|::Status::Ready) -> row,
+        input.length > work.length -> failure(|authority|::Status::Capacity),
+        !|bytes|::valid_utf8(input) || row.path_end > row.end || row.end > output.length -> failure(|authority|::Status::Unsupported),
+        _ -> {
+            let size: u64 = |authority|::preprocess(input, work);
+            let scheme: u64 = |authority|::scheme(@work[..size]);
+            let original: u64 = |authority|::scheme(@output[..row.end]);
+            match {
+                scheme > size || (scheme == 0 && has_scheme(@work[..size], 0)) -> failure(|authority|::Status::Unsupported),
+                scheme != 0 && scheme != original -> |absolute|::parse(input, work, output),
+                _ -> {
+                    let count: u64 = combine(@output[..row.end], row, @work[scheme..size], joined);
+                    match count == 0 {
+                        true -> failure(|authority|::Status::Capacity),
+                        false -> |absolute|::parse(@joined[..count], work, output)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
