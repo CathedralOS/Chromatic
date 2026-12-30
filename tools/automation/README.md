@@ -445,6 +445,20 @@ await withOrigin({backend: 'native', origin, peer, caFile}, async browser => {
 });
 ```
 
+To delegate destination lookup and routing to a trusted numeric
+[CONNECT proxy](../../docs/origin.md#explicit-connect-proxy), replace
+`peer` with the proxy grant. The example assumes a local proxy with
+permission to contact the granted HTTPS origin.
+
+```js
+const connectProxy = 'http://127.0.0.1:30660';
+await withOrigin({backend: 'native', origin, connectProxy, caFile}, async browser => {
+  const page = await browser.openURL(origin + '/');
+  console.log(await page.navigation());
+  await page.close();
+});
+```
+
 Use `page.navigateURL(url)` for a new absolute URL. An abort signal
 passed as `signal` to withOrigin ends network access for all its pages.
 Cached snapshots and local page actions may still be used until teardown.

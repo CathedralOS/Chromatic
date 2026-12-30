@@ -5,6 +5,16 @@ const [origin, peer, caFile, mode] = process.argv.slice(2);
 const grant = {backend: 'native', origin, peer, caFile};
 assert.match(origin, /^https:\/\/browser\.invalid:\d+$/);
 assert.ok(['127.0.0.1', '::1'].includes(peer));
+if (mode === 'tunnel' || mode === 'denied-proxy') {
+  delete grant.peer;
+  grant.connectProxy = process.argv[6];
+  grant.credentials = 'same-origin';
+  for (const change of [{peer}, {webSockets: true}, {serverEvents: true}, {stylesheets: true}, {http3Source: peer},
+    {connectProxy: 'http://127.1:1'}, {connectProxy: 'http://localhost:1'}, {connectProxy: 'http://127.0.0.1/path'},
+    {connectProxy: 'https://127.0.0.1'}, {connectProxy: 'http://user@127.0.0.1'}]) {
+    await assert.rejects(withOrigin({...grant, ...change}, () => assert.fail()), /grant/);
+  }
+}
 if (mode === 'styled' || mode === 'styled-h2') grant.stylesheets = true;
 if (mode === 'shared' || mode === 'anonymous' || mode === 'cancel-shared') {
   grant.profileSocket = 'wss://' + origin.slice(8) + '/chat?id=1';
@@ -22,6 +32,10 @@ await withOrigin(grant, async browser => {
   const offline = await browser.open('');
   assert.equal(offline.navigateURL, undefined);
   await offline.close();
+  if (mode === 'denied-proxy') {
+    await assert.rejects(browser.openURL(origin + '/start'));
+    return;
+  }
   if (grant.profileSocket) {
     assert.equal(browser.withSocket, undefined);
     await assert.rejects(browser.withProfileSocket(() => assert.fail()), /Visit a page/);
@@ -207,6 +221,11 @@ await withOrigin(grant, async browser => {
   assert.match(before.sha256, /^[a-f0-9]{64}$/);
   const [form, away] = (await page.links()).nodes;
   assert.equal(form.name, 'Form');
+  if (mode === 'tunnel') {
+    await assert.rejects(page.follow(away.handle), /refused/);
+    await assert.rejects(page.navigateURL(origin + '/away'));
+    assert.equal(await page.navigation(), before);
+  }
   if (mode === 'pages') {
     away.href = form.href;
     await assert.rejects(page.follow(away.handle), /refused/);

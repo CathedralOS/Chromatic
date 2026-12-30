@@ -17,7 +17,7 @@ Pass a canonical ASCII HTTPS origin with a DNS hostname, no slash, an
 independently chosen IPv4 or IPv6 literal in `peer`, and an absolute PEM
 bundle path in `caFile`. The origin determines the port. The original
 hostname remains the HTTP authority, TLS server name and certificate
-identity. Every HTTPS connection uses the numeric peer. The default
+identity. Direct HTTPS connections use the numeric peer. The default
 profile performs no name lookup. The optional [DNSSEC profile](#dnssec)
 adds an independent resolver grant. Neither profile requests a proxy or
 an alternative service. Keep the trust file and
@@ -56,6 +56,32 @@ scripts or submit forms. Subresource loading is off by default. It opens a fresh
 per hop. Limits include 1,024 navigations per profile, 4,363 URL bytes,
 256 KiB encoded and 64 KiB decoded per response, five seconds per hop
 and a 35-second transport watchdog per navigation once dequeued.
+
+## Explicit CONNECT proxy
+
+For a trusted HTTP proxy, omit `peer` and set `connectProxy` to a
+canonical HTTP origin with a numeric IPv4 or bracketed IPv6 address.
+No credentials, path, query or fragment are allowed on this origin.
+The proxy sees the destination hostname and port in plaintext. It
+resolves the hostname and selects the destination address, so only
+use this mode when the proxy is trusted to enforce address policy.
+TLS still authenticates the granted HTTPS name with the supplied CA.
+
+The [worker](../targets/origin/worker.omg) checks the proxy grant at
+startup and uses [one private proxy profile](../targets/origin/tunnel.omg).
+The launcher never reads proxy settings from the environment. Each page
+or approved redirect opens a new tunnel under the same grant. Cookie
+and HSTS updates apply to the next hop. Credentials default to omit.
+A refusal ends that request without a direct retry. A new proxy needs
+a new `withOrigin` scope. The proxy profile supports HTML navigation
+and history. It rejects DNSSEC, HTTP/3, linked CSS, WebSockets and
+event subscriptions. No proxy authentication is attempted.
+
+The [loopback test](../tests/origin.py) accepts exactly one synthetic
+authority and connects only to its local TLS peer. It checks a redirect,
+link navigation, HttpOnly cookie scope, a refused cross-origin redirect
+and a 407. All five CONNECT requests omit Cookie, Authorization and
+Proxy-Authorization. Only four TLS handshakes reach the origin.
 
 ## DNSSEC
 

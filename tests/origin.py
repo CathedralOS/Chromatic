@@ -13,6 +13,7 @@ from base64 import b64encode
 from hashlib import sha256
 import gzip
 import socket
+import select
 import ssl
 import subprocess
 import tempfile
@@ -134,12 +135,61 @@ class Origin(unittest.TestCase):
         self.origin = "https://" + self.authority
         self.peer = peer
 
-    def run_agent(self, mode):
-        run = subprocess.run(["node", "tests/origin.mjs", self.origin, self.peer, self.ca, mode],
+    def run_agent(self, mode, *args):
+        run = subprocess.run(["node", "tests/origin.mjs", self.origin, self.peer, self.ca, mode, *args],
                              cwd=ROOT, timeout=50, capture_output=True)
         self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
         self.assertTrue(all(host == self.authority for _, host, _ in self.seen))
         self.assertTrue(all(name == "browser.invalid" for name in self.names))
+
+    def test_connect_proxy(self):
+        self.serve("127.0.0.1")
+        authority = self.authority
+        destination = (self.peer, int(authority.split(":")[1]))
+        attempts = []
+
+        class Tunnel(BaseHTTPRequestHandler):
+            # Only the synthetic peer can receive bytes. The request never
+            # supplies a socket address, even when checking the authority.
+            def do_CONNECT(self):
+                attempts.append((self.path, self.headers.get("Cookie"),
+                                 self.headers.get("Authorization"), self.headers.get("Proxy-Authorization")))
+                if self.path != authority or self.server.deny:
+                    self.send_error(407)
+                    return
+                with socket.create_connection(destination, timeout=4) as upstream:
+                    self.send_response_only(200, "Connection Established")
+                    self.end_headers()
+                    self.connection.settimeout(4)
+                    routes = {self.connection: upstream, upstream: self.connection}
+                    while ready := select.select(list(routes), [], [], 6)[0]:
+                        for source in ready:
+                            data = source.recv(16384)
+                            if not data:
+                                return
+                            routes[source].sendall(data)
+
+            def log_message(self, *args):
+                pass
+
+        proxy = HTTPServer((self.peer, 0), Tunnel)
+        self.addCleanup(proxy.server_close)
+        proxy.deny = False
+        thread = Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(proxy.shutdown)
+        endpoint = f"http://127.0.0.1:{proxy.server_port}"
+        self.run_agent("tunnel", endpoint)
+        self.assertEqual(attempts, [(authority, None, None, None)] * 4)
+        proxy.deny = True
+        self.run_agent("denied-proxy", endpoint)
+        self.assertEqual(attempts, [(authority, None, None, None)] * 5)
+        self.assertEqual([(path, cookie) for path, _, cookie in self.seen], [
+            ("/start", None), ("/docs/index", "id=alpha"), ("/away", None),
+            ("/docs/form?x=1", "id=alpha"),
+        ])
+        self.assertEqual(self.names, ["browser.invalid"] * 4)
 
     def test_profile_socket(self):
         self.peer = "127.0.0.1"
