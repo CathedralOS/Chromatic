@@ -1,0 +1,130 @@
+// One origin, one explicitly chosen numeric peer, one private browser profile.
+// Document URLs and responses stay on the pipes. No pinless fixture fallback.
+use {chromatic_navigation}/exchange.omg as x;
+use {network_http3_browser}/session.omg as h3;
+use {network_http3_browser}/group.omg;
+
+use {network_navigation}/browser.omg;
+
+use {network_url}/host.omg as hosts;
+
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable grant: [u8; 268];
+    mutable ip: [u8; 64];
+    mutable ca: [u8; 4096];
+    mutable local: [u8; 64];
+    let l: u64 = argument(5, @mutable local[..]);
+    mutable mode: [u8; 16];
+    let g: u64 = argument(1, @mutable grant[..]);
+    let p: u64 = argument(2, @mutable ip[..]);
+    let c: u64 = argument(3, @mutable ca[..]);
+    let m: u64 = argument(4, @mutable mode[..]);
+    let credentials: u8 = match {
+        m == 4 && @mode[..4] == "omit" -> |browser|::OMIT,
+        m == 11 && @mode[..11] == "same-origin" -> |browser|::SAME_ORIGIN,
+        _ -> 255
+    };
+    mutable sheets: [u8; 16];
+    let opt: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(6, @mutable sheets[..]);
+    let styles: bool8 = match opt {
+        |args|::ArgumentRead::Ok { length } -> length == 6 && @sheets[..6] == "styles",
+        _ -> false
+    };
+    let result: i32 = match (styles || (opt in |args|::ArgumentRead::End)) && g > 0 && g < 268 && p > 0 && p < 64 && c > 0 && c < 4096 && ca[0] == 47
+            && l > 0 && l < 64 && credentials != 255 {
+        true -> blocks? open(@grant[..g], @local[..l], @ip[..p], @ca[..c], credentials, styles),
+        false -> 64
+    };
+    |proc|::ProcessExit::exit_process(result)
+}
+
+machine argument(
+    index: u64,
+    b: @mutable [u8]
+) -> u64 {
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, b);
+    transition r {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    }
+}
+
+machine open(
+    grant: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    credentials: u8,
+    styles: bool8
+) -> i32
+    blocks?
+    terminates?
+{
+    let v4: bool8 = |hosts|::parse(source, false).kind == |hosts|::IPV4 && |hosts|::parse(peer, false).kind == |hosts|::IPV4;
+    let a: |hosts|::Host = |hosts|::parse(source, !v4);
+    let b: |hosts|::Host = |hosts|::parse(peer, !v4);
+    mutable state: |h3|::Session;
+    mutable r: |x|::Request;
+    let result: i32 = match {
+        !v4 && (a.kind != |hosts|::IPV6 || b.kind != |hosts|::IPV6) -> 77,
+        |x|::begin(@mutable r, styles) != 0 -> 74,
+        v4 -> blocks? session(@mutable state, @mutable r, @a.address[..4], @b.address[..4], grant, ca, credentials, 1024, 0),
+        _ -> blocks? session(@mutable state, @mutable r, @a.address[..], @b.address[..], grant, ca, credentials, 1024, 0)
+    };
+    |h3|::revoke(@mutable state);
+    result
+}
+
+machine session(
+    state: @mutable |h3|::Session,
+    r: @mutable |x|::Request,
+    source: @[u8],
+    peer: @[u8],
+    grant: @[u8],
+    ca: @[u8],
+    credentials: u8,
+    budget: u64,
+    step: i32
+) -> i32
+    blocks?
+    terminates?
+{
+    let n: u64 = |x|::count(r);
+    let next: i32 = match {
+        step == 0 -> blocks? |x|::read(r, budget),
+        step == |x|::FETCH -> {
+            let result: |h3|::Result = blocks? |h3|::visit(state, credentials, 1, grant, ca, |h3|::Destination::Origin, source, peer, 5000, @mutable r.jobs[0]);
+            let status: u8 = result.outcome;
+            blocks? |x|::page(r, grant, status)
+        },
+        step == |x|::SHEETS && n > 0 && n <= 8 -> {
+            let result: |h3|::Result = blocks? |group|::resources(
+                state,
+                credentials,
+                1,
+                grant,
+                ca,
+                |h3|::Destination::Origin,
+                source,
+                peer,
+                5000,
+                @mutable r.batch.jobs[..n]
+            );
+            let status: u8 = result.outcome;
+            |x|::complete(r, status)
+        },
+        _ -> 74
+    };
+    transition {
+        next > 0 || (step == 0 && next == 0) -> next,
+        next == 0 && budget > 0 -> blocks? session(state, r, source, peer, grant, ca, credentials, budget - 1, 0),
+        next == 0 -> 64,
+        _ -> blocks? session(state, r, source, peer, grant, ca, credentials, budget, next)
+    }
+}

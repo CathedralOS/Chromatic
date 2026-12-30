@@ -11,7 +11,8 @@ import {networkJournal} from './events.mjs';
 import {socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 
-const executable = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
+const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
+const quic = fileURLToPath(new URL('../../build/targets/origin_quic/chromatic_origin_quic', import.meta.url));
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function text(value, limit) {
@@ -37,11 +38,11 @@ function attachments(bytes) {
   return count ? bytes : undefined;
 }
 
-function decode(origin, bytes, id, styled) {
+function decode(origin, bytes, id, styled, http3) {
   const version = bytes[0];
   const redirects = bytes[1];
   const n = bytes.readUInt32BE(2);
-  if (![1, 2].includes(version) || redirects > 5 || !n || n > 4363 || n + 6 > bytes.length ||
+  if ((http3 ? version !== 3 : ![1, 2].includes(version)) || redirects > 5 || !n || n > 4363 || n + 6 > bytes.length ||
       (styled && bytes.length < n + 14)) throw new Error('Invalid origin response');
   const requestURL = bytes.toString('latin1', 6, 6 + n);
   if (!requestURL.startsWith(origin + '/') || /[^!-~]|#/.test(requestURL)) {
@@ -58,19 +59,30 @@ function decode(origin, bytes, id, styled) {
   return {html, navigation, linked};
 }
 
-export async function withOrigin({backend, origin, peer, caFile, credentials = 'omit', stylesheets = false, webSockets = false, signal}, run) {
+export async function withOrigin({backend, origin, peer, caFile, credentials = 'omit', stylesheets = false, webSockets = false, http3Source, signal}, run) {
   if (typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
       !text(peer, 63) || !isIP(peer) || peer.includes('%') ||
       !text(caFile, 4095) || !isAbsolute(caFile) || !['omit', 'same-origin'].includes(credentials)) {
     throw new TypeError('Invalid origin grant');
   }
+  const http3 = http3Source !== undefined;
+  if (http3 && (!text(http3Source, 63) || http3Source.includes('%') ||
+      isIP(peer) !== isIP(http3Source) || webSockets)) throw new TypeError('Invalid HTTP/3 grant');
+  const executable = http3 ? quic : https;
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
   if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');
   const revision = 'sha256:' + digest(await readFile(executable));
   signal?.throwIfAborted();
-  const child = spawn(executable, [origin, peer, caFile, credentials, ...(stylesheets ? ['styles'] : [])],
-    {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
+  const args = [origin, peer, caFile, credentials];
+  const env = {PATH: ''};
+  if (http3) {
+    args.push(http3Source);
+    // Only the explicitly selected native QUIC provider needs this path.
+    if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
+  }
+  if (stylesheets) args.push('styles');
+  const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
   const sockets = webSockets && socketGroup(executable, origin, peer, caFile);
   const read = reader(child.stdout);
   const journal = networkJournal();
@@ -119,7 +131,7 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
       return read(length);
     });
     if (!result) throw new Error('Origin navigation refused or failed');
-    return decode(origin, result, id, stylesheets);
+    return decode(origin, result, id, stylesheets, http3);
   }
 
   async function observe(url) {

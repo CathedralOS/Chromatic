@@ -40,13 +40,13 @@ Edits to the returned link metadata cannot change its destination.
 Replacing the content locally removes the navigation base. Offline
 documents have no URL-loading methods.
 
-Only a complete HTTP/1.1 or HTTP/2 200 response of type `text/html` or
+Only a complete HTTP/1.1, HTTP/2 or HTTP/3 200 response of type `text/html` or
 `text/html; charset=utf-8` with valid UTF-8 replaces the current page.
 These MIME spellings are exact. On rejection the old document and its
 handles survive. Network may have already processed cookies or HSTS
 from a response. A successful replacement invalidates prior handles.
 `navigation()` returns a session-local ID, final request URL, redirect count, HTTP version
-(1 or 2) and the observed SHA-256 of the decoded bytes. That digest is
+(1, 2 or 3) and the observed SHA-256 of the decoded bytes. That digest is
 computed after receipt. Treat URLs, digests and page contents as private.
 
 The prototype uses the existing static HTML backend. It does not execute
@@ -54,6 +54,36 @@ scripts or submit forms. Subresource loading is off by default. It opens a fresh
 per hop. Limits include 1,024 navigations per profile, 4,363 URL bytes,
 256 KiB encoded and 64 KiB decoded per response, five seconds per hop
 and a 35-second transport watchdog per navigation once dequeued.
+
+## Live HTTP/3
+
+Pass `http3Source` to `withOrigin` to select the separate
+[QUIC executable](../targets/origin_quic/origin.omg). Supply a numeric
+local address in the same family as the numeric peer. The service binds
+that source and contacts the granted origin port over UDP. It checks the
+original DNS name for TLS and HTTP authority. No TCP fallback, alternate
+port selection or secure WebSocket mode is enabled. To use WSS, create
+a separate HTTPS session with its own grant.
+
+**Trust differs by provider.** The QUIC CA file extends quiche's roots.
+The HTTPS provider replaces the default trust database. Each session
+has its own process, HSTS rules and cookie jar. Never reuse session state
+across these trust configurations. Only use trusted provider directories
+in `LD_LIBRARY_PATH`, which the automation adapter forwards to the QUIC
+process. It does not forward that variable to the offline renderer.
+
+Each HTTP/3 page hop uses a new connection. Up to eight stylesheets share
+another connection. Both use a five-second limit per exchange. This
+profile accepts identity coding through 64 KiB per response. The
+[shared exchange](../targets/navigation/exchange.omg) checks redirects,
+MIME, styles and output framing for both transports.
+
+Follow the [provider setup](hosted.md#http3) and run
+`python3 tools/verify.py quic`. The [test](../tests/origin_quic.mjs)
+checks both loopback families, wrong trust, source validation, navigation
+after a refused page, an integrity mismatch and parallel styles. The
+independent peer records request paths and stream IDs. The final PNG
+must match the inline stylesheet rendering.
 
 ## Linked stylesheets
 

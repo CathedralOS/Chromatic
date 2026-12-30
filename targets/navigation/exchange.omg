@@ -1,0 +1,150 @@
+// The trusted transport owns its session, route and credentials.
+// These helpers own pipe framing, redirects and renderer admission.
+use styles.omg as css;
+use {chromatic_engine}/application/frame.omg;
+use {chromatic_engine}/application/trace.omg;
+use {network_navigation}/session.omg as nav;
+use {omega}/language/core/collections/slice.omg;
+public data Request {
+    jobs: [|nav|::Resource; 1];
+    batch: |css|::Batch;
+    styles: bool8;
+    hops: u64;
+}
+public const SHEETS: i32 = -2;
+public const FETCH: i32 = -3;
+
+public machine begin(
+    r: @mutable Request,
+    styles: bool8
+) -> i32 {
+    r.styles = styles;
+    transition styles {
+        true -> |trace|::write("CHO2"),
+        false -> |trace|::write("CHO1")
+    }
+}
+
+public machine read(
+    r: @mutable Request,
+    budget: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    r.hops = 0;
+    mutable bytes: [u8; 4];
+    let n: u64 = match blocks? |frame|::read_word(@mutable bytes[..], 0) {
+        |frame|::Integer::Ready { size } -> size,
+        _ -> 4364
+    };
+    let result: i32 = match {
+        n == 0 -> 0,
+        budget == 0 || n > 4363 -> 64,
+        blocks? |frame|::read_exact(@mutable r.jobs[0].address[..n], 0) != 0 -> 64,
+        _ -> {
+            r.jobs[0].size = n;
+            r.jobs[0].max_encoded = 262144;
+            r.jobs[0].max_decoded = 65536;
+            FETCH
+        }
+    };
+    result
+}
+
+public machine page(
+    r: @mutable Request,
+    grant: @[u8],
+    status: u8
+) -> i32
+    blocks?
+    terminates?
+{
+    let outcome: u8 = r.jobs[0].page.outcome;
+    let path: u64 = r.jobs[0].page.target.path_length;
+    let next: u64 = grant.length +| path;
+    let moved: bool8 = outcome == |nav|::REDIRECT && (status == |nav|::STOPPED || status == |nav|::REDIRECT);
+    let valid: bool8 = (outcome == |nav|::OK || moved) && path > 0 && path <= 4096 && next <= 4363 && |slice|::copy_bytes_range(
+        grant,
+        @mutable r.jobs[0].address[..],
+        0,
+        0,
+        grant.length
+    ) && |slice|::copy_bytes_range(@r.jobs[0].page.target.path[..], @mutable r.jobs[0].address[..], 0, grant.length, path);
+    r.jobs[0].size = next;
+    let result: i32 = match {
+        status == |nav|::REFUSED || outcome == |nav|::REFUSED -> |frame|::header(1, 0),
+        moved && valid && r.hops < 5 -> {
+            r.hops = r.hops +| 1;
+            FETCH
+        },
+        !valid || status != |nav|::OK || outcome != |nav|::OK -> |frame|::header(2, 0),
+        !accepted(@r.jobs[0]) -> |frame|::header(3, 0),
+        !r.styles -> emit(@r.jobs[0], r.hops, false, @r.batch),
+        _ -> {
+            let ready: bool8 = blocks? |css|::collect(grant, @r.jobs[0], @mutable r.batch);
+            match {
+                !ready -> |frame|::header(3, 0),
+                r.batch.links.count > 0 -> SHEETS,
+                _ -> emit(@r.jobs[0], r.hops, true, @r.batch)
+            }
+        }
+    };
+    result
+}
+
+public machine complete(
+    r: @mutable Request,
+    status: u8
+) -> i32 {
+    let ok: bool8 = status == |nav|::OK && |css|::verify(@mutable r.batch, 0);
+    transition ok {
+        true -> emit(@r.jobs[0], r.hops, true, @r.batch),
+        false -> |frame|::header(3, 0)
+    }
+}
+
+machine accepted(
+    job: @|nav|::Resource
+) -> bool8 {
+    let media: u64 = job.page.media.length;
+    let html: bool8 = (media == 9 && @job.page.media.bytes[..9] == "text/html") || (media == 24 && @job.page.media.bytes[..24] == "text/html; charset=utf-8");
+    html && job.page.status == 200 && job.page.length <= 65536 && job.version >= 1 && job.version <= 3
+}
+
+machine emit(
+    job: @|nav|::Resource,
+    hops: u64,
+    styles: bool8,
+    batch: @|css|::Batch
+) -> i32 {
+    let n: u64 = job.size;
+    let length: u64 = job.page.length;
+    let version: u8 = (job.version & 255) as u8;
+    let result: i32 = match {
+        length > 65536 || n > 4363 || hops > 5 -> |frame|::header(3, 0),
+        |frame|::header(0, 6 +| n +| length +| batch.extra) != 0 -> 74,
+        _ -> {
+            let metadata: [u8; 6] = [
+                version,
+                hops as u8,
+                0,
+                0,
+                ((n >> 8) & 255) as u8,
+                (n & 255) as u8
+            ];
+            match |trace|::write(@metadata[..]) == 0 && |trace|::write(@job.address[..n]) == 0 && (!styles || |css|::word(length)) && (length == 0
+                    || |trace|::write(@job.bytes[..length]) == 0) && (!styles || |css|::send(batch)) {
+                true -> 0,
+                false -> 74
+            }
+        }
+    };
+    result
+}
+
+public machine count(
+    r: @Request
+) -> u64 {
+    r.batch.links.count
+}

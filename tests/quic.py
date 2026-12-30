@@ -105,6 +105,22 @@ class Quic(unittest.TestCase):
             self.assertEqual(result.stdout, b"")
         return result.stdout
 
+    def test_live_origins(self):
+        for family, peer in [("ipv4", "127.0.0.1"), ("ipv6", "::1")]:
+            log = self.logs[family]
+            start = log.stat().st_size
+            result = subprocess.run(
+                ["node", "tests/origin_quic.mjs", self.origins[family], peer, self.ca],
+                cwd=ROOT, timeout=45, input=b"", capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, render(INLINE))
+            requests = re.findall(rb"http: stream (0x[0-9a-f]+) \[:path: ([^\]]+)\]", log.read_bytes()[start:])
+            self.assertEqual([(int(stream, 16), path.decode()) for stream, path in requests],
+                             [(0, "/index.html"), (0, "/docs/page.html"), (0, "/first.css?q"), (4, "/last.css"),
+                              (0, "/away.html"), (0, "/bad.html"), (0, "/first.css?q"),
+                              (4, "/last.css"), (0, "/index.html"), (0, "/eight.html")]
+                             + [(4*i, "/first.css") for i in range(7)] + [(28, "/last.css")])
+
     def test_document(self):
         for family in self.origins:
             self.assertEqual(self.navigate("/index.html", 0, mode=family), render(DOC))
