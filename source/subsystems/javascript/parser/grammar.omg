@@ -17,6 +17,7 @@ public data Phase [copy] {
     case Restricted;
     case Call;
     case Arguments;
+    case Group;
     case Property;
     case End;
     case StringStatement(start: u64);
@@ -117,6 +118,11 @@ machine primary(
                 _ -> Action::Unsupported
             }
         },
+        |lex|::Kind::Punctuation ->
+            match raw == "(" {
+                true -> Action::Advance { phase: Phase::Group },
+                false -> Action::Unsupported
+            },
         |lex|::Kind::Template { form as _, cooking as _ } -> template(kind, false),
         |lex|::Kind::Numeric { form as _, bigint as _ } -> complete,
         |lex|::Kind::Quoted { escaped as _, legacy as _ } ->
@@ -141,7 +147,7 @@ machine constructor(
 {
     let action: Action = match {
         (token.kind in |lex|::Kind::End) || raw == ";" || raw == "}" || raw == "]" || raw == ")" || raw == "," -> Action::Invalid,
-        raw == "new" -> Action::Unsupported,
+        raw == "new" || raw == "(" -> Action::Unsupported,
         _ -> {
             let next: Action = primary(token.kind, raw, token.start, false, strict);
             match next in Action::Advance {
@@ -185,6 +191,7 @@ public data Enclosure [copy] {
     case Declaration;
     case Call;
     case Member;
+    case Group(composite: bool8);
 }
 
 public machine step(
@@ -202,6 +209,7 @@ public machine step(
     let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";" || raw == "}";
     let call: bool8 = enclosure in Enclosure::Call;
     let member: bool8 = enclosure in Enclosure::Member;
+    let group: bool8 = enclosure in Enclosure::Group;
     let callee: bool8 = phase in Phase::Callee;
     let complete: bool8 = callee || (phase in Phase::Reference) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call) || (phase in Phase::End) || (phase in Phase::StringStatement);
     let operator: |operators|::Family = |operators|::classify(raw);
@@ -223,12 +231,31 @@ public machine step(
                 token.kind in |lex|::Kind::Private -> Action::Unsupported,
                 _ -> Action::Invalid
             },
-        (call || member) && terminator -> Action::Invalid,
+        (call || member || group) && terminator -> Action::Invalid,
+        // An empty group or a trailing comma may introduce arrow parameters.
+        // Do not diagnose those before recognizing the cover grammar.
+        (phase in Phase::Group) && raw == ")" -> Action::Unsupported,
+        group && raw == ")" && complete ->
+            match enclosure {
+                Enclosure::Group { composite } ->
+                    match {
+                        composite -> Action::Advance { phase: Phase::End },
+                        (phase in Phase::Reference) || (phase in Phase::Restricted) || (phase in Phase::Call) ->
+                            Action::Advance { phase: phase },
+                        _ -> Action::Advance { phase: Phase::End }
+                    },
+                _ -> Action::Unsupported
+            },
         member && raw == ")" -> Action::Invalid,
         raw == "]" ->
             match member && complete {
                 true -> Action::Advance { phase: Phase::Reference },
                 false -> Action::Invalid
+            },
+        phase in Phase::Group ->
+            match raw == "," {
+                true -> Action::Invalid,
+                false -> primary(token.kind, raw, token.start, false, strict)
             },
         phase in Phase::Arguments ->
             match {
@@ -263,6 +290,7 @@ public machine step(
         (complete || (phase in Phase::Bound)) && raw == "," ->
             match {
                 call -> Action::Advance { phase: Phase::Arguments },
+                group -> Action::Advance { phase: Phase::Group },
                 enclosure in Enclosure::Declaration -> Action::Advance { phase: Phase::Binding },
                 _ -> Action::Advance { phase: Phase::Initializer }
             },

@@ -236,20 +236,28 @@ prologue. It has no access to a page, realm or external services.
   question. Defer computed constructors, nested `new new` prefixes,
   `new.target` and constructors that use tagged templates.
 - A computed key takes an expression. Its commas stay inside the
-  brackets, even in `var x = f(o[a, b], c), y`. Each open bracket
-  stores its enclosing call depth. The 129th simultaneous computed
-  access returns `Unsupported`. Calls alone use no bracket slots.
+  brackets, even in `var x = f(o[a, b], c), y`.
   An unescaped `let` at the start of a statement followed by `[`
   may introduce a declaration, so defer it even across a line break.
+- [Parentheses](https://tc39.es/ecma262/#sec-grouping-operator)
+  preserve a single reference. For instance, `(obj[k]) = y` is valid.
+  A comma, assignment or binary operator at the same level produces
+  a value, so `(x, y) = z` is invalid. Empty parentheses and a final
+  comma before a closing parenthesis in a group may signal arrow
+  parameters. Defer those cases.
+- A [shared stack](../source/subsystems/javascript/parser/nesting.omg)
+  records opening call depths for computed keys and groups. It holds
+  128 such delimiters at once. The next opening bracket or grouping
+  parenthesis reports `Unsupported`. Calls alone use no stack slots.
 - Recognize [binary expressions](../source/subsystems/javascript/parser/operators.omg)
   with arithmetic, exponentiation, shifts, bitwise, equality, relational,
   logical and coalescing operators. A binary expression cannot be an
   assignment target. Inside `a + f(x = 1)`, the argument starts its own
   expression, so its assignment is legal. Mixing `??` with `||` or `&&`
-  in one chain is a syntax error. A call or computed key can contain an
-  independent chain. Parenthesized grouping remains unsupported.
+  in one chain is a syntax error. A call, computed key or parenthesized
+  expression can contain an independent chain.
 - The parser stores up to 128 simultaneous binary chains, keyed by the
-  enclosing call and bracket depths. The next nested chain reports
+  enclosing call and delimiter depths. The next nested chain reports
   `Unsupported`. More operators at the same level reuse the entry.
   Recognition checks operand placement and early errors. Constructing
   a tree in precedence order and evaluating operators remain open.
@@ -267,7 +275,7 @@ prologue. It has no access to a page, realm or external services.
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
   breaks inside comments count. Never insert inside a call argument
-  list or a computed key. Bracket access can continue a quoted
+  list, computed key or group. Bracket access can continue a quoted
   expression across a line break, preventing it from acting as a
   directive. Defer ambiguous operator continuations.
 - A standalone quoted expression can enable strict mode only after its

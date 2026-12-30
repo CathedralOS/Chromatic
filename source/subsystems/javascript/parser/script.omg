@@ -1,3 +1,4 @@
+use subsystems/javascript/parser/nesting.omg as delimiters;
 use subsystems/javascript/parser/operators.omg;
 use subsystems/javascript/tokens.omg as lex;
 use subsystems/javascript/identifiers.omg as names;
@@ -18,15 +19,6 @@ public data Result [copy] {
     status: Status;
     next: u64;
     strict: bool8;
-}
-
-// Calls and statement blocks only need depths. Each computed member
-// additionally records its opening call depth in the caller-owned stack.
-data Nesting [copy] {
-    calls: u64;
-    blocks: u64;
-    keys: u64;
-    declaration: bool8;
 }
 
 machine update(
@@ -58,24 +50,25 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     input: @[u8],
     i: u64,
     previous: |grammar|::Phase,
-    members: @mutable [u64],
+    frames: @mutable [|delimiters|::Frame],
     operators: @mutable |operators|::Stack,
-    nesting: Nesting,
+    nesting: |delimiters|::Cursor,
     before: |directives|::Prologue
 ) -> Result
-    requires nesting.calls <= i, nesting.blocks <= i, i <= input.length, nesting.keys <= members.length
+    requires nesting.calls <= i, nesting.blocks <= i, i <= input.length, nesting.used <= frames.length
     ensures result.next <= input.length
     terminates by input.length - i
     reaches none
 {
     let depth: u64 = nesting.calls;
-    let used: u64 = nesting.keys;
+    let used: u64 = nesting.used;
     let blocks: u64 = nesting.blocks;
     let goal: |punct|::Goal = match previous {
         |grammar|::Phase::Statement -> |punct|::Goal::RegExp,
         |grammar|::Phase::Constructor -> |punct|::Goal::RegExp,
         |grammar|::Phase::Throw -> |punct|::Goal::RegExp,
         |grammar|::Phase::Initializer -> |punct|::Goal::RegExp,
+        |grammar|::Phase::Group -> |punct|::Goal::RegExp,
         |grammar|::Phase::Arguments -> |punct|::Goal::RegExp,
         _ -> |punct|::Goal::Div
     };
@@ -88,15 +81,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     // A semicolon (explicit or inserted) ends the outer declaration.
     // Nested calls never replace this state.
     let binding_list: bool8 = nesting.declaration && !(phase in |grammar|::Phase::Statement);
-    // Only computed members need a stack slot. At their opening call
-    // depth the next closing delimiter must be a bracket. At a greater
-    // depth it must close an argument list.
-    let enclosure: |grammar|::Enclosure = match {
-        used > 0 && members[used - 1] == depth -> |grammar|::Enclosure::Member,
-        depth > 0 -> |grammar|::Enclosure::Call,
-        binding_list -> |grammar|::Enclosure::Declaration,
-        _ -> |grammar|::Enclosure::Statement
-    };
+    let enclosure: |grammar|::Enclosure = |delimiters|::enclosure(frames, nesting, binding_list);
     let scope: |directives|::Prologue = match insert {
         true -> update(input, i, previous, |grammar|::Phase::Statement, before),
         false -> before
@@ -109,22 +94,12 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     };
     let raw: @[u8] = @input[token.start..token.next];
     // Close only the chain at the current pair of depths, before
-    // the enclosing call or key is popped. ASI also starts a new chain.
+    // the enclosing call, group or key is popped. ASI also starts a new chain.
     match insert || raw == ";" || raw == "}" || raw == "," || raw == ")" || raw == "]" {
         true -> {
             |operators|::finish(operators, depth, used);
         },
         false -> {}
-    };
-    let level: u64 = match {
-        raw == "(" && depth < input.length -> depth + 1,
-        raw == ")" && depth > 0 -> depth - 1,
-        _ -> depth
-    };
-    let braces: u64 = match {
-        raw == "{" && blocks < input.length -> blocks + 1,
-        raw == "}" && blocks > 0 -> blocks - 1,
-        _ -> blocks
     };
     let unsupported: Result = Result {
         status: Status::Unsupported,
@@ -177,24 +152,13 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
                                         next: input.length,
                                         strict: state.strict
                                     },
-                                token.next == i || level > token.next || braces > token.next -> unsupported,
-                                raw == "[" && used == members.length -> unsupported,
+                                token.next == i -> unsupported,
                                 _ -> {
-                                    let count: u64 = match {
-                                        raw == "[" && used < members.length -> {
-                                            members[used] = depth;
-                                            used + 1
-                                        },
-                                        raw == "]" && used > 0 -> used - 1,
-                                        _ -> used
-                                    };
-                                    let after: Nesting = Nesting {
-                                        calls: level,
-                                        blocks: braces,
-                                        keys: count,
-                                        declaration: binding_list || (next in |grammar|::Phase::Binding)
-                                    };
-                                    run::<Read, Check>(input, token.next, next, members, operators, after, state)
+                                    let after: |delimiters|::Cursor = |delimiters|::advance(frames, nesting, enclosure, binding_list, raw, next, token.next);
+                                    match {
+                                        after.limit || after.calls > token.next || after.blocks > token.next || after.used > frames.length -> unsupported,
+                                        _ -> run::<Read, Check>(input, token.next, next, frames, operators, after, state)
+                                    }
                                 }
                             }
                     }
@@ -210,10 +174,10 @@ public machine parse_with<const Read: |lex|::NameReader, const Check: |names|::L
     ensures result.next <= input.length
     reaches none
 {
-    mutable members: [u64; 128];
+    mutable frames: [|delimiters|::Frame; 128];
     mutable operators: |operators|::Stack;
-    mutable empty: Nesting;
-    run::<Read, Check>(input, 0, |grammar|::Phase::Statement, @mutable members[..], @mutable operators, empty, |directives|::begin(false))
+    mutable empty: |delimiters|::Cursor;
+    run::<Read, Check>(input, 0, |grammar|::Phase::Statement, @mutable frames[..], @mutable operators, empty, |directives|::begin(false))
 }
 
 public machine parse(
