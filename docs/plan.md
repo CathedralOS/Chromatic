@@ -134,11 +134,11 @@ for deeply nested trees.
 ## Document encoding
 
 The [encoding fixture target](encoding.md) uses the Strings registry for
-220 of 228 web labels across 38 encodings. GBK and gb18030 share the
-web decoder. Check the ISO-2022-JP escape states and EOF recovery before
-admitting its two labels. Keep the replacement sentinel out of the
-explicit decoder interface. Track the four [Big5 differences](encoding.md#big5-double-mappings)
-during reference upgrades.
+222 of 228 web labels across 39 encodings. GBK and gb18030 share the
+web decoder. The other six labels name the replacement sentinel. Keep it
+out of the explicit decoder interface. Track the eight
+[Chromium differences](encoding.md#chromium-differences) during reference
+upgrades.
 The [HTML prescan](encoding.md#html-byte-prescan) returns candidate spans
 within the first 1,024 bytes. The optional target resolves these against
 Strings and tests signature, transport, declaration and fallback precedence.
