@@ -375,6 +375,23 @@ adds a MathML `a` element with HTML link semantics. That extension
 remains open. Embedded HTML and SVG links inside MathML use their
 own namespace rules.
 
+The [required attribute rules](../source/subsystems/html/forms/requirements.omg)
+resolve [`:required`](https://html.spec.whatwg.org/multipage/semantics-other.html#selector-required)
+and [`:optional`](https://html.spec.whatwg.org/multipage/semantics-other.html#selector-optional).
+They apply to HTML selects, textareas and inputs except hidden, range,
+color, submit, image, reset and button states. Unknown input types use
+the text state. The presence of the boolean attribute counts even for
+`required=false`. Disabled or read-only controls retain their status.
+Radio buttons are tested individually. Checking whether a group has a
+missing value is a separate constraint validation operation.
+
+Native and Firefox agree on 48/48 queries. Chromium agrees on 38/48.
+The difference is visible in `<input type=hidden required>` and
+`<button required></button>`. Chromium selects both with `:optional`.
+HTML excludes both, as do native and Firefox. The [differential tests](../tests/css/query_blink.py)
+check the ordered positions in each engine, including negated,
+adjacent and enabled selectors.
+
 The [form state matcher](../source/subsystems/css/matching/controls.omg)
 supports `:enabled` and `:disabled` on HTML buttons, inputs, textareas,
 selects, fieldsets, options and option groups. A disabled fieldset

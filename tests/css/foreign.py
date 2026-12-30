@@ -93,3 +93,29 @@ def mixed_controls():
         'input:checked + svg', 'mtext input:enabled',
     ]
     return [{"html": "<!doctype html>" + html, "selectors": selectors} for html in documents]
+
+
+def required_controls():
+    kinds = ['text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month', 'week',
+             'time', 'datetime-local', 'number', 'checkbox', 'radio', 'file', 'hidden',
+             'range', 'color', 'submit', 'image', 'reset', 'button', 'unknown', '']
+    documents = [
+        ''.join(f'<input type="{kind.upper()}"{attr}>' for kind in kinds for attr in ('', ' required')),
+        ('<form><input type=radio name=x required><input type=radio name=x>'
+         '<fieldset disabled><input required readonly><textarea readonly></textarea>'
+         '<select required><option></option></select></fieldset><button required></button>'
+         '<input type=" hidden " required=false><input type=hidden required><select></select>'
+         '<textarea required></textarea><output required></output></form>'),
+        ('<input><svg><input required=""/><select/><foreignObject><input required>'
+         '<textarea></textarea></foreignObject></svg><math><input required=""/>'
+         '<mtext><select required></select></mtext></math><div required></div>'
+         '<template><input required></template>'),
+    ]
+    selectors = [
+        '*', ':required', ':optional', 'input:REQUIRED', ':is(:optional, :required)',
+        '[required]:not(:required)', 'input:not(:optional)', ':disabled:required',
+        ':enabled:optional', 'input:required + input:optional', 'select:required',
+        'textarea:optional', 'svg :required', 'math :optional', 'form:has(:required)',
+        ':required:not(:optional)',
+    ]
+    return [{"html": "<!doctype html>" + html, "selectors": selectors} for html in documents]
