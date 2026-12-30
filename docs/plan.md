@@ -51,8 +51,8 @@ only the synthetic root is on the stack.
 
 ### NUL handling
 
-Native passes all 776 selected WPT cases with scripts disabled. Pinned
-Chromium passes 768. Five failures are in `plain-text-unsafe.dat`.
+Native passes all 794 selected WPT cases with scripts disabled. Pinned
+Chromium passes 785. Five failures are in `plain-text-unsafe.dat`.
 The [runner](../tests/trees.py) checks both the indices and the digest of
 the failing trees. The [Blink tests](../tests/blink.py) also check minimized
 CDATA and RCDATA examples.
@@ -97,6 +97,17 @@ The independent check used parse5 8.0.0 with
 `defaultTreeAdapter.createElement('template', html.NS.HTML, [])` as the
 first argument to `parseFragment`, the fragment as the second and
 `{scriptingEnabled: false}` as the third. This is an optional diagnostic.
+
+### Head noscript recovery
+
+[In head noscript](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inheadnoscript),
+a second `head` start tag is ignored. In `noscript01.dat` case 13 the
+following comment therefore belongs under `noscript`. Pinned Chromium
+places it directly under `head`. The [Blink regression](../tests/blink.py)
+checks both results for `<noscript><head><!--x-->`. With
+`{scriptingEnabled: false}`, parse5 8.0.0 agrees with WPT and Chromatic.
+An `html` start tag takes a different path in case 2. It adds missing
+attributes to the root without closing `noscript`.
 
 ### Next work
 
