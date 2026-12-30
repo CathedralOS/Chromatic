@@ -132,18 +132,31 @@ This is an experimental parser for trusted fixtures. Table structure includes im
 The first CSS module parses single values independently of the DOM. It accepts
 the 148 named colors, 3, 4, 6 and 8 digit hex colors, `transparent`,
 `currentColor`, `inherit`, `initial` and `unset`. Keywords use ASCII case
-folding. Comments and whitespace can surround a token. Functions, escapes,
-system colors and the rest of CSS syntax remain open.
+folding. Comments and whitespace can surround a token.
+
+Comma-separated `rgb()` and `rgba()` accept three decimal numbers or three
+percentages, plus optional alpha as a number or percentage. The parser
+clamps each channel, then rounds to the nearest byte with ties upward.
+Modern space-separated syntax, exponents, escapes, system colors and other
+functions remain open.
+
+```sh
+omega build --build-dir build/rgb rgb_tests.omg </dev/null
+build/rgb/rgb_tests </dev/null
+omega run rgb_tests.omg </dev/null
+```
+
+The separate color and declaration suite uses the following commands.
 
 ```sh
 omega build --build-dir build/colors color_tests.omg </dev/null
 python3 tests/colors.py
 ```
 
-The [runner](tests/colors.py) reads 655 data rows from four pinned CSS Color
+The [runner](tests/colors.py) reads 685 data rows from five pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local color checks, 25 declaration
+as the fixtures. Each executable also runs 37 local color checks, 34 declaration
 checks and 17 sizing checks.
 The declaration tests exercise inline `color` and `background-color` values,
 source order, `!important`, inheritance and recovery after invalid syntax.
@@ -274,7 +287,8 @@ file**, including references. Only the test-to-reference check applies WPT
 fuzzy metadata. The runner accepts one same-directory `rel=match` reference
 and optional reference-specific numerical ranges. It checks the observed
 maximum channel difference and count of differing pixels against the
-inventory. The first three pairs test the WPT comparison rules themselves.
+inventory. Three infrastructure pairs test the comparison rules themselves. One CSS
+Color pair tests clamping in a translucent legacy RGB background.
 
 Layout ignores links whose `rel` is exactly `match`, `mismatch`, `author` or
 `help`. The engine never fetches an `href`. The test runner downloads only

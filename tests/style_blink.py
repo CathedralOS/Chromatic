@@ -45,6 +45,15 @@ class ComputedColors(unittest.TestCase):
             "<div style='color:&#35;abcdef' STYLE='color:teal'>",
         ])
 
+    def test_legacy_rgb(self):
+        self.compare([
+            "<div style='color:rgb(255, 0, 0); background-color:rgba(0, 0, 255, .5)'>",
+            "<div style='color:rGbA(-10, 500, 12.5); background-color:rgb(50%, 25%, 75%, 25%)'>",
+            "<div style='color:rgb(100%, /*;)!*/0%, 20%)/**/! important; color:red'>",
+            "<div style='color:rgba(1,2,3,0);background-color:currentcolor'>",
+            "<!doctype html><style>div{background-color:rgba(500,500,500,0.5)}</style><div>",
+        ])
+
     def test_alpha(self):
         self.compare(["".join(f"<div style='background-color:#abcdef{alpha:02x}'></div>"
                               for alpha in range(256))])

@@ -1,4 +1,4 @@
-"""Compare Omega color values to data rows in four pinned WPT scripts.
+"""Compare Omega color values to data rows in five pinned WPT scripts.
 
 WPT contributors, BSD-3-Clause. See LICENSE.md in the pinned revision.
 The harness reads only JSON array literals. It never executes upstream scripts.

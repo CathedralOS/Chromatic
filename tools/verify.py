@@ -31,6 +31,7 @@ def checks():
         ("stack", "stack_tests", "./build/stack/stack_tests"),
         ("accessibility", "semantics_tests", "build/accessibility/semantics"),
         ("control-row", "control_row_tests", "build/control-row/control_row"),
+        ("rgb", "rgb_tests", "build/rgb/rgb_tests"),
         ("selectors", "selector_tests", "build/selectors/selector_tests"),
         ("edit", "edit_tests", "build/edit/edit_tests"),
         ("raster", "raster_tests", "build/raster/raster_tests"),
