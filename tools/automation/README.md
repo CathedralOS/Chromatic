@@ -365,6 +365,33 @@ value. A successful insertion or checkbox activation updates the next
 query immediately. Clearing a required textbox makes it invalid again.
 The DOM attribute `[value]` still reflects the initial HTML.
 
+## Unicode input
+
+For a trusted offline field, build the optional native profile with
+`python3 tools/verify.py input-unicode` from the repository root. It
+requires the [pinned Strings checkout](../../docs/encoding.md).
+
+```js
+import {withBrowser} from './tools/automation/agent.mjs';
+
+await withBrowser({backend: 'native', inputProfile: 'unicode'}, async browser => {
+  const page = await browser.open('<input aria-label="Task" value="a👩‍💻z">');
+  const {handle} = (await page.snapshot()).nodes[0];
+  await page.press(handle, 'End');
+  await page.press(handle, 'ArrowLeft');
+  await page.press(handle, 'Backspace');
+  console.log((await page.snapshot()).nodes[0].value); // az
+  await page.close();
+});
+```
+
+The browser reports `inputProfile: 'unicode'` and the executable
+fingerprint in `revision`. The option cannot be combined with
+`textProfile` or the Chromium backend. Movement and forward deletion
+use logical grapheme boundaries. See [backward deletion](../../docs/controls.md#unicode-session-behavior)
+for Backspace behavior and limits. The control, geometry and storage
+limits above still apply.
+
 ## Chromium interactions
 
 Use sandboxed Chromium. Run this example from the repository root.

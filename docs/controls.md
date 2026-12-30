@@ -82,6 +82,34 @@ positions. Run just the editor cases with
 omega build --build-dir build/targets/editor --profile editor --compare-tests targets/input/build.omg </dev/null
 ```
 
+### Unicode session behavior
+
+The [optional session](../targets/input/session.omg) binds the same
+offline application, renderer and action checks to two boundary
+providers at build time. Strings supplies Unicode data without receiving
+any process services. The [agent API](../tools/automation/README.md#unicode-input)
+selects the binary and reports its fingerprint. Omitting the option keeps
+the default dependency-free editor.
+
+Arrow keys and Delete use grapheme boundaries. Backspace has its own
+[backward deletion rule](../targets/input/backspace.omg). In pinned
+Chromium on Linux, pressing Backspace after a decomposed `e` and acute
+accent leaves the `e`. Moving left and pressing Delete instead removes
+both. We observed the same distinction for Indic conjuncts and Hangul
+Jamo. The optional session deletes one scalar in those backward cases.
+It groups emoji suffixes using the preceding cluster. This is a partial
+implementation of the behavior tested against
+[Blink](https://github.com/chromium/chromium/blob/a21ce95c24ce3964416f09ae1862f53f319eb4d0/third_party/blink/renderer/core/editing/state_machines/backspace_state_machine.cc).
+Malformed emoji sequences, extra combining characters around a joiner
+and variation selectors with unusual bases can differ.
+
+Run `python3 tools/verify.py input-unicode-reference` with the pinned
+[Chromium setup](verification.md) and Strings. The [action sequences](../tests/automation/unicode/actions.mjs)
+compare each field value with an explicit expectation and compare
+native results with Chromium. Each of ten sequences exercises twelve
+actions. They cover logical editing of single-line fixtures. They do
+not measure the visual caret, selection, composition or event delivery.
+
 ## Agent workflows
 
 The [offline agent examples](../tools/automation/README.md) select a backend
