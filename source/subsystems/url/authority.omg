@@ -153,8 +153,67 @@ machine port_start(
     }
 }
 
+machine hex(
+    byte: u8
+) -> u8
+    reaches none
+{
+    transition {
+        byte >= 48 && byte <= 57 -> byte - 48,
+        byte >= 65 && byte <= 70 -> byte - 55,
+        byte >= 97 && byte <= 102 -> byte - 87,
+        _ -> 16
+    }
+}
+
+// Special host parsing decodes after authority and port boundaries are
+// fixed. A decoded delimiter is a forbidden domain code point, never
+// another chance to parse a credential, port or path. Malformed escapes
+// would retain a forbidden '%' and are therefore fatal here.
+machine decode(
+    input: @mutable [u8],
+    i: u64,
+    written: u64
+) -> u64
+    requires written <= i, i <= input.length
+    ensures result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let length: u64 = match {
+        i == input.length -> written,
+        input[i] != 37 -> {
+            let byte: u8 = input[i];
+            input[written] = byte;
+            decode(input, i + 1, written + 1)
+        },
+        input.length - i < 3 -> 0,
+        _ -> {
+            let high: u8 = hex(input[i + 1]);
+            let low: u8 = hex(input[i + 2]);
+            match high <= 15 && low <= 15 {
+                false -> 0,
+                true -> {
+                    input[written] = high * 16 + low;
+                    decode(input, i + 3, written + 1)
+                }
+            }
+        }
+    };
+    length
+}
+
+machine forbidden(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    byte <= 32 || byte == 35 || byte == 37 || byte == 47 || byte == 58 || byte == 60 || byte == 62 || byte == 63 || byte == 64 || byte == 91 || byte == 92
+        || byte == 93 || byte == 94 || byte == 124 || byte == 127
+}
+
 // Validate and fold the domain before testing for a numeric final
-// label. IDNA and percent-decoded hosts remain unsupported.
+// label. Non-ASCII and IDNA labels remain unsupported.
 machine domain(
     input: @mutable [u8],
     i: u64,
@@ -171,8 +230,8 @@ machine domain(
             let byte: u8 = lower(input[i]);
             input[i] = byte;
             match {
-                byte <= 32 || byte == 60 || byte == 62 || byte == 94 || byte == 124 || byte == 127 -> Status::Invalid,
-                byte == 37 || byte >= 128 -> Status::Unsupported,
+                forbidden(byte) -> Status::Invalid,
+                byte >= 128 -> Status::Unsupported,
                 i == label && input.length - i >= 4 && byte == 120 && lower(input[i + 1]) == 110 && input[i + 2] == 45 && input[i + 3] == 45 ->
                     Status::Unsupported,
                 byte == 46 && input.length - i > 1 -> domain(input, i + 1, i + 1),
@@ -230,17 +289,19 @@ machine authority(
             let colon: u64 = port_start(@input[..path], host);
             record.secure = start == 6;
             record.host = host;
-            record.host_end = colon;
             record.path = path;
             record.port = path;
             match {
                 !simple(@input[host..path], 0) -> Status::Unsupported,
                 _ -> {
-                    let checked: Status = domain(@mutable input[host..colon], 0, 0);
+                    let size: u64 = decode(@mutable input[host..colon], 0, 0);
+                    let end: u64 = host + size;
+                    record.host_end = end;
+                    let checked: Status = domain(@mutable input[host..end], 0, 0);
                     let valid: Status = match checked in Status::Ready {
                         false -> checked,
                         true -> {
-                            let address: |ipv4|::Result = |ipv4|::parse(@input[host..colon]);
+                            let address: |ipv4|::Result = |ipv4|::parse(@input[host..end]);
                             record.address = address;
                             match address in |ipv4|::Result::Invalid {
                                 true -> Status::Invalid,

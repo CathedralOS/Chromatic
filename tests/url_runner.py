@@ -36,6 +36,31 @@ class URLBatch(unittest.TestCase):
         self.assertEqual(base["href"], "https://a/x")
         self.assertEqual(invalid, {"failure": True})
 
+    def test_special_host_decoding(self):
+        rows = native("native", [
+            ("https://%45X%41mple%2eORG:080/%41", None),
+            ("//%30X7f.1:90/x", "http://base/path"),
+            ("https://xn%2D%2Dtest.org", None),
+        ])
+        self.assertEqual(rows[0]["href"], "https://example.org:80/%41")
+        self.assertEqual(rows[1]["href"], "http://127.0.0.1:90/x")
+        self.assertIsNone(rows[2])
+
+    def test_decoded_delimiters_stay_in_host(self):
+        forbidden = [*range(33), *b"#%/:<>?@[\\]^|", 127]
+        allowed = sorted(set(range(128)) - set(forbidden))
+        pairs = [(f"http://a%{byte:02X}b:88/x", None) for byte in allowed]
+        for byte, row in zip(allowed, native("native", pairs), strict=True):
+            with self.subTest(byte=byte):
+                self.assertEqual(row["href"], f"http://a{chr(byte).lower()}b:88/x")
+        cases = [f"http://a%{byte:02x}b" for byte in forbidden]
+        cases += ["http://a%", "http://a%1", "http://a%GG", "http://a%252e",
+                  "https://a%3A80/", "https://a%40b/"]
+        results = native("native", [(case, None) for case in cases])
+        for case, result in zip(cases, results, strict=True):
+            with self.subTest(url=case):
+                self.assertEqual(result, {"failure": True})
+
     def test_ipv4(self):
         rows = native("native", [
             ("https://0x7f.01:0443/x", None),

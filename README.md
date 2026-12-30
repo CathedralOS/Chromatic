@@ -69,8 +69,9 @@ The [authority parser](source/subsystems/url/authority.omg) uses a caller
 buffer at least as large as the UTF-8 input. It handles absolute HTTP(S)
 with simple ASCII domains, IPv4 and decimal ports. A numeric final label
 selects the IPv4 parser, including short forms and hexadecimal or octal
-numbers. The URL serializer writes four decimal octets. Credentials,
-percent-encoded hosts, IDNA and bracketed addresses remain unsupported.
+numbers. The URL serializer writes four decimal octets. The parser decodes
+host escapes after finding the port and path. Credentials, IDNA and
+bracketed addresses remain unsupported.
 Only use spans returned with `Ready`.
 
 The [serializer](source/subsystems/url/components.omg) accepts a
