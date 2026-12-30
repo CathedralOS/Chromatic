@@ -246,6 +246,18 @@ build/accessibility/semantics </dev/null
 omega run semantics_tests.omg </dev/null
 ```
 
+The [single-line editor](source/subsystems/input/edit.omg) validates UTF-8,
+capacity and caret boundaries before writes. Home, End and insertion at
+either end support multibyte text. Interior insertion, single-character
+motion and deletion require printable ASCII in the existing value until
+grapheme segmentation is available.
+
+```sh
+omega build --build-dir build/edit edit_tests.omg </dev/null
+build/edit/edit_tests </dev/null
+omega run edit_tests.omg </dev/null
+```
+
 ## Agent workflows
 
 The [offline agent examples](tools/automation/README.md) select a backend

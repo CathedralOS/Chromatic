@@ -157,9 +157,15 @@ reference pairs. Measure stage time and peak storage independently.
 linear owners at short-circuit joins. A release build with the fix merged as
 `c4d01f39eff5` passed all 346 tree cases at Chromatic `fba1848` and the native
 and Psi stack, adoption and fragment checks. The default pin is unchanged.
-Track the [slice reborrow](https://github.com/CathedralOS/Omega/issues/30232)
-and [projected field loan](https://github.com/CathedralOS/Omega/issues/30235)
-separately.
+
+[Omega #30243](https://github.com/CathedralOS/Omega/pull/30243) fixed the
+[recursive slice reborrow](https://github.com/CathedralOS/Omega/issues/30232)
+and merged as `36b25accec7a`. Validation used the reviewed head
+`e8c7c4014971` before a separate main update. All 294 focused compiler
+tests passed. At Chromatic `205f521` the compiler passed 346 tree cases,
+six native paint tests, eight protocol tests and nine native driver tests.
+The [projected field loan](https://github.com/CathedralOS/Omega/issues/30235)
+is tracked separately.
 
 ## Integration
 

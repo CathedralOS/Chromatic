@@ -1,0 +1,202 @@
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+// Both offsets are byte counts. The active text occupies storage[..length].
+// The caller owns the whole buffer, including its unused suffix.
+public data State [copy] {
+    length: u64;
+    caret: u64;
+}
+
+public data Key [copy] {
+    case Home;
+    case End;
+    case Left;
+    case Right;
+    case Backspace;
+    case Delete;
+    case Space;
+}
+
+machine single_line(
+    text: @[u8],
+    i: u64
+) -> bool8
+    requires i <= text.length
+    terminates by text.length - i
+    reaches none
+{
+    transition {
+        i == text.length -> true,
+        text[i] == 0 || text[i] == 10 || text[i] == 13 -> false,
+        _ -> single_line(text, i + 1)
+    }
+}
+
+machine valid(
+    text: @[u8],
+    caret: u64
+) -> bool8
+    reaches none
+{
+    caret <= text.length && (caret == text.length || (text[caret] & 0xc0u8) != 0x80u8) && |bytes|::valid_utf8(text) && single_line(text, 0)
+}
+
+machine printable(
+    text: @[u8],
+    i: u64
+) -> bool8
+    requires i <= text.length
+    terminates by text.length - i
+    reaches none
+{
+    transition {
+        i == text.length -> true,
+        text[i] < 32 || text[i] > 126 -> false,
+        _ -> printable(text, i + 1)
+    }
+}
+
+// Shift from the right so the unread suffix survives overlapping writes.
+machine make_room(
+    storage: @mutable [u8],
+    caret: u64,
+    stop: u64,
+    size: u64
+)
+    requires caret <= stop, stop <= storage.length, size <= storage.length - stop
+    terminates by stop - caret
+    reaches none
+{
+    match caret < stop {
+        true -> {
+            let byte: u8 = storage[stop - 1];
+            storage[stop - 1 + size] = byte;
+        },
+        false -> {}
+    };
+    transition caret < stop {
+        true -> make_room(storage, caret, stop - 1, size),
+        false -> {}
+    }
+}
+
+machine write(
+    destination: @mutable [u8],
+    text: @[u8],
+    i: u64
+)
+    requires destination.length == text.length, i <= text.length
+    terminates by text.length - i
+    reaches none
+{
+    match i < text.length {
+        true -> {
+            destination[i] = text[i];
+        },
+        false -> {}
+    };
+    transition i < text.length {
+        true -> write(destination, text, i + 1),
+        false -> {}
+    }
+}
+
+// Inserting into printable ASCII or at either end accepts single-line
+// UTF-8. Interior edits of other text require grapheme segmentation.
+// Validate every fallible condition before shifting a single byte.
+public machine insert(
+    storage: @mutable [u8],
+    state: @mutable State,
+    text: @[u8]
+) -> bool8
+    reaches none
+{
+    let length: u64 = state.length;
+    let caret: u64 = state.caret;
+    let ok: bool8 = match {
+        length > storage.length || caret > length || text.length > storage.length - length -> false,
+        !valid(@storage[..length], caret) || !valid(text, 0) -> false,
+        text.length == 0 -> true,
+        caret != 0 && caret != length && !printable(@storage[..length], 0) -> false,
+        _ -> {
+            make_room(storage, caret, length, text.length);
+            write(@mutable storage[caret..caret + text.length], text, 0);
+            state.length = length + text.length;
+            state.caret = caret + text.length;
+            true
+        }
+    };
+    ok
+}
+
+// Shift one byte to the left and clear the vacated final slot.
+machine erase(
+    active: @mutable [u8],
+    index: u64
+)
+    requires index < active.length
+    terminates by active.length - index
+    reaches none
+{
+    match index + 1 < active.length {
+        true -> {
+            let byte: u8 = active[index + 1];
+            active[index] = byte;
+        },
+        false -> {
+            active[index] = 0;
+        }
+    };
+    transition index + 1 < active.length {
+        true -> erase(active, index + 1),
+        false -> {}
+    }
+}
+
+// Home and End apply to all valid text. Only printable ASCII has the
+// single-byte movement and deletion semantics implemented here. A key
+// that reaches an edge of supported text succeeds without changing it.
+public machine press(
+    storage: @mutable [u8],
+    state: @mutable State,
+    key: Key
+) -> bool8
+    reaches none
+{
+    let length: u64 = state.length;
+    let caret: u64 = state.caret;
+    let ok: bool8 = match {
+        key in Key::Space -> insert(storage, state, " "),
+        length > storage.length || caret > length || !valid(@storage[..length], caret) -> false,
+        key in Key::Home -> {
+            state.caret = 0;
+            true
+        },
+        key in Key::End -> {
+            state.caret = length;
+            true
+        },
+        !printable(@storage[..length], 0) -> false,
+        (key in Key::Left) && caret > 0 -> {
+            state.caret = caret - 1;
+            true
+        },
+        (key in Key::Right) && caret < length -> {
+            state.caret = caret + 1;
+            true
+        },
+        (key in Key::Backspace) && caret > 0 -> {
+            erase(@mutable storage[..length], caret - 1);
+            state.length = length - 1;
+            state.caret = caret - 1;
+            true
+        },
+        (key in Key::Delete) && caret < length -> {
+            erase(@mutable storage[..length], caret);
+            state.length = length - 1;
+            true
+        },
+        _ -> true
+    };
+    ok
+}
