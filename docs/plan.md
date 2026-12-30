@@ -88,7 +88,7 @@ the inventory. The test binary and WPT rows run independently of the browser.
 The inline declaration parser tracks priority separately for foreground and
 background. It resolves foreground first for `currentColor` and flags any
 unsupported or invalid declarations. Full CSS tokenization, property grammars,
-shorthands, custom properties and stylesheet cascade remain open.
+shorthands, custom properties, cascade layers and external sheets remain open.
 
 The [selector tests](../tests/selectors.omg) exercise 38 groups on native
 and Psi. The matcher reserves zero for unsupported or malformed lists and
@@ -100,6 +100,13 @@ The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
 its computed colors and next node in document order. [Comparisons with
 Blink](../tests/style_blink.py) cover 17 controlled light-theme documents.
+
+The [embedded stylesheet pass](../source/subsystems/css/sheet.omg) stores
+selector spans in the document byte arena and parses each declaration list
+once. It scans every rule for every element. The [16 comparison documents](../tests/sheet_blink.py)
+match pinned Chromium at three stages, covering computed colors, block
+bounds and 7,680,000 RGB pixel positions. These are local fixtures.
+Measure selector costs before choosing an index.
 
 The computed rows now distinguish auto sizes from fixed width and height.
 A probe of pinned Blink at device scale one returned 19/64px for 0.3px,
@@ -166,7 +173,7 @@ fixture with a fresh isolated context. Both backends revoke prior handles
 and reject cross-document deltas, including when reloading identical
 HTML. URL navigation, history and origin-scoped persistence remain open.
 Grow the rendering
-suite with stylesheet cascade, more box types, shaped text and WPT
+suite with more box types, shaped text and WPT
 reference pairs. Measure stage time and peak storage independently.
 
 ## Compiler follow-up

@@ -26,6 +26,11 @@ class BlockTests(unittest.TestCase):
             ["html", 0, 0, 51200, 512], ["body", 512, 512, 50176, 0],
         ])
 
+    def test_empty_rule_has_no_box(self):
+        self.assertEqual(boxes(DOCTYPE + "<style>div{}</style>"), [
+            ["html", 0, 0, 51200, 512], ["body", 512, 512, 50176, 0],
+        ])
+
     def test_nested(self):
         source = DOCTYPE + """
             <main style="width:120px">
@@ -67,7 +72,7 @@ class BlockTests(unittest.TestCase):
 
     def test_unsupported(self):
         for source in ("<div>", "<!doctype svg>", DOCTYPE + "visible text",
-                       DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>div{}</style>",
+                       DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>@media print{div{}}</style>",
                        DOCTYPE + "<div style='margin:0'>", DOCTYPE + "<div style='height:20%'>"):
             with self.subTest(source=source):
                 result = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT,

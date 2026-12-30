@@ -41,13 +41,13 @@ def checks():
                                   ("png", "png_tests", "encoder.py -v")):
         yield "native", f"omega build --build-dir build/{directory} {plan}.omg </dev/null"
         yield "native", f"python3 tests/{test}"
-    for test in ("boxes", "styles", "dom", "tags", "input", "tokens"):
+    for test in ("boxes", "styles", "sheets", "dom", "tags", "input", "tokens"):
         yield "native", f"python3 tests/{test}.py -v"
     yield "reference", "node --test tools/automation/*.test.mjs"
     yield "reference", "node --test tools/reference/*.test.mjs"
     yield "reference", "node --test tests/reference.mjs"
     yield "reference", "python3 tests/trees.py --backend chromium --check-baseline"
-    for test in ("blink", "style_blink", "box_blink", "control_bounds", "paint_blink"):
+    for test in ("blink", "style_blink", "box_blink", "control_bounds", "paint_blink", "sheet_blink"):
         yield "reference", f"python3 tests/{test}.py -v"
 
 
