@@ -1,27 +1,11 @@
-import os
-from select import select
 from struct import pack, unpack
 from subprocess import PIPE, Popen, run
-import time
 import unittest
 
 from ...rendering.png import decode
-from .wire import COMMAND, READY, UNSUPPORTED, opening
+from .wire import COMMAND, READY, UNSUPPORTED, exact, opening
 
 DOCUMENT = b'<!doctype html><!--PQ\x00P--><body style="background-color:#005580">'
-
-
-def exact(stream, length):
-    deadline = time.monotonic() + 15
-    data = bytearray()
-    while len(data) < length:
-        if not select([stream], [], [], max(0, deadline - time.monotonic()))[0]:
-            raise TimeoutError("No session response")
-        part = os.read(stream.fileno(), length - len(data))
-        if not part:
-            raise EOFError("Truncated response")
-        data.extend(part)
-    return bytes(data)
 
 
 class LifetimeTests(unittest.TestCase):

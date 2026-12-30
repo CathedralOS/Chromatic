@@ -4,8 +4,8 @@ from struct import pack, unpack, unpack_from
 from subprocess import run, PIPE, Popen
 import unittest
 
-from session import exact, COMMAND, READY, UNSUPPORTED, opening
-from corpus import ROOT, UPSTREAM
+from ..corpus import ROOT, UPSTREAM
+from .session.wire import COMMAND, READY, UNSUPPORTED, exact, opening
 
 CHECK = "<input type=checkbox>"
 TEXT = "<input>"
