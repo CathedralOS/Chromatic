@@ -119,6 +119,7 @@ def checks():
     yield "shaping-reference", "python3 tests/wrap_blink.py"
     yield "input-unicode", "omega build --build-dir build/targets/input targets/input/build.omg </dev/null"
     yield "input-unicode", "python3 -m tests.automation.graphemes"
+    yield "input-unicode", "omega build --build-dir build/targets/editor --profile editor --compare-tests targets/input/build.omg </dev/null"
     yield "javascript-unicode", "omega build --build-dir build/targets/javascript --compare-tests targets/javascript/build.omg </dev/null"
     yield "encoding", "omega build --build-dir build/targets/encoding targets/encoding/build.omg </dev/null"
     yield "encoding", "python3 tests/encoding.py -v"

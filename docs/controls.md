@@ -58,6 +58,30 @@ passed all 853 rows. These include 2,400 legal caret positions and
 and malformed input separately on native. This measures logical
 boundaries only. The default session still uses the ASCII editor.
 
+### Editing one cluster at a time
+
+Use `edit::press_with` and `edit::insert_with` with the
+[Strings adapter](../targets/input/graphemes.omg) to move left or right,
+erase a whole cluster and insert at a logical boundary. The
+[caret checks](../source/subsystems/input/caret.omg) also enforce byte
+bounds, direction and UTF-8 alignment before an edit. Erasure shifts
+the suffix once and clears vacated bytes. The standalone `press` and
+`insert` entry points keep the printable ASCII provider.
+
+The byte caret stays at the insertion end or deletion start. If an edit
+joins two adjacent clusters across that offset, subsequent interior
+edits are unsupported there. Home or End can move back to a boundary.
+These operations do not implement selection, bidirectional visual
+navigation or input method composition.
+
+The `input-unicode` suite includes [native and Psi tests](../targets/input/tests/editor.omg)
+for combining marks, Indic conjuncts, emoji sequences and rejected
+positions. Run just the editor cases with
+
+```sh
+omega build --build-dir build/targets/editor --profile editor --compare-tests targets/input/build.omg </dev/null
+```
+
 ## Agent workflows
 
 The [offline agent examples](../tools/automation/README.md) select a backend
