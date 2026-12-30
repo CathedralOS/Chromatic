@@ -212,15 +212,26 @@ a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 243 valid and 200 invalid cases, with zero failures and
-544 unrun. Of those, 536 use unsupported syntax or bases and eight require query
+Native and Psi match 250 valid and 206 invalid cases, with zero failures and
+531 unrun. Of those, 523 use unsupported syntax or bases and eight require query
 parameter serialization. The runner checks the digest of unrun indices
 so changes in coverage are visible. Invalid syntax, unsupported behavior
 and exhausted storage have separate outcomes.
 
 The authority parser splits the port and path before decoding host
 bytes. For example, `%3A80` in the host fails domain validation and
-`%30x7f.1` becomes `127.0.0.1`. Non-ASCII and IDNA labels remain open.
+`%30x7f.1` becomes `127.0.0.1`.
+The [non-strict domain parser](https://url.spec.whatwg.org/commit-snapshots/a08ef586d5425254f5555838ab91ef80445b5843/#concept-domain-to-ascii)
+lowercases an entirely ASCII domain even when strict ToASCII would
+reject it. For example, `https://XN--/` serializes as `https://xn--/`.
+Malformed decoded UTF-8 and U+FFFD are fatal. Check the entire domain for
+non-ASCII before applying the forbidden list. WPT `toascii.json` case 41
+contains U+003C and U+0338, which compose to U+226E. Rejecting the first
+character in isolation gives the wrong result. Strict validation diagnostics
+and whole-domain UTS #46 processing for non-ASCII remain open. An IDNA
+provider needs pinned Unicode data, bidi and joiner checks, nontransitional
+processing and separate capacity and conversion failure results.
+
 The [IPv4 pass](../source/subsystems/url/ipv4.omg) checks the final label
 before numeric conversion. For example, a final `09` selects the IPv4
 parser and fails octal validation. With `123site` the host stays a domain.
