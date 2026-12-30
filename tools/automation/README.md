@@ -351,10 +351,18 @@ Activation updates focus and live checked state in Omega. Subsequent
 attribute. There is no event listener dispatch, free pointer movement
 or scrolling.
 
-After a successful text edit or checkbox activation, use
-`page.query(':focus')` to get the focused element. It returns a DOM handle.
+Use `await page.focus(handle)` with a control handle from a snapshot
+to move focus without typing or activating the control. This works on
+enabled text fields, including read-only fields, and checkboxes. Native
+focus uses the same [actionability checks](../../source/subsystems/input/actionability.omg)
+as editing and activation. Repeating the request preserves the value
+and checked state.
+
+After focus, editing or activation, `page.query(':focus')` returns
+the focused element with a DOM handle.
 `page.queryAll(':focus-within')` returns the ancestors and the control
-itself in document order. Use the focused record in `page.snapshot()` for subsequent input actions.
+itself in document order. Use the focused record in `page.snapshot()`
+for subsequent input actions.
 A rejected disabled-control action preserves focus. A fresh native
 document starts without focus, including after `replaceContent`.
 
@@ -514,8 +522,9 @@ from the repository root. All multi-byte integers use big-endian byte order.
    integers for x, y, width and height in CSS pixels. The entire line
    must fit at default size, with all inputs directly inside the body.
    Unsupported geometry or a missing control returns status 65.
-6. Send `C` for checkbox click or `K` for Space with a four-byte control
-   ID. Success returns the empty ready frame. Status 65 rejects the target.
+6. After a snapshot, send `O` for focus, `C` for checkbox click or `K` for
+   Space, followed by a four-byte control ID. Success returns the empty
+   ready frame. Status 65 rejects the target and preserves focus.
 7. Text edits use the same four-byte ID after the command. `H`, `E`,
    `L`, `R`, `A`, `D` and `K` select Home, End, ArrowLeft, ArrowRight,
    Backspace, Delete and Space. `T` inserts at the caret and `t` replaces

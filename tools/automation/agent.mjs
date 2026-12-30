@@ -127,6 +127,7 @@ function documentSession({page, close}) {
           returnByValue: true,
         });
         if (focused.result.value !== true) throw new Error('Target did not receive focus');
+        if (operation === 'focus') return;
         if (operation === 'fill') {
           const selection = await page('Runtime.callFunctionOn', {
             objectId: object.objectId, functionDeclaration: selectField.toString(), returnByValue: true,
@@ -176,6 +177,7 @@ function documentSession({page, close}) {
     getAttributeNS: queries.getAttributeNS,
     links: async () => links.project(accessibilityLinks(await tree())),
     snapshot,
+    focus: handle => act(handle, 'focus'),
     click: handle => act(handle, 'click'),
     press(handle, code) {
       if (!keys.has(code)) throw new TypeError('Unsupported key');
@@ -216,7 +218,7 @@ function inspectTarget(operation, space) {
   }
   const checkbox = this instanceof HTMLInputElement && this.type === 'checkbox';
   if (operation === 'click' && !checkbox) return {error: 'Expected a checkbox'};
-  if (operation !== 'click' && !(space && checkbox)) {
+  if (operation !== 'click' && !(checkbox && (space || operation === 'focus'))) {
     if (!(this instanceof HTMLTextAreaElement ||
           (this instanceof HTMLInputElement && this.type === 'text'))) {
       return {error: 'Expected a text field'};
@@ -224,7 +226,9 @@ function inspectTarget(operation, space) {
     if (operation === 'fill' && (!(this instanceof HTMLInputElement) || this.maxLength >= 0)) {
       return {error: 'Expected a single-line text field without maxlength'};
     }
-    if (this.readOnly || this.matches('[aria-readonly="true" i]')) return {error: 'Read-only target'};
+    if (operation !== 'focus' && (this.readOnly || this.matches('[aria-readonly="true" i]'))) {
+      return {error: 'Read-only target'};
+    }
   }
   const rect = this.getBoundingClientRect();
   const x = rect.left + rect.width / 2;

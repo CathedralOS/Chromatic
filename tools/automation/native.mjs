@@ -96,10 +96,10 @@ async function openSession(documents, assertActive, html, executable, profile, l
   async function act(handle, command, text) {
     const target = snapshots.resolve(handle);
     if (command === 'C' && target.role !== 'checkbox') throw new Error('Expected a checkbox');
-    if (target.role === 'checkbox' && command !== 'C' && command !== 'K') {
+    if (target.role === 'checkbox' && command !== 'C' && command !== 'K' && command !== 'O') {
       throw new Error('Expected a text field');
     }
-    if (target.readonly) throw new Error('Read-only target');
+    if (target.readonly && command !== 'O') throw new Error('Read-only target');
     const payload = command === 'T' || command === 't';
     const size = payload ? Buffer.byteLength(text) : 0;
     if (size > 4096) throw new RangeError('Text exceeds 4096 bytes');
@@ -192,6 +192,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
       if (!payload) throw new Error('Unsupported native control projection');
       return snapshots.decode(payload);
     }),
+    focus: handle => timed(() => act(handle, 'O')),
     click: handle => timed(() => act(handle, 'C')),
     press: (handle, code) => timed(() => {
       if (!keys.has(code)) throw new TypeError('Unsupported key');

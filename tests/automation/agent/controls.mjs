@@ -324,3 +324,45 @@ test('fill does not silently truncate a field with maxlength', async () => {
     await page.close();
   });
 });
+
+test('explicit focus transfers without editing or activating a control', async () => {
+  const html = '<!doctype html><input aria-label="Task" value="abc">' +
+    '<input aria-label="Done" type="checkbox" checked>' +
+    '<input aria-label="Note" readonly value="note"><input aria-label="Off" disabled>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const other = await browser.open(html);
+      const before = await page.snapshot();
+      const task = find(before, 'textbox', 'Task');
+      const box = find(before, 'checkbox', 'Done');
+      const note = find(before, 'textbox', 'Note');
+      const off = find(before, 'textbox', 'Off');
+      const [field, check, locked] = (await page.queryAll('input')).nodes;
+      await other.snapshot();
+      await assert.rejects(other.focus(box.handle), /stale/);
+      await assert.rejects(page.focus(field.handle), /stale/);
+      assert.equal(await other.query(':focus'), null);
+      const [, selected, after] = await Promise.all([
+        page.focus(box.handle), page.query(':focus'), page.snapshot(),
+      ]);
+      assert.deepEqual(selected, check);
+      assert.deepEqual(delta(before, after).changed, [{...box, focused: true}]);
+      await page.focus(box.handle);
+      assert.deepEqual(await page.snapshot(), after);
+      await page.focus(note.handle);
+      assert.deepEqual(await page.query(':focus'), locked);
+      await assert.rejects(page.fill(note.handle, 'x'), /Read-only/);
+      await assert.rejects(page.focus(off.handle), /Disabled/);
+      assert.deepEqual(find(await page.snapshot(), 'textbox', 'Note'), {...note, focused: true});
+      await page.focus(task.handle);
+      assert.deepEqual(await page.query(':focus'), field);
+      assert.deepEqual(delta(before, await page.snapshot()).changed, [{...task, focused: true}]);
+      await page.replaceContent(html);
+      await assert.rejects(page.focus(task.handle), /stale/);
+      assert.equal(await page.query(':focus'), null);
+      await other.close();
+      await page.close();
+    });
+  }
+});

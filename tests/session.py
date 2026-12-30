@@ -484,6 +484,30 @@ class SessionTests(unittest.TestCase):
                      check=True)
         self.assertEqual(result.stdout, READY + UNSUPPORTED + b'\0' + opening(pack('>II', 6, 5)))
 
+    def test_focus_requires_an_enabled_projected_control(self):
+        source = opening(b'<input readonly value=a><input type=checkbox><input disabled>')
+
+        def focus(index):
+            return b'O' + pack('>I', index)
+
+        def snapshot(index):
+            text = pack('>IBII', 4, 8 + 16 * (index == 4), 0, 1) + b'a'
+            box = pack('>IBII', 5, 1 + 16 * (index == 5), 0, 0)
+            disabled = pack('>IBII', 6, 4, 0, 0)
+            return bytes(1) + opening(text + box + disabled)
+
+        # Before the first snapshot even a valid index has no authority.
+        invalid = b''.join(map(focus, (0, 1, 6, 999)))
+        actions = focus(4) + b'S' + focus(4) + invalid + b'S' + focus(5) * 2 + b'SQ'
+        result = run(COMMAND, input=source + actions, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0) + READY
+                         + UNSUPPORTED * 4 + snapshot(4) + READY * 2 + snapshot(5))
+
+    def test_truncated_focus_target(self):
+        for size in range(4):
+            result = run(COMMAND, input=opening(b'<input>') + b'O' + bytes(size), stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_checkbox_commands(self):
         source = b"<input type=checkbox><input type=checkbox disabled>"
         click = b"C" + pack(">I", 4)
