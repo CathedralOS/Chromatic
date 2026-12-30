@@ -3,8 +3,8 @@ from struct import pack
 from subprocess import PIPE, run
 import unittest
 
-from urls import decode, frame, native
-from corpus import ROOT
+from ..corpus import ROOT
+from .transport import decode, frame, native
 
 
 class URLBatch(unittest.TestCase):

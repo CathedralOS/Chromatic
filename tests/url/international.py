@@ -2,8 +2,8 @@
 from subprocess import PIPE, run
 import unittest
 
-from urls import native
-from corpus import ROOT
+from ..corpus import ROOT
+from .transport import native
 
 
 class International(unittest.TestCase):

@@ -61,10 +61,10 @@ def checks():
         yield "native", f"{binary} </dev/null"
         yield "native", f"omega run --profile {profile} tests/omega/build.omg </dev/null"
     yield "native", "omega build --build-dir build/targets/url targets/url/build.omg </dev/null"
-    yield "native", "python3 tests/url_runner.py -v"
+    yield "native", "python3 -m tests.url.protocol -v"
     for backend in ("native", "psi"):
-        yield "native", f"python3 tests/urls.py --backend {backend} --check-baseline"
-        yield "native", f"python3 tests/idna.py --backend {backend} --check-baseline"
+        yield "native", f"python3 -m tests.url.constructors --backend {backend} --check-baseline"
+        yield "native", f"python3 -m tests.url.idna --backend {backend} --check-baseline"
     for directory, profile, test in (("colors", "color", "colors.py"),
                                      ("png", "png", "encoder.py -v")):
         yield "native", f"omega build --build-dir build/tests/{directory} --profile {profile} tests/omega/build.omg </dev/null"
@@ -75,9 +75,9 @@ def checks():
     yield "icu", "omega build --build-dir build/targets/icu --profile icu targets/url/build.omg </dev/null"
     yield "icu", "build/targets/icu/icu_tests </dev/null"
     yield "icu", "omega build --build-dir build/targets/url-icu --profile url_icu targets/url/build.omg </dev/null"
-    yield "icu", "python3 tests/international.py -v"
-    yield "icu", "python3 tests/urls.py --backend icu --check-baseline"
-    yield "icu", "python3 tests/idna.py --backend icu --check-baseline"
+    yield "icu", "python3 -m tests.url.international -v"
+    yield "icu", "python3 -m tests.url.constructors --backend icu --check-baseline"
+    yield "icu", "python3 -m tests.url.idna --backend icu --check-baseline"
     yield "coverage", "omega build --build-dir build/targets/coverage --profile coverage targets/text/build.omg </dev/null"
     yield "coverage", "python3 tests/coverage.py"
     yield "outlines", "omega build --build-dir build/targets/outlines --profile outlines targets/text/build.omg </dev/null"
@@ -112,11 +112,11 @@ def checks():
     yield "quic-dnssec", "python3 tests/origin_quic_dnssec.py -v"
     yield "reference", "python3 tests/selector_corpus.py --backend chromium --check-baseline"
     yield "reference", "python3 tests/ahem.py --backend chromium"
-    yield "reference", "python3 tests/file_urls.py"
-    yield "reference", "python3 tests/urls.py --backend node"
-    yield "reference", "python3 tests/urls.py --backend chromium --check-baseline"
+    yield "reference", "python3 -m tests.url.file_urls"
+    yield "reference", "python3 -m tests.url.constructors --backend node"
+    yield "reference", "python3 -m tests.url.constructors --backend chromium --check-baseline"
     for backend in ("node", "chromium"):
-        yield "reference", f"python3 tests/idna.py --backend {backend} --check-baseline"
+        yield "reference", f"python3 -m tests.url.idna --backend {backend} --check-baseline"
     yield "reference", "node --test tools/automation/*.test.mjs"
     yield "reference", "node --test tools/reference/*.test.mjs"
     yield "reference", "node --test tests/reference.mjs"
@@ -149,6 +149,20 @@ def check_unit_files(root, unit):
             continue
         if field in fields or (isinstance(value, str) and value.startswith(prefixes)):
             require_file(root, value, f"{unit['id']}.{field}")
+
+
+def check_python_entry(root, command):
+    # Check the reviewed catalogue without importing or executing tests.
+    match shlex.split(command):
+        case ["python3", "-m", module, *_]:
+            parts = module.split(".")
+            if not all(part.isidentifier() for part in parts):
+                raise ValueError(f"invalid Python test module: {module}")
+            path = "/".join(parts)
+            entry = path + "/__main__.py" if (root / path).is_dir() else path + ".py"
+            require_file(root, entry, command)
+        case ["python3", script, *_]:
+            require_file(root, script, command)
 
 
 def check_subsystems(root):
@@ -204,6 +218,8 @@ def validate(inventory):
         declared.update(unit.get("tests", []))
         check_unit_files(ROOT, unit)
     catalog = [command for group, command in checks() if group != "build"]
+    for command in catalog:
+        check_python_entry(ROOT, command)
     if len(set(catalog)) != len(catalog) or set(catalog) != declared:
         raise ValueError(f"verification catalogue drift {sorted(declared.symmetric_difference(catalog))}")
 

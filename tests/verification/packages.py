@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify import check_subsystems, check_unit_files
+from verify import check_python_entry, check_subsystems, check_unit_files
 
 
 class PackageTests(unittest.TestCase):
@@ -21,6 +21,24 @@ class PackageTests(unittest.TestCase):
         self.user.parent.mkdir()
         self.module.touch()
         self.user.write_text("use subsystems/dom/traversal.omg as links;\n")
+
+    def test_python_entry_points(self):
+        suite = self.root / "tests/url"
+        suite.mkdir(parents=True)
+        module = suite / "cases.py"
+        module.write_text("raise AssertionError('must not execute')\n")
+        for command in ("python3 -m tests.url.cases -v", "python3 tests/url/cases.py --backend native"):
+            check_python_entry(self.root, command)
+            module.rename(suite / "moved.py")
+            with self.assertRaisesRegex(ValueError, "tests/url/cases.py"):
+                check_python_entry(self.root, command)
+            (suite / "moved.py").rename(module)
+        with self.assertRaisesRegex(ValueError, "invalid Python test module"):
+            check_python_entry(self.root, "python3 -m tests..url.cases")
+        with self.assertRaisesRegex(ValueError, "tests/url/__main__.py"):
+            check_python_entry(self.root, "python3 -m tests.url")
+        (suite / "__main__.py").touch()
+        check_python_entry(self.root, "python3 -m tests.url")
 
     def test_moved_module(self):
         check_subsystems(self.engine)

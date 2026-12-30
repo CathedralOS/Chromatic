@@ -402,7 +402,7 @@ Measure stage time and peak storage independently.
 
 ## URL parsing
 
-The [URL runner](../tests/urls.py) compares 987 cases from the pinned
+The [URL runner](../tests/url/constructors.py) compares 987 cases from the pinned
 `url/resources/urltestdata.json` including 682 successes and 305 expected
 rejections. Compare all supplied constructor fields, including the 468
 origin and nine query parameter expectations. Preserve null bases,
@@ -529,7 +529,7 @@ the path preserves that drive. The serialized file origin is `null`.
 
 Against `file://host/C:/dir/name`, `/x` keeps the host and drive,
 `D|/x` replaces the drive, and `//D:/x` replaces the entire authority.
-The [file matrix](../tests/file_urls.py) compares 1,200 absolute inputs
+The [file matrix](../tests/url/file_urls.py) compares 1,200 absolute inputs
 and 9,240 references with bases against Node offline. The native backend
 matches all 10,440 distinct pairs, including 644 rejections. These
 generated pairs have their own denominator outside WPT.
@@ -546,7 +546,7 @@ request URLs or open file paths.
 
 ### Internationalized domain names
 
-The [IDNA runner](../tests/idna.py) compares URL construction using
+The [IDNA runner](../tests/url/idna.py) compares URL construction using
 three additional pinned WPT resources. It checks host, hostname, pathname
 and href on success, and requires a syntax failure for a null expectation.
 It does not test setters or DOM elements. Of 2,783 objects, 2,782 are
