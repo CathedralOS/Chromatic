@@ -194,9 +194,36 @@ def check_node_entries(root, catalog):
                 raise ValueError(f"unregistered Node test: {name}")
 
 
+# A build plan can expose a package or just produce an executable.
+# Keep the directory for each local provider next to its import name.
+PROVIDERS = {
+    "{chromatic_engine}": "source",
+    "{chromatic_fixture}": "targets/fixture",
+    "{chromatic_navigation}": "targets/navigation",
+}
+APPLICATIONS = (
+    "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/origin",
+    "targets/origin_quic", "targets/quic", "targets/encoding",
+)
+
+
+def omega_imports(path, relative):
+    # Omega formats each use on a single line. Omega itself resolves
+    # declarations, package visibility and capability grants.
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        words = line.split()
+        if not words or words[0] != "use":
+            continue
+        owner = f"{relative}:{number}"
+        if len(words) < 2:
+            raise ValueError(f"{owner} expected a formatted use declaration")
+        target = words[1].removesuffix(";")
+        if any(part in ("", ".", "..") for part in target.split("/")):
+            raise ValueError(f"{owner} invalid import path: {target}")
+        yield owner, target
+
+
 def check_subsystems(root):
-    # Omega formats each use on a single line. Check even modules outside
-    # the selected build profile. Omega itself resolves names and grants.
     graph = TopologicalSorter()
     for path in sorted(root.rglob("*.omg")):
         relative = path.relative_to(root)
@@ -204,34 +231,50 @@ def check_subsystems(root):
             raise ValueError(f"place {relative} in a subsystem directory")
         require_file(root, relative.as_posix(), "subsystem")
         owner = relative.parts[0]
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            words = line.split()
-            if not words or words[0] != "use":
-                continue
-            if len(words) < 2:
-                raise ValueError(f"{relative}:{number} expected a formatted use declaration")
-            target = words[1].removesuffix(";")
+        for location, target in omega_imports(path, relative):
             if target.startswith(("{omega}/", "{system}/")):
                 continue
             parts = target.split("/")
-            if len(parts) < 3 or parts[0] != "subsystems" or ".." in parts:
-                raise ValueError(f"{relative}:{number} imports outside the engine subsystems: {target}")
-            require_file(root, "/".join(parts[1:]), f"{relative}:{number}")
+            if len(parts) < 3 or parts[0] != "subsystems":
+                raise ValueError(f"{location} imports outside the engine subsystems: {target}")
+            require_file(root, "/".join(parts[1:]), location)
             if parts[1] != owner:
                 graph.add(owner, parts[1])
     graph.prepare()  # Reject cycles between subsystems.
 
 
+def check_package_imports(root, package, paths):
+    for path in paths:
+        relative = path.relative_to(root)
+        require_file(package, path.relative_to(package).as_posix(), "package")
+        for location, target in omega_imports(path, relative):
+            provider, _, module = target.partition("/")
+            if provider in PROVIDERS:
+                require_file(root / PROVIDERS[provider], module, location)
+            elif provider.startswith("{") and provider.endswith("}"):
+                # External packages can be absent in the offline checkout.
+                continue
+            else:
+                require_file(package, target, location)
+
+
+def check_packages(root):
+    entries = sorted(root.glob("*.omg"))
+    if entries != [root / "build.omg"]:
+        raise ValueError(f"expected only build.omg at project root, found {[p.name for p in entries]}")
+    check_package_imports(root, root, entries)
+    check_subsystems(root / "source/subsystems")
+    for directory in (*PROVIDERS.values(), *APPLICATIONS):
+        require_file(root, f"{directory}/build.omg", "build plan")
+        package = root / directory
+        paths = sorted(package.rglob("*.omg"))
+        if directory == "source":
+            paths = [p for p in paths if not p.is_relative_to(package / "subsystems")]
+        check_package_imports(root, package, paths)
+
+
 def validate(inventory):
-    # BuildPlan paths are package boundaries. Keep the public application
-    # entry stable and place new diagnostics under a target or test package.
-    roots = sorted(path.name for path in ROOT.glob("*.omg"))
-    if roots != ["build.omg"]:
-        raise ValueError(f"expected only build.omg at project root, found {roots}")
-    for package in ("source", "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/origin", "targets/navigation", "targets/origin_quic", "targets/fixture", "targets/quic", "targets/encoding"):
-        if not (ROOT / package / "build.omg").is_file():
-            raise ValueError(f"missing package entry for {package}")
-    check_subsystems(ROOT / "source/subsystems")
+    check_packages(ROOT)
     units = inventory["units"]
     dependencies = {unit["id"]: set(unit["requires"]) for unit in units}
     if not units or len(units) != len(dependencies):

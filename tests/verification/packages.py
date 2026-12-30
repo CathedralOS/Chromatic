@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify import check_node_entries, check_python_entry, check_subsystems, check_unit_files
+from verify import (APPLICATIONS, PROVIDERS, check_node_entries, check_packages,
+                    check_python_entry, check_subsystems, check_unit_files)
 
 
 class PackageTests(unittest.TestCase):
@@ -88,6 +89,54 @@ class PackageTests(unittest.TestCase):
         self.user.write_text("use {omega}/language/core/collections/slice.omg;\n"
                              "use {system}/virtual_memory/dynamic_buffer.omg as buffer;\n")
         check_subsystems(self.engine)
+
+    def packages(self):
+        for folder in (*APPLICATIONS, *PROVIDERS.values()):
+            package = self.root / folder
+            package.mkdir(parents=True, exist_ok=True)
+            (package / "build.omg").touch()
+        (self.root / "build.omg").write_text("use {chromatic_engine}/subsystems/dom/traversal.omg;\n")
+
+    def test_optional_profile_imports(self):
+        self.packages()
+        package = self.root / "targets/hosted"
+        user = package / "response.omg"
+        user.write_text("use {network_hosted_http}/client.omg;\n"
+                        "use {chromatic_navigation}/sheets.omg as sheets;\n"
+                        "use request.omg;\n")
+        module = self.root / "targets/navigation/sheets.omg"
+        module.touch()
+        (package / "request.omg").touch()
+        check_packages(self.root)
+        module.rename(package / "sheets.omg")
+        with self.assertRaisesRegex(ValueError, "hosted/response.omg:2.*sheets.omg"):
+            check_packages(self.root)
+        (package / "sheets.omg").rename(module)
+        (package / "request.omg").unlink()
+        with self.assertRaisesRegex(ValueError, "hosted/response.omg:3.*request.omg"):
+            check_packages(self.root)
+
+    def test_application_and_test_imports(self):
+        self.packages()
+        source = self.root / "source/application"
+        source.mkdir()
+        app = source / "main.omg"
+        app.write_text("use subsystems/css/selectors.omg;\n")
+        probe = self.root / "tests/omega/probe.omg"
+        probe.write_text("use {chromatic_engine}/application/main.omg;\n")
+        check_packages(self.root)
+        app.write_text("use subsystems/css/missing.omg;\n")
+        with self.assertRaisesRegex(ValueError, "application/main.omg:1.*css/missing.omg"):
+            check_packages(self.root)
+        app.unlink()
+        with self.assertRaisesRegex(ValueError, "tests/omega/probe.omg:1.*application/main.omg"):
+            check_packages(self.root)
+
+    def test_invalid_import_components(self):
+        for name in ("subsystems/./dom", "subsystems//dom", "{system}/../dom"):
+            self.user.write_text(f"use {name}/traversal.omg;\n")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "invalid import path"):
+                check_subsystems(self.engine)
 
     def test_named_inventory_file(self):
         unit = {"id": "css.example", "traversal": "source/subsystems/dom/traversal.omg",
