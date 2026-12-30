@@ -1,4 +1,4 @@
-"""Static HTML Document.querySelector and querySelectorAll cases from WPT dom/nodes/selectors.js.
+"""HTML Document.querySelector and querySelectorAll cases from WPT dom/nodes/selectors.js.
 
 WPT contributors, BSD-3-Clause. See LICENSE.md in the pinned revision.
 Read data fields only. Never evaluate upstream JavaScript.
@@ -39,10 +39,11 @@ def cases(source):
         selected[case] = (selector, expected)
     if len(selected) != SUITE["document_cases"]:
         raise ValueError("unexpected HTML document denominator")
-    for group in SUITE["setup_required"].values():
-        for case in group:
-            del selected[case]
-    return selected
+    setup = SUITE["setup_required"]
+    targets = {case: selected.pop(case) for case in setup["target_fragment"]}
+    for case in setup["namespace_mutations"]:
+        del selected[case]
+    return selected, targets
 
 
 def invalid_cases(source):
@@ -53,8 +54,9 @@ def invalid_cases(source):
     return [json.loads(row.split("selector:", 1)[1].strip().removesuffix("},")) for row in rows]
 
 
-def observe(backend, selected, invalid):
+def observe(backend, selected, targets, invalid):
     request = {"backend": backend, "html": wpt_file(SUITE["document"]).decode(),
+               "targets": [selector for selector, _ in targets.values()],
                "selectors": [selector for selector, _ in selected.values()], "invalid": invalid}
     result = run(["node", "tests/css/selectors.mjs"], cwd=ROOT, timeout=90,
                  input=json.dumps(request).encode(), stdout=PIPE, check=True)
@@ -65,7 +67,7 @@ def observe(backend, selected, invalid):
         pin = UPSTREAM["chromium"]
         if data["revision"] != "@" + pin["commit"] or data["version"].split("/")[1] != pin["version"]:
             raise ValueError("unexpected Chromium build")
-    return data["rows"], data["refusals"]
+    return data["rows"], data["targetRows"], data["refusals"]
 
 
 def compare(selected, rows, method, baseline):
@@ -94,13 +96,19 @@ def main():
     parser.add_argument("--check-baseline", action="store_true")
     args = parser.parse_args()
     source = wpt_file(SUITE["data"]).decode()
-    selected, invalid = cases(source), invalid_cases(source)
-    rows, refusals = observe(args.backend, selected, invalid)
+    selected, targets = cases(source)
+    invalid = invalid_cases(source)
+    rows, target_rows, refusals = observe(args.backend, selected, targets, invalid)
     report = {"backend": args.backend, "document_cases": SUITE["document_cases"],
-              "unrun_setup": SUITE["setup_required"]}
+              "target_fragment": {},
+              "unrun_setup": {"namespace_mutations": SUITE["setup_required"]["namespace_mutations"]}}
     failed = False
     for method in ("first", "all"):
         result, matches = compare(selected, rows, method, BASELINE[args.backend])
+        target, target_matches = compare(targets, target_rows, method, BASELINE["target_fragment"])
+        report["target_fragment"][method] = target
+        if target["failed"] or target["unsupported"] or not target_matches:
+            failed = True
         accepted = [i for i, (_, row) in enumerate(zip(invalid, refusals, strict=True), 1)
                     if row[method] is not True]
         result["invalid"] = {"total": len(invalid), "rejected": len(invalid) - len(accepted),

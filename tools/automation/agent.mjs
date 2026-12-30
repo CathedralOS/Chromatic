@@ -135,6 +135,19 @@ function documentSession({page, close}) {
 
   return {
     title: queries.title,
+    async setFragment(text) {
+      // Keep the sealed URL independent of the page's base and links.
+      // DOM.getDocument would invalidate the frontend IDs in query handles.
+      const frame = async () => (await page('Page.getFrameTree')).frameTree.frame;
+      const before = await frame();
+      const result = await page('Page.navigate', {url: 'about:blank#' + encodeURIComponent(text)});
+      const after = await frame();
+      if (result.errorText || result.loaderId || before.id !== after.id ||
+          !before.loaderId || before.loaderId !== after.loaderId) {
+        await close();
+        throw new Error('Fragment did not preserve the offline document');
+      }
+    },
     query: queries.query,
     queryAll: queries.queryAll,
     textContent: queries.textContent,

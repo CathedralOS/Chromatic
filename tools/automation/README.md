@@ -76,6 +76,26 @@ The Chromium backend uses CDP's `DOM.querySelector` and
 to determine the matched element's ordinal.
 Neither backend visits detached template contents in a document query.
 
+### Select an offline fragment
+
+`page.setFragment(text)` takes up to 1,024 UTF-8 bytes of well-formed
+fragment text on a page from `browser.open(html)`. Supply the text without
+a leading hash. A literal percent sign or hash is part of the value. Use
+`''` to clear the target. The operation preserves document handles.
+
+```js
+const page = await browser.open('<main id="A B">Content</main>');
+await page.setFragment('A B');
+const match = await page.query(':target');
+console.log(await page.textContent(match.handle));
+await page.close();
+```
+
+The Chromium backend navigates within its blocked, offline `about:blank`
+document. Native updates the [target element](../../docs/rendering.md#fragment-targets)
+without scrolling, dispatching events or maintaining fragment history.
+Origin and fixture loaders do not expose this command.
+
 ## Discover static links
 
 ```js
@@ -345,7 +365,12 @@ from the repository root. All multi-byte integers use big-endian byte order.
 12. Send ASCII `I` without a payload for the document title. The response
     contains up to 65,536 UTF-8 bytes after normalization. Missing titles
     give an empty success frame. Excess text returns status 65.
-13. Send ASCII `Q` or close stdin to release the document. No response follows.
+13. Send ASCII `Z` with a four-byte length and up to 1,024 bytes of decoded
+    UTF-8 fragment text. A zero length clears the target. Success returns
+    an empty ready frame even for a missing target. Invalid UTF-8 gives
+    status 65 and preserves the previous target. Truncated or oversized
+    requests terminate the session.
+14. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.
