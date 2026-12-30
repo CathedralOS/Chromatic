@@ -21,7 +21,7 @@ def checks():
     yield "build", "omega build build.omg </dev/null"
     yield "native", "node --test tools/automation/native.test.mjs"
     yield "native", "python3 tests/measure.py --backend native --repeats 1"
-    for test in ("session", "paint", "tree_runner"):
+    for test in ("session", "paint", "tree_runner", "document_modes"):
         yield "native", f"python3 tests/{test}.py -v"
     yield "native", "python3 tests/trees.py --backend native"
     yield "native", "python3 tests/trees.py --backend native --check-baseline"

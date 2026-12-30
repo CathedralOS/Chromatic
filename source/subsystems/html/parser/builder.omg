@@ -1,3 +1,4 @@
+use subsystems/html/parser/compatibility.omg;
 use subsystems/html/parser/fragment.omg;
 use subsystems/html/parser/adoption.omg;
 use subsystems/html/parser/formatting.omg as active;
@@ -17,6 +18,7 @@ use {system}/virtual_memory/virtual_memory.omg;
 // The open stack supplies the insertion point, independently of the DOM.
 // Saved element pointers are node IDs, never stack positions.
 public data Phase [copy] {
+    case Initial;
     case BeforeHtml;
     case BeforeHead;
     case InHead;
@@ -38,7 +40,6 @@ public data State {
     form: u64;
     in_text: bool8;
     skip_lf: bool8;
-    doctype_seen: bool8;
     frameset_blocked: bool8;
     retired_body: u64;
 }
@@ -249,7 +250,8 @@ machine leading(
                 (state.phase in Phase::InBody) -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..]),
                 |ascii|::space(byte) || byte == 13 -> {
                     match {
-                        (state.phase in Phase::BeforeHtml) || (state.phase in Phase::BeforeHead) -> leading(state, store, payload, cursor + 1),
+                        (state.phase in Phase::Initial) || (state.phase in Phase::BeforeHtml) || (state.phase in Phase::BeforeHead) ->
+                            leading(state, store, payload, cursor + 1),
                         !|tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..cursor + 1]) -> false,
                         _ -> leading(state, store, payload, cursor + 1)
                     }
@@ -258,6 +260,30 @@ machine leading(
                 !enter_body(state, store) || !|reconstruct|::resume(store) -> false,
                 _ -> |tree|::characters(@mutable store.tree, |open|::current(@store.stack), @payload[cursor..])
             }
+        }
+    };
+    ok
+}
+
+// Only the initial insertion mode can append a doctype or change mode.
+// An ignored end tag may leave this phase before any element exists.
+public machine declaration(
+    state: @mutable State,
+    store: @mutable |storage|::Storage,
+    payload: @[u8],
+    name_length: u64,
+    force_quirks: bool8
+) -> bool8
+    requires name_length <= payload.length
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match {
+        !(state.phase in Phase::Initial) -> true,
+        |tree|::append(@mutable store.tree, 0, |tree|::Kind::Doctype, payload, name_length) == 0 -> false,
+        _ -> {
+            store.tree.mode = |compatibility|::select_mode(@payload[..name_length], @payload[name_length..], force_quirks);
+            state.phase = Phase::BeforeHtml;
+            true
         }
     };
     ok
@@ -281,11 +307,7 @@ public machine miscellaneous(
     };
     let ok: bool8 = match {
         !flush_table_text(store) -> false,
-        (kind in |tree|::Kind::Doctype) && (state.doctype_seen || state.html != 0) -> true,
-        _ -> {
-            state.doctype_seen = state.doctype_seen || (kind in |tree|::Kind::Doctype);
-            |tree|::append(@mutable store.tree, container, kind, payload, name_length) != 0
-        }
+        _ -> |tree|::append(@mutable store.tree, container, kind, payload, name_length) != 0
     };
     ok
 }
@@ -404,7 +426,7 @@ machine prepare_body(
         name == "button" -> |elements|::pop_through(store, top, name),
         _ -> top
     };
-    let depth: u64 = match |elements|::closes_paragraph(name) || (name == "table" && |fragment|::active(@state.context)) {
+    let depth: u64 = match |elements|::closes_paragraph(name) || (name == "table" && !(store.tree.mode in |tree|::Mode::Quirks)) {
         true -> |elements|::pop_through(store, after_item, "p"),
         false -> after_item
     };
@@ -553,6 +575,12 @@ machine html_tag(
     reaches |virtual_memory|::OsPageMemory
 {
     let name: @[u8] = @fields[..name_length];
+    match state.phase in Phase::Initial {
+        true -> {
+            state.phase = Phase::BeforeHtml;
+        },
+        false -> {}
+    };
     // An explicit body and selected body tokens rule out replacement.
     // A stray </br> has the same effect as a start tag.
     state.frameset_blocked = state.frameset_blocked || (closing && name == "br") || (!closing && |elements|::blocks_frameset(name, @fields[name_length + 1..]));
@@ -593,9 +621,8 @@ machine html_tag(
             let depth: u64 = |elements|::pop_through(store, |open|::depth(@store.stack), "select");
             |open|::keep(@mutable store.stack, depth)
         },
-        // Fragments belong to a standards-mode document. A table tag
-        // ignored in table mode cannot implicitly close a paragraph.
-        |fragment|::active(@state.context) && name == "table" && !|tables|::in_table(store, state.context.table_mode) && !prepare_body(state, store, name) ->
+        // A table ignored in table mode cannot close a paragraph.
+        !(store.tree.mode in |tree|::Mode::Quirks) && name == "table" && !|tables|::in_table(store, state.context.table_mode) && !prepare_body(state, store, name) ->
             false,
         |tables|::structural(name) -> |tables|::open(store, state.context.table_mode, fields, name),
         !prepare_body(state, store, name) -> false,

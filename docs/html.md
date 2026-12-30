@@ -94,4 +94,39 @@ Both backends run 344 whole documents and 188 fragments with scripting disabled.
 
 Five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. The sixth is an `input` tag in a detached `select` in `tests_innerHTML_1.dat`. See the [case analysis](plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
 
-This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Qualified attribute namespaces and template contents remain incomplete. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. Quirks mode selection remains open. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Qualified attribute namespaces and template contents remain incomplete. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. The parser selects the document mode from the first eligible declaration. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+
+## Document compatibility mode
+
+```sh
+printf '%s' '<!doctype html>' | build/chromatic mode
+printf '%s' '<!doctype html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "example.dtd">' |
+  build/chromatic mode
+python3 tests/document_modes.py -v
+```
+
+The diagnostic prints `no-quirks`, `limited-quirks` or `quirks` followed by
+a newline. The examples print the first two values respectively. An ordinary
+document without a DOCTYPE uses quirks mode. A late DOCTYPE cannot change
+the mode, even if an ignored end tag left the tree empty. The parser does
+not fetch a DTD. Detached fragments use a standards-mode owner document.
+
+The [initial insertion mode](https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode)
+uses the name, force-quirks flag and ASCII case-insensitive comparisons of
+the identifier strings. An HTML 4.01 Transitional or Frameset public
+identifier with an empty or missing system identifier selects quirks mode.
+A nonempty system identifier normally selects limited quirks. The six
+pinned WPT support documents exercise these combinations directly as
+input bytes. This check does not execute the original iframe harness.
+
+One [focused comparison](../tests/blink.py) starts with NUL followed by
+`<!doctype html><p>x<table>`. NUL is outside the initial whitespace set.
+Chromatic and Python html5lib 1.1 enter quirks mode, so the DOCTYPE arrives
+too late and the table is a child of the paragraph. Pinned Chromium drops
+the NUL early enough to honor the DOCTYPE and makes the table a sibling.
+This separate probe is outside the 532-case WPT tree inventory.
+
+The in-body table rule closes an open paragraph in both standards modes.
+In quirks mode the paragraph stays open. This is a tree-construction
+distinction. CSS and layout still target modern HTML fixtures. Iframe
+srcdoc documents and dynamic changes to the document are outside this test.
