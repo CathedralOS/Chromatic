@@ -12,7 +12,7 @@ const grant = {
 };
 
 for (const invalid of [
-  {credentials: quic ? 'include' : 'same-origin'}, {profileSocket: undefined}, {profileSocketTransport: quic ? 'h2' : 'h3'},
+  {credentials: 'include'}, {profileSocket: undefined}, {profileSocketTransport: quic ? 'h2' : 'h3'},
   {profileSocket: 'wss://wrong.invalid/chat'}, {stylesheets: true}, {webSockets: true},
   {webSocketDeflate: true}, {pageCache: true}, {serverEvents: true}, {http3Source: quic ? undefined : peer},
 ]) {

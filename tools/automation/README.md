@@ -1371,13 +1371,15 @@ await withOrigin({backend: 'native', origin, peer, caFile, credentials: 'same-or
 });
 ```
 
-### Open an anonymous HTTP/2 profile socket
+### Open an HTTP/2 profile socket
 
 Use a direct numeric peer with an origin that advertises
 [extended CONNECT](../../docs/origin.md#http2-profile-sockets). A
 separate TLS connection verifies the same origin and never retries
-through HTTP/1.1. This mode ignores cookies and accepts messages up
-to 4,096 bytes. The page resumes after a clean WebSocket close.
+through HTTP/1.1. Messages can contain up to 4,096 bytes. The page
+resumes after a clean WebSocket close. This example omits cookies.
+Select `credentials: 'same-origin'` to allow the socket to use and
+update the active page’s cookies.
 
 ```js
 const profileSocket = origin.replace('https:', 'wss:') + '/updates';

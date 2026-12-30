@@ -418,15 +418,19 @@ class Origin(unittest.TestCase):
         self.serve("127.0.0.1")
         worker = [ORIGIN, self.origin, self.peer, self.ca]
         address = b"wss://" + self.origin[8:].encode() + b"/chat?id=1"
-        for credentials, route, extra, status, banner in [
-            ("same-origin", address, [], 64, b""),
-            ("omit", b"wss://other.invalid/chat?id=1", [], 64, b""),
-            ("omit", address, ["styles"], 64, b""),
+        for mode, credentials, route, extra, status, banner in [
+            ("profile-h2", "same-origin", address, [], 64, b""),
+            ("profile-h2", "omit", b"wss://other.invalid/chat?id=1", [], 64, b""),
+            ("profile-h2", "omit", address, ["styles"], 64, b""),
             # UPGRADE requires a successfully loaded page.
-            ("omit", address, [], 74, b"CHO1"),
+            ("profile-h2", "omit", address, [], 74, b"CHO1"),
+            ("private-h2", "omit", address, [], 64, b""),
+            ("private-h2", "same-origin", b"wss://other.invalid/chat?id=1", [], 64, b""),
+            ("private-h2", "same-origin", address, ["profile-h2"], 64, b""),
+            ("private-h2", "same-origin", address, [], 74, b"CHO1"),
         ]:
             payload = len(route).to_bytes(4, "big") + route + (65535).to_bytes(4, "big")
-            refused = subprocess.run([*worker, credentials, "profile-h2", *extra],
+            refused = subprocess.run([*worker, credentials, mode, *extra],
                                      input=payload, timeout=5, capture_output=True)
             self.assertEqual((refused.returncode, refused.stdout), (status, banner))
         self.assertEqual((self.names, self.seen), ([], []))
@@ -434,14 +438,16 @@ class Origin(unittest.TestCase):
     def test_http2_socket(self):
         import socket_http2
         for peer in ("127.0.0.1", "::1"):
-            with self.subTest(peer=peer):
-                socket_http2.check(self, "echo", peer)
+            for credentials in ("omit", "same-origin"):
+                with self.subTest(peer=peer, credentials=credentials):
+                    socket_http2.check(self, "echo", peer, credentials)
 
     def test_http2_refusal(self):
         import socket_http2
         for mode in ("disabled", "alpn", "redirect", "oversize", "untrusted", "abort", "throw", "going-away"):
-            with self.subTest(mode=mode):
-                socket_http2.check(self, mode)
+            for credentials in ("omit", "same-origin"):
+                with self.subTest(mode=mode, credentials=credentials):
+                    socket_http2.check(self, mode, credentials=credentials)
 
     def test_profile_socket(self):
         self.peer = "127.0.0.1"

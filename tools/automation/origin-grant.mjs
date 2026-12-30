@@ -134,7 +134,7 @@ export function authorizeOrigin(options) {
   const http2Socket = options.profileSocketTransport === 'h2';
   const http3Socket = options.profileSocketTransport === 'h3';
   const extendedSocket = http2Socket || http3Socket;
-  if ('profileSocketTransport' in options && (!extendedSocket || !shared || (http2Socket && credentials !== 'omit') ||
+  if ('profileSocketTransport' in options && (!extendedSocket || !shared ||
       webSockets || serverEvents || stylesheets || http3 !== http3Socket ||
       http3AlternativePort !== undefined || 'doq' in options)) {
     throw new TypeError('Invalid extended profile socket grant');
@@ -209,8 +209,7 @@ export function authorizeOrigin(options) {
   }
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
-  if (http3Socket) args.push(credentials === 'omit' ? 'profile-h3' : 'private-h3');
-  else if (http2Socket) args.push('profile-h2');
+  if (extendedSocket) args.push((credentials === 'omit' ? 'profile-' : 'private-') + (http3Socket ? 'h3' : 'h2'));
   else if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
   else if (stylesheets && !tunnel && !sites && !pageCache) args.push('styles');
 
