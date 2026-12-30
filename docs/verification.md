@@ -216,6 +216,30 @@ function bodies without calling them. The corpus avoids productions that
 depend on this distinction. These syntax checks do not measure precedence
 in a syntax tree, runtime semantics or Test262 execution.
 
+### Regular expression syntax comparison
+
+Run `python3 tools/verify.py pattern-reference` with the same pinned tools
+as the [expression comparison](#expression-syntax-comparison). The
+[generator](../tests/javascript/patterns.py) combines atoms, assertions
+and quantifiers in legacy, Unicode and UnicodeSets modes. It also checks
+repeated quantifiers and 225 ordered pairs of decimal bounds. The
+[shared runner](../tests/javascript/syntax_reference.py) never evaluates
+the generated code or matches input against a pattern.
+
+| Grammar | Total | Agreed | Disagreed | Unsupported | Unrun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native Script | 817 | 817 | 0 | 0 | 0 |
+| Chromium Script | 817 | 802 | 15 | 0 | 0 |
+| Firefox FunctionBody | 817 | 802 | 15 | 0 | 0 |
+
+Both browsers accepted the same 15 reversed ranges. The smallest
+example here is `/a{2147483648,2147483647}/`. Both rejected
+`/a{2147483647,2147483646}/`. The [early error rule](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/spec.html#L37281-L37286)
+compares mathematical values. The generator uses Python integers and
+Omega compares decimal spans. Both reject all reversed ranges. The
+inventory records each browser difference by source and result.
+Verification fails on a changed difference or any native discrepancy.
+
 ### Native Script recognition
 
 Run `python3 tools/verify.py test262-native` with the [index prerequisites](#test262-inventory)
