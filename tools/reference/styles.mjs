@@ -1,4 +1,4 @@
-// Computed sRGB colors for trusted static fixtures. The session disables
+// Computed sRGB colors and selector matches for trusted static fixtures. The session disables
 // page scripts and networking before any fixture HTML enters Chromium.
 import {withChromium} from './session.mjs';
 
@@ -20,14 +20,29 @@ function dumpStyles() {
   });
 }
 
-async function capture(createPage, html) {
-  const {page, close} = await createPage(html);
+function dumpQueries(selectors) {
+  const elements = Array.from(this.querySelectorAll('*'));
+  return selectors.map(selector => {
+    const matches = new Set(this.querySelectorAll(selector));
+    return elements.flatMap((node, index) => matches.has(node) ? [index] : []);
+  });
+}
+
+async function capture(createPage, input, queries) {
+  const {page, close} = await createPage(queries ? input.html : input);
   try {
-    await page('Emulation.setEmulatedMedia', {
-      features: [{name: 'prefers-color-scheme', value: 'light'}],
-    });
-    const {result, exceptionDetails} = await page('Runtime.evaluate', {
-      expression: '(' + dumpStyles.toString() + ')()', returnByValue: true,
+    if (!queries) {
+      await page('Emulation.setEmulatedMedia', {
+        features: [{name: 'prefers-color-scheme', value: 'light'}],
+      });
+    }
+    const doc = await page('Runtime.evaluate', {expression: 'document'});
+    if (doc.exceptionDetails || !doc.result.objectId) throw new Error('Missing document');
+    const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
+      objectId: doc.result.objectId,
+      functionDeclaration: (queries ? dumpQueries : dumpStyles).toString(),
+      arguments: queries ? [{value: input.selectors}] : [],
+      returnByValue: true,
     });
     if (exceptionDetails || !Array.isArray(result.value)) throw new Error('Style capture failed');
     return result.value;
@@ -36,16 +51,22 @@ async function capture(createPage, html) {
   }
 }
 
+const queries = process.argv[2] === '--queries';
+if (process.argv.length !== (queries ? 3 : 2)) throw new Error('Usage: styles.mjs [--queries]');
 const inputs = JSON.parse(await new Response(process.stdin).text());
-if (!Array.isArray(inputs) || !inputs.length || !inputs.every(x => typeof x === 'string')) {
-  throw new Error('Expected a nonempty array of HTML strings');
+const valid = queries
+  ? x => typeof x?.html === 'string' && Array.isArray(x.selectors) && x.selectors.length
+      && x.selectors.every(selector => typeof selector === 'string')
+  : x => typeof x === 'string';
+if (!Array.isArray(inputs) || !inputs.length || !inputs.every(valid)) {
+  throw new Error('Expected a nonempty array of ' + (queries ? 'query fixtures' : 'HTML strings'));
 }
 const output = await withChromium(async ({version, revision, createPage}) => {
-  const styles = [];
+  const results = [];
   for (let start = 0; start < inputs.length; start += 3) {
     const batch = inputs.slice(start, start + 3);
-    styles.push(...await Promise.all(batch.map(html => capture(createPage, html))));
+    results.push(...await Promise.all(batch.map(input => capture(createPage, input, queries))));
   }
-  return {backend: 'chromium', version, revision, styles};
+  return {backend: 'chromium', version, revision, [queries ? 'queries' : 'styles']: results};
 }, {timeoutMs: 60000});
 console.log(JSON.stringify(output));

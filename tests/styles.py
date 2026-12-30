@@ -25,6 +25,48 @@ def row(name, fg="#000000ff", bg="#00000000", state="ok"):
     return name, fg, bg, state
 
 
+def query(source, selector, *, psi=False):
+    command = ["omega", "run", "build.omg", "--"] if psi else [ROOT / "build/chromatic"]
+    result = run([*command, "query", selector], cwd=ROOT, input=source.encode(),
+                 stdout=PIPE, timeout=90 if psi else 10, check=True)
+    if result.stdout and not result.stdout.endswith(b"\n"):
+        raise ValueError("query diagnostic missing final LF")
+    return [int(line) for line in result.stdout.splitlines()]
+
+
+class SelectorQueries(unittest.TestCase):
+    def test_query_modes(self):
+        source = '<div id=AnChOr class="one NEXT"><span class=Next></span>'
+        strict = '<!doctype html>'
+        limited = '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">'
+        for prefix in (strict, limited):
+            self.assertEqual(query(prefix + source, 'DIV#anchor.next, span.NEXT'), [])
+            self.assertEqual(query(prefix + source, 'DIV#AnChOr.NEXT, span.Next'), [3, 4])
+        for psi in (False, True):
+            self.assertEqual(query(source, 'DIV#anchor.next, span.NEXT', psi=psi), [3, 4])
+
+    def test_query_document_order(self):
+        source = ('<body><!-- start --><table><div id=d class=x></div><td class=x>'
+                  '<template><svg/><span class=x></template></table><p class=x>')
+        self.assertEqual(query(source, 'td, #d, .x, div'), [3, 7, 9])
+        self.assertEqual(query(source, 'template'), [8])
+        self.assertEqual(query(source, '*'), list(range(10)))
+        self.assertEqual(query('<p><frameset>', 'body, p, frameset'), [2])
+        self.assertEqual(query('<div id=x><div id=x>', '#x'), [3, 4])
+
+    def test_query_rejection_is_atomic(self):
+        for args, html, code in [
+            ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
+            ([""], b"", 65), (["*, [hidden]"], b"<p>", 65),
+            (["div span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
+            (["html"], b"<body><math></math>", 65),
+        ]:
+            with self.subTest(args=args):
+                result = run([ROOT / "build/chromatic", "query", *args], input=html,
+                             cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (code, b""))
+
+
 class StyleTests(unittest.TestCase):
     def test_document_order(self):
         source = ('<html style="color:red"><body style="background-color:#abc">'
