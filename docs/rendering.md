@@ -62,8 +62,11 @@ Queries and stylesheets decode escapes in [type, class and ID names](../source/s
 For example, `#\31 0` matches `id="10"` and `.one\,two` matches the single
 class `one,two`. Escaped punctuation stays in the token. A final
 backslash contributes U+FFFD. A backslash followed by a newline rejects
-the list. Escapes in attribute names, unquoted operands and pseudo-class
-names remain open. Stylesheets do not yet accept namespace prefixes.
+the list. Attribute names and unquoted values use the same identifier
+scanner. For example, `[data\:key=\31 \ a]` matches `data:key="1 a"`.
+The scanner finds the end of each token before decoding it, so an
+escaped bracket stays inside the name or value. Only strings allow
+escaped line continuations. Escapes in pseudo-class names remain open. Stylesheets do not yet accept namespace prefixes.
 
 [Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
@@ -76,7 +79,7 @@ The `s` flag remains unsupported.
 
 The [escape scanner](../source/subsystems/css/matching/escapes.omg)
 follows [CSS Syntax](https://drafts.csswg.org/css-syntax-3/#consume-an-escaped-code-point)
-inside quoted attribute values. For example, `[title="caf\e9"]` matches
+in identifiers and quoted attribute values. For example, `[title="caf\e9"]` matches
 `title="café"`. A hex escape consumes up to six digits and one optional
 whitespace character. CRLF counts as one newline. Zero, surrogates and
 values above U+10FFFF decode to U+FFFD. Backslash followed by a newline

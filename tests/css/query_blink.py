@@ -299,6 +299,21 @@ class DocumentQueries(unittest.TestCase):
         selectors = [prefix + suffix for prefix in ('', 'main > ', 'main, ') for suffix in trailing]
         self.compare([{"html": "<!doctype html>" + html, "selectors": selectors}])
 
+    def test_attribute_identifiers(self):
+        html = ('<!doctype html><div data:key="1 a" x]y="a,b" a|b="x=y" type=ABC></div>'
+                '<p 1st="a]b" title="🚀" a+b="}"></p><i data-x="�"><b data-x=abc>')
+        selectors = [
+            r'[data\:key]', r'[DATA\3a key=\31 \ a]', r'[x\]y=a\,b]',
+            r'[a\|b=x\=y]', r'[\74 ype=a\62 c]', r'[*|x\]y$=\,b] + p',
+            r'[|a\+b=\}]', r'[\31 st=a\]b]', r'[title=\1f680]', r'[data-x=\0]',
+            r'[data-x=\d800]', r'[data-x=a\62 c]', r'[data-x=a\62c]',
+            r'[data-x=a\62 c', r'[data-x=a\62 c i]', '[data-x=\\',
+            r'[data\:key^=\31]', r'[data\:key~=\61]', r'[a\|b*=x\=]',
+            r':not([x\]y]) > [\31 st]', r'[title=\🚀]', r'[title=\1f681]',
+            r'[x\]y=a\,B i]', r'[d\61ta-x=\110000]',
+        ]
+        self.compare([{"html": html, "selectors": selectors}])
+
     def test_attribute_escapes(self):
         html = ('<!doctype html><p title="a&quot;] ,+b" data-v="café"></p>'
                 '<p title="🚀" data-v="ab"></p><p title="�" data-v="&#92;"></p><p title="a b">')
