@@ -1,0 +1,101 @@
+"""Evaluate a fixed corpus of closed literal expressions in independent engines."""
+from collections import Counter
+from hashlib import sha256
+import json
+from math import isnan
+from struct import Struct, unpack
+from subprocess import PIPE, run
+
+from ..corpus import INVENTORY, ROOT, UPSTREAM
+from ..reference.firefox import firefox
+from .native import BATCH, pack
+
+NATIVE = ["build/tests/values/value_probe"]
+PSI = ["omega", "run", "--profile", "value_probe", "tests/omega/javascript/build.omg"]
+RESPONSE = Struct(">B8s")
+CONSTANTS = ("undefined", "null", "false", "true")
+
+
+def digest(data):
+    return sha256(json.dumps(data, separators=(',', ':')).encode()).hexdigest()
+
+
+def evaluate(command, sources):
+    result = run(command, cwd=ROOT, input=pack(sources), stdout=PIPE, timeout=300, check=True)
+    if len(result.stdout) != RESPONSE.size * len(sources):
+        raise ValueError("Incomplete value batch")
+    values = []
+    for source, (tag, payload) in zip(sources, RESPONSE.iter_unpack(result.stdout), strict=True):
+        if tag < len(CONSTANTS) and not any(payload):
+            values.append(CONSTANTS[tag])
+        elif tag == 4:
+            values.append("NaN" if isnan(unpack(">d", payload)[0]) else payload.hex())
+        elif tag in (5, 6) and int.from_bytes(payload, "big") <= len(source):
+            values.append(["invalid" if tag == 5 else "unsupported", int.from_bytes(payload, "big")])
+        elif tag == 7 and not any(payload):
+            values.append(["limit", 0])
+        else:
+            raise ValueError("Invalid value response")
+    return values
+
+
+def check_frames():
+    cases = [b"1", b"2 ** 3", b"-1 ** 2", b"!" * 129 + b"0", b"null"]
+    expected = ["3ff0000000000000", ["unsupported", 2], ["invalid", 3], ["limit", 0], "null"]
+    if evaluate(NATIVE, cases) != expected:
+        raise ValueError("Value tags, offsets or isolation changed")
+
+
+def references(unit):
+    capture = run(["node", "tests/javascript/value_reference.mjs"], cwd=ROOT, stdout=PIPE,
+                  timeout=60, check=True)
+    data = json.loads(capture.stdout)
+    rows, batches, chromium = data["rows"], data["batches"], data["chromium"]
+    inputs = dict(total=len(rows), groups=dict(Counter(group for group, _ in rows)),
+                  sha256=digest(rows), batches_sha256=digest(batches))
+    if inputs != unit["inputs"] or len(set(source for _, source in rows)) != len(rows):
+        raise ValueError(f"Closed expression fixtures changed {inputs}")
+    pin = UPSTREAM["chromium"]
+    if chromium["revision"] != "@" + pin["commit"] or chromium["version"].split("/")[-1] != pin["version"]:
+        raise ValueError("Chromium reference drift")
+
+    # Only the digest-checked programs from the local generator reach
+    # Firefox. Neither a browser result nor a page supplies any source.
+    with firefox() as browser:
+        page = browser.new_page(java_script_enabled=False, offline=True)
+        gecko = [value for batch in batches for value in page.evaluate(batch)]
+    if len(chromium["outcomes"]) != len(rows) or len(gecko) != len(rows):
+        raise ValueError("Incomplete browser results")
+    return rows, chromium["outcomes"], gecko
+
+
+def main():
+    unit = next(item for item in INVENTORY["units"] if item["id"] == "compare.javascript_values")
+    check_frames()
+    rows, chromium, gecko = references(unit)
+    sources = [source.encode() for _, source in rows]
+    differences = []
+    psi_failed = 0
+    passed = 0
+    for start in range(0, len(rows), BATCH):
+        batch = sources[start:start + BATCH]
+        native = evaluate(NATIVE, batch)
+        psi = evaluate(PSI, batch)
+        for i, (n, p) in enumerate(zip(native, psi, strict=True), start):
+            c, f = chromium[i], gecko[i]
+            if not isinstance(c, str) or not isinstance(f, str):
+                raise ValueError("Malformed reference value")
+            psi_failed += n != p
+            if n == c == f == p:
+                passed += 1
+            else:
+                differences.append(dict(source=rows[i][1], native=n, psi=p, chromium=c, firefox=f))
+    baseline = dict(total=len(rows), passed=passed, failed=len(differences),
+                    unrun=0, skipped=0, outcomes_sha256=digest(chromium),
+                    psi_checked=len(rows), psi_failed=psi_failed, psi_unrun=0)
+    print(json.dumps(dict(baseline=baseline, differences=differences)))
+    return int(bool(differences) or baseline != unit["baseline"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

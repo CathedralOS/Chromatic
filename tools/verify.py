@@ -32,6 +32,8 @@ def checks():
     yield "script-probe", "omega build --build-dir build/tests/script --profile script_probe tests/omega/javascript/build.omg </dev/null"
     yield "test262-native", "python3 -m tests.javascript.native"
     yield "expression-reference", "python3 -m tests.javascript.expressions"
+    yield "value-reference", "omega build --build-dir build/tests/values --profile value_probe tests/omega/javascript/build.omg </dev/null"
+    yield "value-reference", "python3 -m tests.javascript.values"
     yield "pattern-reference", "python3 -m tests.javascript.patterns"
     yield "parse-reductions", "python3 -m tests.javascript.reductions"
     yield "parse-reductions", "python3 -m tests.javascript.identifier_reference"
@@ -227,7 +229,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
         "input-unicode", "input-unicode-reference", "javascript-unicode", "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions",
-        "literal-reference", "numeric-reference", "expression-reference", "pattern-reference",
+        "literal-reference", "numeric-reference", "expression-reference", "value-reference", "pattern-reference",
         "test262-index", "test262-reference", "test262-native",
         "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
@@ -284,7 +286,7 @@ def main():
         "omega_sha256": digest(compiler), "steps": steps,
     }
 
-    if selected & {"gecko-reference", "parse-reductions", "literal-reference", "expression-reference", "pattern-reference"}:
+    if selected & {"gecko-reference", "parse-reductions", "literal-reference", "expression-reference", "value-reference", "pattern-reference"}:
         report["gecko"] = data["upstream"]["gecko"]
 
     if selected & {"shaping", "latin"}:
