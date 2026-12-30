@@ -73,12 +73,19 @@ common to legacy, Unicode and UnicodeSets modes. It recognizes literal
 characters, dots, alternatives, capturing and noncapturing groups,
 anchors, word boundaries, character class escapes such as `\d`,
 control escapes and escaped syntax characters. The quantifiers `?`,
-`*` and `+` may have one lazy suffix. Quantifying an assertion or
-repeating a quantifier is an error.
+`*`, `+`, `{n}`, `{n,}` and `{n,m}` may have one lazy suffix. Quantifying
+an assertion or repeating a quantifier is an error.
+
+The [counted repetition parser](../source/subsystems/javascript/parser/repetitions.omg)
+compares decimal bounds after stripping leading zeros. It compares
+lengths first and then digits, so counts larger than a machine word
+retain their exact order. A reversed range points to the opening
+brace. An incomplete brace form may be a literal in legacy mode.
+Defer it until that mode distinction is available.
 
 It counts open groups and tracks whether a quantifier can follow.
 An unmatched closing parenthesis points to itself. An unclosed group
-points to the closing slash. Defer bracket classes, braces, named
+points to the closing slash. Defer bracket classes, unmatched braces, named
 groups, lookarounds, backreferences, modifiers and mode-specific
 escapes. No matcher runs during parsing.
 

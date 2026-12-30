@@ -798,13 +798,13 @@ The [Script parser](javascript.md#script-recognition) recognizes a
 subset of expressions, declarations, blocks, conditional statements and
 directive prologues. It checks simple regular expression patterns before
 accepting literals. Continue with expression precedence, remaining
-semicolon insertion rules, single-statement branches, counted quantifiers
-and character classes.
+semicolon insertion rules, single-statement branches, pattern modifiers and
+character classes.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has executed zero. In the
 [native syntax comparison](verification.md#native-script-recognition),
-1,164 negative cases and 211 acceptance controls match. Another 7,615
+1,174 negative cases and 211 acceptance controls match. Another 7,605
 Scripts are unsupported and 205 Module cases remain unrun. The
 [Chromium parse comparison](verification.md#test262-script-parsing)
 tracks 18 discrepancies and leaves Module inputs unrun. Track parse and early errors
