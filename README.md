@@ -73,6 +73,7 @@ previous results and explains how to reproduce screenshot measurements.
 | --- | --- |
 | [HTML](docs/html.md) | Input normalization, tokenizer traces, document trees and detached fragments |
 | [URLs](docs/url.md) | Construction, resolution, origins and internationalized domain names |
+| [JavaScript](docs/javascript.md) | Script recognition, Unicode providers and parse-only [Test262 results](docs/verification.md#native-script-recognition) |
 | [Style and rendering](docs/rendering.md) | CSS, block geometry, controlled text, screenshots and PNG encoding |
 | [Text](docs/latin.md) | Pinned fonts, shaping and Latin rendering limits |
 | [Document encoding](docs/encoding.md) | HTML byte prescan and optional Strings decoders |
