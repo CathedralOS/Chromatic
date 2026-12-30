@@ -120,6 +120,7 @@ function documentSession({page, close}) {
       if (exceptionDetails) throw new Error('Could not inspect target');
       const {error, x, y, checked} = result.value;
       if (error) throw new Error(error);
+      if (operation === 'selection') return result.value.selection;
       if (operation === 'blur') {
         const blurred = await page('Runtime.callFunctionOn', {
           objectId: object.objectId, functionDeclaration: blurControl.toString(), returnByValue: true,
@@ -194,6 +195,7 @@ function documentSession({page, close}) {
     getAttributeNS: queries.getAttributeNS,
     links: async () => links.project(accessibilityLinks(await tree())),
     snapshot,
+    selection: handle => act(handle, 'selection'),
     selectText: handle => act(handle, 'selectText'),
     focus: handle => act(handle, 'focus'),
     blur: handle => act(handle, 'blur'),
@@ -251,7 +253,8 @@ function inspectTarget(operation, space) {
           (this instanceof HTMLInputElement && this.type === 'text'))) {
       return {error: 'Expected a text field'};
     }
-    if ((operation === 'fill' || operation === 'selectText') && (!(this instanceof HTMLInputElement) || this.maxLength >= 0)) {
+    if (['fill', 'selectText', 'selection'].includes(operation) &&
+        (!(this instanceof HTMLInputElement) || this.maxLength >= 0)) {
       return {error: 'Expected a single-line text field without maxlength'};
     }
     if (!focusAction && (this.readOnly || this.matches('[aria-readonly="true" i]'))) {
@@ -263,6 +266,7 @@ function inspectTarget(operation, space) {
   const y = rect.top + rect.height / 2;
   if (!this.checkVisibility({opacityProperty: true, visibilityProperty: true}) ||
       document.elementFromPoint(x, y) !== this) return {error: 'Target hidden or covered'};
+  if (operation === 'selection') return {selection: {start: this.selectionStart, end: this.selectionEnd}};
   return {x, y, checked: checkbox && this.checked};
 }
 

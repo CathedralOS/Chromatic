@@ -114,6 +114,13 @@ async function openSession(documents, assertActive, html, executable, profile, l
     }
     const response = await exchange(request);
     if (!response) throw new Error('Unsupported native control geometry or edit');
+    if (command === 'r') {
+      if (response.length !== 8) throw new Error('Invalid selection response');
+      const start = response.readUInt32BE(0);
+      const end = response.readUInt32BE(4);
+      if (start > end || end > 4096) throw new Error('Invalid selection range');
+      return {start, end};
+    }
     if (response.length) throw new Error('Unexpected input response');
   }
 
@@ -194,6 +201,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
       if (!payload) throw new Error('Unsupported native control projection');
       return snapshots.decode(payload);
     }),
+    selection: handle => timed(() => act(handle, 'r')),
     selectText: handle => timed(() => act(handle, 's')),
     focus: handle => timed(() => act(handle, 'O')),
     blur: handle => timed(() => act(handle, 'o')),

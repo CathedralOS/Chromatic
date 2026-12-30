@@ -428,9 +428,24 @@ await page.insertText(field.handle, ' 1');
 The selection survives focus changes. With text selected, Backspace
 or Delete clears it, Space replaces it with a space and ArrowLeft or
 ArrowRight collapses it to the start or end. Native supports these
-whole-field operations even on non-ASCII text. Selection offsets are
-absent from snapshots. Partial selections and clipboard access remain
-unsupported. Use the same target restrictions as `fill` below.
+whole-field operations even on non-ASCII text. Partial selection writes
+and clipboard access remain unsupported. Use the same target restrictions
+as `fill` below.
+
+## Read selection offsets
+
+Call `await page.selection(handle)` on the same kind of writable field.
+The result contains `start` and `end` offsets in UTF-16 code units.
+The end is exclusive. Equal offsets identify a caret. Reading leaves
+focus and selection intact, including when a different control has focus.
+Snapshots omit these offsets. Queue a fresh read after an edit.
+
+```js
+await page.fill(field.handle, 'a😀e\u0301雪');
+const caret = await page.selection(field.handle); // {start: 6, end: 6}
+await page.selectText(field.handle);
+const range = await page.selection(field.handle); // {start: 0, end: 6}
+```
 
 ## Replace a text field
 
@@ -578,7 +593,11 @@ from the repository root. All multi-byte integers use big-endian byte order.
    A repeated `+` or `-` can succeed without activation. Success returns the empty
    ready frame. Status 65 rejects the target and preserves focus.
 7. Text edits use the same four-byte ID after the command. Use `s`
-   to select the entire field value. `H`, `E`,
+   to select the entire field value. To read the selection, send `r` and
+   the four-byte ID. Success returns an eight-byte payload of two unsigned
+   four-byte UTF-16 offsets, start then end. A rejected read returns
+   status 65 without moving focus. As for other framed IDs, a truncated
+   ID or one above 1,048,576 terminates the session. `H`, `E`,
    `L`, `R`, `A`, `D` and `K` select Home, End, ArrowLeft, ArrowRight,
    Backspace, Delete and Space. `T` inserts at the caret and `t` replaces
    the entire field. Both take a four-byte length and exactly that
