@@ -412,7 +412,9 @@ prologue. It has no access to a page, realm or external services.
 - End a statement at a semicolon, a closing block brace or EOF. A line break after a literal,
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
-  breaks inside comments count. Never insert inside a call argument
+  breaks inside comments count. A numeric or quoted literal on the next
+  line also ends an ordinary reference, including the last operand of
+  a throw expression. Never insert inside a call argument
   list, computed key, condition or group. Bracket access can continue a quoted
   expression across a line break, preventing it from acting as a
   directive. Defer ambiguous operator continuations.
