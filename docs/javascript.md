@@ -214,6 +214,10 @@ prologue. It has no access to a page, realm or external services.
   Properties accept IdentifierName, including reserved words. Calls
   can nest and take a trailing comma after the last argument. Defer
   computed properties, spread arguments and private names.
+- A [template](#template-literals) without substitutions can start
+  an expression or follow a tag, even across a line break. Only an
+  untagged template rejects an invalid escape. Report the byte offset
+  of its first bad backslash. Defer templates with substitutions.
 - End a statement at a semicolon or EOF. A line break after a literal,
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
