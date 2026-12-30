@@ -52,13 +52,17 @@ and the runner continues. Any failed or unrun command fails the run.
 
 Report totals count commands. Read the logs for case counts, known
 reference differences and unsupported inputs. Matching a recorded
-baseline can include known failures, such as the six Chromium tree cases.
-The [100-command run at 8565195](verification-8565195.md) covers
+baseline can include known failures. For example, the
+[tree inventory](html.md#native-document-trees) lists each corpus file
+and separates native results from the pinned Chromium differences.
+Use `python3 tests/trees.py --backend chromium` for a strict comparison
+or add `--check-baseline` to check the exact expected set of mismatches.
+The [100-command run at 8565195](verification/8565195/README.md) covers
 Ahem layout, ICU and a separate hosted HTTPS profile.
-The [84-command run at 5ed1e80](verification-5ed1e80.md) records
+The [84-command run at 5ed1e80](verification/5ed1e80/README.md) records
 the first complete inventory run with the pure URL constructors. See also
-the [57-command run at 966be24](verification-966be24.md) and the
-[first full inventory run](verification-e05713d.md). Each report
+the [57-command run at 966be24](verification/966be24/README.md) and the
+[first full inventory run](verification/e05713d/README.md). Each report
 covers only the listed revision and links to raw screenshot measurements
 where available.
 

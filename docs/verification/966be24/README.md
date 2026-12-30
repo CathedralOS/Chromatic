@@ -1,6 +1,6 @@
 # Linux verification at 966be24
 
-The [run report](verification-966be24.json) covers the 57 commands in
+The [run report](verification.json) covers the 57 commands in
 the [inventory at 966be24](https://github.com/CathedralOS/Chromatic/blob/966be24/docs/inventory.json).
 This revision predates the native URL constructor. The URL rows below
 measure only the two external references.
@@ -36,7 +36,7 @@ Rows overlap and repeated runs of the same cases count once.
 | Style, geometry and screenshot documents | 25 | 0 | 0 | 0 |
 
 Four unpaired-surrogate inputs remain unsupported in both html5lib
-runs. See the [five tree cases](plan.md#nul-handling) and the URL failure
+runs. See the [five tree cases](../../plan.md#nul-handling) and the URL failure
 indices and observed output digest in the pinned inventory. The rendering
 pairs include three infrastructure checks and four CSS comparisons.
 One intentional fuzzy comparison differs by 255 across 100 pixels.
@@ -44,7 +44,7 @@ All ten corresponding native and Chromium images agreed pixel for pixel.
 
 ## Screenshot measurement
 
-The [raw sample](measurement-966be24.json) includes one trial per backend
+The [raw sample](measurement.json) includes one trial per backend
 and fixture. Two or 64 rules paint the same 256 stripes. Each worker
 opened one page and produced three captures. All 12 decoded images
 matched the independent RGB expectation at 800 × 600. Reproduce the

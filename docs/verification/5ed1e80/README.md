@@ -1,6 +1,6 @@
 # Linux verification at 5ed1e80
 
-The [run report](verification-5ed1e80.json) covers the 84 commands in
+The [run report](verification.json) covers the 84 commands in
 the [inventory at 5ed1e80](https://github.com/CathedralOS/Chromatic/blob/5ed1e80/docs/inventory.json).
 This revision measures the pure native and Psi URL constructors. Later
 work on ICU, hosted HTTPS and Ahem is outside this run.
@@ -49,7 +49,7 @@ object 40. The generated file URL comparison includes 644 expected
 rejections. Its own denominator excludes all WPT resources.
 
 Four unpaired-surrogate inputs remain unsupported in both html5lib
-runs. See the [five tree cases](plan.md#nul-handling) and the URL failure
+runs. See the [five tree cases](../../plan.md#nul-handling) and the URL failure
 indices and observed output digest in the pinned inventory. The rendering
 pairs include three infrastructure checks and four CSS comparisons.
 One intentional fuzzy comparison differs by 255 across 100 pixels.
@@ -57,7 +57,7 @@ All ten corresponding native and Chromium images agreed pixel for pixel.
 
 ## Screenshot measurement
 
-The [raw sample](measurement-5ed1e80.json) includes one trial per backend
+The [raw sample](measurement.json) includes one trial per backend
 and fixture. Two or 64 rules paint the same 256 stripes. Each worker
 opened one page and produced three captures. All 12 decoded images
 matched the independent RGB expectation at 800 × 600. Reproduce the

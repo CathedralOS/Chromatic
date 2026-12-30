@@ -1,8 +1,8 @@
 # Linux verification at 8565195
 
 This baseline adds controlled Ahem text, an explicit ICU domain provider
-and a separate loopback HTTPS fixture run. The [combined profile](verification-8565195.json)
-passed 100 of 100 commands. The [hosted profile](hosted-8565195.json)
+and a separate loopback HTTPS fixture run. The [combined profile](verification.json)
+passed 100 of 100 commands. The [hosted profile](hosted.json)
 passed three of three, including the repeated offline build. Both clean
 checkouts produced the same offline binary digest.
 
@@ -49,7 +49,7 @@ gives case indices and result digests. The generated file URL comparison
 has a separate denominator including 644 expected rejections.
 
 Both html5lib runners exclude four unpaired surrogate inputs. The five
-tree failures are on the Chromium reference side. See the [tree analysis](plan.md#nul-handling).
+tree failures are on the Chromium reference side. See the [tree analysis](../../plan.md#nul-handling).
 The seven WPT rendering pairs include three infrastructure checks and
 four CSS pairs. One fuzzy pair differs by 100 pixels with a maximum
 channel difference of 255. The ten images in the cross-backend check
@@ -80,7 +80,7 @@ python3 tools/verify.py hosted
 
 ## Screenshot measurements
 
-The [raw sample](measurement-8565195.json) measures one trial for each
+The [raw sample](measurement.json) measures one trial for each
 backend on two fixtures with 256 stripes and either two or 64 rules.
 Three captures per page yielded 12 images. Every decoded RGB pixel
 matched the independent expectation. Repeat with

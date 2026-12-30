@@ -14,7 +14,9 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [targets/encoding](../targets/encoding) | Labelled document input and byte order mark policy. Strings receives no process services. |
 | [targets/fixture](../targets/fixture) | Shared fixture policy, integrity checks and stylesheet discovery. No network services. |
 | [targets/hosted](../targets/hosted) | HTTPS over TCP through Network, including HTTP/2 stylesheet requests. |
-| [targets/origin](../targets/origin) | [Live HTTPS pages](origin.md) scoped to one origin, a numeric peer and a trust bundle. Owns navigation, history and same-origin stylesheet requests. |
+| [targets/navigation](../targets/navigation) | Shared request framing, redirect policy, same-origin styles and admission to the renderer. No network services. |
+| [targets/origin](../targets/origin) | [Live HTTPS pages](origin.md) over TCP scoped to one origin, a numeric peer and a trust bundle. |
+| [targets/origin_quic](../targets/origin_quic) | [Live HTTP/3](origin.md#live-http3) with explicit local and peer addresses and a separate UDP provider. |
 | [targets/quic](../targets/quic) | Loopback HTTP/3 over UDP through Network with an explicit native provider. |
 | [targets/text](../targets/text) | Pinned face, HarfBuzz and integrity bindings, Latin layout and painting, font probes. Pure layout, outline decoding, scan conversion and compositing live in the engine. |
 | [targets/url](../targets/url) | URL corpus protocol, optional ICU provider and internationalized URL applications. Pure URL algorithms live in the engine. |
@@ -66,15 +68,18 @@ Keep build outputs, downloaded corpora and temporary experiments under
 the ignored `build/` directory. Document new user workflows in the
 corresponding [subsystem guide](../README.md#engine-guides). The root
 README covers the quick start, agent entry point and navigation.
+Group published runs by revision under `docs/verification/` and link
+each report from the [verification guide](verification.md).
 
 ## Adding a target or test
 
 Keep reusable code in the engine. The engine has no dependency on a
 consumer, reference browser or optional native provider. Keep provider
 bindings with the target that admits their services. Delegate only the
-services needed by that dependency. The hosted, origin and QUIC targets
-grant network services and delegate transport to Network. The renderer
-and shared fixture policy receive no network services.
+services needed by that dependency. The hosted, origin, origin_quic and
+QUIC targets grant network services and delegate transport to Network.
+The renderer, shared navigation and fixture policy receive no network
+services.
 
 For another standalone test, add its source under the appropriate
 subsystem in `tests/omega/` and register a named profile in the same
