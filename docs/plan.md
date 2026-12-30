@@ -143,10 +143,12 @@ The [HTML prescan](encoding.md#html-byte-prescan) returns candidate spans
 within the first 1,024 bytes. The optional target resolves these against
 Strings and tests signature, transport, declaration and fallback precedence.
 The [in-memory restart](encoding.md#confirming-the-encoding) corrects all
-seven late declarations in the html5lib fixtures. Next, test transport
-charset parsing and integrate selection with trusted network responses.
-Never repeat a request for a restart.
-Keep the authenticated response digest over the original response body.
+seven late declarations in the html5lib fixtures. The [trusted live
+worker](origin.md#grant-and-lifetime) accepts an optional transport
+charset for HTML and CSS using the engine's six UTF-8 labels. It rejects
+other declared encodings. A future opt-in decoder can integrate selection
+for non-UTF-8 responses. Never repeat a request for a restart. Keep the
+authenticated digest over the original response body.
 
 ## First style steps
 

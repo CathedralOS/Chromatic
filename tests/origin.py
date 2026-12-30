@@ -31,7 +31,14 @@ LINK = b'<link rel=stylesheet href="/assets/first">'
 SECOND = b'<link href="/assets/last" rel=stylesheet integrity="sha256-' + DIGEST + b'">'
 LAYOUT = b'<!doctype html>' + LINK + b'<style>div{background-color:lime}</style>' + SECOND + b'<body><div></div>'
 SITES = {
-    "/layout": LAYOUT,
+    "/layout": LAYOUT.replace(LINK, b'<link rel=canonical href="https://other.invalid/copy">' +
+                              b'<link href="/unused" rel=" ICON " sizes="32x32">' * 8 + LINK +
+                              b'<link rel="shortcut icon" href="/favicon.ico">'),
+    "/mixed": LAYOUT.replace(SECOND, b'<link rel="icon stylesheet" href="/never">'),
+    "/preload": LAYOUT.replace(SECOND, b'<link rel=preload as=style href="/never">'),
+    "/legacy": LAYOUT, "/repeat": LAYOUT, "/duplicate": LAYOUT,
+    "/css-label": LAYOUT.replace(b"/assets/last", b"/assets/legacy"),
+    "/assets/legacy": LAST,
     "/bare": b"<!doctype html><p>No linked styles</p>",
     "/cross": LAYOUT.replace(b"/assets/last", b"https://other.invalid/last"),
     "/tampered": LAYOUT.replace(DIGEST, b64encode(sha256(FIRST).digest())),
@@ -55,8 +62,17 @@ class Peer(BaseHTTPRequestHandler):
                 self.send_header("Location", "https://other.invalid/last")
             if self.path == "/layout":
                 self.send_header("Set-Cookie", "sheet=yes; Path=/assets; Secure; HttpOnly")
-            media = "text/css" if self.path.startswith("/assets/") else "text/html"
-            self.send_header("Content-Type", "text/plain" if self.path == "/assets/plain" else media)
+            media = {
+                "/layout": 'Text/HTML;Charset="UTF-8"',
+                "/assets/last": "text/CSS;charset=UTF-8",
+                "/assets/legacy": "text/css;charset=windows-1252",
+                "/assets/plain": "text/plain",
+                "/legacy": "text/html; charset=shift_jis",
+                "/repeat": "text/html; charset=utf-8; CHARSET=UTF-8",
+            }.get(self.path, "text/css" if self.path.startswith("/assets/") else "text/html")
+            self.send_header("Content-Type", media)
+            if self.path == "/duplicate":
+                self.send_header("Content-Type", media)
             body = gzip.compress(SITES[self.path])
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(body)))
@@ -626,7 +642,7 @@ class Origin(unittest.TestCase):
                                         continue
                                     self.assertEqual(set(pending), {"/assets/first", "/assets/last"} if grouped else {"/layout"})
                                     for name in (["/assets/last", "/assets/first"] if grouped else ["/layout"]):
-                                        media = "text/css; charset=utf-8" if grouped else "text/html"
+                                        media = 'TEXT/CSS ; CHARSET="unicode11utf8"' if grouped else "text/html;charset=utf8"
                                         conn.send_headers(pending[name], [(":status", "200"), ("content-type", media),
                                                                          ("set-cookie", "ignored=1; Secure")])
                                         conn.send_data(pending[name], SITES[name], end_stream=True)
@@ -687,8 +703,10 @@ class Origin(unittest.TestCase):
         self.assertCountEqual(paths[1:3], ["/assets/first", "/assets/last"])
         self.assertEqual(paths[3:5], ["/cross", "/tampered"])
         self.assertCountEqual(paths, ["/layout", "/cross", "/tampered", "/css-type", "/css-limit",
-                                      "/sheet-away", "/many"] + ["/assets/first"] * 5 +
-                              ["/assets/last"] * 2 + ["/assets/plain", "/assets/large", "/assets/away"])
+                                      "/sheet-away", "/many", "/legacy", "/repeat", "/duplicate",
+                                      "/css-label", "/mixed", "/preload"] +
+                              ["/assets/first"] * 6 + ["/assets/last"] * 2 +
+                              ["/assets/plain", "/assets/large", "/assets/away", "/assets/legacy"])
         for path, _, cookie in self.seen:
             self.assertEqual(cookie, "sheet=yes" if path.startswith("/assets/") else None)
 

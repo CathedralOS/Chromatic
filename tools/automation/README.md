@@ -694,7 +694,8 @@ original peer. A 421 retires that route and fails the current load.
 
 Pass `stylesheets: true` to `withOrigin` for [linked CSS](../../docs/origin.md#linked-stylesheets).
 In that mode, `(await page.navigation()).stylesheets` reports the count
-and a failed stylesheet load rejects the whole navigation. Omit the option
+and a failed stylesheet load rejects the whole navigation. Canonical
+and icon links are ignored and their URLs are never requested. Omit the option
 to open HTML alone.
 
 Use the [origin session](../../docs/origin.md) to open URLs and follow

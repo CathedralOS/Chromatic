@@ -46,6 +46,7 @@ SHEETS = {
     "/docs/index": STYLED,
     "/docs/quirks": STYLED.replace(b'<!doctype html>', b'<!doctype html PUBLIC "html">'),
     "/docs/limited": STYLED.replace(b'<!doctype html>', b'<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">'),
+    "/docs/metadata": STYLED.replace(LINK, b'<link rel="canonical" href="/never">' + LINK),
     "/docs/base": STYLED.replace(LINK, b'<base href="/">' + LINK),
     "/docs/two": STYLED.replace(LINK, LINK + LINK),
     "/docs/external": STYLED.replace(LINK, b'<link href="https://127.0.0.1:1/style" rel=stylesheet>'),

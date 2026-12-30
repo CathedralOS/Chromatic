@@ -274,7 +274,10 @@ await withOrigin(grant, async browser => {
         assert.equal(await page.navigation(), before);
       }
     }
-    if (mode === 'styled') for (const path of ['/cross', '/tampered', '/css-type', '/css-limit', '/sheet-away', '/many']) {
+    if (mode === 'styled') for (const path of [
+      '/cross', '/tampered', '/css-type', '/css-limit', '/sheet-away', '/many',
+      '/legacy', '/repeat', '/duplicate', '/css-label', '/mixed', '/preload',
+    ]) {
       await assert.rejects(page.navigateURL(origin + path), /refused/);
       assert.equal(await page.navigation(), before);
     }
