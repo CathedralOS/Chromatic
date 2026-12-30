@@ -552,6 +552,15 @@ These totals exclude the separate `scopedSelectors` array, detached
 trees and fragments. The two probes measure different APIs and their
 row counts overlap.
 
+The same probe opens
+[Element-closest.html](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/dom/nodes/Element-closest.html)
+in a fresh page with scripts disabled. It reads the 29 literal
+`do_test` triples as data. A successful lookup must return the same
+handle as a direct ID lookup. An empty expected ID requires a null
+result. Pinned Chromium passes all 29. Native passes 27 and refuses
+row 25 (`:invalid`) and row 29 (`:has(> :scope)`). The baseline records
+the exact refused rows for each backend.
+
 Three separate WPT documents check selectors on SVG. Both backends
 pass all three cases. The probe loads each pinned HTML document with
 scripts disabled and performs its checks through the agent API.
