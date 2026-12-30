@@ -1,0 +1,151 @@
+use subsystems/html/input.omg;
+use subsystems/html/tokenizer/tokenizer.omg;
+use subsystems/html/tokenizer/names.omg;
+use subsystems/html/parser/document.omg;
+use subsystems/html/parser/storage.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// A fresh stream and fresh document storage belong to one parse. Input
+// chunks can end inside a token or a CRLF. No input slice survives feed.
+public data State {
+    newlines: |input|::Newlines;
+    lexer: |tokenizer|::Tokenizer;
+    parser: |document|::State;
+}
+
+// Provisional token data can be released before the caller uses the DOM.
+public data Scratch [linear] {
+    names: |names|::Set;
+    fields: |buffer|::DynamicBuffer<u8>;
+}
+
+public data Allocation {
+    case Ready(scratch: Scratch);
+    case Failed;
+}
+
+public machine allocate(
+) -> Allocation
+    reaches |virtual_memory|::OsPageMemory
+{
+    let result: Allocation = match |names|::allocate() {
+        |names|::Allocation::Failed -> Allocation::Failed,
+        |names|::Allocation::Ready { set } -> {
+            match |buffer|::allocate::<u8>(0) {
+                |buffer|::CreateOutcome::Failed -> {
+                    |names|::release(move set);
+                    Allocation::Failed
+                },
+                |buffer|::CreateOutcome::Ok { buffer as fields } -> Allocation::Ready { scratch: Scratch { names: move set, fields: move fields } }
+            }
+        }
+    };
+    result
+}
+
+public machine release(
+    scratch: Scratch
+)
+    reaches |virtual_memory|::OsPageMemory
+{
+    let { names, fields } = move scratch;
+    |buffer|::release::<u8>(move fields);
+    |names|::release(move names);
+}
+
+public machine begin(
+    state: @mutable State,
+    store: @mutable |storage|::Storage
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    |document|::begin(@mutable state.parser, store)
+}
+
+machine push(
+    state: @mutable State,
+    store: @mutable |storage|::Storage,
+    scratch: @mutable Scratch,
+    byte: u8
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let event: |tokenizer|::Event = |tokenizer|::push(@mutable state.lexer, @mutable scratch.names, byte);
+    let accepted: bool8 = |document|::accept(@mutable state.parser, store, @mutable state.lexer, @mutable scratch.fields, event);
+    let ok: bool8 = match accepted && |tokenizer|::reconsume(event) {
+        false -> accepted,
+        true -> {
+            let retry: |tokenizer|::Event = |tokenizer|::push(@mutable state.lexer, @mutable scratch.names, byte);
+            |document|::accept(@mutable state.parser, store, @mutable state.lexer, @mutable scratch.fields, retry)
+        }
+    };
+    ok
+}
+
+machine consume(
+    state: @mutable State,
+    store: @mutable |storage|::Storage,
+    scratch: @mutable Scratch,
+    bytes: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= bytes.length
+    terminates by bytes.length - cursor
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match {
+        cursor == bytes.length -> true,
+        !push(state, store, scratch, bytes[cursor]) -> false,
+        _ -> consume(state, store, scratch, bytes, cursor + 1)
+    };
+    ok
+}
+
+public machine feed(
+    state: @mutable State,
+    store: @mutable |storage|::Storage,
+    scratch: @mutable Scratch,
+    bytes: @mutable [u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let size: u64 = |input|::normalize(@mutable state.newlines, bytes);
+    consume(state, store, scratch, @bytes[..size], 0)
+}
+
+public machine finish(
+    state: @mutable State,
+    store: @mutable |storage|::Storage,
+    scratch: @mutable Scratch
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let event: |tokenizer|::Event = |tokenizer|::finish(@mutable state.lexer, @mutable scratch.names);
+    |document|::accept(@mutable state.parser, store, @mutable state.lexer, @mutable scratch.fields, event) && |document|::finish(@mutable state.parser, store)
+}
+
+// Whole-document convenience entry. The caller owns the storage on both
+// outcomes and must discard it on failure.
+public machine parse(
+    bytes: @mutable [u8],
+    store: @mutable |storage|::Storage
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match allocate() {
+        Allocation::Failed -> false,
+        Allocation::Ready { scratch as owned } -> {
+            mutable scratch: Scratch = move owned;
+            mutable state: State;
+            let parsed: bool8 = match {
+                !begin(@mutable state, store) -> false,
+                !feed(@mutable state, store, @mutable scratch, bytes) -> false,
+                _ -> finish(@mutable state, store, @mutable scratch)
+            };
+            release(move scratch);
+            parsed
+        }
+    };
+    ok
+}

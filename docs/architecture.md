@@ -9,7 +9,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | Directory | Responsibility |
 | --- | --- |
 | [source/subsystems](../source/subsystems) | Browser algorithms and data structures. Keep policy decisions and effects explicit at their boundaries. |
-| [source/application](../source/application) | Offline process entry, fixture parsing, session protocol, style and paint orchestration. |
+| [source/application](../source/application) | Offline process entry, diagnostic output, session protocol, style and paint orchestration. |
 | [source/tests](../source/tests) | White-box checks requiring private engine declarations. |
 | [targets/encoding](../targets/encoding) | Labelled document input and byte order mark policy. Strings receives no process services. |
 | [targets/fixture](../targets/fixture) | Shared fixture policy, integrity checks and stylesheet discovery. No network services. |
@@ -31,6 +31,13 @@ outside the selected profile. It rejects cycles and imports from the
 application, tests or optional packages. The application layer
 assembles them into streams, sessions and render operations. Consumers
 choose capabilities and optional providers in their own build plans.
+
+The [HTML stream](../source/subsystems/html/parser/stream.omg) requires
+page memory alone. Callers with complete decoded input can parse directly
+into fresh document storage. Chunked input uses the same begin, feed and
+finish operations. Keep stdin, stdout, network policy and exit codes with
+the caller. The CLI, hosted navigation, HTTP/3 and Latin document targets
+all use this parser. See [embedding HTML](html.md#embedding-html).
 
 Shared web primitives belong in [Infra](../source/subsystems/infra/ascii.omg).
 For example, the HTML tokenizer receives normalized newlines, while a
