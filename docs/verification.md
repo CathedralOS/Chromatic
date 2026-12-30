@@ -248,6 +248,18 @@ spans and error positions, including U+3FC3F at the end of the Unicode
 18 Small Seal range. They do not decide keyword legality or evaluate
 a script.
 
+The separate `parse-reductions` profile checks
+[40 declarations](../tests/javascript/identifier_reference.py)
+against the [Unicode 18 properties](https://www.unicode.org/Public/18.0.0/ucd/DerivedCoreProperties.txt).
+Each of ten characters appears alone and after `a`, both raw and in
+a Unicode escape. Chromium parses Script and Firefox parses FunctionBody.
+Each agrees with 32 expectations. Both reject U+3D000 and U+3FC3F in all
+four positions and spellings, accounting for eight differences per
+engine. For example, both reject `var \u{3d000};`. The UCD lists
+U+3D000 through U+3FC3F inclusive in both `ID_Start` and `ID_Continue`.
+Retain the Unicode 18 boundary and recheck at the next browser update.
+These browser-only counts are separate from the 24 Omega checks.
+
 ## Independent Firefox comparison
 
 The optional `gecko-reference` profile compares native document queries
