@@ -119,7 +119,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/017358a257475b9b82bd80a80d2d8f257ec5f552/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/c89d9e70c02ce0d2f538c111a9bbeb0a373183df/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. Only a secure answer containing the original granted peer
@@ -195,11 +195,13 @@ one five-second deadline. A closed connection ends the operation without
 retrying. [Validated QUIC](#validated-quic) instead opens a new connection
 for the group after rechecking DNS.
 
-HTTP/3 accepts identity, gzip, deflate and Brotli responses. Both encoded
+HTTP/3 page navigation accepts identity, gzip, deflate and Brotli responses. Both encoded
 and decoded size are capped at 64 KiB. A malformed or oversized coded
 response cannot update the browser's credential or HSTS state. The
 [shared exchange](../targets/navigation/exchange.omg) checks redirects,
-MIME, styles and output framing for both transports.
+MIME, styles and output framing for both transports. Separate
+[binary transfer grants](#single-use-binary-transfers) require identity
+coding for HTTP/3.
 
 Follow the [provider setup](hosted.md#http3-loopback-fixtures) and run
 `python3 tools/verify.py quic`. The [test](../tests/origin_quic.mjs)
@@ -398,7 +400,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/017358a257475b9b82bd80a80d2d8f257ec5f552/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/c89d9e70c02ce0d2f538c111a9bbeb0a373183df/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -416,22 +418,24 @@ and [two-peer isolation tests](../tests/origin_cors.py).
 
 ## Single-use binary transfers
 
-Use the direct numeric worker with a trusted `transfer` grant to stream
-one resource at the same origin as the active page. This is an exclusive
-operation on the unstyled profile. Additional CORS, DNSSEC, CONNECT,
-QUIC, WSS and event grants are excluded. The offline renderer has no
-transfer commands.
+Use a trusted `transfer` grant to stream one resource at the same
+origin as the active page. Select [direct HTTPS](../targets/origin/transfer.omg)
+with a numeric peer. Add `http3Source` to use the
+[HTTP/3 worker](../targets/origin_quic/transfer.omg) and bind the source
+interface explicitly. This is an exclusive operation on the unstyled
+profile. Additional CORS, DNSSEC, CONNECT, WSS and event grants are
+excluded. The offline renderer has no transfer commands.
 
 Choose the method and canonical HTTPS URL including its exact path and
 query before starting the session. A GET takes no body settings. For a
 POST or PUT, independently approve the content and pass its exact positive
 length up to 16 MiB and a trusted `provide(offset, capacity)` function.
 It may return a promise and must supply a nonempty Uint8Array up to the
-requested size. The native worker requests sequential windows up to
-8 KiB. Writes set Content-Type to application/octet-stream and derive
+requested size. The worker requests sequential windows of at most
+8 KiB over TCP and 4 KiB over QUIC. Writes set Content-Type to application/octet-stream and derive
 Origin from the authorized page origin.
 
-[The worker](../targets/origin/transfer.omg) uses the same peer, trust
+Each transfer uses its active profile’s peer, trust
 file, partition, HSTS rules and credential selection as page navigation.
 After a successful source visit, `browser.withTransfer(url, callback)`
 consumes the grant before submitting the request. The callback receives
@@ -449,13 +453,22 @@ cannot issue a nested navigation or use its iterator after its scope.
 The [automation example](../tools/automation/README.md#stream-a-binary-resource)
 shows both read and write grants.
 
-Encoded and decoded response limits are each 16 MiB. The deadline is
-30 seconds in total, 15 seconds for the head and 5 seconds for idle
-reads. Each blocking wait for a local acknowledgment or upload reply
-is bounded to 5 seconds. The launcher's 35-second watchdog also applies.
-The application must keep the JavaScript event loop responsive.
+The total deadline is 30 seconds. Each blocking wait for a local
+acknowledgment or upload reply is bounded to 5 seconds. The launcher's
+35-second watchdog also applies. Keep the JavaScript event loop responsive.
 
-For `transfer` startup, send one length-prefixed URL, a method byte
+| Transfer profile | Response limits | Additional deadline |
+| --- | --- | --- |
+| Numeric HTTPS over TCP | 16 MiB encoded and 16 MiB decoded | 15 seconds for the head and 5 seconds for idle reads |
+| Numeric HTTP/3 | 16 MiB, identity only | 25 seconds from request submission, including upload |
+
+An HTTP/3 transfer uses a fresh connection to the exact origin port. It
+requests identity coding and rejects any Content-Encoding before invoking
+the response callback. No alternate endpoint or TCP fallback is attempted.
+
+For `transfer` startup, append `transfer` after the credentials mode
+or after the HTTP/3 source address. The [shared worker code](../targets/navigation/transfer.omg)
+reads one length-prefixed URL, a method byte
 (1 GET, 2 POST, 3 PUT) and a four-byte upload length before CHO1.
 Command word 65,532 starts the operation. The [adapter](../tools/automation/transfer.mjs)
 reads a tag byte, a two-byte length and the payload, all big-endian.
@@ -470,7 +483,9 @@ reads a tag byte, a two-byte length and the payload, all big-endian.
 [Independent TLS tests](../tests/origin_transfer.py) withhold the tail
 until the consumer sees the first span, compare both uploaded bodies
 byte for byte and exercise cancellation, grant mismatch and refusal of
-replay after 307 and 421.
+replay after 307 and 421. The [HTTP/3 cases](../tests/quic.py) repeat
+the checks through a [loopback nginx QUIC peer](../tests/origin_quic_transfer.conf)
+with its own method count and authenticated upstream.
 
 ## Server-sent events
 

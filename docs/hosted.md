@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/017358a257475b9b82bd80a80d2d8f257ec5f552)
+Check out [Network](https://github.com/CathedralOS/Network/commit/c89d9e70c02ce0d2f538c111a9bbeb0a373183df)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
@@ -195,7 +195,11 @@ propagate to the caller.
 <a id="http3"></a>
 
 The QUIC profile builds both the [live browser target](origin.md#live-http3)
-and the pinned target below. Live tests use Node 24, GLib, libidn2, libbrotlidec and nginx with HTTP/3.
+and the pinned target below. Live tests use Node 24, GLib,
+libidn2, libbrotlidec and nginx with HTTP/3 and the HTTPS proxy module.
+The [binary transfer tests](origin.md#single-use-binary-transfers)
+use an isolated nginx QUIC listener and a local TLS service that checks
+the uploaded bytes and controls response timing.
 Set `NGINX_BIN` to the absolute executable path if nginx is outside PATH.
 
 The separate [QUIC target](../targets/quic/build.omg) renders an HTTPS
@@ -208,7 +212,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/017358a257475b9b82bd80a80d2d8f257ec5f552/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/c89d9e70c02ce0d2f538c111a9bbeb0a373183df/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.

@@ -12,6 +12,8 @@ import tempfile
 import time
 import unittest
 
+import origin_transfer
+
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "build/targets/quic/chromatic_quic"
 OFFLINE = ROOT / "build/chromatic"
@@ -42,6 +44,49 @@ def stop(peer):
     except subprocess.TimeoutExpired:
         peer.kill()
         peer.wait()
+
+
+class QuicTransfers(origin_transfer.Transfer):
+    """Drive the same binary channel and byte witness over nginx QUIC."""
+    executable = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
+    source = ("127.0.0.1",)
+
+    def setUp(self):
+        super().setUp()
+        base = self.ca.parent
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        config = (ROOT / "tests/origin_quic_transfer.conf").read_text()
+        (base / "nginx.conf").write_text(config.replace("PORT", str(port)).replace("UPSTREAM", str(self.server.server_port)))
+        self.origin = f"https://stream.test:{port}"
+        peer = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", str(base) + "/",
+                                 "-c", "nginx.conf", "-e", "stderr"])
+        self.addCleanup(stop, peer)
+        time.sleep(0.3)
+        self.assertIsNone(peer.poll())
+
+    def tearDown(self):
+        lines = (self.ca.parent / "seen.log").read_text().splitlines()
+        for line in lines:
+            self.assertTrue(line.startswith("h3 stream.test "), line)
+            self.assertNotIn("/replay", line)
+            self.assertNotIn("/blocked", line)
+
+    def test_native_grant(self):
+        super().test_native_grant()
+        self.assertEqual((self.ca.parent / "seen.log").read_text(), "")
+
+    def test_delivery(self):
+        self.check("live", cookie="updated")
+        # This profile requires identity coding, even from a verified peer.
+        self.check("compressed")
+
+    def test_no_replay(self):
+        super().test_no_replay()
+        lines = (self.ca.parent / "seen.log").read_text().splitlines()
+        for path in ("move", "retry"):
+            self.assertEqual(lines.count(f"h3 stream.test POST /{path}?exact id=source"), 1)
 
 
 class Quic(unittest.TestCase):
