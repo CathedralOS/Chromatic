@@ -146,9 +146,12 @@ The [typed sibling selectors](https://drafts.csswg.org/selectors-4/#typed-child-
 names. In `<main><i></i><b></b><i class=x></i></main>`, the `b` is the
 only element of its type. The last `i` matches `.x:last-of-type`. The
 earlier `i` prevents `.x:first-of-type` even though it has no class.
-Each compound requests only the directions it needs. A walk ends at the
-first same-name sibling or the parent boundary. Many distinct names under
-one parent can still require quadratic work across a whole query.
+A query that needs these tests builds a [type index](../source/subsystems/css/matching/type_index.omg)
+once. A stable merge groups attached elements by parent and exact local
+name in O(n log n) comparisons. Equal keys retain tree order, even if
+the parser moved elements. Marking the first and last in each group
+makes the test constant time for each candidate. The query releases its
+scratch rows on every exit.
 
 The `:empty` query follows pinned Chromium. A child element or any nonempty
 text node prevents a match, including whitespace-only text. Comments,
@@ -179,6 +182,34 @@ the same pass that checks their syntax. For example, in `a:link + p:empty`,
 only the paragraph needs its children inspected. The adjacent combinator
 locates the preceding element independently. Embedded stylesheets still
 accept only compound selector lists without pseudo-classes.
+
+### Typed sibling cost
+
+Build revision `5f89985` separately and pass its binary first. Run both
+on the same CPU with the same Omega compiler. The optional mapping check
+requires Linux and `strace`.
+
+```sh
+python3 tests/benchmarks/typed_siblings.py --mappings /path/to/previous build/chromatic
+```
+
+For `:only-of-type[hidden]`, these are median milliseconds over three
+fresh processes per case, including startup, HTML parsing and output.
+Each process must return only ordinal 3. This sample used Omega
+`7a7089a` on a shared Linux x86-64 host pinned to one logical CPU.
+
+| Siblings | Distinct names | Previous | Indexed |
+| ---: | ---: | ---: | ---: |
+| 1,025 | 1,025 | 24.52 | 3.01 |
+| 2,049 | 2,049 | 93.94 | 4.83 |
+| 4,097 | 4,097 | 347.74 | 10.84 |
+| 4,097 | 5 | 9.49 | 8.98 |
+
+The typed queries added one mapping. At 257 and 513 siblings peak live
+mappings grew by 4 KiB. At 4,097 the peak across parsing and querying
+remained 831,488 bytes. All mappings were released. The `:first-child[hidden]`
+control added no mappings and took 9.10 and 9.39 ms respectively with
+4,097 distinct names. Small timing differences are sensitive to host load.
 
 ### Static WPT selector cases
 

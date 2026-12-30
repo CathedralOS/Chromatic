@@ -188,10 +188,10 @@ The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
 both first-match and ordered queries native matches 158 and rejects 35.
 Chromium matches all 193. Each backend rejects all 34 invalid cases on
-both operations. Next
-expand coverage of attribute escapes and functional pseudo-classes. Measure
-wide sibling lists before adding positional indexes for `:nth-child()`
-and `:nth-of-type()`.
+both operations. The [type index](rendering.md#typed-sibling-cost) groups
+siblings in tree order. Next expand coverage of attribute escapes and
+functional pseudo-classes. Reuse those groups for `:nth-of-type()` and
+keep untyped `:nth-child()` independent of name comparisons.
 
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores

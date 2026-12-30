@@ -139,6 +139,27 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<div><template><p></p></template><p>', 'p:only-of-type'), [5])
         self.assertEqual(query('<p></p>' + '<b></b>' * 512 + '<P>', 'p:last-of-type'), [516])
 
+    def test_type_groups_in_tree_order(self):
+        # Cross binary merge boundaries, with shared prefixes and interleaved
+        # children. The DOM can allocate siblings out of tree order.
+        for count in (1, 2, 3, 7, 8, 9, 255, 256, 257, 4095, 4096, 4097):
+            tags = [f'x-shared-{(n * 73) % 263}' for n in range(count)]
+            html = '<main>' + '<!--gap-->'.join(f'<{tag}><i></i></{tag}>' for tag in tags) + '</main>'
+            first, last = {}, {}
+            for n, tag in enumerate(tags):
+                first.setdefault(tag, 4 + 2 * n)
+                last[tag] = 4 + 2 * n
+            with self.subTest(count=count):
+                self.assertEqual(query(html, 'main > :first-of-type'), sorted(first.values()))
+                self.assertEqual(query(html, 'main > :last-of-type'), sorted(last.values()))
+                self.assertEqual(query(html, 'main > :only-of-type'),
+                                 sorted(pos for tag, pos in first.items() if last[tag] == pos))
+                self.assertEqual(query(html, 'main > :last-of-type > i:only-of-type'),
+                                 sorted(pos + 1 for pos in last.values()))
+        fostered = '<table><div></div><tr><td><div></div></table><div>'
+        self.assertEqual(query(fostered, 'body > div:first-of-type + table:only-of-type'), [4])
+        self.assertEqual(query(fostered, 'body > div:last-of-type'), [9])
+
     def test_utf8_identifiers(self):
         source = ('<div id=Ω class="Éco -猫" DATA-中文=中文></div>'
                   '<p class="éco 🚀"></p><span class="e&#769;co">')
@@ -248,6 +269,7 @@ class SelectorQueries(unittest.TestCase):
             ([": :last-child"], b"<p>", 65), ([":root, ::root"], b"<p>", 65),
             (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
+            ([":only-of-type"], b"<div></div><svg/>", 65),
         ]:
             with self.subTest(args=args):
                 result = run([ROOT / "build/chromatic", "query", *args], input=html,
