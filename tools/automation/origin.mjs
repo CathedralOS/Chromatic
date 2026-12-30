@@ -18,24 +18,47 @@ function text(value, limit) {
     !value.includes('\0') && Buffer.byteLength(value) <= limit;
 }
 
-function decode(origin, bytes, id) {
+function attachments(bytes) {
+  if (bytes.length < 4) throw new Error('Missing stylesheet count');
+  const count = bytes.readUInt32BE();
+  if (count > 8) throw new Error('Too many stylesheets');
+  const seen = new Set();
+  let at = 4;
+  for (let i = 0; i < count; i++) {
+    if (at + 8 > bytes.length) throw new Error('Truncated stylesheet');
+    const node = bytes.readUInt32BE(at);
+    const n = bytes.readUInt32BE(at + 4);
+    if (!node || node > 1048576 || seen.has(node) || n > 65536) throw new Error('Invalid stylesheet');
+    seen.add(node);
+    at += 8 + n;
+  }
+  if (at !== bytes.length) throw new Error('Invalid stylesheet lengths');
+  return count ? bytes : undefined;
+}
+
+function decode(origin, bytes, id, styled) {
   const version = bytes[0];
   const redirects = bytes[1];
   const n = bytes.readUInt32BE(2);
   if (![1, 2].includes(version) || redirects > 5 || !n || n > 4363 || n + 6 > bytes.length ||
-      bytes.length - n - 6 > 65536) throw new Error('Invalid origin response');
+      (styled && bytes.length < n + 14)) throw new Error('Invalid origin response');
   const requestURL = bytes.toString('latin1', 6, 6 + n);
   if (!requestURL.startsWith(origin + '/') || /[^!-~]|#/.test(requestURL)) {
     throw new Error('Invalid response URL');
   }
-  const body = bytes.subarray(6 + n);
+  const start = n + (styled ? 10 : 6);
+  const size = styled ? bytes.readUInt32BE(n + 6) : bytes.length - start;
+  if (size > 65536 || start + size > bytes.length) throw new Error('Invalid document length');
+  const body = bytes.subarray(start, start + size);
+  const linked = styled ? attachments(bytes.subarray(start + size)) : undefined;
   const html = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(body);
-  const navigation = Object.freeze({id, requestURL, redirects, version, sha256: digest(body)});
-  return {html, navigation};
+  const navigation = Object.freeze({id, requestURL, redirects, version,
+    ...(styled && {stylesheets: linked?.readUInt32BE() ?? 0}), sha256: digest(body)});
+  return {html, navigation, linked};
 }
 
-export async function withOrigin({backend, origin, peer, caFile, credentials = 'omit', signal}, run) {
-  if (backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
+export async function withOrigin({backend, origin, peer, caFile, credentials = 'omit', stylesheets = false, signal}, run) {
+  if (typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
       !text(peer, 63) || !isIP(peer) || peer.includes('%') ||
       !text(caFile, 4095) || !isAbsolute(caFile) || !['omit', 'same-origin'].includes(credentials)) {
     throw new TypeError('Invalid origin grant');
@@ -45,7 +68,7 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
   if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');
   const revision = 'sha256:' + digest(await readFile(executable));
   signal?.throwIfAborted();
-  const child = spawn(executable, [origin, peer, caFile, credentials],
+  const child = spawn(executable, [origin, peer, caFile, credentials, ...(stylesheets ? ['styles'] : [])],
     {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const read = reader(child.stdout);
   const journal = networkJournal();
@@ -64,7 +87,7 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
 
   async function guarded(exchange) {
     if (!active || failed) throw new Error('Origin session ended');
-    const timer = setTimeout(stop, 35000);
+    const timer = setTimeout(stop, stylesheets ? 40000 : 35000);
     try {
       const result = await exchange();
       if (!active || failed) throw new Error();
@@ -89,11 +112,11 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
         if (length || reply[0] > 3) throw new Error();
         return null;
       }
-      if (length < 6 || length > 6 + 4363 + 65536) throw new Error();
+      if (length < 6 || length > 6 + 4363 + 65536 + (stylesheets ? 8 + 8 * (8 + 65536) : 0)) throw new Error();
       return read(length);
     });
     if (!result) throw new Error('Origin navigation refused or failed');
-    return decode(origin, result, id);
+    return decode(origin, result, id, stylesheets);
   }
 
   async function observe(url) {
@@ -125,7 +148,7 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
 
   try {
     await guarded(async () => {
-      if (!(await read(4)).equals(Buffer.from('CHO1'))) throw new Error();
+      if (!(await read(4)).equals(Buffer.from(stylesheets ? 'CHO2' : 'CHO1'))) throw new Error();
     });
     return await withNative(run, undefined, undefined, {load, revision, events: journal.subscribe});
   } finally {

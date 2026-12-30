@@ -30,6 +30,8 @@ python3 tests/origin.py -v
 ```
 
 The last two commands exercise [live origin sessions](origin.md) in a separate process.
+That target can opt into [live linked styles](origin.md#linked-stylesheets)
+without a precomputed list of fixture digests.
 
 The suite needs Node 24 for the [named-fixture agent test](../tools/automation/README.md#trusted-https-fixtures).
 It creates an ephemeral certificate and loopback HTTPS server. It

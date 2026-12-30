@@ -1,3 +1,4 @@
+use subsystems/css/sheet.omg;
 use application/links.omg;
 use application/editing.omg;
 use subsystems/input/text_field.omg;
@@ -178,6 +179,7 @@ public machine next_capture(
 }
 
 machine listen(
+    linked_sheets: @[|sheet|::Attachment],
     store: @|tree|::Store,
     rows: @mutable [|semantics|::Row],
     state: @mutable State
@@ -190,10 +192,10 @@ machine listen(
     let result: i32 = match turn {
         Turn::Close { code } -> code,
         Turn::Capture -> {
-            let status: i32 = |styles|::document(|output|::Output::Session, store);
+            let status: i32 = |styles|::with_sheets(|output|::Output::Session, store, linked_sheets);
             let code: i32 = complete(status);
             match code == 0 {
-                true -> blocks? listen(store, rows, state),
+                true -> blocks? listen(linked_sheets, store, rows, state),
                 false -> code
             }
         }
@@ -202,6 +204,18 @@ machine listen(
 }
 
 public machine serve(
+    store: @|tree|::Store
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    mutable empty: [|sheet|::Attachment; 1];
+    blocks? serve_with(@empty[..0], store)
+}
+
+machine serve_with(
+    linked_sheets: @[|sheet|::Attachment],
     store: @|tree|::Store
 ) -> i32
     blocks?
@@ -217,11 +231,92 @@ public machine serve(
             mutable state: State;
             let code: i32 = match |frame|::header(0, 0) == 0 {
                 false -> 74,
-                true -> blocks? listen(store, rows, @mutable state)
+                true -> blocks? listen(linked_sheets, store, rows, @mutable state)
             };
             |buffer|::release::<|semantics|::Row>(move table);
             code
         }
     };
     status
+}
+
+// Offline input. Bind already loaded CSS to nodes only after parsing HTML.
+// All offsets are computed locally and every view is checked before use.
+public machine linked(
+    store: @mutable |tree|::Store
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable rows: [|sheet|::Attachment; 8];
+    mutable word: [u8; 4];
+    mutable bytes: [u8; 65536];
+    let result: i32 = match blocks? |frame|::read_word(@mutable word[..], 0) {
+        |frame|::Integer::Ready { size } ->
+            match {
+                size == 0 || size > 8 || !(store.mode in |tree|::Mode::NoQuirks) -> 65,
+                !blocks? load(store, @mutable rows, @mutable bytes, size, 0) -> 65,
+                _ -> blocks? serve_with(@rows[..size], store)
+            },
+        _ -> 64
+    };
+    result
+}
+
+machine load(
+    store: @mutable |tree|::Store,
+    rows: @mutable [|sheet|::Attachment; 8],
+    bytes: @mutable [u8; 65536],
+    n: u64,
+    i: u64
+) -> bool8
+    blocks?
+    terminates by 8u64 -| i
+{
+    mutable word: [u8; 4];
+    let ok: bool8 = match i < n && i < 8 {
+        true ->
+            match blocks? |frame|::read_word(@mutable word[..], 0) {
+                |frame|::Integer::Ready { size as index } ->
+                    match index > 0 && |tree|::named(store, index, "link") && unique(rows, index, i) {
+                        true ->
+                            match blocks? |frame|::read_word(@mutable word[..], 0) {
+                                |frame|::Integer::Ready { size } ->
+                                    match size <= 65536 && blocks? |frame|::read_exact(@mutable bytes[..size], 0) == 0 {
+                                        true -> {
+                                            rows[i].node = index;
+                                            rows[i].start = store.bytes.length;
+                                            let written: bool8 = |buffer|::extend_bytes_in_place(@mutable store.bytes, @bytes[..size]);
+                                            rows[i].stop = store.bytes.length;
+                                            written
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            },
+                        false -> false
+                    },
+                _ -> false
+            },
+        false -> false
+    };
+    transition {
+        i == n -> true,
+        i >= 8 || !ok -> false,
+        _ -> blocks? load(store, rows, bytes, n, i + 1)
+    }
+}
+
+machine unique(
+    rows: @[|sheet|::Attachment; 8],
+    index: u64,
+    n: u64
+) -> bool8
+    terminates by n
+{
+    transition {
+        n == 0 -> true,
+        n > 8 || rows[n - 1].node == index -> false,
+        _ -> unique(rows, index, n - 1)
+    }
 }

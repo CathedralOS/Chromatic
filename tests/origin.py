@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.events import RequestReceived
+from base64 import b64encode
+from hashlib import sha256
 import gzip
 import socket
 import ssl
@@ -17,18 +19,52 @@ ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = ROOT / "build/targets/origin/chromatic_origin"
 
 
+FIRST = b"body{background-color:navy}div{height:40px;background-color:gold}"
+LAST = b"div{height:20px;background-color:blue}"
+DIGEST = b64encode(sha256(LAST).digest())
+LINK = b'<link rel=stylesheet href="/assets/first">'
+SECOND = b'<link href="/assets/last" rel=stylesheet integrity="sha256-' + DIGEST + b'">'
+LAYOUT = b'<!doctype html>' + LINK + b'<style>div{background-color:lime}</style>' + SECOND + b'<body><div></div>'
+SITES = {
+    "/layout": LAYOUT,
+    "/cross": LAYOUT.replace(b"/assets/last", b"https://other.invalid/last"),
+    "/tampered": LAYOUT.replace(DIGEST, b64encode(sha256(FIRST).digest())),
+    "/css-type": LAYOUT.replace(b"/assets/last", b"/assets/plain"),
+    "/css-limit": LAYOUT.replace(b"/assets/last", b"/assets/large"),
+    "/sheet-away": LAYOUT.replace(b"/assets/last", b"/assets/away"),
+    "/many": LAYOUT.replace(LINK, LINK * 8),
+    "/assets/first": FIRST, "/assets/last": LAST, "/assets/plain": LAST,
+    "/assets/large": b" " * 65537, "/assets/away": b"",
+}
+
+
 class Peer(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
         self.server.seen.append((self.path, self.headers.get("Host"), self.headers.get("Cookie")))
+        if self.path in SITES:
+            self.send_response(302 if self.path == "/assets/away" else 200)
+            if self.path == "/assets/away":
+                self.send_header("Location", "https://other.invalid/last")
+            if self.path == "/layout":
+                self.send_header("Set-Cookie", "sheet=yes; Path=/assets; Secure; HttpOnly")
+            media = "text/css" if self.path.startswith("/assets/") else "text/html"
+            self.send_header("Content-Type", "text/plain" if self.path == "/assets/plain" else media)
+            body = gzip.compress(SITES[self.path])
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/waiting":
             self.server.waiting.set()
             self.connection.settimeout(6)
             try:
                 if self.connection.recv(1) == b"":
                     self.server.closed.set()
-            except ConnectionResetError:
+            except (ConnectionResetError, BrokenPipeError):
                 self.server.closed.set()
             return
         moved = self.path in ("/start", "/away", "/loop")
@@ -130,13 +166,15 @@ class Origin(unittest.TestCase):
         self.assertTrue(self.closed.wait(2))
         self.assertEqual([row[0] for row in self.seen], ["/form", "/waiting"])
 
-    def test_hsts_and_utf8_over_h2(self):
+    def serve_h2(self, mode):
         self.context.set_alpn_protocols(["h2"])
         self.peer = "127.0.0.1"
         self.seen = []
 
         def serve(listener):
-            for _ in range(2):
+            for group in range(2):
+                pending = {}
+                grouped = mode == "styled-h2" and group == 1
                 raw, _ = listener.accept()
                 raw.settimeout(6)
                 with self.context.wrap_socket(raw, server_side=True) as sock:
@@ -151,9 +189,21 @@ class Origin(unittest.TestCase):
                                 self.assertEqual(headers[":scheme"], "https")
                                 self.assertEqual(headers[":method"], "GET")
                                 self.seen.append((headers[":path"], headers[":authority"], headers.get("cookie")))
-                                conn.send_headers(request.stream_id, [(":status", "200"), ("content-type", "text/html"),
-                                                   ("strict-transport-security", "max-age=600")])
-                                conn.send_data(request.stream_id, b"<p>Secure</p>", end_stream=True)
+                                if mode == "styled-h2":
+                                    path = headers[":path"]
+                                    pending[path] = request.stream_id
+                                    if grouped and len(pending) < 2:
+                                        continue
+                                    self.assertEqual(set(pending), {"/assets/first", "/assets/last"} if grouped else {"/layout"})
+                                    for name in (["/assets/last", "/assets/first"] if grouped else ["/layout"]):
+                                        media = "text/css; charset=utf-8" if grouped else "text/html"
+                                        conn.send_headers(pending[name], [(":status", "200"), ("content-type", media),
+                                                                         ("set-cookie", "ignored=1; Secure")])
+                                        conn.send_data(pending[name], SITES[name], end_stream=True)
+                                else:
+                                    conn.send_headers(request.stream_id, [(":status", "200"), ("content-type", "text/html"),
+                                                       ("strict-transport-security", "max-age=600")])
+                                    conn.send_data(request.stream_id, b"<p>Secure</p>", end_stream=True)
                         sock.sendall(conn.data_to_send())
 
         with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
@@ -163,9 +213,35 @@ class Origin(unittest.TestCase):
             self.authority = f"browser.invalid:{listener.getsockname()[1]}"
             self.origin = "https://" + self.authority
             work = pool.submit(serve, listener)
-            self.run_agent("h2")
+            self.run_agent(mode)
             work.result(timeout=10)
+
+    def test_hsts_and_utf8_over_h2(self):
+        self.serve_h2("h2")
         self.assertEqual([p for p, _, _ in self.seen], ["/secure", "/caf%C3%A9?q=%E9%9B%AA"])
+
+    def test_default_ignores_links(self):
+        self.serve("127.0.0.1")
+        self.run_agent("plain")
+        self.assertEqual(self.seen, [("/layout", self.authority, None)])
+
+    def test_multiplexed_styles(self):
+        self.serve_h2("styled-h2")
+        self.assertCountEqual(self.seen, [(path, self.authority, None)
+                                         for path in ("/layout", "/assets/first", "/assets/last")])
+
+    def test_linked_styles(self):
+        self.serve("127.0.0.1")
+        self.run_agent("styled")
+        paths = [p for p, _, _ in self.seen]
+        self.assertEqual(paths[0], "/layout")
+        self.assertCountEqual(paths[1:3], ["/assets/first", "/assets/last"])
+        self.assertEqual(paths[3:5], ["/cross", "/tampered"])
+        self.assertCountEqual(paths, ["/layout", "/cross", "/tampered", "/css-type", "/css-limit",
+                                      "/sheet-away", "/many"] + ["/assets/first"] * 5 +
+                              ["/assets/last"] * 2 + ["/assets/plain", "/assets/large", "/assets/away"])
+        for path, _, cookie in self.seen:
+            self.assertEqual(cookie, "sheet=yes" if path.startswith("/assets/") else None)
 
     def test_history(self):
         self.serve("127.0.0.1")

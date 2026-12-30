@@ -33,6 +33,25 @@ def exact(stream, length):
 
 
 class SessionTests(unittest.TestCase):
+    def test_linked_offline_session(self):
+        # Tree slots here are document, doctype, html, head and link.
+        source = b'<!doctype html><link rel=stylesheet href="style"><body><div></div>'
+        css = b"body{background-color:navy}div{background-color:red;height:8px}"
+        sheet = pack(">I", 4) + opening(css)
+        linked = [COMMAND[0], "linked"]
+        rendered = run(linked, input=opening(source) + pack(">I", 1) + sheet + b"PPQ",
+                       capture_output=True, check=True, timeout=15).stdout
+        inline = b"<!doctype html><style>" + css + b"</style><body><div></div>"
+        expected = run(COMMAND, input=opening(inline) + b"PPQ", capture_output=True, check=True, timeout=15).stdout
+        self.assertGreater(len(expected), 2_000_000)
+        self.assertEqual(rendered, expected)
+        for bad in (b"", pack(">I", 0), pack(">I", 9), pack(">III", 1, 2, 0),
+                    pack(">III", 1, 4, 65537), pack(">I", 1) + sheet[:-1],
+                    pack(">I", 2) + sheet + sheet, pack(">III", 1, 999, 0)):
+            result = run(linked, input=opening(source) + bad, capture_output=True, timeout=5)
+            self.assertIn(result.returncode, (64, 65))
+            self.assertEqual(result.stdout, b"")
+
     def test_command_boundaries(self):
         with Popen(COMMAND, stdin=PIPE, stdout=PIPE, bufsize=0) as child:
             try:

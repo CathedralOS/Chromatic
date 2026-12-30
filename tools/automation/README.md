@@ -348,6 +348,11 @@ This is an explicit navigation request with no simulated click or events.
 
 ## Live pages from a trusted origin
 
+Pass `stylesheets: true` to `withOrigin` for [linked CSS](../../docs/origin.md#linked-stylesheets).
+In that mode, `(await page.navigation()).stylesheets` reports the count
+and a failed stylesheet load rejects the whole navigation. Omit the option
+to open HTML alone.
+
 Use the [origin session](../../docs/origin.md) to open URLs and follow
 links inside one explicitly granted HTTPS origin. Supply the numeric
 peer independently. Choose this mode only when the origin is trusted
