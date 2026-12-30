@@ -5,9 +5,9 @@ import json
 from random import Random
 from subprocess import run
 
-from encoding import CASES, decoded, label_probes, single_byte_tables, web_labels
-from encoding_multibyte import cjk_cases, gb_cases, iso2022_cases
-from corpus import ROOT
+from .document import CASES, decoded, label_probes, single_byte_tables, web_labels
+from .multibyte import cjk_cases, gb_cases, iso2022_cases
+from ..corpus import ROOT
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--check-baseline", action="store_true")

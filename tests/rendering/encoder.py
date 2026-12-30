@@ -3,8 +3,8 @@ import struct
 from subprocess import PIPE, run
 import unittest
 
-from corpus import ROOT
-from rendering.png import decode
+from ..corpus import ROOT
+from .png import decode
 
 
 def render(width, height, *, psi=False):

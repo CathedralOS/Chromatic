@@ -937,7 +937,7 @@ Chromium command to reproduce two known differences.
 
 ```sh
 printf '<!doctype html><body style="background-color:navy"><div style="height:40px;background-color:gold">' | build/chromatic png >build/example.png
-python3 tests/paint.py -v
+python3 -m tests.rendering.paint -v
 python3 -m tests.rendering.paint_blink -v
 ```
 
@@ -967,8 +967,8 @@ omega run --profile raster tests/omega/build.omg </dev/null
 ## WPT rendering pairs
 
 ```sh
-python3 tests/reftests.py -v
-python3 tests/reftests.py --compare-chromium -v
+python3 -m tests.rendering.reftests -v
+python3 -m tests.rendering.reftests --compare-chromium -v
 ```
 
 The first command renders the pinned HTML files unchanged with the native
@@ -989,7 +989,7 @@ inventory entries and checks their SHA-256 digests.
 
 ```sh
 omega build --build-dir build/tests/png --profile png tests/omega/build.omg </dev/null
-python3 tests/encoder.py -v
+python3 -m tests.rendering.encoder -v
 ```
 
 The [encoder](../source/subsystems/graphics/png.omg) takes tightly packed,

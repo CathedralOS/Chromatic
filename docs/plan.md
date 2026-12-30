@@ -475,7 +475,7 @@ results. [Trusted origin sessions](origin.md) support live HTTPS links,
 private cookies, HSTS and cancellation for a single numeric peer. Live
 network events and per-page history are available. Unrestricted browsing and persistent storage
 remain open.
-The [WPT image runner](../tests/reftests.py) starts with three infrastructure
+The [WPT image runner](../tests/rendering/reftests.py) starts with three infrastructure
 pairs. The first differs by exactly 100 pixels with maximum channel delta
 255. The other two match exactly, exercising both zero-range rules.
 The first CSS pair, `css/css-color/out-of-gamut-legacy-rgb.html`, covers
@@ -720,7 +720,7 @@ expects `build/url/url_tests`.
 omega build build.omg </dev/null
 python3 -m tests.html.trees --backend native
 python3 tests/session.py -v
-python3 tests/paint.py -v
+python3 -m tests.rendering.paint -v
 node_path="$(command -v node)"
 PATH="" "$node_path" --test tools/automation/native.test.mjs
 omega build --build-dir build/url url_tests.omg </dev/null
@@ -772,7 +772,7 @@ with that Omega revision, then run
 
 ```sh
 python3 tests/session.py
-python3 tests/paint.py
+python3 -m tests.rendering.paint
 node --test tests/automation/native.test.mjs
 python3 -m tests.html.trees --backend native --check-baseline
 python3 -m tests.css.selectors --backend native --check-baseline

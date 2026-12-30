@@ -45,13 +45,13 @@ def checks():
     yield "native", "python3 -m tests.verification.upstream -v"
     yield "native", "node --test tests/automation/native.test.mjs"
     yield "native", "python3 tests/measure.py --backend native --repeats 1"
-    for test in ("session", "paint"):
-        yield "native", f"python3 tests/{test}.py -v"
+    yield "native", "python3 tests/session.py -v"
+    yield "native", "python3 -m tests.rendering.paint -v"
     for test in ("tree_runner", "document_modes"):
         yield "native", f"python3 -m tests.html.{test} -v"
     yield "native", "python3 -m tests.html.trees --backend native"
     yield "native", "python3 -m tests.html.trees --backend native --check-baseline"
-    yield "native", "python3 tests/reftests.py -v"
+    yield "native", "python3 -m tests.rendering.reftests -v"
     yield "native", "python3 -m tests.html.html5lib"
     yield "native", "python3 -m tests.html.tags --corpus"
     yield "native", "python3 -m tests.rendering.text.ahem_font"
@@ -96,7 +96,7 @@ def checks():
         yield "native", f"python3 -m tests.url.constructors --backend {backend} --check-baseline"
         yield "native", f"python3 -m tests.url.idna --backend {backend} --check-baseline"
     for directory, profile, test in (("colors", "color", "-m tests.css.colors"),
-                                     ("png", "png", "tests/encoder.py -v")):
+                                     ("png", "png", "-m tests.rendering.encoder -v")):
         yield "native", f"omega build --build-dir build/tests/{directory} --profile {profile} tests/omega/build.omg </dev/null"
         yield "native", f"python3 {test}"
     yield "native", "python3 -m tests.rendering.boxes -v"
@@ -137,8 +137,8 @@ def checks():
     yield "input-unicode-reference", "node --test tests/automation/unicode/reference.test.mjs"
     yield "javascript-unicode", "omega build --build-dir build/targets/javascript --compare-tests targets/javascript/build.omg </dev/null"
     yield "encoding", "omega build --build-dir build/targets/encoding targets/encoding/build.omg </dev/null"
-    yield "encoding", "python3 tests/encoding.py -v"
-    yield "encoding-reference", "python3 tests/encoding_blink.py --check-baseline"
+    yield "encoding", "python3 -m tests.encoding.document -v"
+    yield "encoding-reference", "python3 -m tests.encoding.blink --check-baseline"
     yield "hosted", "omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null"
     yield "hosted", "python3 tests/hosted.py -v"
     yield "hosted", "omega build --build-dir build/targets/origin targets/origin/build.omg </dev/null"
@@ -173,7 +173,7 @@ def checks():
     yield "reference", "node --test tests/reference/chromium.test.mjs tests/reference/session.test.mjs tests/reference/trees.test.mjs"
     yield "reference", "node --test tests/reference/newlines.test.mjs"
     yield "reference", "python3 tests/measure.py --repeats 1"
-    yield "reference", "python3 tests/reftests.py --compare-chromium -v"
+    yield "reference", "python3 -m tests.rendering.reftests --compare-chromium -v"
     yield "reference", "python3 -m tests.html.trees --backend chromium --check-baseline"
     yield "reference", "python3 -m tests.html.blink -v"
     yield "reference", "python3 -m tests.css.style_blink -v"
