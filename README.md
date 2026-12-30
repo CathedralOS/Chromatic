@@ -83,10 +83,14 @@ numbers. The URL serializer writes four decimal octets. The parser decodes
 host escapes after finding the port and path. The [IPv6 parser](source/subsystems/url/ipv6.omg)
 serializes the first longest run of at least two zero pieces as `::`.
 ASCII hosts include `xn--` labels. Invalid decoded UTF-8 and U+FFFD
-fail parsing. Unicode domain conversion remains open.
+fail parsing. A non-ASCII domain returns `NeedsIdna`. Use its decoded
+host span only to request whole-domain ToASCII. Pass a successful
+result separately to `absolute::mapped_domain` with the unchanged
+scratch buffer. The pure constructor reports `Unsupported` without a
+provider.
 For non-special schemes such as `sc:`, opaque hosts retain ASCII case
 and literal percent escapes. A host may be empty when neither credentials
-nor a port separator is present. Only use spans returned with `Ready`.
+nor a port separator is present. Only `Ready` yields usable URL components.
 
 The [serializer](source/subsystems/url/components.omg) accepts a
 preprocessed suffix after the authority or a hostless slash-led path.
