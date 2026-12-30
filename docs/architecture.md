@@ -89,7 +89,7 @@ number of visits by the node count. Only the
 detached contents.
 
 The [JavaScript test plan](../tests/omega/javascript/build.omg) owns the
-lexical, syntax, parser and corpus probe profiles. Imports within this
+lexical, syntax, parser, expression and corpus probe profiles. Imports within this
 package start at `tests/omega/javascript/`. Keep its test programs out
 of the parent build so that parser changes can be checked independently
 of other test programs. Only the probes receive input and output services.
