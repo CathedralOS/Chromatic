@@ -45,15 +45,15 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     return navigation;
   }
 
-  // Refetch the final URL under today's grant and session policy. Do not
-  // retain response bodies, DOM state, handles or prior credentials.
+  // History holds URLs only. The worker rechecks each entry under the
+  // active grant. Explicit reload also requests cache validation.
   async function travel(previous, delta) {
-    const index = cursor + delta;
-    if (index < 0 || index >= entries.length) throw new Error('No history entry');
-    const next = await loader(entries[index]);
+    const entryIndex = cursor + delta;
+    if (entryIndex < 0 || entryIndex >= entries.length) throw new Error('No history entry');
+    const next = await loader(entries[entryIndex], undefined, delta === 0);
     await replace(previous, next.html, next.navigation, next.linked);
-    entries[index] = navigation.requestURL;
-    cursor = index;
+    entries[entryIndex] = navigation.requestURL;
+    cursor = entryIndex;
     return navigation;
   }
 

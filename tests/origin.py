@@ -122,8 +122,8 @@ class Origin(unittest.TestCase):
         self.names = []
         self.context.set_servername_callback(lambda sock, name, context: self.names.append(name))
 
-    def serve(self, peer, keep_styles=False):
-        server = (Six if ":" in peer else HTTPServer)((peer, 0), Peer)
+    def serve(self, peer, keep_styles=False, handler=Peer):
+        server = (Six if ":" in peer else HTTPServer)((peer, 0), handler)
         self.addCleanup(server.server_close)
         server.socket = self.context.wrap_socket(server.socket, server_side=True)
         self.waiting = server.waiting = Event()
@@ -154,6 +154,21 @@ class Origin(unittest.TestCase):
             ("/docs/second", "session=ordered"), ("/start", None),
         ])
         self.assertEqual(self.names, ["browser.invalid"] * 2)
+
+    def test_pinned_cache(self):
+        from page_cache import CachePeer
+        self.serve("127.0.0.1", handler=CachePeer)
+        run = subprocess.run(["node", "tests/page_cache.mjs", self.origin, self.peer, self.ca],
+                             cwd=ROOT, timeout=35, capture_output=True)
+        self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
+        self.assertEqual(self.seen, [
+            ("/item", None, None), ("/item", '"item"', None),
+            ("/item?q=1", None, None), ("/item?q=1", '"item"', None),
+            ("/private", None, None), ("/private", None, None),
+            ("/sign-in", None, None), ("/item", None, "login=yes"),
+            ("/item", None, "login=yes"), ("/item", None, None),
+        ])
+        self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
 
     def test_pool_protocol(self):
         self.serve("127.0.0.1")

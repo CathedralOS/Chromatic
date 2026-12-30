@@ -52,10 +52,35 @@ from a response. A successful replacement invalidates prior handles.
 computed after receipt. Treat URLs, digests and page contents as private.
 
 The prototype uses the existing static HTML backend. It does not execute
-scripts or submit forms. Subresource loading is off by default. It opens a fresh HTTP pool
+scripts or submit forms. Subresource loading is off by default. Ordinary visits open a fresh HTTP pool
 per hop. Limits include 1,024 navigations per profile, 4,363 URL bytes,
 256 KiB encoded and 64 KiB decoded per response, five seconds per hop
 and a 35-second transport watchdog per navigation once dequeued.
+
+## Private page cache
+
+Add `pageCache: true` to a numeric HTTPS grant to share up to four
+responses across pages in one origin session. Each visit still checks
+the active profile, peer, partition, HSTS and exact URL including its
+query. No entry survives the session. Use this mode on its own.
+Proxies, DNSSEC, QUIC, linked sheets, page groups and other optional
+origin services are unavailable together with the cache.
+
+`page.navigation()` and each successful journal response include
+`cacheStatus` for the final hop. A fresh hit reports the HTTP version
+that supplied the stored representation.
+
+| Value | What happened |
+| --- | --- |
+| `network` | The peer supplied the body |
+| `fresh` | Network reused a fresh entry without contacting the peer |
+| `revalidated` | The peer confirmed the stored representation with HTTP 304 |
+
+Reload requests validation even when the entry is fresh. Responses
+with `no-store` stay out of the cache. A selected cookie bypasses reuse.
+An accepted cookie change invalidates stored bodies. A failed validation
+cannot authorize stale data. Each network hop has a five-second provider
+I/O timeout. The launcher still limits the whole navigation to 35 seconds.
 
 ## Explicit CONNECT proxy
 
@@ -129,7 +154,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/b572ad7f7e47db2f230cd02e1df68e2d3d1b8708/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/e0fbe996f63ece6bb941786d0d8b4cda9b1a75e7/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -346,6 +371,13 @@ one byte each for HTTP version and redirect count, four bytes of URL
 length, the final ASCII request URL and the remaining HTML bytes.
 Malformed or truncated framing terminates the channel.
 
+The numeric `page-cache` worker announces CHC1. A reload sets bit 16
+in the request length word. The remaining length is still 1–4,363.
+The four bytes for the final URL length now contain one status byte
+(0 network, 1 fresh, 2 revalidated), one reserved zero byte and a
+two-byte big-endian URL length. Other workers keep their original
+framing. See [the local cache peer](../tests/page_cache.py).
+
 The numeric QUIC worker in CHO1 accepts command word 65,534 followed
 by a four-byte count and that many ordinary URL frames. The [shared
 batch helper](../targets/navigation/batch.omg) reads all frames before
@@ -385,11 +417,12 @@ aborting it and checks the next queued request never reaches the peer.
 
 Each page retains up to 64 final request URLs, including the current one.
 `await page.history()` returns a frozen snapshot with `index` and `urls`.
-`back()`, `forward()` and `reload()` issue a fresh GET through the same
-checks. They replace the selected URL with the new final destination on
+`back()`, `forward()` and `reload()` repeat the same authorization
+checks. By default each issues a new GET. They replace the selected URL with the new final destination on
 success. Failed requests leave the history position unchanged. A new
 navigation after back discards the forward entries. Local replacement
-clears the list. There is no saved DOM, scroll, form or response cache.
+clears the list. History retains no DOM, scroll or form state. The optional
+[page cache](#private-page-cache) has a separate lifetime.
 History may contain sensitive query parameters.
 
 Use `const events = browser.networkEvents()` before opening the first URL.
@@ -442,7 +475,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/b572ad7f7e47db2f230cd02e1df68e2d3d1b8708/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/e0fbe996f63ece6bb941786d0d8b4cda9b1a75e7/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

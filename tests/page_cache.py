@@ -1,0 +1,31 @@
+"""Independent HTTP/1.1 peer for the pinned navigation cache."""
+import gzip
+from http.server import BaseHTTPRequestHandler
+
+
+class CachePeer(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        validator = self.headers.get("If-None-Match")
+        cookie = self.headers.get("Cookie")
+        self.server.seen.append((self.path, validator, cookie))
+        unchanged = self.path.startswith("/item") and validator == '"item"' and cookie is None
+        self.send_response(304 if unchanged else 200)
+        if self.path == "/sign-in":
+            self.send_header("Set-Cookie", "login=yes; Secure; HttpOnly; Path=/")
+        policy = {"/item?q=1": "no-cache", "/private": "no-store"}.get(self.path, "max-age=600")
+        self.send_header("Cache-Control", policy)
+        self.send_header("ETag", '"item"')
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Connection", "close")
+        body = gzip.compress(b"<p>member</p>" if cookie else b"<p>visitor</p>")
+        if not unchanged:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not unchanged:
+            self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass

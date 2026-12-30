@@ -581,6 +581,24 @@ try {
 }
 ```
 
+### Revisit a page with a private cache
+
+The [page cache](../../docs/origin.md#private-page-cache) is opt-in on
+a direct numeric HTTPS grant. The server controls freshness. Reload
+always contacts the peer and can use a conditional GET.
+
+```js
+import {withOrigin} from './tools/automation/origin.mjs';
+
+await withOrigin({backend: 'native', origin, peer, caFile, pageCache: true}, async browser => {
+  const page = await browser.openURL(origin + '/report');
+  const revisit = await page.navigateURL(origin + '/report');
+  const reload = await page.reload();
+  console.log(revisit.cacheStatus, reload.cacheStatus);
+  await page.close();
+});
+```
+
 ### Open ordered pages
 
 With a numeric peer, explicit CONNECT proxy or numeric HTTP/3, submit up
