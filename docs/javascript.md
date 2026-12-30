@@ -67,17 +67,17 @@ Reject unknown or repeated flags and the combination of `u` and `v`.
 A complete token still requires a Pattern parse. For example, `/(/`
 has a closing slash and no flags but an unclosed group.
 
-The [pattern parser](../source/subsystems/javascript/parser/pattern.omg)
+The [pattern parser](../source/subsystems/javascript/parser/regexp/pattern.omg)
 checks [Pattern](https://tc39.es/ecma262/#prod-Pattern) under the
 legacy, Unicode (`u`) or UnicodeSets (`v`) mode selected by the flags.
 It recognizes literal characters, dots, alternatives, capturing and
-noncapturing groups,
-anchors, word boundaries, character class escapes such as `\d`,
+noncapturing groups, anchors, word boundaries, character class escapes
+such as `\d`,
 control escapes and escaped syntax characters. The quantifiers `?`,
 `*`, `+`, `{n}`, `{n,}` and `{n,m}` may have one lazy suffix. Quantifying
 an assertion or repeating a quantifier is an error.
 
-The [counted repetition parser](../source/subsystems/javascript/parser/repetitions.omg)
+The [counted repetition parser](../source/subsystems/javascript/parser/regexp/repetitions.omg)
 compares decimal bounds after stripping leading zeros. It compares
 lengths first and then digits, so counts larger than a machine word
 retain their exact order. A reversed range points to the opening
@@ -90,7 +90,7 @@ a malformed quantifier prefix leaves a literal opening brace. Stray
 `]` and `}` are also literal in legacy mode. In either Unicode mode
 these forms are syntax errors, regardless of Script strictness.
 
-The [modifier parser](../source/subsystems/javascript/parser/modifiers.omg)
+The [modifier parser](../source/subsystems/javascript/parser/regexp/modifiers.omg)
 checks the [scoped modifier rules](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/spec.html#L37287-L37306)
 for noncapturing groups. Each of `i`, `m` and `s` may occur once across
 the enabled and disabled sets. Both `(?i-m:x)` and `(?-i:x)` are valid.
