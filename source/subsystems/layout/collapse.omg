@@ -1,0 +1,120 @@
+use source/subsystems/dom/tree.omg;
+
+// Retain a DOM source for every byte of the normalized shaping run.
+// A collapsed gap maps to the first whitespace byte in its source span.
+public data Location [copy] {
+    node: u64;
+    offset: u64;
+}
+
+public data Run {
+    bytes: [u8; 256];
+    sources: [Location; 256];
+    count: u64;
+    gap: Location;
+}
+
+machine put(
+    run: @mutable Run,
+    byte: u8,
+    source: Location
+) -> bool8
+    reaches none
+{
+    let i: u64 = run.count;
+    let ok: bool8 = match i < 256 {
+        false -> false,
+        true -> {
+            run.bytes[i] = byte;
+            run.sources[i] = source;
+            run.count = i + 1;
+            true
+        }
+    };
+    ok
+}
+
+machine append(
+    run: @mutable Run,
+    text: @[u8],
+    id: u64,
+    i: u64
+) -> bool8
+    requires i <= text.length
+    terminates by text.length - i
+    reaches none
+{
+    let ok: bool8 = match {
+        i == text.length -> true,
+        _ -> {
+            let source: Location = Location { node: id, offset: i };
+            let gap: Location = run.gap;
+            let byte: u8 = text[i];
+            match {
+                byte == 9 || byte == 10 || byte == 13 || byte == 32 -> {
+                    match run.count != 0 && gap.node == 0 {
+                        true -> {
+                            run.gap = source;
+                        },
+                        false -> {}
+                    };
+                    append(run, text, id, i + 1)
+                },
+                gap.node != 0 && !put(run, 32, gap) -> false,
+                !put(run, byte, source) -> false,
+                _ -> {
+                    run.gap.node = 0;
+                    append(run, text, id, i + 1)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine children(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    run: @mutable Run,
+    parent: u64,
+    id: u64,
+    mixed: bool8,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> !mixed || run.count == 0,
+        id >= nodes.length || remaining == 0 -> false,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            let valid: bool8 = match {
+                node.parent != parent || node.start > node.stop || node.stop > bytes.length -> false,
+                node.kind in |tree|::Kind::Text -> append(run, @bytes[node.start..node.stop], id, 0),
+                _ -> (node.kind in |tree|::Kind::Element) || (node.kind in |tree|::Kind::Comment)
+            };
+            match valid {
+                false -> false,
+                true -> children(nodes, bytes, run, parent, node.next, mixed || (node.kind in |tree|::Kind::Element), remaining - 1)
+            }
+        }
+    };
+    ok
+}
+
+public machine collect(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    run: @mutable Run
+) -> bool8
+    reaches none
+{
+    run.count = 0;
+    run.gap.node = 0;
+    transition {
+        id == 0 || id >= nodes.length -> false,
+        _ -> children(nodes, bytes, run, id, nodes[id].first, false, nodes.length)
+    }
+}

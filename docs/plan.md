@@ -200,6 +200,13 @@ matches all 466 line widths in 180 pinned comparisons on single-spaced
 words. Its output indexes the shaped glyphs. Integration with DOM text,
 font fallback, bidi and rasterization remain open.
 
+The [whitespace collector](../source/subsystems/layout/collapse.omg)
+retains a DOM node and byte offset for each normalized byte. A collapsed
+space maps to the first byte of its source gap. Text split across comments
+shares a run. Use the block width pass before shaping, then supply intrinsic
+heights to the shared height and offset pass. The Ahem path uses this split
+without any foreign font calls.
+
 The [unhinted outline decoder](outlines.md) matches fontTools on all
 6,253 glyphs of the pinned DejaVu Sans face. It reads quadratic contour
 data and translated components after the same integrity check as the
