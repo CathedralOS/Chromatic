@@ -767,7 +767,9 @@ between identifiers and strings. The
 [identifier scanner](../source/subsystems/javascript/identifiers.omg)
 preserves escape presence. The optional
 [Strings adapter](../targets/javascript/identifiers.omg) supplies
-Unicode properties. Continue with keyword comparison and string literals. Keep malformed
+Unicode properties. The [string scanner](../source/subsystems/javascript/strings.omg)
+tracks escapes for strict mode. Continue with keyword comparison,
+directive prologues and UTF-16 string values. Keep malformed
 input distinct from unsupported grammar and preserve raw spellings for
 strict-mode and escaped-keyword checks.
 

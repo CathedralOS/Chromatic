@@ -132,6 +132,16 @@ surrogate value for string literals. Never combine two such escapes
 into an identifier character. An invalid result gives the first
 unexpected byte or the source end.
 
+The [string scanner](../source/subsystems/javascript/strings.omg)
+reads single and double quotes from decoded UTF-8. `Ready` points one
+byte past the closing quote. `Invalid` points at the offending backslash,
+unescaped CR or LF, or the source end for an unclosed string. A CRLF
+continuation consumes both bytes. Raw U+2028 and U+2029 are legal.
+The scanner preserves the spelling and escape flags. During a directive
+prologue, only an unescaped spelling can enable strict mode. Keep the
+legacy flag of each preceding directive until strictness is known.
+For example, `'\08'` is illegal in strict mode while `'\0'` is legal.
+
 The [identifier scanner](../source/subsystems/javascript/identifiers.omg)
 recognizes `IdentifierName`. For ASCII use `ascii`. For full Unicode,
 supply the UTF-8 decoder and identifier property lookup as compile-time
