@@ -58,6 +58,20 @@ def cases():
         yield 'conditional', f'x ? {left} {op} y : z', invalid
         yield 'conditional', f'x ? y : {left} {op} z', invalid
 
+    # Only parse these import calls. No loader or evaluation is involved.
+    specifiers = ("'m'", 'x', 'f(x,y)', '(a,b)', 'x ? y : z', 'o[x,y]', 'import(x)', '/x/')
+    options = ('', ',', ', opts', ', opts,', ', f(a,b)', ', a = b', ', ...opts', ',,', ', x, y')
+    for name, suffix in product(specifiers, options):
+        invalid = suffix in (', ...opts', ',,', ', x, y')
+        call = f'import({name}{suffix})'
+        yield 'import', call, invalid
+        yield 'import', f'f({call}, z)', invalid
+        yield 'import', f'{call}.x = y', invalid
+        yield 'import', f'{call} = y', True
+        yield 'import', f'new {call}.C', True
+    for name in specifiers:
+        yield 'import', f'import(...{name})', True
+
 
 if __name__ == '__main__':
     raise SystemExit(verify("compare.javascript_expressions", cases()))

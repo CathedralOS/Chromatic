@@ -336,13 +336,21 @@ prologue. It has no access to a page, realm or external services.
   another binding in a `var` list or continues a [comma expression](https://tc39.es/ecma262/#sec-comma-operator).
   For example, `var x = f(a, b), y = x` has two bindings. In contrast,
   `'use strict', x` is one expression and never enables strict mode.
-  Only the call permits a trailing comma.
+  A trailing comma is valid in an argument list.
 - An expression or initializer may be a number, quoted string, boolean,
   `null`, `this` or an identifier reference. The [grammar](../source/subsystems/javascript/parser/grammar.omg)
   also handles repeated [property access](https://tc39.es/ecma262/#sec-property-accessors)
   and calls on those expressions. Dot properties accept IdentifierName,
   including reserved words. Calls can nest and take a trailing comma
   after the last argument. Defer spread arguments and private names.
+- A [dynamic import](https://tc39.es/ecma262/#prod-ImportCall)
+  takes one specifier and an optional second expression for options.
+  A trailing comma is valid after either argument. Reject spread,
+  extra arguments and direct assignment to the result. A subsequent
+  property access can be assigned to. The grammar rejects
+  `new import(x).C` because an import call cannot serve as a constructor
+  name. Defer static imports, dotted import forms and object literals.
+  Parsing never requests or evaluates a module.
 - A [`new` expression](https://tc39.es/ecma262/#sec-new-operator)
   accepts simple and dotted constructor names, with or without arguments.
   In `new ns.C` the dot extends the constructor name. The whole expression
@@ -361,9 +369,10 @@ prologue. It has no access to a page, realm or external services.
   comma before a closing parenthesis in a group may signal arrow
   parameters. Defer those cases.
 - A [shared stack](../source/subsystems/javascript/parser/nesting.omg)
-  records opening call depths for computed keys, conditions and groups. It holds
+  records opening call depths for computed keys, conditions, import arguments
+  and groups. It holds
   128 such delimiters at once. The next opening bracket or grouping
-  parenthesis reports `Unsupported`. Calls alone use no stack slots.
+  parenthesis reports `Unsupported`. Ordinary calls alone use no stack slots.
 - Recognize [binary expressions](../source/subsystems/javascript/parser/operators.omg)
   with arithmetic, exponentiation, shifts, bitwise, equality, relational,
   logical and coalescing operators. A binary expression cannot be an
