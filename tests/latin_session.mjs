@@ -33,6 +33,8 @@ test('capture retains one parsed document and matches the one-shot renderer', as
     assert.match(browser.fontSha256, /^[a-f0-9]{64}$/);
     const page = await browser.open(html);
     const [first, next] = await Promise.all([page.screenshot(), page.screenshot()]);
+    const [, second] = (await page.queryAll('div')).nodes;
+    assert.equal(await page.textContent(second.handle), 'café office');
     assert.ok(first.equals(expected) && next.equals(expected));
     await assert.rejects(page.replaceContent('a'.repeat(65537)), /65536/);
     await assert.rejects(page.replaceContent(''), /65536/);

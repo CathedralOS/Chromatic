@@ -397,3 +397,46 @@ test('document query handles are read-only, stable and scoped on both backends',
     });
   }
 });
+
+test('element text follows the static DOM and respects document and handle scopes', async () => {
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const html = '<div>\uFEFF a&amp;\r\n<span hidden>雪</span><!--skip--><br>' +
+        '<template>inert</template><script>1<2</script><style>.a{}</style> end </div>' +
+        '<form>next<input name=textContent value=initial></form>';
+      const page = await browser.open(html);
+      const [div, template, form, input] = (await page.queryAll('div, template, form, input')).nodes;
+      assert.equal(await page.textContent(div.handle), '\uFEFF a&\n雪1<2.a{} end ');
+      assert.equal(await page.textContent(template.handle), '');
+      assert.equal(await page.textContent(form.handle), 'next');
+      assert.equal(await page.textContent(input.handle), '');
+      const other = await browser.open(html);
+      await other.queryAll('div');
+      await assert.rejects(other.textContent(div.handle), /stale/);
+      await other.close();
+      await assert.rejects(page.textContent(4), /stale/);
+      const [last] = await Promise.all([page.textContent(form.handle), page.replaceContent('<input>')]);
+      assert.equal(last, 'next');
+      await page.queryAll('input');
+      await assert.rejects(page.textContent(input.handle), /stale/);
+      const controls = await page.snapshot();
+      await assert.rejects(page.textContent(controls.nodes[0].handle), /stale/);
+      await page.close();
+      await assert.rejects(page.textContent(div.handle), /Closed document/);
+    });
+  }
+});
+
+test('element text rejects whole oversized UTF-8 replies and keeps the document usable', async () => {
+  const full = 'é'.repeat(32768);
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open('<div><span>' + full + '</span>!</div><p>ok');
+      const [div, span, p] = (await page.queryAll('div, span, p')).nodes;
+      await assert.rejects(page.textContent(div.handle), /65536/);
+      assert.equal(await page.textContent(span.handle), full);
+      assert.equal(await page.textContent(p.handle), 'ok');
+      await page.close();
+    });
+  }
+});

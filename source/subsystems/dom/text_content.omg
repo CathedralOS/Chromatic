@@ -1,0 +1,87 @@
+use subsystems/dom/tree.omg;
+use subsystems/dom/traversal.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Result [copy] {
+    case Ready(size: u64);
+    case Missing;
+    case Limit;
+    case InvalidTree;
+}
+
+machine collect(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    root: u64,
+    pos: |traversal|::Position,
+    remaining: u64,
+    output: @mutable [u8],
+    used: u64
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let result: Result = match {
+        pos.failed || used > output.length -> Result::InvalidTree,
+        pos.index == 0 -> Result::Ready { size: used },
+        pos.index >= nodes.length || remaining == 0 -> Result::InvalidTree,
+        _ -> {
+            let node: |tree|::Node = nodes[pos.index];
+            let next: |traversal|::Position = |traversal|::next(nodes, pos, root);
+            match {
+                !(node.kind in |tree|::Kind::Text) -> collect(nodes, bytes, root, next, remaining - 1, output, used),
+                node.start > node.stop || node.stop > bytes.length -> Result::InvalidTree,
+                _ -> {
+                    let count: u64 = node.stop - node.start;
+                    match {
+                        count > output.length - used -> Result::Limit,
+                        !|slice|::copy_bytes_range(bytes, output, node.start, used, count) -> Result::InvalidTree,
+                        _ -> collect(nodes, bytes, root, next, remaining - 1, output, used + count)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Check membership in the current document before following any children.
+// A valid store index may belong to detached template contents.
+machine find(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    pos: |traversal|::Position,
+    remaining: u64,
+    output: @mutable [u8]
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let result: Result = match {
+        pos.failed -> Result::InvalidTree,
+        pos.index == 0 -> Result::Missing,
+        remaining == 0 || pos.index >= nodes.length -> Result::InvalidTree,
+        pos.index == id -> collect(nodes, bytes, id, |traversal|::children(nodes, id), remaining - 1, output, 0),
+        _ -> find(nodes, bytes, id, |traversal|::next(nodes, pos, 0), remaining - 1, output)
+    };
+    result
+}
+
+// Element.textContent concatenates descendant text in tree order. Only
+// Ready commits a prefix of the caller's scratch space.
+public machine element(
+    store: @|tree|::Store,
+    id: u64,
+    output: @mutable [u8]
+) -> Result
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let result: Result = match {
+        id == 0 || id >= nodes.length -> Result::Missing,
+        !(nodes[id].kind in |tree|::Kind::Element) -> Result::Missing,
+        _ -> find(nodes, |tree|::bytes(store), id, |traversal|::document(nodes), nodes.length, output)
+    };
+    result
+}

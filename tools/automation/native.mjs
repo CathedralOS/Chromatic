@@ -4,7 +4,7 @@ import {checkDocument} from './text.mjs';
 import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
-import {queryRequest, decodeMatches, querySnapshots} from './queries.mjs';
+import {queryRequest, decodeMatches, textRequest, decodeText, querySnapshots} from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -115,6 +115,10 @@ async function openSession(documents, assertActive, html, executable, profile, l
       const payload = await exchange(queryRequest(selector));
       if (!payload) throw new Error('Unsupported native selector, document or query limit');
       return queries.project(decodeMatches(payload));
+    }),
+    textContent: handle => timed(async () => {
+      const id = queries.resolve(handle);
+      return decodeText(await exchange(textRequest(id)));
     }),
     linkDestination: links.resolve,
     links: base => timed(async () => {

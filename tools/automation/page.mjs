@@ -59,6 +59,7 @@ export async function openPage(create, assertActive, html, loader, navigation = 
 
   return {
     queryAll: selector => enqueue(doc => doc.queryAll(selector)),
+    textContent: handle => enqueue(doc => doc.textContent(handle)),
     links: () => enqueue(doc => doc.links(navigation?.requestURL ?? '')),
     snapshot: () => enqueue(doc => doc.snapshot()),
     click: handle => enqueue(doc => doc.click(handle)),
