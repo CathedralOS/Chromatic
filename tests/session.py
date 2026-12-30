@@ -73,6 +73,18 @@ class SessionTests(unittest.TestCase):
             result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))
 
+    def test_elements_by_class(self):
+        def classes(names):
+            return b'c' + opening(names)
+        source = opening(b'<svg class="a B"></svg><div class=a></div>')
+        commands = classes(b'b a') + classes(b'\xff') + classes(b' \t') + classes(b'a a') + b'Q'
+        result = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + b'\0' + opening(pack('>II', 4, 3))
+                         + UNSUPPORTED + READY + b'\0' + opening(pack('>IIII', 4, 3, 5, 4)))
+        for invalid in (classes(b'x')[:-1], b'c' + pack('>I', 1025)):
+            result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_elements_by_tag(self):
         def tags(name):
             return b'W' + opening(name)

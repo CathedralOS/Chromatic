@@ -359,8 +359,9 @@ Both backends support `page.query()` for the first match and `page.queryAll()`
 for up to 256 matches. The native first-match path stores one hit and
 continues checking the remaining tree for unsupported elements.
 For mixed HTML, SVG and MathML documents, [tag lookup](../source/subsystems/dom/elements.omg)
-supports qualified names and namespace lookups. Both use the same
-element records without invoking the CSS matcher. The agent
+supports qualified names and namespace lookups. Class lookup also
+uses the same element records and document order. Only full quirks
+mode folds ASCII case in class names. The agent
 receives a snapshot. Live DOM collections remain open.
 The [DOM implementation](../source/subsystems/dom/text_content.omg)
 visits connected descendants in tree order. [Attribute lookup](../source/subsystems/dom/attributes.omg)

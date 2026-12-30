@@ -68,6 +68,13 @@ const entry = await page.getElementById('price: tea & coffee');
 if (entry) console.log(await page.textContent(entry.handle));
 ```
 
+Use `page.getElementsByClassName('product on-sale')` to snapshot elements
+with both classes. Separate names with ASCII whitespace. Extra spaces
+and duplicate names have no effect. Empty lists return no matches.
+A period or asterisk is a literal character. Only full quirks mode
+ignores ASCII case. The same 1,024-byte input and 256-match limits
+apply as for tag names.
+
 Use `page.getElementsByTagName(name)` for a literal qualified name.
 In HTML documents, `'A'` finds HTML anchors and `'a'` also finds SVG
 anchors. The lookup folds ASCII case for HTML elements only. Spell SVG
@@ -439,7 +446,9 @@ from the repository root. All multi-byte integers use big-endian byte order.
     Truncation or an oversized field ends the session.
 17. Send ASCII `W` with one length-prefixed qualified name to find
     elements by tag. Field, response and error rules follow `U`.
-18. Send ASCII `Q` or close stdin to release the document. No response follows.
+18. Send lowercase ASCII `c` with one length-prefixed list of class names.
+    Field, response and error rules follow `U`.
+19. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

@@ -42,6 +42,11 @@ export function attributeNSRequest(id, namespace, local) {
   return fieldsRequest(78, id, [namespaceValue(namespace), local]); // N
 }
 
+export function classRequest(names) {
+  validateName(names, 'Class names');
+  return fieldsRequest(99, null, [names]); // c
+}
+
 export function tagRequest(name) {
   validateName(name, 'Tag name');
   return fieldsRequest(87, null, [name]); // W
@@ -186,29 +191,35 @@ export function chromiumQueries(page) {
       await page('Runtime.releaseObjectGroup', {objectGroup});
     }
   }
+  async function getElementsByClassName(names) {
+    validateName(names, 'Class names');
+    return collect('classes', names);
+  }
   async function getElementsByTagName(name) {
     validateName(name, 'Tag name');
-    return collectTags(null, name);
+    return collect('tag', name);
   }
   async function getElementsByTagNameNS(namespace, local) {
     validateName(local, 'Local name');
-    return collectTags(namespaceValue(namespace), local);
+    return collect('expanded', local, namespaceValue(namespace));
   }
   // DOM collections are live. Take the ordinal snapshot inside one call
   // and bind the selected elements to the same CDP IDs as CSS queries.
-  // A null argument here selects the qualified-name API. A null
-  // namespace from the caller has already become an empty string.
-  async function collectTags(uri, local) {
+  async function collect(kind, key, uri = null) {
     nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
     const objectGroup = randomUUID();
     try {
       const {object} = await page('DOM.resolveNode', {nodeId, objectGroup});
       const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
         objectId: object.objectId, objectGroup, returnByValue: true,
-        functionDeclaration: `function (uri, local) {
-          const matches = uri === null
-            ? Document.prototype.getElementsByTagName.call(this, local)
-            : Document.prototype.getElementsByTagNameNS.call(this, uri, local);
+        functionDeclaration: `function (kind, key, uri) {
+          let matches;
+          switch (kind) {
+            case 'classes': matches = Document.prototype.getElementsByClassName.call(this, key); break;
+            case 'tag': matches = Document.prototype.getElementsByTagName.call(this, key); break;
+            case 'expanded': matches = Document.prototype.getElementsByTagNameNS.call(this, uri, key); break;
+            default: throw new Error('Unknown collection');
+          }
           if (matches.length > 256) return null;
           if (!matches.length) return [];
           const all = Document.prototype.querySelectorAll.call(this, '*');
@@ -219,9 +230,9 @@ export function chromiumQueries(page) {
           if (ordinals.length !== matches.length) throw new Error('Inconsistent document order');
           return ordinals;
         }`,
-        arguments: [{value: uri}, {value: local}],
+        arguments: [{value: kind}, {value: key}, {value: uri}],
       });
-      if (exceptionDetails) throw new Error('Could not read elements by tag name');
+      if (exceptionDetails) throw new Error('Could not read document collection');
       if (result.value === null) throw new RangeError('Query exceeds 256 matches');
       if (!Array.isArray(result.value)) throw new Error('Invalid element ordinals');
       if (!result.value.length) return snapshots.project([]);
@@ -290,7 +301,7 @@ export function chromiumQueries(page) {
     return read(handle, local, namespaceValue(namespace));
   }
   return {
-    title, getElementById, getElementsByTagName, getElementsByTagNameNS, query, queryAll,
+    title, getElementById, getElementsByClassName, getElementsByTagName, getElementsByTagNameNS, query, queryAll,
     textContent: handle => read(handle, null),
     getAttribute, getAttributeNS, clear: snapshots.clear,
   };

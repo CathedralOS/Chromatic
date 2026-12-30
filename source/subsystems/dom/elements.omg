@@ -1,3 +1,5 @@
+use subsystems/dom/attributes.omg;
+use subsystems/infra/words.omg;
 use subsystems/infra/ascii.omg;
 use subsystems/dom/tree.omg;
 use subsystems/dom/traversal.omg;
@@ -22,6 +24,7 @@ data Match [copy] {
 }
 
 data Filter [copy] {
+    case Classes(quirks: bool8);
     case Qualified;
     case Any;
     case None;
@@ -62,10 +65,22 @@ public machine by_tag(
     collect(store, Filter::Qualified, name, hits)
 }
 
+// https://dom.spec.whatwg.org/#concept-getelementsbyclassname
+public machine by_class(
+    store: @|tree|::Store,
+    names: @[u8],
+    hits: @mutable [Hit]
+) -> Result
+    reaches none
+{
+    let filter: Filter = Filter::Classes { quirks: store.mode in |tree|::Mode::Quirks };
+    collect(store, filter, names, hits)
+}
+
 machine collect(
     store: @|tree|::Store,
     filter: Filter,
-    local: @[u8],
+    key: @[u8],
     hits: @mutable [Hit]
 ) -> Result
     reaches none
@@ -73,22 +88,44 @@ machine collect(
     let nodes: @[|tree|::Node] = |tree|::nodes(store);
     let result: Result = match nodes.length == 0 {
         true -> Result::InvalidTree,
-        false -> visit(nodes, |tree|::bytes(store), filter, local, hits, |traversal|::document(nodes), nodes.length - 1, 0, 0)
+        false -> visit(nodes, |tree|::bytes(store), filter, key, hits, |traversal|::document(nodes), nodes.length - 1, 0, 0)
     };
     result
 }
 
-machine accepts(
-    filter: Filter,
-    actual: |tree|::Space
-) -> bool8
+machine classes(
+    attrs: @[u8],
+    key: @[u8],
+    quirks: bool8
+) -> Match
     reaches none
 {
-    let result: bool8 = match filter {
-        Filter::Qualified -> true,
-        Filter::Any -> true,
-        Filter::None -> false,
-        Filter::Exact { space } -> space == actual
+    let result: Match = match |attributes|::lookup(attrs, "class", 0) {
+        |attributes|::Lookup::Value { start, stop } ->
+            match {
+                start > stop || stop > attrs.length -> Match::Invalid,
+                |words|::contains_all(@attrs[start..stop], key, quirks) -> Match::Hit,
+                _ -> Match::Miss
+            },
+        |attributes|::Lookup::Absent -> Match::Miss,
+        |attributes|::Lookup::Unsupported -> Match::Invalid,
+        |attributes|::Lookup::InvalidTree -> Match::Invalid
+    };
+    result
+}
+
+machine tag(
+    actual: @[u8],
+    key: @[u8],
+    fold: bool8
+) -> Match
+    reaches none
+{
+    let result: Match = match {
+        key == "*" -> Match::Hit,
+        fold && |ascii|::matches_lower(key, actual, 0) -> Match::Hit,
+        !fold && key == actual -> Match::Hit,
+        _ -> Match::Miss
     };
     result
 }
@@ -97,22 +134,25 @@ machine compare(
     node: |tree|::Node,
     bytes: @[u8],
     filter: Filter,
-    local: @[u8]
+    key: @[u8]
 ) -> Match
     reaches none
 {
     let result: Match = match {
         node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length -> Match::Invalid,
         bytes[node.name_end] != 0 -> Match::Invalid,
-        !accepts(filter, node.space) -> Match::Miss,
-        local == "*" -> Match::Hit,
-        (filter in Filter::Qualified) && (node.space in |tree|::Space::Html) ->
-            match |ascii|::matches_lower(local, @bytes[node.start..node.name_end], 0) {
-                true -> Match::Hit,
-                false -> Match::Miss
-            },
-        @bytes[node.start..node.name_end] == local -> Match::Hit,
-        _ -> Match::Miss
+        _ ->
+            match filter {
+                Filter::Classes { quirks } -> classes(@bytes[node.name_end + 1..node.stop], key, quirks),
+                Filter::Qualified -> tag(@bytes[node.start..node.name_end], key, node.space in |tree|::Space::Html),
+                Filter::Any -> tag(@bytes[node.start..node.name_end], key, false),
+                Filter::None -> Match::Miss,
+                Filter::Exact { space } ->
+                    match space == node.space {
+                        true -> tag(@bytes[node.start..node.name_end], key, false),
+                        false -> Match::Miss
+                    }
+            }
     };
     result
 }
@@ -123,7 +163,7 @@ machine visit(
     nodes: @[|tree|::Node],
     bytes: @[u8],
     filter: Filter,
-    local: @[u8],
+    key: @[u8],
     hits: @mutable [Hit],
     position: |traversal|::Position,
     remaining: u64,
@@ -142,17 +182,17 @@ machine visit(
             let node: |tree|::Node = nodes[id];
             let next: |traversal|::Position = |traversal|::next(nodes, position, 0);
             match {
-                !(node.kind in |tree|::Kind::Element) -> visit(nodes, bytes, filter, local, hits, next, remaining - 1, ordinal, count),
+                !(node.kind in |tree|::Kind::Element) -> visit(nodes, bytes, filter, key, hits, next, remaining - 1, ordinal, count),
                 _ ->
-                    match compare(node, bytes, filter, local) {
+                    match compare(node, bytes, filter, key) {
                         Match::Invalid -> Result::InvalidTree,
-                        Match::Miss -> visit(nodes, bytes, filter, local, hits, next, remaining - 1, ordinal + 1, count),
+                        Match::Miss -> visit(nodes, bytes, filter, key, hits, next, remaining - 1, ordinal + 1, count),
                         Match::Hit ->
                             match count >= hits.length {
                                 true -> Result::Limit,
                                 false -> {
                                     hits[count] = Hit { id: id, ordinal: ordinal };
-                                    visit(nodes, bytes, filter, local, hits, next, remaining - 1, ordinal + 1, count + 1)
+                                    visit(nodes, bytes, filter, key, hits, next, remaining - 1, ordinal + 1, count + 1)
                                 }
                             }
                     }

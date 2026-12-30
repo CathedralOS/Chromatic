@@ -5,7 +5,7 @@ import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {
-  idRequest, tagRequest, tagNSRequest, queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
+  idRequest, classRequest, tagRequest, tagNSRequest, queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
   decodeAttribute, querySnapshots,
 } from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
@@ -122,7 +122,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
     });
   }
 
-  async function collectTags(request) {
+  async function collect(request) {
     const payload = await exchange(request);
     if (!payload) throw new RangeError('Query exceeds 256 matches');
     return queries.project(decodeMatches(payload));
@@ -144,8 +144,9 @@ async function openSession(documents, assertActive, html, executable, profile, l
       if (!payload) throw new Error('Unsupported native element ID');
       return queries.first(decodeMatches(payload));
     }),
-    getElementsByTagName: name => timed(() => collectTags(tagRequest(name))),
-    getElementsByTagNameNS: (namespace, local) => timed(() => collectTags(tagNSRequest(namespace, local))),
+    getElementsByClassName: names => timed(() => collect(classRequest(names))),
+    getElementsByTagName: name => timed(() => collect(tagRequest(name))),
+    getElementsByTagNameNS: (namespace, local) => timed(() => collect(tagNSRequest(namespace, local))),
     query: selector => find(selector, true),
     queryAll: selector => find(selector, false),
     textContent: handle => timed(async () => {
