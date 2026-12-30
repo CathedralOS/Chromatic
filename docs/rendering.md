@@ -261,7 +261,7 @@ folds four foreign attribute names where native and Firefox require
 exact spelling. On `<a type="ABC">`, only Chromium misses `[|type=abc]`.
 All three match `[type=abc]` and miss `[*|type=abc]`.
 
-`:link`, `:any-link`, `:lang()`, checkedness and
+`:link`, `:any-link`, checkedness and
 enabled or disabled state still require an HTML-only tree. A single such
 test anywhere in a selector list, including a nested argument, makes the
 native query ineligible on a mixed tree. A first-match request still
@@ -274,9 +274,15 @@ subtag prefix, so `:lang(en-US)` misses `en-Latn-US`. Extended language
 filtering, quoted ranges, wildcards and lists remain open.
 
 The [DOM lookup](../source/subsystems/dom/language.omg) starts at the
-subject. It stops at the nearest HTML `lang`, including an empty value.
-A literal `xml:lang` attribute in HTML has no XML namespace. Without a
-declaration on the ancestor chain the parser's last applicable
+subject and follows the [HTML language rules](https://html.spec.whatwg.org/multipage/dom.html#the-lang-and-xml:lang-attributes).
+A language in the XML namespace takes priority on SVG and MathML.
+Plain `lang` applies to HTML and SVG. An empty declaration stops
+inheritance. An HTML element's literal `xml:lang` has no XML namespace.
+For example, in `<math lang="es"><mi xml:lang="fr">x</mi></math>` the
+math element inherits its language and the identifier matches `:lang(fr)`.
+Native, Chromium and Firefox agree on 32 queries over two mixed documents.
+
+Without a declaration on the ancestor chain the parser's last applicable
 `<meta http-equiv=content-language content=...>` supplies a default.
 Template contents and fragment parsing do not set this default.
 The static backend has no response language header. The query follows

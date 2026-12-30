@@ -5,7 +5,7 @@ import unittest
 
 from ..corpus import ROOT, UPSTREAM
 from .queries import query
-from .foreign import mixed_attributes, mixed_elements
+from .foreign import mixed_attributes, mixed_elements, mixed_language
 from ..rendering.reference import capture
 
 
@@ -158,6 +158,9 @@ class DocumentQueries(unittest.TestCase):
                     ':not(:root) > :not(:only-of-type)', 'p:NOT( div )', 'p:not(:visited)']
         self.compare([{"html": prefix + html, "selectors": queries}
                       for prefix in ('', '<!doctype html>')])
+
+    def test_foreign_language(self):
+        self.compare(mixed_language())
 
     def test_language(self):
         values = ('en', 'en-US', 'EN-us', 'en_US', 'en-', 'en--US', 'en-Latn-US',
