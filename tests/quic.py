@@ -146,7 +146,10 @@ class Quic(unittest.TestCase):
             def row(path, coding):
                 cookie = "-" if path == "/start" else "session=known"
                 return f"{path} h3 fixture.test {cookie} [gzip, deflate, br] [{coding}]"
-            self.assertCountEqual(observed, [row(*case) for case in expected])
+            rows = [line.rsplit(" ", 1) for line in observed]
+            self.assertCountEqual([request for request, port in rows], [row(*case) for case in expected])
+            pooled = {"/docs/page.html", "/first.css?q", "/last.css"}
+            self.assertEqual(len({port for request, port in rows if request.split()[0] in pooled}), 1)
 
     def test_live_origins(self):
         for family, peer in [("ipv4", "127.0.0.1"), ("ipv6", "::1")]:
@@ -159,10 +162,10 @@ class Quic(unittest.TestCase):
             self.assertEqual(result.stdout, render(INLINE))
             requests = re.findall(rb"http: stream (0x[0-9a-f]+) \[:path: ([^\]]+)\]", log.read_bytes()[start:])
             self.assertEqual([(int(stream, 16), path.decode()) for stream, path in requests],
-                             [(0, "/index.html"), (0, "/docs/page.html"), (0, "/first.css?q"), (4, "/last.css"),
-                              (0, "/away.html"), (0, "/bad.html"), (0, "/first.css?q"),
-                              (4, "/last.css"), (0, "/index.html"), (0, "/eight.html")]
-                             + [(4*i, "/first.css") for i in range(7)] + [(28, "/last.css")])
+                             [(0, "/index.html"), (0, "/docs/page.html"), (4, "/first.css?q"), (8, "/last.css"),
+                              (0, "/away.html"), (0, "/bad.html"), (4, "/first.css?q"),
+                              (8, "/last.css"), (0, "/index.html"), (0, "/eight.html")]
+                             + [(4*i, "/first.css") for i in range(1, 8)] + [(32, "/last.css")])
 
     def test_document(self):
         for family in self.origins:
