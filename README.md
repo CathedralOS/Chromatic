@@ -87,7 +87,9 @@ fail parsing. Unicode domain conversion remains open.
 Only use spans returned with `Ready`.
 
 The [serializer](source/subsystems/url/components.omg) accepts a
-preprocessed suffix after the authority. Its three offsets separate path,
+preprocessed suffix after the authority or a hostless slash-led path.
+Use `serialize` for special network URLs and `hierarchy` for non-special
+hierarchical paths. The three returned offsets separate path,
 query and fragment, preserving empty delimiters. Discard output on failure.
 
 The [form serializer](source/subsystems/url/params.omg) consumes the query

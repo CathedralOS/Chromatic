@@ -212,8 +212,8 @@ a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 373 valid and 239 invalid cases, with zero failures and
-375 unrun due to unsupported syntax or bases. The runner checks the
+Native and Psi match 418 valid and 239 invalid cases, with zero failures and
+330 unrun due to unsupported syntax or bases. The runner checks the
 digest of unrun indices so changes in coverage are visible. Invalid
 syntax, unsupported behavior and exhausted storage have separate outcomes.
 
@@ -264,7 +264,13 @@ retains apostrophes. Fragment-only references resolve against opaque
 paths. Other scheme-less references fail. Construction never executes
 the payload. The serialized origin `null` carries no identity.
 
-Next implement IDNA, hierarchical non-special URLs, file paths and
+A single leading slash selects a hierarchical path even for a
+non-special scheme. Backslashes remain data. Removing dots in
+`sc:/a/..//x` yields pathname `//x`. The serializer inserts `/.` before
+that path in the href, giving `sc:/.//x`. This preserves a hostless URL
+when it is parsed again.
+
+Next implement IDNA, non-special authorities, file paths and
 blob origin lookup. Parsing alone grants no network authority.
 
 ### Internationalized domain names

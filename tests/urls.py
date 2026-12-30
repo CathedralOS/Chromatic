@@ -104,7 +104,7 @@ def decode(payload, count):
             continue
         if kind == b"C":
             raise ValueError("URL harness capacity exceeded")
-        if kind not in (b"R", b"O"):
+        if kind not in (b"R", b"O", b"H"):
             raise ValueError("Bad URL record")
         user, split, host, name_end, path, path_end, query_end, end = lengths(stream, 8)
         href = ascii_field(stream, end)
@@ -112,13 +112,16 @@ def decode(payload, count):
                 or (query_end != path_end and href[path_end] != "?")
                 or (end != query_end and href[query_end] != "#")):
             raise ValueError("Malformed URL suffix")
-        if kind == b"O":
-            if (not user == split == host == name_end == path
-                    or not re.fullmatch(r"[a-z][a-z0-9+.-]*:", href[:path])
-                    or href[:path] in ("http:", "https:", "ws:", "wss:", "ftp:", "file:", "blob:")
-                    or href[path:path+1] == "/"):
-                raise ValueError("Malformed opaque URL spans")
-            protocol = href[:path]
+        if kind in (b"O", b"H"):
+            protocol = href[:user]
+            if (not user == split == host == name_end <= path
+                    or not re.fullmatch(r"[a-z][a-z0-9+.-]*:", protocol)
+                    or protocol in ("http:", "https:", "ws:", "wss:", "ftp:", "file:", "blob:")):
+                raise ValueError("Malformed hostless URL spans")
+            pathname = href[path:path_end]
+            guard = "/." if pathname.startswith("//") else ""
+            if href[user:path] != guard or pathname.startswith("/") != (kind == b"H"):
+                raise ValueError("Malformed hostless path")
             expected_origin = "null"
         else:
             if (not user <= split <= host < name_end <= path < path_end
@@ -138,8 +141,8 @@ def decode(payload, count):
         fragment = href[query_end:end]
         yield dict(href=href, searchParams=form, origin=origin, protocol=protocol,
                    username=href[user:split], password=href[split+1:host-1],
-                   host=href[host:path], hostname=href[host:name_end],
-                   port=href[name_end+1:path], pathname=href[path:path_end],
+                   host=href[host:path] if kind == b"R" else "", hostname=href[host:name_end],
+                   port=href[name_end+1:path] if kind == b"R" else "", pathname=href[path:path_end],
                    search="" if query == "?" else query, hash="" if fragment == "#" else fragment)
     if stream.read(1):
         raise ValueError("Unexpected trailing URL record")

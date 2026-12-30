@@ -113,7 +113,8 @@ public machine userinfo(
 
 machine segment_start(
     input: @[u8],
-    stop: u64
+    stop: u64,
+    special: bool8
 ) -> u64
     requires stop <= input.length
     ensures result <= stop
@@ -121,8 +122,8 @@ machine segment_start(
     reaches none
 {
     transition {
-        stop == 0 || input[stop - 1] == 47 || input[stop - 1] == 92 -> stop,
-        _ -> segment_start(input, stop - 1)
+        stop == 0 || input[stop - 1] == 47 || (special && input[stop - 1] == 92) -> stop,
+        _ -> segment_start(input, stop - 1, special)
     }
 }
 
@@ -146,6 +147,7 @@ machine path(
     input: @[u8],
     stop: u64,
     pending: u64,
+    special: bool8,
     output: @mutable [u8],
     used: u64
 ) -> u64
@@ -153,7 +155,7 @@ machine path(
     terminates by stop
     reaches none
 {
-    let start: u64 = segment_start(input, stop);
+    let start: u64 = segment_start(input, stop, special);
     let result: u64 = match {
         stop == 0 -> used,
         start == 0 -> 0,
@@ -167,9 +169,9 @@ machine path(
             };
             match {
                 next == 0 -> 0,
-                count == 2 -> path(input, start - 1, pending + 1, output, next),
-                count == 0 && pending > 0 -> path(input, start - 1, pending - 1, output, next),
-                _ -> path(input, start - 1, pending, output, next)
+                count == 2 -> path(input, start - 1, pending + 1, special, output, next),
+                count == 0 && pending > 0 -> path(input, start - 1, pending - 1, special, output, next),
+                _ -> path(input, start - 1, pending, special, output, next)
             }
         }
     };
@@ -215,6 +217,48 @@ public machine boundary(
     }
 }
 
+// Special URLs have a root path even when no slash was supplied. For
+// other schemes an absent path serializes to zero bytes. Check each
+// nonempty component for the encoder's zero capacity-failure result.
+machine hierarchical(
+    input: @[u8],
+    output: @mutable [u8],
+    special: bool8
+) -> Parts
+    reaches none
+{
+    mutable failed: Parts;
+    let split: u64 = boundary(input, 0, false);
+    let fragment: u64 = boundary(input, split, true);
+    let length: u64 = match {
+        split > 0 -> path(@input[..split], split, 0, special, output, 0),
+        special -> encode("", 0, Component::Path, output, 0),
+        _ -> 0
+    };
+    let result: Parts = match {
+        (length == 0 && (special || split > 0)) || length > output.length -> failed,
+        _ -> {
+            reverse(output, 0, length);
+            let kind: Component = match special {
+                true -> Component::SpecialQuery,
+                false -> Component::Query
+            };
+            let query: u64 = encode(@input[split..fragment], 0, kind, output, length);
+            match (query == 0 && fragment > split) || query < length || query > output.length {
+                true -> failed,
+                false -> {
+                    let end: u64 = encode(@input[fragment..], 0, Component::Fragment, output, query);
+                    match (end == 0 && fragment < input.length) || end < query || end > output.length {
+                        true -> failed,
+                        false -> Parts { ok: true, path_end: length, query_end: query, end: end }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
 // Supply the preprocessed, validated UTF-8 suffix after a special network
 // authority. Each component includes its delimiter if present. Discard the
 // output on failure. File URL drive letters require separate handling.
@@ -224,29 +268,17 @@ public machine serialize(
 ) -> Parts
     reaches none
 {
-    mutable failed: Parts;
-    let split: u64 = boundary(input, 0, false);
-    let fragment: u64 = boundary(input, split, true);
-    let length: u64 = match split == 0 {
-        true -> encode("", 0, Component::Path, output, 0),
-        false -> path(@input[..split], split, 0, output, 0)
-    };
-    let result: Parts = match {
-        length == 0 || length > output.length -> failed,
-        _ -> {
-            reverse(output, 0, length);
-            let query: u64 = encode(@input[split..fragment], 0, Component::SpecialQuery, output, length);
-            match query < length || query > output.length {
-                true -> failed,
-                false -> {
-                    let end: u64 = encode(@input[fragment..], 0, Component::Fragment, output, query);
-                    match end < query || end > output.length {
-                        true -> failed,
-                        false -> Parts { ok: true, path_end: length, query_end: query, end: end }
-                    }
-                }
-            }
-        }
-    };
-    result
+    hierarchical(input, output, true)
+}
+
+// For a non-special authority suffix or a hostless slash-led path.
+// A backslash is path data. Leave any hostless "/." disambiguation to
+// the URL serializer so pathname remains the actual normalized path.
+public machine hierarchy(
+    input: @[u8],
+    output: @mutable [u8]
+) -> Parts
+    reaches none
+{
+    hierarchical(input, output, false)
 }

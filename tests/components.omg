@@ -1,7 +1,50 @@
 use source/subsystems/url/components.omg;
 use {omega}/language/core/process/process_exit.omg;
 
+machine render(
+    input: @[u8],
+    output: @mutable [u8],
+    special: bool8
+) -> |components|::Parts
+    reaches none
+{
+    transition special {
+        true -> |components|::serialize(input, output),
+        false -> |components|::hierarchy(input, output)
+    }
+}
+
 // Test each span at exact capacity and require a clean failure one byte short.
+machine verify(
+    input: @[u8],
+    path: @[u8],
+    query: @[u8],
+    fragment: @[u8],
+    special: bool8
+) -> bool8
+    reaches none
+{
+    mutable output: [u8; 256];
+    let result: bool8 = match {
+        path.length > 80 || query.length > 80 || fragment.length > 80 -> false,
+        _ -> {
+            let split: u64 = path.length + query.length;
+            let size: u64 = split + fragment.length;
+            let short: bool8 = match size > 0 {
+                true -> {
+                    let small: |components|::Parts = render(input, @mutable output[..size - 1], special);
+                    !small.ok && small.path_end == 0 && small.query_end == 0 && small.end == 0
+                },
+                false -> true
+            };
+            let parts: |components|::Parts = render(input, @mutable output[..size], special);
+            short && parts.ok && parts.path_end == path.length && parts.query_end == split && parts.end == size && @output[..path.length] == path
+                && @output[path.length..split] == query && @output[split..size] == fragment
+        }
+    };
+    result
+}
+
 machine check(
     input: @[u8],
     path: @[u8],
@@ -10,19 +53,18 @@ machine check(
 ) -> bool8
     reaches none
 {
-    mutable output: [u8; 256];
-    let result: bool8 = match {
-        path.length == 0 || path.length > 80 || query.length > 80 || fragment.length > 80 -> false,
-        _ -> {
-            let split: u64 = path.length + query.length;
-            let size: u64 = split + fragment.length;
-            let short: |components|::Parts = |components|::serialize(input, @mutable output[..size - 1]);
-            let parts: |components|::Parts = |components|::serialize(input, @mutable output[..size]);
-            !short.ok && short.path_end == 0 && short.query_end == 0 && short.end == 0 && parts.ok && parts.path_end == path.length && parts.query_end == split
-                && parts.end == size && @output[..path.length] == path && @output[path.length..split] == query && @output[split..size] == fragment
-        }
-    };
-    result
+    verify(input, path, query, fragment, true)
+}
+
+machine ordinary(
+    input: @[u8],
+    path: @[u8],
+    query: @[u8],
+    fragment: @[u8]
+) -> bool8
+    reaches none
+{
+    verify(input, path, query, fragment, false)
 }
 
 machine paths(
@@ -77,13 +119,42 @@ machine encoding(
     code
 }
 
+machine hierarchy(
+) -> i32
+    reaches none
+{
+    mutable output: [u8; 80];
+    let invalid: |components|::Parts = |components|::hierarchy("\x5ca/b", @mutable output[..]);
+    let status: i32 = match {
+        !ordinary("", "", "", "") -> 31,
+        !ordinary("?", "", "?", "") || !ordinary("#", "", "", "#") -> 32,
+        !ordinary("?#", "", "?", "#") || !ordinary("?a??##b?", "", "?a??", "##b?") -> 33,
+        !ordinary("?a'#b", "", "?a'", "#b") || !check("?a'#b", "/", "?a%27", "#b") -> 34,
+        !ordinary("/", "/", "", "") || !ordinary("//a/.//b", "//a//b", "", "") -> 35,
+        !ordinary("/a/..//x", "//x", "", "") || !ordinary("/.//x", "//x", "", "") -> 36,
+        !ordinary("/a\x5cb/../c", "/c", "", "") || !check("/a\x5cb/../c", "/a/c", "", "") -> 37,
+        !ordinary("/a/..\x5cb/%2E/", "/a/..\x5cb/", "", "") -> 38,
+        !ordinary("/a\x5c..\x5cc", "/a\x5c..\x5cc", "", "") -> 39,
+        !ordinary("/a/%2e%2E/./", "/", "", "") -> 40,
+        !ordinary("/../../a//../b?", "/a/b", "?", "") -> 41,
+        !ordinary("/a b^/%2f?x\x22<>'\x60\x5c#\x60", "/a%20b%5E/%2f", "?x%22%3C%3E'\x60\x5c", "#%60") -> 42,
+        !ordinary("/\xc3\xa9?\xe9\x9b\xaa#\xf0\x9f\x8c\x90", "/%C3%A9", "?%E9%9B%AA", "#%F0%9F%8C%90") -> 43,
+        !ordinary("/a\x5c?b\x5cc#f'", "/a\x5c", "?b\x5cc", "#f'") -> 44,
+        invalid.ok || invalid.path_end != 0 || invalid.query_end != 0 || invalid.end != 0 -> 45,
+        _ -> 0
+    };
+    status
+}
+
 machine entry_start()
     reaches |process_exit|::ProcessExit
 {
     let first: i32 = paths();
-    let status: i32 = match first == 0 {
-        true -> encoding(),
-        false -> first
+    let second: i32 = encoding();
+    let status: i32 = match {
+        first != 0 -> first,
+        second != 0 -> second,
+        _ -> hierarchy()
     };
     |process_exit|::ProcessExit::exit_process(status);
 }
