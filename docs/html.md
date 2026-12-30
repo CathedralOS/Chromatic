@@ -126,6 +126,15 @@ python3 tests/trees.py --backend native --check-baseline
 
 The stack tests exercise growth, lookup and removal of an open element while retaining its DOM descendants. They also check sibling links, insertion before an existing node, text coalescing on either side of a table and reparenting with cycle rejection. Formatting checks cover marker boundaries and the limit of three equivalent entries, including reordered attributes. The parser stores stable node indices and stack positions separately. Stack positions can change at every tag.
 
+The DOM owns each HTML template's detached fragment in the same arena as
+its host. Reciprocal indices survive buffer growth. Reparenting follows
+the host link for cycle checks. Ordinary traversal skips the fragment.
+Only parser diagnostics use the inclusive traversal that emits a
+`content` record and then resumes at the host's next sibling.
+[DOM tests](../tests/omega/dom/contents.omg) check both paths across
+nested fragments, including moves into and out of a fragment.
+
+
 The Omega parser consumes tokenizer events directly, inserts implied html, head and body elements, selects text states and coalesces text across reads. It runs offline with scripting disabled. In HTML, a start tag spelled `image` produces a void `img` element. The tokenizer and `tags` command retain the original tag name. The diagnostic prints a WPT-style tree with a final LF. Attributes retain input order in storage and sort by name in the dump. Discard output on any nonzero exit.
 
 Run `python3 tests/trees.py --backend native` for strict conformance. Any mismatch or unrun fixture returns a nonzero status. Use `--suite ruby.dat` to select one file. The optional `--check-baseline` regression check reports every mismatch and requires the exact per-file counts, failure indices and digest of failing trees in the [inventory](inventory.json). A crash or timeout always fails this check. Review each changed tree before updating a baseline.
