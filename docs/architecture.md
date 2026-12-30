@@ -30,9 +30,16 @@ Executables import its public definitions through `{chromatic_engine}`.
 Keep parsing, style, layout and graphics algorithms under `source/subsystems/`.
 Keep dependencies between subsystem directories acyclic. The verification
 runner checks formatted Omega imports in every subsystem, including files
-outside the selected profile. It rejects cycles and imports from the
-application, tests or optional packages. The application layer
-assembles them into streams, sessions and render operations. Consumers
+outside the selected profile. It resolves local imports inside the engine
+and rejects missing modules, cycles and imports from the application,
+tests or optional packages. When moving a module, update its imports
+and [inventory](inventory.json) references together. The verifier checks
+local file paths in unit fields such as `source`, `traversal` and
+`resolver`. The `chromium` field refers to the upstream checkout.
+Run `python3 tools/verify.py all --list` to check the current tree and
+`python3 tests/verification/packages.py -v` to exercise the checks.
+
+The application layer assembles engine subsystems into streams, sessions and render operations. Consumers
 choose capabilities and optional providers in their own build plans.
 
 The [HTML stream](../source/subsystems/html/parser/stream.omg) requires

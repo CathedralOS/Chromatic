@@ -19,6 +19,7 @@ def checks():
     # Commands come from this reviewed catalogue. Never execute metadata or
     # pass command text to a shell. Run build-dependent tests in order.
     yield "build", "omega build build.omg </dev/null"
+    yield "native", "python3 tests/verification/packages.py -v"
     yield "native", "node --test tools/automation/native.test.mjs"
     yield "native", "python3 tests/measure.py --backend native --repeats 1"
     for test in ("session", "paint", "tree_runner", "document_modes"):
@@ -124,6 +125,30 @@ def checks():
         yield "reference", f"python3 tests/{test}.py -v"
 
 
+def require_file(root, value, owner):
+    if not isinstance(value, str):
+        raise ValueError(f"{owner} requires a file path")
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"{owner} requires a relative path inside {root.name}: {value}")
+    target = (root / path).resolve()
+    if not target.is_relative_to(root.resolve()) or not target.is_file():
+        raise ValueError(f"{owner} missing local file: {value}")
+
+
+def check_unit_files(root, unit):
+    # Keep established path fields mandatory when present. New named
+    # implementation files also participate without a verifier change.
+    fields = {"source", "diagnostic", "resolver", "restart", "origin", "bindings",
+              "page", "native_transport", "framing", "transport"}
+    prefixes = ("source/", "targets/", "tests/", "tools/", "docs/")
+    for field, value in unit.items():
+        if field == "chromium":  # Relative to the upstream reference checkout.
+            continue
+        if field in fields or (isinstance(value, str) and value.startswith(prefixes)):
+            require_file(root, value, f"{unit['id']}.{field}")
+
+
 def check_subsystems(root):
     # Omega formats each use on a single line. Check even modules outside
     # the selected build profile. Omega itself resolves names and grants.
@@ -132,6 +157,7 @@ def check_subsystems(root):
         relative = path.relative_to(root)
         if len(relative.parts) < 2:
             raise ValueError(f"place {relative} in a subsystem directory")
+        require_file(root, relative.as_posix(), "subsystem")
         owner = relative.parts[0]
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             words = line.split()
@@ -145,6 +171,7 @@ def check_subsystems(root):
             parts = target.split("/")
             if len(parts) < 3 or parts[0] != "subsystems" or ".." in parts:
                 raise ValueError(f"{relative}:{number} imports outside the engine subsystems: {target}")
+            require_file(root, "/".join(parts[1:]), f"{relative}:{number}")
             if parts[1] != owner:
                 graph.add(owner, parts[1])
     graph.prepare()  # Reject cycles between subsystems.
@@ -173,9 +200,7 @@ def validate(inventory):
         if unit["status"] != "planned" and not unit.get("tests"):
             raise ValueError(f"missing test inventory for {unit['id']}")
         declared.update(unit.get("tests", []))
-        for field in ("source", "diagnostic", "resolver", "restart", "origin", "bindings", "page", "native_transport", "framing", "transport"):
-            if field in unit and not (ROOT / unit[field]).is_file():
-                raise ValueError(f"missing {field} for {unit['id']}")
+        check_unit_files(ROOT, unit)
     catalog = [command for group, command in checks() if group != "build"]
     if len(set(catalog)) != len(catalog) or set(catalog) != declared:
         raise ValueError(f"verification catalogue drift {sorted(declared.symmetric_difference(catalog))}")
