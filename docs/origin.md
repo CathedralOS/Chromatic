@@ -171,7 +171,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/fdcd65fd9b0b73dae726622f5ccc4fae80cf4dda/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/1a70fe9134aa478b72e3d3afb3ef2009f362482a/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -408,7 +408,7 @@ marks a skipped tail. Status 3 includes redirects in this command. The
 hops on success. A malformed count, oversized URL or truncated tail ends
 the worker.
 
-For `cors`, `cors-stream` or `cors-events` startup, send four length-prefixed fields before the CHO1
+For `cors`, `cors-stream`, `cors-permit` or `cors-events` startup, send four length-prefixed fields before the CHO1
 greeting. They contain the URL, numeric peer, one raw byte granting
 OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
 word 65,533 has no arguments. A buffered reply begins with four-byte
@@ -417,13 +417,17 @@ exposed CRLF header lines and up to 65,536 body bytes. A refused read
 has envelope status 1 and zero payload. Invalid command scope or framing
 ends the session.
 
-For `cors-stream`, each frame has a one-byte tag and a two-byte
+For `cors-stream` and `cors-permit`, each frame has a one-byte tag and a two-byte
 big-endian payload length. Tag 1 carries the four-byte status and up to
 8,192 filtered CRLF bytes. Tag 2 carries 1 to 2,048 decoded bytes. Reply
 to each of these frames with one raw byte, 1 to continue or 0 to stop.
 Empty terminal frames signal complete (4), failure (5) or cancelled
 (6). A refusal sends only the failure frame. An invalid or missing
 acknowledgement terminates the worker.
+
+Select `cors-permit` only with OPTIONS permission 1 and a nonempty
+X-Requested-With value. This [enables one preflight entry](#reuse-a-preflight)
+for the worker lifetime. The command and framing stay the same.
 
 For `cors-events`, send OPTIONS permission 0 and an empty author field.
 Command 65,533 now starts an anonymous EventSource subscription. Each
@@ -514,7 +518,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/fdcd65fd9b0b73dae726622f5ccc4fae80cf4dda/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/1a70fe9134aa478b72e3d3afb3ef2009f362482a/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -559,6 +563,23 @@ cancels the read and drains its terminal frame, leaving the profile
 available. An uncaught callback error, aborted signal or interrupted
 body closes the private profile. The peer test withholds the tail
 until the consumer confirms its first span.
+
+### Reuse a preflight
+
+For repeated calls to `withCorsStream`, the trusted launcher can add
+`preflightCache: true` to a `cors` grant with `stream: true`,
+`allowOptions: true` and a nonempty `requestedWith`. This enables one
+private Network permit inside the numeric worker. The default sends
+a fresh OPTIONS before each request that requires one.
+
+A permit covers the exact source and destination, query, numeric peer,
+interface, trust profile and author fields. The first OPTIONS and GET
+must both finish successfully. A hit skips OPTIONS only. Every GET
+still authenticates the peer, omits credentials and checks sharing
+before the callback. A failure, cancellation or end of the worker
+clears the entry. The monotonic lifetime starts before OPTIONS and
+follows Access-Control-Max-Age, capped at two hours. An absent field
+allows five seconds and zero disables reuse. No response is cached.
 
 ### Receive cross-origin events
 

@@ -10,6 +10,8 @@ if (events) {
   cors.allowOptions = false;
 }
 if (streaming) cors.stream = true;
+const permit = mode.startsWith('stream-permit');
+if (permit) cors.preflightCache = true;
 if (!events && mode !== 'simple' && mode !== 'stream-simple') cors.requestedWith = 'Chromatic';
 const options = {backend: 'native', origin, peer, caFile, credentials: 'same-origin', cors};
 
@@ -23,6 +25,14 @@ if (mode === 'events-empty') {
   for (const change of [{events: false}, {events: 1}, {allowOptions: true}, {stream: true}, {requestedWith: 'Cross'}]) {
     await assert.rejects(withOrigin({...options, cors: {...cors, ...change}}, assert.fail), /grant/);
   }
+}
+
+if (mode === 'stream-permit') {
+  for (const change of [{preflightCache: false}, {preflightCache: 1}, {stream: false}, {allowOptions: false}, {requestedWith: ''}]) {
+    await assert.rejects(withOrigin({...options, cors: {...cors, ...change}}, assert.fail), /grant/);
+  }
+  const {stream, ...buffered} = cors;
+  await assert.rejects(withOrigin({...options, cors: buffered}, assert.fail), /grant/);
 }
 
 if (mode === 'allowed') {
@@ -91,6 +101,25 @@ async function stream(browser, page) {
     else if (mode === 'stream-stop-data') assert.ok(delivered > 0 && delivered <= 2048);
     else assert.equal(delivered, 256 * 513);
     await assert.rejects(held.next(), /scope ended/);
+  }
+  if (permit || mode === 'stream-fresh') {
+    if (mode === 'stream-permit-lost') {
+      // Sharing is checked even on a cache hit. The denied GET cannot
+      // publish a head and the third read has to send OPTIONS again.
+      await assert.rejects(browser.withCorsStream(url, assert.fail), {message: 'CORS request failed'});
+    }
+    if (mode === 'stream-permit-break') {
+      const prefix = await browser.withCorsStream(url, async ({body}) => {
+        for await (const part of body) return part.byteLength;
+      });
+      assert.ok(prefix > 0 && prefix <= 2048);
+    }
+    const size = await browser.withCorsStream(url, async ({body}) => {
+      let decoded = 0;
+      for await (const part of body) decoded += part.length;
+      return decoded;
+    });
+    assert.equal(size, 256 * 513);
   }
   if (mode === 'stream-stop-data') {
     // A normal iterator break drains the terminal frame. A later call
@@ -198,4 +227,5 @@ cors.peer = peer;
 cors.stream = !streaming;
 cors.events = !events;
 cors.allowOptions = !cors.allowOptions;
+cors.preflightCache = !permit;
 await session;

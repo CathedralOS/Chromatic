@@ -769,6 +769,21 @@ await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser 
 });
 ```
 
+When the peer requires X-Requested-With, choose an explicit author value
+and grant OPTIONS. To [reuse a preflight](../../docs/origin.md#reuse-a-preflight)
+for repeated calls inside the same worker, supply this grant at startup.
+
+```js
+const cors = {
+  url: apiURL, peer: apiPeer, stream: true, requestedWith: 'Chromatic',
+  allowOptions: true, preflightCache: true,
+};
+```
+
+The peer controls the permit lifetime through Access-Control-Max-Age.
+The worker still validates sharing on every GET. Omit `preflightCache`
+to send a fresh OPTIONS each time.
+
 ### Receive cross-origin events
 
 Use an [anonymous EventSource grant](../../docs/origin.md#receive-cross-origin-events)
