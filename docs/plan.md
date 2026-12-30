@@ -751,6 +751,12 @@ Minimize Omega failures with native and Psi evidence. Fix general compiler defec
 
 ## JavaScript conformance
 
+The native [lexical scanner](../source/subsystems/javascript/trivia.omg)
+skips whitespace and comments between tokens. Continue with punctuation,
+identifiers and literals. Pass the parser's lexical goal explicitly when
+distinguishing division from regular expressions and template tails.
+Keep malformed input distinct from unsupported grammar.
+
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has run zero. Track parse and early errors
 separately from execution, then add harness bindings, fresh realms
