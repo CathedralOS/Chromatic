@@ -101,7 +101,7 @@ export async function withOrigin(options, run) {
     webSockets = false, serverEvents = false, profileSocket, http3Source, signal} = options;
   const tunnel = connectProxy !== undefined;
   if (tunnel && (peer !== undefined || 'dnssec' in options || http3Source !== undefined || profileSocket !== undefined ||
-      serverEvents || webSockets || stylesheets || !numericProxy(connectProxy))) throw new TypeError('Invalid proxy grant');
+      serverEvents || webSockets || !numericProxy(connectProxy))) throw new TypeError('Invalid proxy grant');
   const resolver = 'dnssec' in options ? resolverArguments(options.dnssec) : undefined;
   if (typeof serverEvents !== 'boolean' || typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
       (!tunnel && !numeric(peer)) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
@@ -133,7 +133,7 @@ export async function withOrigin(options, run) {
   const revision = 'sha256:' + digest(await readFile(executable));
   signal?.throwIfAborted();
   const args = [origin, tunnel ? connectProxy : peer, caFile, credentials];
-  if (tunnel) args.push('proxy');
+  if (tunnel) args.push(stylesheets ? 'proxy-styles' : 'proxy');
   if (resolver) args.push(...resolver);
   const env = {PATH: ''};
   if (http3) {
@@ -144,7 +144,7 @@ export async function withOrigin(options, run) {
   if (cors) args.push('cors');
   if (transfer) args.push('transfer');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
-  else if (stylesheets) args.push('styles');
+  else if (stylesheets && !tunnel) args.push('styles');
   const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
   const streams = serverEvents && eventSources(executable, origin, peer, caFile);
   const sockets = webSockets && socketGroup(executable, origin, peer, caFile);

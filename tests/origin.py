@@ -59,7 +59,8 @@ class Peer(BaseHTTPRequestHandler):
             body = gzip.compress(SITES[self.path])
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
+            if not self.server.keep_styles:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
             return
@@ -121,13 +122,14 @@ class Origin(unittest.TestCase):
         self.names = []
         self.context.set_servername_callback(lambda sock, name, context: self.names.append(name))
 
-    def serve(self, peer):
+    def serve(self, peer, keep_styles=False):
         server = (Six if ":" in peer else HTTPServer)((peer, 0), Peer)
         self.addCleanup(server.server_close)
         server.socket = self.context.wrap_socket(server.socket, server_side=True)
         self.waiting = server.waiting = Event()
         self.closed = server.closed = Event()
         server.seen = []
+        server.keep_styles = keep_styles
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 3)
@@ -200,7 +202,7 @@ class Origin(unittest.TestCase):
         self.check_ordered("ordered")
 
     def test_connect_proxy(self):
-        self.serve("127.0.0.1")
+        self.serve("127.0.0.1", keep_styles=True)
         authority = self.authority
         destination = (self.peer, int(authority.split(":")[1]))
         attempts = []
@@ -252,6 +254,19 @@ class Origin(unittest.TestCase):
         self.names.clear()
         self.check_ordered("ordered-proxy", endpoint)
         self.assertEqual(attempts, [(authority, None, None, None)] * 7)
+
+        for mode, cookie in (("styled-tunnel", "sheet=yes"), ("anonymous-tunnel", None)):
+            attempts.clear()
+            self.seen.clear()
+            self.names.clear()
+            self.run_agent(mode, endpoint)
+            self.assertEqual(attempts, [(authority, None, None, None)] * 3)
+            self.assertEqual(self.names, ["browser.invalid"] * 3)
+            self.assertEqual([(path, sent) for path, _, sent in self.seen], [
+                ("/layout", None), ("/assets/first", cookie), ("/assets/last", cookie),
+                ("/cross", None),
+                ("/tampered", None), ("/assets/first", cookie), ("/assets/last", cookie),
+            ])
 
     def test_profile_socket(self):
         self.peer = "127.0.0.1"

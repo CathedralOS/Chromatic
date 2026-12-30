@@ -5,11 +5,13 @@ const [origin, peer, caFile, mode] = process.argv.slice(2);
 const grant = {backend: 'native', origin, peer, caFile};
 assert.match(origin, /^https:\/\/browser\.invalid:\d+$/);
 assert.ok(['127.0.0.1', '::1'].includes(peer));
-if (mode === 'tunnel' || mode === 'ordered-proxy' || mode === 'denied-proxy') {
+const styledTunnel = mode === 'styled-tunnel' || mode === 'anonymous-tunnel';
+if (styledTunnel || mode === 'tunnel' || mode === 'ordered-proxy' || mode === 'denied-proxy') {
   delete grant.peer;
   grant.connectProxy = process.argv[6];
-  grant.credentials = 'same-origin';
-  for (const change of [{peer}, {webSockets: true}, {serverEvents: true}, {stylesheets: true}, {http3Source: peer},
+  grant.credentials = mode === 'anonymous-tunnel' ? 'omit' : 'same-origin';
+  if (styledTunnel) grant.stylesheets = true;
+  for (const change of [{peer}, {webSockets: true}, {serverEvents: true}, {stylesheets: 1}, {http3Source: peer},
     {connectProxy: 'http://127.1:1'}, {connectProxy: 'http://localhost:1'}, {connectProxy: 'http://127.0.0.1/path'},
     {connectProxy: 'https://127.0.0.1'}, {connectProxy: 'http://user@127.0.0.1'}]) {
     await assert.rejects(withOrigin({...grant, ...change}, () => assert.fail()), /grant/);
@@ -208,6 +210,12 @@ await withOrigin(grant, async browser => {
     assert.ok(expected.length > 0);
     assert.deepEqual(await page.screenshot(), expected);
     assert.deepEqual(await page.screenshot(), expected);
+    if (styledTunnel) {
+      for (const path of ['/cross', '/tampered']) {
+        await assert.rejects(page.navigateURL(origin + path), /refused/);
+        assert.equal(await page.navigation(), before);
+      }
+    }
     if (mode === 'styled') for (const path of ['/cross', '/tampered', '/css-type', '/css-limit', '/sheet-away', '/many']) {
       await assert.rejects(page.navigateURL(origin + path), /refused/);
       assert.equal(await page.navigation(), before);

@@ -74,16 +74,26 @@ or approved redirect opens a new tunnel. [Ordered pages](#ordered-pages)
 share a connection pool for one command. Cookie
 and HSTS updates apply to the next hop. Credentials default to omit.
 A refusal ends that request without a direct retry. A new proxy needs
-a new `withOrigin` scope. The proxy profile supports HTML navigation
-and history. It rejects DNSSEC, HTTP/3, linked CSS, WebSockets and
-event subscriptions. No proxy authentication is attempted.
+a new `withOrigin` scope. The proxy profile supports HTML navigation,
+history and optional linked CSS. It rejects DNSSEC, HTTP/3,
+WebSockets and event subscriptions. No proxy authentication is attempted.
+
+Set `stylesheets: true` for the [same discovery checks](../targets/origin/links.omg)
+as direct HTTPS. Each document and its admitted sheets share one CONNECT
+and a five-second transport deadline. Linked GETs run in order. A foreign
+link prevents the entire group from being sent. A closed tunnel or failed
+integrity check leaves the previous rendering in place. Cookie changes
+already applied to the profile can survive a rendering failure.
 
 The [loopback test](../tests/origin.py) accepts exactly one synthetic
 authority and connects only to its local TLS peer. It checks a redirect,
 link navigation, HttpOnly cookie scope, a refused cross-origin redirect
 and a 407. Two further groups exercise ten GETs through two tunnels.
-All seven CONNECT requests omit Cookie, Authorization and Proxy-Authorization.
-Only six TLS handshakes reach the origin.
+Six further tunnels cover styled pages, a forbidden link and a bad
+digest with and without credentials. Screenshots must match the inline
+equivalent and survive both failures unchanged. All thirteen CONNECT
+requests omit Cookie, Authorization and Proxy-Authorization. Twelve
+TLS handshakes reach the origin.
 
 ## DNSSEC
 

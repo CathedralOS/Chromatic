@@ -501,7 +501,9 @@ await withOrigin({backend: 'native', origin, peer, caFile}, async browser => {
 To delegate destination lookup and routing to a trusted numeric
 [CONNECT proxy](../../docs/origin.md#explicit-connect-proxy), replace
 `peer` with the proxy grant. The example assumes a local proxy with
-permission to contact the granted HTTPS origin.
+permission to contact the granted HTTPS origin. Add `stylesheets: true`
+to load checked same-origin sheets over that document's tunnel.
+A new navigation starts a new tunnel.
 
 ```js
 const connectProxy = 'http://127.0.0.1:30660';
