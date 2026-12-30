@@ -1,0 +1,88 @@
+// Top-level pages only. Additional peers come exclusively from startup
+// arguments. No page, redirect or pipe command can extend the grant.
+use worker.omg;
+use {chromatic_navigation}/grants.omg;
+use {chromatic_navigation}/exchange.omg;
+use {network_navigation}/sites.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_url}/target.omg as url;
+use {system}/arguments/arguments.omg as args;
+
+machine configure(
+    profile: @mutable |sites|::Profile,
+    site_index: u64
+) -> bool8
+    requires site_index >= 1 && site_index <= 8
+    terminates by 8u64 - site_index
+{
+    mutable origin: [u8; 268];
+    mutable address: [u8; 64];
+    let argument_index: u64 = 4 + site_index * 2;
+    let next: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(argument_index, @mutable origin[..]);
+    let size: u64 = match next {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let peer_length: u64 = |grants|::argument(argument_index + 1, @mutable address[..]);
+    let valid: bool8 = match {
+        size == 0 || size >= 268 || peer_length == 0 || peer_length >= 64 || site_index >= 8 -> false,
+        _ -> {
+            let target: |url|::Target = |url|::prepare(@origin[..size]);
+            let route: |pinning|::Destination = |pinning|::Destination::Pinned {
+                endpoint: |grants|::endpoint(@address[..peer_length], target.port, site_index + 1)
+            };
+            |sites|::add(profile, @origin[..size], route)
+        }
+    };
+    transition {
+        next in |args|::ArgumentRead::End -> site_index > 1,
+        !valid || site_index >= 8 -> false,
+        _ -> configure(profile, site_index + 1)
+    }
+}
+
+machine pages(
+    profile: @mutable |sites|::Profile,
+    ca: @[u8],
+    request: @mutable |exchange|::Request,
+    budget: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let command: i32 = blocks? |exchange|::read(request, budget);
+    let result: i32 = match {
+        command != |exchange|::FETCH || budget == 0 -> 64,
+        _ -> {
+            let status: u8 = blocks? |sites|::get(profile, 1, ca, request.reload, @mutable request.jobs[0]);
+            |exchange|::settled(request, status)
+        }
+    };
+    transition {
+        command == 0 -> 0,
+        result != 0 || budget == 0 -> result,
+        _ -> blocks? pages(profile, ca, request, budget - 1)
+    }
+}
+
+machine run(
+    grant: @|worker|::Grant,
+    first: |pinning|::Destination
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable profile: |sites|::Profile;
+    mutable request: |exchange|::Request;
+    request.page_cache = true;
+    let size: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+    let status: i32 = match {
+        size >= 268 || ca_length >= 4096 -> 64,
+        !|sites|::add(@mutable profile, @grant.origin[..size], first) || !configure(@mutable profile, 1) -> 77,
+        |exchange|::begin(@mutable request, false) != 0 -> 74,
+        _ -> blocks? pages(@mutable profile, @grant.ca[..ca_length], @mutable request, 1024)
+    };
+    |sites|::revoke(@mutable profile);
+    status
+}

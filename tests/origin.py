@@ -87,6 +87,8 @@ class Peer(BaseHTTPRequestHandler):
             self.send_header("Location", "https://wrong.invalid:12345/denied")
         if self.path == "/loop":
             self.send_header("Location", "/loop")
+        if self.path == "/docs/index" and getattr(self.server, "cache_index", False):
+            self.send_header("Cache-Control", "max-age=600")
         if self.path == "/docs/index":
             body = gzip.compress(b'<nav><a href="form?x=1#notes">Form</a>'
                                  b'<a href="//other.invalid/">Other</a></nav>')
@@ -122,7 +124,7 @@ class Origin(unittest.TestCase):
         self.names = []
         self.context.set_servername_callback(lambda sock, name, context: self.names.append(name))
 
-    def serve(self, peer, keep_styles=False, handler=Peer):
+    def serve(self, peer, keep_styles=False, handler=Peer, cache_index=False):
         server = (Six if ":" in peer else HTTPServer)((peer, 0), handler)
         self.addCleanup(server.server_close)
         server.socket = self.context.wrap_socket(server.socket, server_side=True)
@@ -130,6 +132,7 @@ class Origin(unittest.TestCase):
         self.closed = server.closed = Event()
         server.seen = []
         server.keep_styles = keep_styles
+        server.cache_index = cache_index
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 3)
@@ -154,6 +157,37 @@ class Origin(unittest.TestCase):
             ("/docs/second", "session=ordered"), ("/start", None),
         ])
         self.assertEqual(self.names, ["browser.invalid"] * 2)
+
+    def test_granted_destinations(self):
+        self.serve("::1", cache_index=True)
+        next_origin, next_seen, next_authority = self.origin, self.seen, self.authority
+
+        class Depart(Peer):
+            def do_GET(self):
+                if self.path != "/depart":
+                    return super().do_GET()
+                self.server.seen.append((self.path, self.headers.get("Host"), self.headers.get("Cookie")))
+                self.send_response(302)
+                self.send_header("Location", next_origin + "/start")
+                self.send_header("Set-Cookie", "ignored=yes; Secure; Path=/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.serve("127.0.0.1", handler=Depart)
+        run = subprocess.run(["node", "tests/destinations.mjs", self.origin, self.peer, self.ca, next_origin],
+                             cwd=ROOT, timeout=35, capture_output=True)
+        self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen, next_seen))
+        self.assertEqual(self.seen, [(path, self.authority, None)
+                                    for path in ["/home", "/depart", "/home", "/away"]])
+        self.assertEqual(next_seen, [(path, next_authority, None) for path in [
+            "/start", "/docs/index", "/docs/form?x=1", "/docs/index", "/docs/index"]])
+        self.assertEqual(self.names, ["browser.invalid"] * 9)
+        for mode, extra in [("omit", []), ("omit", [next_origin]), ("omit", [self.origin, self.peer]),
+                            ("same-origin", [next_origin, "::1"]), ("omit", [next_origin, "localhost"])]:
+            refused = subprocess.run([ORIGIN, self.origin, self.peer, self.ca, mode, "sites", *extra],
+                                     input=b"", capture_output=True, timeout=5)
+            self.assertIn(refused.returncode, [64, 77])
+            self.assertFalse(refused.stdout)
 
     def test_pinned_cache(self):
         from page_cache import CachePeer

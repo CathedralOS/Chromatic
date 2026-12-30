@@ -44,7 +44,26 @@ function attachments(bytes) {
   return count ? bytes : undefined;
 }
 
-function decode(origin, bytes, id, styled, http3, pageCache = false) {
+function navigationGrants(origin, peers) {
+  const approved = new Set([origin]);
+  const args = ['sites'];
+  if (!Array.isArray(peers) || peers.length < 1 || peers.length > 7) throw new TypeError('Invalid navigation grants');
+  const count = peers.length;
+  for (let siteIndex = 0; siteIndex < count; siteIndex++) {
+    const entry = peers[siteIndex];
+    if (!entry || Object.keys(entry).length !== 2 || !Object.hasOwn(entry, 'origin') || !Object.hasOwn(entry, 'peer')) {
+      throw new TypeError('Invalid navigation grant');
+    }
+    const {origin: site, peer} = entry;
+    if (!text(site, 267) || !site.startsWith('https://') || URL.parse(site)?.origin !== site ||
+        approved.has(site) || !numeric(peer)) throw new TypeError('Invalid navigation grant');
+    approved.add(site);
+    args.push(site, peer);
+  }
+  return {approved, args};
+}
+
+function decode(origin, bytes, id, styled, http3, pageCache = false, sites) {
   const version = bytes[0];
   const redirects = bytes[1];
   const cacheStatus = ['network', 'fresh', 'revalidated'][bytes[2]];
@@ -53,7 +72,9 @@ function decode(origin, bytes, id, styled, http3, pageCache = false) {
   if ((http3 ? version !== 3 : ![1, 2].includes(version)) || redirects > 5 || !urlLength || urlLength > 4363 || urlLength + 6 > bytes.length ||
       (styled && bytes.length < urlLength + 14)) throw new Error('Invalid origin response');
   const requestURL = bytes.toString('latin1', 6, 6 + urlLength);
-  if (!requestURL.startsWith(origin + '/') || /[^!-~]|#/.test(requestURL)) {
+  const pathStart = requestURL.indexOf('/', 8);
+  const granted = sites ? pathStart > 8 && sites.approved.has(requestURL.slice(0, pathStart)) : requestURL.startsWith(origin + '/');
+  if (!granted || /[^!-~]|#/.test(requestURL)) {
     throw new Error('Invalid response URL');
   }
   const start = urlLength + (styled ? 10 : 6);
@@ -142,6 +163,8 @@ export async function withOrigin(options, run) {
       shared || subscription || stylesheets || cors || transfer))) {
     throw new TypeError('Invalid page cache grant');
   }
+  const sites = 'navigationOrigins' in options ? navigationGrants(origin, options.navigationOrigins) : undefined;
+  if (sites && (!pageCache || credentials !== 'omit')) throw new TypeError('Incompatible navigation grant');
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
@@ -157,7 +180,8 @@ export async function withOrigin(options, run) {
     // Only the explicitly selected native QUIC provider needs this path.
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
-  if (pageCache) args.push('page-cache');
+  if (sites) args.push(...sites.args);
+  else if (pageCache) args.push('page-cache');
   if (cors) args.push(cors.stream ? 'cors-stream' : 'cors');
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
@@ -217,7 +241,7 @@ export async function withOrigin(options, run) {
       return read(length);
     });
     if (!result) throw new Error('Origin navigation refused or failed');
-    return decode(origin, result, id, stylesheets, http3, pageCache);
+    return decode(origin, result, id, stylesheets, http3, pageCache, sites);
   }
 
   async function observe(url, reload) {

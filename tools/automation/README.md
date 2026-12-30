@@ -619,6 +619,24 @@ await withOrigin({backend: 'native', origin, peer, caFile, pageCache: true}, asy
 });
 ```
 
+### Follow links across approved origins
+
+Grant [additional destinations](../../docs/origin.md#additional-navigation-origins)
+when the trusted application spans several HTTPS sites. This grants all
+paths at each site and keeps cookies off.
+
+```js
+await withOrigin({
+  backend: 'native', origin, peer, caFile, pageCache: true,
+  navigationOrigins: [{origin: 'https://docs.example.test', peer: '::1'}],
+}, async browser => {
+  const page = await browser.openURL(origin + '/manual');
+  const {requestURL, redirects} = await page.navigation();
+  // The application can compare the final URL and hop count here.
+  await page.close();
+});
+```
+
 ### Open ordered pages
 
 With a numeric peer, explicit CONNECT proxy or numeric HTTP/3, submit up
