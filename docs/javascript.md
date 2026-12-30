@@ -18,11 +18,11 @@ the span includes its leading hash. Parser lookahead can rescan the
 same offset with a different goal.
 
 Stop on `End`, `Invalid` or `Unsupported`. The latter two use `next` as
-a diagnostic offset. Never advance past an unsupported regular expression
-or unresolved Unicode boundary as though it were punctuation.
+a diagnostic offset. Never consume an unresolved Unicode boundary
+as punctuation.
 The optional [token adapter](../targets/javascript/tokens.omg) exposes
 the same `scan` signature with Unicode 18 identifier properties. For `scan_with`,
-supply matching name and numeric lookahead providers.
+supply matching providers for names, numeric lookahead and flag boundaries.
 The name reader returns offsets relative to its suffix. The token reader
 checks range and forward progress before exposing them to the parser.
 
@@ -49,6 +49,24 @@ leaves the input to another production. The parser chooses whether a
 slash can start division and whether a closing brace continues a
 template. The scanner never infers those choices from prior tokens.
 With `a?.5:b` it recognizes only `?` and leaves `.5` for a number.
+## Regular expression literals
+
+After comments, the parser chooses whether a slash starts division
+or a [regular expression](../source/subsystems/javascript/regexp.omg).
+Under a regular expression goal the scanner ignores escaped slashes
+and slashes inside character classes. Even an escaped line break
+ends the scan with an error. `RegularExpression` retains the closing
+slash offset. The bytes between the slashes hold the pattern and the
+bytes after the second slash up to the token end hold the flags.
+
+The [flag grammar](https://tc39.es/ecma262/#prod-RegularExpressionFlags)
+uses raw identifier continuation characters. A combining mark counts
+as a flag character and is invalid. A backslash ends the flags, so a
+subsequent Unicode escape needs separate handling by the parser.
+Reject unknown or repeated flags and the combination of `u` and `v`.
+A complete token still requires a Pattern parse. For example, `/(/`
+has a closing slash and no flags but an unclosed group.
+
 ## Numeric literals
 
 The [numeric scanner](../source/subsystems/javascript/numbers.omg)

@@ -258,12 +258,13 @@ conversion, rounding, BigInt arithmetic or Test262 execution.
 ## Unicode identifier names
 
 Use the [pinned Strings checkout](encoding.md) alongside Chromatic.
-Run `python3 tools/verify.py unicode-identifiers` to compare all five
+Run `python3 tools/verify.py unicode-identifiers` to compare all six
 [registered checks](../targets/javascript/tests/names.omg) in native
 Omega and Psi. The optional package tests 11 raw inputs, nine escaped
 names, four malformed UTF-8 sequences and 12 numeric boundaries.
 Five integration assertions cover a mixed token stream and an invalid
-starting character. These checks cover token
+starting character. Eight flag boundaries distinguish raw continuation
+characters from delimiters and escapes. These checks cover token
 spans and error positions, including U+3FC3F at the end of the Unicode
 18 Small Seal range. They do not decide keyword legality or evaluate
 a script.

@@ -761,8 +761,9 @@ lexical goals. It preserves raw spellings, strictness flags and the
 distinction between invalid input and unsupported syntax. The optional
 Strings target supplies Unicode properties. The [directive state](javascript.md#directive-prologues)
 consumes parser-supplied expression spans. The [template scanner](javascript.md#template-literals)
-tracks substitution boundaries and invalid escapes. Continue with regular
-expressions, UTF-16 string values and statement parsing. Connect
+tracks substitution boundaries and invalid escapes. The [regular expression scanner](javascript.md#regular-expression-literals)
+finds delimiters and checks flags. Continue with Pattern grammar,
+UTF-16 string values and statement parsing. Connect
 directives once the parser can decide automatic semicolon insertion.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972

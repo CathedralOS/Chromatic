@@ -1,0 +1,127 @@
+use subsystems/javascript/trivia.omg;
+use subsystems/javascript/identifiers.omg as names;
+
+// Lexical boundaries and flag errors only. A complete token still
+// needs a separate Pattern parse under its Unicode mode.
+public data Status [copy] {
+    case Ready;
+    case Invalid;
+    case Unsupported;
+}
+
+public data Literal [copy] {
+    status: Status;
+    close: u64;
+    next: u64;
+}
+
+data Body [copy] {
+    closed: bool8;
+    end: u64;
+}
+
+// A slash in a character class or after a backslash is body text.
+// Line terminators are forbidden even after a backslash. The lexical
+// class grammar has no nesting, including before the v flag is known.
+machine body(
+    input: @[u8],
+    start: u64,
+    i: u64,
+    inside: bool8
+) -> Body
+    requires start < i, i <= input.length
+    ensures start < result.end, result.end <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let line: bool8 = |trivia|::line_at(input, i);
+    let result: Body = match {
+        i == input.length || line -> Body { closed: false, end: i },
+        input[i] == 92 -> {
+            let broken: bool8 = |trivia|::line_at(input, i + 1);
+            match i + 1 == input.length || broken {
+                true -> Body { closed: false, end: i + 1 },
+                false -> body(input, start, i + 2, inside)
+            }
+        },
+        !inside && input[i] == 47 -> Body { closed: true, end: i },
+        input[i] == 91 -> body(input, start, i + 1, true),
+        input[i] == 93 -> body(input, start, i + 1, false),
+        _ -> body(input, start, i + 1, inside)
+    };
+    result
+}
+
+// d g i m s u v y. The u and v modes are mutually exclusive, so
+// reuse one bit for both conflicts. The raw flags stay in the source.
+machine flag(
+    value: u8
+) -> u8
+    reaches none
+{
+    transition value {
+        100 -> 1,
+        103 -> 2,
+        105 -> 4,
+        109 -> 8,
+        115 -> 16,
+        117 -> 32,
+        118 -> 32,
+        121 -> 64,
+        _ -> 0
+    }
+}
+
+machine flags<const Check: |names|::Lookahead>(
+    input: @[u8],
+    close: u64,
+    i: u64,
+    seen: u8
+) -> Literal
+    requires close < i, i <= input.length
+    ensures result.close == close, close < result.next, result.next <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let bit: u8 = match i == input.length {
+        true -> 0,
+        false -> flag(input[i])
+    };
+    let result: Literal = match {
+        i == input.length -> Literal { status: Status::Ready, close: close, next: i },
+        (bit & seen) != 0 -> Literal { status: Status::Invalid, close: close, next: i },
+        bit != 0 -> flags::<Check>(input, close, i + 1, seen | bit),
+        _ -> {
+            let status: Status = match Check(input, i, |names|::Position::RawPart) {
+                |names|::Status::Absent -> Status::Ready,
+                |names|::Status::Unsupported -> Status::Unsupported,
+                _ -> Status::Invalid
+            };
+            Literal { status: status, close: close, next: i }
+        }
+    };
+    result
+}
+
+// The caller has already skipped comments and selected a RegExp goal.
+public machine scan<const Check: |names|::Lookahead>(
+    input: @[u8],
+    start: u64
+) -> Literal
+    requires start < input.length
+    ensures start <= result.next, result.next <= input.length
+    reaches none
+{
+    let result: Literal = match {
+        input[start] != 47 || start + 1 == input.length || input[start + 1] == 42 || input[start + 1] == 47 ->
+            Literal { status: Status::Invalid, close: start, next: start + 1 },
+        _ -> {
+            let row: Body = body(input, start, start + 1, false);
+            match !row.closed || row.end == input.length {
+                true -> Literal { status: Status::Invalid, close: start, next: row.end },
+                false -> flags::<Check>(input, row.end, row.end + 1, 0)
+            }
+        }
+    };
+    result
+}
