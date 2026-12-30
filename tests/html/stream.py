@@ -1,11 +1,11 @@
 """Exercise the Linux executable and Psi interpreter against the same bytes."""
 from itertools import product
-from pathlib import Path
 from subprocess import PIPE, run
 from tempfile import TemporaryFile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+from ..corpus import ROOT
+
 NATIVE = ["build/chromatic", "preprocess"]
 PSI = ["omega", "run", "build.omg", "--", "preprocess"]
 
