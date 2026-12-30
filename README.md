@@ -51,6 +51,29 @@ baseline can include known failures, such as the five Chromium tree cases.
 See the [first full inventory run](docs/verification-e05713d.md) for
 revision-specific results and exclusions.
 
+## Agent screenshot measurements
+
+Build Chromatic first, then run the [probe](tests/measure.py) on Linux
+x86-64. The paired run uses the pinned Chromium and Pillow. Native-only
+runs need Node and the Python standard library.
+
+```sh
+python3 tests/measure.py --backend native --repeats 1
+python3 tests/measure.py --repeats 3 >build/agent-measurements.json
+```
+
+Each trial starts a fresh Node worker and explicitly selects a backend.
+Both documents contain the same 256 two-pixel stripes. One sheet has two
+matching rules and the other has 64. Each element matches one rule. The
+probe checks every capture against independently constructed RGB bytes.
+
+The JSON separates browser setup, page open through first PNG and two
+repeat captures on the same page. Timings include transport and encoding.
+They exclude Node startup, validation and teardown. The RSS sample sums
+live worker descendants after capture, excluding Node. It double-counts
+shared pages and can miss short-lived allocations. A missing measurement
+has a null value and reason. Use dedicated hardware for comparisons.
+
 ## Tokenizer diagnostics
 
 ```sh

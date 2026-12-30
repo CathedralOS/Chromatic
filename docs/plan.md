@@ -106,7 +106,10 @@ selector spans in the document byte arena and parses each declaration list
 once. It scans every rule for every element. The [25 comparison documents](../tests/sheet_blink.py)
 match pinned Chromium at three stages, covering computed colors, block
 bounds and 12,000,000 RGB pixel positions. These are local fixtures.
-Measure selector costs before choosing an index.
+The [agent probe](../tests/measure.py) exercises two and 64 active rules
+over the same 256 elements. Its first and repeated captures include the
+driver and PNG costs. Add independent per-stage timings and peak memory
+measurements before choosing a selector index or setting budgets.
 
 The computed rows now distinguish auto sizes from fixed width and height.
 A probe of pinned Blink at device scale one returned 19/64px for 0.3px,
