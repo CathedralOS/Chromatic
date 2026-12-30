@@ -250,8 +250,38 @@ class URLBatch(unittest.TestCase):
         pairs = [(v, "mailto:x") for v in ("", "a", "/a", "//a", "?q")]
         pairs += [(v, None) for v in ("", "relative", "42:x", "a_:b")]
         self.assertEqual(native("native", pairs), [{"failure": True}] * len(pairs))
-        for v in ("file:x", "blob:https://a/b", "x://a"):
+        for v in ("file:x", "blob:https://a/b"):
             self.assertIsNone(native("native", [(v, None)])[0])
+
+    def test_non_special_authorities(self):
+        cases = [
+            ("Sc://ExAmPle:0080", None, "sc://ExAmPle:80"),
+            ("sc://%61%2f%zz", None, "sc://%61%2f%zz"),
+            ("sc://ñ", None, "sc://%C3%B1"),
+            ("sc://0X7f.1", None, "sc://0X7f.1"),
+            ("sc://Test:p@[0::1]:0021", None, "sc://Test:p@[::1]:21"),
+            ("sc://?q", None, "sc://?q"),
+            ("x", "sc://", "sc:///x"),
+            ("q", "sc://HOST", "sc://HOST/q"),
+            ("?q", "sc://HOST", "sc://HOST?q"),
+            ("//New", "sc://user@Old/q", "sc://New"),
+            ("//NEW", "sc:/path", "sc://NEW"),
+            ("///x", "sc://Old/a", "sc:///x"),
+            (r"\b", "sc://A/x", r"sc://A/\b"),
+            ("sc:x", "sc://A/x", "sc:x"),
+        ]
+        rows = native("native", [(url, base) for url, base, _ in cases])
+        for (url, base, href), row in zip(cases, rows, strict=True):
+            with self.subTest(url=url, base=base):
+                self.assertEqual((row["href"], row["origin"]), (href, "null"))
+        self.assertEqual(rows[0]["pathname"], "")
+        self.assertEqual(rows[4]["host"], "[::1]:21")
+        self.assertEqual(rows[5]["hostname"], "")
+
+    def test_invalid_non_special_authorities(self):
+        invalid = ["@", "x@", ":12", ":", "a:65536", "a b", "a|b", r"a\b", "a[", "[x]"]
+        self.assertEqual(native("native", [(f"sc://{host}/", None) for host in invalid]),
+                         [{"failure": True}] * len(invalid))
 
     def test_hostless_paths(self):
         rows = native("native", [
@@ -270,7 +300,7 @@ class URLBatch(unittest.TestCase):
     def test_relative_refusals(self):
         rows = native("native", [
             ("https://valid", "http://bad host"), ("//", "http://a"),
-            ("a://b", "http://a"), ("f+1.a-b://x", "http://a"), ("new", "file:///old"),
+            ("file://b", "http://a"), ("blob:x", "http://a"), ("new", "file:///old"),
         ])
         self.assertEqual(rows, [{"failure": True}, {"failure": True}, None, None, None])
 

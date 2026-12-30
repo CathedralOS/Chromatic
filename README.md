@@ -84,7 +84,9 @@ host escapes after finding the port and path. The [IPv6 parser](source/subsystem
 serializes the first longest run of at least two zero pieces as `::`.
 ASCII hosts include `xn--` labels. Invalid decoded UTF-8 and U+FFFD
 fail parsing. Unicode domain conversion remains open.
-Only use spans returned with `Ready`.
+For non-special schemes such as `sc:`, opaque hosts retain ASCII case
+and literal percent escapes. A host may be empty when neither credentials
+nor a port separator is present. Only use spans returned with `Ready`.
 
 The [serializer](source/subsystems/url/components.omg) accepts a
 preprocessed suffix after the authority or a hostless slash-led path.
@@ -100,8 +102,8 @@ components run without network authority.
 The [absolute URL record](source/subsystems/url/absolute.omg) indexes
 the canonical URL in an output buffer. The href may contain credentials.
 Use `origin` with that record and its matching buffer to serialize only
-the scheme, host and optional port for network URLs. For opaque paths
-such as `data:text/plain,x` the serialized origin is `null`. Never use
+the scheme, host and optional port for network URLs. For supported non-special URLs
+such as `data:text/plain,x` and `sc://Host` the serialized origin is `null`. Never use
 that string as an identity or permission. Parsing credentials grants no
 permission to transmit them. The diagnostic accepts length-prefixed
 UTF-8 inputs. A null base selects absolute parsing. An explicit empty

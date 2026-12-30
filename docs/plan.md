@@ -212,8 +212,8 @@ a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 418 valid and 239 invalid cases, with zero failures and
-330 unrun due to unsupported syntax or bases. The runner checks the
+Native and Psi match 531 valid and 281 invalid cases, with zero failures and
+175 unrun due to unsupported syntax or bases. The runner checks the
 digest of unrun indices so changes in coverage are visible. Invalid
 syntax, unsupported behavior and exhausted storage have separate outcomes.
 
@@ -270,8 +270,15 @@ non-special scheme. Backslashes remain data. Removing dots in
 that path in the href, giving `sc:/.//x`. This preserves a hostless URL
 when it is parsed again.
 
-Next implement IDNA, non-special authorities, file paths and
-blob origin lookup. Parsing alone grants no network authority.
+A non-special authority keeps the spelling of an opaque host, including
+percent escapes and ASCII case. Bracketed IPv6 still uses the address
+parser. For example, `sc://Ex%41MPLE:080` has host `Ex%41MPLE:80` and
+an empty path. Resolving `x` against it supplies a leading slash. A
+backslash remains path data and is forbidden inside the host.
+
+Of the 175 unrun cases, 136 need file URL parsing, 12 need blob
+support (including one with a file payload) and 27 involve Unicode
+domains. Parsing alone grants no network authority.
 
 ### Internationalized domain names
 
