@@ -73,6 +73,7 @@ def checks():
         ("query", "query", "build/tests/query/query_tests"),
         ("lexical", "lexical", "build/tests/lexical/lexical_tests"),
         ("syntax", "syntax", "build/tests/syntax/syntax_tests"),
+        ("parser", "parser", "build/tests/parser/parser_tests"),
         ("edit", "edit", "build/tests/edit/edit_tests"),
         ("raster", "raster", "build/tests/raster/raster_tests"),
     ):

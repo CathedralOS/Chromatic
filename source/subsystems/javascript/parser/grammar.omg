@@ -1,0 +1,151 @@
+use subsystems/javascript/tokens.omg as lex;
+use subsystems/javascript/words.omg;
+
+public data Phase [copy] {
+    case Statement;
+    case Binding;
+    case Bound;
+    case Initializer;
+    case Reference;
+    case Arguments;
+    case Property;
+    case End;
+    case StringStatement(start: u64);
+}
+
+public data Action [copy] {
+    case Advance(phase: Phase);
+    case Invalid;
+    case Unsupported;
+}
+
+machine context(
+    strict: bool8
+) -> |words|::Context
+    reaches none
+{
+    |words|::Context {
+        strict: strict,
+        module_code: false,
+        yield_parameter: false,
+        await_parameter: false
+    }
+}
+
+machine binding(
+    kind: |lex|::Kind,
+    raw: @[u8],
+    strict: bool8
+) -> Action
+    reaches none
+{
+    let action: Action = match kind {
+        |lex|::Kind::Identifier { escaped } -> {
+            let word: |words|::Class = |words|::classify(raw, escaped);
+            match |words|::binding_identifier(word, context(strict)) {
+                true -> Action::Advance { phase: Phase::Bound },
+                false -> Action::Invalid
+            }
+        },
+        |lex|::Kind::Punctuation ->
+            match raw == "[" || raw == "{" {
+                true -> Action::Unsupported,
+                false -> Action::Invalid
+            },
+        _ -> Action::Invalid
+    };
+    action
+}
+
+machine primary(
+    kind: |lex|::Kind,
+    raw: @[u8],
+    start: u64,
+    statement: bool8,
+    strict: bool8
+) -> Action
+    reaches none
+{
+    let complete: Action = Action::Advance { phase: Phase::End };
+    let action: Action = match kind {
+        |lex|::Kind::Identifier { escaped } -> {
+            let word: |words|::Class = |words|::classify(raw, escaped);
+            let reference: bool8 = |words|::identifier_reference(word, context(strict));
+            match {
+                statement && raw == "var" -> Action::Advance { phase: Phase::Binding },
+                raw == "true" || raw == "false" || raw == "null" -> complete,
+                reference -> Action::Advance { phase: Phase::Reference },
+                _ -> Action::Unsupported
+            }
+        },
+        |lex|::Kind::Numeric { form as _, bigint as _ } -> complete,
+        |lex|::Kind::Quoted { escaped as _, legacy as _ } ->
+            match statement {
+                true -> Action::Advance { phase: Phase::StringStatement { start: start } },
+                false -> complete
+            },
+        _ -> Action::Unsupported
+    };
+    action
+}
+
+// A completed argument resumes the same suffix grammar as a call
+// result. Until other delimiters are supported, a count of open calls
+// suffices. No argument list or syntax tree is allocated here.
+public machine step(
+    phase: Phase,
+    token: |lex|::Token,
+    raw: @[u8],
+    strict: bool8,
+    depth: u64
+) -> Action
+    reaches none
+{
+    let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";";
+    let complete: bool8 = (phase in Phase::Reference) || (phase in Phase::End) || (phase in Phase::StringStatement);
+    let action: Action = match {
+        phase in Phase::Binding -> binding(token.kind, raw, strict),
+        phase in Phase::Property ->
+            match {
+                token.kind in |lex|::Kind::Identifier -> Action::Advance { phase: Phase::Reference },
+                token.kind in |lex|::Kind::Private -> Action::Unsupported,
+                _ -> Action::Invalid
+            },
+        depth > 0 && terminator -> Action::Invalid,
+        phase in Phase::Arguments ->
+            match {
+                raw == ")" -> Action::Advance { phase: Phase::End },
+                raw == "," -> Action::Invalid,
+                _ -> primary(token.kind, raw, token.start, false, strict)
+            },
+        (phase in Phase::Initializer) && terminator -> Action::Invalid,
+        terminator -> Action::Advance { phase: Phase::Statement },
+        (phase in Phase::Bound) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
+        complete && raw == "." -> Action::Advance { phase: Phase::Property },
+        complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
+        complete && depth > 0 && raw == "," -> Action::Advance { phase: Phase::Arguments },
+        complete && depth > 0 && raw == ")" -> Action::Advance { phase: Phase::End },
+        (phase in Phase::Statement) || (phase in Phase::Initializer) -> primary(token.kind, raw, token.start, phase in Phase::Statement, strict),
+        _ -> Action::Unsupported
+    };
+    action
+}
+
+// These tokens cannot continue a literal, call or completed binding.
+// Defer operators, calls, computed members and tagged templates.
+// A bare reference can still be a contextual declaration introducer.
+public machine separates(
+    phase: Phase,
+    token: |lex|::Token,
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    transition {
+        !token.line -> false,
+        !((phase in Phase::StringStatement) || (phase in Phase::End) || (phase in Phase::Bound)) -> false,
+        (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) -> true,
+        token.kind in |lex|::Kind::Identifier -> raw != "in" && raw != "instanceof",
+        _ -> false
+    }
+}
