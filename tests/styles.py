@@ -134,6 +134,38 @@ class SelectorQueries(unittest.TestCase):
                 self.assertEqual(query(source, selector), [])
                 self.assertEqual(query(source, f'{selector}, b, ::before, p'), [4, 5])
 
+    def test_child_positions(self):
+        html = '<!doctype html><main>' + 'text<!--gap-->'.join(
+            f'<{t}></{t}>' for t in ('i', 'b', 'i', 'i', 'b', 'i', 'i')) + '</main>'
+        for formula, positions in [
+            ('2n - 1', [1, 3, 5, 7]), ('even', [2, 4, 6]), (' ODD ', [1, 3, 5, 7]),
+            ('+N', list(range(1, 8))), ('-n+3', [1, 2, 3]), ('-2n + 6', [2, 4, 6]),
+            ('3n-5', [1, 4, 7]), ('0n+3', [3]), ('-0n + 4', [4]), ('0002N', [2, 4, 6]),
+            ('+003', [3]), ('-5', []), ('0', []), ('-n-2', []), ('-n', []),
+            ('2147483647n-2147483646', [1]), ('-2147483647n + 5', [5]),
+            ('2n/**/+/**/3', [3, 5, 7]), ('n- 2', list(range(1, 8))),
+        ]:
+            with self.subTest(formula=formula):
+                self.assertEqual(query(html, f'main > :nth-child({formula})'),
+                                 [3 + pos for pos in positions])
+                self.assertEqual(query(html, f'main > :nth-last-child({formula})'),
+                                 [11 - pos for pos in reversed(positions)])
+        self.assertEqual(query(html, ':root:nth-child(1):nth-last-child(1)'), [0])
+        self.assertEqual(query(html, 'i:nth-child(3):nth-last-child(5) + i'), [7])
+        self.assertEqual(query(html, 'main > :nth-child(2n):first-of-type'), [5])
+        self.assertEqual(query('<main>' + '<b></b>' * 4097, 'b:nth-last-child(4097)'), [4])
+
+    def test_invalid_child_positions(self):
+        for formula in ('', '2 n', '+ 1', '- n', '2/**/n', '++n', 'n + +1', 'n 1',
+                        'n--2', 'n-', 'n+1.0', 'n+1 2', 'even+1', 'oddly', 'n, 2',
+                        '2n + (1)', '2n of i', '2147483648', 'n+2147483648',
+                        '999999999999999999999999999999999999999n'):
+            with self.subTest(formula=formula):
+                selector = f'*, b:nth-child({formula})'
+                result = run([ROOT / "build/chromatic", "query", selector], input=b'<b>',
+                             cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_typed_siblings(self):
         html = ('<!doctype html><main><I></i>gap<!--c--><b></b><i class=x></i>'
                 '<em><i></i></em><x-É></x-É><x-é></x-é></main>')

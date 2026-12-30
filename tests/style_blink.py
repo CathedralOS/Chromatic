@@ -112,6 +112,19 @@ class DocumentQueries(unittest.TestCase):
         self.compare([{"html": "<!doctype html><main><p>text</p><b></b></main>",
                        "selectors": queries}])
 
+    def test_child_positions(self):
+        html = ('<!doctype html><main><i>t</i><!--gap--><b></b><i></i>'
+                '<table><b></b><i></i><tr><td><i></i><i></i></td></tr></table>'
+                '<template><u></u></template><i></i></main>')
+        formulas = ['odd', 'EVEN', 'n', '+N', '-n', '0', '+2', '-1', '0n+3',
+                    'n- 2', '2n/**/+/**/3', '3n-5', '-2n + 7', '-n+3', '4N-1']
+        formulas += [f'{a}n{b:+d}' for a in range(-3, 4) for b in range(-4, 7)]
+        selectors = [f':{fn}({f})' for fn in ('nth-child', 'nth-last-child') for f in formulas]
+        selectors.extend(['main > :nth-child(2n):first-of-type', 'i:nth-child(odd) ~ i',
+                          'table:nth-last-child(-n+4) td', 'i:nth-child(n+3):nth-last-child(n+2)',
+                          ':root:nth-child(1)', ':only-of-type, :nth-last-child(2)'])
+        self.compare([{"html": html, "selectors": selectors}])
+
     def test_typed_siblings(self):
         names = ('i', 'b', 'x-a')
         groups = []

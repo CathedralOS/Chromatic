@@ -1,0 +1,149 @@
+use subsystems/css/matching/tokens.omg as lex;
+use subsystems/infra/ascii.omg;
+
+// CSS Syntax 3, An+B microsyntax. Consume exactly one parenthesized
+// formula. A zero cursor signals unsupported syntax even on a miss.
+// Keep magnitude separate from sign to avoid negating a signed minimum.
+data Number [copy] {
+    stop: u64;
+    value: u64;
+}
+
+machine digits(
+    input: @[u8],
+    i: u64,
+    value: u64
+) -> Number
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        value > 2147483647 -> Number { stop: 0, value: 0 },
+        i == input.length || input[i] < 48 || input[i] > 57 -> Number { stop: i, value: value },
+        _ -> digits(input, i + 1, value * 10 + ((input[i] - 48) as u64))
+    }
+}
+
+// Solve for a nonnegative multiplier without iterating over positions.
+machine includes(
+    index: u64,
+    stride: u64,
+    decreasing: bool8,
+    offset: u64,
+    negative: bool8
+) -> bool8
+    reaches none
+{
+    transition {
+        index == 0 -> false,
+        stride == 0 -> !negative && index == offset,
+        decreasing -> !negative && index <= offset && (offset - index) % stride == 0,
+        negative -> index % stride == (stride - offset % stride) % stride,
+        _ -> index >= offset && (index - offset) % stride == 0
+    }
+}
+
+machine close(
+    input: @[u8],
+    cursor: u64,
+    matched: bool8
+) -> |lex|::Test
+    requires cursor <= input.length
+    reaches none
+{
+    let end: u64 = |lex|::trivia(input, cursor);
+    transition {
+        end < cursor || end >= input.length || input[end] != 41 -> |lex|::Test { next: 0, matched: false },
+        _ -> |lex|::Test { next: end + 1, matched: matched }
+    }
+}
+
+// Between n and the offset allow trivia around a mandatory sign.
+// A second sign or missing integer invalidates the entire selector.
+machine tail(
+    input: @[u8],
+    cursor: u64,
+    index: u64,
+    stride: u64,
+    decreasing: bool8
+) -> |lex|::Test
+    requires cursor <= input.length
+    reaches none
+{
+    let sign: u64 = |lex|::trivia(input, cursor);
+    let invalid: |lex|::Test = |lex|::Test { next: 0, matched: false };
+    let result: |lex|::Test = match {
+        sign < cursor || sign >= input.length -> invalid,
+        input[sign] == 41 -> close(input, sign, includes(index, stride, decreasing, 0, false)),
+        input[sign] != 43 && input[sign] != 45 -> invalid,
+        _ -> {
+            let start: u64 = |lex|::trivia(input, sign + 1);
+            match {
+                start <= sign || start >= input.length -> invalid,
+                _ -> {
+                    let number: Number = digits(input, start, 0);
+                    match {
+                        number.stop <= start || number.stop > input.length -> invalid,
+                        _ -> close(input, number.stop, includes(index, stride, decreasing, number.value, input[sign] == 45))
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine coefficient(
+    input: @[u8],
+    i: u64,
+    index: u64
+) -> |lex|::Test
+    requires i < input.length
+    reaches none
+{
+    let negative: bool8 = input[i] == 45;
+    let start: u64 = match negative || input[i] == 43 {
+        true -> i + 1,
+        false -> i
+    };
+    let number: Number = digits(input, start, 0);
+    let end: u64 = number.stop;
+    let result: |lex|::Test = match {
+        end < start || end >= input.length -> |lex|::Test { next: 0, matched: false },
+        |ascii|::lower(input[end]) == 110 -> {
+            let stride: u64 = match end == start {
+                true -> 1,
+                false -> number.value
+            };
+            tail(input, end + 1, index, stride, negative)
+        },
+        end == start -> |lex|::Test { next: 0, matched: false },
+        _ -> close(input, end, includes(index, 0, false, number.value, negative))
+    };
+    result
+}
+
+public machine evaluate(
+    input: @[u8],
+    open: u64,
+    index: u64
+) -> |lex|::Test
+    reaches none
+{
+    let invalid: |lex|::Test = |lex|::Test { next: 0, matched: false };
+    let result: |lex|::Test = match {
+        open >= input.length || input[open] != 40 -> invalid,
+        _ -> {
+            let start: u64 = |lex|::trivia(input, open + 1);
+            match {
+                start <= open || start >= input.length -> invalid,
+                input.length - start >= 3 && |ascii|::matches_lower(@input[start..start + 3], "odd", 0) -> close(input, start + 3, index % 2 == 1),
+                input.length - start >= 4 && |ascii|::matches_lower(@input[start..start + 4], "even", 0) ->
+                    close(input, start + 4, index != 0 && index % 2 == 0),
+                _ -> coefficient(input, start, index)
+            }
+        }
+    };
+    result
+}

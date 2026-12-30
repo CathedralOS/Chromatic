@@ -2,9 +2,12 @@ use subsystems/dom/tree.omg;
 use subsystems/dom/traversal.omg;
 
 // A temporary row per DOM slot. Slot zero is the list sentinel.
-// Only queries with typed sibling tests allocate these rows.
+// Every attached element contributes to its parent's child count in
+// tree order. Only typed queries need the sorted runs.
 public data Row [copy] {
     next: u64;
+    child: u64;
+    children: u64;
     seen: bool8;
     first: bool8;
     last: bool8;
@@ -214,6 +217,7 @@ machine gather(
     let id: u64 = pos.index;
     let result: Result = match {
         pos.failed -> Result::Invalid,
+        id == 0 && runs.length == 0 -> Result::Ready,
         id == 0 -> finish(nodes, bytes, rows, runs, 0, 0),
         remaining == 0 || id >= nodes.length || id >= rows.length || rows[id].seen -> Result::Invalid,
         _ -> {
@@ -224,8 +228,19 @@ machine gather(
                 !(node.kind in |tree|::Kind::Element) -> gather(nodes, bytes, rows, runs, next, remaining - 1),
                 !(node.space in |tree|::Space::Html) -> Result::Unsupported,
                 node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Result::Invalid,
-                !insert(nodes, bytes, rows, runs, 0, id) -> Result::Invalid,
-                _ -> gather(nodes, bytes, rows, runs, next, remaining - 1)
+                node.parent >= rows.length || node.parent == id -> Result::Invalid,
+                runs.length != 0 && !insert(nodes, bytes, rows, runs, 0, id) -> Result::Invalid,
+                _ -> {
+                    let count: u64 = rows[node.parent].children;
+                    match count >= rows.length {
+                        true -> Result::Invalid,
+                        false -> {
+                            rows[node.parent].children = count + 1;
+                            rows[id].child = count + 1;
+                            gather(nodes, bytes, rows, runs, next, remaining - 1)
+                        }
+                    }
+                }
             }
         }
     };
@@ -235,6 +250,7 @@ machine gather(
 // The query owns a fresh zeroed row for every DOM slot.
 public machine build(
     store: @|tree|::Store,
+    typed: bool8,
     rows: @mutable [Row]
 ) -> Result
     reaches none
@@ -243,6 +259,7 @@ public machine build(
     mutable runs: [u64; 64];
     let result: Result = match {
         nodes.length == 0 || nodes.length != rows.length -> Result::Invalid,
+        !typed -> gather(nodes, |tree|::bytes(store), rows, @mutable runs[..0], |traversal|::document(nodes), nodes.length - 1),
         _ -> gather(nodes, |tree|::bytes(store), rows, @mutable runs[..], |traversal|::document(nodes), nodes.length - 1)
     };
     result
