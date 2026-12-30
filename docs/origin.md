@@ -91,7 +91,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/59f692785c670a5c931a9cd4ae9f850401aae734/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/b2b541778ee590dbaf29e129656d0e004c072395/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. Only a secure answer containing the original granted peer
@@ -159,9 +159,15 @@ across these trust configurations. Only use trusted provider directories
 in `LD_LIBRARY_PATH`, which the automation adapter forwards to the QUIC
 process. It does not forward that variable to the offline renderer.
 
-Each HTTP/3 page hop uses a new connection. Up to eight stylesheets share
-another connection. Both use a five-second limit per exchange. This
-profile accepts identity, gzip, deflate and Brotli responses. Both encoded
+With a numeric grant, each navigation or redirect opens a fresh connection.
+The page uses stream 0. With `stylesheets: true`, the worker discovers
+and checks up to eight links, then sends the whole group on streams 4
+through 32 on that same connection. The page, discovery and CSS share
+one five-second deadline. A closed connection ends the operation without
+retrying. [Validated QUIC](#validated-quic) instead opens a new connection
+for the group after rechecking DNS.
+
+HTTP/3 accepts identity, gzip, deflate and Brotli responses. Both encoded
 and decoded size are capped at 64 KiB. A malformed or oversized coded
 response cannot update the browser's credential or HSTS state. The
 [shared exchange](../targets/navigation/exchange.omg) checks redirects,
@@ -195,8 +201,9 @@ policy as the document. Each sheet must return 200, UTF-8 and exactly
 `text/css` or `text/css; charset=utf-8` within the same byte limits as
 HTML. Redirects for CSS fail. With a numeric HTTPS grant, the page and
 its sheets share one pool and one five-second deadline, including link
-discovery. The peer can close a connection and force a new one. Each
-redirect starts a fresh pool. DNSSEC still validates each group before
+discovery. On TCP the peer can close a connection and force a new one.
+On QUIC the group requires the original connection. Each redirect starts
+a fresh pool. DNSSEC still validates each group before
 contact and starts a separate five-second budget for styles. The
 navigation watchdog extends to 40 seconds. If integrity metadata is present, the
 strongest supported digest must match the decoded sheet. Without a pin
