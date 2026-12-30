@@ -211,8 +211,8 @@ and decoded size are capped at 64 KiB. A malformed or oversized coded
 response cannot update the browser's credential or HSTS state. The
 [shared exchange](../targets/navigation/exchange.omg) checks redirects,
 MIME, styles and output framing for both transports. Separate
-[binary transfer grants](#single-use-binary-transfers) require identity
-coding for HTTP/3.
+[binary transfer grants](#single-use-binary-transfers) can opt into
+HTTP/3 content negotiation for GET.
 
 Follow the [provider setup](hosted.md#http3-loopback-fixtures) and run
 `python3 tools/verify.py quic`. The [test](../tests/origin_quic.mjs)
@@ -472,8 +472,12 @@ profile. Additional CORS, DNSSEC, CONNECT, WSS and event grants are
 excluded. The offline renderer has no transfer commands.
 
 Choose the method and canonical HTTPS URL including its exact path and
-query before starting the session. A GET takes no body settings. For a
-POST or PUT, independently approve the content and pass its exact positive
+query before starting the session. A GET takes no body settings.
+To enable decoded spans on HTTP/3, add `decode: true` to the GET grant.
+Omit this field for all other methods and for HTTPS over TCP, which
+already negotiates response coding.
+
+For a POST or PUT, independently approve the content and pass its exact positive
 length up to 16 MiB and a trusted `provide(offset, capacity)` function.
 It may return a promise and must supply a nonempty Uint8Array up to the
 requested size. The worker requests sequential windows of at most
@@ -505,14 +509,21 @@ acknowledgment or upload reply is bounded to 5 seconds. The launcher's
 | Transfer profile | Response limits | Additional deadline |
 | --- | --- | --- |
 | Numeric HTTPS over TCP | 16 MiB encoded and 16 MiB decoded | 15 seconds for the head and 5 seconds for idle reads |
-| Numeric HTTP/3 | 16 MiB, identity only | 25 seconds from request submission, including upload |
+| Numeric HTTP/3 | 16 MiB encoded and 16 MiB decoded | 25 seconds from request submission, including upload |
 
 An HTTP/3 transfer uses a fresh connection to the exact origin port. It
-requests identity coding and rejects any Content-Encoding before invoking
-the response callback. No alternate endpoint or TCP fallback is attempted.
+requests identity coding by default and rejects any Content-Encoding
+before invoking the response callback. A decoded GET accepts an
+unencoded response, gzip, zlib-wrapped deflate or Brotli. The same
+deadline applies while decoding. Truncated streams, invalid checksums,
+stacked encodings and trailing bytes fail the transfer. Treat spans as
+provisional until the iterator finishes successfully. No alternate
+endpoint or TCP fallback is attempted.
 
 For `transfer` startup, append `transfer` after the credentials mode
-or after the HTTP/3 source address. The [shared worker code](../targets/navigation/transfer.omg)
+or after the HTTP/3 source address. Use `decoded-get` after the source
+address for a negotiated HTTP/3 read. This option requires GET and a
+zero upload length. The [shared worker code](../targets/navigation/transfer.omg)
 reads one length-prefixed URL, a method byte
 (1 GET, 2 POST, 3 PUT) and a four-byte upload length before CHO1.
 Command word 65,532 starts the operation. The [adapter](../tools/automation/transfer.mjs)
@@ -530,7 +541,10 @@ until the consumer sees the first span, compare both uploaded bodies
 byte for byte and exercise cancellation, grant mismatch and refusal of
 replay after 307 and 421. The [HTTP/3 cases](../tests/quic.py) repeat
 the checks through a [loopback nginx QUIC peer](../tests/origin_quic_transfer.conf)
-with its own method count and authenticated upstream.
+with its own method count and authenticated upstream. For a zlib
+response the peer waits for the first decoded span before releasing
+the rest of the stream. The tests also check cancellation, cookie
+updates and refusal of malformed endings.
 
 ## Server-sent events
 

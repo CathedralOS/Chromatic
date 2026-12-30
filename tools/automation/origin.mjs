@@ -128,7 +128,7 @@ export async function withOrigin(options, run) {
   if (cors && (tunnel || (http3 && isIP(cors.peer) !== isIP(http3Source)) || resolver || shared || subscription || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible CORS grant');
   }
-  const transfer = 'transfer' in options ? authorizeTransfer(origin, options.transfer) : undefined;
+  const transfer = 'transfer' in options ? authorizeTransfer(origin, options.transfer, http3) : undefined;
   if (transfer && (cors || tunnel || resolver || shared || subscription || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible transfer grant');
   }
@@ -148,7 +148,7 @@ export async function withOrigin(options, run) {
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
   if (cors) args.push('cors');
-  if (transfer) args.push('transfer');
+  if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
   else if (stylesheets && !tunnel) args.push('styles');

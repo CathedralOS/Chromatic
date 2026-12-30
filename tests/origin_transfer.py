@@ -9,6 +9,7 @@ import ssl
 import subprocess
 import tempfile
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = ROOT / "build/targets/origin/chromatic_origin"
@@ -43,8 +44,17 @@ class Peer(BaseHTTPRequestHandler):
         self.send_response(status)
         if mode == "move":
             self.send_header("Location", "/replay")
-        if mode == "compressed":
+        if mode == "decode-live":
+            body = zlib.compress(body, 0)
+            self.send_header("Content-Encoding", "deflate")
+        if mode in ("compressed", "decode-gzip", "decode-cancel", "decode-truncated", "decode-trailing", "decode-checksum"):
             body = gzip.compress(body)
+            if mode == "decode-truncated":
+                body = body[:-1]
+            if mode == "decode-checksum":
+                body = body[:-8] + bytes([body[-8] ^ 1]) + body[-7:]
+            if mode == "decode-trailing":
+                body += b"X"
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "text/html" if page else "application/octet-stream")
         if mode == "duplicate":
@@ -56,7 +66,7 @@ class Peer(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body[:8192])
-        if mode == "live" and not self.server.release.wait(5):
+        if mode in ("live", "decode-live") and not self.server.release.wait(5):
             return
         if mode != "truncated":
             self.wfile.write(body[8192:])
@@ -94,17 +104,18 @@ class Transfer(unittest.TestCase):
     def check(self, mode, method="GET", *, cookie=None):
         self.server.requests.clear()
         self.server.uploads.clear()
+        self.server.release.clear()
         command = ["node", "tests/origin_transfer.mjs", self.origin, self.ca, method, mode, *self.source]
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT) as child:
             try:
                 first = None
-                if mode == "live":
+                if mode in ("live", "decode-live"):
                     self.assertTrue(select.select([child.stdout], [], [], 8)[0])
                     first = child.stdout.readline()
                     self.server.release.set()
                 stdout, stderr = child.communicate(timeout=18)
                 self.assertEqual((child.returncode, stdout), (0, b""), (stderr[-1600:], self.server.requests))
-                if mode == "live":
+                if mode in ("live", "decode-live"):
                     self.assertEqual(first, b"ready\n")
             finally:
                 if child.poll() is None:
@@ -117,6 +128,9 @@ class Transfer(unittest.TestCase):
         self.assertEqual(len(requests), 3 if cookie is not None else 2)
         self.assertEqual(requests[1][:2], (method, "/" + mode + "?exact"))
         self.assertEqual(requests[1][2]["Cookie"], None if mode == "omit" else "id=source")
+        if self.source:
+            coding = "gzip, deflate, br" if mode.startswith("decode-") else "identity"
+            self.assertEqual(requests[1][2].get_all("Accept-Encoding"), [coding])
         if method != "GET":
             self.assertEqual(requests[1][2]["Origin"], self.origin)
             self.assertEqual(requests[1][2]["Content-Type"], "application/octet-stream")

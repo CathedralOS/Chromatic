@@ -128,8 +128,25 @@ class QuicTransfers(origin_transfer.Transfer):
 
     def test_delivery(self):
         self.check("live", cookie="updated")
-        # This profile requires identity coding, even from a verified peer.
+        # Without an explicit coding grant the profile still requires identity.
         self.check("compressed")
+
+    def test_decoded_download(self):
+        self.check("decode-live", cookie="updated")
+        self.check("decode-gzip", cookie="updated")
+        self.check("decode-cancel", cookie="source")
+        for mode in ("decode-truncated", "decode-trailing", "decode-checksum"):
+            with self.subTest(mode=mode):
+                self.check(mode)
+
+    def test_decoding_refuses_upload_at_startup(self):
+        command = [*self.worker()[:-1], "decoded-get"]
+        address = (self.origin + "/write").encode()
+        for method in (2, 3):
+            data = len(address).to_bytes(4) + address + bytes([method]) + (1).to_bytes(4)
+            run = subprocess.run(command, input=data, capture_output=True, timeout=5)
+            self.assertEqual((run.returncode, run.stdout), (64, b""))
+        self.assertEqual((self.ca.parent / "seen.log").read_text(), "")
 
     def test_no_replay(self):
         super().test_no_replay()
