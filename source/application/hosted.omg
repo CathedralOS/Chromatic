@@ -1,3 +1,5 @@
+use source/application/frame.omg;
+use source/application/trace.omg;
 use source/subsystems/url/origin.omg as principal;
 use source/application/main.omg as renderer;
 use source/subsystems/url/absolute.omg;
@@ -32,11 +34,20 @@ machine main()
     let u: u64 = argument(2, @mutable url[..]);
     let c: u64 = argument(3, @mutable ca[..]);
     let e: u64 = argument(4, @mutable expected[..]);
-    let tail: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(5, @mutable expected[64..]);
+    mutable mode: [u8; 9];
+    let selection: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(5, @mutable mode[..]);
+    let document: bool8 = match selection {
+        |args|::ArgumentRead::Ok { length } -> length == 8 && @mode[..8] == "document",
+        _ -> false
+    };
+    let valid: bool8 = match document {
+        true -> |args|::ProcessArgumentReader::read_argument(6, @mutable mode[..]) in |args|::ArgumentRead::End,
+        false -> selection in |args|::ArgumentRead::End
+    };
     mutable empty: [u8; 8192];
-    let status: i32 = match g > 0 && g <= 512 && u > 0 && u <= 4096 && c > 0 && c < 4096 && e == 64 && (tail in |args|::ArgumentRead::End) {
+    let status: i32 = match g > 0 && g <= 512 && u > 0 && u <= 4096 && c > 0 && c < 4096 && e == 64 && valid {
         false -> 64,
-        true -> blocks? navigate(@grant[..g], @url[..u], empty, 0, @ca[..c], @expected[..64], 5)
+        true -> blocks? navigate(@grant[..g], @url[..u], empty, 0, @ca[..c], @expected[..64], document, 5)
     };
     |proc|::ProcessExit::exit_process(status)
 }
@@ -48,8 +59,10 @@ machine navigate(
     length: u64,
     ca: @[u8],
     expected: @[u8],
+    document: bool8,
     remaining: u64
 ) -> i32
+    requires remaining <= 5
     blocks?
     terminates by remaining
 {
@@ -83,23 +96,27 @@ machine navigate(
         response.outcome == |fetch|::REFUSED -> 77,
         response.outcome != |fetch|::OK -> 69,
         moved && remaining > 0 && size > 0 && size <= 2048 && row.end <= 8192 ->
-            blocks? navigate(grant, @response.location.bytes[..size], href, row.end, ca, expected, remaining - 1),
-        moved || status != 200 || response.length > 262144 -> 65,
-        _ -> checked(@mutable body[..response.length], @response.content_type, expected)
+            blocks? navigate(grant, @response.location.bytes[..size], href, row.end, ca, expected, document, remaining - 1),
+        moved || status != 200 || response.length > 262144 || row.query_end > href.length -> 65,
+        _ -> checked(@mutable body[..response.length], @response.content_type, expected, document, @href[..row.query_end], 5 - remaining)
     }
 }
 
 machine checked(
     body: @mutable [u8],
     content: @|fetch|::Header,
-    expected: @[u8]
+    expected: @[u8],
+    document: bool8,
+    request: @[u8],
+    redirects: u64
 ) -> i32 {
     let hash: |digest|::Digest = |digest|::sha256(@body[..]);
     let valid: bool8 = content.length == 9 && |slice|::bytes_equal(@content.bytes[..9], "text/html") && hash.length == 32 && matches(@hash.bytes, expected, 0)
         && |obs|::valid_utf8(@body[..]);
-    transition valid {
-        true -> |renderer|::render_png(body),
-        false -> 65
+    transition {
+        !valid -> 65,
+        !document -> |renderer|::render_png(body),
+        _ -> emit(request, body, redirects)
     }
 }
 
@@ -125,4 +142,23 @@ machine matches(
         expected[2 * i] != hex[hi] || expected[2 * i + 1] != hex[lo] -> false,
         _ -> matches(hash, expected, i + 1)
     }
+}
+
+// CHD1 carries one final canonical request URL without a fragment and
+// the exact verified bytes, before HTML newline normalization. Consumers
+// must check the process exit and the entire frame before opening a page.
+machine emit(
+    request: @[u8],
+    body: @[u8],
+    redirects: u64
+) -> i32 {
+    let code: i32 = match {
+        redirects > 5 || request.length == 0 || request.length > 8192 || body.length > 262144 -> 70,
+        |trace|::write("CHD1") != 0 -> 74,
+        |frame|::header(redirects as u8, request.length) != 0 || |trace|::write(request) != 0 -> 74,
+        |frame|::header(0, body.length) != 0 -> 74,
+        body.length == 0 -> 0,
+        _ -> |trace|::write(body)
+    };
+    code
 }
