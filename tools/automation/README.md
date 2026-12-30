@@ -32,8 +32,7 @@ run in order with a ten-second deadline per operation. Unexpected exits
 fail subsequent captures. The driver never restarts a document.
 
 Use the [native block subset](../../README.md#native-block-geometry).
-Unsupported layout fails at capture. Native clicks, typing and key presses
-currently reject. Closing a document releases the process.
+Unsupported layout fails at capture. Closing a document releases the process.
 Ending the callback cancels remaining sessions and waits for process exit.
 This transport has no sandbox for untrusted HTML.
 
@@ -43,7 +42,9 @@ This transport has no sandbox for untrusted HTML.
 await withBrowser({backend: 'native'}, async ({open}) => {
   const page = await open('<input aria-label="Task"><input type=checkbox checked>');
   const snapshot = await page.snapshot();
-  console.log(snapshot.projection, snapshot.nodes);
+  const box = snapshot.nodes.find(node => node.role === 'checkbox');
+  await page.press(box.handle, 'Space');
+  console.log(snapshot.projection, (await page.snapshot()).nodes);
   await page.close();
 });
 ```
@@ -60,6 +61,13 @@ include `main`, `div` and `form`. Styles, other naming rules, hidden or
 inert controls and unsupported elements reject the whole snapshot.
 Control snapshots and block screenshots have separate input restrictions.
 An unsupported command result leaves the session available.
+
+`click(handle)` and `press(handle, 'Space')` activate an enabled checkbox.
+Only unstyled inputs in one line directly inside the body qualify. The full
+line must fit within 784 CSS pixels. All controls must have known positions.
+Activation updates focus and live checked state in Omega. There is no event
+listener dispatch, free pointer movement, scrolling or native text editing.
+Use the next snapshot to verify state changes.
 
 ## Chromium interactions
 
@@ -137,15 +145,17 @@ from the repository root. All multi-byte integers use big-endian byte order.
 4. Send ASCII `S` for a control snapshot. The same header applies. A
    successful payload contains zero or more records with a four-byte
    DOM index, a flags byte, four-byte name and value lengths, then the
-   two UTF-8 strings. The low four bits indicate checkbox, checked,
-   disabled and read-only, respectively. Each index belongs to this
+   two UTF-8 strings. The low five bits indicate checkbox, checked,
+   disabled, read-only and focused, respectively. Each index belongs to this
    process only. The public API replaces it with an opaque handle.
 5. After a successful snapshot send `B` and a four-byte control ID to
    query its bounds. The payload contains four unsigned four-byte
    integers for x, y, width and height in CSS pixels. The entire line
    must fit at default size, with all inputs directly inside the body.
    Unsupported geometry or a missing control returns status 65.
-6. Send ASCII `Q` or close stdin to release the document. No response follows.
+6. Send `C` for checkbox click or `K` for Space with a four-byte control
+   ID. Success returns the empty ready frame. Status 65 rejects the target.
+7. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

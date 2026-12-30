@@ -53,9 +53,9 @@ test('unsupported native content and input fail explicitly', async () => {
     const text = await open('<!doctype html><button>test</button>');
     await assert.rejects(text.screenshot(), /Unsupported native layout/);
     await assert.rejects(text.snapshot(), /Unsupported native control projection/);
-    for (const operation of ['press', 'click', 'insertText']) {
-      await assert.rejects(text[operation](), /Unsupported native operation/);
-    }
+    await assert.rejects(text.press('invalid', 'Enter'), /Unsupported key/);
+    await assert.rejects(text.click('invalid'), /stale handle/);
+    await assert.rejects(text.insertText('invalid', 'x'), /Unsupported native operation/);
     await text.close();
     const large = await open('<!doctype html><!--' + 'a'.repeat(250_000) + '-->');
     assert.equal(firstPixel(await large.screenshot()), 'ffffff');
@@ -163,7 +163,7 @@ test('decoder rejects malformed control records without changing prior handles',
   const valid = Buffer.alloc(13);
   valid.writeUInt32BE(1);
   const snap = decode(valid);
-  for (const flags of [2, 9, 16]) {
+  for (const flags of [2, 9, 20, 32]) {
     const data = Buffer.from(valid);
     data[4] = flags;
     assert.throws(() => decode(data), /Invalid control/);
@@ -176,4 +176,34 @@ test('decoder rejects malformed control records without changing prior handles',
   assert.throws(() => decode(Buffer.concat([valid, valid])), /Invalid control/);
   assert.throws(() => decode(valid.subarray(0, 12)), /Truncated/);
   assert.deepEqual(decode(valid), snap);
+});
+
+test('activation rejects out-of-scope, disabled, wrapped and unsupported controls', async () => {
+  const checkbox = '<input type=checkbox>';
+  await withBrowser({backend}, async ({open}) => {
+    const other = await open(checkbox);
+    const page = await open('<input><input type=checkbox disabled>' + checkbox);
+    const before = await page.snapshot();
+    const [text, disabled, enabled] = before.nodes;
+    await assert.rejects(page.click(text.handle), /Expected a checkbox/);
+    await assert.rejects(page.click(disabled.handle), /Disabled/);
+    disabled.disabled = false;
+    await assert.rejects(page.press(disabled.handle, 'Space'), /Disabled/);
+    await assert.rejects(page.press(enabled.handle, 'Enter'), /Unsupported key/);
+    await assert.rejects(other.click(enabled.handle), /stale handle/);
+    await assert.rejects(page.click('4'), /stale handle/);
+    const stable = await page.snapshot();
+    assert.ok(stable.nodes[1].disabled);
+    assert.ok(stable.nodes.every(node => !node.focused && node.checked !== 'true'));
+    for (const html of [checkbox.repeat(40), '<div>' + checkbox + '</div>']) {
+      const unsupported = await open(html);
+      const original = await unsupported.snapshot();
+      const handle = original.nodes[0].handle;
+      await assert.rejects(unsupported.click(handle), /Unsupported native control geometry/);
+      await assert.rejects(unsupported.press(handle, 'Space'), /Unsupported native control geometry/);
+      assert.deepEqual(await unsupported.snapshot(), original);
+    }
+    await page.close();
+    await assert.rejects(page.click(enabled.handle), /Closed document/);
+  });
 });

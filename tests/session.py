@@ -76,6 +76,21 @@ class SessionTests(unittest.TestCase):
         response = pack(">BI", 0, len(first + second)) + first + second
         self.assertEqual(result.stdout, READY + response + UNSUPPORTED + response)
 
+    def test_checkbox_commands(self):
+        source = b"<input type=checkbox><input type=checkbox disabled>"
+        click = b"C" + pack(">I", 4)
+        space = b"K" + pack(">I", 4)
+        disabled = b"C" + pack(">I", 5)
+        actions = click + b"S" + disabled + click + b"S" + space + b"SQ"
+        result = run(COMMAND, input=opening(source) + actions, stdout=PIPE, timeout=5, check=True)
+
+        def snapshot(flags):
+            return (pack(">BI", 0, 26) + pack(">IBII", 4, flags, 0, 0)
+                    + pack(">IBII", 5, 5, 0, 0))
+
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(1) + UNSUPPORTED
+                         + READY + snapshot(19) + READY + snapshot(17))
+
     def test_opening_errors(self):
         for data in (b"", bytes(1), bytes(2), bytes(3), pack(">I", 1),
                      pack(">I", 4097) + b" " * 4096, pack(">I", 1048577), b"\xff" * 4):

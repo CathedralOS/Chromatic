@@ -101,6 +101,15 @@ async function openSession(documents, assertActive, html) {
     }
   }
 
+  async function activate(handle, command) {
+    const request = Buffer.alloc(5);
+    request[0] = command.charCodeAt(0);
+    request.writeUInt32BE(snapshots.checkbox(handle), 1);
+    const response = await exchange(request);
+    if (!response) throw new Error('Unsupported native control geometry');
+    if (response.length) throw new Error('Unexpected activation response');
+  }
+
   function unsupported() {
     return enqueue(() => { throw new Error('Unsupported native operation'); });
   }
@@ -111,7 +120,12 @@ async function openSession(documents, assertActive, html) {
       if (!payload) throw new Error('Unsupported native control projection');
       return snapshots.decode(payload);
     }),
-    click: unsupported, press: unsupported, insertText: unsupported,
+    click: handle => enqueue(() => activate(handle, 'C')),
+    press: (handle, code) => enqueue(() => {
+      if (code !== 'Space') throw new TypeError('Unsupported key');
+      return activate(handle, 'K');
+    }),
+    insertText: unsupported,
     screenshot: () => enqueue(async () => {
       const png = await exchange('P');
       if (!png) throw new Error('Unsupported native layout');
