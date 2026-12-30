@@ -54,6 +54,9 @@ revision-specific results and exclusions.
 ## Native URL components
 
 ```sh
+omega build --build-dir build/params params_tests.omg </dev/null
+build/params/params_tests </dev/null
+omega run params_tests.omg </dev/null
 omega build --build-dir build/ipv6 ipv6_tests.omg </dev/null
 build/ipv6/ipv6_tests </dev/null
 omega run ipv6_tests.omg </dev/null
@@ -82,7 +85,11 @@ Only use spans returned with `Ready`.
 The [serializer](source/subsystems/url/components.omg) accepts a
 preprocessed suffix after the authority. Its three offsets separate path,
 query and fragment, preserving empty delimiters. Discard output on failure.
-Both machines run without network authority.
+
+The [form serializer](source/subsystems/url/params.omg) consumes the query
+without its leading `?`. It returns the byte length, including zero for
+an empty result. Discard partial writes on capacity failure. All URL
+components run without network authority.
 
 The [absolute URL record](source/subsystems/url/absolute.omg) indexes
 the canonical URL in an output buffer. The diagnostic accepts length-prefixed

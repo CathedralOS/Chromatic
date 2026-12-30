@@ -1,0 +1,275 @@
+// https://url.spec.whatwg.org/#application/x-www-form-urlencoded
+public data Result [copy] {
+    case Capacity;
+    case Ready(length: u64);
+}
+
+data Writer {
+    length: u64;
+    failed: bool8;
+}
+
+machine put(
+    writer: @mutable Writer,
+    output: @mutable [u8],
+    byte: u8
+)
+    reaches none
+{
+    let i: u64 = writer.length;
+    match i < output.length {
+        true -> {
+            output[i] = byte;
+            writer.length = i + 1;
+        },
+        false -> {
+            writer.failed = true;
+        }
+    };
+}
+
+machine hex(
+    value: u8
+) -> u8
+    reaches none
+{
+    transition {
+        value < 10 -> 48 + value,
+        value < 16 -> 55 + value,
+        _ -> 0
+    }
+}
+
+machine escape(
+    writer: @mutable Writer,
+    output: @mutable [u8],
+    byte: u8
+)
+    reaches none
+{
+    match {
+        byte == 32 -> put(writer, output, 43),
+        byte == 42 || byte == 45 || byte == 46 || byte == 95 || (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ->
+            put(writer, output, byte),
+        _ -> {
+            put(writer, output, 37);
+            put(writer, output, hex(byte >> 4u8));
+            put(writer, output, hex(byte & 15u8));
+        }
+    };
+}
+
+machine replacement(
+    writer: @mutable Writer,
+    output: @mutable [u8]
+)
+    reaches none
+{
+    escape(writer, output, 0xef);
+    escape(writer, output, 0xbf);
+    escape(writer, output, 0xbd);
+}
+
+// https://encoding.spec.whatwg.org/#utf-8-decoder
+// Buffer a single incomplete scalar. Valid UTF-8 round-trips verbatim,
+// including the BOM. Malformed prefixes emit a single U+FFFD.
+data Decoder {
+    bytes: [u8; 3];
+    used: u64;
+    width: u64;
+    low: u8;
+    high: u8;
+}
+
+machine feed(
+    decoder: @mutable Decoder,
+    writer: @mutable Writer,
+    output: @mutable [u8],
+    byte: u8
+)
+    reaches none
+{
+    // An invalid continuation is also the first byte of the next scalar.
+    match decoder.used != 0 && (byte < decoder.low || byte > decoder.high) {
+        true -> {
+            replacement(writer, output);
+            decoder.used = 0;
+        },
+        false -> {}
+    };
+    let used: u64 = decoder.used;
+    match {
+        used != 0 && used < 3 && used + 1 < decoder.width -> {
+            decoder.bytes[used] = byte;
+            decoder.used = used + 1;
+            decoder.low = 128;
+            decoder.high = 191;
+        },
+        used != 0 -> {
+            escape(writer, output, decoder.bytes[0]);
+            match used >= 2 {
+                true -> escape(writer, output, decoder.bytes[1]),
+                false -> {}
+            };
+            match used == 3 {
+                true -> escape(writer, output, decoder.bytes[2]),
+                false -> {}
+            };
+            escape(writer, output, byte);
+            decoder.used = 0;
+        },
+        byte < 128 -> escape(writer, output, byte),
+        byte < 194 || byte > 244 -> replacement(writer, output),
+        _ -> {
+            decoder.bytes[0] = byte;
+            decoder.used = 1;
+            decoder.width = match {
+                byte <= 223 -> 2,
+                byte <= 239 -> 3,
+                _ -> 4
+            };
+            decoder.low = match byte {
+                224 -> 160,
+                240 -> 144,
+                _ -> 128
+            };
+            decoder.high = match byte {
+                237 -> 159,
+                244 -> 143,
+                _ -> 191
+            };
+        }
+    };
+}
+
+machine digit(
+    byte: u8
+) -> u8
+    reaches none
+{
+    transition {
+        byte >= 48 && byte <= 57 -> byte - 48,
+        byte >= 65 && byte <= 70 -> byte - 55,
+        byte >= 97 && byte <= 102 -> byte - 87,
+        _ -> 16
+    }
+}
+
+// Split before percent decoding. Only a literal '+' decodes to space.
+// An incomplete or malformed '%' consumes just the percent character.
+machine field(
+    input: @[u8],
+    i: u64,
+    decoder: @mutable Decoder,
+    writer: @mutable Writer,
+    output: @mutable [u8]
+)
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let next: u64 = match {
+        writer.failed -> i,
+        i == input.length -> {
+            match decoder.used > 0 {
+                true -> replacement(writer, output),
+                false -> {}
+            };
+            i
+        },
+        input[i] == 37 && input.length - i >= 3 -> {
+            let high: u8 = digit(input[i + 1]);
+            let low: u8 = digit(input[i + 2]);
+            match high < 16 && low < 16 {
+                true -> {
+                    feed(decoder, writer, output, high * 16 + low);
+                    i + 3
+                },
+                false -> {
+                    feed(decoder, writer, output, 37);
+                    i + 1
+                }
+            }
+        },
+        _ -> {
+            let byte: u8 = match input[i] == 43 {
+                true -> 32,
+                false -> input[i]
+            };
+            feed(decoder, writer, output, byte);
+            i + 1
+        }
+    };
+    transition next > i && next <= input.length {
+        true -> field(input, next, decoder, writer, output),
+        false -> {}
+    }
+}
+
+machine separator(
+    input: @[u8],
+    i: u64,
+    byte: u8
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length || input[i] == byte -> i,
+        _ -> separator(input, i + 1, byte)
+    }
+}
+
+machine pairs(
+    input: @[u8],
+    i: u64,
+    writer: @mutable Writer,
+    output: @mutable [u8]
+)
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let stop: u64 = separator(input, i, 38);
+    match stop > i && !writer.failed {
+        true -> {
+            let split: u64 = separator(@input[..stop], i, 61);
+            mutable name: Decoder;
+            mutable value: Decoder;
+            match writer.length != 0 {
+                true -> put(writer, output, 38),
+                false -> {}
+            };
+            field(@input[i..split], 0, @mutable name, writer, output);
+            put(writer, output, 61);
+            match split < stop {
+                true -> field(@input[split + 1..stop], 0, @mutable value, writer, output),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition stop < input.length && !writer.failed {
+        true -> pairs(input, stop + 1, writer, output),
+        false -> {}
+    }
+}
+
+// Input is the URL record's serialized query, excluding the delimiter.
+// Treat another '?' as data. Ready(0) is valid even at zero capacity.
+// On Capacity discard any partial writes to the caller's output.
+public machine serialize(
+    input: @[u8],
+    output: @mutable [u8]
+) -> Result
+    reaches none
+{
+    mutable writer: Writer;
+    pairs(input, 0, @mutable writer, output);
+    transition writer.failed {
+        true -> Result::Capacity,
+        false -> Result::Ready { length: writer.length }
+    }
+}

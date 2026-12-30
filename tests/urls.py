@@ -99,9 +99,16 @@ def decode(payload, count):
                 or (query_end != path_end and href[path_end] != "?")
                 or (end != query_end and href[query_end] != "#")):
             raise ValueError("Malformed URL spans")
+        header = stream.read(2)
+        if len(header) != 2:
+            raise ValueError("Missing search parameter length")
+        size, = unpack(">H", header)
+        form = stream.read(size).decode("ascii")
+        if len(form) != size:
+            raise ValueError("Truncated search parameters")
         query = href[path_end:query_end]
         fragment = href[query_end:end]
-        yield dict(href=href, origin=href[:path], protocol=href[:host-2],
+        yield dict(href=href, searchParams=form, origin=href[:path], protocol=href[:host-2],
                    username="", password="", host=href[host:path], hostname=href[host:name_end],
                    port=href[name_end+1:path], pathname=href[path:path_end],
                    search="" if query == "?" else query, hash="" if fragment == "#" else fragment)
@@ -120,7 +127,7 @@ def compare(cases, rows):
     failures = []
     unsupported = []
     for number, ((pair, expected), actual) in enumerate(zip(cases, rows, strict=True), 1):
-        if actual is None or ("searchParams" in expected and "searchParams" not in actual and "failure" not in actual):
+        if actual is None:
             unsupported.append(number)
             continue
         if any(actual.get(key) != value for key, value in expected.items()):

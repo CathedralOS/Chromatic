@@ -212,11 +212,10 @@ a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 250 valid and 206 invalid cases, with zero failures and
-531 unrun. Of those, 523 use unsupported syntax or bases and eight require query
-parameter serialization. The runner checks the digest of unrun indices
-so changes in coverage are visible. Invalid syntax, unsupported behavior
-and exhausted storage have separate outcomes.
+Native and Psi match 258 valid and 206 invalid cases, with zero failures and
+523 unrun due to unsupported syntax or bases. The runner checks the
+digest of unrun indices so changes in coverage are visible. Invalid
+syntax, unsupported behavior and exhausted storage have separate outcomes.
 
 The authority parser splits the port and path before decoding host
 bytes. For example, `%3A80` in the host fails domain validation and
@@ -243,7 +242,14 @@ four decimal octets without leading zeros. The parser keeps a separate
 zero can expand during serialization. The authority parser recognizes
 a port only after the closing bracket.
 
-Next implement IDNA, query serialization, credentials,
+The [form serializer](../source/subsystems/url/params.omg) splits pairs on
+literal ampersands before decoding percent escapes, translates literal plus
+signs into spaces and replaces malformed UTF-8 with U+FFFD per field. It
+preserves duplicate keys and order. The diagnostic compares
+`URLSearchParams.toString()` independently of the original query, including
+eight constructor cases requiring that field. Mutation remains open.
+
+Next implement IDNA, credentials,
 non-special schemes and file paths. Separate opaque origin identity
 from the string `null`. Parsing alone grants no network authority.
 

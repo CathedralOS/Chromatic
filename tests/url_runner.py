@@ -21,6 +21,23 @@ class URLBatch(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 list(decode(payload, 1))
 
+    def test_parameter_frames(self):
+        row = b"R" + pack(">6H", 7, 8, 8, 9, 9, 9) + b"http://a/"
+        for tail in (b"", b"\0", b"\0\x02a", b"\0\0x"):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                list(decode(row + tail, 1))
+
+    def test_query_parameters(self):
+        rows = native("native", [
+            ("https://a/?x=+&x=%20&lone&&a=%26+%2B#b", None),
+            ("#f", "http://a/?x=~%ff"),
+            ("??=x%3dy", "http://a/?x=1"),
+            ("?", "http://a/?x=1"),
+        ])
+        self.assertEqual(rows[0]["search"], "?x=+&x=%20&lone&&a=%26+%2B")
+        self.assertEqual([row["searchParams"] for row in rows], [
+            "x=+&x=+&lone=&a=%26+%2B", "x=%7E%EF%BF%BD", "%3F=x%3Dy", ""])
+
     def test_capacity_is_not_invalid_syntax(self):
         with self.assertRaisesRegex(ValueError, "capacity"):
             native("native", [("https://a/" + "x" * 4096, None)])
@@ -181,7 +198,7 @@ class URLBatch(unittest.TestCase):
             href="https://example.org:80/a/%E9%9B%AA?x=%27a%27#b%20c",
             protocol="https:", host="example.org:80", port="80", hostname="example.org",
             username="", password="", origin="https://example.org:80",
-            pathname="/a/%E9%9B%AA", search="?x=%27a%27", hash="#b%20c"))
+            pathname="/a/%E9%9B%AA", searchParams="x=%27a%27", search="?x=%27a%27", hash="#b%20c"))
         self.assertEqual(empty.pop("href"), "http://a/?#")
         self.assertEqual(absent.pop("href"), "http://a/")
         self.assertEqual(empty, absent)
