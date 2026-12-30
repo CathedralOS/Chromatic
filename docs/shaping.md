@@ -19,7 +19,7 @@ omega build --build-dir build/shaping shaping.omg </dev/null
 python3 tests/shaping.py
 ```
 
-The 69 successful runs include six fixed regression vectors, thirteen other edge and coverage cases and fifty seeded Latin strings. Fourteen rejection cases exercise malformed or unsupported text, input bounds, truncation and a changed font. The harness compares every field to direct C array reads from the **same HarfBuzz build**. This checks the Omega bindings, serialization and decoding. It does not establish agreement with a separate shaping engine, Chromium or browser layout. Psi coverage ends at the pure decoder.
+The 69 successful runs include six fixed regression vectors, thirteen other edge and coverage cases and fifty seeded Latin strings. Fourteen rejection cases in each mode exercise malformed or unsupported text, input bounds, truncation and a changed font. Two more reject invalid command lines. The harness compares every field to direct C array reads from the **same HarfBuzz build**. This checks the Omega bindings, serialization and decoding. It does not establish agreement with a separate shaping engine, Chromium or browser layout. Psi covers the pure decoder and placement.
 
 ## Compare against pinned Chromium
 
@@ -30,7 +30,7 @@ installs the verified font from memory into a fresh document. It checks
 the actual face and glyph count on each span. No remote font or network
 access is required.
 
-The [comparison](../tests/shaping_blink.py) sums native horizontal advances
+The [comparison](../tests/shaping_blink.py) requests the native measurement
 for each of the 69 unbroken runs. All 69 match canvas widths exactly
 at 1/512px precision. Rounding the total up once to the next 1/64px
 layout unit matches all 69 text ranges and all 69 max-content blocks
@@ -67,6 +67,17 @@ The Linux System V AMD64 boundary uses opaque 64-bit handles and fixed-size borr
 At this size 20 × 512 / 2048 = 5, so one unit in the original font maps to exactly five integer position units. Keep full precision through shaping. Rounding each advance to 1/64px loses 1.5px across 256 copies of `a`. The layout comparison needs a single rounding step at the run boundary.
 
 The executable reads font bytes followed immediately by text through EOF. A successful run writes one 24-byte big-endian record per glyph to stdout. Each record contains unsigned 32-bit glyph ID and cluster, then signed 32-bit x and y offsets and x and y advances. Positions are in 1/512 CSS pixel units with positive y upward. Read stdout only on exit 0. The other exit codes are 64 for invalid input, 65 for unsupported text, 66 for a font digest mismatch, 67 for capacity, 70 for provider failure and 74 for output failure.
+
+### Measuring a run
+
+Pass `measure` to `build/shaping/shape` with the same input to obtain
+[Omega placement](../source/subsystems/layout/shaped.omg). The response
+starts with three big-endian unsigned 32-bit integers giving the count,
+advance in 1/512px and layout width in 1/64px. Each glyph contributes two
+big-endian signed 32-bit values for its baseline-relative origin in 1/512px.
+A combining mark can move back along the baseline without affecting the
+next glyph. The native tests check all origins against direct C array
+positions accumulated independently in Python.
 
 ## Limits
 
