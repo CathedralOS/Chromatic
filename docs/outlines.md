@@ -19,7 +19,7 @@ Run `python3 tools/verify.py outlines` for the full-font comparison and a record
 
 ```sh
 omega build --build-dir build/targets/outlines --profile outlines targets/text/build.omg </dev/null
-python3 tests/outlines.py
+python3 -m tests.rendering.text.outlines
 ```
 
 The harness checks SHA-256 for the font and libcrypto against the existing Latin shaping pins before comparison. The native target separately authenticates the 759,720-byte font through the same `FontIntegrity` capability as the shaper before parsing any font structure. Only this digest check uses a foreign call. The target requires a trusted ELF loader and library environment. It neither links HarfBuzz nor opens font files.

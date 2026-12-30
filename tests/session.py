@@ -6,7 +6,7 @@ from subprocess import PIPE, Popen, run
 import time
 import unittest
 
-from encoder import decode
+from rendering.png import decode
 from corpus import ROOT
 
 COMMAND = [ROOT / "build/chromatic", "session"]

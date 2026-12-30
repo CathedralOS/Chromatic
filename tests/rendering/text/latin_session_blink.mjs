@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
-import {withBrowser} from '../tools/automation/agent.mjs';
+import {withBrowser} from '../../../tools/automation/agent.mjs';
 
 const {upstream} = JSON.parse(readFileSync('docs/inventory.json'));
 const inputs = ['Hello world', 'office AV'].map(text =>

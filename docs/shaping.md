@@ -16,7 +16,7 @@ For the native provider, use the packages below in a trusted environment. The Py
 
 ```sh
 omega build --build-dir build/targets/shaping --profile shaping targets/text/build.omg </dev/null
-python3 tests/shaping.py
+python3 -m tests.rendering.text.shaping
 ```
 
 The 69 successful runs include six fixed regression vectors, thirteen other edge and coverage cases and fifty seeded Latin strings. Fourteen rejection cases in each of the glyph and measurement modes exercise malformed or unsupported text, input bounds, truncation and a changed font. Two more reject invalid command lines. Eight check wrapping bounds and unsupported text. The harness compares every field to direct C array reads from the **same HarfBuzz build**. This checks the Omega bindings, serialization and decoding. It does not establish agreement with a separate shaping engine, Chromium or browser layout. Psi covers the pure decoder and placement.
@@ -30,7 +30,7 @@ installs the verified font from memory into a fresh document. It checks
 the actual face and glyph count on each span. No remote font or network
 access is required.
 
-The [comparison](../tests/shaping_blink.py) requests the native measurement
+The [comparison](../tests/rendering/text/shaping_blink.py) requests the native measurement
 for each of the 69 unbroken runs. All 69 match canvas widths exactly
 at 1/512px precision. Rounding the total up once to the next 1/64px
 layout unit matches all 69 text ranges and all 69 max-content blocks
@@ -94,7 +94,7 @@ and no leading or trailing spaces. Break before a word that would
 overflow and discard the separating space. A long word can overflow
 an otherwise empty line. The first word always starts at the left edge.
 
-The [wrapping comparison](../tests/wrap_blink.py) runs with the
+The [wrapping comparison](../tests/rendering/text/wrap_blink.py) runs with the
 `shaping-reference` profile. The pinned browser allows one layout unit
 of slack in these fixtures. For example, `a b` occupies 2,004 units
 and stays together at 2,003. At 2,002 it yields lines of 785 and 813.

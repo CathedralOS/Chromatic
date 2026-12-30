@@ -40,7 +40,7 @@ Each screenshot resolves styles, lays out text and paints a fresh RGB8
 surface. Invalid layout returns the ordinary unsupported response.
 Replacing content opens a new document and invalidates old handles.
 
-Run `node --test tests/latin_session.mjs` for native sessions. The
+Run `node --test tests/rendering/text/latin_session.mjs` for native sessions. The
 `latin-reference` profile compares two Chromium agent screenshots across
 document replacement with the independent platform-font probe.
 
@@ -63,7 +63,7 @@ in 1/512 CSS pixels. Line counts supply intrinsic heights to the reverse
 block pass. Mixed inline and block content, punctuation, arbitrary fonts,
 bidi and fallback remain outside this path.
 
-The [fixture suite](../tests/latin.py) checks 112 boxes in 19 documents
+The [fixture suite](../tests/rendering/text/latin.py) checks 112 boxes in 19 documents
 against explicit line counts, dimensions and positions. Both native
 and Chromium match all 112. Each reference document loads the verified
 font from memory and checks actual custom font usage on its text blocks.
@@ -96,13 +96,13 @@ python3 tools/verify.py latin-pixels-reference
 | Python polygon renderer | 19/19 | 0 / 9,120,000 | 0 |
 | Pinned Chromium | 1/19 | 20,879 / 9,120,000 | 206 |
 
-The [Python renderer](../tests/latin_pixels.py) uses explicit normalized
+The [Python renderer](../tests/rendering/text/latin_pixels.py) uses explicit normalized
 lines, the same HarfBuzz through its C arrays, fontTools outlines and
 the polygon reference from the glyph tests. It checks all RGB bytes
 and 21 expected rejections. Its exact agreement covers this choice of
 shaping, sampling and compositing.
 
-The [browser comparison](../tests/latin_blink.py) records 18 failures.
+The [browser comparison](../tests/rendering/text/latin_blink.py) records 18 failures.
 Only the blank document matches exactly. The verification command
 checks the full baseline, including digests of both sets of decoded
 pixels. Compare [the recorded cases](latin-differences.json) with

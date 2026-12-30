@@ -919,10 +919,10 @@ screenshots, agent sessions and hosted navigation.
 ```sh
 printf '<!doctype html><div style="width:99px;font:20px/20px Ahem;color:navy">AB CD' | build/chromatic boxes-ahem
 printf '<!doctype html><div style="width:99px;font:20px/20px Ahem;color:navy">AB CD' | build/chromatic png-ahem >build/words.png
-python3 tests/ahem_font.py
-python3 tests/text.py -v
-python3 tests/ahem.py --backend native
-python3 tests/ahem.py --backend chromium
+python3 -m tests.rendering.text.ahem_font
+python3 -m tests.rendering.text.ahem_tests -v
+python3 -m tests.rendering.text.ahem --backend native
+python3 -m tests.rendering.text.ahem --backend chromium
 ```
 
 Visible text must be left-to-right leaf content with opaque color and

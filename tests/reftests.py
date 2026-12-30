@@ -5,7 +5,7 @@ import posixpath
 import re
 import unittest
 
-from encoder import decode
+from rendering.png import decode
 from paint import invoke
 from corpus import ROOT, UPSTREAM, wpt_file
 
