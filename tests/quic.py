@@ -82,6 +82,13 @@ class QuicCors(origin_cors.Cors):
             self.assertIn("https://" + authority, (self.source, self.destination))
             self.assertEqual(cookie, "id=private" if path == "/check" else "-")
 
+    def check(self, mode, methods):
+        super().check(mode, methods)
+        if mode in ("preflight", "bad-methods", "bad-fields"):
+            expected = ["h3", "api.cors.test", self.destination[8:], "OPTIONS", f"/{mode}?exact", "-"]
+            rows = (self.ca.parent / "seen.log").read_text().splitlines()
+            self.assertEqual([row.split() for row in rows if f"/{mode}?exact" in row], [expected])
+
     def test_cancellation(self):
         # The launcher terminates its worker. UDP has no close notification
         # for nginx to propagate to the pending upstream TLS connection.
