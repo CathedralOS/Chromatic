@@ -1,0 +1,125 @@
+use {chromatic_engine}/subsystems/html/encoding/prescan.omg;
+use {chromatic_engine}/subsystems/html/encoding/declaration.omg;
+use {omega}/language/core/process/process_exit.omg;
+use {omega}/language/core/collections/slice.omg;
+
+machine label(
+    input: @[u8],
+    expected: @[u8],
+    xml: bool8
+) -> bool8
+    reaches none
+{
+    let span: |declaration|::Span = match xml {
+        true -> |declaration|::xml_label(input),
+        false -> |declaration|::content(input)
+    };
+    span.start <= span.stop && span.stop <= input.length && @input[span.start..span.stop] == expected
+}
+
+machine meta(
+    input: @[u8],
+    expected: @[u8],
+    cursor: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match |prescan|::next(input, cursor) {
+        |prescan|::Candidate::Meta { start, stop, resume } ->
+            start < stop && stop < resume && resume > cursor && resume <= input.length && @input[start..stop] == expected,
+        |prescan|::Candidate::None -> expected.length == 0,
+        _ -> false
+    };
+    ok
+}
+
+machine window(
+    offset: u64,
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable bytes: [u8; 1025];
+    |slice|::fill_bytes(@mutable bytes[..], 32);
+    let tag: @[u8] = "<meta charset=x>";
+    |slice|::copy_bytes_range(tag, @mutable bytes[..], 0, offset, tag.length) && meta(@bytes[..], expected, 0)
+}
+
+machine retry(
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let result: bool8 = match |prescan|::next(input, 0) {
+        |prescan|::Candidate::Meta { start, stop, resume } ->
+            start < stop && stop < resume && resume <= input.length && @input[start..stop] == "bogus" && meta(input, "utf8", resume),
+        _ -> false
+    };
+    result
+}
+
+machine xml(
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let result: bool8 = match |prescan|::next(input, 0) {
+        |prescan|::Candidate::Xml { start, stop } -> start < stop && stop <= input.length && @input[start..stop] == "GBK",
+        _ -> false
+    };
+    result
+}
+
+machine entry_start()
+    reaches |process_exit|::ProcessExit
+{
+    let status: i32 = match {
+        !label("text/html; CHARSET = ISO-8859-2; abc", "ISO-8859-2", false) -> 1,
+        !label("charset!charset\x0c=\x09' utf-8 '", " utf-8 ", false) -> 2,
+        !label("XXXCharSet=\x22abc;def\x22", "abc;def", false) -> 3,
+        !label("charset='oops charset=utf8", "", false) -> 4,
+        !label("charset=;charset=utf8", "", false) -> 5,
+        !label("charset\x0b=utf8", "", false) -> 6,
+        !label("charset=", "", false) -> 7,
+        !label("<?xml encoding\x00=\x1f'utf-8'?>", "utf-8", true) -> 8,
+        !label("<?xml encoding=' utf-8'?>", "", true) -> 9,
+        !label("<?xml Encoding='utf-8'?>", "", true) -> 10,
+        !label("<?xml encoding=utf-8?>", "", true) -> 11,
+        !label("<?xml encoding='utf-8'", "", true) -> 12,
+        !label("<?xml?>encoding='utf8'", "", true) -> 13,
+        !label("<?xml encoding!encoding='utf8'?>", "", true) -> 14,
+        !meta("<meta charset=utf8>", "utf8", 0) -> 15,
+        !meta("<META/CHARSET='GbK' charset=utf-8>", "GbK", 0) -> 16,
+        !meta("<meta charset charset=utf8>", "", 0) -> 17,
+        !meta("<meta content='charset=utf8'>", "", 0) -> 18,
+        !meta("<meta content='charset=UTF8' http-equiv=Content-Type>", "UTF8", 0) -> 19,
+        !meta("<meta http-equiv=no http-equiv=content-type content='charset=a'>", "", 0) -> 20,
+        !meta("<meta http-equiv=content-type content='charset=a' charset=b>", "b", 0) -> 21,
+        !meta("<meta charset=a http-equiv=content-type content='charset=b'>", "a", 0) -> 22,
+        !meta("<!-- <meta charset=a> --><meta charset=b>", "b", 0) -> 23,
+        !meta("<!--><meta charset=b>", "b", 0) -> 24,
+        !meta("<a title='> <meta charset=a>'><meta charset=b>", "b", 0) -> 25,
+        !meta("</a title='> <meta charset=a>'><meta charset=b>", "b", 0) -> 26,
+        !meta("<metadata charset=a><meta charset=b/>", "b/", 0) -> 27,
+        !meta("<meta charset='a'", "", 0) -> 28,
+        !meta("<meta charset=a><meta charset=b>", "b", 16) -> 29,
+        !meta("<meta charset=a><meta charset=b>", "", 99) -> 30,
+        !window(1008, "x") -> 31,
+        !window(1009, "") -> 32,
+        !retry("<meta charset=bogus><meta charset=utf8>") -> 33,
+        !xml("<?xml encoding='GBK'?><meta http-equiv=content-type>") -> 34,
+        !meta("<?xml encoding='GBK'?><meta charset=utf8>", "utf8", 0) -> 35,
+        !(|prescan|::next("<\x00?\x00x\x00", 0) in |prescan|::Candidate::Utf16Le) -> 36,
+        !(|prescan|::next("\x00<\x00?\x00x", 0) in |prescan|::Candidate::Utf16Be) -> 37,
+        !meta("<\x00?\x00X\x00", "", 0) -> 38,
+        !meta("<!-- <meta charset=a>", "", 0) -> 39,
+        !meta("<meta http-equiv=content-type content content='charset=utf8'>", "", 0) -> 40,
+        !meta("<! <meta charset=a> <?<meta charset=b> </?<meta charset=c>", "", 0) -> 41,
+        !meta("<meta charset=><meta charset=a>", "a", 0) -> 42,
+        !meta("<meta content='charset=a' http-equiv=content-type charset>", "", 0) -> 43,
+        !meta("<meta =charset=a><meta charset=b>", "b", 0) -> 44,
+        !meta("<meta\x0bcharset=a><meta\x0ccharset=b>", "b", 0) -> 45,
+        _ -> 0
+    };
+    |process_exit|::ProcessExit::exit_process(status);
+}

@@ -75,6 +75,39 @@ Bad arguments or excess input exit with 64. I/O errors exit with 74.
 Rendering inherits the offline browser's fixture limits and rejection codes.
 Successful decoding alone does not guarantee a renderable document.
 
+## HTML byte prescan
+
+The engine can [scan undecoded HTML](../source/subsystems/html/encoding/prescan.omg)
+without a Strings checkout, allocation or I/O. A caller with a complete
+byte slice calls `prescan::next(input, 0)`. The window includes at most
+the first 1,024 bytes. A tag must close within that window. Provide the
+same input for subsequent calls.
+
+* A UTF-16 XML prefix returns the byte order immediately.
+* A `Meta` result gives a half-open label span and a resume offset. Use
+  the original bytes for lookup. For an unknown label, pass the resume
+  offset to `next`. A recognized encoding that lacks a decoder needs a
+  separate unsupported result.
+* After the last meta candidate, the scanner checks the initial XML
+  declaration. An `Xml` label or `None` ends the scan.
+
+The [attribute scanner](../source/subsystems/html/encoding/attributes.omg)
+keeps the first occurrence of each relevant attribute. A direct charset
+takes precedence over content, even if empty or invalid. The content path
+requires `http-equiv=content-type` and uses the HTML
+[charset extraction algorithm](https://html.spec.whatwg.org/multipage/urls-and-fetching.html#algorithm-for-extracting-a-character-encoding-from-a-meta-element).
+This scan follows the [byte algorithm](https://html.spec.whatwg.org/multipage/parsing.html#prescan-a-byte-stream-to-determine-its-encoding)
+before tokenization. Decoder selection, transport precedence and parser
+restarts belong to the caller.
+
+Run the [standalone tests](../tests/omega/html/prescan.omg) from the root.
+
+```sh
+omega build --build-dir build/tests/prescan --profile prescan tests/omega/build.omg </dev/null
+build/tests/prescan/prescan_tests </dev/null
+omega run --profile prescan tests/omega/build.omg </dev/null
+```
+
 ## Evidence
 
 * [Native tests](../tests/encoding.py) check all 256 bytes for each of 29

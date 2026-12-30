@@ -1,0 +1,121 @@
+use subsystems/html/encoding/attributes.omg;
+use subsystems/html/encoding/declaration.omg as decl;
+use subsystems/infra/ascii.omg;
+
+// https://html.spec.whatwg.org/multipage/parsing.html#prescan-a-byte-stream-to-determine-its-encoding
+// No decoding, IO or label registry here. Offsets refer to the original
+// bytes. For an unknown meta label, continue at resume in the same input.
+public data Candidate [copy] {
+    case None;
+    case Utf16Le;
+    case Utf16Be;
+    case Meta(start: u64, stop: u64, resume: u64);
+    case Xml(start: u64, stop: u64);
+}
+
+machine fallback(
+    input: @[u8]
+) -> Candidate
+    reaches none
+{
+    let span: |decl|::Span = |decl|::xml_label(input);
+    transition span.start < span.stop {
+        true -> Candidate::Xml { start: span.start, stop: span.stop },
+        false -> Candidate::None
+    }
+}
+
+machine comment(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length -> i,
+        i >= 2 && input[i] == 62 && input[i - 1] == 45 && input[i - 2] == 45 -> i,
+        _ -> comment(input, i + 1)
+    }
+}
+
+machine letter(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    let folded: u8 = |ascii|::lower(byte);
+    folded >= 97 && folded <= 122
+}
+
+machine tag(
+    input: @[u8],
+    i: u64
+) -> |attributes|::Tag
+    requires i < input.length
+    reaches none
+{
+    let left: u64 = input.length - i;
+    let result: |attributes|::Tag = match {
+        left >= 4 && @input[i..i + 4] == "<!--" -> |attributes|::Tag { close: comment(input, i + 4), label: |decl|::empty() },
+        left >= 6 && (|ascii|::space(input[i + 5]) || input[i + 5] == 47) && |ascii|::matches_lower(@input[i + 1..i + 5], "meta", 0) ->
+            |attributes|::scan(input, i + 5, true),
+        left >= 2 && letter(input[i + 1]) -> |attributes|::scan(input, i + 1, false),
+        left >= 3 && input[i + 1] == 47 && letter(input[i + 2]) -> |attributes|::scan(input, i + 2, false),
+        left >= 2 && (input[i + 1] == 33 || input[i + 1] == 47 || input[i + 1] == 63) ->
+            |attributes|::Tag {
+                close: |decl|::find(input, i + 2, 62),
+                label: |decl|::empty()
+            },
+        _ -> |attributes|::Tag { close: i, label: |decl|::empty() }
+    };
+    result
+}
+
+machine scan(
+    input: @[u8],
+    i: u64
+) -> Candidate
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let start: u64 = |decl|::find(input, i, 60);
+    let candidate: Candidate = match {
+        start == input.length -> fallback(input),
+        _ -> {
+            let item: |attributes|::Tag = tag(input, start);
+            let close: u64 = item.close;
+            let a: u64 = item.label.start;
+            let b: u64 = item.label.stop;
+            match {
+                close < i || close >= input.length -> fallback(input),
+                a < b && b <= close -> Candidate::Meta { start: a, stop: b, resume: close + 1 },
+                _ -> scan(input, close + 1)
+            }
+        }
+    };
+    candidate
+}
+
+// An incomplete declaration at the end of the window is ignored. The
+// UTF-16 XML signature is checked before any ASCII declaration.
+public machine next(
+    input: @[u8],
+    cursor: u64
+) -> Candidate
+    reaches none
+{
+    let limit: u64 = match input.length > 1024 {
+        true -> 1024,
+        false -> input.length
+    };
+    let candidate: Candidate = match {
+        cursor > limit || limit > input.length -> Candidate::None,
+        cursor == 0 && limit >= 6 && @input[..6] == "<\x00?\x00x\x00" -> Candidate::Utf16Le,
+        cursor == 0 && limit >= 6 && @input[..6] == "\x00<\x00?\x00x" -> Candidate::Utf16Be,
+        _ -> scan(@input[..limit], cursor)
+    };
+    candidate
+}
