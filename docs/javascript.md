@@ -237,25 +237,25 @@ No result implies that the script was executed.
 Run the Script grammar cases with the `parser` profile.
 
 ```sh
-omega build --build-dir build/tests/parser --profile parser tests/omega/build.omg </dev/null
+omega build --build-dir build/tests/parser --profile parser tests/omega/javascript/build.omg </dev/null
 build/tests/parser/parser_tests </dev/null
-omega run --profile parser tests/omega/build.omg </dev/null
+omega run --profile parser tests/omega/javascript/build.omg </dev/null
 ```
 
 Run scanner integration checks with the `syntax` profile.
 
 ```sh
-omega build --build-dir build/tests/syntax --profile syntax tests/omega/build.omg </dev/null
+omega build --build-dir build/tests/syntax --profile syntax tests/omega/javascript/build.omg </dev/null
 build/tests/syntax/syntax_tests </dev/null
-omega run --profile syntax tests/omega/build.omg </dev/null
+omega run --profile syntax tests/omega/javascript/build.omg </dev/null
 ```
 
 The standalone `lexical` profile runs without the adapter.
 
 ```sh
-omega build --build-dir build/tests/lexical --profile lexical tests/omega/build.omg </dev/null
+omega build --build-dir build/tests/lexical --profile lexical tests/omega/javascript/build.omg </dev/null
 build/tests/lexical/lexical_tests </dev/null
-omega run --profile lexical tests/omega/build.omg </dev/null
+omega run --profile lexical tests/omega/javascript/build.omg </dev/null
 ```
 
 Run `python3 tools/verify.py javascript-unicode` with the

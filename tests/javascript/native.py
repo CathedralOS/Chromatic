@@ -9,7 +9,7 @@ from ..corpus import INVENTORY, ROOT, UPSTREAM
 from .compile import sources
 
 NATIVE = ["build/tests/script/script_probe"]
-PSI = ["omega", "run", "--profile", "script_probe", "tests/omega/build.omg"]
+PSI = ["omega", "run", "--profile", "script_probe", "tests/omega/javascript/build.omg"]
 WORD = Struct(">I")
 RESPONSE = Struct(">BI")
 LABELS = ("SyntaxError", None, "unsupported")

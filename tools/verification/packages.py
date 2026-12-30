@@ -71,7 +71,8 @@ PROVIDERS = {
     "{chromatic_navigation}": "targets/navigation",
 }
 APPLICATIONS = (
-    "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/origin",
+    "tests/omega", "tests/omega/javascript",
+    "targets/text", "targets/url", "targets/hosted", "targets/origin",
     "targets/origin_quic", "targets/quic", "targets/encoding", "targets/input",
 )
 
@@ -112,7 +113,7 @@ def check_subsystems(root):
     graph.prepare()  # Reject cycles between subsystems.
 
 
-def check_package_imports(root, package, paths):
+def check_package_imports(root, package, paths, children=()):
     for path in paths:
         relative = path.relative_to(root)
         require_file(package, path.relative_to(package).as_posix(), "package")
@@ -125,6 +126,8 @@ def check_package_imports(root, package, paths):
                 continue
             else:
                 require_file(package, target, location)
+                if any((package / target).resolve().is_relative_to(child.resolve()) for child in children):
+                    raise ValueError(f"{location} imports a nested test program: {target}")
 
 
 def check_packages(root):
@@ -133,10 +136,14 @@ def check_packages(root):
         raise ValueError(f"expected only build.omg at project root, found {[p.name for p in entries]}")
     check_package_imports(root, root, entries)
     check_subsystems(root / "source/subsystems")
-    for directory in (*PROVIDERS.values(), *APPLICATIONS):
+    directories = (*PROVIDERS.values(), *APPLICATIONS)
+    for directory in directories:
         require_file(root, f"{directory}/build.omg", "build plan")
         package = root / directory
-        paths = sorted(package.rglob("*.omg"))
+        # Each nested build plan owns its imports relative to its own root.
+        children = [root / other for other in directories if other.startswith(directory + "/")]
+        paths = [path for path in sorted(package.rglob("*.omg"))
+                 if not any(path.is_relative_to(child) for child in children)]
         if directory == "source":
             paths = [p for p in paths if not p.is_relative_to(package / "subsystems")]
-        check_package_imports(root, package, paths)
+        check_package_imports(root, package, paths, children)
