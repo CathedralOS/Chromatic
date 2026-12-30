@@ -42,7 +42,8 @@ Chromium dependency. The reference profile runs comparisons and shared
 automation tests. The optional `icu` profile builds separate Linux x86-64
 native tests against the system ICU 76.1 library with matching data
 (tested with Debian `libicu76` 76.1-4). The combined profile runs all
-three. The catalogue checks
+three. Only the separate [hosted profile](#opt-in-https-fixture-rendering)
+runs the network-enabled HTTPS fixture target. The catalogue checks
 all declared test commands, implementation paths and dependency edges
 before execution. Each run creates a private directory under `build/` with
 individual logs and a `report.json` updated after each command. A failed
@@ -533,6 +534,10 @@ establish safety for arbitrary web content.
 Check out [Network](https://github.com/CathedralOS/Network/commit/6a69750b459d5e3af0bbc6232c2de04f47f7e05f)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking and OpenSSL 3.
+Run `python3 tools/verify.py hosted` for the recorded profile. It checks
+that both siblings are clean Git checkouts at the exact revisions before
+building and running the following commands. This check detects revision
+drift. Use trusted worktrees and trusted system libraries.
 
 ```sh
 omega build --build-dir build/offline build.omg </dev/null
@@ -543,7 +548,9 @@ python3 tests/hosted.py -v
 The suite creates an ephemeral certificate and loopback HTTPS server. It
 checks the actual requested paths, including fragment removal and relative
 redirects, and compares the final PNG byte for byte against offline output.
-It also checks that refusal produces no PNG.
+It also checks refusal without a PNG for an unrelated trust anchor,
+failed HTTP status, wrong content type or digest, malformed UTF-8 and a
+response one byte above the decoded body limit.
 
 For a known fixture, supply the canonical permitted HTTPS origin without
 a trailing slash, initial URL, absolute PEM trust bundle path and lowercase

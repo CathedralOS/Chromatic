@@ -15,6 +15,8 @@ HOSTED = ROOT / "build/hosted/chromatic_hosted"
 HTML = (b'<!doctype html>\r\n<body style="background-color:navy">'
         b'<div style="height:40px;background-color:gold"></div>')
 PIN = sha256(HTML).hexdigest()
+INVALID = b"<body>\xff"
+OVERSIZE = b" " * (256 * 1024 + 1)
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -32,11 +34,12 @@ class Peer(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self.send_response(200)
+        body = {"/invalid": INVALID, "/oversize": OVERSIZE}.get(self.path, HTML)
+        self.send_response(404 if self.path == "/missing" else 200)
         self.send_header("Content-Type", "text/plain" if self.path == "/text" else "text/html")
-        self.send_header("Content-Length", str(len(HTML)))
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(HTML)
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass
@@ -49,12 +52,14 @@ class Navigation(unittest.TestCase):
         cls.addClassCleanup(folder.cleanup)
         cls.cert = Path(folder.name) / "peer.pem"
         key = Path(folder.name) / "peer.key"
-        subprocess.run([
-            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
-            "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=fixture.test",
-            "-addext", "subjectAltName=IP:127.0.0.1", "-days", "1",
-            "-keyout", key, "-out", cls.cert,
-        ], check=True, timeout=10)
+        cls.untrusted = Path(folder.name) / "other.pem"
+        for cert, private in ((cls.cert, key), (cls.untrusted, Path(folder.name) / "other.key")):
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=fixture.test",
+                "-addext", "subjectAltName=IP:127.0.0.1", "-days", "1",
+                "-keyout", private, "-out", cert,
+            ], check=True, timeout=10)
         server = HTTPServer(("127.0.0.1", 0), Peer)
         cls.addClassCleanup(server.server_close)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -68,9 +73,9 @@ class Navigation(unittest.TestCase):
         cls.addClassCleanup(thread.join, 3)
         cls.addClassCleanup(server.shutdown)
 
-    def navigate(self, url, code, paths, pin=PIN):
+    def navigate(self, url, code, paths, pin=PIN, ca=None):
         self.seen.clear()
-        result = subprocess.run([HOSTED, self.origin, url, self.cert, pin],
+        result = subprocess.run([HOSTED, self.origin, url, ca or self.cert, pin],
                                 input=b"", stdout=subprocess.PIPE, timeout=15)
         self.assertEqual(result.returncode, code)
         self.assertEqual(self.seen, paths)
@@ -92,6 +97,15 @@ class Navigation(unittest.TestCase):
         for path in ("/away", "/downgrade"):
             self.navigate(self.origin + path, 77, [path])
         self.navigate(self.origin + "/loop", 65, ["/loop"] * 6)
+
+    def test_tls_trust(self):
+        self.navigate(self.origin + "/page", 69, [], ca=self.untrusted)
+
+    def test_body_limits(self):
+        # Supply matching pins to exercise each document check independently.
+        self.navigate(self.origin + "/missing", 65, ["/missing"])
+        self.navigate(self.origin + "/invalid", 65, ["/invalid"], sha256(INVALID).hexdigest())
+        self.navigate(self.origin + "/oversize", 69, ["/oversize"], sha256(OVERSIZE).hexdigest())
 
     def test_document_refusal(self):
         self.navigate(self.origin + "/page", 65, ["/page"], "0" * 64)

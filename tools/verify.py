@@ -63,6 +63,9 @@ def checks():
     yield "icu", "python3 tests/international.py -v"
     yield "icu", "python3 tests/urls.py --backend icu --check-baseline"
     yield "icu", "python3 tests/idna.py --backend icu --check-baseline"
+    yield "hosted", "omega build --build-dir build/offline build.omg </dev/null"
+    yield "hosted", "omega build --build-dir build/hosted hosted.omg </dev/null"
+    yield "hosted", "python3 tests/hosted.py -v"
     yield "reference", "python3 tests/file_urls.py"
     yield "reference", "python3 tests/urls.py --backend node"
     yield "reference", "python3 tests/urls.py --backend chromium --check-baseline"
@@ -118,23 +121,44 @@ def digest(path):
     return sha256(Path(path).read_bytes()).hexdigest()
 
 
+def check_hosted_dependencies(upstream):
+    # Fixed sibling paths match hosted.omg. Never fetch a dependency or
+    # choose a path from metadata. Check before running either build plan.
+    for name in ("Network", "Cryptography"):
+        path = ROOT.parent / name
+        pin = upstream[name.lower()]["commit"]
+        if not (path / ".git").exists() or git("-C", str(path), "rev-parse", "HEAD") != pin:
+            raise ValueError(f"hosted requires {path} at {pin}")
+        if git("-C", str(path), "status", "--porcelain", "--untracked-files=all"):
+            raise ValueError(f"hosted requires a clean checkout at {path}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("native", "icu", "reference", "all"))
+    parser.add_argument("suite", choices=("native", "icu", "reference", "all", "hosted"))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
     args = parser.parse_args()
     data = json.loads(INVENTORY.read_bytes())
     validate(data)
+    # The hosted executable gets separate network and filesystem
+    # permissions. No general verification profile may launch it.
     selected = {args.suite}
+    if args.suite == "all":
+        selected = {"build", "native", "icu", "reference"}
     if args.suite in ("native", "reference"):
         selected.add("build")
     steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
-             for group, command in checks() if group in selected or args.suite == "all"]
+             for group, command in checks() if group in selected]
     if args.list:
         for step in steps:
             print(step["group"], shlex.join(step["argv"]))
         return 0
 
+    if args.suite == "hosted":
+        try:
+            check_hosted_dependencies(data["upstream"])
+        except (ValueError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
     compiler = shutil.which("omega")
     if not compiler:
         parser.error("omega is required on PATH, see README.md")
