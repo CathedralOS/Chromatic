@@ -95,6 +95,12 @@ For example, the HTML tokenizer receives normalized newlines, while a
 decoded attribute can contain CR. Both use the Infra definition of ASCII
 whitespace, which excludes vertical tab. CSS, layout and accessibility can
 use these rules without importing the tokenizer.
+[Word matching](../source/subsystems/infra/words.omg) gives CSS and DOM
+one rule for token boundaries. Each caller selects its case policy.
+Class lookup tests every requested token against the attribute value
+without allocating a token set. Its worst-case scan cost per element
+is proportional to the attribute length times the number of requested
+tokens, including duplicates. The session limits requests to 1,024 bytes.
 
 The [UTF-8 scalar writer](../source/subsystems/infra/utf8.omg) takes an
 output slice, offset and scalar. It returns the number of bytes written,
