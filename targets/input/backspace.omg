@@ -1,0 +1,63 @@
+use {chromatic_engine}/subsystems/input/caret.omg;
+use {strings}/operations/ucd/grapheme.omg as ucd;
+use {strings}/encodings/unicode/utf8.omg;
+use graphemes.omg;
+
+// In Linux text fields a backward deletion can be smaller than the
+// cursor step. Ordinary marks, Jamo and Indic letters lose one scalar.
+// For emoji suffixes keep the complete cluster in this first profile.
+machine grouped(
+    value: u32
+) -> bool8
+    reaches none
+{
+    let bits: u8 = |ucd|::grapheme_raw_props(value);
+    |ucd|::is_extended_pictographic(bits) || |ucd|::grapheme_break_class(bits) == |ucd|::GBP_REGIONAL_INDICATOR || (value >= 0x1f3fb && value <= 0x1f3ff)
+        || value == 0x20e3 || value == 0xe007f || (value >= 0xfe00 && value <= 0xfe0f) || (value >= 0xe0100 && value <= 0xe01ef)
+}
+
+machine previous(
+    text: @[u8],
+    i: u64
+) -> u64
+    requires i < text.length
+    ensures result <= i
+    terminates by i
+    reaches none
+{
+    transition {
+        i == 0 || (text[i] & 0xc0u8) != 0x80u8 -> i,
+        _ -> previous(text, i - 1)
+    }
+}
+
+public machine locate(
+    text: @[u8],
+    offset: u64
+) -> |caret|::Neighbors
+    reaches none
+{
+    let pair: |caret|::Neighbors = |graphemes|::locate(text, offset);
+    let rejected: |caret|::Neighbors = |caret|::Neighbors::Unsupported;
+    let result: |caret|::Neighbors = match pair {
+        |caret|::Neighbors::Unsupported -> rejected,
+        |caret|::Neighbors::Ready { left, right } ->
+            match {
+                offset == 0 -> pair,
+                offset > text.length -> rejected,
+                _ -> {
+                    let start: u64 = previous(text, offset - 1);
+                    match |utf8|::decode_utf8_scalar(text, start) {
+                        |utf8|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                            match {
+                                start < left || byte_length != offset - start -> rejected,
+                                grouped(scalar_value) -> pair,
+                                _ -> |caret|::Neighbors::Ready { left: start, right: right }
+                            },
+                        _ -> rejected
+                    }
+                }
+            }
+    };
+    result
+}

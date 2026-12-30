@@ -122,6 +122,9 @@ def checks():
     yield "input-unicode", "omega build --build-dir build/targets/input targets/input/build.omg </dev/null"
     yield "input-unicode", "python3 -m tests.automation.graphemes"
     yield "input-unicode", "omega build --build-dir build/targets/editor --profile editor --compare-tests targets/input/build.omg </dev/null"
+    yield "input-unicode", "omega build --build-dir build/targets/input-session targets/input/browser_build.omg </dev/null"
+    yield "input-unicode", "node --test tests/automation/unicode/native.test.mjs"
+    yield "input-unicode-reference", "node --test tests/automation/unicode/reference.test.mjs"
     yield "javascript-unicode", "omega build --build-dir build/targets/javascript --compare-tests targets/javascript/build.omg </dev/null"
     yield "encoding", "omega build --build-dir build/targets/encoding targets/encoding/build.omg </dev/null"
     yield "encoding", "python3 tests/encoding.py -v"
@@ -208,7 +211,7 @@ def check_dependencies(suite, upstream):
     siblings = {"quic-doq": ("Network", "Cryptography"), "quic-dnssec": ("Network", "Cryptography"), "dnssec": ("Network", "Cryptography"),
                 "quic": ("Network", "Cryptography"), "hosted": ("Network", "Cryptography"), "encoding": ("Strings",),
                 "encoding-reference": ("Strings",), "javascript-unicode": ("Strings",),
-                "input-unicode": ("Strings",)}
+                "input-unicode": ("Strings",), "input-unicode-reference": ("Strings",)}
     for name in siblings.get(suite, ()):
         path = ROOT.parent / name
         pin = upstream[name.lower()]["commit"]
@@ -221,7 +224,7 @@ def check_dependencies(suite, upstream):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
-        "input-unicode", "javascript-unicode", "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions",
+        "input-unicode", "input-unicode-reference", "javascript-unicode", "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions",
         "literal-reference", "numeric-reference",
         "test262-index", "test262-reference", "test262-native",
         "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
@@ -243,6 +246,8 @@ def main():
         selected.add("latin-pixels")
     if args.suite == "latin-reference" or "latin-pixels" in selected:
         selected.add("latin")
+    if args.suite == "input-unicode-reference":
+        selected.add("input-unicode")
     if args.suite == "encoding-reference":
         selected.add("encoding")
     if args.suite == "shaping-reference":

@@ -6,10 +6,16 @@ import {openPage} from './page.mjs';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {checkDocument, installChromiumFace, loadTextProfile} from './text.mjs';
-import {withNative} from './native.mjs';
+import {withNative, withUnicodeInput} from './native.mjs';
 import {withChromium} from '../reference/session.mjs';
 
-export async function withBrowser({backend, textProfile}, run) {
+export async function withBrowser({backend, textProfile, inputProfile}, run) {
+  if (inputProfile !== undefined) {
+    if (inputProfile !== 'unicode' || backend !== 'native' || textProfile !== undefined) {
+      throw new TypeError('Expected native Unicode input without a text profile');
+    }
+    return withUnicodeInput(run);
+  }
   const profile = textProfile === undefined ? undefined : await loadTextProfile(textProfile);
   if (backend === 'native') return withNative(run, undefined, profile);
   if (backend !== 'chromium') throw new Error('Select native or chromium explicitly');
