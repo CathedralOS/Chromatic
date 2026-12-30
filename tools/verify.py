@@ -20,6 +20,7 @@ def checks():
     # pass command text to a shell. Run build-dependent tests in order.
     yield "build", "omega build build.omg </dev/null"
     yield "native", "node --test tools/automation/native.test.mjs"
+    yield "native", "python3 tests/measure.py --backend native --repeats 1"
     for test in ("session", "paint", "tree_runner"):
         yield "native", f"python3 tests/{test}.py -v"
     yield "native", "python3 tests/trees.py --backend native"
@@ -48,6 +49,7 @@ def checks():
     yield "reference", "node --test tools/automation/*.test.mjs"
     yield "reference", "node --test tools/reference/*.test.mjs"
     yield "reference", "node --test tests/reference.mjs"
+    yield "reference", "python3 tests/measure.py --repeats 1"
     yield "reference", "python3 tests/reftests.py --compare-chromium -v"
     yield "reference", "python3 tests/trees.py --backend chromium --check-baseline"
     for test in ("blink", "style_blink", "box_blink", "control_bounds", "paint_blink", "sheet_blink"):
