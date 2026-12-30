@@ -29,6 +29,20 @@ class TextTests(unittest.TestCase):
                 with self.subTest(mode=mode, source=source):
                     self.render(source, mode, status=65)
 
+    def test_cascaded_face_requires_the_matching_renderer(self):
+        latin = "font:20px/20px DejaVuSans"
+        for mode in ("boxes", "png", "boxes-ahem", "png-ahem"):
+            with self.subTest(mode=mode):
+                self.render(f'<div style="{latin}">ABC', mode, status=65)
+                self.render(f'<style>div{{{latin}!important}}</style><div style="{FONT}">ABC',
+                            mode, status=65)
+        for mode in ("boxes-ahem", "png-ahem"):
+            expected = self.render(f'<div style="{FONT}">ABC', mode)
+            self.assertEqual(self.render(f'<style>div{{{latin}}}</style><div style="{FONT}">ABC',
+                                         mode), expected)
+            self.assertEqual(self.render(f'<div style="{FONT}!important;{latin}">ABC', mode),
+                             expected)
+
     def test_word_split_by_comment(self):
         start = f'<main style="{FONT};width:40px">'
         for mode in ("boxes-ahem", "png-ahem"):

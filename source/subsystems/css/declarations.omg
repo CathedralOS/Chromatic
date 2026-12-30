@@ -28,9 +28,23 @@ data DisplaySlot [copy] {
     specificity: u64;
 }
 
+// Only fixture families at 20px size and 20px line height are accepted.
+// An unset family inherits without inheriting the parent's cascade rank.
+public data Face [copy] {
+    case Default;
+    case Ahem;
+    case DejaVuSans;
+}
+
+data FontSlot [copy] {
+    value: Face;
+    important: bool8;
+    specificity: u64;
+}
+
 public data Winners [copy] {
     display: DisplaySlot;
-    ahem: bool8;
+    font: FontSlot;
     width: Dimension;
     height: Dimension;
     foreground: Slot;
@@ -40,7 +54,7 @@ public data Winners [copy] {
 
 public data Style [copy] {
     display: Display;
-    ahem: bool8;
+    face: Face;
     width: |size|::Length;
     height: |size|::Length;
     foreground: u32;
@@ -146,9 +160,10 @@ machine priority(
     input[start] == 33 && equal(@input[word..stop], "important") && |syntax|::skip(input, stop) == input.length
 }
 
-// Only the controlled 20px/20px Ahem shorthand is supported. Read the
+// Only the controlled 20px/20px shorthand is supported. Read the
 // three tokens separately so comments cannot join split dimensions or names.
 machine fixture_font(
+    slot: @mutable FontSlot,
     input: @[u8],
     size: @[u8],
     slash: u64
@@ -164,7 +179,22 @@ machine fixture_font(
             let family: u64 = |syntax|::skip(input, end);
             let stop: u64 = |syntax|::token_end(input, family);
             let rest: u64 = |syntax|::skip(input, stop);
-            equal(@input[height..end], "20px") && equal(@input[family..stop], "ahem") && (rest == input.length || priority(input, rest))
+            let face: Face = match {
+                equal(@input[family..stop], "ahem") -> Face::Ahem,
+                equal(@input[family..stop], "dejavusans") -> Face::DejaVuSans,
+                _ -> Face::Default
+            };
+            let important: bool8 = rest < input.length;
+            match {
+                !equal(@input[height..end], "20px") || (face in Face::Default) -> false,
+                important && !priority(input, rest) -> false,
+                slot.important && !important -> true,
+                _ -> {
+                    slot.value = face;
+                    slot.important = important;
+                    true
+                }
+            }
         }
     };
     valid
@@ -190,11 +220,7 @@ machine declaration(
             let token: @[u8] = @input[first..end];
             let important: bool8 = rest < input.length;
             match {
-                equal(property, "font") -> {
-                    let accepted: bool8 = fixture_font(input, token, rest);
-                    winners.ahem = winners.ahem || accepted;
-                    accepted
-                },
+                equal(property, "font") -> fixture_font(@mutable winners.font, input, token, rest),
                 rest < input.length && !priority(input, rest) -> false,
                 equal(property, "display") -> display(@mutable winners.display, token, important),
                 equal(property, "width") -> dimension(@mutable winners.width, token, important),
@@ -381,9 +407,14 @@ public machine cascade(
     offer_color(@mutable winners.background, rule.background, specificity);
     offer_size(@mutable winners.width, rule.width, specificity);
     offer_size(@mutable winners.height, rule.height, specificity);
-    // Every accepted font declaration has the same value at every rank.
-    // Unsupported alternatives still reject the rule even at lower priority.
-    winners.ahem = winners.ahem || rule.ahem;
+    let font: FontSlot = rule.font;
+    match !(font.value in Face::Default) && outranks(font.important, specificity, winners.font.important, winners.font.specificity) {
+        true -> {
+            winners.font = font;
+            winners.font.specificity = specificity;
+        },
+        false -> {}
+    };
     winners.rejected = winners.rejected || rule.rejected;
 }
 
@@ -404,7 +435,10 @@ public machine finish(
     Result {
         style: Style {
             display: winners.display.value,
-            ahem: winners.ahem || parent.ahem,
+            face: match winners.font.value in Face::Default {
+                true -> parent.face,
+                false -> winners.font.value
+            },
             width: |size|::resolve(winners.width.value, parent.width),
             height: |size|::resolve(winners.height.value, parent.height),
             foreground: foreground,
