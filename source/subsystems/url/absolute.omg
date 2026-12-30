@@ -62,7 +62,7 @@ public machine origin(
     let prefix: u64 = |authority|::width(row.protocol);
     let length: u64 = match {
         !(row.status in |authority|::Status::Ready) -> 0,
-        row.opaque_path -> put(output, 0, "null", 0),
+        row.protocol in |authority|::Scheme::Other -> put(output, 0, "null", 0),
         prefix == 0 || prefix > href.length -> 0,
         row.user != prefix + 2 || row.user > row.host || row.host >= row.path || row.path > href.length -> 0,
         row.user > output.length || put(output, 0, @href[..row.user], 0) != row.user -> 0,
@@ -117,6 +117,28 @@ machine credentials(
     cursor
 }
 
+machine finish(
+    row: @mutable Record,
+    parts: |components|::Parts,
+    path: u64,
+    capacity: u64
+) -> |authority|::Status
+    reaches none
+{
+    let status: |authority|::Status = match {
+        !parts.ok || parts.path_end > parts.query_end || parts.query_end > parts.end || path > capacity || parts.end > capacity - path ->
+            |authority|::Status::Capacity,
+        _ -> {
+            row.path = path;
+            row.path_end = path + parts.path_end;
+            row.query_end = path + parts.query_end;
+            row.end = path + parts.end;
+            |authority|::Status::Ready
+        }
+    };
+    status
+}
+
 machine suffix(
     work: @[u8],
     output: @mutable [u8],
@@ -139,17 +161,7 @@ machine suffix(
         path == 0 || path >= output.length -> |authority|::Status::Capacity,
         _ -> {
             let parts: |components|::Parts = |components|::serialize(@work[parsed.path..parsed.end], @mutable output[path..]);
-            match {
-                !parts.ok || parts.path_end > parts.query_end || parts.query_end > parts.end || parts.end > output.length - path ->
-                    |authority|::Status::Capacity,
-                _ -> {
-                    record.path = path;
-                    record.path_end = path + parts.path_end;
-                    record.query_end = path + parts.query_end;
-                    record.end = path + parts.end;
-                    |authority|::Status::Ready
-                }
-            }
+            finish(record, parts, path, output.length)
         }
     };
     status
@@ -180,8 +192,72 @@ machine write_scheme(
     }
 }
 
+// If removing dots produced a leading "//" in a hostless path, insert
+// "/." before it in href only. Move the suffix backwards in storage to
+// preserve its bytes. The pathname span starts after the added prefix.
+machine make_room(
+    output: @mutable [u8],
+    end: u64
+)
+    requires end <= output.length, output.length - end >= 2
+    terminates by end
+    reaches none
+{
+    match end > 0 {
+        true -> {
+            let byte: u8 = output[end - 1];
+            output[end + 1] = byte;
+        },
+        false -> {
+            output[0] = 47;
+            output[1] = 46;
+        }
+    };
+    transition end > 0 {
+        true -> make_room(output, end - 1),
+        false -> {}
+    }
+}
+
+machine hostless_suffix(
+    input: @[u8],
+    output: @mutable [u8],
+    start: u64,
+    row: @mutable Record
+) -> |authority|::Status
+    requires start <= output.length
+    reaches none
+{
+    let hierarchical: bool8 = input.length > 0 && input[0] == 47;
+    let parts: |components|::Parts = match hierarchical {
+        true -> |components|::hierarchy(input, @mutable output[start..]),
+        false -> |opaque|::serialize(input, @mutable output[start..])
+    };
+    let status: |authority|::Status = match {
+        !parts.ok || parts.path_end > parts.query_end || parts.query_end > parts.end || parts.end > output.length - start -> |authority|::Status::Capacity,
+        _ -> {
+            let guard: bool8 = hierarchical && parts.path_end >= 2 && |authority|::starts(@output[start..], "//", 0);
+            row.protocol = |authority|::Scheme::Other;
+            row.opaque_path = !hierarchical;
+            row.user = start;
+            row.username_end = start;
+            row.host = start;
+            row.host_end = start;
+            match {
+                !guard -> finish(row, parts, start, output.length),
+                output.length - start - parts.end < 2 -> |authority|::Status::Capacity,
+                _ -> {
+                    make_room(@mutable output[start..], parts.end);
+                    finish(row, parts, start + 2, output.length)
+                }
+            }
+        }
+    };
+    status
+}
+
 // Absolute construction without an authority. Keep file paths, blob
-// origin lookup and hierarchical non-special URLs outside this path.
+// origin lookup and URLs with an authority outside this path.
 machine non_network(
     input: @[u8],
     output: @mutable [u8],
@@ -193,28 +269,11 @@ machine non_network(
     let status: |authority|::Status = match {
         start == 0 -> |authority|::Status::Invalid,
         |authority|::starts(input, "file:", 0) || |authority|::starts(input, "blob:", 0) -> |authority|::Status::Unsupported,
-        start < input.length && input[start] == 47 -> |authority|::Status::Unsupported,
+        input.length - start >= 2 && input[start] == 47 && input[start + 1] == 47 -> |authority|::Status::Unsupported,
         start > output.length -> |authority|::Status::Capacity,
         _ -> {
             write_scheme(@input[..start], output, 0);
-            let parts: |components|::Parts = |opaque|::serialize(@input[start..], @mutable output[start..]);
-            match {
-                !parts.ok || parts.path_end > parts.query_end || parts.query_end > parts.end || parts.end > output.length - start ->
-                    |authority|::Status::Capacity,
-                _ -> {
-                    row.protocol = |authority|::Scheme::Other;
-                    row.opaque_path = true;
-                    row.user = start;
-                    row.username_end = start;
-                    row.host = start;
-                    row.host_end = start;
-                    row.path = start;
-                    row.path_end = start + parts.path_end;
-                    row.query_end = start + parts.query_end;
-                    row.end = start + parts.end;
-                    |authority|::Status::Ready
-                }
-            }
+            hostless_suffix(@input[start..], output, start, row)
         }
     };
     status

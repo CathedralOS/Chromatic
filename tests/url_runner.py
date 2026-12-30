@@ -250,13 +250,27 @@ class URLBatch(unittest.TestCase):
         pairs = [(v, "mailto:x") for v in ("", "a", "/a", "//a", "?q")]
         pairs += [(v, None) for v in ("", "relative", "42:x", "a_:b")]
         self.assertEqual(native("native", pairs), [{"failure": True}] * len(pairs))
-        for v in ("file:x", "blob:https://a/b", "x:/a", "x://a"):
+        for v in ("file:x", "blob:https://a/b", "x://a"):
             self.assertIsNone(native("native", [(v, None)])[0])
+
+    def test_hostless_paths(self):
+        rows = native("native", [
+            ("Sc:/a/..//x?q#f", None), ("#z", "sc:/.//x?q#f"),
+            ("../a", "sc:/p/t"), (r"\b", "sc:/a/x"),
+            ("/b", "sc:/.//a"), ("q", "sc:/.//p"),
+            ("sc:/a/%2E%2E/b?x='y'", None),
+        ])
+        self.assertEqual([r["href"] for r in rows], [
+            "sc:/.//x?q#f", "sc:/.//x?q#z", "sc:/a", r"sc:/a/\b",
+            "sc:/b", "sc:/.//q", "sc:/b?x='y'"])
+        self.assertEqual(rows[0]["pathname"], "//x")
+        for row in rows:
+            self.assertEqual((row["host"], row["port"], row["origin"]), ("", "", "null"))
 
     def test_relative_refusals(self):
         rows = native("native", [
             ("https://valid", "http://bad host"), ("//", "http://a"),
-            ("a:/b", "http://a"), ("f+1.a-b://x", "http://a"), ("new", "file:///old"),
+            ("a://b", "http://a"), ("f+1.a-b://x", "http://a"), ("new", "file:///old"),
         ])
         self.assertEqual(rows, [{"failure": True}, {"failure": True}, None, None, None])
 
