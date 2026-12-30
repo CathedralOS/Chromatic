@@ -766,13 +766,13 @@ finds delimiters and checks flags. The [value decoder](javascript.md#utf-16-stri
 writes UTF-16 code units for quoted strings and individual template parts.
 The [Script parser](javascript.md#script-recognition) recognizes a
 subset of expressions, declarations and directive prologues. Continue
-with expression precedence, automatic semicolon insertion beyond EOF,
+with expression precedence, remaining semicolon insertion rules,
 nested statements and Pattern grammar.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has executed zero. In the
 [native syntax comparison](verification.md#native-script-recognition),
-603 negative cases and 13 acceptance controls match. Another 8,374
+603 negative cases and 21 acceptance controls match. Another 8,366
 Scripts are unsupported and 205 Module cases remain unrun. The
 [Chromium parse comparison](verification.md#test262-script-parsing)
 tracks 18 discrepancies and leaves Module inputs unrun. Track parse and early errors
