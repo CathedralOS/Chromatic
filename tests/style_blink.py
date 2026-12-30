@@ -26,6 +26,10 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<div id=Ω class="Éco -猫" DATA-中文=中文></div>'
+             '<p class="éco 🚀"></p><span class="e&#769;co">',
+             ['body > #Ω.Éco.-猫[DATA-中文=中文]', '#ω', '.éco', '.🚀 + .e\u0301co',
+              '[class~=ÉCO i]', '.ÉCO, [data-中文*=文]']),
             ('<div id=abc-def class="ABC&#12;xyz"></div><p id=abc><p id=Abcd>',
              ['body > [class~=abc i][class~=xyz]', '[id|=abc]', '[id^=ab][id$=CD i]',
               '[id*="c-"] + p', '[id^=ABC]', '[class~=ABC] ~ [id*=bc]']),

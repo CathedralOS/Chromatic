@@ -160,7 +160,7 @@ background. It resolves foreground first for `currentColor` and flags any
 unsupported or invalid declarations. Full CSS tokenization, property grammars,
 general shorthand expansion, custom properties, cascade layers and external sheets remain open.
 
-The [selector tests](../tests/omega/css/selectors.omg) exercise 73 groups on native
+The [selector tests](../tests/omega/css/selectors.omg) exercise 78 groups on native
 and Psi. The matcher reserves zero for unsupported or malformed lists and
 one for valid lists with no match. Subtract two from a match to obtain the
 greatest matching specificity, packed as three bytes for IDs, classes plus attributes, and
@@ -168,7 +168,7 @@ types. The matcher rejects counts that exceed a byte.
 
 [Document queries](rendering.md#document-queries) use the parsed mode to
 match class and ID selectors. The native engine agrees with pinned Chromium
-on 144/144 selector lists over 24 local documents. A separate seeded
+on 162/162 selector lists over 27 local documents. A separate seeded
 comparison matched 400/400 generated lists over two trees in quirks and
 standards modes. Four more selector patterns exercise all 64 three-link
 combinations each, with 256/256 matches. Attribute equality agrees on
@@ -180,8 +180,8 @@ foster parenting, inert templates and retired bodies. Active SVG and MathML rema
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. Native
-matches 116 and rejects 77. Chromium matches all 193 static cases. Next
-expand coverage of non-ASCII names, escapes and structural pseudo-classes.
+matches 125 and rejects 68. Chromium matches all 193 static cases. Next
+expand coverage of escapes and structural pseudo-classes.
 
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
