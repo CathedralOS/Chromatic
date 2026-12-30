@@ -119,6 +119,17 @@ class DocumentQueries(unittest.TestCase):
                      for state in ('enabled', 'disabled')]
         self.compare([{"html": "<!doctype html>" + "".join(groups), "selectors": selectors}])
 
+    def test_attribute_escapes(self):
+        html = ('<!doctype html><p title="a&quot;] ,+b" data-v="café"></p>'
+                '<p title="🚀" data-v="ab"></p><p title="�" data-v="&#92;"></p><p title="a b">')
+        queries = [r'[title="a\"] ,+b"]', r'[data-v="caf\e9"]', r'[data-v$="\0000E9"] + p',
+                   r'[title="\1f680"]', r'[title="\0"]', r'[title="\dfff"]', r'[title="\110000"]',
+                   r'[data-v="\\"]', r'[title="\61  b"]', r'[data-v="\000061b"]', r'[data-v="\61b"]',
+                   r'[title="\🚀"]']
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            queries.extend(['[data-v="a\\' + newline + 'b"]', '[data-v="\\61' + newline + 'b"]'])
+        self.compare([{"html": html, "selectors": queries}])
+
     def test_attribute_value_case(self):
         # HTML 4.16.2 plus case-sensitive controls, on a non-special element.
         names = """accept accept-charset align alink axis bgcolor charset checked clear codetype

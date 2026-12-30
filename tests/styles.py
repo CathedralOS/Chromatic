@@ -156,11 +156,40 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'div[id /**/ =x i]'), [3])
         self.assertEqual(query('<p>', '*, [hidden=yes]'), [0, 1, 2, 3])
         for selector in ('*, [x=]', '[id="x" ii]', '[id=0]', '[x="line\nbreak"]',
-                         '[title="unterminated]', r'[data-name="caf\e9"]'):
+                         '[title="unterminated]', r'[data-name="caf\"]'):
             with self.subTest(selector=selector):
                 result = run([ROOT / 'build/chromatic', 'query', selector], input=source.encode(),
                              cwd=ROOT, stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, b''))
+
+    def test_attribute_escapes(self):
+        source = ('<p title="a&quot;] ,+b" data-v="café"></p><p title="🚀" data-v="ab"></p>'
+                  '<p title="�" data-v="&#92;"></p><p title="a b">')
+        for selector, expected in [
+            (r'[title="a\"] ,+b"]', [3]),
+            (r'[data-v="caf\e9"]', [3]),
+            (r'[data-v$="\0000E9"] + p', [4]),
+            (r'[title="\1f680"]', [4]),
+            (r'[title="\0"]', [5]),
+            (r'[title="\dfff"]', [5]),
+            (r'[title="\110000"]', [5]),
+            (r'[data-v="\\"]', [5]),
+            (r'[title="\61  b"]', [6]),
+            (r'[data-v="\000061b"]', [4]),
+            (r'[data-v="\61b"]', []),
+            (r'[data-v^="\cA"]', []),
+            (r'[title="\🚀"]', [4]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(source, selector), expected)
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            self.assertEqual(query(source, '[data-v="a\\' + newline + 'b"]'), [4])
+            self.assertEqual(query(source, '[data-v="\\61' + newline + 'b"]'), [4])
+
+        # A maximum-length CLI selector can expand each two-byte escape.
+        selector = '[x="' + r'\0' * 509 + '"]'
+        self.assertEqual(len(selector), 1024)
+        self.assertEqual(query('<p x="' + '�' * 509 + '">', selector), [3])
 
     def test_attribute_operators(self):
         source = ('<div class="ABC&#12;xyz" data-key="ab-cd"></div>'
