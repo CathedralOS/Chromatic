@@ -1,0 +1,164 @@
+use source/subsystems/accessibility/semantics.omg;
+use source/subsystems/dom/tree.omg;
+use source/subsystems/html/tokenizer/ascii.omg;
+
+// Measured at 800 CSS px with the pinned Linux browser's default input
+// styles and 8px body margins. Zero width means no supported rectangle.
+public data Bounds [copy] {
+    x: u64;
+    y: u64;
+    width: u64;
+    height: u64;
+}
+
+const AVAILABLE: u64 = 784;
+const TEXT_WIDTH: u64 = 185;
+const CHECKBOX_ADVANCE: u64 = 20;
+
+data Line {
+    occupied: u64;
+    gap: bool8;
+    has_checkbox: bool8;
+    target_x: u64;
+    expected: u64;
+}
+
+machine named(
+    node: |tree|::Node,
+    bytes: @[u8],
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    (node.kind in |tree|::Kind::Element) && (node.space in |tree|::Space::Html) && node.start < node.name_end && node.name_end < node.stop && node.stop <= bytes.length
+        && bytes[node.name_end] == 0 && @bytes[node.start..node.name_end] == name
+}
+
+machine whitespace(
+    bytes: @[u8],
+    i: u64
+) -> bool8
+    requires i <= bytes.length
+    terminates by bytes.length - i
+    reaches none
+{
+    let ok: bool8 = match {
+        i == bytes.length -> true,
+        |ascii|::space(bytes[i]) || bytes[i] == 13 -> whitespace(bytes, i + 1),
+        _ -> false
+    };
+    ok
+}
+
+// Apply a pending collapsed space only when the next input arrives.
+// Comments neither add a space nor break an existing whitespace run.
+machine place(
+    line: @mutable Line,
+    row: |semantics|::Row,
+    selected: bool8
+) -> bool8
+    reaches none
+{
+    let gap: u64 = match line.gap {
+        true -> 4,
+        false -> 0
+    };
+    let advance: u64 = match row.checkbox {
+        true -> CHECKBOX_ADVANCE,
+        false -> TEXT_WIDTH
+    };
+    let ok: bool8 = match line.occupied > AVAILABLE {
+        true -> false,
+        false -> {
+            let left: u64 = line.occupied + gap;
+            match selected {
+                true -> {
+                    line.target_x = match row.checkbox {
+                        true -> left + 12,
+                        false -> left + 8
+                    };
+                },
+                false -> {}
+            };
+            line.occupied = left + advance;
+            line.gap = false;
+            line.has_checkbox = line.has_checkbox || row.checkbox;
+            line.expected = row.next;
+            line.occupied <= AVAILABLE
+        }
+    };
+    ok
+}
+
+machine measure(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @[|semantics|::Row],
+    line: @mutable Line,
+    body: u64,
+    target: u64,
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires rows.length == nodes.length, body < nodes.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> line.expected == 0 && line.target_x != 0,
+        remaining == 0 || id >= nodes.length -> false,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            let accepted: bool8 = match {
+                node.parent != body || node.first != 0 || node.last != 0 -> false,
+                node.kind in |tree|::Kind::Comment -> true,
+                node.kind in |tree|::Kind::Text -> {
+                    line.gap = line.gap || (line.occupied != 0 && node.start < node.stop);
+                    node.start <= node.stop && node.stop <= bytes.length && whitespace(@bytes[node.start..node.stop], 0)
+                },
+                id == line.expected && named(node, bytes, "input") -> place(line, rows[id], id == target),
+                _ -> false
+            };
+            match accepted {
+                true -> measure(nodes, bytes, rows, line, body, target, node.next, remaining - 1),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+// Use only a successful semantic projection for this DOM. Match the
+// complete projected chain against the body's direct children. A later
+// checkbox changes text baselines, and overflow invalidates the whole row.
+public machine locate(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @[|semantics|::Row],
+    target: u64
+) -> Bounds
+    reaches none
+{
+    let empty: Bounds = Bounds { x: 0, y: 0, width: 0, height: 0 };
+    let result: Bounds = match {
+        rows.length != nodes.length || target == 0 || target >= nodes.length -> empty,
+        _ -> {
+            let body: u64 = nodes[target].parent;
+            mutable line: Line;
+            line.expected = rows[0].next;
+            match {
+                body == 0 || body >= nodes.length || !named(nodes[body], bytes, "body") -> empty,
+                !measure(nodes, bytes, rows, @mutable line, body, target, nodes[body].first, nodes.length - 1) -> empty,
+                rows[target].checkbox -> Bounds { x: line.target_x, y: 11, width: 13, height: 13 },
+                _ -> {
+                    let top: u64 = match line.has_checkbox {
+                        true -> 9,
+                        false -> 8
+                    };
+                    Bounds { x: line.target_x, y: top, width: TEXT_WIDTH, height: 21 }
+                }
+            }
+        }
+    };
+    result
+}
