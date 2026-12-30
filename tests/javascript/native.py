@@ -51,9 +51,9 @@ def framing():
         if result.returncode != 65:
             raise ValueError("Expected malformed input rejection")
     # Ensure strict mode and source positions cannot leak between frames.
-    scripts = [b"'use strict';var eval", b"var eval", b"", b" " * LIMIT, b"if(x){}", b"var"]
+    scripts = [b"'use strict';var eval", b"var eval", b"", b" " * LIMIT, b"if(x){}", b"class C{}", b"var"]
     if parse(NATIVE, scripts) != [("SyntaxError", 17), (None, 8), (None, 0), (None, LIMIT),
-                                  ("unsupported", 0), ("SyntaxError", 3)]:
+                                  (None, 7), ("unsupported", 0), ("SyntaxError", 3)]:
         raise ValueError("Script framing or isolation changed")
 
 

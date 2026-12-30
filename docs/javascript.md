@@ -211,6 +211,11 @@ prologue. It has no access to a page, realm or external services.
   A block ends the Script directive prologue. A quoted expression in
   a block cannot enable strict mode. An opening brace in an initializer
   still defers to the unsupported object literal grammar.
+- An [if statement](https://tc39.es/ecma262/#sec-if-statement) needs
+  a parenthesized expression. A comma can separate operands in the
+  condition. An empty test or a trailing comma is invalid. Accept
+  a block or empty statement as the body. Defer other bodies and
+  `else` clauses.
 - A [throw statement](https://tc39.es/ecma262/#sec-throw-statement) needs
   an expression on the same line as `throw`. A line terminator inside a
   comment between them also causes a syntax error.
@@ -246,7 +251,7 @@ prologue. It has no access to a page, realm or external services.
   comma before a closing parenthesis in a group may signal arrow
   parameters. Defer those cases.
 - A [shared stack](../source/subsystems/javascript/parser/nesting.omg)
-  records opening call depths for computed keys and groups. It holds
+  records opening call depths for computed keys, conditions and groups. It holds
   128 such delimiters at once. The next opening bracket or grouping
   parenthesis reports `Unsupported`. Calls alone use no stack slots.
 - Recognize [binary expressions](../source/subsystems/javascript/parser/operators.omg)
@@ -277,7 +282,7 @@ prologue. It has no access to a page, realm or external services.
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
   breaks inside comments count. Never insert inside a call argument
-  list, computed key or group. Bracket access can continue a quoted
+  list, computed key, condition or group. Bracket access can continue a quoted
   expression across a line break, preventing it from acting as a
   directive. Defer ambiguous operator continuations.
 - A standalone quoted expression can enable strict mode only after its
@@ -309,6 +314,14 @@ separately, including the nesting limit.
 omega build --build-dir build/tests/expressions --profile expressions tests/omega/javascript/build.omg </dev/null
 build/tests/expressions/expressions_tests </dev/null
 omega run --profile expressions tests/omega/javascript/build.omg </dev/null
+```
+
+Run the [statement cases](../tests/omega/javascript/statements.omg) with their own profile.
+
+```sh
+omega build --build-dir build/tests/statements --profile statements tests/omega/javascript/build.omg </dev/null
+build/tests/statements/statements_tests </dev/null
+omega run --profile statements tests/omega/javascript/build.omg </dev/null
 ```
 
 Run scanner integration checks with the `syntax` profile.
