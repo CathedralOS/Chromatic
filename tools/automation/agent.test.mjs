@@ -440,3 +440,43 @@ test('element text rejects whole oversized UTF-8 replies and keeps the document 
     });
   }
 });
+
+test('attribute reads preserve absent, empty and decoded values on both backends', async () => {
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open('<form DATA-q="\uFEFF雪&amp;Q" data-Q=second id=f novalidate data-Ä=X>' +
+        '<input name=getAttribute><a href="../p?q=1&amp;r">link</a></form>');
+      const [form, anchor] = (await page.queryAll('form,a')).nodes;
+      assert.equal(await page.getAttribute(form.handle, 'daTA-Q'), '\uFEFF雪&Q');
+      assert.equal(await page.getAttribute(form.handle, 'noValidate'), '');
+      assert.equal(await page.getAttribute(form.handle, 'data-Ä'), 'X');
+      assert.equal(await page.getAttribute(form.handle, 'data-ä'), null);
+      assert.equal(await page.getAttribute(form.handle, ''), null);
+      assert.equal(await page.getAttribute(form.handle, 'id\0Q'), null);
+      assert.equal(await page.getAttribute(form.handle, "';throw 0;//"), null);
+      assert.equal(await page.getAttribute(anchor.handle, 'HREF'), '../p?q=1&r');
+      await assert.rejects(page.getAttribute(form.handle, null), /name/);
+      await assert.rejects(page.getAttribute(form.handle, '\ud800'), /name/);
+      await assert.rejects(page.getAttribute(form.handle, 'é'.repeat(513)), /1024/);
+      assert.equal(await page.getAttribute(form.handle, 'é'.repeat(512)), null);
+      assert.equal(await page.textContent(form.handle), 'link');
+      await page.replaceContent('<form id=new>');
+      await page.queryAll('form');
+      await assert.rejects(page.getAttribute(form.handle, 'id'), /stale/);
+      await page.close();
+    });
+  }
+});
+
+test('attribute reads enforce the UTF-8 limit before publishing a value', async () => {
+  const value = 'é'.repeat(32768);
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(`<div title="${value}" data-over="${value}!">`);
+      const [{handle}] = (await page.queryAll('div')).nodes;
+      await assert.rejects(page.getAttribute(handle, 'data-over'), /65536/);
+      assert.equal(await page.getAttribute(handle, 'title'), value);
+      await page.close();
+    });
+  }
+});

@@ -4,7 +4,9 @@ import {checkDocument} from './text.mjs';
 import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
-import {queryRequest, decodeMatches, textRequest, decodeText, querySnapshots} from './queries.mjs';
+import {
+  queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, decodeAttribute, querySnapshots,
+} from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -119,6 +121,10 @@ async function openSession(documents, assertActive, html, executable, profile, l
     textContent: handle => timed(async () => {
       const id = queries.resolve(handle);
       return decodeText(await exchange(textRequest(id)));
+    }),
+    getAttribute: (handle, name) => timed(async () => {
+      const id = queries.resolve(handle);
+      return decodeAttribute(await exchange(attributeRequest(id, name)));
     }),
     linkDestination: links.resolve,
     links: base => timed(async () => {

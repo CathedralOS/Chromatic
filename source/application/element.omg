@@ -1,0 +1,104 @@
+use application/frame.omg;
+use application/trace.omg;
+use subsystems/dom/attributes.omg;
+use subsystems/dom/text_content.omg;
+use subsystems/dom/tree.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+machine text(
+    store: @|tree|::Store,
+    id: u64
+) -> i32
+    reaches |process|::StandardOutput
+{
+    mutable payload: [u8; 65536];
+    let result: i32 = match |text_content|::element(store, id, @mutable payload[..]) {
+        |text_content|::Result::Missing -> 65,
+        |text_content|::Result::Limit -> 65,
+        |text_content|::Result::InvalidTree -> 70,
+        |text_content|::Result::Ready { size } ->
+            match {
+                size > payload.length -> 70,
+                |frame|::header(0, size) != 0 -> 74,
+                size == 0 -> 0,
+                _ -> |trace|::write(@payload[..size])
+            }
+    };
+    result
+}
+
+machine attribute(
+    store: @|tree|::Store,
+    id: u64,
+    name: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let bytes: @[u8] = |tree|::bytes(store);
+    let result: i32 = match |attributes|::get_html(store, id, name) {
+        |attributes|::Lookup::Unsupported -> 65,
+        |attributes|::Lookup::InvalidTree -> 70,
+        |attributes|::Lookup::Absent ->
+            match {
+                |frame|::header(0, 1) != 0 -> 74,
+                _ -> |trace|::write("\x00")
+            },
+        |attributes|::Lookup::Value { start, stop } ->
+            match {
+                start > stop || stop > bytes.length -> 70,
+                stop - start > 65536 -> 65,
+                |frame|::header(0, stop - start + 1) != 0 -> 74,
+                |trace|::write("\x01") != 0 -> 74,
+                start == stop -> 0,
+                _ -> |trace|::write(@bytes[start..stop])
+            }
+    };
+    result
+}
+
+machine read_attribute(
+    store: @|tree|::Store,
+    id: u64
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput
+{
+    mutable header: [u8; 4];
+    mutable name: [u8; 1024];
+    let result: i32 = match blocks? |frame|::read_word(@mutable header[..], 0) {
+        |frame|::Integer::Invalid -> 64,
+        |frame|::Integer::Failed -> 74,
+        |frame|::Integer::Ready { size } ->
+            match {
+                size > name.length -> 64,
+                _ -> {
+                    let code: i32 = blocks? |frame|::read_exact(@mutable name[..size], 0);
+                    match code == 0 {
+                        true -> attribute(store, id, @name[..size]),
+                        false -> code
+                    }
+                }
+            }
+    };
+    result
+}
+
+public machine request(
+    store: @|tree|::Store,
+    named: bool8
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput
+{
+    mutable header: [u8; 4];
+    let result: i32 = match blocks? |frame|::read_word(@mutable header[..], 0) {
+        |frame|::Integer::Invalid -> 64,
+        |frame|::Integer::Failed -> 74,
+        |frame|::Integer::Ready { size as id } ->
+            match named {
+                true -> blocks? read_attribute(store, id),
+                false -> text(store, id)
+            }
+    };
+    result
+}

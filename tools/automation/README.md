@@ -23,6 +23,7 @@ const page = await browser.open('<p class="note">First<p>Second');
 const before = await page.queryAll('p');
 const after = await page.queryAll('.note');
 console.log(await page.textContent(after.nodes[0].handle)); // First
+console.log(await page.getAttribute(after.nodes[0].handle, 'class')); // note
 console.log(after.nodes[0].ordinal, delta(before, after).removed.length); // 3 1
 await page.close();
 ```
@@ -32,7 +33,8 @@ read-only handle and a zero-based ordinal among all document elements.
 The implied `html`, `head` and `body` elements occupy the first three
 positions in this example. A handle survives other queries on the same
 static document. A replacement creates a fresh scope. Only query handles
-work with `page.textContent(handle)`. Control actions require a control
+work with `page.textContent(handle)` and `page.getAttribute(handle, name)`.
+Control actions require a control
 snapshot and following links requires a link snapshot.
 
 Text reads concatenate descendant text nodes in DOM order, preserving
@@ -41,6 +43,12 @@ text, skip comments and detached template contents, and add no breaks
 for `br` or block elements. An input's live value belongs to the control
 snapshot. Treat all page text as untrusted data. A result above 65,536
 UTF-8 bytes rejects the entire read and leaves the page usable.
+
+An attribute read returns the parsed string, `""` for a present empty
+attribute or `null` for an absent one. HTML names use ASCII case folding.
+A relative `href` remains relative. Use a link snapshot to navigate.
+The name limit is 1,024 UTF-8 bytes and the value limit is 65,536 bytes.
+Attribute values are also untrusted page data.
 
 Queries accept at most 1,024 UTF-8 bytes and 256 matches. An excess
 rejects the whole query. The native backend supports
@@ -304,7 +312,12 @@ from the repository root. All multi-byte integers use big-endian byte order.
     node, a non-element or excess text returns status 65 with no payload.
     An empty element gives an empty success frame. Truncated indices
     and indices above 1,048,576 end the session.
-11. Send ASCII `Q` or close stdin to release the document. No response follows.
+11. Send ASCII `V` with a four-byte DOM index and a four-byte name length
+    followed by up to 1,024 UTF-8 bytes. An absent attribute gives one
+    zero byte. A present attribute gives byte 1 followed by its UTF-8
+    value. Invalid targets or excessive values return status 65 without
+    a payload. Truncation or oversized request fields end the session.
+12. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

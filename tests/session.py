@@ -65,6 +65,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result.stdout, READY + UNSUPPORTED * 2 + READY +
                          b"\0" + opening(b"live"))
 
+    def test_attribute_frames(self):
+        source = opening(b"<p title=a&amp;b hidden><template><i id=x></i></template>")
+
+        def get(node, name):
+            return b"V" + pack(">I", node) + opening(name)
+
+        commands = (get(7, b"id") + get(0, b"Q") + get(4, b"none") +
+                    get(4, b"hidden") + get(4, b"TITLE"))
+        result = run(COMMAND, input=source + commands + b"Q", stdout=PIPE,
+                     timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED * 2 +
+                         b"\0" + opening(b"\0") + b"\0" + opening(b"\1") +
+                         b"\0" + opening(b"\1a&b"))
+        complete = get(4, b"title")
+        for invalid in [complete[:i] for i in range(1, len(complete))] + [b"V" + pack(">II", 4, 1025)]:
+            result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_find_does_not_activate_controls(self):
         source = opening(b"<input type=checkbox>")
         search = b"F" + opening(b"input")
