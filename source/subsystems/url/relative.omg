@@ -156,7 +156,7 @@ machine combine(
     length
 }
 
-machine failure(
+public machine failure(
     status: |authority|::Status
 ) -> |absolute|::Record
     reaches none
@@ -164,6 +164,49 @@ machine failure(
     mutable row: |absolute|::Record;
     row.status = status;
     row
+}
+
+// Return the input to the absolute parser without choosing a domain
+// provider. Both constructors must parse the base first and continue
+// with the same provider for the resolved URL.
+public data Next [copy] {
+    case Input;
+    case Joined(length: u64);
+    case Failed(status: |authority|::Status);
+}
+
+public machine prepare(
+    input: @[u8],
+    row: |absolute|::Record,
+    href: @[u8],
+    work: @mutable [u8],
+    joined: @mutable [u8]
+) -> Next
+    reaches none
+{
+    let result: Next = match {
+        !(row.status in |authority|::Status::Ready) -> Next::Failed { status: row.status },
+        input.length > work.length -> Next::Failed { status: |authority|::Status::Capacity },
+        !|bytes|::valid_utf8(input) || row.path_end > row.end || row.end > href.length -> Next::Failed { status: |authority|::Status::Unsupported },
+        _ -> {
+            let size: u64 = |authority|::preprocess(input, work);
+            let protocol: |authority|::Scheme = |authority|::scheme(@work[..size]);
+            let scheme: u64 = |authority|::width(protocol);
+            match {
+                scheme > size -> Next::Failed { status: |authority|::Status::Unsupported },
+                !same(protocol, row.protocol) && |authority|::scheme_end(@work[..size], 0) > 0 -> Next::Input,
+                row.opaque_path && (size == 0 || work[0] != 35) -> Next::Failed { status: |authority|::Status::Invalid },
+                _ -> {
+                    let count: u64 = combine(@href[..row.end], row, @work[scheme..size], joined);
+                    match count == 0 {
+                        true -> Next::Failed { status: |authority|::Status::Capacity },
+                        false -> Next::Joined { length: count }
+                    }
+                }
+            }
+        }
+    };
+    result
 }
 
 // Parse the base even when the input appears absolute. An explicit
@@ -179,26 +222,13 @@ public machine resolve(
     reaches none
 {
     let row: |absolute|::Record = |absolute|::parse(base, work, output);
-    let result: |absolute|::Record = match {
-        base.length == 0 -> failure(|authority|::Status::Invalid),
-        !(row.status in |authority|::Status::Ready) -> row,
-        input.length > work.length -> failure(|authority|::Status::Capacity),
-        !|bytes|::valid_utf8(input) || row.path_end > row.end || row.end > output.length -> failure(|authority|::Status::Unsupported),
-        _ -> {
-            let size: u64 = |authority|::preprocess(input, work);
-            let protocol: |authority|::Scheme = |authority|::scheme(@work[..size]);
-            let scheme: u64 = |authority|::width(protocol);
-            match {
-                scheme > size -> failure(|authority|::Status::Unsupported),
-                !same(protocol, row.protocol) && |authority|::scheme_end(@work[..size], 0) > 0 -> |absolute|::parse(input, work, output),
-                row.opaque_path && (size == 0 || work[0] != 35) -> failure(|authority|::Status::Invalid),
-                _ -> {
-                    let count: u64 = combine(@output[..row.end], row, @work[scheme..size], joined);
-                    match count == 0 {
-                        true -> failure(|authority|::Status::Capacity),
-                        false -> |absolute|::parse(@joined[..count], work, output)
-                    }
-                }
+    let result: |absolute|::Record = match prepare(input, row, output, work, joined) {
+        Next::Failed { status } -> failure(status),
+        Next::Input -> |absolute|::parse(input, work, output),
+        Next::Joined { length } -> {
+            match length <= joined.length {
+                true -> |absolute|::parse(@joined[..length], work, output),
+                false -> failure(|authority|::Status::Capacity)
             }
         }
     };

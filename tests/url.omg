@@ -25,18 +25,16 @@ machine offset(
     }
 }
 
-machine emit_record(
+public machine emit_record(
     row: |absolute|::Record,
-    href: @[u8]
+    href: @[u8],
+    site: |origins|::Result,
+    origin: @[u8]
 ) -> i32
     requires row.path_end <= row.query_end, row.query_end <= href.length
     reaches |process|::StandardOutput
 {
     mutable form: [u8; 16384];
-    mutable origin: [u8; 12296];
-    mutable scratch: [u8; 12296];
-    mutable inner: [u8; 12296];
-    let site: |origins|::Result = |origins|::serialize(row, href, @mutable scratch[..], @mutable inner[..], @mutable origin[..]);
     let count: u64 = match site {
         |origins|::Result::Ready { length } -> length,
         _ -> 0
@@ -89,7 +87,15 @@ machine emit(
         row.status in |authority|::Status::Unsupported -> |trace|::write("U"),
         row.status in |authority|::Status::Capacity -> |trace|::write("C"),
         row.path_end > row.query_end || row.query_end > row.end || row.end > output.length -> 70,
-        _ -> emit_record(row, @output[..row.end])
+        !(row.status in |authority|::Status::Ready) -> 70,
+        _ -> {
+            let href: @[u8] = @output[..row.end];
+            mutable origin: [u8; 12296];
+            mutable scratch: [u8; 12296];
+            mutable inner: [u8; 12296];
+            let site: |origins|::Result = |origins|::serialize(row, href, @mutable scratch[..], @mutable inner[..], @mutable origin[..]);
+            emit_record(row, href, site, @origin[..])
+        }
     };
     status
 }
@@ -97,6 +103,39 @@ machine emit(
 // Each record starts with lengths of the original input and optional
 // base. A base length of 65535 means absent. Never treat an empty base
 // as absent.
+public data Frame [copy] {
+    start: u64;
+    end: u64;
+    next: u64;
+    supplied: bool8;
+}
+
+public machine frame(
+    input: @[u8],
+    cursor: u64
+) -> Frame
+    requires cursor <= input.length, input.length <= 32768
+    reaches none
+{
+    mutable item: Frame;
+    match input.length - cursor >= 4 {
+        true -> {
+            let size: u64 = (input[cursor] as u64) * 256 + (input[cursor + 1] as u64);
+            let tag: u64 = (input[cursor + 2] as u64) * 256 + (input[cursor + 3] as u64);
+            let base: u64 = match tag == 65535 {
+                true -> 0,
+                false -> tag
+            };
+            item.start = cursor + 4;
+            item.end = cursor + 4 + size;
+            item.next = cursor + 4 + size + base;
+            item.supplied = tag != 65535;
+        },
+        false -> {}
+    };
+    item
+}
+
 machine consume(
     input: @[u8],
     cursor: u64
@@ -105,55 +144,47 @@ machine consume(
     terminates by input.length - cursor
     reaches |process|::StandardOutput
 {
+    let row: Frame = frame(input, cursor);
     let status: i32 = match {
         cursor == input.length -> 0,
-        input.length - cursor < 4 -> 65,
+        row.start <= cursor || row.start > row.end || row.end > row.next || row.next > input.length -> 65,
         _ -> {
-            let size: u64 = (input[cursor] as u64) * 256 + (input[cursor + 1] as u64);
-            let tag: u64 = (input[cursor + 2] as u64) * 256 + (input[cursor + 3] as u64);
-            let base: u64 = match tag == 65535 {
-                true -> 0,
-                false -> tag
-            };
-            let start: u64 = cursor + 4;
-            let end: u64 = start + size;
-            let next: u64 = end + base;
-            match end > input.length || next > input.length || next <= cursor {
-                true -> 65,
-                false -> {
-                    let code: i32 = emit(@input[start..end], @input[end..next], tag != 65535);
-                    match code == 0 {
-                        true -> consume(input, next),
-                        false -> code
-                    }
-                }
+            let code: i32 = emit(@input[row.start..row.end], @input[row.end..row.next], row.supplied);
+            match code == 0 {
+                true -> consume(input, row.next),
+                false -> code
             }
         }
     };
     status
 }
 
-machine read_batch(
+public data Batch [copy] {
+    case Data(size: u64);
+    case Error(code: i32);
+}
+
+public machine read_batch(
     input: @mutable [u8],
     filled: u64
-) -> i32
+) -> Batch
     requires filled <= input.length, input.length <= 32768
     terminates by input.length - filled
     blocks?
-    reaches |process|::StandardInput + |process|::StandardOutput
+    reaches |process|::StandardInput
 {
-    let status: i32 = match filled == input.length {
-        true -> 65,
+    let status: Batch = match filled == input.length {
+        true -> Batch::Error { code: 65 },
         false -> {
             match blocks? |console|::Console::read_stdin_bytes(@mutable input[filled..]) {
                 |fs|::IoResult::Ok { count } -> {
                     match {
-                        count == 0 -> consume(@input[..filled], 0),
-                        count > input.length - filled -> 74,
+                        count == 0 -> Batch::Data { size: filled },
+                        count > input.length - filled -> Batch::Error { code: 74 },
                         _ -> blocks? read_batch(input, filled + count)
                     }
                 },
-                _ -> 74
+                _ -> Batch::Error { code: 74 }
             }
         }
     };
@@ -165,6 +196,15 @@ machine entry_start()
     reaches |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit
 {
     mutable input: [u8; 32768];
-    let code: i32 = blocks? read_batch(@mutable input[..], 0);
+    let batch: Batch = blocks? read_batch(@mutable input[..], 0);
+    let code: i32 = match batch {
+        Batch::Error { code } -> code,
+        Batch::Data { size } -> {
+            match size <= input.length {
+                true -> consume(@input[..size], 0),
+                false -> 74
+            }
+        }
+    };
     |process_exit|::ProcessExit::exit_process(code);
 }
