@@ -54,8 +54,16 @@ For example, `a[href]` matches anchors with any `href`, including an empty
 string. The attribute contributes the same specificity as a class. HTML
 type and attribute names ignore ASCII case. IDs and class tokens ignore ASCII case only in full quirks
 mode. They use exact case in limited-quirks and no-quirks documents.
-Unescaped ASCII identifiers and comments between complete tokens are
-supported. Namespaces, escapes and pseudo-classes remain open.
+UTF-8 identifiers and comments between complete tokens are
+supported. Names keep their Unicode spelling. For example, `.é` differs
+from a class spelled with `e` followed by U+0301. Case-insensitive matching
+folds only ASCII. Malformed UTF-8 rejects the entire selector list.
+Document queries decode escapes in [type, class and ID names](../source/subsystems/css/matching/names.omg).
+For example, `#\31 0` matches `id="10"` and `.one\,two` matches the single
+class `one,two`. Escaped punctuation stays in the token. A final
+backslash contributes U+FFFD. A backslash followed by a newline rejects
+the list. Escapes in attribute names, unquoted operands and pseudo-class
+names remain open, as do namespaces.
 
 [Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
@@ -65,6 +73,15 @@ requires a present empty value. By default the [HTML case rules](https://html.sp
 fold ASCII for 46 names including `type` and `lang`. In quirks mode
 `#ID` can match `id="id"`, while `[id=ID]` still compares the exact value.
 The `s` flag remains unsupported.
+
+The [escape scanner](../source/subsystems/css/matching/escapes.omg)
+follows [CSS Syntax](https://drafts.csswg.org/css-syntax-3/#consume-an-escaped-code-point)
+inside quoted attribute values. For example, `[title="caf\e9"]` matches
+`title="café"`. A hex escape consumes up to six digits and one optional
+whitespace character. CRLF counts as one newline. Zero, surrogates and
+values above U+10FFFF decode to U+FFFD. Backslash followed by a newline
+continues the string. An unescaped newline or missing closing quote
+rejects the entire query before it returns any elements.
 
 The [value matcher](../source/subsystems/css/matching/values.omg) compares
 whole words separated by ASCII whitespace for `~=`. The `|=` operator checks
@@ -117,7 +134,42 @@ preceding elements of the same parent. `h2 + p` matches the immediately
 following paragraph, skipping text and comments. `h2 ~ p` matches all
 later sibling paragraphs. A selector such as `b + i ~ em` checks the
 adjacent pair together, even when other `i` elements intervene.
-Embedded stylesheets still accept only compound selector lists.
+
+For document queries, `:root` and `:scope` both select the document
+element. The [structural matcher](../source/subsystems/css/matching/structural.omg)
+checks `:first-child`, `:last-child` and `:only-child` against element
+siblings in the parsed tree. For example, `main > i:only-child` still
+matches the `i` in `<main>before<i></i>after</main>`.
+
+The `:empty` query follows pinned Chromium. A child element or any nonempty
+text node prevents a match, including whitespace-only text. Comments,
+processing instructions and detached template contents do not. The
+[Selectors Level 4 draft](https://drafts.csswg.org/selectors-4/#the-empty-pseudo)
+allows document whitespace. Track this difference separately from WPT
+rows 106 and 107, which both match their expected ID lists.
+
+The [link pseudo-classes](../source/subsystems/css/matching/pseudo.omg)
+never read browsing history. In a document query `:link` and `:any-link`
+match HTML `a` and `area` elements with an `href` attribute. An empty or
+malformed URL still qualifies. A `link` element in the head does not.
+`:visited` always yields no matches. Querying does not grant navigation
+or network access.
+
+The [form state matcher](../source/subsystems/css/matching/controls.omg)
+supports `:enabled` and `:disabled` on HTML buttons, inputs, textareas,
+selects, fieldsets, options and option groups. A disabled fieldset
+exempts the subtree of its first legend child. Each outer fieldset
+still applies its own rule. Following pinned Chromium, options and
+groups take the disabled state of an owning select into account.
+Without a select they do not inherit from a fieldset directly.
+An arbitrary element with a `disabled` attribute matches neither
+pseudo-class. These static queries confer no input permissions.
+
+The parser records which compounds need sibling, child or form traversal in
+the same pass that checks their syntax. For example, in `a:link + p:empty`,
+only the paragraph needs its children inspected. The adjacent combinator
+locates the preceding element independently. Embedded stylesheets still
+accept only compound selector lists without pseudo-classes.
 
 ### Static WPT selector cases
 
@@ -137,7 +189,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 116 | 0 | 77 | 5 |
+| Native | 193 | 150 | 0 | 43 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh

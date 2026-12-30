@@ -160,7 +160,7 @@ background. It resolves foreground first for `currentColor` and flags any
 unsupported or invalid declarations. Full CSS tokenization, property grammars,
 general shorthand expansion, custom properties, cascade layers and external sheets remain open.
 
-The [selector tests](../tests/omega/css/selectors.omg) exercise 73 groups on native
+The [selector tests](../tests/omega/css/selectors.omg) exercise 94 groups on native
 and Psi. The matcher reserves zero for unsupported or malformed lists and
 one for valid lists with no match. Subtract two from a match to obtain the
 greatest matching specificity, packed as three bytes for IDs, classes plus attributes, and
@@ -168,20 +168,24 @@ types. The matcher rejects counts that exceed a byte.
 
 [Document queries](rendering.md#document-queries) use the parsed mode to
 match class and ID selectors. The native engine agrees with pinned Chromium
-on 144/144 selector lists over 24 local documents. A separate seeded
+on 234/234 selector lists over 39 local documents. A separate seeded
 comparison matched 400/400 generated lists over two trees in quirks and
 standards modes. Four more selector patterns exercise all 64 three-link
 combinations each, with 256/256 matches. Attribute equality agrees on
 204/204 queries across 51 names in two modes with and without the ASCII
 case-insensitive flag. All six attribute operators agree on 120/120
-queries spanning ten operands and both flag settings. The comparison checks
+queries spanning ten operands and both flag settings. Quoted escapes and
+line continuations agree on 20/20 queries. Escaped type, class and ID
+names agree on 48/48 queries across two document modes. The form state
+comparison matched 16/16 ordered lists over all 64 combinations of six
+boolean attributes in one document. The comparison checks
 the ordered element positions, including empty attributes, duplicate IDs,
 foster parenting, inert templates and retired bodies. Active SVG and MathML remain open.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. Native
-matches 116 and rejects 77. Chromium matches all 193 static cases. Next
-expand coverage of non-ASCII names, escapes and structural pseudo-classes.
+matches 150 and rejects 43. Chromium matches all 193 static cases. Next
+expand coverage of attribute escapes, type indexing and functional pseudo-classes.
 
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
@@ -320,6 +324,12 @@ form-control snapshot uses document-scoped handles and matches 16
 textbox and checkbox records in ten fixtures against the corresponding
 subset of Chromium's AX tree. A disabled text input with readonly set
 reports disabled with the AX readonly field false.
+
+The agent API reads the [current HTML title](../source/subsystems/dom/title.omg)
+on both backends. The native walk skips detached template contents and
+foreign title elements. The CDP backend reads the document getter.
+[Tests](../tools/automation/agent.test.mjs) queue reads around a replacement
+and check the UTF-8 limit after whitespace normalization.
 
 Agents can query a static document and use a document-scoped element
 handle to [read its text and attributes](../tools/automation/README.md#query-document-elements).

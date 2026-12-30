@@ -17,7 +17,7 @@ Pass a canonical ASCII HTTPS origin with a DNS hostname, no slash, an
 independently chosen IPv4 or IPv6 literal in `peer`, and an absolute PEM
 bundle path in `caFile`. The origin determines the port. The original
 hostname remains the HTTP authority, TLS server name and certificate
-identity. Every HTTPS connection uses the numeric peer. The default
+identity. Direct HTTPS connections use the numeric peer. The default
 profile performs no name lookup. The optional [DNSSEC profile](#dnssec)
 adds an independent resolver grant. Neither profile requests a proxy or
 an alternative service. Keep the trust file and
@@ -57,6 +57,34 @@ per hop. Limits include 1,024 navigations per profile, 4,363 URL bytes,
 256 KiB encoded and 64 KiB decoded per response, five seconds per hop
 and a 35-second transport watchdog per navigation once dequeued.
 
+## Explicit CONNECT proxy
+
+For a trusted HTTP proxy, omit `peer` and set `connectProxy` to a
+canonical HTTP origin with a numeric IPv4 or bracketed IPv6 address.
+No credentials, path, query or fragment are allowed on this origin.
+The proxy sees the destination hostname and port in plaintext. It
+resolves the hostname and selects the destination address, so only
+use this mode when the proxy is trusted to enforce address policy.
+TLS still authenticates the granted HTTPS name with the supplied CA.
+
+The [worker](../targets/origin/worker.omg) checks the proxy grant at
+startup and uses [one private proxy profile](../targets/origin/tunnel.omg).
+The launcher never reads proxy settings from the environment. Each `openURL`
+or approved redirect opens a new tunnel. [Ordered pages](#ordered-pages)
+share a connection pool for one command. Cookie
+and HSTS updates apply to the next hop. Credentials default to omit.
+A refusal ends that request without a direct retry. A new proxy needs
+a new `withOrigin` scope. The proxy profile supports HTML navigation
+and history. It rejects DNSSEC, HTTP/3, linked CSS, WebSockets and
+event subscriptions. No proxy authentication is attempted.
+
+The [loopback test](../tests/origin.py) accepts exactly one synthetic
+authority and connects only to its local TLS peer. It checks a redirect,
+link navigation, HttpOnly cookie scope, a refused cross-origin redirect
+and a 407. Two further groups exercise ten GETs through two tunnels.
+All seven CONNECT requests omit Cookie, Authorization and Proxy-Authorization.
+Only six TLS handshakes reach the origin.
+
 ## DNSSEC
 
 Use the [validated worker](../targets/origin/validated.omg) to require
@@ -91,7 +119,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/b2b541778ee590dbaf29e129656d0e004c072395/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/5c636d38d0d8ed2755a33596b8a2c9967eea286f/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. Only a secure answer containing the original granted peer
@@ -159,7 +187,7 @@ across these trust configurations. Only use trusted provider directories
 in `LD_LIBRARY_PATH`, which the automation adapter forwards to the QUIC
 process. It does not forward that variable to the offline renderer.
 
-With a numeric grant, each navigation or redirect opens a fresh connection.
+For ordinary numeric navigation, each page or redirect opens a fresh connection.
 The page uses stream 0. With `stylesheets: true`, the worker discovers
 and checks up to eight links, then sends the whole group on streams 4
 through 32 on that same connection. The page, discovery and CSS share
@@ -185,6 +213,34 @@ during a redirect, cookie propagation, gzip documents and deflate and
 gzip styles. It sends truncated and over-limit gzip responses with new
 cookie and HSTS headers. The next successful request must still be
 upgraded and carry the previous cookie.
+
+## Ordered pages
+
+Use [`browser.navigatePages(urls)`](../tools/automation/README.md#open-ordered-pages)
+to load one to eight HTML documents in order. This method is available
+for direct numeric HTTPS, an explicit CONNECT proxy or numeric HTTP/3.
+It is unavailable with DNSSEC, linked styles or a profile socket.
+The [HTTPS](../targets/origin/worker.omg) and [HTTP/3](../targets/origin_quic/batch.omg)
+workers read the entire command and check every URL before opening a
+connection. A refused URL in the list prevents contact for the entire command. Credentials and HSTS are
+checked again for each request after the preceding response.
+
+The HTTPS worker uses one private connection pool per batch. On a
+persistent peer, eight pages use one HTTP/1.1 connection or HTTP/2
+streams 1 through 15 (odd IDs). A peer can force reconnection.
+HTTP/3 uses streams 0, 4, ..., 28 under one five-second deadline.
+A subsequent command uses a fresh pool or QUIC connection. A redirect
+stops execution without following the target. Expiry, provider failure
+and HTTP/3 GOAWAY also stop the sequence. A completed response can still be unsuitable for rendering,
+for example because of its media type or text encoding.
+
+Results retain input order. A successful entry includes a normal Page
+with its own navigation history. Check every status before accessing
+a page. Earlier accepted pages and profile updates can survive a later
+failure. Each URL counts against the 1,024-command budget and has its
+own journal ID. Events measure the elapsed batch time through receipt
+of all frames. A skipped entry reports a failure event even though its
+request was never sent.
 
 ## Linked stylesheets
 
@@ -233,6 +289,24 @@ one byte each for HTTP version and redirect count, four bytes of URL
 length, the final ASCII request URL and the remaining HTML bytes.
 Malformed or truncated framing terminates the channel.
 
+The numeric QUIC worker in CHO1 accepts command word 65,534 followed
+by a four-byte count and that many ordinary URL frames. The [shared
+batch helper](../targets/navigation/batch.omg) reads all frames before
+contact. It returns exactly one reply per URL. Status 4 with zero length
+marks a skipped tail. Status 3 includes redirects in this command. The
+[automation reader](../tools/automation/batch.mjs) requires zero redirect
+hops on success. A malformed count, oversized URL or truncated tail ends
+the worker.
+
+For `cors` startup, send four length-prefixed fields before the CHO1
+greeting. They contain the URL, numeric peer, one raw byte granting
+OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
+word 65,533 has no arguments. A successful reply begins with four-byte
+status and header length values, followed by at most 8,192 bytes of
+exposed CRLF header lines and up to 65,536 body bytes. A refused read
+has envelope status 1 and zero payload. Invalid command scope or framing
+ends the session.
+
 The optional final argument `styles` selects CHO2. Success now includes a
 four-byte HTML length before the HTML and a four-byte stylesheet count
 after it. Each attachment has a four-byte node ID and four-byte length
@@ -275,6 +349,101 @@ the whole redirect chain. Up to 128 events wait for the reader. A slow
 reader loses the oldest events and sees the loss count as `missed` on
 the next event. Call `await events.return()` to unsubscribe. Session exit
 drops unread events and completes a pending read.
+
+## Anonymous CORS reads
+
+The [CORS worker](../targets/origin/cors.omg) allows a trusted application
+to read one exact resource on a second HTTPS origin. Configure it only
+on the direct numeric TCP profile with ordinary, unstyled navigation.
+The [launcher](../tools/automation/cors.mjs) snapshots the fixed `cors`
+grant at startup. Never derive this grant from page content.
+
+| Input | Permission |
+| --- | --- |
+| `url` | One canonical HTTPS URL including the exact path and query, on a different origin with a DNS hostname |
+| `peer` | The independent numeric IPv4 or IPv6 destination for that URL |
+| `allowOptions` | Explicit boolean permission for an OPTIONS preflight when required |
+| `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
+
+After a successful source visit, call `await browser.fetchCors(url)`.
+The URL must equal the startup string. The native command carries no
+new address or header. It counts toward the profile's 1,024 operations
+and shares the navigation queue and cancellation signal. Start a new
+profile to change the grant.
+
+[Network](https://github.com/CathedralOS/Network/tree/5c636d38d0d8ed2755a33596b8a2c9967eea286f/hosted/cors)
+checks the source partition and HSTS policy and applies the profile CA
+bundle to the destination's TLS identity. Both the optional OPTIONS and
+the GET reach the approved numeric peer with the source Origin and
+without credentials. Redirects are refused. Neither response updates
+the source jar, HSTS rules or cache.
+
+The result contains the HTTP `status`, ordered `headers` pairs with
+lowercase names, and a `Uint8Array` body. Only CORS-exposed fields can
+reach the caller. Repeated fields stay separate. A shared HTTP error
+such as 403 can be read. Transport, sharing and preflight failures return
+a generic rejection with no response bytes. The adapter records no
+cross-origin response in page history or the navigation event journal.
+See the [automation example](../tools/automation/README.md#read-a-cross-origin-resource)
+and [two-peer isolation tests](../tests/origin_cors.py).
+
+## Single-use binary transfers
+
+Use the direct numeric worker with a trusted `transfer` grant to stream
+one resource at the same origin as the active page. This is an exclusive
+operation on the unstyled profile. Additional CORS, DNSSEC, CONNECT,
+QUIC, WSS and event grants are excluded. The offline renderer has no
+transfer commands.
+
+Choose the method and canonical HTTPS URL including its exact path and
+query before starting the session. A GET takes no body settings. For a
+POST or PUT, independently approve the content and pass its exact positive
+length up to 16 MiB and a trusted `provide(offset, capacity)` function.
+It may return a promise and must supply a nonempty Uint8Array up to the
+requested size. The native worker requests sequential windows up to
+8 KiB. Writes set Content-Type to application/octet-stream and derive
+Origin from the authorized page origin.
+
+[The worker](../targets/origin/transfer.omg) uses the same peer, trust
+file, partition, HSTS rules and credential selection as page navigation.
+After a successful source visit, `browser.withTransfer(url, callback)`
+consumes the grant before submitting the request. The callback receives
+a verified 2xx status, Content-Type or null, and an async byte iterator.
+Each yielded array owns its bytes. Raw headers and credentials stay
+private. The operation neither follows redirects nor retries. A write
+can reach the server even if the response fails.
+
+Consume the full body before trusting the result. A late failure can
+follow previously delivered bytes. Leaving the loop or returning from
+the callback early cancels delivery. Only a completed transfer can
+update cookies and HSTS. Exceptions escaping a callback, malformed
+frames, transport errors and profile abort close the worker. A callback
+cannot issue a nested navigation or use its iterator after its scope.
+The [automation example](../tools/automation/README.md#stream-a-binary-resource)
+shows both read and write grants.
+
+Encoded and decoded response limits are each 16 MiB. The deadline is
+30 seconds in total, 15 seconds for the head and 5 seconds for idle
+reads. Each blocking wait for a local acknowledgment or upload reply
+is bounded to 5 seconds. The launcher's 35-second watchdog also applies.
+The application must keep the JavaScript event loop responsive.
+
+For `transfer` startup, send one length-prefixed URL, a method byte
+(1 GET, 2 POST, 3 PUT) and a four-byte upload length before CHO1.
+Command word 65,532 starts the operation. The [adapter](../tools/automation/transfer.mjs)
+reads a tag byte, a two-byte length and the payload, all big-endian.
+
+| Tag | Payload | Local reply |
+| --- | --- | --- |
+| 1 | Four-byte status and up to 2,048 media type bytes | 1 for more or 0 to cancel |
+| 2 | Up to 2,048 decoded body bytes | 1 for more or 0 to cancel |
+| 3 | Four-byte upload offset and four-byte capacity | Two-byte size and that many bytes |
+| 4, 5 or 6 | Empty success, failure or cancellation | None |
+
+[Independent TLS tests](../tests/origin_transfer.py) withhold the tail
+until the consumer sees the first span, compare both uploaded bodies
+byte for byte and exercise cancellation, grant mismatch and refusal of
+replay after 307 and 421.
 
 ## Server-sent events
 

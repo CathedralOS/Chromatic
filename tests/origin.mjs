@@ -5,13 +5,23 @@ const [origin, peer, caFile, mode] = process.argv.slice(2);
 const grant = {backend: 'native', origin, peer, caFile};
 assert.match(origin, /^https:\/\/browser\.invalid:\d+$/);
 assert.ok(['127.0.0.1', '::1'].includes(peer));
+if (mode === 'tunnel' || mode === 'ordered-proxy' || mode === 'denied-proxy') {
+  delete grant.peer;
+  grant.connectProxy = process.argv[6];
+  grant.credentials = 'same-origin';
+  for (const change of [{peer}, {webSockets: true}, {serverEvents: true}, {stylesheets: true}, {http3Source: peer},
+    {connectProxy: 'http://127.1:1'}, {connectProxy: 'http://localhost:1'}, {connectProxy: 'http://127.0.0.1/path'},
+    {connectProxy: 'https://127.0.0.1'}, {connectProxy: 'http://user@127.0.0.1'}]) {
+    await assert.rejects(withOrigin({...grant, ...change}, () => assert.fail()), /grant/);
+  }
+}
 if (mode === 'styled' || mode === 'styled-h2') grant.stylesheets = true;
 if (mode === 'shared' || mode === 'anonymous' || mode === 'cancel-shared') {
   grant.profileSocket = 'wss://' + origin.slice(8) + '/chat?id=1';
   if (mode === 'shared') grant.credentials = 'same-origin';
 }
 if (mode === 'socket') grant.webSockets = true;
-if (mode === 'socket' || mode === 'pages' || mode === 'styled') grant.credentials = 'same-origin';
+if (mode === 'socket' || mode === 'pages' || mode === 'ordered' || mode === 'styled') grant.credentials = 'same-origin';
 
 const controller = new AbortController();
 grant.signal = controller.signal;
@@ -22,7 +32,43 @@ await withOrigin(grant, async browser => {
   const offline = await browser.open('');
   assert.equal(offline.navigateURL, undefined);
   await offline.close();
+  if (mode === 'ordered-h2') {
+    const urls = Array.from({length: 8}, (_, pageIndex) => origin + '/docs/h2-' + pageIndex);
+    const entries = await browser.navigatePages(urls);
+    assert.deepEqual(entries.map(entry => entry.status), Array(8).fill('ok'));
+    for (const [pageIndex, entry] of entries.entries()) {
+      const navigation = await entry.page.navigation();
+      assert.equal(navigation.requestURL, urls[pageIndex]);
+      assert.equal(navigation.version, 2);
+      await entry.page.close();
+    }
+    return;
+  }
+  if (mode === 'ordered' || mode === 'ordered-proxy') {
+    const seed = origin + '/docs/seed';
+    await assert.rejects(browser.navigatePages(Array(9).fill(seed)), /navigation URL/);
+    const denied = await browser.navigatePages([seed, 'https://other.invalid/never']);
+    assert.deepEqual(denied, [{status: 'refused'}, {status: 'refused'}]);
+    const urls = [seed, ...Array.from({length: 7}, (_, pageIndex) => origin + '/docs/page' + pageIndex)];
+    const entries = await browser.navigatePages(urls);
+    assert.deepEqual(entries.map(entry => entry.status), Array(8).fill('ok'));
+    for (const [pageIndex, entry] of entries.entries()) {
+      const navigation = await entry.page.navigation();
+      assert.equal(navigation.requestURL, urls[pageIndex]);
+      assert.equal(navigation.version, 1);
+      await entry.page.close();
+    }
+    const stopped = await browser.navigatePages([origin + '/docs/second', origin + '/start', origin + '/never']);
+    assert.deepEqual(stopped.map(entry => entry.status), ['ok', 'invalid', 'skipped']);
+    await stopped[0].page.close();
+    return;
+  }
+  if (mode === 'denied-proxy') {
+    await assert.rejects(browser.openURL(origin + '/start'));
+    return;
+  }
   if (grant.profileSocket) {
+    assert.equal(browser.navigatePages, undefined);
     assert.equal(browser.withSocket, undefined);
     await assert.rejects(browser.withProfileSocket(() => assert.fail()), /Visit a page/);
     const page = await browser.openURL(origin + '/seed');
@@ -207,6 +253,11 @@ await withOrigin(grant, async browser => {
   assert.match(before.sha256, /^[a-f0-9]{64}$/);
   const [form, away] = (await page.links()).nodes;
   assert.equal(form.name, 'Form');
+  if (mode === 'tunnel') {
+    await assert.rejects(page.follow(away.handle), /refused/);
+    await assert.rejects(page.navigateURL(origin + '/away'));
+    assert.equal(await page.navigation(), before);
+  }
   if (mode === 'pages') {
     away.href = form.href;
     await assert.rejects(page.follow(away.handle), /refused/);

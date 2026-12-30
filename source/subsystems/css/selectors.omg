@@ -1,13 +1,16 @@
-use subsystems/css/matching/values.omg;
+use subsystems/css/matching/pseudo.omg;
+use subsystems/css/matching/structural.omg;
+use subsystems/css/matching/names.omg;
 use subsystems/css/matching/tokens.omg as lex;
 use subsystems/css/matching/attribute.omg;
 use subsystems/dom/tree.omg;
 use subsystems/dom/fields.omg;
 use subsystems/infra/ascii.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 
-// HTML subset of Selectors 4, sections 5, 6 and 17.
+// HTML subset of Selectors 4, sections 5, 6, 13 and 17.
 // Each comma member is one compound with an optional type or universal
-// and class, ID and attribute selectors. No escapes or namespaces.
+// and class, ID, attribute or structural selectors. No namespaces.
 data Compound [copy] {
     present: bool8;
     gap: bool8;
@@ -44,28 +47,25 @@ machine component(
             part.present = true;
             i + 1
         },
-        start >= input.length || !|lex|::identifier(input, start) -> 0,
+        start >= input.length -> 0,
         prefix == 35 && part.ids >= 255 -> 0,
         prefix == 46 && part.classes >= 255 -> 0,
         _ -> {
-            let end: u64 = |lex|::ident_end(input, start + 1);
-            let token: @[u8] = @input[start..end];
+            let test: |lex|::Test = |names|::evaluate(input, prefix, start, name, id, classes, quirks);
             part.present = true;
-            match {
-                prefix == 35 -> {
+            part.mismatch = part.mismatch || !test.matched;
+            match prefix {
+                35 -> {
                     part.ids = part.ids + 1;
-                    part.mismatch = part.mismatch || !|values|::same(token, id, quirks);
                 },
-                prefix == 46 -> {
+                46 -> {
                     part.classes = part.classes + 1;
-                    part.mismatch = part.mismatch || !|values|::word(classes, token, quirks);
                 },
                 _ -> {
                     part.typed = true;
-                    part.mismatch = part.mismatch || !|ascii|::matches_lower(token, name, 0);
                 }
             };
-            end
+            test.next
         }
     };
     next
@@ -95,7 +95,10 @@ machine winner(
     result
 }
 
-machine attribute_test(
+machine predicate(
+    needs: @mutable |structural|::Needs,
+    context: |structural|::Context,
+    tag: @[u8],
     part: @mutable Compound,
     input: @[u8],
     attrs: @[u8],
@@ -107,7 +110,10 @@ machine attribute_test(
     let next: u64 = match {
         part.gap || part.classes >= 255 -> 0,
         _ -> {
-            let test: |attribute|::Result = |attribute|::evaluate(input, attrs, i);
+            let test: |lex|::Test = match input[i] == 91 {
+                true -> |attribute|::evaluate(input, attrs, i),
+                false -> |pseudo|::evaluate(needs, input, context, tag, attrs, i)
+            };
             part.present = true;
             part.classes = part.classes + 1;
             part.mismatch = part.mismatch || !test.matched;
@@ -118,6 +124,8 @@ machine attribute_test(
 }
 
 machine scan(
+    needs: @mutable |structural|::Needs,
+    context: |structural|::Context,
     input: @[u8],
     name: @[u8],
     attrs: @[u8],
@@ -140,27 +148,27 @@ machine scan(
             mutable fresh: Compound;
             match score == 0 {
                 true -> 0,
-                false -> scan(input, name, attrs, id, classes, quirks, i + 1, fresh, score)
+                false -> scan(needs, context, input, name, attrs, id, classes, quirks, i + 1, fresh, score)
             }
         },
         |ascii|::space(input[i]) -> {
             current.gap = part.present;
-            scan(input, name, attrs, id, classes, quirks, i + 1, current, best)
+            scan(needs, context, input, name, attrs, id, classes, quirks, i + 1, current, best)
         },
         input.length - i >= 2 && input[i] == 47 && input[i + 1] == 42 -> {
             let end: u64 = |lex|::comment_end(input, i + 2);
             match end > i && end <= input.length {
-                true -> scan(input, name, attrs, id, classes, quirks, end, part, best),
+                true -> scan(needs, context, input, name, attrs, id, classes, quirks, end, part, best),
                 false -> 0
             }
         },
         _ -> {
-            let next: u64 = match input[i] == 91 {
-                true -> attribute_test(@mutable current, input, attrs, i),
+            let next: u64 = match input[i] == 91 || input[i] == 58 {
+                true -> predicate(needs, context, name, @mutable current, input, attrs, i),
                 false -> component(@mutable current, input, name, id, classes, quirks, i)
             };
             match next > i && next <= input.length {
-                true -> scan(input, name, attrs, id, classes, quirks, next, current, best),
+                true -> scan(needs, context, input, name, attrs, id, classes, quirks, next, current, best),
                 false -> 0
             }
         }
@@ -171,8 +179,10 @@ machine scan(
 // name is the lowercase HTML local name, attrs the DOM's accepted NUL
 // key/value pairs. Zero rejects the whole list. One means no match.
 // Otherwise subtract two for the greatest matching specificity (A,B,C)
-// packed into three bytes, with at most 255 IDs and 255 class or attribute selectors combined.
-public machine match_in_mode(
+// packed into three bytes, with at most 255 IDs and 255 class, attribute or pseudo-class selectors combined.
+public machine match_at(
+    needs: @mutable |structural|::Needs,
+    context: |structural|::Context,
     mode: |tree|::Mode,
     input: @[u8],
     name: @[u8],
@@ -186,11 +196,25 @@ public machine match_in_mode(
     let class_end: u64 = |fields|::separator(attrs, classes);
     mutable first: Compound;
     let result: u64 = match {
+        !|bytes|::valid_utf8(input) -> 0,
         id < attrs.length && id_end == attrs.length -> 0,
         classes < attrs.length && class_end == attrs.length -> 0,
-        _ -> scan(input, name, attrs, @attrs[id..id_end], @attrs[classes..class_end], mode in |tree|::Mode::Quirks, 0, first, 1)
+        _ -> scan(needs, context, input, name, attrs, @attrs[id..id_end], @attrs[classes..class_end], mode in |tree|::Mode::Quirks, 0, first, 1)
     };
     result
+}
+
+public machine match_in_mode(
+    mode: |tree|::Mode,
+    input: @[u8],
+    name: @[u8],
+    attrs: @[u8]
+) -> u64
+    reaches none
+{
+    mutable standalone: |structural|::Context;
+    mutable needs: |structural|::Needs;
+    match_at(@mutable needs, standalone, mode, input, name, attrs)
 }
 
 // The current stylesheet renderer accepts no-quirks documents.

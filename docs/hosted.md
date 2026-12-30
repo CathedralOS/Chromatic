@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/b2b541778ee590dbaf29e129656d0e004c072395)
+Check out [Network](https://github.com/CathedralOS/Network/commit/5c636d38d0d8ed2755a33596b8a2c9967eea286f)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
@@ -28,9 +28,12 @@ omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null
 python3 tests/hosted.py -v
 omega build --build-dir build/targets/origin targets/origin/build.omg </dev/null
 python3 tests/origin.py -v
+python3 tests/origin_cors.py -v
+python3 tests/origin_transfer.py -v
+python3 tests/event_source.py -v
 ```
 
-The last two commands exercise [live origin sessions](origin.md) in a separate process.
+The last five commands exercise [live origin sessions](origin.md) in a separate process.
 That target can opt into [live linked styles](origin.md#linked-stylesheets)
 without a precomputed list of fixture digests.
 For local validation of a DNSSEC answer against an independently
@@ -205,7 +208,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/b2b541778ee590dbaf29e129656d0e004c072395/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/5c636d38d0d8ed2755a33596b8a2c9967eea286f/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.

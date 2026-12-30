@@ -358,6 +358,46 @@ test('link names and canonical destinations match AX in tree order', async () =>
   });
 });
 
+test('document title follows the active document on both backends', async () => {
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open('<title>First</title><title>Later</title>');
+      const [first, , second] = await Promise.all([
+        page.title(), page.replaceContent('<title> Second &amp;  final </title>'), page.title(),
+      ]);
+      assert.deepEqual([first, second], ['First', 'Second & final']);
+      for (const [source, expected] of [
+        ['<p>untitled', ''],
+        ['<title></title><title>Later</title>', ''],
+        ['<template><title>Detached</title></template><title>Live</title>', 'Live'],
+        ['<svg><title>Vector</title></svg><title>HTML</title>', 'HTML'],
+        ['<title>\t A\r\n B&#12;C&#13;D&nbsp;E \n </title>', 'A B C D\u00a0E'],
+        ['<title>\ufeff雪 &lt;b&gt; 🌊</title><form name=title></form>', '\ufeff雪 <b> 🌊'],
+        ['<title>raw <i>text</i> &amp; end', 'raw <i>text</i> & end'],
+      ]) {
+        await page.replaceContent(source);
+        assert.equal(await page.title(), expected, backend + ' ' + source);
+      }
+      await page.close();
+      await assert.rejects(page.title(), /Closed/);
+    });
+  }
+});
+
+test('document title limit counts UTF-8 bytes after whitespace collapse', async () => {
+  const limit = 'é'.repeat(32768);
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open('<title>  ' + limit + '  </title>');
+      assert.equal(await page.title(), limit);
+      await page.replaceContent('<title>' + limit + 'x</title><p>');
+      await assert.rejects(page.title(), /65536/);
+      assert.equal((await page.queryAll('p')).nodes.length, 1);
+      await page.close();
+    });
+  }
+});
+
 test('document query handles are read-only, stable and scoped on both backends', async () => {
   for (const backend of ['native', 'chromium']) {
     await withBrowser({backend}, async browser => {
@@ -372,6 +412,9 @@ test('document query handles are read-only, stable and scoped on both backends',
         removed: [first.nodes[1].handle], order: [first.nodes[0].handle]});
       assert.deepEqual((await page.queryAll('#absent')).nodes, []);
       assert.deepEqual(await page.queryAll('div, td'), first);
+      assert.deepEqual(await page.queryAll(':scope > body > div:first-child'), one);
+      assert.deepEqual(await page.queryAll('div:first-child, :root tr > td:only-child'), first);
+      await assert.rejects(page.queryAll('div, :first-child()'));
       await assert.rejects(page.queryAll(null), /selector/);
       await assert.rejects(page.queryAll('\ud800'), /selector/);
       await assert.rejects(page.queryAll('雪'.repeat(342)), /1024/);

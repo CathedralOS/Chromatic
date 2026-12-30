@@ -33,6 +33,23 @@ def exact(stream, length):
 
 
 class SessionTests(unittest.TestCase):
+    def test_title(self):
+        for html, expected in [
+            (b"<p>No title", b""),
+            (b"<title> </title><title>Later</title>", b""),
+            (b"<template><title>Hidden</title></template><title>Live</title>", b"Live"),
+            (b"<title>  A&#12;B\t &amp; C\n&#13;D&nbsp;</title>", b"A B & C D\xc2\xa0"),
+            (b"<title>\xef\xbb\xbf" + b" " * 70000 + b"Q</title>", b"\xef\xbb\xbf Q"),
+            (b"<title>" + b"x" * 65536 + b"  </title>", b"x" * 65536),
+        ]:
+            with self.subTest(html=html[:50]):
+                result = run(COMMAND, input=opening(html) + b"IIQ", stdout=PIPE, timeout=5, check=True)
+                self.assertEqual(result.stdout, READY + (b"\0" + opening(expected)) * 2)
+        long = b"<title>" + b"x" * 65535 + b" y</title>"
+        result = run(COMMAND, input=opening(long) + b"IF" + opening(b"p") + b"Q",
+                     stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + READY)
+
     def test_document_queries(self):
         source = b"<table><div id=Q></div></table><template><div id=Q></div></template>"
         command = b"F" + opening(b"table, #q, div")

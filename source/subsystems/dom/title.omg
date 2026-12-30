@@ -1,0 +1,113 @@
+use subsystems/dom/text_content.omg as text;
+use subsystems/dom/traversal.omg;
+use subsystems/dom/tree.omg;
+use subsystems/infra/ascii.omg;
+
+data Cursor [copy] {
+    used: u64;
+    gap: bool8;
+    full: bool8;
+}
+
+// Strip and collapse ASCII whitespace across direct child text runs.
+// Delay the separator until a non-space follows, so trailing whitespace
+// does not consume output capacity.
+machine append(
+    input: @[u8],
+    i: u64,
+    output: @mutable [u8],
+    state: Cursor
+) -> Cursor
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    mutable next: Cursor = state;
+    match {
+        i == input.length -> {},
+        |ascii|::space(input[i]) -> {
+            next.gap = state.used != 0;
+        },
+        state.used >= output.length -> {
+            next.full = true;
+        },
+        state.gap -> {
+            match output.length - state.used >= 2 {
+                false -> {
+                    next.full = true;
+                },
+                true -> {
+                    output[state.used] = 32;
+                    output[state.used + 1] = input[i];
+                    next.used = state.used + 2;
+                    next.gap = false;
+                }
+            };
+        },
+        _ -> {
+            output[state.used] = input[i];
+            next.used = state.used + 1;
+        }
+    };
+    transition {
+        i == input.length || next.full -> next,
+        _ -> append(input, i + 1, output, next)
+    }
+}
+
+// HTML document.title uses the first HTML title in tree order, even
+// when its text is empty. Ordinary traversal excludes template contents.
+// A nonzero root limits the walk to that title's subtree.
+machine walk(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    root: u64,
+    pos: |traversal|::Position,
+    remaining: u64,
+    output: @mutable [u8],
+    state: Cursor
+) -> |text|::Result
+    terminates by remaining
+    reaches none
+{
+    let result: |text|::Result = match {
+        pos.failed -> |text|::Result::InvalidTree,
+        state.full -> |text|::Result::Limit,
+        pos.index == 0 -> |text|::Result::Ready { size: state.used },
+        remaining == 0 || pos.index >= nodes.length -> |text|::Result::InvalidTree,
+        _ -> {
+            let node: |tree|::Node = nodes[pos.index];
+            let element: bool8 = root == 0 && (node.kind in |tree|::Kind::Element) && (node.space in |tree|::Space::Html);
+            match {
+                element && (node.start >= node.name_end || node.name_end > bytes.length) -> |text|::Result::InvalidTree,
+                element && node.start < node.name_end && node.name_end <= bytes.length && @bytes[node.start..node.name_end] == "title" -> {
+                    let start: |traversal|::Position = |traversal|::children(nodes, pos.index);
+                    walk(nodes, bytes, pos.index, start, remaining - 1, output, state)
+                },
+                _ -> {
+                    let next: |traversal|::Position = |traversal|::next(nodes, pos, root);
+                    match {
+                        root == 0 || pos.depth != 0 || !(node.kind in |tree|::Kind::Text) -> walk(nodes, bytes, root, next, remaining - 1, output, state),
+                        node.start > node.stop || node.stop > bytes.length -> |text|::Result::InvalidTree,
+                        _ -> {
+                            let cursor: Cursor = append(@bytes[node.start..node.stop], 0, output, state);
+                            walk(nodes, bytes, root, next, remaining - 1, output, cursor)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine read(
+    store: @|tree|::Store,
+    output: @mutable [u8]
+) -> |text|::Result
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    mutable initial: Cursor;
+    walk(nodes, |tree|::bytes(store), 0, |traversal|::document(nodes), nodes.length, output, initial)
+}

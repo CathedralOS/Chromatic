@@ -12,10 +12,15 @@ public data Request {
     // Numeric HTTPS already completed discovery before the page returns.
     pooled: bool8;
     hops: u64;
+    loaded: bool8;
+    transferred: bool8;
 }
 public const SHEETS: i32 = -2;
 // A control word is never the length of a navigation URL.
 public const UPGRADE: i32 = -4;
+public const BATCH: i32 = -5;
+public const CORS: i32 = -6;
+public const TRANSFER: i32 = -7;
 public const FETCH: i32 = -3;
 
 public machine begin(
@@ -46,16 +51,46 @@ public machine read(
     let result: i32 = match {
         address_length == 0 -> 0,
         address_length == 65535 && budget > 0 -> UPGRADE,
+        address_length == 65534 && !request.styles && budget > 0 -> BATCH,
+        address_length == 65533 && !request.styles && budget > 0 -> CORS,
+        address_length == 65532 && !request.styles && budget > 0 -> TRANSFER,
         budget == 0 || address_length > 4363 -> 64,
-        blocks? |frame|::read_exact(@mutable request.jobs[0].address[..address_length], 0) != 0 -> 64,
-        _ -> {
-            request.jobs[0].size = address_length;
-            request.jobs[0].max_encoded = 262144;
-            request.jobs[0].max_decoded = 65536;
-            FETCH
-        }
+        blocks? read_target(@mutable request.jobs[0], address_length) -> FETCH,
+        _ -> 64
     };
     result
+}
+
+machine read_target(
+    job: @mutable |nav|::Resource,
+    address_length: u64
+) -> bool8
+    blocks?
+    terminates?
+{
+    let ready: bool8 = address_length > 0 && address_length <= 4363 && blocks? |frame|::read_exact(@mutable job.address[..address_length], 0) == 0;
+    job.size = address_length;
+    job.max_encoded = 262144;
+    job.max_decoded = 65536;
+    job.page = |nav|::Page { .. };
+    job.version = 0;
+    ready
+}
+
+machine canonical(
+    job: @mutable |nav|::Resource,
+    grant: @[u8]
+) -> bool8 {
+    let path: u64 = job.page.target.path_length;
+    let size: u64 = grant.length +| path;
+    job.size = size;
+    path > 0 && path <= 4096 && size <= 4363 && |slice|::copy_bytes_range(grant, @mutable job.address[..], 0, 0, grant.length) && |slice|::copy_bytes_range(
+        @job.page.target.path[..],
+        @mutable job.address[..],
+        0,
+        grant.length,
+        path
+    )
 }
 
 public machine page(
@@ -71,17 +106,8 @@ public machine page(
         false -> 0
     };
     let outcome: u8 = request.jobs[0].page.outcome;
-    let path: u64 = request.jobs[0].page.target.path_length;
-    let next: u64 = grant.length +| path;
     let moved: bool8 = outcome == |nav|::REDIRECT && (status == |nav|::STOPPED || status == |nav|::REDIRECT);
-    let valid: bool8 = (outcome == |nav|::OK || moved) && path > 0 && path <= 4096 && next <= 4363 && |slice|::copy_bytes_range(
-        grant,
-        @mutable request.jobs[0].address[..],
-        0,
-        0,
-        grant.length
-    ) && |slice|::copy_bytes_range(@request.jobs[0].page.target.path[..], @mutable request.jobs[0].address[..], 0, grant.length, path);
-    request.jobs[0].size = next;
+    let valid: bool8 = (outcome == |nav|::OK || moved) && canonical(@mutable request.jobs[0], grant);
     let result: i32 = match {
         status == |nav|::REFUSED || outcome == |nav|::REFUSED -> |frame|::header(1, 0),
         moved && valid && request.hops < 5 -> {
@@ -92,7 +118,10 @@ public machine page(
         !valid || status != |nav|::OK || outcome != |nav|::OK -> |frame|::header(2, 0),
         !accepted(@request.jobs[0]) -> |frame|::header(3, 0),
         request.styles && request.pooled -> complete(request, status),
-        !request.styles -> emit(@request.jobs[0], request.hops, false, @request.batch),
+        !request.styles -> {
+            request.loaded = true;
+            emit(@request.jobs[0], request.hops, false, @request.batch)
+        },
         _ -> {
             let ready: bool8 = blocks? |css|::collect(grant, @request.jobs[0], @mutable request.batch.discovery, @mutable request.batch.jobs[..]);
             match {

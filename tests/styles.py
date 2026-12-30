@@ -81,6 +81,64 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'main + em'), [10])
         self.assertEqual(query('<div><span>', 'div + span'), [])
 
+    def test_form_state(self):
+        source = ('<fieldset disabled><input><legend><input><fieldset disabled>'
+                  '<legend><input></legend><input></fieldset></legend><legend><input></legend>')
+        self.assertEqual(query(source, ':enabled'), [6, 9])
+        self.assertEqual(query(source, ':disabled'), [3, 4, 7, 10, 12])
+        self.assertEqual(query(source, 'legend:disabled, legend:enabled'), [])
+        source = ('<fieldset disabled><option></option><optgroup><option></optgroup>'
+                  '<button></button><output disabled></output></fieldset>')
+        self.assertEqual(query(source, ':enabled'), [4, 5, 6])
+        self.assertEqual(query(source, ':disabled'), [3, 7])
+        self.assertEqual(query('<div disabled><a href disabled><input readonly type=hidden>', ':enabled'), [5])
+        self.assertEqual(query('<select disabled><option><optgroup><option></select>',
+                               ':disabled'), [3, 4, 5, 6])
+
+    def test_link_state(self):
+        source = ('<link href="#frag"><main><a name="target"></a><a href></a>'
+                  '<area href="#test" nohref><a href="http://["></a>'
+                  '<div href></div><area><a href="#frag"></a></main>')
+        self.assertEqual(query(source, '[href]'), [2, 6, 7, 8, 9, 11])
+        self.assertEqual(query(source, ':link'), [6, 7, 8, 11])
+        self.assertEqual(query(source, ':any-link'), [6, 7, 8, 11])
+        self.assertEqual(query(source, ':visited'), [])
+        self.assertEqual(query(source, 'a:link + area:any-link'), [7])
+        self.assertEqual(query(source, 'main > :LINK, :visited'), [6, 7, 8, 11])
+
+    def test_empty(self):
+        source = ('<main><p></p><p> </p><p>\t\n</p><p><!--x--><?pi abc?></p>'
+                  '<p><i></i></p><template><i></i></template></main>')
+        self.assertEqual(query(source, ':empty'), [1, 4, 7, 9, 10])
+        self.assertEqual(query(source, 'p:EMPTY'), [4, 7])
+        self.assertEqual(query(source, 'p:empty + p > :only-child:empty'), [9])
+        self.assertEqual(query(source, 'template:empty'), [10])
+        self.assertEqual(query('<p><!--x-->' + '<!--x-->' * 512 + ' ', 'p:empty'), [])
+
+    def test_structural_queries(self):
+        source = ('<!--c--><main>before<i></i>text<b>gap<!--c--><i></i></b>'
+                  '<!--c--><template><i></i></template>after</main>')
+        self.assertEqual(query(source, ':ROOT:scope:only-child'), [0])
+        self.assertEqual(query(source, ':root > :last-child > main:only-child'), [3])
+        self.assertEqual(query(source, 'main > i:first-child + b i:only-child'), [6])
+        self.assertEqual(query(source, 'main > :first-child, main > :last-child'), [4, 7])
+        self.assertEqual(query(source, 'i:only-child'), [6])
+        self.assertEqual(query(source, 'template > :first-child'), [])
+        self.assertEqual(query(source, ':scope/**/ > head:first-child'), [1])
+
+    def test_utf8_identifiers(self):
+        source = ('<div id=Ω class="Éco -猫" DATA-中文=中文></div>'
+                  '<p class="éco 🚀"></p><span class="e&#769;co">')
+        self.assertEqual(query(source, 'body > #Ω.Éco.-猫[DATA-中文=中文]'), [3])
+        self.assertEqual(query(source, '#ω'), [])
+        self.assertEqual(query(source, '.éco'), [4])
+        self.assertEqual(query(source, '.🚀 + .e\u0301co'), [5])
+        self.assertEqual(query(source, '[class~=ÉCO i]'), [3])
+        for selector in (b'*, #\x80', b'.\xc3', b'[x=\xed\xa0\x80]'):
+            result = run([ROOT / "build/chromatic", "query", selector], input=source.encode(),
+                         cwd=ROOT, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+
     def test_attribute_presence(self):
         source = '<a HREF data-a class=x>1</a><a href="">2</a><a>3</a>'
         self.assertEqual(query(source, "a[ HreF ]"), [3, 4])
@@ -98,11 +156,62 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'div[id /**/ =x i]'), [3])
         self.assertEqual(query('<p>', '*, [hidden=yes]'), [0, 1, 2, 3])
         for selector in ('*, [x=]', '[id="x" ii]', '[id=0]', '[x="line\nbreak"]',
-                         '[title="unterminated]', r'[data-name="caf\e9"]'):
+                         '[title="unterminated]', r'[data-name="caf\"]'):
             with self.subTest(selector=selector):
                 result = run([ROOT / 'build/chromatic', 'query', selector], input=source.encode(),
                              cwd=ROOT, stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, b''))
+
+    def test_escaped_names(self):
+        html = ('<!doctype html><div id="10" class="x:y a+b a,b x[1]"><i class="a.b"></i></div>'
+                '<p id="a b" class="�"><b></b></p><p id="a>b" class="🚀">')
+        for selector, expected in [
+            (r'#\31 0', [3]), (r'.x\:y', [3]), (r'.a\+b, #a\>b', [3, 7]),
+            (r'.a\,b > .a\.b', [4]), (r'.x\[1\] + p', [5]), (r'#a\ b', [5]),
+            (r'#a\20 b > b', [6]), (r'.\0  b', [6]), (r'.\0 b', []),
+            (r'd\69 v > \69', [4]), (r'.\1F680', [7]), ('.\\', [5]),
+            (r'\.x', []), (r'#\0000310', [3]), (r'.\🚀', [7]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(html, selector), expected)
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            self.assertEqual(query(html, '#\\31' + newline + '0'), [3])
+            result = run([ROOT / 'build/chromatic', 'query', '*, #a\\' + newline + 'b'],
+                         cwd=ROOT, input=html.encode(), stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b''))
+        # A terminal escape can add two bytes to a type name.
+        longest = 'x' + r'\0' * 511 + '\\'
+        self.assertEqual(len(longest), 1024)
+        self.assertEqual(query('<x' + '�' * 512 + '>', longest), [3])
+
+    def test_attribute_escapes(self):
+        source = ('<p title="a&quot;] ,+b" data-v="café"></p><p title="🚀" data-v="ab"></p>'
+                  '<p title="�" data-v="&#92;"></p><p title="a b">')
+        for selector, expected in [
+            (r'[title="a\"] ,+b"]', [3]),
+            (r'[data-v="caf\e9"]', [3]),
+            (r'[data-v$="\0000E9"] + p', [4]),
+            (r'[title="\1f680"]', [4]),
+            (r'[title="\0"]', [5]),
+            (r'[title="\dfff"]', [5]),
+            (r'[title="\110000"]', [5]),
+            (r'[data-v="\\"]', [5]),
+            (r'[title="\61  b"]', [6]),
+            (r'[data-v="\000061b"]', [4]),
+            (r'[data-v="\61b"]', []),
+            (r'[data-v^="\cA"]', []),
+            (r'[title="\🚀"]', [4]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(source, selector), expected)
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            self.assertEqual(query(source, '[data-v="a\\' + newline + 'b"]'), [4])
+            self.assertEqual(query(source, '[data-v="\\61' + newline + 'b"]'), [4])
+
+        # A maximum-length CLI selector can expand each two-byte escape.
+        selector = '[x="' + r'\0' * 509 + '"]'
+        self.assertEqual(len(selector), 1024)
+        self.assertEqual(query('<p x="' + '�' * 509 + '">', selector), [3])
 
     def test_attribute_operators(self):
         source = ('<div class="ABC&#12;xyz" data-key="ab-cd"></div>'
@@ -121,6 +230,8 @@ class SelectorQueries(unittest.TestCase):
             ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
             ([""], b"", 65), (["*, [hidden==yes]"], b"<p>", 65),
             (["*, [x~ =y]"], b"<p>", 65), (["[x^=]"], b"<p>", 65),
+            ([":scope, :only-child()"], b"<p>", 65), ([":first-child-x"], b"<p>", 65),
+            ([": :last-child"], b"<p>", 65), ([":root, ::root"], b"<p>", 65),
             (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
         ]:

@@ -26,6 +26,29 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<fieldset disabled><input><legend><input><fieldset disabled>'
+             '<legend><input></legend><input></fieldset></legend><legend><input></legend>'
+             '</fieldset><input type=hidden readonly><a href disabled></a><output disabled></output>',
+             [':enabled', ':DISABLED', ':enabled:only-child', 'legend:enabled, legend:disabled',
+              'fieldset:disabled input:enabled', 'input:disabled + legend']),
+            ('<link href="#frag"><main><a name="target"></a><a href></a>'
+             '<area href="#test" nohref><a href="http://["></a>'
+             '<div href></div><area><a href="#frag"></a></main>',
+             ['[href]', ':link', ':any-link', ':visited', 'a:link + area:any-link',
+              'main > :LINK, :visited']),
+            ('<main><p></p><p> </p><p>\t\n</p><p><!--x--><?pi abc?></p>'
+             '<p><i></i></p><template><i></i></template></main>',
+             [':empty', 'p:EMPTY', 'p:empty + p > :only-child:empty', 'template:empty',
+              'main > :first-child:empty', 'main:empty, :empty > *']),
+            ('<!--c--><main>before<i></i>text<b>gap<!--c--><i></i></b>'
+             '<!--c--><template><i></i></template>after</main>',
+             [':ROOT:scope:only-child', ':root > :last-child > main:only-child',
+              'main > i:first-child + b i:only-child', 'main > :first-child, main > :last-child',
+              'i:only-child', 'template > :first-child']),
+            ('<div id=Ω class="Éco -猫" DATA-中文=中文></div>'
+             '<p class="éco 🚀"></p><span class="e&#769;co">',
+             ['body > #Ω.Éco.-猫[DATA-中文=中文]', '#ω', '.éco', '.🚀 + .e\u0301co',
+              '[class~=ÉCO i]', '.ÉCO, [data-中文*=文]']),
             ('<div id=abc-def class="ABC&#12;xyz"></div><p id=abc><p id=Abcd>',
              ['body > [class~=abc i][class~=xyz]', '[id|=abc]', '[id^=ab][id$=CD i]',
               '[id*="c-"] + p', '[id^=ABC]', '[class~=ABC] ~ [id*=bc]']),
@@ -80,6 +103,46 @@ class DocumentQueries(unittest.TestCase):
             selectors = [', '.join(group() for _ in range(rng.randint(1, 3))) for _ in range(100)]
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
+
+    def test_control_products(self):
+        # Compare the whole ordered result set for all 64 combinations
+        # of six independent boolean attributes in a single document.
+        groups = []
+        for outer, inner, field, select, group, option in product(('', ' disabled=false'), repeat=6):
+            groups.append(
+                f'<fieldset{outer}><span></span><legend><fieldset{inner}><legend><input{field}></legend>'
+                f'<textarea{field}></textarea></fieldset></legend><legend><input{field}></legend>'
+                f'<select{select}><option{option}><optgroup{group}><option{option}></select>'
+                f'<button{field}></button></fieldset>')
+        selectors = [f'{name}:{state}' for name in ('', 'input', 'button', 'textarea', 'fieldset',
+                                                    'select', 'optgroup', 'option')
+                     for state in ('enabled', 'disabled')]
+        self.compare([{"html": "<!doctype html>" + "".join(groups), "selectors": selectors}])
+
+    def test_escaped_names(self):
+        html = ('<div id="10" class="x:Y a+b a,b x[1]"><i class="a.b"></i></div>'
+                '<p id="a b" class="�"><b></b></p><p id="a>b" class="🚀">'
+                '<p id="#foo:bar" class="test.foo[5]bar -1">')
+        queries = [r'#\31 0', r'.x\:y', r'.x\3a Y', r'.a\+b, #a\>b',
+                   r'.a\,b > .a\.b', r'.x\[1\] + p', r'#a\ b', r'#a\20 b > b',
+                   r'.\0  b', r'.\0 b', r'd\69 v > \69', r'.\1F680',
+                   '.\\', r'\.x', r'#\0000310', r'.\🚀', r'#\#foo\:bar',
+                   r'.test\.foo\[5\]bar', r'.-\31', r'.\2d 1']
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            queries.append('#\\31' + newline + '0')
+        self.compare([{"html": prefix + html, "selectors": queries}
+                      for prefix in ('', '<!doctype html>')])
+
+    def test_attribute_escapes(self):
+        html = ('<!doctype html><p title="a&quot;] ,+b" data-v="café"></p>'
+                '<p title="🚀" data-v="ab"></p><p title="�" data-v="&#92;"></p><p title="a b">')
+        queries = [r'[title="a\"] ,+b"]', r'[data-v="caf\e9"]', r'[data-v$="\0000E9"] + p',
+                   r'[title="\1f680"]', r'[title="\0"]', r'[title="\dfff"]', r'[title="\110000"]',
+                   r'[data-v="\\"]', r'[title="\61  b"]', r'[data-v="\000061b"]', r'[data-v="\61b"]',
+                   r'[title="\🚀"]']
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            queries.extend(['[data-v="a\\' + newline + 'b"]', '[data-v="\\61' + newline + 'b"]'])
+        self.compare([{"html": html, "selectors": queries}])
 
     def test_attribute_value_case(self):
         # HTML 4.16.2 plus case-sensitive controls, on a non-special element.

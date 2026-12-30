@@ -11,6 +11,9 @@ import {networkJournal} from './events.mjs';
 import {eventSources} from './event-source.mjs';
 import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
+import {authorizeTransfer, transferSession} from './transfer.mjs';
+import {authorizeCors, readCors} from './cors.mjs';
+import {encodePages, readPages} from './batch.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
 const validated = fileURLToPath(new URL('../../build/targets/origin_dnssec/chromatic_origin_dnssec', import.meta.url));
@@ -28,31 +31,31 @@ function attachments(bytes) {
   const count = bytes.readUInt32BE();
   if (count > 8) throw new Error('Too many stylesheets');
   const seen = new Set();
-  let at = 4;
-  for (let i = 0; i < count; i++) {
-    if (at + 8 > bytes.length) throw new Error('Truncated stylesheet');
-    const node = bytes.readUInt32BE(at);
-    const n = bytes.readUInt32BE(at + 4);
-    if (!node || node > 1048576 || seen.has(node) || n > 65536) throw new Error('Invalid stylesheet');
+  let offset = 4;
+  for (let sheetIndex = 0; sheetIndex < count; sheetIndex++) {
+    if (offset + 8 > bytes.length) throw new Error('Truncated stylesheet');
+    const node = bytes.readUInt32BE(offset);
+    const sheetLength = bytes.readUInt32BE(offset + 4);
+    if (!node || node > 1048576 || seen.has(node) || sheetLength > 65536) throw new Error('Invalid stylesheet');
     seen.add(node);
-    at += 8 + n;
+    offset += 8 + sheetLength;
   }
-  if (at !== bytes.length) throw new Error('Invalid stylesheet lengths');
+  if (offset !== bytes.length) throw new Error('Invalid stylesheet lengths');
   return count ? bytes : undefined;
 }
 
 function decode(origin, bytes, id, styled, http3) {
   const version = bytes[0];
   const redirects = bytes[1];
-  const n = bytes.readUInt32BE(2);
-  if ((http3 ? version !== 3 : ![1, 2].includes(version)) || redirects > 5 || !n || n > 4363 || n + 6 > bytes.length ||
-      (styled && bytes.length < n + 14)) throw new Error('Invalid origin response');
-  const requestURL = bytes.toString('latin1', 6, 6 + n);
+  const urlLength = bytes.readUInt32BE(2);
+  if ((http3 ? version !== 3 : ![1, 2].includes(version)) || redirects > 5 || !urlLength || urlLength > 4363 || urlLength + 6 > bytes.length ||
+      (styled && bytes.length < urlLength + 14)) throw new Error('Invalid origin response');
+  const requestURL = bytes.toString('latin1', 6, 6 + urlLength);
   if (!requestURL.startsWith(origin + '/') || /[^!-~]|#/.test(requestURL)) {
     throw new Error('Invalid response URL');
   }
-  const start = n + (styled ? 10 : 6);
-  const size = styled ? bytes.readUInt32BE(n + 6) : bytes.length - start;
+  const start = urlLength + (styled ? 10 : 6);
+  const size = styled ? bytes.readUInt32BE(urlLength + 6) : bytes.length - start;
   if (size > 65536 || start + size > bytes.length) throw new Error('Invalid document length');
   const body = bytes.subarray(start, start + size);
   const linked = styled ? attachments(bytes.subarray(start + size)) : undefined;
@@ -64,6 +67,14 @@ function decode(origin, bytes, id, styled, http3) {
 
 function numeric(address) {
   return text(address, 63) && !address.includes('%') && isIP(address) !== 0;
+}
+
+function numericProxy(address) {
+  if (!text(address, 63)) return false;
+  const parsed = URL.parse(address);
+  if (!parsed || parsed.protocol !== 'http:' || parsed.origin !== address) return false;
+  const host = parsed.hostname;
+  return numeric(host.startsWith('[') ? host.slice(1, -1) : host);
 }
 
 function trustFile(path) {
@@ -86,11 +97,14 @@ function resolverArguments(config) {
 }
 
 export async function withOrigin(options, run) {
-  const {backend, origin, peer, caFile, credentials = 'omit', stylesheets = false,
+  const {backend, origin, peer, connectProxy, caFile, credentials = 'omit', stylesheets = false,
     webSockets = false, serverEvents = false, profileSocket, http3Source, signal} = options;
+  const tunnel = connectProxy !== undefined;
+  if (tunnel && (peer !== undefined || 'dnssec' in options || http3Source !== undefined || profileSocket !== undefined ||
+      serverEvents || webSockets || stylesheets || !numericProxy(connectProxy))) throw new TypeError('Invalid proxy grant');
   const resolver = 'dnssec' in options ? resolverArguments(options.dnssec) : undefined;
   if (typeof serverEvents !== 'boolean' || typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
-      !numeric(peer) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
+      (!tunnel && !numeric(peer)) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
     throw new TypeError('Invalid origin grant');
   }
   const http3 = http3Source !== undefined;
@@ -104,13 +118,24 @@ export async function withOrigin(options, run) {
       /[\0-\x20#]/.test(profileSocket) || URL.parse(profileSocket)?.href !== profileSocket)) {
     throw new TypeError('Invalid profile socket grant');
   }
+  const cors = 'cors' in options ? authorizeCors(origin, options.cors, numeric) : undefined;
+  if (cors && (tunnel || http3 || resolver || shared || stylesheets || serverEvents || webSockets)) {
+    throw new TypeError('Incompatible CORS grant');
+  }
+  const transfer = 'transfer' in options ? authorizeTransfer(origin, options.transfer) : undefined;
+  if (transfer && (cors || tunnel || http3 || resolver || shared || stylesheets || serverEvents || webSockets)) {
+    throw new TypeError('Incompatible transfer grant');
+  }
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
   if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');
   const revision = 'sha256:' + digest(await readFile(executable));
   signal?.throwIfAborted();
-  const args = [origin, peer, caFile, credentials];
+  const args = [origin, tunnel ? connectProxy : peer, caFile, credentials];
+  if (tunnel) args.push('proxy');
+  if (cors) args.push('cors');
+  if (transfer) args.push('transfer');
   if (resolver) args.push(...resolver);
   const env = {PATH: ''};
   if (http3) {
@@ -128,6 +153,7 @@ export async function withOrigin(options, run) {
   let serial = 0;
   let visited = false;
   let exclusive = false;
+  let transferred = false;
   let active = true;
   let failed = false;
   const exited = new Promise(resolve => child.once('close', resolve));
@@ -198,11 +224,88 @@ export async function withOrigin(options, run) {
   // All pages share one cookie and HSTS profile. Preserve submission order
   // across page queues and keep a rejected request from poisoning the queue.
   let queue = Promise.resolve();
-  function load(url) {
-    if (exclusive) return Promise.reject(new Error('Profile socket is active'));
-    const pending = queue.then(() => observe(url));
+  function enqueue(task) {
+    if (exclusive) return Promise.reject(new Error('Profile operation is active'));
+    const pending = queue.then(task);
     queue = pending.catch(() => {});
     return pending;
+  }
+  const load = url => enqueue(() => observe(url));
+
+  function loadPages(urls) {
+    const {count, bytes} = encodePages(urls, text);
+    return enqueue(async () => {
+      if (!active || failed) throw new Error('Origin session ended');
+      const start = performance.now();
+      const ids = Array.from({length: count}, () => ++serial);
+      for (const id of ids) journal.emit({kind: 'start', id});
+      let entries;
+      try {
+        entries = await guarded(() => {
+          child.stdin.write(bytes);
+          return readPages(read, ids, (body, id) => decode(origin, body, id, false, http3));
+        });
+      } finally {
+        const durationMs = performance.now() - start;
+        for (const [pageIndex, id] of ids.entries()) {
+          const result = entries?.[pageIndex].result;
+          if (result) {
+            visited = true;
+            const {version, redirects} = result.navigation;
+            journal.emit({kind: 'response', id, version, redirects, bytes: Buffer.byteLength(result.html), durationMs});
+          } else {
+            journal.emit({kind: signal?.aborted ? 'abort' : 'failure', id, durationMs});
+          }
+        }
+      }
+      return entries;
+    });
+  }
+
+  // A grant is consumed before the first byte can reach the server.
+  // Unhandled producer/consumer errors close the private profile. A normal
+  // iterator return explicitly cancels delivery and drains its terminal frame.
+  async function withTransfer(url, callback) {
+    if (!active || failed) throw new Error('Origin session ended');
+    if (!visited) throw new Error('Visit a page before a transfer');
+    if (url !== transfer.url || typeof callback !== 'function') throw new TypeError('Invalid transfer request');
+    if (transferred || exclusive) throw new Error('Transfer grant already used');
+    transferred = true;
+    exclusive = true;
+    function checkScope() {
+      if (!active || failed || !exclusive) throw new Error('Transfer scope ended');
+    }
+    function send(message) {
+      checkScope();
+      child.stdin.write(message);
+    }
+    async function receive(size) {
+      const bytes = await read(size);
+      checkScope();
+      return bytes;
+    }
+    try {
+      await queue;
+      return await guarded(() => Promise.race([
+        transferSession(receive, send, transfer, callback),
+        exited.then(() => { throw new Error('Origin session ended'); }),
+      ]));
+    } finally {
+      exclusive = false;
+    }
+  }
+
+  async function fetchCors(url) {
+    if (url !== cors.url) throw new TypeError('CORS URL outside grant');
+    if (!visited) throw new Error('Visit a page before a CORS request');
+    return enqueue(async () => {
+      const response = await guarded(() => {
+        child.stdin.write(Buffer.of(0, 0, 255, 253));
+        return readCors(read);
+      });
+      if (!response) throw new Error('CORS request failed');
+      return response;
+    });
   }
 
   async function withProfileSocket(callback) {
@@ -222,6 +325,8 @@ export async function withOrigin(options, run) {
 
   try {
     await guarded(async () => {
+      if (cors) child.stdin.write(cors.setup);
+      if (transfer) child.stdin.write(transfer.setup);
       if (shared) {
         const bytes = Buffer.from(profileSocket);
         const size = Buffer.alloc(4);
@@ -232,6 +337,9 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
+      loadPages: !transfer && !cors && !shared && !resolver && !stylesheets && loadPages,
+      fetchCors: cors && fetchCors,
+      withTransfer: transfer && withTransfer,
       withProfileSocket: shared && withProfileSocket,
       withSocket: sockets && sockets.withSocket, eventSource: streams && streams.open,
     });

@@ -16,6 +16,20 @@ while closing the old document invalidates the page.
 This operation takes HTML directly. It does not fetch a URL, preserve
 storage or create a navigation history entry.
 
+## Read the document title
+
+`await page.title()` reads the current HTML document in command order.
+It returns the first connected HTML title with ASCII whitespace stripped
+and collapsed. A missing or empty title returns the empty string. The
+result is untrusted page data. Both backends reject results above 65,536
+UTF-8 bytes and keep the page usable.
+
+```js
+const page = await browser.open('<title>  News &amp;   weather </title>');
+console.log(await page.title()); // News & weather
+await page.close();
+```
+
 ## Query document elements
 
 ```js
@@ -52,7 +66,7 @@ Attribute values are also untrusted page data.
 
 Queries accept at most 1,024 UTF-8 bytes and 256 matches. An excess
 rejects the whole query. The native backend supports
-[HTML compound selectors and child, descendant and sibling combinators](../../docs/rendering.md#document-queries).
+[HTML compound selectors, structural, link and form pseudo-classes, and combinators](../../docs/rendering.md#document-queries).
 Chromium uses CDP's `DOM.querySelectorAll` and its full selector grammar.
 Neither backend visits detached template contents in a document query.
 
@@ -317,7 +331,10 @@ from the repository root. All multi-byte integers use big-endian byte order.
     zero byte. A present attribute gives byte 1 followed by its UTF-8
     value. Invalid targets or excessive values return status 65 without
     a payload. Truncation or oversized request fields end the session.
-12. Send ASCII `Q` or close stdin to release the document. No response follows.
+12. Send ASCII `I` without a payload for the document title. The response
+    contains up to 65,536 UTF-8 bytes after normalization. Missing titles
+    give an empty success frame. Excess text returns status 65.
+13. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.
@@ -445,6 +462,20 @@ await withOrigin({backend: 'native', origin, peer, caFile}, async browser => {
 });
 ```
 
+To delegate destination lookup and routing to a trusted numeric
+[CONNECT proxy](../../docs/origin.md#explicit-connect-proxy), replace
+`peer` with the proxy grant. The example assumes a local proxy with
+permission to contact the granted HTTPS origin.
+
+```js
+const connectProxy = 'http://127.0.0.1:30660';
+await withOrigin({backend: 'native', origin, connectProxy, caFile}, async browser => {
+  const page = await browser.openURL(origin + '/');
+  console.log(await page.navigation());
+  await page.close();
+});
+```
+
 Use `page.navigateURL(url)` for a new absolute URL. An abort signal
 passed as `signal` to withOrigin ends network access for all its pages.
 Cached snapshots and local page actions may still be used until teardown.
@@ -470,6 +501,102 @@ try {
   await events.return();
 }
 ```
+
+### Open ordered pages
+
+With a numeric peer, explicit CONNECT proxy or numeric HTTP/3, submit up
+to eight absolute URLs in [one batch](../../docs/origin.md#ordered-pages).
+Leave linked styles, DNSSEC and the shared profile socket disabled.
+The entire list is checked before contact. Each GET uses the latest
+cookie and HSTS state. A redirect stops the batch. Use `openURL` for
+ordinary redirect following.
+
+```js
+await withOrigin({backend: 'native', origin, peer, caFile, http3Source}, async browser => {
+  const entries = await browser.navigatePages([origin + '/one', origin + '/two']);
+  for (const entry of entries) {
+    if (entry.status === 'ok') {
+      console.log(await entry.page.navigation());
+      await entry.page.close();
+    } else {
+      console.log(entry.status);
+    }
+  }
+});
+```
+
+| Status | Meaning |
+| --- | --- |
+| `ok` | The entry includes a rendered page. |
+| `refused` | Policy denied access. A preflight refusal applies to all entries. |
+| `failed` | A transport or response processing error prevented completion. |
+| `invalid` | The completed response was unsuitable for HTML navigation or was a redirect. |
+| `skipped` | The sequence stopped before this URL could be processed. |
+
+A malformed command, aborted session or renderer failure rejects the call.
+The ordinary profile queue serializes batches with `openURL` and page
+navigation. The [HTTPS tests](../../tests/origin.py) check connection reuse,
+proxy grants and cookies. The [HTTP/3 tests](../../tests/origin_quic.mjs)
+show mixed results and queue ordering.
+
+### Read a cross-origin resource
+
+Grant one independent [CORS destination](../../docs/origin.md#anonymous-cors-reads)
+on a direct numeric profile. Set `allowOptions` to false for a simple GET
+without the optional `requestedWith` value.
+
+```js
+import {withOrigin} from './tools/automation/origin.mjs';
+
+const cors = {url: apiURL, peer: apiPeer, allowOptions: true, requestedWith: 'Chromatic'};
+await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  const {status, headers, body} = await browser.fetchCors(apiURL);
+  console.log(status, headers.length, body.byteLength);
+  await page.close();
+});
+```
+
+The second origin never receives the page's cookies. The result contains
+only the permitted status, header pairs and body bytes. Read failures and
+redirects reject the promise. Only the startup URL can be requested.
+
+### Stream a binary resource
+
+Select [one transfer](../../docs/origin.md#single-use-binary-transfers)
+at startup. The application owns the exact URL, method and any upload.
+A read can consume decoded chunks as they arrive.
+
+```js
+import {withOrigin} from './tools/automation/origin.mjs';
+
+const transfer = {method: 'GET', url: origin + '/data'};
+await withOrigin({backend: 'native', origin, peer, caFile, transfer}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  const size = await browser.withTransfer(transfer.url, async ({body}) => {
+    let bytes = 0;
+    for await (const chunk of body) bytes += chunk.length;
+    return bytes;
+  });
+  console.log(size);
+  await page.close();
+});
+```
+
+For a write, use a fresh session and grant the precise operation.
+This example uses a trusted byte array. A producer can also read the
+requested span from a trusted file.
+
+```js
+const transfer = {
+  method: 'PUT', url: origin + '/data', length: approved.byteLength,
+  provide: (offset, capacity) => approved.subarray(offset, offset + capacity),
+};
+```
+
+A transfer is single-use even if the response fails. Handle failures
+outside the callback, and check for successful end of stream before
+publishing any partial output. An early loop exit cancels delivery.
 
 ### Subscribe to server-sent events
 

@@ -1,14 +1,24 @@
+use subsystems/css/matching/escapes.omg;
 use subsystems/infra/ascii.omg;
+
+// One simple selector. A zero cursor rejects the whole list, even
+// when another member has already matched.
+public data Test [copy] {
+    next: u64;
+    matched: bool8;
+}
 
 machine initial(
     byte: u8
 ) -> bool8
     reaches none
 {
-    byte == 95 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+    byte >= 128 || byte == 95 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
 }
 
-// CSS Syntax 3, would start an ident sequence, restricted to ASCII.
+// CSS Syntax 3, would start an ident sequence without escapes. The
+// compound matcher validates UTF-8 first. A non-ASCII scalar occupies
+// only high bytes, so no ASCII delimiter can split that scalar.
 public machine identifier(
     input: @[u8],
     start: u64
@@ -33,6 +43,45 @@ public machine ident_end(
         _ -> i
     };
     end
+}
+
+// Scan the full spelling before decoding a name. Keep escapes in the
+// same token even if the escaped character is a delimiter or a digit.
+public machine name_end(
+    input: @[u8],
+    start: u64
+) -> u64
+    requires start < input.length
+    reaches none
+{
+    let end: u64 = match {
+        identifier(input, start) || input[start] == 92 -> run(input, start),
+        input[start] == 45 && input.length - start >= 2 && input[start + 1] == 92 -> run(input, start),
+        _ -> 0
+    };
+    end
+
+    machine run(
+        input: @[u8],
+        i: u64
+    ) -> u64
+        requires i <= input.length
+        terminates by input.length - i
+        reaches none
+    {
+        let stop: u64 = ident_end(input, i);
+        let end: u64 = match {
+            stop == input.length || input[stop] != 92 -> stop,
+            _ -> {
+                let next: u64 = |escapes|::end(input, stop, false);
+                match next > stop && next <= input.length {
+                    true -> run(input, next),
+                    false -> 0
+                }
+            }
+        };
+        end
+    }
 }
 
 // Comments may separate complete tokens. They do not erase a real
@@ -77,8 +126,8 @@ public machine trivia(
     result
 }
 
-// A complete unescaped string token. Return the offset after the closing
-// quote. Zero rejects malformed input or escape processing we do not support.
+// Return the offset after the closing quote or zero on malformed input.
+// Escapes and line continuations consume their full spelling.
 public machine quoted_end(
     input: @[u8],
     start: u64
@@ -101,11 +150,19 @@ public machine quoted_end(
         terminates by input.length - i
         reaches none
     {
-        transition {
+        let result: u64 = match {
             i == input.length -> 0,
             input[i] == delimiter -> i + 1,
-            input[i] == 0 || input[i] == 10 || input[i] == 12 || input[i] == 13 || input[i] == 92 -> 0,
+            input[i] == 0 || input[i] == 10 || input[i] == 12 || input[i] == 13 -> 0,
+            input[i] == 92 -> {
+                let next: u64 = |escapes|::end(input, i, true);
+                match next > i && next <= input.length {
+                    true -> quoted(input, next, delimiter),
+                    false -> 0
+                }
+            },
             _ -> quoted(input, i + 1, delimiter)
-        }
+        };
+        result
     }
 }

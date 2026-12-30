@@ -1,4 +1,7 @@
-// Numeric HTTPS and the independent WebSocket child. No resolver.
+// Direct numeric HTTPS, an explicitly selected proxy or an independent worker.
+use tunnel.omg;
+use cors.omg;
+use transfer.omg;
 use {network_hosted_http}/dependent.omg;
 use {network_navigation}/document.omg;
 use {chromatic_navigation}/styles.omg as css;
@@ -34,17 +37,22 @@ machine main()
     let result: i32 = match {
         status != 0 -> status,
         origin_length >= 268 || ca_length >= 4096 -> 64,
+        grant.proxy_length > 0 -> blocks? |tunnel|::run(@grant),
+        grant.transfer && !(blocks? |transfer|::authorize(@mutable route.transfer, @grant.origin[..origin_length])) -> 64,
+        grant.cors && !(blocks? |cors|::authorize(@mutable route.cors, @grant.origin[..origin_length])) -> 64,
         grant.profile_socket && !(blocks? bind_socket(@mutable route)) -> 64,
         grant.events -> blocks? |events|::run(route.destination, @grant.origin[..origin_length], @grant.ca[..ca_length]),
         grant.socket -> blocks? |chat|::run(grant.endpoint, @grant.origin[..origin_length], @grant.ca[..ca_length]),
         _ -> blocks? |worker|::run::<Route,
-        Numeric>(@route, @grant)
+        |browser|::Browser, Numeric>(@route, @grant)
     };
     |proc|::ProcessExit::exit_process(result)
 }
 
 data Route {
     destination: |pinning|::Destination;
+    cors: |cors|::Permission;
+    transfer: |transfer|::Permission;
     address: [u8; 4361];
     length: u64;
 }
@@ -64,8 +72,14 @@ machine bind_socket(
     length > 6 && length <= 4361 && @route.address[..6] == "wss://"
 }
 
-Numeric satisfies |worker|::Transport<Route> {
-    machine upgrade(
+Numeric satisfies |worker|::Transport<Route, |browser|::Browser> {
+    machine revoke(
+        profile: @mutable |browser|::Browser
+    ) {
+        |browser|::revoke(profile)
+    }
+
+    machine profile_command(
         route: @Route,
         app: @mutable |browser|::Browser,
         grant: @|worker|::Grant
@@ -76,6 +90,8 @@ Numeric satisfies |worker|::Transport<Route> {
         let length: u64 = route.length;
         let ca_length: u64 = grant.ca_length;
         let status: i32 = match {
+            grant.transfer -> blocks? |transfer|::run(@route.transfer, app, grant, route.destination),
+            grant.cors -> blocks? |cors|::get(@route.cors, app, grant),
             length == 0 || length > 4361 || ca_length >= 4096 -> 64,
             _ -> blocks? |chat|::upgrade(app, grant.credentials, grant.endpoint, @route.address[..length], @grant.ca[..ca_length])
         };
@@ -86,7 +102,7 @@ Numeric satisfies |worker|::Transport<Route> {
         route: @Route,
         app: @mutable |browser|::Browser,
         grant: @|worker|::Grant,
-        resources: bool8,
+        operation: |worker|::Operation,
         request: @mutable |exchange|::Request
     ) -> u8
         reaches |memory|::OsPageMemory + |clock|::ClockObservation + |timer|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput
@@ -98,7 +114,7 @@ Numeric satisfies |worker|::Transport<Route> {
         let destination: |pinning|::Destination = route.destination;
         let result: u8 = match {
             origin_length >= 268 || ca_length >= 4096 -> |nav|::REFUSED,
-            resources -> |nav|::REFUSED,
+            !(operation in |worker|::Operation::Page) && request.styles -> |nav|::REFUSED,
             request.styles -> {
                 request.pooled = true;
                 blocks? |document|::load::<|css|::Discovery, Links>(
@@ -115,16 +131,15 @@ Numeric satisfies |worker|::Transport<Route> {
                 )
             },
             _ ->
-                blocks? |browser|::pages(
-                    app,
-                    grant.credentials,
-                    destination,
-                    1,
-                    @grant.origin[..origin_length],
-                    @grant.ca[..ca_length],
-                    5000,
-                    @mutable request.jobs[..]
-                )
+                match operation {
+                    |worker|::Operation::Page -> blocks? pages(route, app, grant, @mutable request.jobs[..]),
+                    |worker|::Operation::Ordered { count } ->
+                        match count > 0 && count <= 8 {
+                            true -> blocks? pages(route, app, grant, @mutable request.batch.jobs[..count]),
+                            false -> |nav|::REFUSED
+                        },
+                    _ -> |nav|::REFUSED
+                }
         };
         result
     }
@@ -148,4 +163,23 @@ Links satisfies |dependent|::Discover<|css|::Discovery, |nav|::Resource> {
             false -> |dependent|::Selection::Cancel
         }
     }
+}
+
+machine pages(
+    route: @Route,
+    app: @mutable |browser|::Browser,
+    grant: @|worker|::Grant,
+    jobs: @mutable [|nav|::Resource]
+) -> u8
+    blocks?
+    terminates?
+{
+    let origin_length: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+
+    let status: u8 = match {
+        origin_length >= 268 || ca_length >= 4096 -> |nav|::REFUSED,
+        _ -> blocks? |browser|::pages(app, grant.credentials, route.destination, 1, @grant.origin[..origin_length], @grant.ca[..ca_length], 5000, jobs)
+    };
+    status
 }

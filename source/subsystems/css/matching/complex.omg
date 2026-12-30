@@ -1,3 +1,6 @@
+use subsystems/css/matching/escapes.omg;
+use subsystems/css/matching/structural.omg;
+use subsystems/dom/tree.omg;
 use subsystems/css/matching/tokens.omg as lex;
 use subsystems/css/selectors.omg;
 use subsystems/infra/ascii.omg;
@@ -16,6 +19,7 @@ public data Part [copy] {
     start: u64;
     stop: u64;
     link: Link;
+    needs: |structural|::Needs;
 }
 
 public data Parse [copy] {
@@ -38,8 +42,11 @@ machine boundary(
     let end: u64 = match {
         i == input.length -> i,
         !bracket && (input[i] == 44 || input[i] == 62 || input[i] == 43 || input[i] == 126 || |ascii|::space(input[i])) -> i,
-        bracket && (input[i] == 34 || input[i] == 39) -> {
-            let next: u64 = |lex|::quoted_end(input, i);
+        input[i] == 92 || (bracket && (input[i] == 34 || input[i] == 39)) -> {
+            let next: u64 = match input[i] == 92 {
+                true -> |escapes|::end(input, i, false),
+                false -> |lex|::quoted_end(input, i)
+            };
             match next > i && next <= input.length {
                 true -> boundary(input, next, bracket),
                 false -> 0
@@ -66,6 +73,29 @@ public machine parse(
     append(input, parts, 0, 0, Link::Start)
 }
 
+// Collect traversal requirements while checking each compound. The
+// syntax pass never relies on the truth value of a selector.
+data Requirement [copy] {
+    case Invalid;
+    case Valid(needs: |structural|::Needs);
+}
+
+machine requirement(
+    input: @[u8]
+) -> Requirement
+    reaches none
+{
+    mutable probe: |structural|::Context;
+    probe.available = true;
+    mutable needs: |structural|::Needs;
+    let rank: u64 = |selectors|::match_at(@mutable needs, probe, |tree|::Mode::NoQuirks, input, "html", "");
+    let kind: Requirement = match rank == 0 {
+        true -> Requirement::Invalid,
+        false -> Requirement::Valid { needs: needs }
+    };
+    kind
+}
+
 machine append(
     input: @[u8],
     parts: @mutable [Part],
@@ -85,21 +115,24 @@ machine append(
             let stop: u64 = boundary(input, start, false);
             match {
                 stop <= start || stop > input.length -> Parse::Unsupported,
-                |selectors|::match_list(@input[start..stop], "html", "") == 0 -> Parse::Unsupported,
-                _ -> {
-                    parts[count] = Part { start: start, stop: stop, link: link };
-                    let next: u64 = |lex|::trivia(input, stop);
-                    match {
-                        next < stop || next > input.length -> Parse::Unsupported,
-                        next == input.length -> Parse::Ready { count: count + 1 },
-                        input[next] == 44 -> append(input, parts, next + 1, count + 1, Link::Start),
-                        input[next] == 62 -> append(input, parts, next + 1, count + 1, Link::Child),
-                        input[next] == 43 -> append(input, parts, next + 1, count + 1, Link::Adjacent),
-                        input[next] == 126 -> append(input, parts, next + 1, count + 1, Link::Subsequent),
-                        next > stop -> append(input, parts, next, count + 1, Link::Descendant),
-                        _ -> Parse::Unsupported
+                _ ->
+                    match requirement(@input[start..stop]) {
+                        Requirement::Invalid -> Parse::Unsupported,
+                        Requirement::Valid { needs } -> {
+                            parts[count] = Part { start: start, stop: stop, link: link, needs: needs };
+                            let next: u64 = |lex|::trivia(input, stop);
+                            match {
+                                next < stop || next > input.length -> Parse::Unsupported,
+                                next == input.length -> Parse::Ready { count: count + 1 },
+                                input[next] == 44 -> append(input, parts, next + 1, count + 1, Link::Start),
+                                input[next] == 62 -> append(input, parts, next + 1, count + 1, Link::Child),
+                                input[next] == 43 -> append(input, parts, next + 1, count + 1, Link::Adjacent),
+                                input[next] == 126 -> append(input, parts, next + 1, count + 1, Link::Subsequent),
+                                next > stop -> append(input, parts, next, count + 1, Link::Descendant),
+                                _ -> Parse::Unsupported
+                            }
+                        }
                     }
-                }
             }
         }
     };

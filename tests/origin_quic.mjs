@@ -14,11 +14,42 @@ await withOrigin({...grant, caFile: '/etc/ssl/certs/ca-certificates.crt'}, async
   await assert.rejects(browser.openURL(origin + '/index.html'), /refused/);
 });
 await withOrigin({...grant, stylesheets: false}, async browser => {
+  const indexURL = origin + '/index.html';
+  for (const invalid of [[], Array(9).fill(indexURL), [indexURL, null], [indexURL, '']]) {
+    await assert.rejects(browser.navigatePages(invalid), /navigation URL/);
+  }
+  const refused = await browser.navigatePages([indexURL, 'https://other.test/never']);
+  assert.deepEqual(refused, [{status: 'refused'}, {status: 'refused'}]);
+  const events = browser.networkEvents();
+  const urls = [indexURL + '#fragment', origin + '/wrong.css', origin + '/invalid.html', indexURL + '?last'];
+  const pending = browser.navigatePages(urls);
+  urls[0] = 'https://other.test/changed';
+  const after = browser.openURL(indexURL);
+  const entries = await pending;
+  const page = await after;
+  assert.deepEqual(entries.map(entry => entry.status), ['ok', 'invalid', 'invalid', 'ok']);
+  assert.deepEqual((await entries[0].page.history()).urls, [indexURL]);
+  assert.equal((await entries[3].page.navigation()).requestURL, indexURL + '?last');
+  assert.deepEqual(await entries[0].page.screenshot(), await page.screenshot());
+  for (const [kind, id] of [['start', 3], ['start', 4], ['start', 5], ['start', 6],
+    ['response', 3], ['failure', 4], ['failure', 5], ['response', 6], ['start', 7], ['response', 7]]) {
+    const event = (await events.next()).value;
+    assert.equal(event.kind, kind);
+    assert.equal(event.id, id);
+  }
+  await events.return();
+  await entries[0].page.close();
+  await entries[3].page.close();
+  await page.close();
+  const stopped = await browser.navigatePages([indexURL, origin + '/oversize.html', indexURL + '?never']);
+  assert.deepEqual(stopped.map(entry => entry.status), ['ok', 'failed', 'skipped']);
+  await stopped[0].page.close();
   const plain = await browser.openURL(origin + '/index.html');
   assert.equal((await plain.navigation()).version, 3);
   assert.equal((await plain.navigation()).stylesheets, undefined);
 });
 await withOrigin(grant, async browser => {
+  assert.equal(browser.navigatePages, undefined);
   const page = await browser.openURL(origin + '/docs/page.html#start');
   const before = await page.navigation();
   assert.equal(before.version, 3);

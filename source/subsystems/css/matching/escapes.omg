@@ -1,0 +1,196 @@
+use subsystems/infra/ascii.omg;
+use subsystems/infra/utf8.omg;
+
+// CSS Syntax 3, consume an escaped code point. The scanner skips the
+// spelling before the matcher reads its value. Escaped punctuation can
+// never become a selector delimiter.
+data Escape [copy] {
+    next: u64;
+    scalar: u32;
+    literal: bool8;
+    continuation: bool8;
+}
+
+machine digit(
+    byte: u8
+) -> u32
+    reaches none
+{
+    transition {
+        byte >= 48 && byte <= 57 -> (byte - 48) as u32,
+        byte >= 65 && byte <= 70 -> (byte - 55) as u32,
+        byte >= 97 && byte <= 102 -> (byte - 87) as u32,
+        _ -> 16
+    }
+}
+
+// CSS preprocessing folds CRLF into one newline.
+machine after_space(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    reaches none
+{
+    let next: u64 = match {
+        i == input.length || !|ascii|::space(input[i]) -> i,
+        input.length - i >= 2 && input[i] == 13 && input[i + 1] == 10 -> i + 2,
+        _ -> i + 1
+    };
+    next
+}
+
+machine hexadecimal(
+    input: @[u8],
+    i: u64,
+    count: u64,
+    value: u32
+) -> Escape
+    requires i <= input.length, count <= 6
+    terminates by 6 - count
+    reaches none
+{
+    let result: Escape = match {
+        count < 6 && value <= 0xfffff && i < input.length && digit(input[i]) < 16 -> hexadecimal(input, i + 1, count + 1, (value << 4u32) | digit(input[i])),
+        _ -> {
+            let scalar: u32 = match {
+                value == 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) -> 0xfffd,
+                _ -> value
+            };
+            Escape {
+                next: after_space(input, i),
+                scalar: scalar,
+                literal: false,
+                continuation: false
+            }
+        }
+    };
+    result
+}
+
+machine read(
+    input: @[u8],
+    i: u64,
+    string: bool8
+) -> Escape
+    requires i < input.length
+    reaches none
+{
+    mutable invalid: Escape;
+    let result: Escape = match {
+        input[i] != 92 -> invalid,
+        // At EOF an escaped code point is U+FFFD. A string still
+        // requires its closing delimiter.
+        input.length - i == 1 && !string -> Escape {
+                next: i + 1,
+                scalar: 0xfffd,
+                literal: false,
+                continuation: false
+            },
+        input.length - i < 2 || input[i + 1] == 0 -> invalid,
+        digit(input[i + 1]) < 16 -> hexadecimal(input, i + 1, 0, 0),
+        input[i + 1] == 10 || input[i + 1] == 12 || input[i + 1] == 13 ->
+            match string {
+                true -> Escape {
+                        next: after_space(input, i + 1),
+                        scalar: 0,
+                        literal: false,
+                        continuation: true
+                    },
+                false -> invalid
+            },
+        _ -> Escape { next: i + 2, scalar: 0, literal: true, continuation: false }
+    };
+    result
+}
+
+public machine end(
+    input: @[u8],
+    i: u64,
+    string: bool8
+) -> u64
+    requires i < input.length
+    reaches none
+{
+    let token: Escape = read(input, i, string);
+    token.next
+}
+
+public machine present(
+    input: @[u8],
+    i: u64
+) -> bool8
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length -> false,
+        input[i] == 92 -> true,
+        _ -> present(input, i + 1)
+    }
+}
+
+// In a 1024-byte query each two-byte zero escape can yield three
+// bytes. A final lone backslash yields U+FFFD too. The worst case
+// is one literal byte, 511 zero escapes and one trailing backslash.
+public data Buffer {
+    bytes: [u8; 1537];
+}
+
+public data Result [copy] {
+    case Invalid;
+    case Ready(size: u64);
+}
+
+public machine decode(
+    input: @[u8],
+    output: @mutable Buffer,
+    string: bool8
+) -> Result
+    reaches none
+{
+    append(input, @mutable output.bytes[..], string, 0, 0)
+}
+
+machine append(
+    input: @[u8],
+    output: @mutable [u8],
+    string: bool8,
+    i: u64,
+    used: u64
+) -> Result
+    requires i <= input.length, used <= output.length
+    terminates by input.length - i
+    reaches none
+{
+    let result: Result = match {
+        i == input.length -> Result::Ready { size: used },
+        input[i] != 92 && used < output.length -> {
+            output[used] = input[i];
+            append(input, output, string, i + 1, used + 1)
+        },
+        _ -> {
+            let token: Escape = read(input, i, string);
+            match {
+                token.next <= i || token.next > input.length -> Result::Invalid,
+                token.continuation -> append(input, output, string, token.next, used),
+                used == output.length -> Result::Invalid,
+                token.literal -> {
+                    // Copy the leading byte now. UTF-8 continuation bytes
+                    // pass unchanged through the ordinary byte path.
+                    output[used] = input[token.next - 1];
+                    append(input, output, string, token.next, used + 1)
+                },
+                _ -> {
+                    let n: u64 = |utf8|::write(output, used, token.scalar);
+                    match n == 0 || n > output.length - used {
+                        true -> Result::Invalid,
+                        false -> append(input, output, string, token.next, used + n)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
