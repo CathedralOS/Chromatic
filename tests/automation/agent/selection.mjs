@@ -78,3 +78,72 @@ export async function checkSelection(options) {
     await assert.rejects(page.selection(handle), /Closed document/);
   });
 }
+
+export async function checkRanges(options) {
+  await withBrowser(options, async browser => {
+    const html = '<!doctype html><input aria-label="Task" value="abcdef"><input type="checkbox" aria-label="Done">';
+    const page = await browser.open(html);
+    const snapshot = await page.snapshot();
+    const {handle} = find(snapshot, 'textbox', 'Task');
+    const box = find(snapshot, 'checkbox', 'Done');
+    const read = () => page.selection(handle);
+    const value = async () => find(await page.snapshot(), 'textbox', 'Task').value;
+    const select = (start, end) => page.selectText(handle, {start, end});
+    await assert.rejects(page.selectText(box.handle, {start: 0, end: 0}), /text field/);
+    for (const bad of [null, {}, {start: -1, end: 2}, {start: 2, end: 1}, {start: 1.5, end: 2},
+      {start: 0, end: 4097}, {start: '1', end: 2}]) {
+      await assert.rejects(page.selectText(handle, bad), RangeError);
+    }
+    await assert.rejects(select(0, 7), /Unsupported/);
+    assert.deepEqual(await page.snapshot(), snapshot);
+
+    // Capture offsets at enqueue time and keep the selected range on blur.
+    const range = {start: 1, end: 4};
+    const queued = page.selectText(handle, range);
+    range.end = 5;
+    await queued;
+    assert.deepEqual(await read(), {start: 1, end: 4});
+    await page.focus(box.handle);
+    await assert.rejects(select(0, 8), /Unsupported/);
+    assert.equal(find(await page.snapshot(), 'checkbox', 'Done').focused, true);
+    assert.deepEqual(await read(), {start: 1, end: 4});
+    await page.insertText(handle, 'XYZ!');
+    assert.equal(await value(), 'aXYZ!ef');
+    assert.deepEqual(await read(), {start: 5, end: 5});
+
+    for (const [key, result, caret] of [
+      ['ArrowLeft', 'abcdef', 1], ['ArrowRight', 'abcdef', 4],
+      ['Home', 'abcdef', 0], ['End', 'abcdef', 6],
+      ['Backspace', 'aef', 1], ['Delete', 'aef', 1], ['Space', 'a ef', 2],
+    ]) {
+      await page.fill(handle, 'abcdef');
+      await select(1, 4);
+      await page.press(handle, key);
+      assert.equal(await value(), result, key);
+      assert.deepEqual(await read(), {start: caret, end: caret}, key);
+    }
+    await select(2, 2);
+    await page.insertText(handle, 'x');
+    assert.equal(await value(), 'a xef');
+
+    await page.fill(handle, 'a😀e\u0301z');
+    await page.focus(box.handle);
+    for (const [start, end] of [[1, 2], [2, 3], [3, 4], [4, 5]]) {
+      await assert.rejects(select(start, end), /Unsupported/);
+    }
+    assert.equal(find(await page.snapshot(), 'checkbox', 'Done').focused, true);
+    if (options.inputProfile === 'unicode' || options.backend === 'chromium') {
+      await select(1, 5);
+      assert.deepEqual(await read(), {start: 1, end: 5});
+      await page.insertText(handle, '雪');
+      assert.equal(await value(), 'a雪z');
+      assert.deepEqual(await read(), {start: 2, end: 2});
+    } else {
+      await assert.rejects(select(1, 5), /Unsupported/);
+      assert.equal(await value(), 'a😀e\u0301z');
+    }
+    await page.replaceContent(html);
+    await assert.rejects(select(0, 1), /stale/);
+    await page.close();
+  });
+}

@@ -428,9 +428,32 @@ await page.insertText(field.handle, ' 1');
 The selection survives focus changes. With text selected, Backspace
 or Delete clears it, Space replaces it with a space and ArrowLeft or
 ArrowRight collapses it to the start or end. Native supports these
-whole-field operations even on non-ASCII text. Partial selection writes
-and clipboard access remain unsupported. Use the same target restrictions
-as `fill` below.
+whole-field operations even on non-ASCII text. Use the same target
+restrictions as `fill` below. Clipboard access remains unsupported.
+
+## Select a range in a field
+
+Pass a second argument to `selectText` to select a half-open range or
+position a caret. The start and end are UTF-16 offsets into the current
+value, evaluated in page queue order. The offsets are copied when the
+call is queued. For example, this replaces just the first word.
+
+```js
+await page.fill(field.handle, 'Review issue');
+await page.selectText(field.handle, {start: 0, end: 6});
+await page.insertText(field.handle, 'Close'); // Close issue
+```
+
+Both offsets must be integers between zero and 4,096. A reversed range,
+an endpoint past the current value or an unsupported boundary rejects
+the request before focus moves. Equal endpoints place a caret.
+The default native editor supports interior offsets in printable ASCII
+values. The Unicode input profile and Chromium check grapheme boundaries
+using their own Unicode data. For example, in `'a😀b'`, the emoji spans
+offsets 1 to 3. Offset 2 splits the surrogate pair and is rejected.
+A forward selection survives a change of focus. Home and End move to
+the field endpoints. ArrowLeft and ArrowRight collapse to the selection
+endpoints. Typing replaces just the selected text.
 
 ## Read selection offsets
 
@@ -593,7 +616,10 @@ from the repository root. All multi-byte integers use big-endian byte order.
    A repeated `+` or `-` can succeed without activation. Success returns the empty
    ready frame. Status 65 rejects the target and preserves focus.
 7. Text edits use the same four-byte ID after the command. Use `s`
-   to select the entire field value. To read the selection, send `r` and
+   to select the entire field value. For a range, send `u`, the four-byte
+   ID and two unsigned four-byte UTF-16 offsets, start then end. A bad
+   range within the framing limit returns status 65 without mutation.
+   To read the selection, send `r` and
    the four-byte ID. Success returns an eight-byte payload of two unsigned
    four-byte UTF-16 offsets, start then end. A rejected read returns
    status 65 without moving focus. As for other framed IDs, a truncated

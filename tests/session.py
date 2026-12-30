@@ -665,6 +665,39 @@ class SessionTests(unittest.TestCase):
                          + selection(0, 6) + UNSUPPORTED + selection(0, 6)
                          + READY + selection(0, 0) + READY + selection(4096, 4096))
 
+    def test_range_requests_validate_both_offsets_before_publication(self):
+        source = opening(b'<input value=abcdef>')
+        target = pack('>I', 4)
+        read = b'r' + target
+        insert = b'T' + target
+
+        def select(start, end, index=4):
+            return b'u' + pack('>III', index, start, end)
+
+        def offsets(start, end):
+            return pack('>BIII', 0, 8, start, end)
+
+        def snapshot(flags, value):
+            return pack('>BIIBII', 0, 13 + len(value), 4, flags, 0, len(value)) + value
+
+        # The target and both offsets are consumed even on rejection.
+        bad = select(2, 1) + select(0, 7) + select(0, 0, 100) + select(4097, 4097)
+        actions = (select(0, 2) + b'S' + select(1, 4) + bad + read
+                   + insert + opening(b'x' * 4094) + read + b'S'
+                   + insert + opening(b'XY') + read + b'S'
+                   + select(1, 3) + insert + opening(b'') + read + b'SQ')
+        result = run(COMMAND, input=source + actions, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0, b'abcdef')
+                         + READY + UNSUPPORTED * 4 + offsets(1, 4) + UNSUPPORTED
+                         + offsets(1, 4) + snapshot(16, b'abcdef') + READY
+                         + offsets(3, 3) + snapshot(16, b'aXYef')
+                         + READY * 2 + offsets(1, 1) + snapshot(16, b'aef'))
+
+        command = select(1, 3)
+        for size in range(1, len(command)):
+            result = run(COMMAND, input=source + command[:size], stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_replace_field(self):
         def replace(value, index=4):
             return b"t" + pack(">II", index, len(value)) + value

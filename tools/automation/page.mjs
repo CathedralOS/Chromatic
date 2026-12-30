@@ -88,7 +88,17 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     links: () => enqueue(doc => doc.links(navigation?.requestURL ?? '')),
     snapshot: () => enqueue(doc => doc.snapshot()),
     selection: handle => enqueue(doc => doc.selection(handle)),
-    selectText: handle => enqueue(doc => doc.selectText(handle)),
+    selectText(handle, range) {
+      if (range === undefined) return enqueue(doc => doc.selectText(handle));
+      const start = range?.start;
+      const end = range?.end;
+      return enqueue(doc => {
+        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || end > 4096) {
+          throw new RangeError('Expected an ordered selection range within 4096 UTF-16 units');
+        }
+        return doc.selectText(handle, {start, end});
+      });
+    },
     focus: handle => enqueue(doc => doc.focus(handle)),
     blur: handle => enqueue(doc => doc.blur(handle)),
     click: handle => enqueue(doc => doc.click(handle)),

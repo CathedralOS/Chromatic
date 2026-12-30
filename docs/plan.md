@@ -460,8 +460,10 @@ zero and restores the last caret when focus returns. A 17-action replay
 matches Chromium's textbox and checkbox states and deltas after each
 step. For [required text and checkbox controls](controls.md), both
 backends recheck validity after typing, clearing or toggling. A rejected
-native edit preserves the previous validity. Partial selection writes, IME and event listeners remain open.
-Grapheme navigation uses the [optional Strings profile](controls.md#unicode-caret-boundaries).
+native edit preserves the previous validity. [Forward range selection](../tools/automation/README.md#select-a-range-in-a-field)
+uses the same segmentation checks as edits. The [optional Strings profile](controls.md#unicode-caret-boundaries)
+supports interior Unicode boundaries. Backward selections, IME and
+event listeners remain open.
 
 The [shared page queue](../tools/automation/page.mjs) replaces a static
 fixture with a fresh isolated context. Both backends revoke prior handles
