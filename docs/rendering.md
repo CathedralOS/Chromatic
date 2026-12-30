@@ -148,6 +148,17 @@ following paragraph, skipping text and comments. `h2 ~ p` matches all
 later sibling paragraphs. A selector such as `b + i ~ em` checks the
 adjacent pair together, even when other `i` elements intervene.
 
+The engine's [select_element](../source/subsystems/css/query.omg) implements
+[Element.matches](https://dom.spec.whatwg.org/#dom-element-matches)
+for connected elements in the supported selector subset. It evaluates
+the supplied element only. The rest of the tree still determines
+ancestor relationships, sibling ranks, language and form state.
+`:scope` stays bound to the supplied element throughout the query.
+For a paragraph directly inside `main`, `main > :scope` matches and
+`:scope > p` misses. The document's fragment target is independent.
+A valid miss returns zero hits. A detached, missing or non-element ID
+is rejected. An invalid list publishes no partial result.
+
 For document queries, `:root` and `:scope` both select the document
 element. The [structural matcher](../source/subsystems/css/matching/structural.omg)
 checks `:first-child`, `:last-child` and `:only-child` against element
