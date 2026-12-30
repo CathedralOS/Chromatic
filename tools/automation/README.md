@@ -658,8 +658,11 @@ reject the promise. Only the startup URL can be requested.
 Select [one transfer](../../docs/origin.md#single-use-binary-transfers)
 at startup. The application owns the exact URL, method and any upload.
 A read can consume decoded chunks as they arrive. To use HTTP/3, add
-the explicit `http3Source` address to the options. The HTTP/3 transfer
-requires an identity response and uses the source page’s QUIC profile.
+the explicit `http3Source` address to the options. HTTP/3 uses the
+source page’s QUIC profile and requests identity coding by default.
+For a negotiated HTTP/3 GET, use
+`{method: 'GET', url: origin + '/data', decode: true}` as the transfer
+grant. Keep streamed data provisional until the iterator finishes.
 
 ```js
 import {withOrigin} from './tools/automation/origin.mjs';

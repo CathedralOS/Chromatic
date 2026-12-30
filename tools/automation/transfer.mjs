@@ -1,10 +1,12 @@
 // One trusted startup operation. Runtime page input cannot choose a method,
 // a new URL or a different body producer.
-export function authorizeTransfer(origin, grant) {
+export function authorizeTransfer(origin, grant, http3) {
   if (!grant || typeof grant !== 'object' || Array.isArray(grant)) throw new TypeError('Invalid transfer grant');
   const {method, url} = grant;
   const methodCode = ['GET', 'POST', 'PUT'].indexOf(method) + 1;
   const fields = method === 'GET' ? ['method', 'url'] : ['method', 'url', 'length', 'provide'];
+  const decoded = http3 && method === 'GET' && Object.hasOwn(grant, 'decode') && grant.decode === true;
+  if (decoded) fields.push('decode');
   const target = typeof url === 'string' && url.length <= 4363 && URL.parse(url);
   if (!methodCode || Reflect.ownKeys(grant).length !== fields.length ||
       !fields.every(key => Object.hasOwn(grant, key)) || !target || target.origin !== origin ||
@@ -21,7 +23,7 @@ export function authorizeTransfer(origin, grant) {
   address.copy(setup, 4);
   setup[4 + address.length] = methodCode;
   setup.writeUInt32BE(length, 5 + address.length);
-  return Object.freeze({url, length, provide, setup});
+  return Object.freeze({url, length, provide, decoded, setup});
 }
 
 async function frame(read) {
