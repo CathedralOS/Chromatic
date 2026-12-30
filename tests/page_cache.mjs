@@ -36,6 +36,27 @@ await withOrigin(grant, async browser => {
   await check('fresh');
   await page.forward();
   await check('revalidated');
+  for (const path of ['/star', '/star', '/sensitive', '/sensitive']) {
+    await page.navigateURL(origin + path);
+    await check('network');
+  }
+  await page.navigateURL(origin + '/change');
+  await check('network');
+  const before = await page.navigation();
+  await assert.rejects(page.reload(), /refused/);
+  assert.deepEqual(await page.navigation(), before);
+  assert.equal((await events.next()).value.kind, 'start');
+  assert.equal((await events.next()).value.kind, 'failure');
+  await page.reload();
+  await check('network');
+  const replace = origin + '/replace';
+  await page.navigateURL(replace);
+  const original = await check('network');
+  await page.navigateURL(replace);
+  const replacement = await check('network');
+  assert.notEqual(replacement, original);
+  await page.navigateURL(replace);
+  assert.equal(await check('fresh'), replacement);
   for (const path of ['/private', '/private', '/sign-in']) {
     await page.navigateURL(origin + path);
     await check('network');

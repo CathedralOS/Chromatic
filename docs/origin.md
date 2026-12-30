@@ -83,11 +83,16 @@ that supplied the stored representation.
 | `revalidated` | The peer confirmed the stored representation with HTTP 304 |
 
 Reload requests validation even when the entry is fresh. Responses
-with `no-store` or `Vary` stay out of the cache. A selected cookie
-bypasses reuse. Neither worker accepts an Authorization field.
+with `no-store` stay out of the cache. A response may vary on
+`Accept-Encoding` alone. Network combines all Vary lines and matches
+the exact coding preference used by both workers. A wildcard, another
+selector or a changed selection on 304 prevents reuse. A selected
+cookie bypasses reuse. Neither worker accepts an Authorization field.
 An accepted cookie change invalidates stored bodies. A failed validation
-cannot authorize stale data. Each network hop has a five-second provider
-I/O timeout. The launcher still limits the whole navigation to 35 seconds.
+cannot authorize stale data. A full 200 replacement uses the new
+response metadata when the page is visited again. Each network hop
+has a five-second provider I/O timeout. The launcher limits the whole
+navigation to 35 seconds.
 
 ## Additional navigation origins
 
@@ -208,7 +213,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/a29c08bc5ced69f4a19ae6e9fbaafb9bcd1efdc6/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/54d896969bd8141dd3bdd4a6d875a5b752b15c06/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -703,7 +708,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/a29c08bc5ced69f4a19ae6e9fbaafb9bcd1efdc6/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/54d896969bd8141dd3bdd4a6d875a5b752b15c06/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
