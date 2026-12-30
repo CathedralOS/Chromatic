@@ -321,6 +321,12 @@ textbox and checkbox records in ten fixtures against the corresponding
 subset of Chromium's AX tree. A disabled text input with readonly set
 reports disabled with the AX readonly field false.
 
+The agent API reads the [current HTML title](../source/subsystems/dom/title.omg)
+on both backends. The native walk skips detached template contents and
+foreign title elements. The CDP backend reads the document getter.
+[Tests](../tools/automation/agent.test.mjs) queue reads around a replacement
+and check the UTF-8 limit after whitespace normalization.
+
 Agents can query a static document and use a document-scoped element
 handle to [read its text and attributes](../tools/automation/README.md#query-document-elements).
 The [DOM implementation](../source/subsystems/dom/text_content.omg)
