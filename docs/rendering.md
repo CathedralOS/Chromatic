@@ -503,8 +503,15 @@ ID used by accessibility snapshots to the [selector engine](../source/subsystems
 element throughout a query, including in relative selectors. Element scope
 and the fragment target are independent. The static diagnostic and a fresh
 native session have no focused control. Only successful actions on supported
-text fields and checkboxes establish native focus. Tab traversal, autofocus,
-focus events and focus styling remain open.
+text fields and checkboxes establish native focus.
+
+[`:focus-within`](https://drafts.csswg.org/selectors-4/#the-focus-within-pseudo)
+also matches the ancestors of that element. Only compounds that request
+it walk the parent links. The walk costs at most the focused element's
+depth per candidate. The current input model admits actions on direct
+children of the body. Revisit indexing before allowing focus at arbitrary
+depth. Shadow trees, tab traversal, autofocus, focus events and focus
+styling remain open.
 
 ### Placeholder display
 

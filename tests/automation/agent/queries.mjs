@@ -426,6 +426,11 @@ test('focus queries follow committed input and reset on document replacement', a
       assert.equal(await page.query(':focus'), null);
       await page.fill(field.handle, 'first');
       assert.deepEqual(await page.query(':FOCUS'), task);
+      const root = await page.query('html');
+      assert.deepEqual((await page.queryAll(':focus-within')).nodes, [root, body, task]);
+      assert.deepEqual(await page.closest(task.handle, ':focus-within:not(:focus)'), body);
+      assert.deepEqual(await page.query('html:has(> body:focus-within)'), root);
+      assert.deepEqual(await page.queryWithin(body.handle, ':scope:FOCUS-WITHIN > :focus-within'), task);
       assert.deepEqual((await page.queryAllWithin(body.handle, ':scope > :focus')).nodes, [task]);
       assert.equal(await page.matches(task.handle, ':scope:is(:focus)'), true);
       assert.deepEqual(await page.closest(task.handle, 'body:has(> :scope:focus)'), body);
@@ -438,11 +443,14 @@ test('focus queries follow committed input and reset on document replacement', a
       assert.equal(await page.matches(task.handle, 'input:not(:focus)'), true);
       assert.deepEqual(await page.queryWithin(body.handle, ':checked:focus'), done);
       assert.deepEqual((await page.queryAll(':focus')).nodes, [done]);
+      assert.deepEqual((await page.queryAll(':focus-within')).nodes, [root, body, done]);
+      assert.equal(await page.matches(task.handle, ':focus-within'), false);
       assert.equal(find(await page.snapshot(), 'checkbox', 'Done').focused, true);
       await page.press(field.handle, 'Home');
       assert.deepEqual(await page.query(':focus'), task);
       await page.replaceContent(source);
       assert.equal(await page.query(':focus'), null);
+      assert.equal(await page.query(':focus-within'), null);
       await assert.rejects(page.matches(task.handle, ':focus'), /stale|Unknown/);
       await page.close();
     });

@@ -353,7 +353,8 @@ or scrolling.
 
 After a successful text edit or checkbox activation, use
 `page.query(':focus')` to get the focused element. It returns a DOM handle.
-Use the focused record in `page.snapshot()` for subsequent input actions.
+`page.queryAll(':focus-within')` returns the ancestors and the control
+itself in document order. Use the focused record in `page.snapshot()` for subsequent input actions.
 A rejected disabled-control action preserves focus. A fresh native
 document starts without focus, including after `replaceContent`.
 
