@@ -5,7 +5,8 @@ import unittest
 
 from ..corpus import ROOT, UPSTREAM
 from .queries import query
-from .foreign import constraint_validation, mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links, required_controls
+from .foreign import mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links
+from .form_cases import constraint_validation, radio_validation, required_controls
 from ..rendering.reference import capture
 
 
@@ -158,6 +159,12 @@ class DocumentQueries(unittest.TestCase):
                     ':not(:root) > :not(:only-of-type)', 'p:NOT( div )', 'p:not(:visited)']
         self.compare([{"html": prefix + html, "selectors": queries}
                       for prefix in ('', '<!doctype html>')])
+
+    def test_radio_validation(self):
+        fixtures = radio_validation()
+        self.assertEqual(sum(len(f["selectors"]) for f in fixtures), 192)
+        self.compare(fixtures[:8])
+        self.compare(fixtures[8:])
 
     def test_constraint_validation(self):
         fixtures = constraint_validation()

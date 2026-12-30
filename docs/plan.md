@@ -200,7 +200,9 @@ and with Chromium on 38/48. The [ten differences](rendering.md#document-queries)
 involve controls to which the required attribute does not apply.
 The [constraint validation fixtures](rendering.md#document-queries)
 agree with Chromium on 166/168 queries and Firefox on 164/168.
-Full constraint validation and user validity remain open.
+The [radio group cases](rendering.md#radio-group-validity) agree with
+Chromium on 192/192 and Firefox on 187/192. Full constraint validation
+and user validity remain open.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
