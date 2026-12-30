@@ -1,0 +1,181 @@
+// A bounded horizontal run for the WPT Ahem fixture face. Coordinates
+// are relative to the content box in 1/64 CSS px. Each ink glyph retains
+// its source text node and local byte offset through line breaking.
+public const ADVANCE: u64 = 1280;
+public const ASCENT: u64 = 1024;
+public const LIMIT: u64 = 4096;
+
+public data Glyph [copy] {
+    node: u64;
+    offset: u64;
+    code: u8;
+    gap: bool8;
+    x: u64;
+    y: u64;
+}
+
+public data Run [copy] {
+    count: u64;
+    space: bool8;
+}
+
+public data Status [copy] {
+    case Ready;
+    case Unsupported;
+    case Capacity;
+}
+
+machine supported(
+    code: u8
+) -> bool8
+    reaches none
+{
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code == 38
+}
+
+// A trailing run of collapsible whitespace stays pending until ink
+// arrives, including across DOM text nodes separated by comments.
+machine collect(
+    text: @[u8],
+    node: u64,
+    glyphs: @mutable [Glyph],
+    run: @mutable Run,
+    i: u64
+) -> Status
+    requires i <= text.length
+    terminates by text.length - i
+    reaches none
+{
+    let status: Status = match {
+        i == text.length -> Status::Ready,
+        text[i] == 32 || text[i] == 9 || text[i] == 10 || text[i] == 13 -> {
+            run.space = run.count > 0;
+            collect(text, node, glyphs, run, i + 1)
+        },
+        !supported(text[i]) -> Status::Unsupported,
+        _ -> {
+            let n: u64 = run.count;
+            match n >= glyphs.length || n >= LIMIT {
+                true -> Status::Capacity,
+                false -> {
+                    glyphs[n] = Glyph {
+                        node: node,
+                        offset: i,
+                        code: text[i],
+                        gap: run.space,
+                        x: 0,
+                        y: 0
+                    };
+                    run.count = n + 1;
+                    run.space = false;
+                    collect(text, node, glyphs, run, i + 1)
+                }
+            }
+        }
+    };
+    status
+}
+
+// Start with a fresh run per block and the same scratch slice on each
+// append. Discard the entire run after any non-ready result.
+public machine append(
+    text: @[u8],
+    node: u64,
+    glyphs: @mutable [Glyph],
+    run: @mutable Run
+) -> Status
+    reaches none
+{
+    transition {
+        node == 0 -> Status::Unsupported,
+        run.count > glyphs.length || run.count > LIMIT -> Status::Capacity,
+        _ -> collect(text, node, glyphs, run, 0)
+    }
+}
+
+machine word_end(
+    glyphs: @[Glyph],
+    i: u64
+) -> u64
+    requires i <= glyphs.length
+    ensures i <= result, result <= glyphs.length
+    terminates by glyphs.length - i
+    reaches none
+{
+    transition {
+        i == glyphs.length || glyphs[i].gap -> i,
+        _ -> word_end(glyphs, i + 1)
+    }
+}
+
+machine position(
+    glyphs: @mutable [Glyph],
+    first: u64,
+    top: u64,
+    i: u64
+)
+    requires i <= glyphs.length, glyphs.length <= LIMIT, first <= 2 * LIMIT * ADVANCE
+    terminates by glyphs.length - i
+    reaches none
+{
+    match i < glyphs.length {
+        true -> {
+            glyphs[i].x = first + i * ADVANCE;
+            glyphs[i].y = top;
+        },
+        false -> {}
+    };
+    transition i < glyphs.length {
+        true -> position(glyphs, first, top, i + 1),
+        false -> {}
+    }
+}
+
+// Break only at a collapsed gap. Suppress that gap at the start of
+// the new line. An unbreakable first word can overflow even a zero-width
+// box. The run bound keeps all coordinates inside the layout range.
+machine words(
+    glyphs: @mutable [Glyph],
+    width: u64,
+    i: u64,
+    cursor: u64,
+    top: u64
+) -> u64
+    requires i <= glyphs.length, glyphs.length <= LIMIT, cursor <= 2 * i * ADVANCE, top <= i * ADVANCE
+    terminates by glyphs.length - i
+    reaches none
+{
+    let height: u64 = match {
+        i == glyphs.length -> top + ADVANCE,
+        _ -> {
+            let stop: u64 = word_end(glyphs, i + 1);
+            let size: u64 = (stop - i) * ADVANCE;
+            let wrap: bool8 = i != 0 && cursor + ADVANCE + size > width;
+            let left: u64 = match i == 0 || wrap {
+                true -> 0,
+                false -> cursor + ADVANCE
+            };
+            let y: u64 = match wrap {
+                true -> top + ADVANCE,
+                false -> top
+            };
+            position(@mutable glyphs[i..stop], left, y, 0);
+            words(glyphs, width, stop, left + size, y)
+        }
+    };
+    height
+}
+
+// Pass the initialized prefix only. Return the intrinsic block height.
+public machine layout(
+    glyphs: @mutable [Glyph],
+    width: u64
+) -> u64
+    requires glyphs.length <= LIMIT
+    reaches none
+{
+    transition glyphs.length == 0 {
+        true -> 0,
+        false -> words(glyphs, width, 0, 0, 0)
+    }
+}

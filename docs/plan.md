@@ -127,6 +127,23 @@ descendant contributes nothing to the body's height.
 
 ## Native rendering
 
+The [line pass](../source/subsystems/layout/lines.omg) handles left-to-right
+words using the pinned [Ahem test font](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/fonts/Ahem.ttf)
+at 20px with a 20px line height. The [verifier](../tests/ahem_font.py)
+checks the file digest before reading its tables. Name ID 0 places the
+font in the public domain with a CC0 fallback. The font has a 1,000-unit
+em, ascent 800 and descent 200. At this size each advance is 1,280 layout
+units. The printable ASCII cmap omits the apostrophe. Lowercase p
+paints only the four pixels below the baseline. A space has no ink.
+
+Retain node IDs and local byte indices for up to 4,096 ink glyphs per
+run. Support ASCII letters, digits and ampersands. Collapse spaces, tabs
+and line breaks across chunks. Break before a whole word when its
+preceding space and advance would exceed the available width. At 100px
+`AB CD` fits. At one layout unit less it takes two lines. An overlong
+word stays intact. Normal fonts still require shaping, fallback, bidi,
+language-sensitive line breaking and glyph rasterization.
+
 The [CPU rasterizer](../source/subsystems/graphics/raster.omg) paints
 solid block backgrounds to a packed RGB surface. The [PNG encoder](../source/subsystems/graphics/png.omg)
 requires no file or process authority. These are separate from the CLI.
