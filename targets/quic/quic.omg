@@ -1,0 +1,200 @@
+// Pinned HTTPS fixtures over HTTP/3. Explicit loopback only, no resolver or fallback.
+use {chromatic_engine}/application/main.omg as renderer;
+use {chromatic_engine}/subsystems/html/parser/storage.omg;
+use {chromatic_engine}/subsystems/css/sheet.omg;
+use {network_http3}/fetch.omg;
+use {network_url}/target.omg as url;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {chromatic_fixture}/options.omg;
+use {chromatic_fixture}/sheets.omg;
+use {chromatic_fixture}/integrity.omg;
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable grant: [u8; 268];
+    mutable address: [u8; 4364];
+    mutable ca: [u8; 4096];
+    mutable expected: [u8; 65];
+    mutable family: [u8; 5];
+    mutable pins: [|sheets|::Pin; 8];
+    let g: u64 = |options|::argument(1, @mutable grant[..]);
+    let u: u64 = |options|::argument(2, @mutable address[..]);
+    let c: u64 = |options|::argument(3, @mutable ca[..]);
+    let e: u64 = |options|::argument(4, @mutable expected[..]);
+    let f: u64 = |options|::argument(5, @mutable family[..]);
+    let count: u64 = |options|::read_pins(@mutable pins, 0);
+    let v4: [u8; 4] = [127, 0, 0, 1];
+    let v6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let status: i32 = match {
+        g == 0 || g > 267 || u == 0 || u > 4363 || c == 0 || c >= 4096 || e != 64 || count > 8 || f != 4 -> 64,
+        @family[..4] == "ipv4" -> blocks? load(@grant[..g], @address[..u], @ca[..c], @expected[..64], @pins[..count], @v4[..]),
+        @family[..4] == "ipv6" -> blocks? load(@grant[..g], @address[..u], @ca[..c], @expected[..64], @pins[..count], @v6[..]),
+        _ -> 64
+    };
+    |proc|::ProcessExit::exit_process(status)
+}
+
+machine accepts(
+    fields: @|fetch|::Block,
+    media: @[u8],
+    i: u64,
+    seen: bool8
+) -> bool8
+    terminates by 64u64 -| i
+{
+    let field: |fetch|::Field = match i < 64 && i < fields.count {
+        true -> fields.fields[i],
+        false -> |fetch|::Field { .. }
+    };
+    let valid: bool8 = field.start < field.name_end && field.name_end <= field.value_start && field.value_start <= field.end && field.end <= fields.length
+        && fields.length <= 16384;
+    let typed: bool8 = valid && field.start <= field.name_end && field.name_end <= 16384 && @fields.bytes[field.start..field.name_end] == "content-type";
+    let matches: bool8 = typed && field.value_start <= field.end && field.end <= 16384 && |slice|::bytes_equal(
+        @fields.bytes[field.value_start..field.end],
+        media
+    );
+    transition {
+        i == fields.count -> seen,
+        i >= 64 || !valid || field.start > field.name_end || field.name_end > 16384 -> false,
+        @fields.bytes[field.start..field.name_end] == "content-encoding" -> false,
+        typed && (seen || !matches) -> false,
+        _ -> accepts(fields, media, i + 1, seen || typed)
+    }
+}
+
+machine load(
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    expected: @[u8],
+    pins: @[|sheets|::Pin],
+    peer: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let base: |url|::Target = |url|::prepare(address);
+    mutable jobs: [|fetch|::Request; 1];
+    mutable headers: [|fetch|::Block; 1];
+    mutable body: [u8; 65536];
+    jobs[0].length = address.length;
+    jobs[0].capacity = body.length;
+    let batch: |fetch|::Batch = match base.status == |url|::OK && |slice|::copy_bytes_range(address, @mutable jobs[0].url[..], 0, 0, address.length) {
+        false -> |fetch|::Batch { outcome: |fetch|::REFUSED, .. },
+        true -> blocks? |fetch|::batch_with_headers(grant, @jobs[..], peer, peer, ca, 5000, @mutable body[..], @mutable headers[..])
+    };
+    let n: u64 = batch.responses[0].length;
+    let result: i32 = match {
+        batch.outcome == |fetch|::REFUSED -> 77,
+        batch.outcome != |fetch|::OK -> 69,
+        batch.responses[0].status != 200 || n > 65536 || !accepts(@headers[0], "text/html", 0, false) || !|integrity|::verified(@body[..n], expected) -> 65,
+        _ ->
+            match |storage|::allocate() {
+                |storage|::Allocation::Failed -> 71,
+                |storage|::Allocation::Ready { storage as allocated } -> {
+                    mutable document: |storage|::Storage = move allocated;
+                    let parsed: i32 = |renderer|::parse_fixture(@mutable body[..n], @mutable document);
+                    let code: i32 = match parsed == 0 {
+                        true -> blocks? styles(@mutable document, grant, @base, ca, pins, peer),
+                        false -> parsed
+                    };
+                    |storage|::release(move document);
+                    code
+                }
+            }
+    };
+    result
+}
+
+machine styles(
+    document: @mutable |storage|::Storage,
+    grant: @[u8],
+    base: @|url|::Target,
+    ca: @[u8],
+    pins: @[|sheets|::Pin],
+    peer: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable links: |sheets|::Resources;
+    mutable entries: [|sheet|::Attachment; 8];
+    mutable jobs: [|fetch|::Request; 8];
+    mutable headers: [|fetch|::Block; 8];
+    mutable body: [u8; 524288];
+    let status: i32 = |sheets|::discover(document, @mutable links, base, grant, pins.length);
+    let n: u64 = links.count;
+    let code: i32 = match {
+        status != 0 || n == 0 -> status,
+        n > 8 || !stage(@links, @mutable jobs, 0) -> 70,
+        _ -> {
+            let batch: |fetch|::Batch = blocks? |fetch|::batch_with_headers(grant, @jobs[..n], peer, peer, ca, 10000, @mutable body[..], @mutable headers[..n]);
+            match {
+                batch.outcome == |fetch|::REFUSED -> 77,
+                batch.outcome != |fetch|::OK -> 69,
+                _ -> apply(document, pins, @links, @mutable entries, @batch, @headers, @body, 0)
+            }
+        }
+    };
+    transition {
+        n > 8 -> 70,
+        code != 0 -> code,
+        _ -> |sheets|::render(document, @entries[..n])
+    }
+}
+
+machine stage(
+    links: @|sheets|::Resources,
+    jobs: @mutable [|fetch|::Request; 8],
+    i: u64
+) -> bool8
+    terminates by 8u64 -| i
+{
+    let copied: bool8 = match i < links.count && i < 8 {
+        true -> {
+            jobs[i].length = links.rows[i].length;
+            jobs[i].capacity = 65536;
+            |slice|::copy_bytes_range(@links.rows[i].href[..], @mutable jobs[i].url[..], 0, 0, links.rows[i].length)
+        },
+        false -> false
+    };
+    transition {
+        i == links.count -> true,
+        !copied || i >= 8 -> false,
+        _ -> stage(links, jobs, i + 1)
+    }
+}
+
+machine apply(
+    document: @mutable |storage|::Storage,
+    pins: @[|sheets|::Pin],
+    links: @|sheets|::Resources,
+    entries: @mutable [|sheet|::Attachment; 8],
+    batch: @|fetch|::Batch,
+    headers: @[|fetch|::Block; 8],
+    body: @[u8; 524288],
+    i: u64
+) -> i32
+    terminates by 8u64 -| i
+{
+    let start: u64 = i *| 65536;
+    let code: i32 = match {
+        i >= 8 || i >= pins.length || batch.responses[i].status != 200 || !accepts(@headers[i], "text/css", 0, false) -> 65,
+        _ -> {
+            let size: u64 = batch.responses[i].length;
+            let stop: u64 = start +| size;
+            match size <= 65536 && start <= stop && stop <= 524288 {
+                true -> |sheets|::attach(document, @pins[i].bytes[..], @links.rows[i], @mutable entries[i], @body[start..stop]),
+                false -> 65
+            }
+        }
+    };
+    transition {
+        i == links.count -> 0,
+        i >= 8 || code != 0 -> code,
+        _ -> apply(document, pins, links, entries, batch, headers, body, i + 1)
+    }
+}

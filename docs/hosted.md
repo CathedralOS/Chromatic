@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/c43552368b46f3154a64c63c4f693c993e9a3f3e)
+Check out [Network](https://github.com/CathedralOS/Network/commit/24156b868d93b3ed713dc6abc623fc1561810aff)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
@@ -137,3 +137,42 @@ Exit 64 indicates usage, 77 indicates an origin or URL refusal, 69 indicates
 fetch failure (including certificate validation and response limits), and
 65 indicates a rejected response, redirect or document. Renderer errors
 propagate to the caller.
+
+## HTTP/3 loopback fixtures
+
+The separate [QUIC target](../targets/quic/build.omg) renders an HTTPS
+document and up to eight same-origin stylesheets on Linux x86-64.
+It contacts only the selected loopback address. The trusted caller
+supplies the origin, initial URL, absolute CA bundle path, a lowercase
+SHA-256 document pin, the address family and one lowercase SHA-256 pin
+per stylesheet in document order. Use a DNS name in the HTTPS origin.
+The name selects the TLS identity. This target has no DNS lookup or
+TCP fallback. The bundle extends the native provider's trust roots.
+
+Use the same pinned siblings as above. Follow the
+[Network instructions](https://github.com/CathedralOS/Network/tree/24156b868d93b3ed713dc6abc623fc1561810aff/hosted/http3)
+to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
+and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
+trusted native code and private test inputs.
+
+```sh
+export LD_LIBRARY_PATH="$PWD/../Network/build/quiche/quiche-0.30.2/target/release"
+python3 tools/verify.py quic
+timeout 30 build/targets/quic/chromatic_quic "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" ipv6 "$CSS_PIN" >page.png
+```
+
+Use ipv4 for 127.0.0.1 or ipv6 for ::1. Omit the last pin for a document
+without linked CSS. The [peer test](../tests/quic.py) verifies the actual
+request paths and HTTP/3 stream IDs and compares the PNG to the offline
+layout renderer. The QUIC profile uses a five-second document budget and
+a ten-second stylesheet budget on a second connection. All stylesheets
+share that connection. The [shared fixture package](../targets/fixture/)
+checks digest pins, UTF-8, link targets and optional CSS integrity metadata
+and attaches accepted sheets in DOM order. A failed check withholds the PNG.
+
+Each response requires status 200, a single exact text/html or text/css
+media type as appropriate, no Content-Encoding and at most 65536 body
+bytes. No redirects, cookies, alternate services, ambient credentials,
+JavaScript fetching or arbitrary web browsing are supported here. This
+target uses the same restricted layout renderer as the hosted fixtures.
+Neither the ordinary hosted profile nor the offline executable loads quiche.
