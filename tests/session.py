@@ -593,6 +593,32 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0, b"abc") +
                          UNSUPPORTED * 5 + READY * 5 + snapshot(16, "abc雪".encode()))
 
+    def test_single_line_initial_values_and_edit_limits(self):
+        field = pack('>I', 4)
+        select = b's' + field
+        insert = b'T' + field
+
+        def snapshot(flags, value):
+            return bytes(1) + opening(pack('>IBII', 4, flags, 0, len(value)) + value)
+
+        # The edit limit applies after dropping line breaks. Oversized
+        # values remain readable even if a slot cannot hold them.
+        for size in (4096, 4097):
+            value = b'x' * size
+            source = opening(b'<input value="\n' + value + b'&#13;">')
+            result = run(COMMAND, input=source + b'S' + select + insert + opening(b'new') + b'SQ',
+                         stdout=PIPE, timeout=5, check=True)
+            final = (READY * 2 + snapshot(16, b'new') if size == 4096
+                     else UNSUPPORTED * 2 + snapshot(0, value))
+            self.assertEqual(result.stdout, READY + snapshot(0, value) + final)
+
+        # Reject line breaks in user edits without publishing a dirty slot.
+        source = opening(b'<input value="a\nb&#13;c">')
+        result = run(COMMAND, input=source + insert + opening(b'\n') + b'S'
+                     + insert + opening(b'Q') + b'SQ', stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0, b'abc')
+                         + READY + snapshot(16, b'Qabc'))
+
     def test_select_text_preserves_selection_on_invalid_edits(self):
         source = opening(b'<input value=abc><input readonly>')
         select = b's' + pack('>I', 4)
