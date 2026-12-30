@@ -908,7 +908,10 @@ For a service that requires a subprotocol, set `webSocketProtocol: 'chat.v2'`
 alongside `webSockets: true`. Each independent socket then requires that
 exact selection before invoking your callback. Inspect `socket.protocol`
 inside the callback. Without a selection it is the empty string.
-See [the wire contract](../../docs/origin.md#secure-websockets).
+For a trusted peer exchanging non-secret data, `webSocketDeflate: true`
+requires isolated permessage-deflate on each independent socket. Use
+omitted credentials. Check `socket.deflate` in the callback. See the
+[resource limits and wire contract](../../docs/origin.md#secure-websockets).
 
 ### Share cookies with an approved socket
 

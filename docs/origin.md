@@ -171,7 +171,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/1a70fe9134aa478b72e3d3afb3ef2009f362482a/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/12703066c87f7afc456db1ebaba05e3f0985f379/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -518,7 +518,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/1a70fe9134aa478b72e3d3afb3ef2009f362482a/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/12703066c87f7afc456db1ebaba05e3f0985f379/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -786,7 +786,7 @@ an absolute `wss://` URL with the exact granted authority, an explicit
 path, no whitespace or fragment, and at most 4,606 encoded bytes.
 Each call uses a separate child process with the same numeric peer,
 port, CA file and TLS hostname. The upgrade sends the HTTPS Origin.
-The adapter disables redirects, cookies, proxies and compression. This
+Independent sockets disable redirects, cookies and proxies. This
 API belongs to the automation caller. The page and its scripts cannot
 open a socket. Navigation events cover documents only.
 
@@ -796,6 +796,17 @@ case-sensitive application protocol on every independent socket. Use
 selection rejects the operation before the callback. Read the selected
 value from `socket.protocol`. It is empty when the grant omits a token
 and on shared profile sockets.
+
+Compression is off by default. Set `webSocketDeflate: true` with
+`webSockets: true` and omitted credentials for trusted peers exchanging
+non-secret data. `socket.deflate` is true after Network verifies a single
+permessage-deflate negotiation with both no-context-takeover flags. This
+works with or without an exact subprotocol. Any other negotiation fails
+before the callback. Shared profile sockets cannot request compression.
+Resetting compression between messages still allows length disclosure
+within a message. The 16 KiB delivery limit applies after inflation.
+The provider may allocate a larger buffer inside the child. Use a
+resource-limited worker.
 
 The callback begins after the upgrade. Send a well-formed string or
 Uint8Array and receive a string or Buffer. Await each send before starting
@@ -817,7 +828,9 @@ The [socket child](../targets/origin/socket.omg) uses Node's Linux Unix
 stream socket pairs as standard input and output. Argument four is
 `socket`. A required protocol adds a four-byte big-endian word containing
 8192 plus the token length, then the token bytes. The range 8193 through
-8320 is disjoint from URL lengths. For all grants, send a four-byte
+8320 is disjoint from URL lengths. A compression grant uses 16384 plus
+zero to 128 token bytes in place of 8192 plus the length. It always
+includes the word even without a token. For all grants, send a four-byte
 big-endian URL length and the URL on stdin after any protocol prefix.
 Then each local frame carries a tag, a two-byte big-endian payload size
 and the payload. Text (1) and binary (2) work in both directions. Open
@@ -826,3 +839,5 @@ the caller. Each control frame has zero payload. Reject partial output.
 The independent TLS test checks a fragmented greeting, Unicode, binary,
 empty and maximum-size messages, a concurrent page reload, cookie isolation,
 four simultaneous sockets, the fifth refusal and cancellation.
+It also checks compressed frames on the wire, fragmented compressed
+replies, a refused 16,385-byte expansion and missing negotiation.
