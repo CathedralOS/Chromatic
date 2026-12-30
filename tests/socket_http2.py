@@ -35,6 +35,8 @@ class Peer:
         self.seen = []
         self.messages = []
         self.closed = False
+        self.parts = 0
+        self.rounds = 0
 
     def headers(self, connection, event, upgrade):
         headers = dict(event.headers)
@@ -67,16 +69,29 @@ class Peer:
         self.test.assertEqual(headers[":protocol"], "websocket")
         self.test.assertEqual(headers["origin"], "https://" + self.authority)
         self.test.assertEqual(headers["sec-websocket-version"], "13")
-        for field in ("connection", "upgrade", "sec-websocket-key", "sec-websocket-extensions", "sec-websocket-protocol"):
+        for field in ("connection", "upgrade", "sec-websocket-key", "sec-websocket-extensions"):
             self.test.assertNotIn(field, headers)
+        offered = [field for field in event.headers if field[0] == "sec-websocket-protocol"]
+        named = self.mode in ("negotiated", "mismatch", "missing")
+        self.test.assertEqual(offered, [("sec-websocket-protocol", "chat.v2")] if named else [])
+        if named:
+            self.test.assertFalse(offered[0].indexable)
+        choice = {"negotiated": "chat.v2", "mismatch": "Chat.v2"}.get(self.mode)
         if self.mode == "redirect":
             connection.send_headers(event.stream_id, [(":status", "307"), ("location", "/never")], end_stream=True)
         else:
             connection.send_headers(event.stream_id, [
                 (":status", "200"), ("set-cookie", "session=chat; Path=/; Secure; HttpOnly"),
+                *([("sec-websocket-protocol", choice)] if choice else []),
             ])
 
     def frames(self, websocket, connection, event):
+        self.parts += 1
+        if self.mode == "stalled":
+            self.test.assertEqual((self.parts, bytes(event.data)), (1, b"\x81"))
+            websocket.send_text(b"before-credit")
+            connection.send_data(event.stream_id, b"".join(websocket.data_to_send()))
+            return
         connection.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
         websocket.receive_data(event.data)
         for frame in websocket.events_received():
@@ -89,7 +104,11 @@ class Peer:
                     websocket.send_text(frame.data[:2], fin=False)
                     websocket.send_continuation(frame.data[2:], fin=True)
             elif frame.opcode == Opcode.BINARY:
-                self.messages.append(bytes(frame.data))
+                if self.mode == "sustained" and len(self.messages) == 2:
+                    self.test.assertEqual(frame.data, self.rounds.to_bytes(4, "big") + b"Z" * 4092)
+                    self.rounds += 1
+                else:
+                    self.messages.append(bytes(frame.data))
                 websocket.send_binary(frame.data)
             elif frame.opcode == Opcode.CLOSE:
                 self.test.assertEqual(frame.data[:2], b"\x03\xe8")
@@ -110,7 +129,9 @@ class Peer:
         self.test.assertEqual(channel.version(), "TLSv1.3")
         connection = H2Connection(config=H2Configuration(client_side=False, header_encoding="utf-8", normalize_inbound_headers=not upgrade))
         enabled = upgrade and self.mode != "disabled"
+        credit = {"stalled": 1, "sustained": 1024}.get(self.mode, 65535)
         connection.local_settings = Settings(client=False, initial_values={
+            SettingCodes.INITIAL_WINDOW_SIZE: credit if upgrade else 65535,
             SettingCodes.ENABLE_CONNECT_PROTOCOL: int(enabled),
         })
         connection.initiate_connection()
@@ -148,7 +169,7 @@ def check(test, mode, peer="127.0.0.1", credentials="omit"):
         command = ["node", "tests/extended_socket.mjs", origin, peer, test.ca, mode, "h2", credentials]
         with subprocess.Popen(command, cwd=root, stderr=subprocess.PIPE) as child:
             try:
-                for contact in range(3 if mode == "echo" else 2):
+                for contact in range(3 if mode in ("echo", "sustained", "negotiated") else 2):
                     with listener.accept()[0] as channel:
                         channel.settimeout(6)
                         upgrade = contact == 1
@@ -176,8 +197,13 @@ def check(test, mode, peer="127.0.0.1", credentials="omit"):
         expected = [("GET", "/seed")]
         if mode not in ("untrusted", "disabled", "alpn"):
             expected.append(("CONNECT", "/chat?id=1"))
-        if mode == "echo":
+        if mode in ("echo", "sustained", "negotiated"):
             expected.append(("GET", "/check"))
             test.assertEqual(lab.messages, ["héllo 🎨".encode(), b"Z" * 4096])
             test.assertTrue(lab.closed)
+        if mode == "sustained":
+            test.assertEqual(lab.rounds, 256)
+            test.assertGreater(lab.parts, 1024)
+        if mode == "stalled":
+            test.assertEqual(lab.parts, 1)
         test.assertEqual(lab.seen, expected)

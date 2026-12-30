@@ -75,17 +75,21 @@ class Peer(QuicConnectionProtocol):
             self.http.send_data(0, b"<p>Active</p>", end_stream=True)
             return
         assert not message.stream_ended
+        named = self.trace.mode in ("negotiated", "mismatch", "missing")
+        offered = [(b"sec-websocket-protocol", b"chat.v2")] if named else []
         assert message.headers == [
             (b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"),
             (b":authority", self.trace.authority), (b":path", b"/chat?id=1"),
             (b"origin", b"https://" + self.trace.authority), (b"sec-websocket-version", b"13"),
-        ] + cookies
+        ] + cookies + offered
         if self.trace.mode == "redirect":
             self.http.send_headers(0, [(b":status", b"307"), (b"location", b"/never")], end_stream=True)
             return
         self.chat = Connection(ConnectionType.SERVER)
+        choice = {"negotiated": b"chat.v2", "mismatch": b"Chat.v2"}.get(self.trace.mode)
         self.http.send_headers(0, [(b":status", b"200"),
-                                   (b"set-cookie", b"session=chat; Path=/; Secure; HttpOnly")])
+                                   (b"set-cookie", b"session=chat; Path=/; Secure; HttpOnly"),
+                                   *([(b"sec-websocket-protocol", choice)] if choice else [])])
 
     def echo(self, event):
         if isinstance(event, TextMessage):
@@ -144,6 +148,12 @@ class ProfileSocket(unittest.IsolatedAsyncioTestCase):
                 result = subprocess.run([*worker, credentials, "127.0.0.1", mode, *options],
                                         input=payload, timeout=5, capture_output=True)
                 self.assertEqual((result.returncode, result.stdout), (64, banner))
+        for token in [b"", b"a,b", b"bad token", b"z" * 129, b"\x80", b"chat\x00"]:
+            with self.subTest(token=token):
+                payload = len(address).to_bytes(4, "big") + address + len(token).to_bytes(4, "big") + token
+                refused = subprocess.run([*worker, "same-origin", "127.0.0.1", "private-h3-sub"],
+                                         input=payload, timeout=5, capture_output=True)
+                self.assertEqual((refused.returncode, refused.stdout), (64, b""))
 
     async def exercise(self, peer, mode, credentials):
         self.credentials = credentials
@@ -174,17 +184,17 @@ class ProfileSocket(unittest.IsolatedAsyncioTestCase):
         expected = [b"/seed"]
         if mode != "disabled":
             expected.append(b"/chat?id=1")
-        if mode == "echo":
+        if mode in ("echo", "negotiated"):
             expected.append(b"/check")
             self.assertEqual(self.messages, ["héllo 🎨", b"Z" * 4096])
-        if mode in ("echo", "going-away"):
+        if mode in ("echo", "going-away", "negotiated"):
             self.assertEqual(self.close_code, 1000)
         self.assertEqual(self.paths, expected)
-        self.assertEqual(self.connections, 3 if mode == "echo" else 2)
+        self.assertEqual(self.connections, 3 if mode in ("echo", "negotiated") else 2)
 
     async def test_profile(self):
         for peer in ("127.0.0.1", "::1"):
-            for mode in ("echo", "disabled", "redirect", "going-away", "abort", "throw", "oversize"):
+            for mode in ("echo", "negotiated", "mismatch", "missing", "disabled", "redirect", "going-away", "abort", "throw", "oversize"):
                 for credentials in ("omit", "same-origin"):
                     with self.subTest(peer=peer, mode=mode, credentials=credentials):
                         await self.exercise(peer, mode, credentials)

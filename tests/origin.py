@@ -433,6 +433,12 @@ class Origin(unittest.TestCase):
             refused = subprocess.run([*worker, credentials, mode, *extra],
                                      input=payload, timeout=5, capture_output=True)
             self.assertEqual((refused.returncode, refused.stdout), (status, banner))
+        for token in [b"", b"a,b", b"bad token", b"z" * 129, b"\x80", b"chat\x00"]:
+            with self.subTest(token=token):
+                payload = len(address).to_bytes(4, "big") + address + len(token).to_bytes(4, "big") + token
+                refused = subprocess.run([*worker, "same-origin", "private-h2-sub"],
+                                         input=payload, timeout=5, capture_output=True)
+                self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         self.assertEqual((self.names, self.seen), ([], []))
 
     def test_http2_socket(self):
@@ -441,10 +447,18 @@ class Origin(unittest.TestCase):
             for credentials in ("omit", "same-origin"):
                 with self.subTest(peer=peer, credentials=credentials):
                     socket_http2.check(self, "echo", peer, credentials)
+                    socket_http2.check(self, "negotiated", peer, credentials)
+
+    def test_http2_flow_control(self):
+        import socket_http2
+        for peer, credentials in [("127.0.0.1", "omit"), ("::1", "same-origin")]:
+            for mode in ("sustained", "stalled"):
+                with self.subTest(peer=peer, mode=mode):
+                    socket_http2.check(self, mode, peer, credentials)
 
     def test_http2_refusal(self):
         import socket_http2
-        for mode in ("disabled", "alpn", "redirect", "oversize", "untrusted", "abort", "throw", "going-away"):
+        for mode in ("disabled", "alpn", "redirect", "oversize", "untrusted", "abort", "throw", "going-away", "missing", "mismatch"):
             for credentials in ("omit", "same-origin"):
                 with self.subTest(mode=mode, credentials=credentials):
                     socket_http2.check(self, mode, credentials=credentials)
