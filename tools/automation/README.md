@@ -561,6 +561,43 @@ The second origin never receives the page's cookies. The result contains
 only the permitted status, header pairs and body bytes. Read failures and
 redirects reject the promise. Only the startup URL can be requested.
 
+### Stream a binary resource
+
+Select [one transfer](../../docs/origin.md#single-use-binary-transfers)
+at startup. The application owns the exact URL, method and any upload.
+A read can consume decoded chunks as they arrive.
+
+```js
+import {withOrigin} from './tools/automation/origin.mjs';
+
+const transfer = {method: 'GET', url: origin + '/data'};
+await withOrigin({backend: 'native', origin, peer, caFile, transfer}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  const size = await browser.withTransfer(transfer.url, async ({body}) => {
+    let bytes = 0;
+    for await (const chunk of body) bytes += chunk.length;
+    return bytes;
+  });
+  console.log(size);
+  await page.close();
+});
+```
+
+For a write, use a fresh session and grant the precise operation.
+This example uses a trusted byte array. A producer can also read the
+requested span from a trusted file.
+
+```js
+const transfer = {
+  method: 'PUT', url: origin + '/data', length: approved.byteLength,
+  provide: (offset, capacity) => approved.subarray(offset, offset + capacity),
+};
+```
+
+A transfer is single-use even if the response fails. Handle failures
+outside the callback, and check for successful end of stream before
+publishing any partial output. An early loop exit cancels delivery.
+
 ### Subscribe to server-sent events
 
 Use a [pinned event stream](../../docs/origin.md#server-sent-events)

@@ -11,6 +11,7 @@ import {networkJournal} from './events.mjs';
 import {eventSources} from './event-source.mjs';
 import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
+import {authorizeTransfer, transferSession} from './transfer.mjs';
 import {authorizeCors, readCors} from './cors.mjs';
 import {encodePages, readPages} from './batch.mjs';
 
@@ -121,6 +122,10 @@ export async function withOrigin(options, run) {
   if (cors && (tunnel || http3 || resolver || shared || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible CORS grant');
   }
+  const transfer = 'transfer' in options ? authorizeTransfer(origin, options.transfer) : undefined;
+  if (transfer && (cors || tunnel || http3 || resolver || shared || stylesheets || serverEvents || webSockets)) {
+    throw new TypeError('Incompatible transfer grant');
+  }
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
@@ -130,6 +135,7 @@ export async function withOrigin(options, run) {
   const args = [origin, tunnel ? connectProxy : peer, caFile, credentials];
   if (tunnel) args.push('proxy');
   if (cors) args.push('cors');
+  if (transfer) args.push('transfer');
   if (resolver) args.push(...resolver);
   const env = {PATH: ''};
   if (http3) {
@@ -147,6 +153,7 @@ export async function withOrigin(options, run) {
   let serial = 0;
   let visited = false;
   let exclusive = false;
+  let transferred = false;
   let active = true;
   let failed = false;
   const exited = new Promise(resolve => child.once('close', resolve));
@@ -218,7 +225,7 @@ export async function withOrigin(options, run) {
   // across page queues and keep a rejected request from poisoning the queue.
   let queue = Promise.resolve();
   function enqueue(task) {
-    if (exclusive) return Promise.reject(new Error('Profile socket is active'));
+    if (exclusive) return Promise.reject(new Error('Profile operation is active'));
     const pending = queue.then(task);
     queue = pending.catch(() => {});
     return pending;
@@ -255,6 +262,39 @@ export async function withOrigin(options, run) {
     });
   }
 
+  // A grant is consumed before the first byte can reach the server.
+  // Unhandled producer/consumer errors close the private profile. A normal
+  // iterator return explicitly cancels delivery and drains its terminal frame.
+  async function withTransfer(url, callback) {
+    if (!active || failed) throw new Error('Origin session ended');
+    if (!visited) throw new Error('Visit a page before a transfer');
+    if (url !== transfer.url || typeof callback !== 'function') throw new TypeError('Invalid transfer request');
+    if (transferred || exclusive) throw new Error('Transfer grant already used');
+    transferred = true;
+    exclusive = true;
+    function checkScope() {
+      if (!active || failed || !exclusive) throw new Error('Transfer scope ended');
+    }
+    function send(message) {
+      checkScope();
+      child.stdin.write(message);
+    }
+    async function receive(size) {
+      const bytes = await read(size);
+      checkScope();
+      return bytes;
+    }
+    try {
+      await queue;
+      return await guarded(() => Promise.race([
+        transferSession(receive, send, transfer, callback),
+        exited.then(() => { throw new Error('Origin session ended'); }),
+      ]));
+    } finally {
+      exclusive = false;
+    }
+  }
+
   async function fetchCors(url) {
     if (url !== cors.url) throw new TypeError('CORS URL outside grant');
     if (!visited) throw new Error('Visit a page before a CORS request');
@@ -286,6 +326,7 @@ export async function withOrigin(options, run) {
   try {
     await guarded(async () => {
       if (cors) child.stdin.write(cors.setup);
+      if (transfer) child.stdin.write(transfer.setup);
       if (shared) {
         const bytes = Buffer.from(profileSocket);
         const size = Buffer.alloc(4);
@@ -296,8 +337,9 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      loadPages: !cors && !shared && !resolver && !stylesheets && loadPages,
+      loadPages: !transfer && !cors && !shared && !resolver && !stylesheets && loadPages,
       fetchCors: cors && fetchCors,
+      withTransfer: transfer && withTransfer,
       withProfileSocket: shared && withProfileSocket,
       withSocket: sockets && sockets.withSocket, eventSource: streams && streams.open,
     });
