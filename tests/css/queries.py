@@ -15,6 +15,25 @@ def query(source, selector, *, psi=False):
 
 
 class SelectorQueries(unittest.TestCase):
+    def test_foreign_elements(self):
+        source = ('<!doctype html><a>HTML</a><svg><a class=Blue></a><lineargradient/>'
+                  '<a id=Two></a><foreignObject><div></div></foreignObject></svg>'
+                  '<math><mi>x</mi></math><template><svg/></template>')
+        for selector, expected in [
+            ('*', list(range(13))), ('SVG > A', []), ('svg > a', [5, 7]), ('*|linearGradient', [6]),
+            (r'linear\47 radient', [6]), ('foreignObject > DIV', [9]), ('FOREIGNOBJECT > DIV', []), ('|svg', []),
+            ('math > mi:only-child', [11]), ('svg :is(a, div):empty', [5, 7, 9]),
+            ('a:nth-of-type(2)', [7]), ('a:nth-last-of-type(2)', [5]),
+            ('a + svg > .Blue + linearGradient', [6]), ('svg > a ~ #Two', [7]),
+            ('#two, .blue', []), ('div:only-of-type, svg:only-of-type', [4, 9]),
+            ('svg > :nth-child(odd)', [5, 7]), ('svg + math', [10]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(source, selector), expected)
+        self.assertEqual(query('<div><svg/>', '*'), [0, 1, 2, 3, 4])
+        self.assertEqual(query('<body><math></math>', 'html'), [0])
+        self.assertEqual(query('<div></div><svg/>', ':only-of-type'), [0, 1, 2, 3, 4])
+
     def test_query_modes(self):
         source = '<div id=AnChOr class="one NEXT"><span class=Next></span>'
         strict = '<!doctype html>'
@@ -553,9 +572,13 @@ class SelectorQueries(unittest.TestCase):
             (["*, ::after-x"], b"<p>", 65), (["*, ::first-child"], b"<p>", 65),
             (["*, :lang()"], b"<p>", 65), (["*, :lang(en,fr)"], b"<p>", 65),
             (["*, :lang(en-)"], b"<p>", 65), (["*, :lang(*)"], b"<p>", 65),
-            (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
-            (["html"], b"<body><math></math>", 65),
-            ([":only-of-type"], b"<div></div><svg/>", 65),
+            (["div || span"], b"<div><span>", 65), (["[x]"], b"<div><svg/>", 65),
+            (["html, :is([id])"], b"<body><math></math>", 65),
+            ([":only-of-type, [id]"], b"<div></div><svg/>", 65),
+            (["html, svg:any-link"], b"<svg/>", 65),
+            (["body > svg:lang(en)"], b"<svg/>", 65),
+            (["input:disabled"], b"<input disabled><svg/>", 65),
+            (["p, :not(:checked)"], b"<p><math></math>", 65),
         ]:
             with self.subTest(args=args):
                 result = run([ROOT / "build/chromatic", "query", *args], input=html,

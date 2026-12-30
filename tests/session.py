@@ -137,9 +137,10 @@ class SessionTests(unittest.TestCase):
         reply = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
         self.assertEqual(reply.stdout, READY + b'\0' + opening(pack('>II', 5, 3)) + READY +
                          UNSUPPORTED * 2 + b'\0' + opening(pack('>II', 6, 5)))
-        reply = run(COMMAND, input=opening(b'<p><svg/>') + first(b'p') + b'IQ',
-                    stdout=PIPE, timeout=5, check=True)
-        self.assertEqual(reply.stdout, READY + UNSUPPORTED + READY)
+        commands = first(b'p') + first(b'p, [id]') + first(b'svg') + b'IQ'
+        reply = run(COMMAND, input=opening(b'<p><svg/>') + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(reply.stdout, READY + b'\0' + opening(pack('>II', 4, 3))
+                         + UNSUPPORTED + b'\0' + opening(pack('>II', 5, 4)) + READY)
         for invalid in (b'', pack('>I', 3) + b'PQ', pack('>I', 1025)):
             result = run(COMMAND, input=source + b'M' + invalid, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))

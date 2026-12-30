@@ -9,6 +9,34 @@ from ..rendering.reference import capture
 
 
 class DocumentQueries(unittest.TestCase):
+    def test_foreign_elements(self):
+        html = ('<a>HTML</a><svg><a class=Blue></a><lineargradient/><a id=Two></a>'
+                '<foreignObject><div></div></foreignObject></svg><math><mi>x</mi>'
+                '<mi class=Blue>y</mi></math><template><svg/></template>')
+        selectors = [
+            '*', 'a', 'A', 'SVG', 'math', 'MI', 'lineargradient', 'linearGradient',
+            'LINEARGRADIENT', r'linear\47 radient', 'foreignObject', 'FOREIGNOBJECT',
+            'svg > A', '*|SVG', '|a', '*|a', '#two', '.blue', '.Blue', 'a#Two',
+            'svg + math', 'svg ~ template', 'math > MI:only-of-type', 'svg > :nth-child(odd)',
+            'a:nth-of-type(2)', 'a:nth-last-of-type(2)', 'svg:only-of-type', 'svg :is(a,div):empty',
+            'svg > a + lineargradient', 'math > mi:first-of-type', 'svg > a ~ #Two',
+            ':root > body > :where(SVG,MATH)', 'foreignobject > div:only-child', ':not(A, div)',
+            ':scope > body > svg :last-child', 'svg > :first-child + *', 'svg + math mi + mi',
+        ]
+        # HTML 4.16.2 and Firefox 153 preserve foreign type case.
+        # Pin *both* ordered results for every observed Chromium difference.
+        differences = {
+            'A': ([3], [3, 5, 7]), 'SVG': ([], [4]), 'MI': ([], [11, 12]),
+            'lineargradient': ([], [6]), 'LINEARGRADIENT': ([], [6]),
+            'FOREIGNOBJECT': ([], [8]), 'svg > A': ([], [5, 7]), '*|SVG': ([], [4]),
+            'svg > a + lineargradient': ([], [6]), ':root > body > :where(SVG,MATH)': ([], [4, 10]),
+            'foreignobject > div:only-child': ([], [9]),
+            ':not(A, div)': ([0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13], [0, 1, 2, 4, 6, 8, 10, 11, 12, 13]),
+        }
+        self.assertTrue(differences.keys() <= set(selectors))
+        self.compare([{"html": prefix + html, "selectors": selectors} for prefix in ("<!doctype html>", "")],
+                     differences=differences)
+
     def test_documents(self):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
@@ -389,12 +417,16 @@ class DocumentQueries(unittest.TestCase):
                    for x, y, z in product((' ', '>', '+', '~'), repeat=3)]
         self.compare([{"html": html, "selectors": queries}])
 
-    def compare(self, inputs):
+    def compare(self, inputs, *, differences=None):
         expected_rows = capture("queries", inputs, root=ROOT, pin=UPSTREAM["chromium"])
         for item, rows in zip(inputs, expected_rows, strict=True):
             for selector, expected in zip(item["selectors"], rows, strict=True):
                 with self.subTest(source=item["html"], selector=selector):
-                    self.assertEqual(query(item["html"], selector), expected)
+                    actual = query(item["html"], selector)
+                    if differences and selector in differences:
+                        self.assertEqual((actual, expected), differences[selector])
+                    else:
+                        self.assertEqual(actual, expected)
 
 
 if __name__ == "__main__":
