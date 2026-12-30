@@ -19,11 +19,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--mappings", action="store_true", help="measure page mappings separately")
+    parser.add_argument("--positions", action="store_true", help="also query reverse child positions")
     args = parser.parse_args()
     for distinct in (False, True):
         for n in (256, 512, 1024, 2048, 4096):
             data = fixture(n, distinct)
-            for selector in (":first-child[hidden]", ":only-of-type[hidden]"):
+            selectors = [":first-child[hidden]", ":only-of-type[hidden]"]
+            if args.positions:
+                selectors.append(f":nth-last-child({n + 1})")
+            for selector in selectors:
                 for binary in args.binaries:
                     command = [binary.resolve(), "query", selector]
                     times = [measure(command, data, b"3\n")[0] for _ in range(3)]

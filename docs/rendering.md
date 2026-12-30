@@ -141,12 +141,24 @@ checks `:first-child`, `:last-child` and `:only-child` against element
 siblings in the parsed tree. For example, `main > i:only-child` still
 matches the `i` in `<main>before<i></i>after</main>`.
 
+For `:nth-child()` and `:nth-last-child()`, the [sibling index](../source/subsystems/css/matching/sibling_index.omg)
+counts attached elements under each parent in a single traversal. An
+element's reverse position is the parent count minus its forward position
+plus one. A query with only untyped positions skips the name sort.
+The [formula matcher](../source/subsystems/css/matching/nth.omg) checks
+[An+B](https://drafts.csswg.org/css-syntax-3/#anb-microsyntax) using
+division remainders. For example, `li:nth-child(-2n + 5)` matches list
+items in child positions 1, 3 and 5, counting all element siblings.
+The current subset accepts odd, even, signed integers and unescaped
+formulas with a closing parenthesis and magnitudes through 2,147,483,647.
+Filtered lists such as `:nth-child(2 of .active)` remain unsupported.
+
 The [typed sibling selectors](https://drafts.csswg.org/selectors-4/#typed-child-index)
 `:first-of-type`, `:last-of-type` and `:only-of-type` compare HTML local
 names. In `<main><i></i><b></b><i class=x></i></main>`, the `b` is the
 only element of its type. The last `i` matches `.x:last-of-type`. The
 earlier `i` prevents `.x:first-of-type` even though it has no class.
-A query that needs these tests builds a [type index](../source/subsystems/css/matching/type_index.omg)
+A query that needs these tests builds a [type index](../source/subsystems/css/matching/sibling_index.omg)
 once. A stable merge groups attached elements by parent and exact local
 name in O(n log n) comparisons. Equal keys retain tree order, even if
 the parser moved elements. Marking the first and last in each group
@@ -193,7 +205,8 @@ rejects the entire query. This adds no generated content to layout.
 
 ### Typed sibling cost
 
-Build revision `5f89985` separately and pass its binary first. Run both
+The original index sample below compared `5f89985` with `b662ee2`.
+Build both separately and pass the older binary first. Run both
 on the same CPU with the same Omega compiler. The optional mapping check
 requires Linux and `strace`.
 
@@ -219,6 +232,15 @@ remained 831,488 bytes. All mappings were released. The `:first-child[hidden]`
 control added no mappings and took 9.10 and 9.39 ms respectively with
 4,097 distinct names. Small timing differences are sensitive to host load.
 
+To include reverse positions with a current build, run
+`python3 tests/benchmarks/typed_siblings.py --positions --mappings build/chromatic`.
+The positional fixture asks for the first element by its distance from
+the end. It must return the same ordinal as both controls. The sibling
+rows now also store forward positions and per-parent element counts.
+At 4,097 distinct names both indexed queries still used 14 mappings
+with a peak of 831,488 bytes in a separate run. The unindexed control
+used 13. All three released every mapping.
+
 ### Static WPT selector cases
 
 The [runner](../tests/css/selectors.py) reads WPT's
@@ -239,8 +261,8 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | `query` | 193 | 166 | 0 | 27 | 5 |
-| Native | `queryAll` | 193 | 166 | 0 | 27 | 5 |
+| Native | `query` | 193 | 174 | 0 | 19 | 5 |
+| Native | `queryAll` | 193 | 174 | 0 | 19 | 5 |
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
 
