@@ -88,13 +88,37 @@ Run `python3 tests/trees.py --backend native` for strict conformance. Any mismat
 | tests_innerHTML_1.dat | 81 | 81 | 0 | 80 | 0 |
 | tests6.dat | 52 | 52 | 0 | 52 | 0 |
 | doctype01.dat | 37 | 37 | 0 | 37 | 0 |
-| **Total** | **532** | **532** | **0** | **526** | **0** |
+| tests9.dat | 27 | 27 | 0 | 27 | 0 |
+| tests10.dat | 54 | 54 | 0 | 54 | 0 |
+| **Total** | **613** | **613** | **0** | **607** | **0** |
 
-Both backends run 344 whole documents and 188 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](inventory.json) lists the 34 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
+Both backends run 425 whole documents and 188 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](inventory.json) lists the 34 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
 
 Five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. The sixth is an `input` tag in a detached `select` in `tests_innerHTML_1.dat`. See the [case analysis](plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
 
-This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Qualified attribute namespaces and template contents remain incomplete. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. The parser selects the document mode from the first eligible declaration. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Template contents remain incomplete. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. The parser selects the document mode from the first eligible declaration. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+
+## Foreign attributes
+
+HTML parsing uses a [fixed adjustment table](https://html.spec.whatwg.org/multipage/parsing.html#adjust-foreign-attributes)
+on SVG and MathML elements. The [DOM resolver](../source/subsystems/dom/qualified.omg)
+returns the namespace and local-name offset for a stored attribute key.
+It leaves the tokenizer spelling, value and source order intact. The
+[diagnostic sorter](../source/application/attribute_order.omg) compares the
+WPT names in UTF-16 order. Try the same input with `tags` to see the raw keys.
+
+```sh
+printf '%s' '<svg href="a" xlink:href="b" xmlns="urn:example"><foreignObject><div xlink:href="c">' | build/chromatic tree
+python3 tests/dom.py -v -k qualified
+python3 tests/blink.py -v -k qualified
+```
+
+The SVG element has separate `href` and `xlink href` attributes. The
+unprefixed declaration prints as `xmlns xmlns`. The HTML child keeps
+`xlink:href` in the null namespace. An unknown prefix, an unlisted name
+such as `xml:base`, or a declaration with an unexpected value cannot
+change these bindings. The resolver only describes immutable parser
+output. Script-created attributes will need explicit namespace metadata.
 
 ## Document compatibility mode
 
@@ -124,7 +148,7 @@ One [focused comparison](../tests/blink.py) starts with NUL followed by
 Chromatic and Python html5lib 1.1 enter quirks mode, so the DOCTYPE arrives
 too late and the table is a child of the paragraph. Pinned Chromium drops
 the NUL early enough to honor the DOCTYPE and makes the table a sibling.
-This separate probe is outside the 532-case WPT tree inventory.
+This separate probe is outside the 613-case WPT tree inventory.
 
 The in-body table rule closes an open paragraph in both standards modes.
 In quirks mode the paragraph stays open. [Stylesheets and block layout](rendering.md#embedded-stylesheets)

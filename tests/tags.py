@@ -72,6 +72,11 @@ class TagTests(unittest.TestCase):
         self.assertEqual(tags(b"<IMAGE alt=photo></image>"),
                          [["StartTag", "image", {"alt": "photo"}], ["EndTag", "image"]])
 
+    def test_qualified_spelling_precedes_namespace_adjustment(self):
+        records = tags(b'<svg XLINK:HREF=first xlink:href=second XML:lang=en href=other>')
+        self.assertEqual(list(records[0][2].items()), [
+            ('xlink:href', 'first'), ('xml:lang', 'en'), ('href', 'other')])
+
     def test_only_committed_tags(self):
         self.assertEqual(tags(b"text<!-- <p> -->&#60;b>"), [])
         for tail in (b"<", b"</", b"</div", b"<a", b"<a x", b"<a x='pending", b"<a x=1 /"):

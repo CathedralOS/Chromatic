@@ -362,6 +362,23 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_qualified_attributes(self):
+        names = ('xlink:actuate xlink:arcrole xlink:href xlink:role xlink:show xlink:title '
+                 'xlink:type xml:lang xml:space xmlns xmlns:xlink href lang xml:base '
+                 'xlink:other xml:other xmlns:other xml xlink xml! xlink! xmlns!').split()
+        attrs = ' '.join(f'{key.upper()}="{i}"' for i, key in enumerate(reversed(names)))
+        inputs = [
+            f'<{tag} {attrs} xlink:href=duplicate>' for tag in ('svg', 'math', 'div')
+        ] + [
+            f'<svg><foreignObject><span {attrs}></span><svg {attrs}></svg></foreignObject>',
+            f'<math><mi><span {attrs}></span><mglyph {attrs}/></mi>',
+            {'context': 'svg path', 'html': f'<g {attrs}/>'},
+            {'context': 'math mi', 'html': f'<mglyph {attrs}/>'},
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_foreign_content(self):
         inputs = [
             "<svg><image></image></svg><image>",
