@@ -97,6 +97,15 @@ the enabled and disabled sets. Both `(?i-m:x)` and `(?-i:x)` are valid.
 The separator in `(?-:x)` requires a flag on at least one side.
 Nested groups have independent sets.
 
+In either Unicode mode, the [property escape reader](../source/subsystems/javascript/parser/regexp/properties.omg)
+checks the spelling of `\p{…}` and `\P{…}` before consulting Unicode data.
+Only the six [nonbinary property names and aliases](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/table-nonbinary-unicode-properties.html)
+can precede `=`. Values require ASCII letters, digits or underscores.
+For example, `\p{ASCII=Y}` is invalid. Defer well-formed values until
+the Unicode alias lookup is available. In legacy mode, escaped `p`
+and `P` are ordinary characters and the following braces retain their
+usual quantifier rules.
+
 The parser counts open groups and tracks whether a quantifier can follow.
 An unmatched closing parenthesis points to itself. An unclosed group
 points to the closing slash. Defer bracket classes, named
