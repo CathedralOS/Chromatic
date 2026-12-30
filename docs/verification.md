@@ -280,6 +280,23 @@ multiples of the smallest positive subnormal. Compute their integer
 remainder and restore the dividend sign, including on zero. Check the
 full returned bit pattern.
 
+To isolate arithmetic cost, build the optional native
+[remainder timing probe](../tests/omega/javascript/runtime/remainder_range.omg).
+It runs 65,536 large exponent gaps without parsing source or reading
+input. It checks that the sum of the result bits is 2,154,180,279.
+Reproduce this sum with integers and run the same profile on each revision.
+
+```sh
+python3 -c 'print(sum((((1 << 53) - 1 - i) << 2045) % (2*i + 3) for i in range(1, 65537)))'
+omega build --build-dir build/tests/range --profile remainder_range tests/omega/javascript/build.omg </dev/null
+time build/tests/range/remainder_range </dev/null
+```
+
+Alternate the binaries on one CPU after warming up each. Report
+the median process CPU time separately from expression evaluation.
+The sum is a quick check. Use the integer case comparisons above
+to verify individual results.
+
 ### Regular expression syntax comparison
 
 Run `python3 tools/verify.py pattern-reference` with the same pinned tools
