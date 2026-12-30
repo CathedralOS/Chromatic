@@ -32,8 +32,9 @@ def checks():
     yield "script-probe", "omega build --build-dir build/tests/script --profile script_probe tests/omega/javascript/build.omg </dev/null"
     yield "test262-native", "python3 -m tests.javascript.native"
     yield "test262-execution", "python3 -m tests.javascript.execution_tests -v"
-    yield "test262-execution", "omega build --build-dir build/tests/script_value --profile script_value tests/omega/javascript/build.omg </dev/null"
+    yield "completion-probe", "omega build --build-dir build/tests/script_value --profile script_value tests/omega/javascript/build.omg </dev/null"
     yield "test262-execution", "python3 -m tests.javascript.execution"
+    yield "completion-reference", "python3 -m tests.javascript.primitives"
     yield "expression-reference", "python3 -m tests.javascript.expressions"
     yield "value-reference", "omega build --build-dir build/tests/values --profile value_probe tests/omega/javascript/build.omg </dev/null"
     yield "value-reference", "python3 -m tests.javascript.rounding"
@@ -249,7 +250,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
         "input-unicode", "input-unicode-reference", "javascript-unicode", "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions",
-        "literal-reference", "numeric-reference", "expression-reference", "value-reference", "pattern-reference",
+        "literal-reference", "numeric-reference", "expression-reference", "value-reference", "completion-reference", "pattern-reference",
         "test262-index", "test262-reference", "test262-native", "test262-execution",
         "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-socket", "quic-events", "quic-selection", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
@@ -266,6 +267,8 @@ def main():
         selected.add("literal-reference")
     if args.suite in ("test262-reference", "test262-native", "test262-execution"):
         selected.add("test262-index")
+    if args.suite in ("test262-execution", "completion-reference"):
+        selected.add("completion-probe")
     if args.suite in ("test262-native", "expression-reference", "pattern-reference"):
         selected.add("script-probe")
     if args.suite == "latin-pixels-reference":
@@ -310,7 +313,7 @@ def main():
         "omega_sha256": digest(compiler), "steps": steps,
     }
 
-    if selected & {"gecko-reference", "parse-reductions", "literal-reference", "expression-reference", "value-reference", "pattern-reference"}:
+    if selected & {"gecko-reference", "parse-reductions", "literal-reference", "expression-reference", "value-reference", "completion-reference", "pattern-reference"}:
         report["gecko"] = data["upstream"]["gecko"]
 
     if selected & {"shaping", "latin"}:

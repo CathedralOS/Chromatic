@@ -32,6 +32,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [tests/encoding](../tests/encoding) | Document decoding, multibyte fixtures and reference comparisons. Decoded pages share the [offline paint helper](../tests/rendering/paint.py) with rendering tests. |
 | [tests/html](../tests/html) | Tokenizer, attribute, document, fragment and compatibility mode tests. The tree comparison runner checks pinned WPT data against native and Chromium outputs. |
 | [tests/javascript](../tests/javascript) | Test262 archive integrity, Script syntax and [raw execution](../tests/javascript/execution.py), plus primitive value comparisons. |
+| [tests/javascript/primitives](../tests/javascript/primitives) | Fixed expression and Script generators share offline browser capture and primitive encoding. |
 | [tests/rendering](../tests/rendering) | Block geometry, PNG encoding, paint and WPT pixel comparisons. The shared [capture helper](../tests/rendering/reference.py) verifies Chromium identity and batch size for queries, styles, boxes and screenshots. |
 | [tests/rendering/text](../tests/rendering/text) | Ahem and Latin layout, shaping, font outlines, glyph masks and session checks. Pixel comparisons share the [native PNG reader](../tests/rendering/png.py) with the encoder tests. |
 | [tests/reference](../tests/reference) | Chromium capture, session isolation, tree probes, [Firefox identity checks](../tests/reference/firefox.py) and native/Psi newline comparison. |
