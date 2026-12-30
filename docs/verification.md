@@ -219,23 +219,32 @@ these results as supporting evidence for the two specific rules.
 Keep them separate from Test262 counts. Both probes run offline with
 page scripts disabled.
 
-### Numeric literal comparison
+### Numeric and string literal comparison
 
-Run `python3 tools/verify.py numeric-reference` with the [Firefox setup](#independent-firefox-comparison), pinned Chromium and Omega.
-The [generator](../tests/javascript/numeric.py) supplies 707 distinct
+Run `python3 tools/verify.py literal-reference` with the [Firefox setup](#independent-firefox-comparison), pinned Chromium and Omega.
+The [generator](../tests/javascript/literals.py) supplies 707 distinct numeric
 spellings in sloppy and strict modes. Each candidate starts with a
 digit or a decimal point and digit. The generator avoids expressions
 such as `0x1e+2`, which parses as addition. Both browser probes wrap
 one candidate in parentheses without executing it.
 
-The [Omega probe](../tests/omega/javascript/numeric_probe.omg) accepts
-a spelling only if the numeric token covers the whole input. The native
+The [Omega probe](../tests/omega/javascript/literal_probe.omg) accepts
+a spelling only if the token covers the whole input. The native
 executable and Psi each emit a pair of status bytes per spelling.
 The probe checks framing separately and preserves unsupported results.
-All four paths agree on 1,414 cases. They accept 225 sloppy and 171 strict
-inputs and reject 1,018. The inventory pins both input and native result
-digests. This compares syntax only and gives no evidence of conversion,
-rounding, BigInt arithmetic or Test262 execution.
+All four paths agree on 1,414 numeric cases. They accept 225 sloppy and 171 strict
+inputs and reject 1,018.
+
+The same command checks 362 quoted strings in both modes. These include
+both delimiters, embedded NUL, raw and escaped line terminators,
+decimal and octal escapes, and incomplete or out-of-range Unicode
+escapes. All four paths agree on 724 string cases. Each accepts
+392 and rejects 332.
+The previous `numeric-reference` command also runs both groups.
+
+The inventory pins input and native result digests separately per group.
+This compares syntax only and gives no evidence of string values, number
+conversion, rounding, BigInt arithmetic or Test262 execution.
 
 ## Unicode identifier names
 

@@ -30,8 +30,8 @@ def checks():
     yield "test262-reference", "python3 -m tests.javascript.compile"
     yield "parse-reductions", "python3 -m tests.javascript.reductions"
     yield "parse-reductions", "python3 -m tests.javascript.identifier_reference"
-    yield "numeric-reference", "omega build --build-dir build/tests/numeric --profile numeric_probe tests/omega/build.omg </dev/null"
-    yield "numeric-reference", "python3 -m tests.javascript.numeric"
+    yield "literal-reference", "omega build --build-dir build/tests/literals --profile literal_probe tests/omega/build.omg </dev/null"
+    yield "literal-reference", "python3 -m tests.javascript.literals"
     yield "native", "python3 tests/verification/packages.py -v"
     yield "native", "python3 -m tests.verification.upstream -v"
     yield "native", "node --test tests/automation/native.test.mjs"
@@ -210,7 +210,9 @@ def check_dependencies(suite, upstream):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
-        "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions", "numeric-reference", "test262-index", "test262-reference",
+        "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions",
+        "literal-reference", "numeric-reference",
+        "test262-index", "test262-reference",
         "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
     ))
@@ -220,6 +222,8 @@ def main():
     validate(data)
     # Only explicit hosted transport profiles may launch a network target.
     selected = {args.suite}
+    if args.suite == "numeric-reference":
+        selected.add("literal-reference")
     if args.suite == "test262-reference":
         selected.add("test262-index")
     if args.suite == "latin-pixels-reference":
@@ -258,7 +262,7 @@ def main():
         "omega_sha256": digest(compiler), "steps": steps,
     }
 
-    if selected & {"gecko-reference", "parse-reductions", "numeric-reference"}:
+    if selected & {"gecko-reference", "parse-reductions", "literal-reference"}:
         report["gecko"] = data["upstream"]["gecko"]
 
     if selected & {"shaping", "latin"}:

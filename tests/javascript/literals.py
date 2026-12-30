@@ -1,4 +1,4 @@
-"""Compare whole numeric literals. No generated expression runs in a browser."""
+"""Compare whole numeric and string literals. No generated expression runs in a browser."""
 from hashlib import sha256
 from itertools import product
 import json
@@ -8,7 +8,7 @@ from ..corpus import INVENTORY, ROOT
 from .reference import capture, compile_bodies
 
 
-def spellings():
+def numbers():
     # All candidates start as numbers. Avoid +/- after a hex digit e
     # and property names after a dot, which would form other expressions.
     heads = ("0", "00", "01", "08", "09", "009", "10", "1_0", "1_", ".1", ".0", "0.",
@@ -22,23 +22,41 @@ def spellings():
     return sorted(values)
 
 
+def strings():
+    # Neither quote occurs inside a generated body except as a single
+    # escaped character. Never accidentally compare a multi-token expression.
+    bodies = {"", "x", "π", "a\x00b", "\x85", "use strict", r"use\x20strict"}
+    for line in ("\r", "\n", "\r\n", "\u2028", "\u2029"):
+        bodies.update((line, "a" + line + "b", "\\" + line, "a\\" + line + "b"))
+    for escaped in ("\\", "'", '"', "v", "z", "b", "n", "t", "π", "U0010", "X41",
+                    "x", "x0", "x00", "xFF", "xa", "xz0", "x0_0", "xABC"):
+        bodies.add("\\" + escaped)
+    for digit, suffix in product("0123456789", ("", "0", "7", "8", "9", "00", "77", "a")):
+        bodies.add("\\" + digit + suffix)
+    for value in ("", "0", "00", "000", "0000", "0041", "00000000000000", "d800", "dfff", "10ffff",
+                  "110000", "1f600", "1_2", "z", "+1", "f ", "0000000d800", "10FFFFF"):
+        bodies.update(("\\u" + value, "\\u{" + value + "}", "\\u{" + value))
+    bodies.add(r"\uD800\uDC00")
+    return sorted({quote + body + quote for quote, body in product(("'", '"'), bodies)})
+
+
 def frame(values):
     data = bytearray()
     for value in values:
-        encoded = value.encode("ascii")
+        encoded = value.encode("utf-8")
         if not 1 <= len(encoded) <= 255:
-            raise ValueError("Invalid numeric probe length")
+            raise ValueError("Invalid literal probe length")
         data.append(len(encoded))
         data.extend(encoded)
     if not 1 <= len(data) <= 8192:
-        raise ValueError("Invalid numeric probe batch")
+        raise ValueError("Invalid literal probe batch")
     return data
 
 
 def scan(command, data, count):
     result = run(command, cwd=ROOT, input=data, stdout=PIPE, timeout=240, check=True)
     if len(result.stdout) != count or any(code > 2 for code in result.stdout):
-        raise ValueError("Invalid numeric probe response")
+        raise ValueError("Invalid literal probe response")
     return [("reject", "accept", "unsupported")[code] for code in result.stdout]
 
 
@@ -50,21 +68,31 @@ def parse(probe, scripts):
 
 
 def main():
-    values = spellings()
+    corpora = [("numeric", numbers()), ("string", strings())]
+    values = [value for _, group in corpora for value in group]
     data = frame(values)
     cases = list(product(values, ("sloppy", "strict")))
     scripts = [('' if mode == 'sloppy' else '"use strict";') + f'({value})' for value, mode in cases]
-    native = ["build/tests/numeric/numeric_probe"]
-    for broken in [b"", b"\0", b"\x02a", b"\x01a" * 4097]:
+    native = ["build/tests/literals/literal_probe"]
+    for broken in [b"", b"\0", b"\x02a", b"\x01\xff", b"\x01a" * 4097]:
         result = run(native, cwd=ROOT, input=broken, stdout=PIPE, timeout=5)
         if result.returncode != 65 or result.stdout:
             raise ValueError("Expected malformed batch rejection")
     results = {
         "native": scan(native, data, len(cases)),
-        "psi": scan(["omega", "run", "--profile", "numeric_probe", "tests/omega/build.omg"], data, len(cases)),
+        "psi": scan(["omega", "run", "--profile", "literal_probe", "tests/omega/build.omg"], data, len(cases)),
         "chromium_script": parse(capture, scripts),
         "firefox_function": parse(compile_bodies, scripts),
     }
+    start = 0
+    for name, values in corpora:
+        end = start + 2 * len(values)
+        report(name, values, cases[start:end], {key: rows[start:end] for key, rows in results.items()})
+        start = end
+
+
+def report(corpus, values, cases, results):
+    data = frame(values)
     differences = []
     for index, (value, mode) in enumerate(cases):
         observed = {name: rows[index] for name, rows in results.items()}
@@ -76,10 +104,10 @@ def main():
                "inputs_sha256": sha256(data).hexdigest(), "differences": differences}
     summary["native_sha256"] = sha256(bytes({"accept": 1, "reject": 0, "unsupported": 2}[value]
                                             for value in results["native"])).hexdigest()
-    print(json.dumps(summary))
-    unit = next(item for item in INVENTORY["units"] if item["id"] == "javascript.numeric_comparison")
+    print(json.dumps({"corpus": corpus, **summary}))
+    unit = next(item for item in INVENTORY["units"] if item["id"] == f"javascript.{corpus}_comparison")
     if summary != unit["baseline"]:
-        raise ValueError("Numeric literal comparison changed")
+        raise ValueError(f"{corpus} literal comparison changed")
 
 
 if __name__ == "__main__":
