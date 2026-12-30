@@ -1,0 +1,184 @@
+use subsystems/css/matching/tokens.omg as lex;
+use subsystems/dom/attributes.omg;
+use subsystems/infra/ascii.omg;
+
+// HTML section 4.16.2, Case-sensitivity of selectors. Names here use
+// ASCII case folding regardless of element type and document mode.
+machine insensitive(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    let result: bool8 = match name.length {
+        3 -> |ascii|::matches_lower(name, "dir", 0) || |ascii|::matches_lower(name, "rel", 0) || |ascii|::matches_lower(name, "rev", 0),
+        4 ->
+            |ascii|::matches_lower(name, "axis", 0) || |ascii|::matches_lower(name, "face", 0) || |ascii|::matches_lower(name, "lang", 0) || |ascii|::matches_lower(
+                name,
+                "link",
+                0
+            ) || |ascii|::matches_lower(name, "text", 0) || |ascii|::matches_lower(name, "type", 0),
+        5 ->
+            |ascii|::matches_lower(name, "align", 0) || |ascii|::matches_lower(name, "alink", 0) || |ascii|::matches_lower(name, "clear", 0) || |ascii|::matches_lower(
+                name,
+                "color",
+                0
+            ) || |ascii|::matches_lower(name, "defer", 0) || |ascii|::matches_lower(name, "frame", 0) || |ascii|::matches_lower(name, "media", 0)
+                || |ascii|::matches_lower(name, "rules", 0) || |ascii|::matches_lower(name, "scope", 0) || |ascii|::matches_lower(name, "shape", 0)
+                || |ascii|::matches_lower(name, "vlink", 0),
+        6 ->
+            |ascii|::matches_lower(name, "accept", 0) || |ascii|::matches_lower(name, "method", 0) || |ascii|::matches_lower(name, "nohref", 0)
+                || |ascii|::matches_lower(name, "nowrap", 0) || |ascii|::matches_lower(name, "target", 0) || |ascii|::matches_lower(name, "valign", 0),
+        7 ->
+            |ascii|::matches_lower(name, "bgcolor", 0) || |ascii|::matches_lower(name, "charset", 0) || |ascii|::matches_lower(name, "checked", 0)
+                || |ascii|::matches_lower(name, "compact", 0) || |ascii|::matches_lower(name, "declare", 0) || |ascii|::matches_lower(name, "enctype", 0)
+                || |ascii|::matches_lower(name, "noshade", 0),
+        8 ->
+            |ascii|::matches_lower(name, "codetype", 0) || |ascii|::matches_lower(name, "disabled", 0) || |ascii|::matches_lower(name, "hreflang", 0)
+                || |ascii|::matches_lower(name, "language", 0) || |ascii|::matches_lower(name, "multiple", 0) || |ascii|::matches_lower(name, "noresize", 0)
+                || |ascii|::matches_lower(name, "readonly", 0) || |ascii|::matches_lower(name, "selected", 0),
+        9 -> |ascii|::matches_lower(name, "direction", 0) || |ascii|::matches_lower(name, "scrolling", 0) || |ascii|::matches_lower(name, "valuetype", 0),
+        10 -> |ascii|::matches_lower(name, "http-equiv", 0),
+        14 -> |ascii|::matches_lower(name, "accept-charset", 0),
+        _ -> false
+    };
+    result
+}
+
+public data Result [copy] {
+    next: u64;
+    matched: bool8;
+}
+
+data Value [copy] {
+    start: u64;
+    stop: u64;
+    next: u64;
+}
+
+machine value(
+    input: @[u8],
+    start: u64
+) -> Value
+    requires start < input.length
+    reaches none
+{
+    mutable result: Value;
+    match {
+        input[start] == 34 || input[start] == 39 -> {
+            let next: u64 = |lex|::quoted_end(input, start);
+            match next > start + 1 && next <= input.length {
+                true -> {
+                    result.start = start + 1;
+                    result.stop = next - 1;
+                    result.next = next;
+                },
+                false -> {}
+            };
+        },
+        |lex|::identifier(input, start) -> {
+            let end: u64 = |lex|::ident_end(input, start + 1);
+            result.start = start;
+            result.stop = end;
+            result.next = end;
+        },
+        _ -> {}
+    };
+    result
+}
+
+machine compare(
+    attrs: @[u8],
+    name: @[u8],
+    expected: @[u8],
+    fold: bool8,
+    next: u64
+) -> Result
+    reaches none
+{
+    let invalid: Result = Result { next: 0, matched: false };
+    let result: Result = match |attributes|::lookup(attrs, name, 0) {
+        |attributes|::Lookup::Absent -> Result { next: next, matched: false },
+        |attributes|::Lookup::Value { start, stop } ->
+            match {
+                start > stop || stop > attrs.length -> invalid,
+                _ -> {
+                    let actual: @[u8] = @attrs[start..stop];
+                    let hit: bool8 = match fold || insensitive(name) {
+                        true -> |ascii|::equal_ignoring_case(actual, expected, 0),
+                        false -> actual == expected
+                    };
+                    Result { next: next, matched: hit }
+                }
+            },
+        _ -> invalid
+    };
+    result
+}
+
+// Require a complete value and closing bracket even on a missing attribute.
+machine equality(
+    input: @[u8],
+    attrs: @[u8],
+    name: @[u8],
+    cursor: u64
+) -> Result
+    requires cursor <= input.length
+    reaches none
+{
+    let invalid: Result = Result { next: 0, matched: false };
+    let start: u64 = |lex|::trivia(input, cursor);
+    let result: Result = match {
+        start < cursor || start >= input.length -> invalid,
+        _ -> {
+            let token: Value = value(input, start);
+            match {
+                token.next <= start || token.next > input.length || token.start > token.stop || token.stop > input.length -> invalid,
+                _ -> {
+                    let flag: u64 = |lex|::trivia(input, token.next);
+                    let fold: bool8 = flag < input.length && |ascii|::lower(input[flag]) == 105;
+                    let close: u64 = match fold && flag < input.length {
+                        true -> |lex|::trivia(input, flag + 1),
+                        false -> flag
+                    };
+                    match {
+                        flag < token.next || close < flag || close >= input.length || input[close] != 93 -> invalid,
+                        _ -> compare(attrs, name, @input[token.start..token.stop], fold, close + 1)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine evaluate(
+    input: @[u8],
+    attrs: @[u8],
+    i: u64
+) -> Result
+    requires i < input.length
+    reaches none
+{
+    let invalid: Result = Result { next: 0, matched: false };
+    let start: u64 = |lex|::trivia(input, i + 1);
+    let result: Result = match {
+        input[i] != 91 || start <= i || start >= input.length || !|lex|::identifier(input, start) -> invalid,
+        _ -> {
+            let end: u64 = |lex|::ident_end(input, start + 1);
+            let name: @[u8] = @input[start..end];
+            let op: u64 = |lex|::trivia(input, end);
+            match {
+                op < end || op >= input.length -> invalid,
+                input[op] == 61 -> equality(input, attrs, name, op + 1),
+                input[op] != 93 -> invalid,
+                _ ->
+                    match |attributes|::lookup(attrs, name, 0) {
+                        |attributes|::Lookup::Absent -> Result { next: op + 1, matched: false },
+                        |attributes|::Lookup::Value { start as _, stop as _ } -> Result { next: op + 1, matched: true },
+                        _ -> invalid
+                    }
+            }
+        }
+    };
+    result
+}

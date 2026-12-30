@@ -26,6 +26,9 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<div id=X class=Y title="A] ,>~+/* B" data-name="café"></div><p title="">',
+             ["body > div[title='A] ,>~+/* B']", "div[data-name='CAFé' i]", "[data-name='CAFÉ' i]",
+              '[title=""]', '[class=y], [id=x], [missing=""]', 'div[id /**/ =x i]']),
             ('<main><b></b>gap<!--c--><?pi x?><i class=X></i><i></i><em></em>'
              '<template><i></i></template><em></em></main><em></em>',
              ["b + i.x", "main > b + i ~ em", "b + i + em", "i + em, i ~ em",
@@ -74,6 +77,19 @@ class DocumentQueries(unittest.TestCase):
             selectors = [', '.join(group() for _ in range(rng.randint(1, 3))) for _ in range(100)]
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
+
+    def test_attribute_value_case(self):
+        # HTML 4.16.2 plus case-sensitive controls, on a non-special element.
+        names = """accept accept-charset align alink axis bgcolor charset checked clear codetype
+                   color compact declare defer dir direction disabled enctype face frame hreflang
+                   http-equiv lang language link media method multiple nohref noresize noshade
+                   nowrap readonly rel rev rules scope scrolling selected shape target text type
+                   valign valuetype vlink id class title data-x value""".split()
+        self.assertEqual(len(set(names)), 51)
+        html = '<div ' + ' '.join(f'{name}=MiXeD' for name in names) + '>'
+        queries = [f'[{name.upper()}=mixed{flag}]' for name in names for flag in ('', ' i')]
+        self.compare([{"html": prefix + html, "selectors": queries}
+                      for prefix in ('', '<!doctype html>')])
 
     def test_combinator_products(self):
         # All four relationships at each of three boundaries. Include
