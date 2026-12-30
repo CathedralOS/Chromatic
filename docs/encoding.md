@@ -73,7 +73,7 @@ defines no UTF-32 signature. The bytes FF FE 00 00 decode to one U+0000.
 Malformed sequences produce U+FFFD, with a single replacement for a final
 UTF-16 high surrogate followed by an odd byte. The web Windows-1252 index
 maps all bytes, including five C1 controls. The
-[pinned Strings registry](https://github.com/CathedralOS/Strings/blob/5357b7681d2e9b56e259c11f982fc6901836086091b9cc45763c9760c2613667/encodings/registry.omg)
+[pinned Strings registry](https://github.com/CathedralOS/Strings/blob/8bc18d7102338472891a5d66a3fb8ce94ef03f814a804d5047d38fe065000c42/encodings/registry.omg)
 now dispatches that label directly to the web decoder. The adapter uses
 the same registry path for all supported single-byte codecs. Strings
 retains separate strict and lossy APIs for other consumers.
