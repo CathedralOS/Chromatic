@@ -224,9 +224,10 @@ in a syntax tree, runtime semantics or Test262 execution.
 
 Run `python3 tools/verify.py value-reference` with the same pinned tools.
 The [offline generator](../tests/javascript/value_reference.mjs) builds
-3,681 distinct expressions from 14 fixed operands and 15 binary operators.
-There are 14 single operands, 56 prefix cases, 2,940 binary pairs, 221
-ungrouped chains and 450 grouped chains. The four invalid mixtures of
+3,867 distinct expressions. There are 14 single operands, 56 prefix cases,
+2,940 binary pairs, 221 ungrouped chains, 450 grouped chains and 186
+radix cases. The latter cover exact values, ties in each rounding
+direction, distant nonzero bits and the midpoint for overflow to infinity. The four invalid mixtures of
 coalescing and logical operators are left to the syntax comparison.
 
 The [driver](../tests/javascript/values.py) checks the source and batch
@@ -365,9 +366,11 @@ conversion, rounding, BigInt arithmetic or Test262 execution.
 Use the [pinned Strings checkout](encoding.md) alongside Chromatic.
 Run `python3 tools/verify.py javascript-unicode` to compare six
 [name and token checks](../targets/javascript/tests/names.omg), three
-[string value checks](../targets/javascript/tests/values.omg) and four
-[Script checks](../targets/javascript/tests/scripts.omg) in native Omega
-and Psi. The Script checks cover 32 accepted Scripts, 30 exact syntax error
+[string value checks](../targets/javascript/tests/values.omg), four
+[Script checks](../targets/javascript/tests/scripts.omg) and one
+[radix check](../targets/javascript/tests/radix.omg) in native Omega
+and Psi. The radix check compares 12 integer conversions against the
+Strings parser within its unsigned 64-bit range. The Script checks cover 32 accepted Scripts, 30 exact syntax error
 offsets and one explicit unsupported outcome. They include property
 escapes in classes, raw UTF-8 ranges, UTF-16 surrogate order and invalid
 UTF-8. The older `unicode-identifiers` command selects the same suite.

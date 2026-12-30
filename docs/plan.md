@@ -810,7 +810,8 @@ and precedence for one expression with prefix and binary operators.
 The [primitive operations](javascript.md#primitive-operations) accept
 supplied numbers, booleans, null and undefined. The isolated
 [expression evaluator](javascript.md#standalone-evaluation) supports
-safe decimal integers, booleans, null and short-circuit evaluation.
+safe decimal integers, binary, octal and hexadecimal integers, booleans,
+null and short-circuit evaluation.
 The [value comparison](verification.md#expression-value-comparison)
 checks native, Psi, Chromium and Firefox together. Continue with numeric
 literal conversion, string values, remaining semicolon
