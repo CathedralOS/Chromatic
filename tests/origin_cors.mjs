@@ -3,6 +3,8 @@ import {withOrigin} from '../tools/automation/origin.mjs';
 
 const [origin, peer, caFile, url, destinationPeer, mode, source] = process.argv.slice(2);
 const cors = {url, peer: destinationPeer, allowOptions: !['no-options', 'stream-no-options'].includes(mode)};
+const writing = mode.startsWith('put-');
+if (writing) cors.putLimit = mode === 'put-max' ? 65536 : 3;
 const streaming = mode.startsWith('stream-');
 const events = mode.startsWith('events-');
 if (events) {
@@ -12,10 +14,22 @@ if (events) {
 if (streaming) cors.stream = true;
 const permit = mode.startsWith('stream-permit');
 if (permit) cors.preflightCache = true;
-if (!events && mode !== 'simple' && mode !== 'stream-simple') cors.requestedWith = 'Chromatic';
+if (!events && !writing && mode !== 'simple' && mode !== 'stream-simple') cors.requestedWith = 'Chromatic';
 const options = {backend: 'native', origin, peer, caFile, credentials: 'same-origin', cors};
 
 if (source) options.http3Source = source;
+
+if (mode === 'put-ok') {
+  const dnssec = {peer, port: 853, identity: 'resolver.test', caFile, anchorFile: caFile};
+  await assert.rejects(withOrigin({...options, dnssec}, assert.fail), /Incompatible CORS grant/);
+  if (source) {
+    await assert.rejects(withOrigin({...options, http3AlternativePort: 8443}, assert.fail), /alternative grant/);
+  }
+  for (const change of [{putLimit: 0}, {putLimit: 65537}, {putLimit: 1.5}, {putLimit: '2'}, {allowOptions: false},
+    {requestedWith: ''}, {stream: true}, {events: true}, {preflightCache: true}]) {
+    await assert.rejects(withOrigin({...options, cors: {...cors, ...change}}, assert.fail), /grant/);
+  }
+}
 
 if (mode === 'events-empty') {
   const navigationOrigins = [{origin: URL.parse(url).origin, peer: destinationPeer}];
@@ -133,6 +147,52 @@ async function stream(browser, page) {
   await page.navigateURL(origin + '/check');
 }
 
+async function put(browser, page) {
+  const size = mode === 'put-max' ? 65536 : 3;
+  const upload = Uint8Array.from({length: size}, (_, offset) => offset * 127);
+  await assert.rejects(browser.withCorsPut(url + '&other', upload, assert.fail), /outside grant/);
+  await assert.rejects(browser.withCorsPut(url, new Uint8Array(), assert.fail), /outside grant/);
+  const oversized = new Uint8Array(size + 1);
+  Object.defineProperty(oversized, 'byteLength', {value: 1});
+  await assert.rejects(browser.withCorsPut(url, oversized, assert.fail), /outside grant/);
+  await assert.rejects(browser.withCorsPut(url, [1], assert.fail), /Uint8Array/);
+  await assert.rejects(browser.withCorsPut(url, upload, null), /callback/);
+  let calls = 0;
+  const result = browser.withCorsPut(url, upload, async ({status, headers, body}) => {
+    calls++;
+    assert.equal(status, 200);
+    assert.deepEqual(headers.filter(([name]) => name === 'x-share'), [['x-share', 'saved']]);
+    assert.ok(headers.every(([name]) => ['content-type', 'content-length', 'x-share'].includes(name)));
+    await assert.rejects(browser.withCorsPut(url, upload, assert.fail), /active/);
+    if (mode === 'put-error') throw new Error('callback failed');
+    let decoded = 0;
+    for await (const part of body) {
+      for (const byte of part) assert.equal(byte, decoded++ % 256);
+      if (mode === 'put-abort') controller.abort();
+      if (mode === 'put-break') break;
+    }
+    return decoded;
+  });
+  upload.fill(42);
+  if (mode === 'put-error' || mode === 'put-abort') {
+    await assert.rejects(result, /failed|ended/);
+    assert.equal(calls, 1);
+    await assert.rejects(browser.withCorsPut(url, upload, assert.fail), /ended/);
+    return;
+  }
+  if (['put-ok', 'put-max', 'put-break'].includes(mode)) {
+    const count = await result;
+    assert.equal(calls, 1);
+    if (mode === 'put-break') assert.ok(count > 0 && count <= 2048);
+    else assert.equal(count, 256 * 513);
+  } else {
+    await assert.rejects(result, {message: 'CORS request failed'});
+    assert.equal(calls, 0);
+  }
+  await page.navigateURL(origin + '/check');
+  await assert.rejects(browser.withCorsPut(url, upload, assert.fail), /already used/);
+}
+
 async function subscribe(browser, page) {
   await assert.rejects(browser.withCorsEvents(origin + '/seed', assert.fail), /outside grant/);
   await assert.rejects(browser.withCorsEvents(url + '&new', assert.fail), /outside grant/);
@@ -173,7 +233,12 @@ const session = withOrigin(options, async browser => {
   assert.equal(browser.navigatePages, undefined);
   assert.equal(browser.withPagePool, undefined);
   if (!events) assert.equal(browser.withCorsEvents, undefined);
-  if (events) {
+  if (!writing) assert.equal(browser.withCorsPut, undefined);
+  if (writing) {
+    assert.equal(browser.fetchCors, undefined);
+    assert.equal(browser.withCorsStream, undefined);
+    await assert.rejects(browser.withCorsPut(url, Uint8Array.of(1), assert.fail), /Visit a page/);
+  } else if (events) {
     assert.equal(browser.fetchCors, undefined);
     assert.equal(browser.withCorsStream, undefined);
     await assert.rejects(browser.withCorsEvents(url, assert.fail), /Visit a page/);
@@ -187,8 +252,9 @@ const session = withOrigin(options, async browser => {
   const page = await browser.openURL(origin + '/seed');
   if (source) assert.equal((await page.navigation()).version, 3);
   await assert.rejects(browser.openURL(url));
-  if (events || streaming) {
-    if (events) await subscribe(browser, page);
+  if (writing || events || streaming) {
+    if (writing) await put(browser, page);
+    else if (events) await subscribe(browser, page);
     else await stream(browser, page);
     await page.close();
     return;
@@ -228,4 +294,5 @@ cors.stream = !streaming;
 cors.events = !events;
 cors.allowOptions = !cors.allowOptions;
 cors.preflightCache = !permit;
+cors.putLimit = 1;
 await session;

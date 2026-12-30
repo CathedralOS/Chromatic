@@ -276,6 +276,10 @@ export async function withNative(run, fixtures, profile, origin) {
           assertActive();
           return origin.withTransfer(url, callback);
         }}),
+        ...(origin.withCorsPut && {withCorsPut: (url, bytes, callback) => {
+          assertActive();
+          return origin.withCorsPut(url, bytes, callback);
+        }}),
         ...(origin.withCorsEvents && {withCorsEvents: (url, callback) => {
           assertActive();
           return origin.withCorsEvents(url, callback);

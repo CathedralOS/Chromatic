@@ -43,7 +43,8 @@ class Site(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
             if self.path not in ("/stream-stop-data?exact", "/stream-error?exact", "/stream-abort?exact",
-                                 "/stream-denied?exact", "/stream-permit-break?exact"):
+                                 "/stream-denied?exact", "/stream-permit-break?exact",
+                                 "/put-break?exact", "/put-error?exact", "/put-abort?exact"):
                 raise
             self.close_connection = True
 
@@ -62,6 +63,12 @@ class Site(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.server.requests.append((self.command, self.path, self.headers))
+        if self.path.startswith("/put-"):
+            methods = "GET" if self.path == "/put-method?exact" else "PUT"
+            fields = "X-Requested-With" if self.path == "/put-field?exact" else "Content-Type"
+            self.reply(204, b"", [("Access-Control-Allow-Origin", self.server.source),
+                                  ("Access-Control-Allow-Methods", methods), ("Access-Control-Allow-Headers", fields)])
+            return
         methods = "GET, bad value" if self.path == "/bad-methods?exact" else "GET"
         fields = "X-Requested-With, bad value" if self.path == "/bad-fields?exact" else "X-Requested-With"
         headers = [("Access-Control-Allow-Origin", self.server.source), ("Access-Control-Allow-Methods", methods)]
@@ -69,6 +76,20 @@ class Site(BaseHTTPRequestHandler):
             headers.append(("Access-Control-Allow-Headers", fields))
         headers.append(("Access-Control-Max-Age", "0" if self.path == "/stream-permit-zero?exact" else "120"))
         self.reply(204, b"", headers)
+
+    def do_PUT(self):
+        self.close_connection = True
+        self.server.requests.append((self.command, self.path, self.headers))
+        length = int(self.headers["Content-Length"])
+        self.server.uploads.append(self.rfile.read(length))
+        allowed = "https://unrelated.test" if self.path == "/put-denied?exact" else self.server.source
+        headers = [("Access-Control-Allow-Origin", allowed), ("Access-Control-Expose-Headers", "X-Share, Set-Cookie"),
+                   ("X-Share", "saved"), ("X-Private", "secret"),
+                   ("Set-Cookie", "id=overwritten; Path=/; Domain=cors.test; Secure")]
+        if self.path in ("/put-307?exact", "/put-308?exact", "/put-421?exact"):
+            self.reply(int(self.path[5:8]), b"refused", headers + [("Location", self.server.source + "/leak")])
+            return
+        self.reply(200, gzip.compress(bytes(range(256)) * 513), headers + [("Content-Encoding", "gzip")])
 
     def events(self):
         resumed = "Last-Event-ID" in self.headers
@@ -160,6 +181,7 @@ class Cors(unittest.TestCase):
         self.page = self.serve("127.0.0.1", "", key)
         self.source = f"https://page.cors.test:{self.page.server_port}"
         self.api = self.serve("127.0.0.2", self.source, key)
+        self.api.uploads = []
         self.destination = f"https://api.cors.test:{self.api.server_port}"
 
     def serve(self, peer, source, key):
@@ -184,6 +206,7 @@ class Cors(unittest.TestCase):
     def check(self, mode, methods):
         self.api.names.clear()
         self.api.requests.clear()
+        self.api.uploads.clear()
         self.page.requests.clear()
         path = "/" + mode + "?exact"
         url = self.destination + path
@@ -210,10 +233,15 @@ class Cors(unittest.TestCase):
             self.assertTrue(self.api.closed.wait(2))
         page_calls = [("/seed", None)]
         interrupted = mode.startswith("events-") and mode not in ("events-live", "events-resume", "events-empty")
-        if not interrupted and mode not in ("cancel", "stream-abort", "stream-error", "stream-trailing"):
+        if not interrupted and mode not in ("put-error", "put-abort", "cancel", "stream-abort", "stream-error", "stream-trailing"):
             page_calls.append(("/check", "id=private"))
         self.assertEqual([(path, headers["Cookie"]) for _, path, headers in self.page.requests], page_calls)
         self.assertEqual([method for method, _, _ in self.api.requests], methods)
+        if "PUT" in methods:
+            length = 65536 if mode == "put-max" else 3
+            self.assertEqual(self.api.uploads, [bytes((offset * 127) % 256 for offset in range(length))])
+        else:
+            self.assertEqual(self.api.uploads, [])
         for request_index, (method, observed, headers) in enumerate(self.api.requests):
             self.assertEqual(observed, path)
             self.assertEqual(headers["Host"], self.destination[8:])
@@ -229,6 +257,16 @@ class Cors(unittest.TestCase):
                     self.assertEqual(headers["Last-Event-ID"].encode("latin1").decode("utf-8"), "海")
                 else:
                     self.assertIsNone(headers["Last-Event-ID"])
+            elif mode.startswith("put-"):
+                self.assertIsNone(headers["X-Requested-With"])
+                if method == "OPTIONS":
+                    self.assertEqual(headers["Access-Control-Request-Method"], "PUT")
+                    self.assertEqual(headers["Access-Control-Request-Headers"], "content-type")
+                    self.assertIsNone(headers["Content-Type"])
+                    self.assertIn(headers["Content-Length"], (None, "0"))
+                else:
+                    self.assertEqual(headers["Content-Type"], "application/octet-stream")
+                    self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br")
             elif method == "OPTIONS":
                 self.assertEqual(headers["Access-Control-Request-Method"], "GET")
                 self.assertEqual(headers["Access-Control-Request-Headers"].lower(), "x-requested-with")
@@ -274,6 +312,13 @@ class Cors(unittest.TestCase):
         for mode in ("gzip", "prefix", "denied", "stop-head", "stop-data", "error", "abort", "trailing"):
             with self.subTest(mode=mode):
                 self.check("stream-" + mode, ["OPTIONS", "GET"] * (2 if mode == "stop-data" else 1))
+
+    def test_single_put(self):
+        self.check("put-method", ["OPTIONS"])
+        self.check("put-field", ["OPTIONS"])
+        for mode in ("ok", "max", "denied", "307", "308", "421", "break", "error", "abort"):
+            with self.subTest(mode=mode):
+                self.check("put-" + mode, ["OPTIONS", "PUT"])
 
     def test_preflight_cache(self):
         self.check("stream-permit", ["OPTIONS", "GET", "GET"])
@@ -322,6 +367,66 @@ class Cors(unittest.TestCase):
                     if child.poll() is None:
                         child.kill()
         self.assertEqual([(method, path) for method, path, _ in self.api.requests], [("GET", "/allowed?exact")])
+
+    def test_native_put_commands(self):
+        def field(value):
+            return len(value).to_bytes(4) + value
+
+        executable = [self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, "cors-put"]
+        destination = field((self.destination + "/put-ok?exact").encode()) + field(b"127.0.0.2")
+        for options, author, limit in [(0, b"", 3), (1, b"x", 3), (1, b"", 0), (1, b"", 65537)]:
+            setup = destination + field(bytes([options])) + field(author) + limit.to_bytes(4)
+            run = subprocess.run(executable, input=setup, capture_output=True, timeout=5)
+            self.assertEqual((run.returncode, run.stdout), (64, b""))
+        self.assertEqual(self.page.names + self.api.names, [])
+
+        setup = destination + field(bytes([1])) + field(b"") + (3).to_bytes(4)
+        if self.interface:
+            for modes in [["alt=8443", "cors-put"], ["cors-put", "alt=8443"]]:
+                run = subprocess.run([*executable[:-1], *modes], input=setup, capture_output=True, timeout=5)
+                self.assertEqual((run.returncode, run.stdout), (64, b""))
+        page = field((self.source + "/seed").encode())
+        command = (65533).to_bytes(4)
+        for malformed in [field(b""), field(b"four"), field(b"abc")[:-1]]:
+            run = subprocess.run(executable, input=setup + page + command + malformed, capture_output=True, timeout=8)
+            self.assertEqual(run.returncode, 64)
+            self.assertEqual(run.stdout[:5], b"CHO1" + bytes([0]))
+            self.assertEqual(len(run.stdout), 9 + int.from_bytes(run.stdout[5:9]))
+        self.assertEqual(self.api.requests, [])
+
+        # Raw command replay after a normal cancellation and navigation
+        # fails even if a launcher ignores its own one-shot grant.
+        write = command + field(b"abc")
+        launcher, worker = socket.socketpair()
+        with launcher, worker:
+            launcher.settimeout(5)
+            with subprocess.Popen(executable, stdin=worker, stdout=worker, stderr=subprocess.PIPE) as child:
+                worker.close()
+                try:
+                    with launcher.makefile("rb") as reader:
+                        def read_page():
+                            self.assertEqual(reader.read(1), bytes([0]))
+                            size = int.from_bytes(reader.read(4))
+                            self.assertTrue(0 < size < 70000)
+                            self.assertEqual(len(reader.read(size)), size)
+
+                        launcher.sendall(setup + page)
+                        self.assertEqual(reader.read(4), b"CHO1")
+                        read_page()
+                        launcher.sendall(write)
+                        self.assertEqual(reader.read(1), bytes([1]))
+                        size = int.from_bytes(reader.read(2))
+                        self.assertEqual(reader.read(size)[:4], (200).to_bytes(4))
+                        launcher.sendall(bytes([0]) + page)
+                        self.assertEqual(reader.read(3), bytes([6, 0, 0]))
+                        read_page()
+                        launcher.sendall(write)
+                        self.assertEqual(child.wait(5), 64)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        self.assertEqual([method for method, _, _ in self.api.requests], ["OPTIONS", "PUT"])
+        self.assertEqual(self.api.uploads, [b"abc"])
 
     def test_native_scope(self):
         def field(value):

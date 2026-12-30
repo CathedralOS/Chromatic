@@ -257,6 +257,8 @@ class Validated(SignedZone, unittest.TestCase):
         worker = origin.ROOT / "build/targets/origin_dnssec/chromatic_origin_dnssec"
         grant = [f"https://app.signed.example.net:{self.port}", self.peer, self.app_ca, "omit", self.peer,
                  str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor]
+        result = subprocess.run([worker, *grant, "cors-put"], input=bytes(4), timeout=4, capture_output=True)
+        self.assertEqual((result.returncode, result.stdout), (64, b""))
         for argument_index, value in [(3, "socket"), (4, "localhost"), (4, "127.1"), (4, "::"), (5, "0"), (5, "65536"),
                              (6, "resolver.fixture.test."), (7, "./trust"), (8, "relative")]:
             with self.subTest(argument_index=argument_index, value=value):

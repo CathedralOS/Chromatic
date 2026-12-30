@@ -12,7 +12,7 @@ import {eventSources, profileEvents} from './event-source.mjs';
 import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 import {authorizeTransfer, transferSession} from './transfer.mjs';
-import {authorizeCors, corsSession, readCors} from './cors.mjs';
+import {authorizeCors, corsSession, putCommand, readCors} from './cors.mjs';
 import {encodePages, readPages, pagePool} from './batch.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
@@ -342,7 +342,7 @@ export async function withOrigin(options, run) {
     return consume((receive, send) => transferSession(receive, send, transfer, callback));
   }
 
-  async function withCorsReader(url, callback) {
+  async function withCorsReader(url, callback, bytes) {
     if (!active || failed) throw new Error('Origin session ended');
     if (!visited) throw new Error('Visit a page before a CORS request');
     if (url !== cors.url) throw new TypeError('CORS URL outside grant');
@@ -354,7 +354,13 @@ export async function withOrigin(options, run) {
         return profileEvents(receive, cors.destination, callback, stop, true);
       }, 305000);
     }
-    const response = await consume((receive, send) => corsSession(receive, send, callback));
+    let command;
+    if (cors.putLimit) {
+      if (transferred) throw new Error('CORS PUT grant already used');
+      command = putCommand(bytes, cors.putLimit);
+      transferred = true;
+    }
+    const response = await consume((receive, send) => corsSession(receive, send, callback, command));
     if (!response) throw new Error('CORS request failed');
     return response.value;
   }
@@ -448,7 +454,8 @@ export async function withOrigin(options, run) {
       load, revision, events: journal.subscribe,
       withPagePool: !alternate && !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
       loadPages: !alternate && !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
-      fetchCors: cors && !cors.stream && !cors.events && fetchCors,
+      fetchCors: cors?.mode === 'cors' && fetchCors,
+      withCorsPut: cors?.putLimit && ((url, bytes, callback) => withCorsReader(url, callback, bytes)),
       withCorsStream: cors?.stream && withCorsReader,
       withCorsEvents: cors?.events && withCorsReader,
       withTransfer: transfer && withTransfer,

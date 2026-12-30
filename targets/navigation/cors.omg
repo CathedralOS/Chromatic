@@ -18,6 +18,7 @@ public data Delivery [copy] {
     # 3 case Stream;
     # 4 case Events;
     # 5 case CachedStream;
+    # 6 case Put;
 }
 
 public machine delivery(
@@ -28,6 +29,7 @@ public machine delivery(
         option == "cors-stream" -> Delivery::Stream,
         option == "cors-events" -> Delivery::Events,
         option == "cors-permit" -> Delivery::CachedStream,
+        option == "cors-put" -> Delivery::Put,
         _ -> Delivery::None
     }
 }
@@ -35,10 +37,27 @@ public machine delivery(
 public machine streaming(
     mode: Delivery
 ) -> bool8 {
-    mode == Delivery::Stream || mode == Delivery::CachedStream || mode == Delivery::Events
+    mode == Delivery::Stream || mode == Delivery::CachedStream || mode == Delivery::Events || mode == Delivery::Put
+}
+
+// Consume the only write before reading its body. This flag belongs
+// to the worker lifetime and survives every navigation.
+public machine claim(
+    mode: Delivery,
+    transferred: @mutable bool8
+) -> bool8 {
+    let allowed: bool8 = mode != Delivery::None && (mode != Delivery::Put || !$transferred);
+    match allowed && mode == Delivery::Put {
+        true -> {
+            $transferred = true;
+        },
+        false -> {}
+    };
+    allowed
 }
 
 public data Permission {
+    put_limit: u64;
     address: [u8; 4363];
     length: u64;
     origin_length: u64;
@@ -85,7 +104,17 @@ public machine authorize(
     permission.length = length;
     permission.header_length = header_length;
     permission.options = option[0] == 1;
+    mutable bytes: [u8; 4];
+    permission.put_limit = match mode == Delivery::Put && permission.options && header_length == 0 {
+        true ->
+            match blocks? |frame|::read_word(@mutable bytes[..], 0) {
+                |frame|::Integer::Ready { size } -> size,
+                _ -> 0
+            },
+        false -> 0
+    };
     let allowed: bool8 = match {
+        mode == Delivery::Put && (permission.put_limit == 0 || permission.put_limit > 65536) -> false,
         mode == Delivery::None || (mode == Delivery::Events && (permission.options || header_length != 0)) -> false,
         mode == Delivery::CachedStream && (!permission.options || header_length == 0) -> false,
         length == 0 || length > 4363 || peer_length == 0 || peer_length > 63 || option_length != 1 || option[0] > 1 || header_length > 256 -> false,
@@ -104,6 +133,25 @@ public machine authorize(
         }
     };
     allowed
+}
+
+// Invalid or truncated input ends the worker before OPTIONS. No
+// unread suffix may be interpreted as a second browser command.
+public machine body_length(
+    limit: u64,
+    bytes: @mutable [u8; 65536]
+) -> u64
+    blocks?
+{
+    let length: u64 = match limit > 0 && limit <= 65536 {
+        true ->
+            match blocks? |frame|::read_field(@mutable bytes[..limit]) {
+                |frame|::Integer::Ready { size } -> size,
+                _ -> 0
+            },
+        false -> 0
+    };
+    length
 }
 
 // All policy and transport failures have the same empty reply. Only an

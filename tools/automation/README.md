@@ -798,6 +798,29 @@ The peer controls the permit lifetime through Access-Control-Max-Age.
 The worker still validates sharing on every GET. Omit `preflightCache`
 to send a fresh OPTIONS each time.
 
+### Write one cross-origin body
+
+Grant [one anonymous PUT](../../docs/origin.md#write-once) to a fixed
+numeric peer. Use either direct transport. The browser copies a nonempty
+`Uint8Array` up to the approved maximum, obtains fresh OPTIONS permission,
+then sends the bytes as `application/octet-stream` without credentials.
+
+```js
+const cors = {url: apiURL, peer: apiPeer, allowOptions: true, putLimit: 65536};
+await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  await browser.withCorsPut(apiURL, bodyBytes, async ({status, headers, body}) => {
+    console.log(status, headers.length);
+    for await (const chunk of body) await consume(chunk);
+  });
+  await page.close();
+});
+```
+
+The callback sees only a shared response. The grant expires on use,
+even on preflight refusal. A rejected promise or cancelled response can
+still mean that the server received the write. Avoid automatic retries.
+
 ### Receive cross-origin events
 
 Use an [anonymous EventSource grant](../../docs/origin.md#receive-cross-origin-events)
