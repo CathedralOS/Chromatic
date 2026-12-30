@@ -4,6 +4,16 @@ use subsystems/html/parser/storage.omg;
 use subsystems/html/parser/open_elements.omg as stack;
 use {system}/virtual_memory/virtual_memory.omg;
 
+// WHATWG HTML, reset the insertion mode appropriately. A detached
+// context supplies a mode but is never itself in table scope.
+public data Initial [copy] {
+    case Body;
+    case Table;
+    case Section;
+    case Row;
+    case Columns;
+}
+
 // Structural tags in the HTML table insertion modes. Use the nearest table
 // only. A nested table cannot close a row or cell in its enclosing table.
 // All entries are stack positions. Zero means absent.
@@ -105,8 +115,10 @@ public machine close(
     let depth: u64 = |stack|::depth(@doc.stack);
     let found: bool8 = locate(@mutable context, doc, depth);
     let target: u64 = match {
-        !found -> 0,
-        name == "table" -> context.table,
+        // A real row, group or cell may be in scope even when the table
+        // itself is detached. Only positions observed on the stack close.
+        name == "table" && found -> context.table,
+        name == "table" -> context.caption,
         name == "caption" -> context.caption,
         name == "colgroup" -> context.columns,
         section(name) && |tree|::named(@doc.tree, |stack|::at(@doc.stack, context.section), name) -> context.section,
@@ -158,31 +170,46 @@ machine insert(
 // in document order. Retained positions stay valid after truncation.
 machine container(
     context: @Context,
+    initial: Initial,
     doc: @mutable |storage|::Storage,
     name: @[u8]
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
+    // If no table is open, keep the synthetic root. Supply positions
+    // for insertion here only. End-tag scope uses the real stack.
+    let table: u64 = match context.table == 0 {
+        true -> 1,
+        false -> context.table
+    };
+    let group: u64 = match context.table == 0 && (initial in Initial::Section) {
+        true -> 1,
+        false -> context.section
+    };
+    let row: u64 = match context.table == 0 && (initial in Initial::Row) {
+        true -> 1,
+        false -> context.row
+    };
     let ok: bool8 = match {
         name == "table" && context.table != 0 && context.cell == 0 && context.caption == 0 -> |stack|::keep(@mutable doc.stack, context.table - 1),
         name == "table" -> true,
         name == "col" && context.columns != 0 -> |stack|::keep(@mutable doc.stack, context.columns),
         name == "col" -> {
-            match |stack|::keep(@mutable doc.stack, context.table) {
+            match |stack|::keep(@mutable doc.stack, table) {
                 true -> insert(doc, "colgroup\x00", 8, false),
                 false -> false
             }
         },
-        name == "caption" || name == "colgroup" || section(name) -> |stack|::keep(@mutable doc.stack, context.table),
-        name != "tr" && context.row != 0 -> |stack|::keep(@mutable doc.stack, context.row),
+        name == "caption" || name == "colgroup" || section(name) -> |stack|::keep(@mutable doc.stack, table),
+        name != "tr" && row != 0 -> |stack|::keep(@mutable doc.stack, row),
         _ -> {
-            let group: bool8 = match {
-                context.section != 0 -> |stack|::keep(@mutable doc.stack, context.section),
-                !|stack|::keep(@mutable doc.stack, context.table) -> false,
+            let prepared: bool8 = match {
+                group != 0 -> |stack|::keep(@mutable doc.stack, group),
+                !|stack|::keep(@mutable doc.stack, table) -> false,
                 _ -> insert(doc, "tbody\x00", 5, false)
             };
             match {
-                !group -> false,
+                !prepared -> false,
                 name == "tr" -> true,
                 _ -> insert(doc, "tr\x00", 2, false)
             }
@@ -191,8 +218,26 @@ machine container(
     ok
 }
 
+// In a section or row fragment, another section cannot replace the
+// detached one. A real cell and row can still close before the token
+// reaches that context. Do not pop an unrelated fostered element.
+machine blocked(
+    doc: @mutable |storage|::Storage,
+    context: @Context
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        context.row != 0 -> |stack|::keep(@mutable doc.stack, context.row - 1),
+        context.cell != 0 -> |stack|::keep(@mutable doc.stack, context.cell - 1),
+        _ -> true
+    };
+    ok
+}
+
 public machine open(
     doc: @mutable |storage|::Storage,
+    initial: Initial,
     fields: @[u8],
     name: @[u8]
 ) -> bool8
@@ -201,15 +246,20 @@ public machine open(
     mutable context: Context;
     let depth: u64 = |stack|::depth(@doc.stack);
     let found: bool8 = locate(@mutable context, doc, depth);
-    match found && name != "table" && (context.cell != 0 || context.caption != 0) {
+    let detached: bool8 = !found && !(initial in Initial::Body);
+    match name != "table" && (context.cell != 0 || context.caption != 0) {
         true -> {
             |active|::clear_marker(@mutable doc.active);
         },
         false -> {}
     };
     let ok: bool8 = match {
-        !found && name != "table" -> true,
-        !container(@context, doc, name) -> false,
+        detached && (initial in Initial::Columns) -> name != "col" || insert(doc, fields, name.length, true),
+        detached && name == "table" && context.cell == 0 && context.caption == 0 -> true,
+        detached && name != "table" && name != "td" && name != "th" && (initial in Initial::Row) -> blocked(doc, @context),
+        detached && name != "table" && name != "td" && name != "th" && name != "tr" && (initial in Initial::Section) -> blocked(doc, @context),
+        !found && !detached && name != "table" -> true,
+        !container(@context, initial, doc, name) -> false,
         !insert(doc, fields, name.length, name == "col") -> false,
         name == "td" || name == "th" || name == "caption" -> |active|::marker(@mutable doc.active),
         _ -> true
@@ -220,13 +270,14 @@ public machine open(
 // A form in a row or table group is inserted without staying on the stack.
 // A caption or cell resumes ordinary body handling.
 public machine in_table(
-    doc: @|storage|::Storage
+    doc: @|storage|::Storage,
+    initial: Initial
 ) -> bool8
     reaches none
 {
     mutable context: Context;
     let found: bool8 = locate(@mutable context, doc, |stack|::depth(@doc.stack));
-    found && context.cell == 0 && context.caption == 0
+    (found || !(initial in Initial::Body)) && context.cell == 0 && context.caption == 0
 }
 
 // Pending table text applies only to these current elements. Once a
@@ -239,7 +290,7 @@ public machine accepts_pending(
     target (doc, |stack|::current(@doc.stack))
 }
 
-public machine target(
+machine target(
     doc: @|storage|::Storage,
     id: u64
 ) -> bool8
@@ -263,7 +314,7 @@ public machine target(
     result
 }
 
-public machine nearest(
+machine nearest(
     doc: @|storage|::Storage
 ) -> u64
     reaches none
@@ -274,4 +325,32 @@ public machine nearest(
         true -> |stack|::at(@doc.stack, context.table),
         false -> 0
     }
+}
+
+// WHATWG HTML, appropriate place for inserting a node. Without a real
+// table in a fragment, fostered content belongs at the end of the
+// synthetic root. With a table it belongs immediately before that node.
+public data Placement [copy] {
+    parent: u64;
+    before: u64;
+}
+
+public machine place(
+    doc: @|storage|::Storage,
+    parent: u64,
+    foster: bool8
+) -> Placement
+    reaches none
+{
+    let result: Placement = match foster && target (doc, parent) {
+        false -> Placement { parent: parent, before: 0 },
+        true -> {
+            let table: u64 = nearest(doc);
+            match table == 0 {
+                true -> Placement { parent: |stack|::at(@doc.stack, 1), before: 0 },
+                false -> Placement { parent: |tree|::parent(@doc.tree, table), before: table }
+            }
+        }
+    };
+    result
 }

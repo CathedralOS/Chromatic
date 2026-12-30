@@ -1,3 +1,5 @@
+use subsystems/html/parser/fragment.omg;
+use subsystems/dom/fields.omg as spans;
 use subsystems/html/parser/storage.omg;
 use subsystems/html/parser/foreign_content.omg;
 use subsystems/html/tokenizer/comment.omg;
@@ -28,7 +30,7 @@ public machine begin(
 {
     let ok: bool8 = match {
         !|storage|::begin(store) -> false,
-        state.builder.fragment -> |builder|::begin_fragment(@mutable state.builder, store),
+        |fragment|::active(@state.builder.context) -> |builder|::begin_fragment(@mutable state.builder, store),
         _ -> true
     };
     ok
@@ -49,8 +51,22 @@ machine doctype(
         },
         |doctype|::Action::NameByte { byte } -> |buffer|::push_in_place::<u8>(fields, byte),
         |doctype|::Action::NullInName -> |buffer|::extend_bytes_in_place(fields, "\xef\xbf\xbd"),
-        |doctype|::Action::Commit { force_quirks as _ } ->
-            |builder|::miscellaneous(@mutable state.builder, store, |tree|::Kind::Doctype, |buffer|::as_slice::<u8>(fields), fields.length),
+        // Preserve each opening quote as a typed delimiter. Nulls in
+        // both names and identifiers become U+FFFD, so neither can
+        // collide with a delimiter. No marker means absent.
+        |doctype|::Action::BeginIdentifier { is_public } -> {
+            match is_public {
+                true -> |buffer|::extend_bytes_in_place(fields, "\x00P"),
+                false -> |buffer|::extend_bytes_in_place(fields, "\x00S")
+            }
+        },
+        |doctype|::Action::IdentifierByte { byte } -> |buffer|::push_in_place::<u8>(fields, byte),
+        |doctype|::Action::NullInIdentifier -> |buffer|::extend_bytes_in_place(fields, "\xef\xbf\xbd"),
+        |doctype|::Action::Commit { force_quirks as _ } -> {
+            let payload: @[u8] = |buffer|::as_slice::<u8>(fields);
+            let name_length: u64 = |spans|::separator(payload, 0);
+            |builder|::miscellaneous(@mutable state.builder, store, |tree|::Kind::Doctype, payload, name_length)
+        },
         _ -> true
     };
     ok
@@ -98,7 +114,7 @@ machine null_character(
     reaches |virtual_memory|::OsPageMemory
 {
     state.builder.skip_lf = false;
-    !|foreign_content|::text(store, state.builder.initial) || |tree|::characters(@mutable store.tree, |open|::current(@store.stack), "\xef\xbf\xbd")
+    !|foreign_content|::text(store, state.builder.context.initial) || |tree|::characters(@mutable store.tree, |open|::current(@store.stack), "\xef\xbf\xbd")
 }
 
 public machine accept(
@@ -159,7 +175,7 @@ public machine accept(
                 false -> {}
             };
             match {
-                (change.problem in |comment|::Problem::CdataInHtml) && |foreign_content|::cdata(store, state.builder.initial) -> {
+                (change.problem in |comment|::Problem::CdataInHtml) && |foreign_content|::cdata(store, state.builder.context.initial) -> {
                     lexer.mode = |tokenizer|::Mode::Cdata;
                     true
                 },

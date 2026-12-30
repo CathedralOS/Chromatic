@@ -22,6 +22,10 @@ class TreeRunnerTests(unittest.TestCase):
             (1, "a\r\n\nb", "| a"), (2, FRAGMENT, "| fragment"), (3, "c", "| c")
         ])
 
+    def test_empty_fragment_data(self):
+        data = DATA.replace(b"<b>\n#errors", b"#errors")
+        self.assertEqual(trees.documents(data, SUITE)[1], (2, {"html": "", "context": "div"}, "| fragment"))
+
     def test_unsupported_fragment_counted(self):
         cases = trees.documents(DATA.replace(b"\ndiv\n", b"\nsvg g\n"), SUITE)
         with patch.object(trees, "fixtures", return_value=cases), redirect_stdout(StringIO()):
@@ -38,8 +42,11 @@ class TreeRunnerTests(unittest.TestCase):
                 trees.tree(FRAGMENT)
             with self.assertRaises(ValueError):
                 trees.tree("")
+            cli.return_value.stdout = b"\n"
+            self.assertEqual(trees.tree({"context": "table", "html": ""}), "")
+            self.assertEqual(cli.call_args.args[0][-2:], ["tree", "table"])
             with self.assertRaises(ValueError):
-                trees.tree({"context": "table", "html": ""})
+                trees.tree({"context": "table x", "html": ""})
 
     def test_descriptions_preserve_case_numbers(self):
         descriptions = DATA.replace(b"#data\n", b"#description\nline one\nline two\n#data\n")
