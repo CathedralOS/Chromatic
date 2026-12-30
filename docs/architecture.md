@@ -182,7 +182,9 @@ same offset with a different goal.
 Stop on `End`, `Invalid` or `Unsupported`. The latter two use `next` as
 a diagnostic offset. Never advance past an unsupported regular expression,
 template or unresolved Unicode boundary as though it were punctuation.
-For `scan_with`, supply matching name and numeric lookahead providers.
+The optional [token adapter](../targets/javascript/tokens.omg) exposes
+the same `scan` signature with full Unicode support. For `scan_with`,
+supply matching name and numeric lookahead providers.
 The name reader returns offsets relative to its suffix. The token reader
 checks range and forward progress before exposing them to the parser.
 
