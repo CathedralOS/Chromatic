@@ -13,6 +13,35 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), SHELL)
 
+    def test_repeated_document_wrappers(self):
+        source = ('<html ID=a><body id=b><html id=x lang=en lang=es>'
+                  '<body ID=y lang=fr><html l=1><body l=2>')
+        self.assertEqual(tree(source), '''| <html>
+|   id="a"
+|   l="1"
+|   lang="en"
+|   <head>
+|   <body>
+|     id="b"
+|     l="2"
+|     lang="fr"''')
+        self.assertEqual(tree('<template><html a><body b></template><html c><body d>'), '''| <html>
+|   c=""
+|   <head>
+|     <template>
+|       content
+|   <body>
+|     d=""''')
+
+    def test_interleaved_wrapper_growth(self):
+        # Alternate the two roots and a coalescing text node. Force
+        # successive relocations while reusing keys with distinct values.
+        source = '<p>' + ''.join(f'x<html a{i}=h><body a{i}=b><html A{i}=lost>' for i in range(1024))
+        keys = sorted(f'a{i}' for i in range(1024))
+        records = ['| <html>', *(f'|   {key}="h"' for key in keys), '|   <head>', '|   <body>',
+                   *(f'|     {key}="b"' for key in keys), '|     <p>', '|       "' + 'x' * 1024 + '"']
+        self.assertEqual(tree(source), '\n'.join(records))
+
     def test_doctype_identifiers(self):
         for text, ids in (
             ('', ''),

@@ -536,6 +536,27 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_noscript_head_divergence(self):
+        source = '<noscript><head><!--x-->'
+        start = '| <html>\n|   <head>\n|     <noscript>\n'
+        end = '<!-- x -->\n|   <body>'
+        self.assertEqual(tree(source), start + '|       ' + end)
+        self.assertEqual(list(chromium([source])), [start + '|     ' + end])
+
+    def test_document_wrapper_attributes(self):
+        inputs = [
+            '<html id=a><body id=b><html ID=x lang=en><body id=y lang=fr>',
+            '<p>A<html a><body b>more<body c><html d>',
+            '<template><html lang=fr><body x></template><html lang=en><body y>',
+            '<form><html x=1><table><body y=2><html x=3>',
+            '<html hidden><body class=a><html hidden=yes><body CLASS=b id=1>',
+            '<body>x</body><body data-x=1><html data-x=2>',
+            '<html a=1><html ab=2><html abc=3 a=4><body a=5>',
+        ]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_templates(self):
         inputs = [
             '<template><tr><td>A<template><col></template>B</template><p>C',
