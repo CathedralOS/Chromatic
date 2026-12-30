@@ -22,6 +22,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [targets/url](../targets/url) | URL corpus protocol, optional ICU provider and internationalized URL applications. Pure URL algorithms live in the engine. |
 | [tests/omega](../tests/omega) | Standalone subsystem checks against the engine package. Each profile chooses one test program and its required services. |
 | [tests](../tests) | Integration tests, pinned corpus runners and differential checks. |
+| [tests/css](../tests/css) | Pinned selector fixtures and agent probes for first and ordered matches. |
 | [tests/url](../tests/url) | URL constructor, file and IDNA comparisons. Shared transport validates native frames and reference results. |
 | [tools/automation](../tools/automation) | Agent-facing browser API with explicit backend selection and scoped handles. |
 | [tools/reference](../tools/reference) | Offline Chromium fixtures and differential probes. |

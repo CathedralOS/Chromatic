@@ -182,12 +182,14 @@ accept only compound selector lists without pseudo-classes.
 
 ### Static WPT selector cases
 
-The [runner](../tests/selector_corpus.py) reads WPT's
+The [runner](../tests/css/selectors.py) reads WPT's
 [`validSelectors`](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/dom/nodes/selectors.js)
-as data. It loads the original HTML content fixture once and calls
-`queryAll` followed by `getAttribute(handle, "id")` on each hit. The
-[agent probe](../tests/selector_corpus.mjs) compares results through the
-same public API on both backends. Every expected ID must appear in order.
+and `invalidSelectors` as data. The [agent probe](../tests/css/selectors.mjs)
+loads the HTML fixture once and runs both public operations on each row.
+It compares `query` with the first expected ID or an empty result, and
+`queryAll` with the complete ordered list. IDs come from
+`getAttribute(handle, "id")`. The first handle and ordinal must agree
+across the two operations.
 
 Of 207 rows, 198 apply to HTML document queries. Five require setup that
 the static fixture omits. Rows 12 and 157–159 depend on namespace mutations
@@ -196,14 +198,22 @@ Numbers are one-based before filtering. The remaining 193 rows measure
 static ordered results. They do not exercise the JS bindings, element
 contexts, detached roots, error types or NodeList lifetime.
 
-| Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 158 | 0 | 35 | 5 |
-| Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
+| Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Native | `query` | 193 | 158 | 0 | 35 | 5 |
+| Native | `queryAll` | 193 | 158 | 0 | 35 | 5 |
+| Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
+| Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
+
+Each operation also rejects 34 of 34 invalid selectors on both backends.
+This checks the agent API's refusal and recovery. The native protocol
+reports unsupported syntax and invalid syntax together. The CDP probe
+checks the DOM command error. Neither verifies the JavaScript exception
+class. A successful lookup after the invalid rows checks recovery.
 
 ```sh
-python3 tests/selector_corpus.py --backend native --check-baseline
-python3 tests/selector_corpus.py --backend chromium
+python3 -m tests.css.selectors --backend native --check-baseline
+python3 -m tests.css.selectors --backend chromium
 ```
 
 The strict command fails on any unsupported static query or wrong result.
