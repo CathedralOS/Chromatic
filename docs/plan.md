@@ -814,13 +814,13 @@ accepting literals, including groups with lookahead and lookbehind.
 Conditional expressions track each assignment arm independently.
 Dynamic import syntax checks specifiers and options without loading modules.
 The [expression tree](javascript.md#expression-trees) records token spans
-and precedence for one expression with prefix, binary and conditional operators.
+and precedence for one expression with prefix, binary, conditional and comma operators.
 The [primitive operations](javascript.md#primitive-operations) accept
 supplied numbers, strings, booleans, null and undefined. The isolated
 [expression evaluator](javascript.md#standalone-evaluation) supports
 decimal, binary, octal and hexadecimal Number literals, booleans,
-null, quoted ASCII and escaped strings, short circuits, conditional branches
-and `typeof` on evaluated primitives. Numeric operators and mixed comparisons
+null, quoted ASCII and escaped strings, short circuits,
+conditional branches, comma expressions and `typeof` on evaluated primitives. Numeric operators and mixed comparisons
 can convert strings to Numbers.
 The [value comparison](verification.md#expression-value-comparison)
 checks native, Psi, Chromium and Firefox together. The optional Strings decoder

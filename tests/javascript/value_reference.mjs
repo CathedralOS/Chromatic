@@ -230,6 +230,17 @@ for (const number of [
   rows.push(['numberText', "(" + number + ") + 'abcdefghij'"]);
 }
 
+// Comma binds below the conditional and logical operators. An inner
+// group can discard a string while its surrounding addition stays live.
+for (const value of [...atoms, ...strings]) {
+  rows.push(['comma', "1 ? 'selected' : 0, " + value]);
+  rows.push(['comma', "0, " + value + " ? 'yes' : 'no'"]);
+  rows.push(['comma', "'left' + ('discard', " + value + ") + 'right'"]);
+  rows.push(['comma', "null ?? 1, " + value + " || 0"]);
+  rows.push(['comma', "false ? 0 : (1, 2, " + value + ")"]);
+  rows.push(['comma', "typeof (" + value + ", 'text')"]);
+}
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);
