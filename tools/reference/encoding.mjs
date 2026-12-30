@@ -16,6 +16,7 @@ if (!Array.isArray(inputs) || !inputs.length || inputs.length > 128 ||
 
 function decode(batch, raw) {
   const allowed = new Set([
+    'big5', 'euc-jp', 'euc-kr', 'shift_jis',
     'gbk', 'gb18030', 'utf-8', 'utf-16be', 'utf-16le', 'ibm866', 'koi8-r', 'koi8-u', 'macintosh',
     'iso-8859-2', 'iso-8859-3', 'iso-8859-4', 'iso-8859-5', 'iso-8859-6',
     'iso-8859-7', 'iso-8859-8', 'iso-8859-8-i', 'iso-8859-10', 'iso-8859-13',

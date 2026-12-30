@@ -5,6 +5,7 @@ from subprocess import run
 from tempfile import TemporaryDirectory
 import unittest
 
+from encoding_multibyte import cjk_cases, gb_cases
 from paint import invoke as paint
 from corpus import ROOT, UPSTREAM, pinned_file, wpt_file
 
@@ -67,51 +68,14 @@ def single_byte_tables():
     return tables
 
 
-def gb_cases():
-    # Extract only data from the pinned scripts. Each direct case is a
-    # separate stream because EOF is part of the decoder contract.
-    pins = UPSTREAM["wpt"]
-    direct = wpt_file(pins["gb_decodes"]).decode()
-    ranges = wpt_file(pins["gb_ranges"]).decode()
-    gbk = wpt_file(pins["gb_pointers"]).decode()
-
-    def scalar_string(text):
-        # JSON supports four-digit escapes. Replace braced supplementary
-        # scalars before parsing the quoted literal.
-        return json.loads(re.sub(r"\\u\{([0-9a-fA-F]{5,6})\}",
-                                 lambda m: chr(int(m[1], 16)), text))
-
-    calls = re.findall(r'^decode\(\s*\[([0-9a-fA-FxX,\s]+)\],\s*("[^"]*")', direct, re.M)
-    vectors = [(bytes(int(token, 0) for token in row.split(',')), scalar_string(text))
-               for row, text in calls]
-    endpoints = []
-    for pointer, text in re.findall(r'^\s*\[(\d+), ("[^"]*")\],?$', ranges, re.M):
-        n = int(pointer)
-        data = bytes([n // 12600 + 129, n // 1260 % 10 + 48, n // 10 % 126 + 129, n % 10 + 48])
-        endpoints.append((data, scalar_string(text)))
-
-    def numbers(name):
-        row, = re.findall(rf"^const {name} = \[([0-9a-fA-FxX,\s]+)\];", gbk, re.M)
-        return [int(token, 0) for token in row.split(',')]
-
-    pairs = []
-    for pointer, point in zip(numbers("gbkPointers"), numbers("codePoints"), strict=True):
-        lead, trail = divmod(pointer, 190)
-        pairs.append((bytes([lead + 129, trail + (64 if trail < 63 else 65)]), chr(point)))
-    for name, cases in (("gb_decodes", vectors), ("gb_ranges", endpoints), ("gb_pointers", pairs)):
-        if len(cases) != pins[name]["cases"]:
-            raise ValueError(f"Unexpected WPT case count for {name}")
-    for label in ("gb18030", "gbk"):
-        for data, text in vectors + endpoints:
-            yield label, data, text
-    for data, text in pairs:
-        yield "gbk", data, text
-
-
 def label_probes():
     return {
         "gb18030": "€A",
         "gbk": "€A",
+        "big5": BAD + "A",
+        "euc-kr": BAD + "A",
+        "euc-jp": BAD + "A",
+        "shift_jis": "\x80A",
         "utf-8": BAD + "A",
         "utf-16be": chr(0x8041),
         "utf-16le": chr(0x4180),
@@ -166,6 +130,20 @@ class EncodingTests(unittest.TestCase):
         for label, data, text in gb_cases():
             with self.subTest(label=label, data=data.hex()):
                 self.assertEqual(decoded(label, data, raw=True), text)
+
+    def test_big5_double_mappings(self):
+        for key in ("8862", "8864", "88a3", "88a5"):
+            data = bytes.fromhex(key)
+            with self.subTest(pair=key):
+                self.assertEqual(decoded("big5", data, raw=True), data.decode("big5hkscs"))
+
+    def test_cjk_rows(self):
+        count = 0
+        for label, data, expected in cjk_cases():
+            with self.subTest(label=label, prefix=data[:4].hex()):
+                self.assertEqual(decoded(label, data, raw=True), expected)
+            count += 1
+        self.assertEqual(count, 534)
 
     def test_single_byte_indexes(self):
         for codec, text in single_byte_tables().items():

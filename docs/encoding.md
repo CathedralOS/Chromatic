@@ -35,7 +35,7 @@ printf '\200\201' | omega run targets/encoding/build.omg -- decode windows-1252
 The two input bytes decode to U+20AC and U+0081. The
 [selection policy](../targets/encoding/selection.omg) uses the pinned
 Strings registry for [web encoding labels](https://encoding.spec.whatwg.org/#concept-encoding-get).
-It accepts 194 labels for 34 encodings. It ignores ASCII case and leading
+It accepts 220 labels for 38 encodings. It ignores ASCII case and leading
 and trailing Infra ASCII whitespace. Vertical tab and nonbreaking space
 are significant. A label can contain up to 1,024 bytes including whitespace.
 The core browser and its accessibility checks continue to work without
@@ -49,8 +49,11 @@ remain independent of this optional target.
 | Other indexed single-byte encodings, including both Hebrew variants | 27 | 151 |
 | `x-user-defined` | 1 | 1 |
 | GBK and gb18030 | 2 | 10 |
+| Big5 | 1 | 5 |
+| EUC-KR | 1 | 10 |
+| EUC-JP and Shift_JIS | 2 | 11 |
 
-The 34 remaining web labels name five multibyte encodings and the
+The eight remaining web labels name ISO-2022-JP and the
 replacement encoding. The adapter also rejects the library's ten extended
 labels for CP437, UTF-32 and strict Latin-1.
 
@@ -137,20 +140,50 @@ omega run --profile prescan tests/omega/build.omg </dev/null
   WPT indexes without executing JavaScript. ISO-8859-8-I shares the
   ISO-8859-8 index. `x-user-defined` maps its high bytes to U+F780 through
   U+F7FF. Undefined index entries produce one U+FFFD per byte.
-* The WPT label table covers 228 labels for 40 encodings. Each of 194
+* The WPT label table covers 228 labels for 40 encodings. Each of 220
   supported labels has 17 spelling and whitespace variants. The remaining
-  34 must fail explicitly. Tests cover empty input, size boundaries, invalid
+  eight must fail explicitly. Tests cover empty input, size boundaries, invalid
   labels, BOM precedence and PNG equivalence with the UTF-8 path.
 * The GB tests read 68 direct vectors and 207 range starts from the pinned
   gb18030 resources. Each runs under both labels. Another 82 GBK pointers
   check two-byte mappings. These 632 byte streams run individually to
   preserve EOF behavior. The runner extracts numbers and strings without
   evaluating the upstream JavaScript.
+* [Multibyte vectors](../tests/encoding_multibyte.py) cover 500 rows
+  of 256 trails across EUC-KR, Big5, Shift_JIS and both Japanese EUC
+  planes. They use four pinned WPT index arrays. The four Big5 double
+  mappings run separately. Another 30 streams exercise half-width kana,
+  single bytes, truncated input, prefix recovery and the two EUC-JP
+  introducers. The suite checks 534 streams including 128,000 trail
+  combinations. An unmapped pointer followed by an ASCII byte must
+  leave that byte available for decoding.
 * [Differential tests](../tests/encoding_blink.py) run 21 directed cases,
-  64 deterministic byte sequences, 194 mixed-whitespace uppercase labels,
-  29 full byte ranges and the 632 GB fixtures for 940 comparisons. The
+  64 deterministic byte sequences, 220 mixed-whitespace uppercase labels,
+  29 full byte ranges and 1,166 raw streams for 1,500 comparisons. The
   [offline page](../tools/reference/encoding.mjs) selects the effective
   encoding by signature, then uses Chromium's `TextDecoder` to consume the
-  signature for 308 document comparisons. The 632 raw cases use the
+  signature for 334 document comparisons. The raw cases use the
   requested label with `ignoreBOM` enabled. This comparison covers scalar
   output. The Chromium fixtures do not test HTML encoding selection.
+
+### Big5 double mappings
+
+The pinned Chromium `TextDecoder` agrees on 1,496 of 1,500 fixtures.
+The [Big5 decoder](https://encoding.spec.whatwg.org/#big5-decoder)
+requires two Unicode scalars for each of four pointers. Python’s
+`big5hkscs` decoder independently confirms the four results. Pinned Chromium
+returns an unpaired low surrogate as the second UTF-16 unit in each case.
+The table gives hexadecimal values before any string repair.
+
+| Input bytes | Pointer | Native scalars | Chromium UTF-16 units |
+| --- | ---: | --- | --- |
+| 88 62 | 1133 | 00CA 0304 | 0093 DF04 |
+| 88 64 | 1135 | 00CA 030C | 0093 DF0C |
+| 88 A3 | 1164 | 00EA 0304 | 00B3 DF04 |
+| 88 A5 | 1166 | 00EA 030C | 00B3 DF0C |
+
+Run `python3 tests/encoding_blink.py` for strict agreement. The
+`encoding-reference` profile uses `--check-baseline` to require these
+exact four differences, including both outputs. A change on either side
+requires review. The native index checks always require the standard
+result.
