@@ -29,9 +29,11 @@ class Site(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.server.requests.append((self.command, self.path, self.headers))
-        headers = [("Access-Control-Allow-Origin", self.server.source), ("Access-Control-Allow-Methods", "GET")]
+        methods = "GET, bad value" if self.path == "/bad-methods?exact" else "GET"
+        fields = "X-Requested-With, bad value" if self.path == "/bad-fields?exact" else "X-Requested-With"
+        headers = [("Access-Control-Allow-Origin", self.server.source), ("Access-Control-Allow-Methods", methods)]
         if self.path != "/preflight?exact":
-            headers.append(("Access-Control-Allow-Headers", "X-Requested-With"))
+            headers.append(("Access-Control-Allow-Headers", fields))
         self.reply(204, b"", headers)
 
     def do_GET(self):
@@ -166,7 +168,9 @@ class Cors(unittest.TestCase):
     def test_failures(self):
         self.check("identity", [])
         self.check("no-options", [])
-        self.check("preflight", ["OPTIONS"])
+        for mode in ("preflight", "bad-methods", "bad-fields"):
+            with self.subTest(mode=mode):
+                self.check(mode, ["OPTIONS"])
         for mode in ("redirect", "denied", "duplicate", "large"):
             with self.subTest(mode=mode):
                 self.check(mode, ["OPTIONS", "GET"])

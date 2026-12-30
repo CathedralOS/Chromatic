@@ -119,7 +119,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/36c55430c73c566a193432d5e8f5a5f50b00d4f8/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/b572ad7f7e47db2f230cd02e1df68e2d3d1b8708/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -432,12 +432,14 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/36c55430c73c566a193432d5e8f5a5f50b00d4f8/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/b572ad7f7e47db2f230cd02e1df68e2d3d1b8708/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
-without credentials. Redirects are refused. Neither response updates
-the source jar, HSTS rules or cache.
+without credentials. A malformed Allow-Methods or Allow-Headers list
+stops the request after OPTIONS, even if the list starts with the
+requested method or field. Redirects are refused. Neither response
+updates the source jar, HSTS rules or cache.
 
 The result contains the HTTP `status`, ordered `headers` pairs with
 lowercase names, and a `Uint8Array` body. Only CORS-exposed fields can
