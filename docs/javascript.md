@@ -261,6 +261,8 @@ prologue. It has no access to a page, realm or external services.
   `Unsupported`. More operators at the same level reuse the entry.
   Recognition checks operand placement and early errors. Constructing
   a tree in precedence order and evaluating operators remain open.
+  The [expression comparison](verification.md#expression-syntax-comparison)
+  checks syntax across Omega, Chromium and Firefox.
 - Each [assignment operator](https://tc39.es/ecma262/#sec-assignment-operators)
   must follow a valid target. Accept identifiers, dot properties and computed properties.
   In strict code reject an assignment to `eval` or `arguments`, including

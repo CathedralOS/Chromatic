@@ -29,8 +29,9 @@ def checks():
     yield "test262-reference", "python3 -m tests.javascript.compile_tests -v"
     yield "test262-reference", "python3 -m tests.javascript.compile"
     yield "test262-native", "python3 -m tests.javascript.native_tests -v"
-    yield "test262-native", "omega build --build-dir build/tests/script --profile script_probe tests/omega/javascript/build.omg </dev/null"
+    yield "script-probe", "omega build --build-dir build/tests/script --profile script_probe tests/omega/javascript/build.omg </dev/null"
     yield "test262-native", "python3 -m tests.javascript.native"
+    yield "expression-reference", "python3 -m tests.javascript.expressions"
     yield "parse-reductions", "python3 -m tests.javascript.reductions"
     yield "parse-reductions", "python3 -m tests.javascript.identifier_reference"
     yield "literal-reference", "omega build --build-dir build/tests/literals --profile literal_probe tests/omega/javascript/build.omg </dev/null"
@@ -225,7 +226,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
         "input-unicode", "input-unicode-reference", "javascript-unicode", "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions",
-        "literal-reference", "numeric-reference",
+        "literal-reference", "numeric-reference", "expression-reference",
         "test262-index", "test262-reference", "test262-native",
         "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
@@ -242,6 +243,8 @@ def main():
         selected.add("literal-reference")
     if args.suite in ("test262-reference", "test262-native"):
         selected.add("test262-index")
+    if args.suite in ("test262-native", "expression-reference"):
+        selected.add("script-probe")
     if args.suite == "latin-pixels-reference":
         selected.add("latin-pixels")
     if args.suite == "latin-reference" or "latin-pixels" in selected:
@@ -280,7 +283,7 @@ def main():
         "omega_sha256": digest(compiler), "steps": steps,
     }
 
-    if selected & {"gecko-reference", "parse-reductions", "literal-reference"}:
+    if selected & {"gecko-reference", "parse-reductions", "literal-reference", "expression-reference"}:
         report["gecko"] = data["upstream"]["gecko"]
 
     if selected & {"shaping", "latin"}:
@@ -320,7 +323,7 @@ def main():
                     exit_code=code, status="passed" if code == 0 else "failed")
         if step["group"] == "build" and code == 0:
             report["binary_sha256"] = digest(ROOT / "build/chromatic")
-        if step["group"] == "test262-native" and step["argv"][:2] == ["omega", "build"] and code == 0:
+        if step["group"] == "script-probe" and step["argv"][:2] == ["omega", "build"] and code == 0:
             report["script_probe_sha256"] = digest(ROOT / "build/tests/script/script_probe")
         if step["group"] == "encoding" and step["argv"][:2] == ["omega", "build"] and code == 0:
             report["encoding_sha256"] = digest(ROOT / "build/targets/encoding/encoded_document")

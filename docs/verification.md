@@ -200,6 +200,22 @@ and [grammar notation](https://tc39.es/ecma262/#sec-grammar-notation)
 guide the native implementation. Keep the original Test262 expectations.
 These parse observations do not change the execution baseline.
 
+### Expression syntax comparison
+
+Run `python3 tools/verify.py expression-reference` with pinned Omega,
+Chromium and the [Firefox setup](#independent-firefox-comparison).
+The [generator](../tests/javascript/expressions.py) pairs all 25 supported
+binary operators in flat, left-grouped and right-grouped expressions.
+It also combines 24 assignment targets with 16 operators in strict and
+non-strict code. The inventory pins the ordered inputs and expectations.
+
+All three parsers accepted 2,287 cases and rejected 356 with a syntax
+error, with zero disagreements, unsupported cases or skips out of 2,643
+per parser. Native Omega and Chromium parse Scripts. Firefox compiles
+function bodies without calling them. The corpus avoids productions that
+depend on this distinction. These syntax checks do not measure precedence
+in a syntax tree, runtime semantics or Test262 execution.
+
 ### Native Script recognition
 
 Run `python3 tools/verify.py test262-native` with the [index prerequisites](#test262-inventory)
