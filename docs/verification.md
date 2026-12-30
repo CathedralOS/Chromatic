@@ -240,10 +240,11 @@ rounding, BigInt arithmetic or Test262 execution.
 ## Unicode identifier names
 
 Use the [pinned Strings checkout](encoding.md) alongside Chromatic.
-Run `python3 tools/verify.py unicode-identifiers` to compare all three
+Run `python3 tools/verify.py unicode-identifiers` to compare all four
 [registered checks](../targets/javascript/tests/names.omg) in native
 Omega and Psi. The optional package tests 11 raw inputs, nine escaped
-names and four malformed UTF-8 sequences. These checks cover token
+names, four malformed UTF-8 sequences and 12 numeric boundaries.
+These checks cover token
 spans and error positions, including U+3FC3F at the end of the Unicode
 18 Small Seal range. They do not decide keyword legality or evaluate
 a script.
@@ -258,7 +259,7 @@ four positions and spellings, accounting for eight differences per
 engine. For example, both reject `var \u{3d000};`. The UCD lists
 U+3D000 through U+3FC3F inclusive in both `ID_Start` and `ID_Continue`.
 Retain the Unicode 18 boundary and recheck at the next browser update.
-These browser-only counts are separate from the 24 Omega checks.
+These browser-only counts are separate from the Omega checks.
 
 ## Independent Firefox comparison
 
