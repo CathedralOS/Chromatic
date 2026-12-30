@@ -144,6 +144,22 @@ class SessionTests(unittest.TestCase):
             result = run(COMMAND, input=source + partial, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))
 
+    def test_closest(self):
+        source = opening(b'<main><div>gap<i></i></div></main><div></div>')
+        def closest(node, selector):
+            return b'l' + pack('>I', node) + opening(selector)
+        commands = (closest(7, b':scope') + closest(7, b'main, div') + closest(7, b'main > :scope') +
+                    closest(7, b':root') + closest(6, b'*') + closest(0, b'i') + closest(7, b'*, [') +
+                    closest(7, b'main') + b'Q')
+        reply = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        def found(node, position):
+            return b'\0' + opening(pack('>II', node, position))
+        self.assertEqual(reply.stdout, READY + found(7, 5) + found(5, 4) + READY + found(1, 0) +
+                         UNSUPPORTED * 3 + found(4, 3))
+        for partial in (b'l', b'l\0\0', b'l' + pack('>I', 1048577), b'l' + pack('>II', 7, 1025)):
+            result = run(COMMAND, input=source + partial, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_matches_element(self):
         source = opening(b'<main id=m><p></p><i></i></main>' + b'<br>' * 257)
         def matches(node, selector):

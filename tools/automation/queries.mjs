@@ -92,6 +92,11 @@ export function withinRequest(id, selector, first) {
   return fieldsRequest(first ? 113 : 102, id, [selector]); // q or f
 }
 
+export function closestRequest(id, selector) {
+  validate(selector);
+  return fieldsRequest(108, id, [selector]); // l
+}
+
 export function matchRequest(id, selector) {
   validate(selector);
   return fieldsRequest(109, id, [selector]); // m
@@ -183,18 +188,28 @@ export function chromiumQueries(page) {
   }
   async function getElementById(key) {
     nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
+    return lookup(nodeId, 'function (id) { return Document.prototype.getElementById.call(this, id); }',
+      key, 'Could not read document ID');
+  }
+  async function closest(handle, selector) {
+    validate(selector);
+    return lookup(snapshots.resolve(handle),
+      'function (selector) { return Element.prototype.closest.call(this, selector); }',
+      selector, 'Could not match selector');
+  }
+  // Both operations may return a node other than the receiver. Hold
+  // both remote objects only until the frontend node ID is available.
+  async function lookup(receiver, functionDeclaration, key, error) {
     const objectGroup = randomUUID();
     try {
-      const {object} = await page('DOM.resolveNode', {nodeId, objectGroup});
-      // Avoid named properties and keep arbitrary IDs out of JS and CSS source.
+      const {object} = await page('DOM.resolveNode', {nodeId: receiver, objectGroup});
       const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
-        objectId: object.objectId, objectGroup,
-        functionDeclaration: 'function (id) { return Document.prototype.getElementById.call(this, id); }',
+        objectId: object.objectId, objectGroup, functionDeclaration,
         arguments: [{value: key}],
       });
-      if (exceptionDetails) throw new Error('Could not read document ID');
+      if (exceptionDetails) throw new Error(error);
       if (result.subtype === 'null') return null;
-      if (!result.objectId) throw new Error('Invalid document ID result');
+      if (!result.objectId) throw new Error('Invalid element lookup result');
       const {nodeId: id} = await page('DOM.requestNode', {objectId: result.objectId});
       return first(id);
     } finally {
@@ -327,7 +342,7 @@ export function chromiumQueries(page) {
     return read(handle, local, namespaceValue(namespace));
   }
   return {
-    title, getElementById, getElementsByClassName, getElementsByTagName, getElementsByTagNameNS, query, queryAll, matches,
+    title, getElementById, getElementsByClassName, getElementsByTagName, getElementsByTagNameNS, query, queryAll, matches, closest,
     queryWithin: (handle, selector) => query(selector, snapshots.resolve(handle)),
     queryAllWithin: (handle, selector) => queryAll(selector, snapshots.resolve(handle)),
     textContent: handle => read(handle, null),

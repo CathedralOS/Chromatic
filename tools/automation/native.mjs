@@ -5,7 +5,7 @@ import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {
-  idRequest, classRequest, tagRequest, tagNSRequest, queryRequest, withinRequest, matchRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
+  idRequest, classRequest, tagRequest, tagNSRequest, queryRequest, withinRequest, matchRequest, closestRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
   decodeAttribute, querySnapshots,
 } from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
@@ -153,6 +153,12 @@ async function openSession(documents, assertActive, html, executable, profile, l
     queryAll: selector => find(selector, false),
     queryWithin: (handle, selector) => find(selector, true, {handle}),
     queryAllWithin: (handle, selector) => find(selector, false, {handle}),
+    closest: (handle, selector) => timed(async () => {
+      const id = queries.resolve(handle);
+      const payload = await exchange(closestRequest(id, selector));
+      if (!payload) throw new Error('Unsupported native selector or element');
+      return queries.first(decodeMatches(payload));
+    }),
     matches: (handle, selector) => timed(async () => {
       const id = queries.resolve(handle);
       const payload = await exchange(matchRequest(id, selector));

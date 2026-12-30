@@ -262,3 +262,32 @@ test('element queries limit candidates to descendants and preserve document ordi
     });
   }
 });
+
+test('closest checks the subject first and keeps scope while climbing', async () => {
+  const html = '<!doctype html><div></div><main id=root><div id=outer><form id=near>' +
+    '<input name=closest><p><i id=leaf></i></p></form><svg><a id=link href=""/></svg></div></main>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const leaf = await page.getElementById('leaf');
+      const form = await page.getElementById('near');
+      assert.deepEqual(await page.closest(leaf.handle, ':scope'), leaf);
+      assert.deepEqual(await page.closest(form.handle, 'form'), form);
+      assert.deepEqual(await page.closest(leaf.handle, 'main, form'), form);
+      assert.deepEqual(await page.closest(leaf.handle, 'div'), await page.query('#outer'));
+      assert.deepEqual(await page.closest(leaf.handle, ':root'), await page.query('html'));
+      assert.equal(await page.closest(leaf.handle, 'main > :scope'), null);
+      assert.equal(await page.closest(leaf.handle, 'input'), null);
+      const link = await page.getElementById('link');
+      assert.deepEqual(await page.closest(link.handle, 'form + svg'), await page.query('svg'));
+      await page.setFragment('near');
+      assert.deepEqual(await page.closest(leaf.handle, ':target:not(:scope)'), form);
+      await assert.rejects(page.closest(leaf.handle, '*, ['));
+      await assert.rejects(page.closest(leaf.handle, 'é'.repeat(513)), /1024/);
+      assert.deepEqual(await page.closest(leaf.handle, 'form'), form);
+      await page.replaceContent(html);
+      await assert.rejects(page.closest(leaf.handle, '*'), /stale/);
+      await page.close();
+    });
+  }
+});
