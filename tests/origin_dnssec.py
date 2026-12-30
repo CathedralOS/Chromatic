@@ -1,6 +1,7 @@
 """Authenticated DNS over TLS with a signed zone and a separate HTTPS peer."""
 from pathlib import Path
 from threading import Thread
+import select
 import shutil
 import socket
 import ssl
@@ -135,6 +136,69 @@ class SignedZone:
                         self.assertEqual(connection.recv(4096), b"")
                 finally:
                     child.kill()
+
+
+    def test_cancel_after_question(self):
+        for peer in ("127.0.0.1", "::1"):
+            for mode in ("abort", "abort-pool"):
+                with self.subTest(peer=peer, mode=mode):
+                    self.cancel_after_question(peer, mode)
+        self.assertNotIn(" app.signed.example.net.", self.log.read_text())
+
+    def cancel_after_question(self, peer, mode):
+        # Bind a passive socket in place of the origin. Even a TLS
+        # handshake or a single QUIC Initial would make it readable.
+        family = socket.AF_INET6 if peer == "::1" else socket.AF_INET
+        kind = socket.SOCK_DGRAM if self.transport == "quic" else socket.SOCK_STREAM
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.resolver_ca, self.directory / "resolver.key")
+        with socket.socket(family, kind) as destination, socket.socket() as resolver:
+            destination.bind((peer, 0))
+            if kind == socket.SOCK_STREAM:
+                destination.listen()
+            self.peer = peer
+            self.port = destination.getsockname()[1]
+            resolver.bind(("127.0.0.1", 0))
+            resolver.listen()
+            resolver.settimeout(6)
+            command = self.arguments(mode, port=resolver.getsockname()[1])
+            with subprocess.Popen(command, cwd=origin.ROOT, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    with resolver.accept()[0] as connection:
+                        connection.settimeout(4)
+                        with context.wrap_socket(connection, server_side=True) as encrypted:
+                            self.check_question(encrypted, 28 if family == socket.AF_INET6 else 1)
+                            # Withhold the DNS answer. Trigger cancellation
+                            # only after a complete authenticated question.
+                            _, error = child.communicate(b"cancel", timeout=4)
+                            self.assertEqual(child.returncode, 0, error[-1200:])
+                            try:
+                                self.assertEqual(encrypted.recv(1), b"")
+                            except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+                                pass
+                    self.assertEqual(select.select([destination, resolver], [], [], .1)[0], [])
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+    def check_question(self, encrypted, query_type):
+        with encrypted.makefile("rb", buffering=0) as wire:
+            def exact(length):
+                received = bytearray()
+                while len(received) < length:
+                    part = wire.read(length - len(received))
+                    self.assertTrue(part)
+                    received.extend(part)
+                return bytes(received)
+
+            size = int.from_bytes(exact(2))
+            self.assertGreaterEqual(size, 12)
+            question = exact(size)
+        self.assertEqual(question[2] & 0xF8, 0)
+        self.assertEqual(question[4:10], bytes.fromhex("0001 0000 0000"))
+        name = b"\x03app\x06signed\x07example\x03net\0"
+        expected = name + query_type.to_bytes(2) + b"\x00\x01"
+        self.assertEqual(question[12:12 + len(expected)].lower(), expected)
 
 
 class Validated(SignedZone, unittest.TestCase):
