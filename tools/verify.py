@@ -78,7 +78,7 @@ def checks():
         yield "native", f"omega build --build-dir build/tests/{directory} --profile {profile} tests/omega/build.omg </dev/null"
         yield "native", f"{binary} </dev/null"
         yield "native", f"omega run --profile {profile} tests/omega/build.omg </dev/null"
-    for profile in ("lexical", "syntax", "parser", "expressions"):
+    for profile in ("lexical", "syntax", "parser", "expressions", "statements"):
         plan = "tests/omega/javascript/build.omg"
         yield "native", f"omega build --build-dir build/tests/{profile} --profile {profile} {plan} </dev/null"
         yield "native", f"build/tests/{profile}/{profile}_tests </dev/null"

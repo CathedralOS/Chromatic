@@ -802,7 +802,7 @@ nested statements and Pattern grammar.
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has executed zero. In the
 [native syntax comparison](verification.md#native-script-recognition),
-1,138 negative cases and 69 acceptance controls match. Another 7,783
+1,152 negative cases and 161 acceptance controls match. Another 7,677
 Scripts are unsupported and 205 Module cases remain unrun. The
 [Chromium parse comparison](verification.md#test262-script-parsing)
 tracks 18 discrepancies and leaves Module inputs unrun. Track parse and early errors
