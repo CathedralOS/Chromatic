@@ -320,11 +320,37 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(html, ':is(input + :placeholder-shown)'), [6, 7])
         self.assertEqual(query('<input type=number value=123>', ':placeholder-shown'), [])
         self.assertEqual(query('<input type=url placeholder=x value="&#9;">', ':placeholder-shown'), [3])
-        for selector in ('*, :placeholder-shown', 'form:has(:placeholder-shown)', ':is(form > :placeholder-shown)'):
-            result = run([ROOT / "build/chromatic", "query", selector], cwd=ROOT,
-                         input=(html + '<input type=number value=3 placeholder=x>').encode(),
-                         stdout=PIPE, timeout=5)
-            self.assertEqual((result.returncode, result.stdout), (65, b""))
+        populated = html + '<input type=number value=3 placeholder=x>'
+        self.assertEqual(query(populated, '*, :placeholder-shown'), list(range(11)))
+        self.assertEqual(query(populated, 'form:has(:placeholder-shown)'), [3])
+        self.assertEqual(query(populated, ':is(form > :placeholder-shown)'), [4, 6, 7])
+
+    def test_numeric_placeholder(self):
+        from itertools import product
+        from math import isfinite
+        from re import fullmatch
+
+        # Use host binary64 conversion for an independent overflow oracle.
+        # Both browser references also accept a point before an exponent.
+        def cleared(text):
+            shape = r'-?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?'
+            return not fullmatch(shape, text) or text.endswith('.') or not isfinite(float(text))
+
+        variations = product(
+            ('', '-', '+', ' '), ('', '0', '00', '1', '2', '001', '999'), ('', '.', '.0', '.2', '..1'),
+            ('', 'e', 'E+', 'e-1', 'e309', 'e+308', 'E-400', 'e99999999999999999999999'))
+        values = [''.join(parts) for parts in variations]
+        midpoint = (1 << 1024) - (1 << 970)
+        for n in (midpoint - 1, midpoint, midpoint + 1):
+            digits = str(n)
+            values.extend((digits, '-' + digits, digits + '.1', '0.' + digits + 'e309',
+                           digits + '0e-1', digits[:1] + '.' + digits[1:] + 'E308'))
+        self.assertEqual(len(values), 1138)
+        for start in range(0, len(values), 64):
+            batch = values[start:start + 64]
+            html = ''.join(f'<input type=number placeholder=x value="{text}">' for text in batch)
+            expected = [i for i, text in enumerate(batch, 3) if cleared(text)]
+            self.assertEqual(query(html, ':placeholder-shown'), expected, start)
 
     def test_unsupported_validation(self):
         for attrs in ('type=email', 'type=url', 'type=date', 'pattern=x', 'type=number'):

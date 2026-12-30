@@ -105,3 +105,20 @@ def placeholder_controls():
         ':is(form > :placeholder-shown)', 'body:has(> :is(input + :placeholder-shown))',
     ]
     return [{"html": "<!doctype html>" + html, "selectors": selectors} for html in documents]
+
+
+def number_controls():
+    midpoint = (1 << 1024) - (1 << 970)
+    values = [
+        '', ' ', '0', '-0', '+0', '2', '0.0', '.2', '-.4', '2.', '2.e2', '.', '..1', '-.', '+1', ' 1',
+        '1 ', '1&#10;2', '&#13;1', '1&#13;', '0x2', '1e2', '1.e-2', '+.1', '0e+2', '-1E+03', '2e', 'e3',
+        '3e.2', 'nan', '-Infinity', 'NaN', '∞', '０', '-', '1,000', '1_000', '01', '1e500', '1e-500',
+        '1e309', '1e308', '1.7976931348623157e308', '1.7976931348623158e308',
+        '1.7976931348623159e308', '1.8e308', '0e999', '1e99999999999999', '1e-99999999999999',
+        '1e' + '0' * 80 + '1', '0.' + '0' * 500 + '1', '1' + '0' * 500 + 'e-300', str(midpoint - 1),
+        str(midpoint), '2e-324', '4.94e-324', '1&#10;', '1&#13;&#10;.4', '1e&#9;3', '1.2.3',
+        '1e18446744073709551615', '1e-18446744073709551616', '1e184467440737095516150',
+        '0e18446744073709551616',
+    ]
+    html = ''.join(f'<input type=number id=n{i} placeholder=x value="{v}">' for i, v in enumerate(values))
+    return [{"html": "<!doctype html>" + html, "selectors": [f'#n{i}:placeholder-shown' for i in range(len(values))]}]
