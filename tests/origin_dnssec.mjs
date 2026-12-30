@@ -90,6 +90,17 @@ if (mode === 'invalid') {
       assert.equal(entry.status, origin.includes('bogus.') ? 'failed' : 'refused');
     });
   });
+} else if (mode === 'abort-pool') {
+  const controller = new AbortController();
+  await withOrigin({...grant, signal: controller.signal}, async browser => {
+    const active = assert.rejects(browser.withPagePool(async pool => {
+      await pool.navigatePages([origin + '/start', origin + '/late']);
+    }), /transport failed|session ended/);
+    await once(process.stdin, 'data');
+    controller.abort();
+    await active;
+    await assert.rejects(browser.openURL(origin + '/never'), /session ended/);
+  });
 } else if (mode === 'abort') {
   const controller = new AbortController();
   await withOrigin({...grant, signal: controller.signal}, async browser => {

@@ -179,6 +179,10 @@ signs a temporary zone and serves it over TLS from an independent
 Unbound process. It checks both IP families, CNAME resolution, changed
 signed data, a valid address outside the grant, separate TLS trust,
 private cookies, stylesheet requests and cancellation during lookup.
+A second TLS peer withholds its reply after reading a complete DNS
+question. Both browser transports interrupt a pending navigation and
+a pool submission on IPv4 and IPv6. The tests check resolver closure
+and a passive origin socket for any TCP connection or QUIC datagram.
 
 ### Validated QUIC
 
