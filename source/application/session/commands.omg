@@ -1,0 +1,173 @@
+use subsystems/input/caret.omg;
+use application/session/fragment_target.omg;
+use application/session/element.omg;
+use application/session/query.omg;
+use application/session/links.omg;
+use application/session/editing.omg;
+use subsystems/input/text_field.omg;
+use subsystems/input/checkbox.omg;
+use subsystems/input/interaction.omg;
+use application/session/controls.omg;
+use application/frame.omg;
+use subsystems/accessibility/semantics.omg;
+use subsystems/dom/input_state.omg;
+use subsystems/dom/tree.omg;
+use subsystems/layout/control_row.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+// Non-rendering requests share one document projection. Commands that
+// target controls consume their complete payload before the next turn.
+const TITLE: u8 = 73;
+const FRAGMENT: u8 = 90;
+const BY_CLASS: u8 = 99;
+const BY_TAG: u8 = 87;
+const TAG_NS: u8 = 85;
+const BY_ID: u8 = 89;
+const READ_TEXT: u8 = 71;
+const ATTRIBUTE_NS: u8 = 78;
+const ATTRIBUTE: u8 = 86;
+const LINKS: u8 = 74;
+const SNAPSHOT: u8 = 83;
+const BOUNDS: u8 = 66;
+const FOCUS: u8 = 79;
+const BLUR: u8 = 111;
+const CLICK: u8 = 67;
+const SPACE: u8 = 75;
+const CHECK: u8 = 43;
+const UNCHECK: u8 = 45;
+
+public data Projection [copy] {
+    case Pending;
+    case Unsupported;
+    case Ready;
+}
+
+public data State {
+    projection: Projection;
+    target: u64;
+    input: |interaction|::State;
+    fields: [|text_field|::Field; 4];
+}
+
+machine targeted<const Locate: |caret|::Locate, const Back: |caret|::Locate>(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [|input_state|::Row],
+    state: @mutable State,
+    command: u8
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput
+{
+    mutable data_bytes: [u8; 4];
+    let result: i32 = match blocks? |frame|::read_word(@mutable data_bytes[..], 0) {
+        |frame|::Integer::Invalid -> 64,
+        |frame|::Integer::Failed -> 74,
+        |frame|::Integer::Ready { size as id } -> {
+            match {
+                |editing|::handles(command) || (command == SPACE && id < rows.length && !rows[id].checkbox) -> {
+                    let active: u64 = match state.projection in Projection::Ready {
+                        true -> id,
+                        false -> 0
+                    };
+                    let code: i32 = blocks? |editing|::request_with::<Locate, Back>(nodes, bytes, rows, @mutable state.fields[..], active, command);
+                    match code == 0 {
+                        true -> {
+                            match id < rows.length && |editing|::used_key(command, rows[id].text in |input_state|::Text::Empty) {
+                                true -> {
+                                    state.input.pointer_focus = false;
+                                },
+                                false -> {}
+                            };
+                            state.input.focused = id;
+                            |frame|::header(0, 0)
+                        },
+                        false -> code
+                    }
+                },
+                !(state.projection in Projection::Ready) || id == 0 || id >= rows.length -> 65,
+                command == FOCUS || command == BLUR ->
+                    match |interaction|::set_focus(nodes, bytes, rows, @mutable state.input, id, command == FOCUS) {
+                        false -> 65,
+                        true -> |frame|::header(0, 0)
+                    },
+                command == CHECK || command == UNCHECK ->
+                    match |checkbox|::set_checked(nodes, bytes, rows, @mutable state.input, id, command == CHECK) {
+                        false -> 65,
+                        true -> |frame|::header(0, 0)
+                    },
+                command == BOUNDS -> {
+                    let box: |control_row|::Bounds = |control_row|::locate(nodes, bytes, rows, id);
+                    |controls|::bounds(box)
+                },
+                _ -> {
+                    let trigger: |interaction|::Trigger = match command == CLICK {
+                        true -> |interaction|::Trigger::Pointer,
+                        false -> |interaction|::Trigger::Space
+                    };
+                    match {
+                        !|checkbox|::down(nodes, bytes, rows, @mutable state.input, id, trigger) -> 65,
+                        !|checkbox|::up(nodes, bytes, rows, @mutable state.input, id, trigger) -> 65,
+                        _ -> |frame|::header(0, 0)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Project once on the first snapshot. Only a successful projection
+// authorizes subsequent operations on document-local control IDs.
+public machine request<const Locate: |caret|::Locate, const Back: |caret|::Locate>(
+    store: @|tree|::Store,
+    rows: @mutable [|input_state|::Row],
+    state: @mutable State,
+    command: u8
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let result: i32 = match {
+        command == FRAGMENT -> blocks? |fragment_target|::request(store, @mutable state.target),
+        command == BY_CLASS -> blocks? |query|::collection(store, |query|::Collection::Classes),
+        command == BY_TAG -> blocks? |query|::collection(store, |query|::Collection::Tag),
+        command == TAG_NS -> blocks? |query|::collection(store, |query|::Collection::Expanded),
+        command == BY_ID -> blocks? |query|::by_id(store),
+        command == TITLE -> |element|::document_title(store),
+        |query|::handles(command) ->
+            match state.projection in Projection::Ready {
+                true -> blocks? |query|::request(rows, store, state.target, state.input.focused,
+                    |interaction|::focus_visible(rows, @state.input), command),
+                false -> blocks? |query|::request(@rows[..0], store, state.target, 0, false, command)
+            },
+        command == READ_TEXT -> blocks? |element|::request(store, |element|::Read::Text),
+        command == ATTRIBUTE -> blocks? |element|::request(store, |element|::Read::Attribute),
+        command == ATTRIBUTE_NS -> blocks? |element|::request(store, |element|::Read::AttributeNS),
+        command == LINKS -> blocks? |links|::request(nodes, bytes),
+        command == BOUNDS || command == FOCUS || command == BLUR || command == CLICK || command == SPACE
+            || command == CHECK || command == UNCHECK || |editing|::handles(command) ->
+            blocks? targeted::<Locate, Back>(nodes, bytes, rows, state, command),
+        command != SNAPSHOT -> 64,
+        rows.length == 0 -> 70,
+        _ -> {
+            match state.projection in Projection::Pending {
+                true -> {
+                    state.projection = match |semantics|::project(nodes, bytes, rows) {
+                        true -> Projection::Ready,
+                        false -> Projection::Unsupported
+                    };
+                },
+                false -> {}
+            };
+            match state.projection in Projection::Ready {
+                true -> |controls|::snapshot(rows, bytes, state.input.focused, @state.fields[..]),
+                false -> 65
+            }
+        }
+    };
+    result
+}

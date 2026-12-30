@@ -9,7 +9,8 @@ Executables import its public definitions through `{chromatic_engine}`.
 | Directory | Responsibility |
 | --- | --- |
 | [source/subsystems](../source/subsystems) | Browser algorithms and data structures. Keep policy decisions and effects explicit at their boundaries. |
-| [source/application](../source/application) | Offline process entry, diagnostic output, session protocol, style and paint orchestration. |
+| [source/application](../source/application) | Offline process entry, diagnostics, session lifetime, style and paint orchestration. |
+| [source/application/session](../source/application/session) | Non-rendering command dispatch, request decoding and replies for controls, document queries, links and fragment changes. |
 | [source/tests](../source/tests) | White-box checks requiring private engine declarations. |
 | [targets/encoding](../targets/encoding) | Label resolution, decoder selection and byte order mark policy. Strings receives no process services. |
 | [targets/fixture](../targets/fixture) | Shared fixture policy, integrity checks and stylesheet discovery. No network services. |
@@ -121,7 +122,9 @@ Stylesheet rules retain their own selector offsets.
 [HTML forms](../source/subsystems/html/forms) owns disabledness, group
 membership, selectedness and constraint validation. A query builds the
 form table before matching if it needs checkedness or validity. The
-[session](../source/application/session.omg) passes read-only
+[session](../source/application/session.omg) keeps the capture loop and
+renderer handoff separate from [command dispatch](../source/application/session/commands.omg).
+The dispatcher passes read-only
 [input rows](../source/subsystems/dom/input_state.omg) after a successful
 projection. With no live rows, HTML derives state from markup. The
 [editor](../source/subsystems/input/text_field.omg) publishes only the
