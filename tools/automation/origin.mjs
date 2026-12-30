@@ -14,6 +14,7 @@ import {reader} from './reader.mjs';
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
 const validated = fileURLToPath(new URL('../../build/targets/origin_dnssec/chromatic_origin_dnssec', import.meta.url));
 const quic = fileURLToPath(new URL('../../build/targets/origin_quic/chromatic_origin_quic', import.meta.url));
+const quicValidated = fileURLToPath(new URL('../../build/targets/origin_quic_dnssec/chromatic_origin_quic_dnssec', import.meta.url));
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function text(value, limit) {
@@ -94,8 +95,8 @@ export async function withOrigin(options, run) {
   const http3 = http3Source !== undefined;
   if (http3 && (!text(http3Source, 63) || http3Source.includes('%') ||
       isIP(peer) !== isIP(http3Source) || webSockets)) throw new TypeError('Invalid HTTP/3 grant');
-  if (resolver && (http3 || webSockets)) throw new TypeError('Incompatible DNSSEC grant');
-  const executable = resolver ? validated : http3 ? quic : https;
+  if (resolver && webSockets) throw new TypeError('Incompatible DNSSEC grant');
+  const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
   if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');

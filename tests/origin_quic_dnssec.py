@@ -1,0 +1,84 @@
+"""Validate the signed origin before a QUIC document or resource batch."""
+import gzip
+import os
+import socket
+import subprocess
+import time
+import unittest
+import zlib
+
+from origin_dnssec import SignedZone
+from quic import DOC, FIRST, INLINE, LAST, LINKS, ROOT, render, stop
+
+
+class ValidatedQuic(SignedZone, unittest.TestCase):
+    transport = "quic"
+
+    def serve(self, peer="127.0.0.1"):
+        self.peer = peer
+        public = self.directory / "public"
+        (public / "docs").mkdir(parents=True)
+        (public / "reject").mkdir()
+        (public / "docs/page.html").write_bytes(gzip.compress(LINKS))
+        (public / "first.css").write_bytes(zlib.compress(FIRST))
+        (public / "last.css").write_bytes(gzip.compress(LAST))
+        (public / "reject/truncated").write_bytes(gzip.compress(DOC)[:-1])
+        address = "[::1]" if peer == "::1" else peer
+        family = socket.AF_INET6 if peer == "::1" else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as local:
+            local.bind((peer, 0))
+            self.port = local.getsockname()[1]
+        config = (ROOT / "tests/origin_coding.conf").read_text()
+        config = config.replace("127.0.0.1:PORT", address + ":PORT").replace("PORT", str(self.port))
+        config = config.replace("fixture.test", "app.signed.example.net")
+        config = config.replace("cert.pem", "app.pem").replace("key.pem", "app.key")
+        (self.directory / "nginx.conf").write_text(config)
+        server = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", str(self.directory) + "/",
+                                   "-c", "nginx.conf", "-e", "stderr"])
+        self.addCleanup(stop, server)
+        time.sleep(.3)
+        self.assertIsNone(server.poll())
+        self.observed = self.directory / "seen.log"
+
+    def check_page(self, peer, family):
+        self.serve(peer)
+        self.assertEqual(self.launch("quic"), render(INLINE))
+        lines = [line.split() for line in self.observed.read_text().splitlines()]
+        self.assertEqual([line[0] for line in lines[:2]], ["/start", "/docs/page.html"])
+        self.assertCountEqual([line[0] for line in lines[2:4]], ["/first.css?q", "/last.css"])
+        self.assertEqual([line[0] for line in lines[4:]], ["/reject/truncated"])
+        for index, line in enumerate(lines):
+            self.assertEqual(line[1:4], ["h3", "app.signed.example.net", "session=known" if index else "-"])
+        questions = self.log.read_text()
+        # Two page hops, one multiplexed group and the malformed response.
+        self.assertEqual(questions.count(f" app.signed.example.net. {family} IN"), 4)
+        self.assertNotIn("wrong.invalid", questions)
+
+    def test_ipv4(self):
+        self.check_page("127.0.0.1", "A")
+
+    def test_ipv6(self):
+        self.check_page("::1", "AAAA")
+
+    def test_cancel(self):
+        self.serve()
+        self.cancel_during_lookup()
+        self.assertEqual(self.observed.read_text(), "")
+
+    def test_refusals(self):
+        self.serve()
+        self.launch("invalid")
+        self.launch("refuse", resolver_ca=self.app_ca)
+        self.launch("refuse", identity="wrong.invalid")
+        self.assertNotIn(" A IN", self.log.read_text())
+        self.launch("refuse", name="other")
+        self.launch("refuse", name="bogus")
+        self.launch("refuse", ca=self.resolver_ca)
+        questions = self.log.read_text()
+        for name in ("other", "bogus", "app"):
+            self.assertIn(f" {name}.signed.example.net. A IN", questions)
+        self.assertEqual(self.observed.read_text(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

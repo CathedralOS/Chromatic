@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {withOrigin} from '../tools/automation/origin.mjs';
 
-const [origin, peer, caFile, port, identity, resolverCA, anchorFile, mode] = process.argv.slice(2);
+const [origin, peer, caFile, port, identity, resolverCA, anchorFile, mode, transport] = process.argv.slice(2);
 const dnssec = {peer: '127.0.0.1', port: Number(port), identity, caFile: resolverCA, anchorFile};
 const grant = {backend: 'native', origin, peer, caFile, dnssec};
 assert.match(origin, /^https:\/\/(app|bogus|other)\.signed\.example\.net:\d+$/);
-assert.equal(peer, mode === 'ipv6' ? '::1' : '127.0.0.1');
+assert.ok(peer === '::1' || peer === '127.0.0.1');
+if (transport === 'quic') grant.http3Source = peer;
 
 if (mode === 'invalid') {
   for (const invalid of [null, undefined, {}, {...dnssec, extra: true}, {...dnssec, peer: 'localhost'},
@@ -15,9 +16,29 @@ if (mode === 'invalid') {
     {...dnssec, caFile: './resolver.pem'}, {...dnssec, anchorFile: '/anchor\0'}]) {
     await assert.rejects(withOrigin({...grant, dnssec: invalid}, assert.fail), /Invalid DNSSEC grant/);
   }
-  for (const option of [{webSockets: true}, {http3Source: peer}]) {
-    await assert.rejects(withOrigin({...grant, ...option}, assert.fail), /Incompatible DNSSEC grant/);
+  await assert.rejects(withOrigin({...grant, webSockets: true}, assert.fail), /Incompatible DNSSEC|Invalid HTTP\/3/);
+  await assert.rejects(withOrigin({...grant, http3Source: 'invalid'}, assert.fail), /Invalid HTTP\/3 grant/);
+  if (transport === 'quic') {
+    await withOrigin({...grant, http3Source: '0.0.0.0'}, async browser => {
+      await assert.rejects(browser.openURL(origin + '/start'), /refused/);
+    });
   }
+} else if (mode === 'quic') {
+  assert.equal(transport, 'quic');
+  await withOrigin({...grant, credentials: 'same-origin', stylesheets: true}, async browser => {
+    const page = await browser.openURL(origin + '/start');
+    const document = await page.navigation();
+    assert.equal(document.version, 3);
+    assert.equal(document.redirects, 1);
+    assert.equal(document.stylesheets, 2);
+    assert.equal(document.requestURL, origin + '/docs/page.html');
+    for (const url of ['https://wrong.invalid/', origin + '/reject/truncated']) {
+      await assert.rejects(page.navigateURL(url), /refused/);
+      assert.equal(await page.navigation(), document);
+    }
+    process.stdout.write(await page.screenshot());
+    await page.close();
+  });
 } else if (mode === 'abort') {
   const controller = new AbortController();
   await withOrigin({...grant, signal: controller.signal}, async browser => {
