@@ -195,15 +195,18 @@ class Quic(unittest.TestCase):
                         ("/reject/truncated", "gzip"), ("/index.html", "-")]
             ordered = [f"/index.html?ordered={page_index}" for page_index in range(8)]
             expected += [("/begin", "-"), ("/halt", "-"), ("/retire", "-")]
-            expected += [(url, "-") for url in ordered]
+            refills = ["/begin?pool"] + [f"/index.html?refill={page_index}" for page_index in range(10)]
+            expected += [(url, "-") for url in ordered + refills]
+            expected += [("/index.html?release", "-"), ("/index.html?after", "-"), ("/retire?pool", "-"),
+                         ("/index.html?interrupt", "-")]
 
             def row(path, coding):
-                cookie = "-" if path in ("/start", "/begin", "/retire") else "session=known"
+                cookie = "-" if path in ("/start", "/begin", "/retire", "/begin?pool", "/retire?pool", "/index.html?interrupt") else "session=known"
                 return f"{path} h3 fixture.test {cookie} [gzip, deflate, br] [{coding}]"
             rows = [line.rsplit(" ", 1) for line in observed]
             self.assertCountEqual([request for request, port in rows], [row(*case) for case in expected])
             pooled = {"/docs/page.html", "/first.css?q", "/last.css"}
-            for group in (pooled, ordered, {"/begin", "/halt"}):
+            for group in (pooled, ordered, refills, {"/begin", "/halt"}):
                 self.assertEqual(len({port for request, port in rows if request.split()[0] in group}), 1)
 
     def test_ordered_pipe(self):
@@ -227,6 +230,9 @@ class Quic(unittest.TestCase):
                                   capture_output=True, timeout=10)
         self.assertEqual(disabled.returncode, 64)
         self.assertEqual(disabled.stdout, b"CHO2")
+        for body in (word(0), word(9), word(1) + word(0), word(2) + first):
+            result = subprocess.run(command, input=word(65531) + body, capture_output=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout), (64, b"CHO1"))
         self.assertNotIn(b"[:method:", log.read_bytes()[start:])
 
     def test_live_origins(self):

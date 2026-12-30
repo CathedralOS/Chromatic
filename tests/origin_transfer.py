@@ -136,7 +136,7 @@ class Transfer(unittest.TestCase):
                      setup("https://other.test/resource", 1, 0), setup(target, 2, 4)[:-1]]:
             run = subprocess.run(direct, input=data, capture_output=True, timeout=5)
             self.assertEqual((run.returncode, run.stdout), (64, b""))
-        for command in (65532, 65534):
+        for command in (65531, 65532, 65534):
             data = setup(target, 1, 0) + command.to_bytes(4)
             run = subprocess.run(direct, input=data, capture_output=True, timeout=5)
             self.assertEqual((run.returncode, run.stdout), (64, b"CHO1"))
