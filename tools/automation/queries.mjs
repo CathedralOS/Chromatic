@@ -16,11 +16,11 @@ export function decodeText(payload, label = 'Element text') {
   return new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(payload);
 }
 
-function validateName(name) {
+function validateName(name, label = 'Attribute name') {
   if (typeof name !== 'string' || !name.isWellFormed()) {
-    throw new TypeError('Expected a well-formed attribute name');
+    throw new TypeError(`${label} must be a well-formed string`);
   }
-  if (Buffer.byteLength(name) > 1024) throw new RangeError('Attribute name exceeds 1024 bytes');
+  if (Buffer.byteLength(name) > 1024) throw new RangeError(`${label} exceeds 1024 bytes`);
 }
 
 function namespaceValue(namespace) {
@@ -34,18 +34,23 @@ function namespaceValue(namespace) {
 
 export function attributeRequest(id, name) {
   validateName(name);
-  return attributeFields(86, id, [name]); // V
+  return fieldsRequest(86, id, [name]); // V
 }
 
 export function attributeNSRequest(id, namespace, local) {
   validateName(local);
-  return attributeFields(78, id, [namespaceValue(namespace), local]); // N
+  return fieldsRequest(78, id, [namespaceValue(namespace), local]); // N
 }
 
-function attributeFields(command, id, fields) {
-  const request = Buffer.alloc(fields.reduce((size, value) => size + 4 + Buffer.byteLength(value), 5));
+export function tagNSRequest(namespace, local) {
+  validateName(local, 'Local name');
+  return fieldsRequest(85, null, [namespaceValue(namespace), local]); // U
+}
+
+function fieldsRequest(command, id, fields) {
+  const request = Buffer.alloc(fields.reduce((size, value) => size + 4 + Buffer.byteLength(value), id === null ? 1 : 5));
   request[0] = command;
-  let offset = request.writeUInt32BE(id, 1);
+  let offset = id === null ? 1 : request.writeUInt32BE(id, 1);
   for (const value of fields) {
     offset = request.writeUInt32BE(Buffer.byteLength(value), offset);
     offset += request.write(value, offset);
@@ -176,6 +181,41 @@ export function chromiumQueries(page) {
       await page('Runtime.releaseObjectGroup', {objectGroup});
     }
   }
+  // DOM collections are live. Take the ordinal snapshot inside one call
+  // and bind the selected elements to the same CDP IDs as CSS queries.
+  async function getElementsByTagNameNS(namespace, local) {
+    validateName(local, 'Local name');
+    const uri = namespaceValue(namespace);
+    nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
+    const objectGroup = randomUUID();
+    try {
+      const {object} = await page('DOM.resolveNode', {nodeId, objectGroup});
+      const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
+        objectId: object.objectId, objectGroup, returnByValue: true,
+        functionDeclaration: `function (uri, local) {
+          const matches = Document.prototype.getElementsByTagNameNS.call(this, uri, local);
+          if (matches.length > 256) return null;
+          if (!matches.length) return [];
+          const all = Document.prototype.querySelectorAll.call(this, '*');
+          const ordinals = [];
+          for (let i = 0; i < all.length && ordinals.length < matches.length; i++) {
+            if (all[i] === matches[ordinals.length]) ordinals.push(i);
+          }
+          if (ordinals.length !== matches.length) throw new Error('Inconsistent document order');
+          return ordinals;
+        }`,
+        arguments: [{value: uri}, {value: local}],
+      });
+      if (exceptionDetails) throw new Error('Could not read elements by namespace');
+      if (result.value === null) throw new RangeError('Query exceeds 256 matches');
+      if (!Array.isArray(result.value)) throw new Error('Invalid element ordinals');
+      if (!result.value.length) return snapshots.project([]);
+      const {nodeIds} = await page('DOM.querySelectorAll', {nodeId, selector: '*'});
+      return snapshots.project(result.value.map(ordinal => ({id: nodeIds[ordinal], ordinal})));
+    } finally {
+      await page('Runtime.releaseObjectGroup', {objectGroup});
+    }
+  }
   async function query(selector) {
     validate(selector);
     nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
@@ -235,7 +275,7 @@ export function chromiumQueries(page) {
     return read(handle, local, namespaceValue(namespace));
   }
   return {
-    title, getElementById, query, queryAll, textContent: handle => read(handle, null),
+    title, getElementById, getElementsByTagNameNS, query, queryAll, textContent: handle => read(handle, null),
     getAttribute, getAttributeNS, clear: snapshots.clear,
   };
 }

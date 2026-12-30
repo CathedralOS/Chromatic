@@ -1,0 +1,130 @@
+use subsystems/dom/tree.omg;
+use subsystems/dom/traversal.omg;
+
+// IDs address this store only. The ordinal counts all attached elements,
+// regardless of namespace or filter, in zero-based document order.
+public data Hit [copy] {
+    id: u64;
+    ordinal: u64;
+}
+
+public data Result [copy] {
+    case Ready(count: u64);
+    case Limit;
+    case InvalidTree;
+}
+
+data Match [copy] {
+    case Hit;
+    case Miss;
+    case Invalid;
+}
+
+data Namespace [copy] {
+    case Any;
+    case None;
+    case Exact(space: |tree|::Space);
+}
+
+// https://dom.spec.whatwg.org/#concept-getelementsbytagnamens
+// An empty URI means null. Parsed HTML documents only create elements in
+// the HTML, SVG and MathML namespaces. Local names compare exactly.
+public machine by_namespace(
+    store: @|tree|::Store,
+    uri: @[u8],
+    local: @[u8],
+    hits: @mutable [Hit]
+) -> Result
+    reaches none
+{
+    let space: Namespace = match {
+        uri == "*" -> Namespace::Any,
+        uri == "http://www.w3.org/1999/xhtml" -> Namespace::Exact { space: |tree|::Space::Html },
+        uri == "http://www.w3.org/2000/svg" -> Namespace::Exact { space: |tree|::Space::Svg },
+        uri == "http://www.w3.org/1998/Math/MathML" -> Namespace::Exact { space: |tree|::Space::Math },
+        _ -> Namespace::None
+    };
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let result: Result = match nodes.length == 0 {
+        true -> Result::InvalidTree,
+        false -> visit(nodes, |tree|::bytes(store), space, local, hits, |traversal|::document(nodes), nodes.length - 1, 0, 0)
+    };
+    result
+}
+
+machine accepts(
+    filter: Namespace,
+    actual: |tree|::Space
+) -> bool8
+    reaches none
+{
+    let result: bool8 = match filter {
+        Namespace::Any -> true,
+        Namespace::None -> false,
+        Namespace::Exact { space } -> space == actual
+    };
+    result
+}
+
+machine compare(
+    node: |tree|::Node,
+    bytes: @[u8],
+    space: Namespace,
+    local: @[u8]
+) -> Match
+    reaches none
+{
+    let result: Match = match {
+        node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length -> Match::Invalid,
+        bytes[node.name_end] != 0 -> Match::Invalid,
+        !accepts(space, node.space) -> Match::Miss,
+        local == "*" || @bytes[node.start..node.name_end] == local -> Match::Hit,
+        _ -> Match::Miss
+    };
+    result
+}
+
+// Only Ready exposes a length. On overflow or malformed storage callers
+// must discard the whole scratch slice, including any earlier matches.
+machine visit(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    space: Namespace,
+    local: @[u8],
+    hits: @mutable [Hit],
+    position: |traversal|::Position,
+    remaining: u64,
+    ordinal: u64,
+    count: u64
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let id: u64 = position.index;
+    let result: Result = match {
+        position.failed -> Result::InvalidTree,
+        id == 0 -> Result::Ready { count: count },
+        remaining == 0 || id >= nodes.length || ordinal >= nodes.length -> Result::InvalidTree,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            let next: |traversal|::Position = |traversal|::next(nodes, position, 0);
+            match {
+                !(node.kind in |tree|::Kind::Element) -> visit(nodes, bytes, space, local, hits, next, remaining - 1, ordinal, count),
+                _ ->
+                    match compare(node, bytes, space, local) {
+                        Match::Invalid -> Result::InvalidTree,
+                        Match::Miss -> visit(nodes, bytes, space, local, hits, next, remaining - 1, ordinal + 1, count),
+                        Match::Hit ->
+                            match count >= hits.length {
+                                true -> Result::Limit,
+                                false -> {
+                                    hits[count] = Hit { id: id, ordinal: ordinal };
+                                    visit(nodes, bytes, space, local, hits, next, remaining - 1, ordinal + 1, count + 1)
+                                }
+                            }
+                    }
+            }
+        }
+    };
+    result
+}

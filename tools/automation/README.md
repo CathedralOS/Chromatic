@@ -68,6 +68,22 @@ const entry = await page.getElementById('price: tea & coffee');
 if (entry) console.log(await page.textContent(entry.handle));
 ```
 
+Use `page.getElementsByTagNameNS(namespace, local)` to inspect a mixed
+HTML, SVG and MathML document. The result is a snapshot with the same
+scope, ordinals and handles as `queryAll`. Both names are literal and
+case-sensitive. Either argument can be the wildcard `*`. A null or
+empty namespace selects elements without a namespace. Both strings
+must be well-formed and fit in 1,024 UTF-8 bytes each. More than 256
+matches rejects the request without returning a partial snapshot.
+
+```js
+const page = await browser.open('<svg><linearGradient id="blue"/></svg>');
+const svg = 'http://www.w3.org/2000/svg';
+const gradients = await page.getElementsByTagNameNS(svg, 'linearGradient');
+console.log(await page.getAttribute(gradients.nodes[0].handle, 'id')); // blue
+await page.close();
+```
+
 Text reads concatenate descendant text nodes in DOM order, preserving
 whitespace after HTML parsing. They include hidden, script and style
 text, skip comments and detached template contents, and add no breaks
@@ -411,7 +427,11 @@ from the repository root. All multi-byte integers use big-endian byte order.
     length and a 1,024-byte limit. A zero-length URI means no namespace.
     Results use the `V` framing. Malformed UTF-8 rejects the complete request
     with status 65. Truncated and oversized fields end the session.
-16. Send ASCII `Q` or close stdin to release the document. No response follows.
+16. Send ASCII `U` with the two fields from `N` and no DOM index to
+    find elements by namespace and local name. The response uses the
+    `F` format. Invalid UTF-8 or more than 256 matches gives status 65.
+    Truncation or an oversized field ends the session.
+17. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

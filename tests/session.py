@@ -73,6 +73,21 @@ class SessionTests(unittest.TestCase):
             result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))
 
+    def test_elements_by_namespace(self):
+        def find(uri, local):
+            return b'U' + opening(uri) + opening(local)
+        source = opening(b'<svg><path/></svg><path></path>')
+        svg = b'http://www.w3.org/2000/svg'
+        commands = (find(svg, b'path') + find(b'', b'*') + find(b'\xff', b'Q')
+                    + find(svg, b'\xff') + find(b'*', b'path') + b'Q')
+        result = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + b'\0' + opening(pack('>II', 5, 4))
+                         + READY + UNSUPPORTED * 2 + b'\0' + opening(pack('>IIII', 5, 4, 6, 5)))
+        for invalid in (find(svg, b'path')[:-1], b'U' + pack('>I', 1025),
+                        b'U' + opening(svg) + pack('>I', 1025)):
+            result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_exact_id(self):
         source = opening(b'<svg id=X viewbox="0 0 8 8"></svg><p id=x><i id=X>')
         def by_id(key):
