@@ -1,0 +1,46 @@
+// The destination is a trusted setup input. Copy the complete grant ahead
+// of any asynchronous operation. Runtime reads only send a control word.
+export function authorizeCors(source, grant, numeric) {
+  const fields = ['url', 'peer', 'allowOptions', 'requestedWith'];
+  if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
+      Reflect.ownKeys(grant).some(key => !fields.includes(key)) ||
+      !fields.slice(0, 3).every(key => Object.hasOwn(grant, key))) throw new TypeError('Invalid CORS grant');
+  const {url, peer, allowOptions} = grant;
+  const requestedWith = Object.hasOwn(grant, 'requestedWith') ? grant.requestedWith : '';
+  const target = typeof url === 'string' && url.length <= 4363 && URL.parse(url);
+  if (!target || target.protocol !== 'https:' || target.origin === source || target.href !== url ||
+      !url.startsWith(target.origin + '/') || url.includes('#') || !numeric(peer) ||
+      typeof allowOptions !== 'boolean' || typeof requestedWith !== 'string' ||
+      !/^[\x20-\x7e]{0,256}$/.test(requestedWith) || requestedWith.trim() !== requestedWith) {
+    throw new TypeError('Invalid CORS grant');
+  }
+  const fieldsToSend = [Buffer.from(url), Buffer.from(peer), Buffer.of(Number(allowOptions)), Buffer.from(requestedWith)];
+  const setup = Buffer.concat(fieldsToSend.flatMap(bytes => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(bytes.length);
+    return [length, bytes];
+  }));
+  return {url, setup};
+}
+
+export async function readCors(read) {
+  const envelope = await read(5);
+  const size = envelope.readUInt32BE(1);
+  if (envelope[0] === 1 && !size) return null;
+  if (envelope[0] || size < 8 || size > 8 + 8192 + 65536) throw new Error('Invalid CORS response');
+  const metadata = await read(8);
+  const status = metadata.readUInt32BE();
+  const fieldLength = metadata.readUInt32BE(4);
+  const bodyLength = size - 8 - fieldLength;
+  if (status < 200 || status > 599 || (status >= 300 && status < 400) ||
+      fieldLength > 8192 || bodyLength < 0 || bodyLength > 65536) throw new Error('Invalid CORS metadata');
+  const lines = (await read(fieldLength)).toString('latin1').split('\r\n');
+  if (lines.pop() !== '' || lines.length > 64) throw new Error('Invalid CORS headers');
+  const headers = lines.map(line => {
+    const colon = line.indexOf(':');
+    const name = line.slice(0, colon).toLowerCase();
+    if (colon <= 0 || name === 'set-cookie' || name === 'set-cookie2') throw new Error('Invalid CORS field');
+    return Object.freeze([name, line.slice(colon + 1).trim()]);
+  });
+  return Object.freeze({status, headers: Object.freeze(headers), body: Uint8Array.from(await read(bodyLength))});
+}

@@ -539,6 +539,28 @@ navigation. The [HTTPS tests](../../tests/origin.py) check connection reuse,
 proxy grants and cookies. The [HTTP/3 tests](../../tests/origin_quic.mjs)
 show mixed results and queue ordering.
 
+### Read a cross-origin resource
+
+Grant one independent [CORS destination](../../docs/origin.md#anonymous-cors-reads)
+on a direct numeric profile. Set `allowOptions` to false for a simple GET
+without the optional `requestedWith` value.
+
+```js
+import {withOrigin} from './tools/automation/origin.mjs';
+
+const cors = {url: apiURL, peer: apiPeer, allowOptions: true, requestedWith: 'Chromatic'};
+await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  const {status, headers, body} = await browser.fetchCors(apiURL);
+  console.log(status, headers.length, body.byteLength);
+  await page.close();
+});
+```
+
+The second origin never receives the page's cookies. The result contains
+only the permitted status, header pairs and body bytes. Read failures and
+redirects reject the promise. Only the startup URL can be requested.
+
 ### Subscribe to server-sent events
 
 Use a [pinned event stream](../../docs/origin.md#server-sent-events)

@@ -28,9 +28,11 @@ omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null
 python3 tests/hosted.py -v
 omega build --build-dir build/targets/origin targets/origin/build.omg </dev/null
 python3 tests/origin.py -v
+python3 tests/origin_cors.py -v
+python3 tests/event_source.py -v
 ```
 
-The last two commands exercise [live origin sessions](origin.md) in a separate process.
+The last four commands exercise [live origin sessions](origin.md) in a separate process.
 That target can opt into [live linked styles](origin.md#linked-stylesheets)
 without a precomputed list of fixture digests.
 For local validation of a DNSSEC answer against an independently
