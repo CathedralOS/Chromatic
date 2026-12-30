@@ -200,6 +200,13 @@ matches all 466 line widths in 180 pinned comparisons on single-spaced
 words. Its output indexes the shaped glyphs. Integration with DOM text,
 font fallback, bidi and rasterization remain open.
 
+The [unhinted outline decoder](outlines.md) matches fontTools on all
+6,253 glyphs of the pinned DejaVu Sans face. It reads quadratic contour
+data and translated components after the same integrity check as the
+shaping target. Run `python3 tools/verify.py outlines` for the full-font
+comparison. Next, retain exact implied midpoints and measure coverage
+error against an independent scan converter before painting document text.
+
 The [agent API](../tools/automation/README.md) exposes screenshots on
 both backends. Each native session now keeps a parsed document alive
 across captures. A process exit invalidates the page. The initial native

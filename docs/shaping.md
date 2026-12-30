@@ -58,7 +58,7 @@ The optional test profile pins the following Debian amd64 package files by SHA-2
 
 ## Contract
 
-`harfbuzz::latin_run` requires the dedicated `Shaping` capability and caller-owned buffers. The input consists of the exact 759,720-byte font and 1–256 bytes of UTF-8. It accepts printable ASCII, Latin-1 letters U+00C0 through U+00FF excluding multiplication and division signs, and combining marks U+0300–0308, U+0323 and U+0327. Direction is LTR, script Latin and language English. The default OpenType features are enabled. Clusters are zero-based byte offsets in this run. Multiple glyphs may share a cluster and multiple characters may contribute to one glyph.
+`harfbuzz::latin_run` requires the dedicated `Shaping` and `FontIntegrity` capabilities and caller-owned buffers. The input consists of the exact 759,720-byte font and 1–256 bytes of UTF-8. It accepts printable ASCII, Latin-1 letters U+00C0 through U+00FF excluding multiplication and division signs, and combining marks U+0300–0308, U+0323 and U+0327. Direction is LTR, script Latin and language English. The default OpenType features are enabled. Clusters are zero-based byte offsets in this run. Multiple glyphs may share a cluster and multiple characters may contribute to one glyph.
 
 The native adapter checks the runtime HarfBuzz version and font digest before opening a duplicate-memory blob. It checks face zero for 2,048 units per em and 6,253 glyphs. HarfBuzz retains its own blob reference for the face. The adapter releases its blob, face, font and buffer references on all result paths. The constant language token is interned by HarfBuzz.
 

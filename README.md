@@ -48,8 +48,10 @@ runs the network-enabled HTTPS fixture target. The separate
 HarfBuzz boundary with pinned DejaVu Sans. Run `python3 tools/verify.py shaping`
 with the documented system libraries. Add the pinned Chromium installation
 and use `python3 tools/verify.py shaping-reference` to compare text widths
-and glyph counts. The pure glyph decoder runs under
-`native` and `all`. The catalogue checks all declared test commands, implementation paths and dependency edges
+and glyph counts. The [outline profile](docs/outlines.md) compares
+every unhinted glyph in the pinned font with fontTools 4.61.1.
+Run `python3 tools/verify.py outlines` for that optional comparison.
+The pure decoders run under `native` and `all`. The catalogue checks all declared test commands, implementation paths and dependency edges
 before execution. Each run creates a private directory under `build/` with
 individual logs and a `report.json` updated after each command. A failed
 build stops execution to avoid stale binaries. Other failures are recorded
