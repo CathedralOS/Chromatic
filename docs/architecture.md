@@ -45,8 +45,11 @@ spans and structural links. The [HTML builder](../source/subsystems/html/parser/
 chooses insertion sites and keeps parsing state in the parser package.
 For example, the DOM stores a template's detached fragment. The HTML
 parser redirects insertions into that fragment and restores the previous
-mode when the template closes. Rendering and accessibility use ordinary
-[traversal](../source/subsystems/dom/traversal.omg). Only the
+mode when the template closes. Start document walks with
+[`traversal::document`](../source/subsystems/dom/traversal.omg). It checks
+the document root and both ends of its child list. Check `failed` before
+interpreting index zero as the end. Advance with `next` and bound the
+number of visits by the node count. Only the
 [tree diagnostic](../source/application/dump.omg) explicitly walks
 detached contents.
 
