@@ -261,8 +261,8 @@ folds four foreign attribute names where native and Firefox require
 exact spelling. On `<a type="ABC">`, only Chromium misses `[|type=abc]`.
 All three match `[type=abc]` and miss `[*|type=abc]`.
 
-`:link`, `:any-link`, checkedness and
-enabled or disabled state still require an HTML-only tree. A single such
+Checkedness and enabled or disabled state still require an HTML-only
+tree. A single such
 test anywhere in a selector list, including a nested argument, makes the
 native query ineligible on a mixed tree. A first-match request still
 checks later elements before returning the handle.
@@ -301,10 +301,22 @@ rows 106 and 107, which both match their expected ID lists.
 
 The [link pseudo-classes](../source/subsystems/css/matching/pseudo.omg)
 never read browsing history. In a document query `:link` and `:any-link`
-match HTML `a` and `area` elements with an `href` attribute. An empty or
-malformed URL still qualifies. A `link` element in the head does not.
-`:visited` always yields no matches. Querying does not grant navigation
+match HTML `a` and `area` elements with an `href` attribute and
+[SVG anchors](https://svgwg.org/svg2-draft/linking.html#Links) with
+`href` or `xlink:href`. An empty or malformed URL still qualifies.
+An HTML `link` element and an SVG `image` do not qualify.
+`:visited` always yields no matches. Querying grants no navigation
 or network access.
+
+Native matches pinned Chromium on all 22 mixed link queries. Both
+follow the [June 2025 MathML Core snapshot](https://www.w3.org/TR/2025/CR-mathml-core-20250624/).
+For example, in `<math href="#"><mi href="#">x</mi></math>` neither
+element matches `:link`. Firefox 153.0 returns both. Five queries have
+different results in Firefox, all recorded in the [inventory](inventory.json).
+The [editor's draft](https://w3c.github.io/mathml-core/#x3-6-linking-a)
+adds a MathML `a` element with HTML link semantics. That extension
+remains open. Embedded HTML and SVG links inside MathML use their
+own namespace rules.
 
 The [form state matcher](../source/subsystems/css/matching/controls.omg)
 supports `:enabled` and `:disabled` on HTML buttons, inputs, textareas,

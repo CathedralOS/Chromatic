@@ -61,8 +61,9 @@ Use the exact foreign name, for example
 `await page.query('svg > linearGradient')`. Use `svg[viewBox]` to check
 a case-sensitive attribute or `svg a[*|href]` to include XLink targets.
 Language queries follow inherited declarations across namespace boundaries.
-`:link`, `:any-link` and form-state selectors still require an HTML-only
-native document.
+Use `svg a:any-link` for SVG anchors with either link attribute. A
+query handle grants no permission to follow a link. Form-state
+selectors still require an HTML-only native document.
 See [document queries](../../docs/rendering.md#document-queries).
 
 Use `page.getElementById(id)` to find a literal ID without CSS escaping.

@@ -232,6 +232,22 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<html lang="">' + en + '<p>', 'p:lang(en)'), [])
         self.assertEqual(query(fr + '<meta http-equiv=content-language><p>', 'p:lang(fr)'), [5])
 
+    def test_foreign_links(self):
+        source = ('<!doctype html><a href></a><a xlink:href></a><svg><a xlink:href=""/>'
+                  '<a href="#dest"/><a/><image href="#dest"/><a foo:href=""/>'
+                  '<foreignObject><area href></foreignObject></svg>'
+                  '<math href=""><mi href="#x">x</mi><a href="#y">y</a></math>')
+        for selector, expected in [
+            (':link', [3, 6, 7, 12]), (':any-link', [3, 6, 7, 12]), (':visited', []),
+            ('svg a:link:not([href])', [6]), ('svg :is(:any-link) + :link', [7]),
+            ('a:link:not([*|href])', []), ('svg > :link', [6, 7]), ('math :link', []),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(source, selector), expected)
+        self.assertEqual(query('<div><svg/>', ':link'), [])
+        self.assertEqual(query('<body><math></math>', 'html, :is(:link)'), [0])
+        self.assertEqual(query('<svg/>', 'html, svg:any-link'), [0])
+
     def test_link_state(self):
         source = ('<link href="#frag"><main><a name="target"></a><a href></a>'
                   '<area href="#test" nohref><a href="http://["></a>'
@@ -606,10 +622,10 @@ class SelectorQueries(unittest.TestCase):
             (["*, ::after-x"], b"<p>", 65), (["*, ::first-child"], b"<p>", 65),
             (["*, :lang()"], b"<p>", 65), (["*, :lang(en,fr)"], b"<p>", 65),
             (["*, :lang(en-)"], b"<p>", 65), (["*, :lang(*)"], b"<p>", 65),
-            (["div || span"], b"<div><span>", 65), ([":link"], b"<div><svg/>", 65),
-            (["html, :is(:link)"], b"<body><math></math>", 65),
+            (["div || span"], b"<div><span>", 65), ([":checked"], b"<div><svg/>", 65),
+            (["html, :is(:enabled)"], b"<body><math></math>", 65),
             ([":only-of-type, :enabled"], b"<div></div><svg/>", 65),
-            (["html, svg:any-link"], b"<svg/>", 65),
+            (["html, svg:disabled"], b"<svg/>", 65),
             (["body > svg:checked"], b"<svg/>", 65),
             (["input:disabled"], b"<input disabled><svg/>", 65),
             (["p, :not(:checked)"], b"<p><math></math>", 65),

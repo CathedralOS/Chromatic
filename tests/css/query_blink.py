@@ -5,7 +5,7 @@ import unittest
 
 from ..corpus import ROOT, UPSTREAM
 from .queries import query
-from .foreign import mixed_attributes, mixed_elements, mixed_language
+from .foreign import mixed_attributes, mixed_elements, mixed_language, mixed_links
 from ..rendering.reference import capture
 
 
@@ -158,6 +158,9 @@ class DocumentQueries(unittest.TestCase):
                     ':not(:root) > :not(:only-of-type)', 'p:NOT( div )', 'p:not(:visited)']
         self.compare([{"html": prefix + html, "selectors": queries}
                       for prefix in ('', '<!doctype html>')])
+
+    def test_foreign_links(self):
+        self.compare(mixed_links())
 
     def test_foreign_language(self):
         self.compare(mixed_language())

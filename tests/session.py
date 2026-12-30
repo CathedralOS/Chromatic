@@ -137,7 +137,7 @@ class SessionTests(unittest.TestCase):
         reply = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
         self.assertEqual(reply.stdout, READY + b'\0' + opening(pack('>II', 5, 3)) + READY +
                          UNSUPPORTED * 2 + b'\0' + opening(pack('>II', 6, 5)))
-        commands = first(b'p') + first(b'p, :link') + first(b'svg[id]') + b'IQ'
+        commands = first(b'p') + first(b'p, :checked') + first(b'svg[id]') + b'IQ'
         reply = run(COMMAND, input=opening(b'<p><svg id=mark></svg>') + commands, stdout=PIPE, timeout=5, check=True)
         self.assertEqual(reply.stdout, READY + b'\0' + opening(pack('>II', 4, 3))
                          + UNSUPPORTED + b'\0' + opening(pack('>II', 5, 4)) + READY)

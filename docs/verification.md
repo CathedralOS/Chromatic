@@ -106,6 +106,10 @@ reported Firefox version. It uses a fresh offline page per fixture.
 Page scripts stay disabled. The test harness reads ordered positions
 through Playwright. The [inventory](inventory.json) records the pin
 and expected counts. This profile runs separately from `all`.
+The report counts all differences as failed comparisons. The baseline
+check requires both the recorded totals and the exact ordered results
+on both sides of each [known difference](rendering.md#document-queries).
+A fixed difference therefore also requires review.
 
 ## Headless reference
 

@@ -54,3 +54,19 @@ def mixed_language():
         '[*|lang]:not(:lang(en))', 'g:lang(es) > a:lang(es)', 'mi:lang(zh) + mi:lang(fr)',
     ]
     return [{"html": html, "selectors": selectors} for html in documents]
+
+
+def mixed_links():
+    html = ('<!doctype html><a href></a><area href><link href="#target"><a xlink:href></a>'
+            '<svg><a/><a href=""/><a xlink:href="#x"/><a xlink:href="" href="#d"/>'
+            '<image href="#x"/><foreignObject><a href></a><a xlink:href></a></foreignObject></svg>'
+            '<math href=""><mi href="#">a</mi><mrow xlink:href=""><mo xlink:href="">y</mo></mrow>'
+            '<a href="#math">a</a><a xlink:href="#math">b</a><mtext><a href="#html">c</a></mtext></math>')
+    selectors = [
+        '*', '[href]', '[*|href]', ':link', ':any-link', ':visited', 'svg :link',
+        'math:link', 'math :link', 'area:link', 'svg a:any-link:empty', 'svg a:link:not([href])',
+        ':link + :any-link', 'math > a', 'math > a:link', 'a:link:last-child',
+        'a:link:not([*|href])', 'svg > image:any-link', 'svg a:where(:any-link)',
+        'foreignObject > a:link', 'svg :not(:link)', 'math > [*|href]:not([href]):any-link',
+    ]
+    return [{"html": html, "selectors": selectors}]
