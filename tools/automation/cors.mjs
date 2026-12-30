@@ -1,4 +1,5 @@
 import {types} from 'node:util';
+import {isIP} from 'node:net';
 import {consumeBody} from './transfer.mjs';
 
 function rangeFrame(range, allowOptions) {
@@ -18,10 +19,48 @@ function rangeFrame(range, allowOptions) {
   return bounds;
 }
 
+function targetURL(source, url, peer, allowOptions, numeric, http3Source) {
+  const target = typeof url === 'string' && url.length <= 4363 && URL.parse(url);
+  if (!target || target.protocol !== 'https:' || target.origin === source || target.href !== url ||
+      !url.startsWith(target.origin + '/') || url.includes('#') || !numeric(peer) ||
+      typeof allowOptions !== 'boolean' || (http3Source && isIP(peer) !== isIP(http3Source))) {
+    throw new TypeError('Invalid CORS grant');
+  }
+  return target;
+}
+
+function field(bytes) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(bytes.length);
+  return [length, bytes];
+}
+
+function redirectFrames(source, initial, redirects, requestedWith, numeric, http3Source) {
+  const count = Array.isArray(redirects) ? redirects.length : 0;
+  if (!Number.isInteger(count) || count < 1 || count > 5) {
+    throw new TypeError('Invalid CORS redirect grant');
+  }
+  const visited = new Set([initial]);
+  const frames = [Buffer.of(0, 0, 0, count)];
+  for (let routeIndex = 0; routeIndex < count; routeIndex++) {
+    const entry = redirects[routeIndex];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Reflect.ownKeys(entry).length !== 3 ||
+        !['url', 'peer', 'allowOptions'].every(key => Object.hasOwn(entry, key))) {
+      throw new TypeError('Invalid CORS redirect grant');
+    }
+    const {url, peer, allowOptions} = entry;
+    targetURL(source, url, peer, allowOptions, numeric, http3Source);
+    if (visited.has(url) || (requestedWith && !allowOptions)) throw new TypeError('Invalid CORS redirect grant');
+    visited.add(url);
+    frames.push(...field(Buffer.from(url)), ...field(Buffer.from(peer)), ...field(Buffer.of(Number(allowOptions))));
+  }
+  return frames;
+}
+
 // The destination is a trusted setup input. Copy the complete grant ahead
 // of any asynchronous operation. Runtime reads only send a control word.
-export function authorizeCors(source, grant, numeric) {
-  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events', 'preflightCache', 'putLimit', 'range'];
+export function authorizeCors(source, grant, numeric, http3Source) {
+  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events', 'preflightCache', 'putLimit', 'range', 'redirects'];
   if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
       Reflect.ownKeys(grant).some(key => !fields.includes(key)) ||
       !fields.slice(0, 3).every(key => Object.hasOwn(grant, key))) throw new TypeError('Invalid CORS grant');
@@ -47,21 +86,17 @@ export function authorizeCors(source, grant, numeric) {
   if (range && (put || stream || cached || events || Object.hasOwn(grant, 'requestedWith'))) {
     throw new TypeError('Invalid CORS range grant');
   }
-  const target = typeof url === 'string' && url.length <= 4363 && URL.parse(url);
-  if (!target || target.protocol !== 'https:' || target.origin === source || target.href !== url ||
-      !url.startsWith(target.origin + '/') || url.includes('#') || !numeric(peer) ||
-      typeof allowOptions !== 'boolean' || typeof requestedWith !== 'string' ||
-      !/^[\x20-\x7e]{0,256}$/.test(requestedWith) || requestedWith.trim() !== requestedWith) {
-    throw new TypeError('Invalid CORS grant');
-  }
+  const target = targetURL(source, url, peer, allowOptions, numeric, http3Source);
+  if (typeof requestedWith !== 'string' || !/^[\x20-\x7e]{0,256}$/.test(requestedWith) ||
+      requestedWith.trim() !== requestedWith) throw new TypeError('Invalid CORS grant');
   const fieldsToSend = [Buffer.from(url), Buffer.from(peer), Buffer.of(Number(allowOptions)), Buffer.from(requestedWith)];
-  const frames = fieldsToSend.flatMap(bytes => {
-    const length = Buffer.alloc(4);
-    length.writeUInt32BE(bytes.length);
-    return [length, bytes];
-  });
+  const frames = fieldsToSend.flatMap(field);
   let mode = 'cors';
-  if (range) {
+  if (Object.hasOwn(grant, 'redirects')) {
+    if (!stream || cached || (requestedWith && !allowOptions)) throw new TypeError('Invalid CORS redirect grant');
+    mode = 'cors-follow';
+    frames.push(...redirectFrames(source, url, grant.redirects, requestedWith, numeric, http3Source));
+  } else if (range) {
     mode = 'cors-range';
     frames.push(rangeFrame(grant.range, allowOptions));
   } else if (put) {
