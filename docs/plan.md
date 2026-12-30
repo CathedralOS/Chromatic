@@ -190,9 +190,9 @@ Blink](../tests/style_blink.py) cover 22 controlled light-theme documents.
 
 The [embedded stylesheet pass](../source/subsystems/css/sheet.omg) stores
 selector spans in the document byte arena and parses each declaration list
-once. It scans every rule for every element. The [32 comparison documents](../tests/sheet_blink.py)
+once. It scans every rule for every element. The [34 comparison documents](../tests/sheet_blink.py)
 match pinned Chromium at three stages, covering computed colors, block
-bounds and 15,360,000 RGB pixel positions. These are local fixtures.
+bounds and 16,320,000 RGB pixel positions. These are local fixtures.
 The [agent probe](../tests/measure.py) exercises two and 64 active rules
 over the same 256 elements. Its first and repeated captures include the
 driver and PNG costs. Add independent per-stage timings and peak memory
