@@ -1,6 +1,7 @@
 """Exercise opt-in HTTPS navigation on ephemeral loopback only."""
 
-from hashlib import sha256
+from base64 import b64encode
+from hashlib import sha256, sha384, sha512
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import ssl
@@ -131,6 +132,39 @@ class Navigation(unittest.TestCase):
                               sha256(STYLED).hexdigest(), args=("stylesheet", CSS_PIN))
         self.assertEqual(image, expected)
         self.navigate(self.origin + "/docs/index", 65, ["/docs/index"], sha256(STYLED).hexdigest())
+
+    def test_subresource_integrity(self):
+        def token(algorithm, data=CSS):
+            return algorithm().name.encode() + b"-" + b64encode(algorithm(data).digest())
+
+        def check(metadata, code, fetch=True, pin=CSS_PIN):
+            path = "/docs/sri"
+            link = LINK.replace(b"<link ", b'<link integrity="' + metadata + b'" ')
+            doc = STYLED.replace(LINK, link)
+            SHEETS[path] = doc
+            paths = [path, "/assets/site.css?test"] if fetch else [path]
+            return self.navigate(self.origin + path, code, paths, sha256(doc).hexdigest(),
+                                 args=("stylesheet", pin))
+
+        self.addCleanup(SHEETS.pop, "/docs/sri", None)
+        expected = subprocess.check_output([OFFLINE, "png"], timeout=15,
+                                           input=STYLED.replace(LINK, b"<style>" + CSS + b"</style>"))
+        for algorithm in (sha256, sha384, sha512):
+            self.assertEqual(check(token(algorithm), 0), expected)
+            check(token(algorithm, LAST_CSS), 65)
+        good = token(sha512)
+        bad = token(sha512, LAST_CSS)
+        alternatives = b" \t" + bad + b"\n" + good + b" "
+        self.assertEqual(check(alternatives, 0), expected)
+        self.assertEqual(check(good + b" " + token(sha384, LAST_CSS), 0), expected)
+        check(token(sha256) + b" " + bad, 65)
+        check(bad + b" " + token(sha384), 65)
+        check(good, 65, pin=LAST_PIN)
+        for invalid in (b"", b"  ", b"sha1-AAAA", good[:-1], good[:-3] + b"B==",
+                        good + b" ?", good + b" " + good.replace(b"sha512-", b"sha512-!"),
+                        b" ".join([good] * 9), b" " * 1024 + good):
+            with self.subTest(invalid=invalid[:16]):
+                check(invalid, 65, fetch=False)
 
     def test_multiple_stylesheets(self):
         args = ("stylesheet", CSS_PIN, LAST_PIN)
