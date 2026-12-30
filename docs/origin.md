@@ -195,7 +195,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/a2d300dd70ebdcb22c3cfb588d9bfcc2a079bef6/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/9bbf1bf527698df021f3efe6e4abe3fd54c8597f/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -523,11 +523,12 @@ marks a skipped tail. Status 3 includes redirects in this command. The
 hops on success. A malformed count, oversized URL or truncated tail ends
 the worker.
 
-For `cors`, `cors-stream`, `cors-follow`, `cors-permit`, `cors-events`, `cors-range` or `cors-put` startup,
+For `cors`, `cors-stream`, `cors-follow`, `cors-permit`, `cors-refresh`, `cors-events`, `cors-range` or `cors-put` startup,
 send four length-prefixed fields before the CHO1
 greeting. They contain the URL, numeric peer, one raw byte granting
 OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
-word 65,533 has no arguments for reads. A buffered reply begins with four-byte
+word 65,533 has no arguments for reads except in `cors-refresh` mode.
+A buffered reply begins with four-byte
 status and header length values, followed by at most 8,192 bytes of
 exposed CRLF header lines and up to 65,536 body bytes. A refused read
 has envelope status 1 and zero payload. Invalid command scope or framing
@@ -558,7 +559,7 @@ validates the [interval limits](#resume-a-byte-range) and requires
 OPTIONS permission 1 if multiple parts are possible. Command 65,533
 requests the next part and carries no offset or validator.
 
-For `cors-stream`, `cors-follow`, `cors-permit`, `cors-range` and `cors-put`, each frame has a one-byte tag and a two-byte
+For `cors-stream`, `cors-follow`, `cors-permit`, `cors-refresh`, `cors-range` and `cors-put`, each frame has a one-byte tag and a two-byte
 big-endian payload length. Tag 1 carries the four-byte status and up to
 8,192 filtered CRLF bytes. Tag 2 carries 1 to 2,048 decoded bytes. Reply
 to each of these frames with one raw byte, 1 to continue or 0 to stop.
@@ -566,6 +567,14 @@ Empty terminal frames signal complete (4), failure (5) or cancelled
 (6). Only a range response may end with tag 7. This commits one
 part and permits a continuation. A refusal sends only the failure frame. An invalid or missing
 acknowledgement terminates the worker.
+
+Select `cors-refresh` only with OPTIONS permission 1 and an empty
+X-Requested-With field. Append one four-byte big-endian action to the
+65533 command in this mode only. Action 1 reads the API. A valid 304
+sends tag 1 then, after acknowledgement, tag 4. Returning 0 after the
+header cancels the read and forgets the validator. Action 2 forgets it
+without any peer contact and replies with tag 4. Any other action stops
+the worker. The caller cannot supply a validator.
 
 Select `cors-permit` only with OPTIONS permission 1 and a nonempty
 X-Requested-With value. This [enables one preflight entry](#reuse-a-preflight)
@@ -641,6 +650,8 @@ grant at startup. Never derive this grant from page content.
 | `allowOptions` | Explicit boolean permission for an OPTIONS preflight when required |
 | `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
 | `stream` | Optional literal `true` selects acknowledged streaming in place of the buffered call. |
+| `preflightCache` | Optional literal `true` selects [preflight reuse](#reuse-a-preflight) for streamed GET with `requestedWith` and OPTIONS permission. |
+| `revalidate` | Optional literal `true` selects [conditional GET](#revalidate-a-shared-result). Requires `stream: true`, `allowOptions: true` and no other optional fields. |
 | `redirects` | Optional list of [one to five exact GET grants](#authorize-a-redirect-chain), each with `url`, `peer` and `allowOptions`. Requires `stream: true`. |
 | `range` | Optional `{first, last, partSize}` grants [ordered byte ranges](#resume-a-byte-range). Omit all other optional fields. |
 | `putLimit` | Optional integer from 1 to 65,536 grants [one PUT](#write-once). Requires `allowOptions: true` and excludes all read options. |
@@ -664,7 +675,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/a2d300dd70ebdcb22c3cfb588d9bfcc2a079bef6/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/9bbf1bf527698df021f3efe6e4abe3fd54c8597f/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -752,6 +763,33 @@ before the callback. A failure, cancellation or end of the worker
 clears the entry. The monotonic lifetime starts before OPTIONS and
 follows Access-Control-Max-Age, capped at two hours. An absent field
 allows five seconds and zero disables reuse. No response is cached.
+
+### Revalidate a shared result
+
+For a dashboard that refreshes one API result, start a direct numeric
+profile with `stream: true`, `allowOptions: true` and `revalidate: true`.
+Use [withCorsStream](../tools/automation/README.md#refresh-a-dashboard)
+with the exact startup URL every time. The initial anonymous GET sends
+no condition. After a successful, completely consumed 200, Network can
+retain one exposed strong ETag in that worker. Every conditional GET
+uses a fresh OPTIONS for If-None-Match, including when the server
+permits preflight reuse.
+
+On 200, read and validate the new data. On 304, read through the empty
+body and keep the previous result. Commit only after the promise resolves.
+A 304 must be shared, expose the same strong ETag and preserve the
+selected representation. An inconsistent or unsolicited 304 fails before
+the callback. Changed data must arrive as a new response.
+
+The worker stores no response bytes. A hidden or weak tag, no-store,
+Set-Cookie, unsupported metadata or Vary on fields other than Origin and
+Accept-Encoding prevents retention. An early return, failure or profile
+shutdown clears the validator. A new page load also clears it. If the
+application discards its result, call `await browser.clearCorsValidator(url)`
+to clear the worker state without contacting the API. The next read
+starts unconditionally. The URL must match the grant exactly.
+The [dashboard tests](../tests/origin_refresh.mjs) check both TCP and
+HTTP/3 with a separate page cookie and a compressed API response.
 
 ### Resume a byte range
 

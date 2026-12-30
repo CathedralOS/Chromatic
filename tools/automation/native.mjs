@@ -306,6 +306,10 @@ export async function withNative(run, fixtures, profile, origin) {
           assertActive();
           return origin.withCorsEvents(url, callback);
         }}),
+        ...(origin.clearCorsValidator && {clearCorsValidator: url => {
+          assertActive();
+          return origin.clearCorsValidator(url);
+        }}),
         ...(origin.withCorsStream && {withCorsStream: (url, callback) => {
           assertActive();
           return origin.withCorsStream(url, callback);

@@ -3,6 +3,7 @@ use {network_hosted_cors}/put.omg as upload;
 use {network_hosted_cors}/range.omg as selection;
 use {chromatic_navigation}/ranges.omg;
 use {network_hosted_cors}/permit.omg;
+use {network_hosted_cors}/refresh.omg;
 use {chromatic_navigation}/channel.omg;
 use {network_sse}/stream.omg as sse;
 use {network_hosted_eventsource}/cross_origin.omg as events;
@@ -16,11 +17,25 @@ use {network_hosted_http}/pinning.omg;
 use {network_hosted_cors}/browser.omg as sharing;
 use worker.omg;
 
+// These two optimizations belong to separate grants. Neither may carry
+// a tag or a preflight decision into a second worker.
+data Retained {
+    preflight: |permit|::Cache;
+    validator: |refresh|::Entry;
+}
+
+machine revoke(
+    retained: @mutable Retained
+) {
+    |permit|::revoke(@mutable retained.preflight);
+    |refresh|::revoke(@mutable retained.validator);
+}
+
 machine run(
     permission: @|frame|::Permission,
     redirects: @|follow|::Routes,
     app: @mutable |browser|::Browser,
-    preflight: @mutable |permit|::Cache,
+    retained: @mutable Retained,
     cursor: @mutable |ranges|::Cursor,
     grant: @|worker|::Grant
 ) -> i32
@@ -32,9 +47,15 @@ machine run(
     let origin_length: u64 = permission.origin_length;
     let length: u64 = permission.length;
     let header_length: u64 = permission.header_length;
+    let command: |frame|::Action = blocks? |frame|::action(grant.cors);
     let code: i32 = match {
         source_length >= 268 || ca_length >= 4096 || origin_length >= length || length > 4363 || header_length > 256 -> 64,
-        |frame|::get_stream(grant.cors) -> blocks? read(permission, redirects, app, preflight, grant, |frame|::TOTAL_MS),
+        command == |frame|::Action::Invalid -> 64,
+        command == |frame|::Action::Discard -> {
+            revoke(retained);
+            |frame|::discarded()
+        },
+        |frame|::get_stream(grant.cors) -> blocks? read(permission, redirects, app, retained, grant, |frame|::TOTAL_MS),
         |frame|::streaming(grant.cors) -> {
             let route: |stream|::Grant = |stream|::Grant {
                 partition: 1,
@@ -128,7 +149,7 @@ machine read(
     permission: @|frame|::Permission,
     redirects: @|follow|::Routes,
     app: @mutable |browser|::Browser,
-    preflight: @mutable |permit|::Cache,
+    retained: @mutable Retained,
     grant: @|worker|::Grant,
     budget_ms: u32
 ) -> i32
@@ -167,9 +188,26 @@ machine read(
             mutable limits: |stream|::Limits = limits();
             limits.total_ms = budget_ms;
             let response: |sharing|::Result = match {
+                grant.cors == |frame|::Delivery::Revalidate -> {
+                    blocks? |refresh|::get_from::<|binary|::Channel, |frame|::publish>(
+                        app,
+                        @route,
+                        request.address,
+                        limits,
+                        @mutable retained.validator,
+                        @mutable output
+                    )
+                },
                 grant.cors == |frame|::Delivery::Follow -> blocks? |follow|::get_from::<|binary|::Channel,
                 |frame|::publish>(app, @route, redirects, @request, limits, @mutable output), grant.cors == |frame|::Delivery::CachedStream -> {
-                    blocks? |stream|::get_with_permit::<|binary|::Channel, |frame|::publish>(app, @route, @request, limits, preflight, @mutable output)
+                    blocks? |stream|::get_with_permit::<|binary|::Channel, |frame|::publish>(
+                        app,
+                        @route,
+                        @request,
+                        limits,
+                        @mutable retained.preflight,
+                        @mutable output
+                    )
                 },
                 _ -> {
                     blocks? |stream|::get_from::<|binary|::Channel, |frame|::publish>(app, @route, @request, limits, @mutable output)

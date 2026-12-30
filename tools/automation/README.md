@@ -928,6 +928,44 @@ The peer controls the permit lifetime through Access-Control-Max-Age.
 The worker still validates sharing on every GET. Omit `preflightCache`
 to send a fresh OPTIONS each time.
 
+### Refresh a dashboard
+
+Use [conditional GET](../../docs/origin.md#revalidate-a-shared-result) for
+one anonymous API. The caller keeps the last decoded value while the
+worker manages the exposed ETag and preflights each conditional GET.
+Read to completion even on 304. Returning after headers cancels the read.
+
+```js
+const cors = {url: apiURL, peer: apiPeer, stream: true, allowOptions: true, revalidate: true};
+await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  const display = await browser.open('<title>Active sessions</title>');
+  let dashboard;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const candidate = await browser.withCorsStream(apiURL, async ({status, body}) => {
+      const chunks = [];
+      for await (const span of body) chunks.push(span);
+      if (status === 304 && dashboard !== undefined) return dashboard;
+      if (status !== 200) throw new Error('Dashboard unavailable');
+      return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    });
+    if (candidate === dashboard) continue;
+    if (!Number.isSafeInteger(candidate.active)) throw new Error('Invalid count');
+    await display.replaceContent('<p>Active sessions: ' + candidate.active + '</p>');
+    dashboard = candidate;
+  }
+  await browser.clearCorsValidator(apiURL);
+  await display.close();
+  await page.close();
+});
+```
+
+Use this grant with direct numeric peers over TCP or HTTP/3. Leave
+`requestedWith`, redirects and preflight caching off. No condition
+is sent until the server has exposed an eligible validator. When you
+drop your local result, call `clearCorsValidator` to discard the worker's
+validator too. The next read starts unconditionally.
+
 ### Read sequential byte ranges
 
 Authorize an [inclusive interval](../../docs/origin.md#resume-a-byte-range)

@@ -60,7 +60,7 @@ function redirectFrames(source, initial, redirects, requestedWith, numeric, http
 // The destination is a trusted setup input. Copy the complete grant ahead
 // of any asynchronous operation. Runtime reads only send a control word.
 export function authorizeCors(source, grant, numeric, http3Source, signed) {
-  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events', 'preflightCache', 'putLimit', 'range', 'redirects'];
+  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events', 'preflightCache', 'putLimit', 'range', 'redirects', 'revalidate'];
   if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
       Reflect.ownKeys(grant).some(key => !fields.includes(key)) ||
       !fields.slice(0, 3).every(key => Object.hasOwn(grant, key))) throw new TypeError('Invalid CORS grant');
@@ -75,6 +75,11 @@ export function authorizeCors(source, grant, numeric, http3Source, signed) {
   const cached = Object.hasOwn(grant, 'preflightCache');
   if (cached && (grant.preflightCache !== true || !stream || !allowOptions || !requestedWith)) {
     throw new TypeError('Invalid CORS preflight cache grant');
+  }
+  const revalidate = Object.hasOwn(grant, 'revalidate');
+  if (revalidate && (signed || grant.revalidate !== true || !stream || !allowOptions || cached ||
+      Object.hasOwn(grant, 'requestedWith') || Object.hasOwn(grant, 'redirects'))) {
+    throw new TypeError('Invalid CORS revalidation grant');
   }
   const put = Object.hasOwn(grant, 'putLimit');
   const putLimit = put ? grant.putLimit : 0;
@@ -107,6 +112,7 @@ export function authorizeCors(source, grant, numeric, http3Source, signed) {
     frames.push(maximum);
   } else if (events) mode = 'cors-events';
   else if (cached) mode = 'cors-permit';
+  else if (revalidate) mode = 'cors-refresh';
   else if (stream) mode = 'cors-stream';
   return Object.freeze({url, peer, setup: Buffer.concat(frames), stream, events, mode, putLimit, destination: target.origin});
 }
@@ -154,7 +160,7 @@ export function putCommand(bytes, maximum) {
 
 // A refusal has no status or fields. Only a valid head enters the
 // callback scope. After that, a failure may follow a decoded prefix.
-export async function corsSession(read, send, run, command = Buffer.of(0, 0, 255, 253), range = false) {
+export async function corsSession(read, send, run, command = Buffer.of(0, 0, 255, 253), mode) {
   send(command);
   const header = await read(3);
   const length = header.readUInt16BE(1);
@@ -162,7 +168,9 @@ export async function corsSession(read, send, run, command = Buffer.of(0, 0, 255
   if (header[0] !== 1 || length < 4 || length > 8196) throw new Error('Invalid CORS head');
   const metadata = await read(length);
   const status = metadata.readUInt32BE();
-  if (status < 200 || status > 599 || (status >= 300 && status < 400)) throw new Error('Invalid CORS status');
+  const range = mode === 'cors-range';
+  const validated = mode === 'cors-refresh' && status === 304;
+  if (status < 200 || status > 599 || (status >= 300 && status < 400 && !validated)) throw new Error('Invalid CORS status');
   const headers = filteredHeaders(metadata.subarray(4));
   if (range && status !== 206) throw new Error('Invalid partial response');
   const progress = range ? {complete: false, more: false} : undefined;

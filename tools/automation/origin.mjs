@@ -357,6 +357,17 @@ export async function withOrigin(options, run) {
     return consume((receive, send) => transferSession(receive, send, transfer, callback));
   }
 
+  async function clearCorsValidator(url) {
+    if (!active || failed) throw new Error('Origin session ended');
+    if (!visited) throw new Error('Visit a page before a CORS request');
+    if (url !== cors.url) throw new TypeError('CORS URL outside grant');
+    if (exclusive) throw new Error('Profile operation is active');
+    await consume(async (receive, send) => {
+      send(Buffer.of(0, 0, 255, 253, 0, 0, 0, 2));
+      if (!(await receive(3)).equals(Buffer.of(4, 0, 0))) throw new Error('Validator reset failed');
+    });
+  }
+
   async function withCorsReader(url, callback, bytes) {
     if (!active || failed) throw new Error('Origin session ended');
     if (!visited) throw new Error('Visit a page before a CORS request');
@@ -370,6 +381,7 @@ export async function withOrigin(options, run) {
       }, 305000);
     }
     let command;
+    if (cors.mode === 'cors-refresh') command = Buffer.of(0, 0, 255, 253, 0, 0, 0, 1);
     if (cors.putLimit) {
       if (transferred) throw new Error('CORS PUT grant already used');
       command = putCommand(bytes, cors.putLimit);
@@ -381,7 +393,7 @@ export async function withOrigin(options, run) {
       transferred = true;
       rangeStarted = true;
     }
-    const response = await consume((receive, send) => corsSession(receive, send, callback, command, range));
+    const response = await consume((receive, send) => corsSession(receive, send, callback, command, cors.mode));
     if (!response) throw new Error('CORS request failed');
     if (range) {
       transferred = !response.more;
@@ -483,6 +495,7 @@ export async function withOrigin(options, run) {
       withCorsRange: cors?.mode === 'cors-range' && withCorsReader,
       withCorsPut: cors?.putLimit && ((url, bytes, callback) => withCorsReader(url, callback, bytes)),
       withCorsStream: cors?.stream && withCorsReader,
+      clearCorsValidator: cors?.mode === 'cors-refresh' && clearCorsValidator,
       withCorsEvents: cors?.events && withCorsReader,
       withTransfer: transfer && withTransfer,
       withProfileEvents: subscription && withProfileEvents,

@@ -69,6 +69,11 @@ class Site(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.server.requests.append((self.command, self.path, self.headers))
+        if self.path.startswith("/dashboard/"):
+            fields = "X-Other" if self.path == "/dashboard/denied?exact" else "If-None-Match"
+            self.reply(204, b"", [("Access-Control-Allow-Origin", self.server.source),
+                                  ("Access-Control-Allow-Headers", fields), ("Access-Control-Max-Age", "600")])
+            return
         if self.path == "/jump/preflight":
             self.reply(307, b"", [("Location", self.server.relay + "/middle/preflight"),
                                   ("Access-Control-Allow-Origin", self.server.source),
@@ -188,11 +193,43 @@ class Site(BaseHTTPRequestHandler):
                 target = self.server.source + "/check"
         self.reply(302, b"private hop", headers + [("Location", target), ("X-Share", "intermediate")])
 
+    def dashboard(self):
+        scenario = self.path.split("/")[-1].split("?")[0]
+        validator = self.headers["If-None-Match"]
+        status = 304 if validator or scenario == "unsolicited" else 200
+        if validator and scenario == "redirect":
+            self.reply(307, b"", [("Location", self.server.source + "/leak"),
+                                  ("Access-Control-Allow-Origin", self.server.source)])
+            return
+        version = 1
+        if validator and scenario in ("changed", "replace"):
+            version = 2
+            if scenario == "replace" and validator == '"r1"':
+                status = 200
+        vary = "Origin" if validator and scenario == "vary" else "Origin, Accept-Encoding"
+        never = scenario == "never" or (validator and scenario == "no-store")
+        headers = [("Vary", vary), ("Cache-Control", "no-store" if never else "max-age=600"),
+                   ("X-Private", "secret"), ("Content-Type", "application/json")]
+        if not (validator and scenario == "missing"):
+            headers.append(("ETag", f'"r{version}"'))
+        if not (validator and scenario == "revoked"):
+            headers.append(("Access-Control-Allow-Origin", self.server.source))
+        if scenario != "private" and not (validator and scenario == "hidden"):
+            headers.append(("Access-Control-Expose-Headers", "ETag"))
+        payload = b""
+        if status == 200:
+            payload = gzip.compress(b'{"version":%d,"active":%d}' % (version, 17 if version == 1 else 29))
+            headers.append(("Content-Encoding", "gzip"))
+        self.reply(status, payload, headers)
+
     def do_GET(self):
         self.server.requests.append((self.command, self.path, self.headers))
         if not self.server.source:
             self.reply(200, b"<p>Source</p>", [("Content-Type", "text/html"),
                        ("Set-Cookie", "id=private; Path=/; Domain=cors.test; Secure; HttpOnly")])
+            return
+        if self.path.startswith("/dashboard/"):
+            self.dashboard()
             return
         if self.path.startswith(("/jump/", "/middle/")) or self.path == "/final":
             self.redirect_response()
@@ -571,6 +608,54 @@ class Cors(unittest.TestCase):
         self.assertEqual([method for method, _, _ in self.api.requests], ["OPTIONS", "PUT"])
         self.assertEqual(self.api.uploads, [b"abc"])
 
+    def test_revalidate_controls(self):
+        executable = [self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, "cors-refresh"]
+        setup = field((self.destination + "/dashboard/steady?exact").encode()) + field(b"127.0.0.2") + field(bytes([1])) + field(b"")
+        command = (65533).to_bytes(4)
+        for invalid in (bytes(4), bytes(3), (3).to_bytes(4)):
+            with self.native_page(executable, setup, field((self.source + "/seed").encode())) as (launcher, reader, child):
+                launcher.sendall(command + invalid)
+                launcher.shutdown(socket.SHUT_WR)
+                self.assertEqual(reader.read(), b"")
+                self.assertEqual(child.wait(5), 64)
+        self.assertEqual(self.api.names + self.api.requests, [])
+
+    def test_revalidate(self):
+        run = subprocess.run(["node", "tests/origin_refresh.mjs", self.source, self.ca, self.destination,
+                              *self.interface], cwd=ROOT, capture_output=True, timeout=50)
+        self.assertEqual((run.returncode, run.stdout), (0, b""), run.stderr[-1600:])
+        scenarios = ("steady", "replace", "cancel", "clear", "page", "redirect", "private", "never", "hidden", "changed",
+                     "missing", "vary", "no-store", "revoked", "denied", "unsolicited")
+        expected = []
+        pages = []
+        for scenario in scenarios:
+            pages.extend([("/seed", None), ("/check", "id=private")])
+            if scenario == "page":
+                pages.append(("/check", "id=private"))
+            path = "/dashboard/" + scenario + "?exact"
+            expected.append(("GET", path, None))
+            if scenario == "unsolicited":
+                continue
+            if scenario not in ("never", "private", "clear", "page"):
+                expected.append(("OPTIONS", path, None))
+                if scenario != "denied":
+                    expected.append(("GET", path, '"r1"'))
+            if scenario in ("steady", "replace"):
+                expected.append(("OPTIONS", path, None))
+                expected.append(("GET", path, '"r2"' if scenario == "replace" else '"r1"'))
+            else:
+                expected.append(("GET", path, None))
+        self.assertEqual([(method, path, headers["If-None-Match"]) for method, path, headers in self.api.requests], expected)
+        self.assertEqual([(path, headers["Cookie"]) for _, path, headers in self.page.requests],
+                         pages)
+        for method, _, headers in self.api.requests:
+            self.assertEqual(headers["Origin"], self.source)
+            self.assertEqual(headers["Host"], self.destination[8:])
+            self.assertEqual(headers["Access-Control-Request-Method"], "GET" if method == "OPTIONS" else None)
+            self.assertEqual(headers["Access-Control-Request-Headers"], "if-none-match" if method == "OPTIONS" else None)
+            for name in ("Cookie", "Authorization", "X-Requested-With"):
+                self.assertIsNone(headers[name])
+
     def test_redirects(self):
         for mode in ("shared", "forbidden", "source", "denied", "private", "preflight", "abort"):
             with self.subTest(mode=mode):
@@ -652,6 +737,7 @@ class Cors(unittest.TestCase):
                 self.assertNotEqual(run.returncode, 0)
                 self.assertEqual(run.stdout, expected)
         for profile, allowed, requested in [("cors-events", 1, b""), ("cors-events", 0, b"NotAllowed"),
+                                            ("cors-refresh", 0, b""), ("cors-refresh", 1, b"Chromatic"),
                                             ("cors-permit", 0, b"Chromatic"), ("cors-permit", 1, b"")]:
             data = field(address) + field(b"127.0.0.2") + field(bytes([allowed])) + field(requested)
             run = subprocess.run([self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, profile],
