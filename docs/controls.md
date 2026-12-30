@@ -40,4 +40,4 @@ The [offline agent examples](../tools/automation/README.md) select a backend
 explicitly. Both take viewport screenshots, return scoped control handles,
 edit text, activate checkboxes and compare snapshots within the supported
 subsets. Build the native executable and
-run `node --test tools/automation/*.test.mjs` to test both backends.
+run `node --test tests/automation/*.test.mjs` to test both backends.

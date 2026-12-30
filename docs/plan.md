@@ -346,7 +346,7 @@ reports disabled with the AX readonly field false.
 The agent API reads the [current HTML title](../source/subsystems/dom/title.omg)
 on both backends. The native walk skips detached template contents and
 foreign title elements. The CDP backend reads the document getter.
-[Tests](../tools/automation/agent.test.mjs) queue reads around a replacement
+[Tests](../tests/automation/agent/documents.mjs) queue reads around a replacement
 and check the UTF-8 limit after whitespace normalization.
 
 Agents can query a static document and use a document-scoped element

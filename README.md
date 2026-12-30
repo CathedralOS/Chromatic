@@ -58,7 +58,7 @@ Use Python 3.10+ and Node 24. The first corpus run fetches pinned test data
 and verifies its checksums. Run each profile in a clean checkout.
 
 ```sh
-node --test tools/automation/native.test.mjs
+node --test tests/automation/native.test.mjs
 python3 tools/verify.py all --list
 python3 tools/verify.py native
 ```

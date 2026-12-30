@@ -145,7 +145,7 @@ await withBrowser({backend: 'native'}, async browser => {
   console.log(browser.backend, browser.revision);
 });
 JS
-node --test tools/automation/native.test.mjs
+node --test tests/automation/native.test.mjs
 ```
 
 Each default native `open(html)` accepts up to 1 MiB of UTF-8 and starts one
@@ -270,7 +270,7 @@ await withBrowser({backend: 'chromium'}, async browser => {
   await page.close();
 });
 JS
-node --test tools/automation/*.test.mjs
+node --test tests/automation/*.test.mjs
 ```
 
 ## Chromium contract and limits
