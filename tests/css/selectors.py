@@ -8,6 +8,7 @@ import json
 import re
 from subprocess import PIPE, run
 
+from . import relational
 from ..corpus import INVENTORY, ROOT, UPSTREAM, wpt_file
 
 
@@ -226,8 +227,9 @@ def main():
     report["matches"], elements_ok = compare_elements(args.backend, source, invalid)
     report["closest"], closest_ok = compare_closest(args.backend)
     report["within"], within_failed = check_queries(args.backend, source, invalid, args.check_baseline, within=True)
+    report["relational"], relative_ok = relational.compare(args.backend, run_backend, BASELINE["relational"])
     print(json.dumps(report))
-    return int(failed or not elements_ok or not closest_ok or within_failed)
+    return int(failed or not elements_ok or not closest_ok or within_failed or not relative_ok)
 
 
 if __name__ == "__main__":
