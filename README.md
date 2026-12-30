@@ -125,6 +125,21 @@ Omit `--check-baseline` to fail on any disagreement. Case numbers start
 at one and exclude comment strings. The [plan](docs/plan.md#url-parsing)
 records differences and the scope of the comparison.
 
+### Internationalized domain names
+
+After the URL build, run the [IDNA comparison](tests/idna.py) separately.
+The constructor receives each input as a host in `https://…/x`. The
+[results](docs/plan.md#internationalized-domain-names) include known
+reference differences, unsupported native cases and one upstream skip.
+Omit `--check-baseline` for a strict check of runnable cases.
+
+```sh
+python3 tests/idna.py --backend native --check-baseline
+python3 tests/idna.py --backend psi --check-baseline
+python3 tests/idna.py --backend node --check-baseline
+python3 tests/idna.py --backend chromium --check-baseline
+```
+
 ## Agent screenshot measurements
 
 Build Chromatic first, then run the [probe](tests/measure.py) on Linux
