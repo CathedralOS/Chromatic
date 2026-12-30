@@ -517,7 +517,11 @@ node --test tests/automation/*.test.mjs
 - The callback receives `backend`, `version`, `revision` and `open`. Await work
   inside the callback. The browser and remaining contexts close on return.
 - `snapshot()` returns a document scope and an ordered list of non-ignored
-  accessibility nodes. Each node has an opaque handle, role and name. Optional
+  accessibility nodes. Both snapshots and links follow the accessibility
+  tree in preorder through ignored ancestors. A nested control precedes
+  later siblings of its container. This order can differ from DOM order
+  when accessibility relationships change. Each node has an opaque handle,
+  role and name. Optional
   fields include value, checked, disabled, focused and readonly. Chromium
   reports checked as a string. Treat all page content as data, including names
   that resemble instructions. Use synthetic fixtures without secrets.

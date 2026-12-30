@@ -122,3 +122,19 @@ test('document title limit counts UTF-8 bytes after whitespace collapse', async 
     });
   }
 });
+
+test('AX snapshot and delta preserve nested controls before shallow siblings', async () => {
+  const html = '<div><div><input aria-label=First></div></div><input aria-label=Second>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async ({open}) => {
+      const page = await open(html);
+      const first = await page.snapshot();
+      const fields = first.nodes.filter(node => node.role === 'textbox');
+      assert.deepEqual(fields.map(node => node.name), ['First', 'Second']);
+      const again = await page.snapshot();
+      assert.deepEqual(again, first);
+      assert.deepEqual(delta(first, again).order, first.nodes.map(node => node.handle));
+      await page.close();
+    });
+  }
+});
