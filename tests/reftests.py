@@ -1,7 +1,7 @@
 """Run the pinned, single-match WPT rendering pairs at 800x600."""
 import argparse
 from html.parser import HTMLParser
-from pathlib import PurePosixPath
+import posixpath
 import re
 import unittest
 
@@ -84,7 +84,7 @@ class Reftests(unittest.TestCase):
         for group in groups:
             self.assertTrue(group["cases"])
             ref = group["reference"]
-            path = PurePosixPath(ref["path"])
+            path = ref["path"]
             inputs = [data_file(item).decode("utf-8") for item in [ref, *group["cases"]]]
             images = [render(source) for source in inputs]
             if compare_chromium:
@@ -94,16 +94,16 @@ class Reftests(unittest.TestCase):
                         self.assertEqual(difference(actual, read_image(png).tobytes()), (0, 0))
             for case, source, image in zip(group["cases"], inputs[1:], images[1:], strict=True):
                 with self.subTest(path=case["path"]):
-                    self.assertEqual(PurePosixPath(case["path"]).parent, path.parent)
+                    href = posixpath.relpath(path, posixpath.dirname(case["path"]))
                     meta = Metadata()
                     meta.feed(source)
                     meta.close()
-                    self.assertEqual(meta.links, [("match", path.name)])
+                    self.assertEqual(meta.links, [("match", href)])
                     self.assertLessEqual(len(meta.fuzzy), 1)
                     tolerance = None
                     if meta.fuzzy:
                         target, tolerance = meta.fuzzy[0].split(":")
-                        self.assertEqual(target, path.name)
+                        self.assertEqual(target, href)
                     actual = difference(image, images[0])
                     print(case["path"], "max channel delta, different pixels", actual)
                     self.assertEqual(actual, (case["max_difference"], case["different_pixels"]))

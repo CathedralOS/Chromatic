@@ -156,7 +156,7 @@ python3 tests/colors.py
 The [runner](tests/colors.py) reads 685 data rows from five pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local color checks, 34 declaration
+as the fixtures. Each executable also runs 37 local color checks, 40 declaration
 checks and 17 sizing checks.
 The declaration tests exercise inline `color` and `background-color` values,
 source order, `!important`, inheritance and recovery after invalid syntax.
@@ -194,8 +194,9 @@ python3 tests/sheet_blink.py -v
 ```
 
 Use trusted, modern HTML documents with attribute-free `<style>` elements
-and up to 1,024 flat rules in total. The four properties are `color`,
-`background-color`, `width` and `height`. Each property is selected by
+and up to 1,024 flat rules in total. The supported properties are `color`,
+`background-color`, single-color `background`, `width`, `height` and
+`display` with `none` or `block`. Each property is selected by
 importance, inline priority, selector specificity and document order.
 Later sheets can style earlier elements. Unsupported selectors, at-rules,
 nesting, unsupported declarations in a sheet and mixing rules with foreign
@@ -236,6 +237,11 @@ are integers in 1/64 CSS pixel units. Compare with Chromium at 800×600,
 device scale one, without scrollbars. The body has an 8px default margin.
 Children can overflow fixed heights. The diagnostic handles `html`, `body`,
 `div`, `main`, `section`, `header`, `footer`, `nav`, `article` and `aside`.
+
+A `display:none` element generates no boxes for itself or its descendants.
+A hidden `html` produces zero rows and a white page. A hidden `body` cannot
+supply the canvas background. Explicit `display:block` is supported on the
+listed block elements.
 
 Use trusted fixtures with a modern HTML doctype. Missing or non-HTML
 doctypes, visible text, unsupported inline declarations, unsupported links,
@@ -284,11 +290,12 @@ python3 tests/reftests.py --compare-chromium -v
 The first command renders the pinned HTML files unchanged with the native
 binary. The second also requires an exact RGB match with Chromium for **each
 file**, including references. Only the test-to-reference check applies WPT
-fuzzy metadata. The runner accepts one same-directory `rel=match` reference
+fuzzy metadata. The runner accepts one relative `rel=match` reference
 and optional reference-specific numerical ranges. It checks the observed
 maximum channel difference and count of differing pixels against the
 inventory. Three infrastructure pairs test the comparison rules themselves. One CSS
-Color pair tests clamping in a translucent legacy RGB background.
+Color pair tests clamping in a translucent legacy RGB background. Three
+CSS Backgrounds pairs check canvas propagation under `display:none`.
 
 Layout ignores links whose `rel` is exactly `match`, `mismatch`, `author` or
 `help`. The engine never fetches an `href`. The test runner downloads only

@@ -12,6 +12,15 @@ from styles import styles
 from wpt import ROOT, UPSTREAM
 
 CASES = [
+    "<style>html{display:none;background:red}</style><body style='background:blue'>",
+    "<style>body{display:none;background:red}</style><div style='background:teal;height:10px'>",
+    "<style>html{background:lime}body{display:none;background:navy}</style>",
+    "<style>div{height:15px;background:orange}.off{display:none}</style><div class=off></div><div>",
+    "<style>#x{display:none}.x{display:block!important;background:blue;height:20px}</style><div class=x id=x>",
+    "<style>.x{display:none!important}</style><main class=x style='display:block'>hidden</main><footer>",
+    "<style>main{display:none}div{display:block;height:10px;background:teal}</style><main><div></div></main>",
+    "<style>body{background:red!important;background-color:lime}</style><div>",
+    "<style>body{background:navy}div{color:teal;background:currentColor;height:3px}</style><div>",
     "<style>div{}</style>",
     "<style>body{background-color:teal}div{height:10px;background-color:gold}</style><div>",
     "<style>*{color:navy}.x{color:red}div{color:blue;height:12px;background-color:currentColor}</style><div class=x>",

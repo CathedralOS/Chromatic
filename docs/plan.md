@@ -88,7 +88,7 @@ the inventory. The test binary and WPT rows run independently of the browser.
 The inline declaration parser tracks priority separately for foreground and
 background. It resolves foreground first for `currentColor` and flags any
 unsupported or invalid declarations. Full CSS tokenization, property grammars,
-shorthands, custom properties, cascade layers and external sheets remain open.
+general shorthand expansion, custom properties, cascade layers and external sheets remain open.
 
 The [selector tests](../tests/selectors.omg) exercise 38 groups on native
 and Psi. The matcher reserves zero for unsupported or malformed lists and
@@ -103,9 +103,9 @@ Blink](../tests/style_blink.py) cover 22 controlled light-theme documents.
 
 The [embedded stylesheet pass](../source/subsystems/css/sheet.omg) stores
 selector spans in the document byte arena and parses each declaration list
-once. It scans every rule for every element. The [16 comparison documents](../tests/sheet_blink.py)
+once. It scans every rule for every element. The [25 comparison documents](../tests/sheet_blink.py)
 match pinned Chromium at three stages, covering computed colors, block
-bounds and 7,680,000 RGB pixel positions. These are local fixtures.
+bounds and 12,000,000 RGB pixel positions. These are local fixtures.
 Measure selector costs before choosing an index.
 
 The computed rows now distinguish auto sizes from fixed width and height.
@@ -178,8 +178,11 @@ pairs. The first differs by exactly 100 pixels with maximum channel delta
 The first CSS pair, `css/css-color/out-of-gamut-legacy-rgb.html`, covers
 [Chromium issue 1483736](https://crbug.com/1483736). It checks that a
 translucent background with channel values of 500 paints like the same
-color with channel values of 255. Pinned Chromium matches all six native
-images pixel for pixel. Add support for more box types and shaped text.
+color with channel values of 255. Three CSS Backgrounds pairs exercise
+the special case of hidden root and body boxes. A suppressed box cannot
+supply a canvas background. The color-only background shorthand competes
+with the longhand in the same cascade slot. Image layers remain unsupported.
+Pinned Chromium matches all ten native WPT images pixel for pixel. Add support for more box types and shaped text.
 Measure stage time and peak storage independently.
 
 ## Compiler follow-up
