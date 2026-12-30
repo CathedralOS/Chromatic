@@ -83,6 +83,14 @@ values above U+10FFFF decode to U+FFFD. Backslash followed by a newline
 continues the string. An unescaped newline or missing closing quote
 rejects the entire query before it returns any elements.
 
+At the end of a document query, [CSS block recovery](https://drafts.csswg.org/css-syntax-3/#consume-simple-block)
+allows a missing final `]` after a complete name, operand or flag.
+For example, `[align="center"` matches the same elements as
+`[align="center"]`. A missing operand still rejects the list. An
+unterminated string remains unsupported even where Chromium recovers
+at EOF. The stylesheet matcher still requires the bracket because its
+input can end at a rule boundary.
+
 The [value matcher](../source/subsystems/css/matching/values.omg) compares
 whole words separated by ASCII whitespace for `~=`. The `|=` operator checks
 equality or a prefix followed by a hyphen, so `[lang|=en]` matches both
@@ -313,8 +321,8 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | `query` | 193 | 189 | 0 | 4 | 5 |
-| Native | `queryAll` | 193 | 189 | 0 | 4 | 5 |
+| Native | `query` | 193 | 190 | 0 | 3 | 5 |
+| Native | `queryAll` | 193 | 190 | 0 | 3 | 5 |
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
 
