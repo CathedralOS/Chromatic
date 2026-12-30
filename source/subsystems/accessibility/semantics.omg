@@ -12,10 +12,53 @@ data Kind [copy] {
     case Unsupported;
 }
 
+// Keep candidate offsets local to this element. The type attribute can
+// follow the placeholders, so choose the name after the attribute walk.
+// Values always start after the tag. Zero denotes an absent or empty value.
+data Names [copy] {
+    label: u64;
+    tooltip: u64;
+    placeholder: u64;
+    hint: u64;
+}
+
+machine control(
+    row: @mutable |input_state|::Row,
+    names: Names,
+    bytes: @[u8]
+) -> Kind
+    reaches none
+{
+    let start: u64 = match {
+        names.label != 0 -> names.label,
+        names.tooltip != 0 -> names.tooltip,
+        row.checkbox -> 0,
+        names.placeholder != 0 -> names.placeholder,
+        _ -> names.hint
+    };
+    let result: Kind = match {
+        start == 0 -> Kind::Input,
+        start >= bytes.length -> Kind::Unsupported,
+        _ -> {
+            let stop: u64 = |fields|::separator(bytes, start);
+            match stop < bytes.length && |labels|::verbatim(@bytes[start..stop], true, 0) {
+                true -> {
+                    row.name_start = start;
+                    row.name_end = stop;
+                    Kind::Input
+                },
+                false -> Kind::Unsupported
+            }
+        }
+    };
+    result
+}
+
 // The tokenizer has decoded references, folded attribute names and
 // discarded duplicate keys. Boolean attributes use presence, not value.
 machine attribute(
     row: @mutable |input_state|::Row,
+    names: @mutable Names,
     tag: @[u8],
     key: @[u8],
     bytes: @[u8],
@@ -47,10 +90,29 @@ machine attribute(
             row.readonly = true;
             true
         },
-        key == "aria-label" -> {
-            row.name_start = start;
-            row.name_end = stop;
-            |labels|::verbatim(value, true, 0)
+        key == "aria-label" || key == "title" -> {
+            match {
+                |ascii|::all_space(value, 0) -> {},
+                key == "aria-label" -> {
+                    names.label = start;
+                },
+                _ -> {
+                    names.tooltip = start;
+                }
+            };
+            true
+        },
+        key == "placeholder" || key == "aria-placeholder" -> {
+            match {
+                value.length == 0 -> {},
+                key == "placeholder" -> {
+                    names.placeholder = start;
+                },
+                _ -> {
+                    names.hint = start;
+                }
+            };
+            true
         },
         key == "value" -> {
             row.value_start = start;
@@ -64,6 +126,7 @@ machine attribute(
 
 machine attributes(
     row: @mutable |input_state|::Row,
+    names: @mutable Names,
     tag: @[u8],
     bytes: @[u8],
     cursor: u64
@@ -80,8 +143,8 @@ machine attributes(
             let stop: u64 = |fields|::separator(bytes, mid + 1);
             match {
                 stop == bytes.length -> false,
-                !attribute(row, tag, @bytes[cursor..mid], bytes, mid + 1, stop) -> false,
-                _ -> attributes(row, tag, bytes, stop + 1)
+                !attribute(row, names, tag, @bytes[cursor..mid], bytes, mid + 1, stop) -> false,
+                _ -> attributes(row, names, tag, bytes, stop + 1)
             }
         }
     };
@@ -117,10 +180,11 @@ machine classify(
         !(node.kind in |tree|::Kind::Element) -> Kind::Skip,
         !(node.space in |tree|::Space::Html) || node.name_end == node.stop || bytes[node.name_end] != 0 -> Kind::Unsupported,
         _ -> {
+            mutable names: Names;
             let tag: @[u8] = @bytes[node.start..node.name_end];
             match {
-                !attributes(row, tag, @bytes[..node.stop], node.name_end + 1) -> Kind::Unsupported,
-                tag == "input" && node.first == 0 -> Kind::Input,
+                !attributes(row, @mutable names, tag, @bytes[..node.stop], node.name_end + 1) -> Kind::Unsupported,
+                tag == "input" && node.first == 0 -> control(row, names, @bytes[..node.stop]),
                 tag == "template" && |tree|::empty_template_host(node) -> Kind::Skip,
                 tag == "html" || tag == "head" || tag == "body" || tag == "title" || tag == "meta" -> Kind::Skip,
                 tag == "main" || tag == "form" || tag == "div" -> Kind::Skip,

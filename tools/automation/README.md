@@ -329,8 +329,9 @@ JS
 ```
 
 Native snapshots identify their limited projection as `form-controls`.
-They include textboxes and checkboxes in document order with flat
-`aria-label` names. Each record has a document-scoped handle that stays
+They include textboxes and checkboxes in document order. [Flat names](../../docs/controls.md#native-control-semantics)
+come from `aria-label` or `title`. Textboxes also fall back to `placeholder`
+and then `aria-placeholder`. Each record has a document-scoped handle that stays
 stable on repeat reads. `delta` accepts two snapshots of the same document.
 Control records match the corresponding Chromium fields in the comparison
 suite. They exclude the root, generic containers and static text.
