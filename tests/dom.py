@@ -43,6 +43,38 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(tree(source, psi=psi), expected)
 
+    def test_head_noscript_metadata(self):
+        source = '<noscript> <meta><!--x--><style>a</style></noscript><title>t</title>'
+        self.assertEqual(tree(source), '''| <html>
+|   <head>
+|     <noscript>
+|       " "
+|       <meta>
+|       <!-- x -->
+|       <style>
+|         "a"
+|     <title>
+|       "t"
+|   <body>''')
+
+    def test_head_noscript_reprocessing(self):
+        start = '| <html>\n|   <head>\n|     <noscript>'
+        self.assertEqual(tree('<noscript><noscript></p></br>X'), start + '''
+|   <body>
+|     <br>
+|     "X"''')
+        self.assertEqual(tree('<head><noscript>  a<b>b'), start + '''
+|       "  "
+|   <body>
+|     "a"
+|     <b>
+|       "b"''')
+        self.assertEqual(tree('<noscript><template><tr></template></noscript>'), start + '''
+|     <template>
+|       content
+|         <tr>
+|   <body>''')
+
     def test_template_modes(self):
         source = '<template><tr><td>A<template><col></template>B</template><p>C'
         expected = '''| <html>

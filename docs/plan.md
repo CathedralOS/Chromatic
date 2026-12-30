@@ -51,8 +51,8 @@ only the synthetic root is on the stack.
 
 ### NUL handling
 
-Native passes all 740 selected WPT cases with scripts disabled. Pinned
-Chromium passes 732. Five failures are in `plain-text-unsafe.dat`.
+Native passes all 776 selected WPT cases with scripts disabled. Pinned
+Chromium passes 768. Five failures are in `plain-text-unsafe.dat`.
 The [runner](../tests/trees.py) checks both the indices and the digest of
 the failing trees. The [Blink tests](../tests/blink.py) also check minimized
 CDATA and RCDATA examples.
