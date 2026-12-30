@@ -57,7 +57,52 @@ def windows_table():
     return "".join(map(chr, [*range(128), *points]))
 
 
+LABEL_PROBES = {
+    "utf-8": BAD + "A",
+    "utf-16be": chr(0x8041),
+    "utf-16le": chr(0x4180),
+    "windows-1252": "€A",
+}
+
+
+def web_labels():
+    # Parse only the table literal in the pinned WPT resource.
+    pin = UPSTREAM["wpt"]["encoding_labels"]
+    source = wpt_file(pin).decode()
+    table, = re.findall(r"^const encodings_table =\s*(\[.*\])\s*;\s*\Z", source, re.S | re.M)
+    codecs = [e for section in json.loads(table) for e in section["encodings"]]
+    rows = [(label, e["name"].lower()) for e in codecs for label in e["labels"]]
+    if (len(codecs) != pin["encodings"] or len(rows) != pin["labels"]
+            or len(dict(rows)) != len(rows)
+            or sum(codec in LABEL_PROBES for _, codec in rows) != pin["supported_labels"]):
+        raise ValueError("Encoding label inventory changed")
+    return rows
+
+
 class EncodingTests(unittest.TestCase):
+    def test_web_labels(self):
+        for label, codec in web_labels():
+            if codec not in LABEL_PROBES:
+                with self.subTest(unsupported=label):
+                    result = invoke(b"\x80A", "decode", label)
+                    self.assertEqual((result.returncode, result.stdout), (64, b""))
+                continue
+            variants = [label, label.upper()]
+            for ws in " \t\n\f\r":
+                variants.extend([ws + label, label + ws, ws + label + ws])
+            for value in variants:
+                with self.subTest(label=value):
+                    self.assertEqual(decoded(value, b"\x80A"), LABEL_PROBES[codec])
+
+    def test_label_boundaries(self):
+        for value in (" \n\t", "utf 8", "utf-8\v", "\u00a0latin1", "utf-8\uFEFF",
+                      "uＴf-8", "charset=utf-8", " " * 1021 + "utf8"):
+            with self.subTest(label=value):
+                result = invoke(b"\xef\xbb\xbfOK", "decode", value)
+                self.assertEqual((result.returncode, result.stdout), (64, b""))
+        self.assertEqual(decoded(" " * 1020 + "utf8", b"OK"), "OK")
+        self.assertEqual(decoded(" \nUs-AsCii\r\t", b"\xef\xbb\xbfOK"), "OK")
+
     def test_decoders(self):
         for label, data, expected in CASES:
             with self.subTest(label=label, size=len(data), prefix=data[:8]):
@@ -83,6 +128,7 @@ class EncodingTests(unittest.TestCase):
         reference.check_returncode()
         self.assertTrue(reference.stdout.startswith(b"\x89PNG"))
         for label, data in (("windows-1252", html.encode("cp1252")),
+                            (" ISO-8859-1 ", html.encode("cp1252")),
                             ("utf-16be", html.encode("utf-16-be")),
                             ("utf-8", b"\xff\xfe" + html.encode("utf-16-le"))):
             with self.subTest(label=label):
