@@ -50,6 +50,8 @@ SHEETS = {
     "/docs/base": STYLED.replace(LINK, b'<base href="/">' + LINK),
     "/docs/two": STYLED.replace(LINK, LINK + LINK),
     "/docs/external": STYLED.replace(LINK, b'<link href="https://127.0.0.1:1/style" rel=stylesheet>'),
+    "/docs/typed": STYLED.replace(b'rel=stylesheet', b'rel=stylesheet type=text/css'),
+    "/docs/screen": STYLED.replace(b'rel=stylesheet', b'rel=stylesheet media=screen'),
     "/docs/print": STYLED.replace(b'rel=stylesheet', b'rel=stylesheet media=print'),
     "/docs/text": STYLED.replace(LINK, b'<link href="/text" rel=stylesheet>'),
     "/docs/comment": STYLED.replace(LINK, b'<!--' + LINK + b'-->'),

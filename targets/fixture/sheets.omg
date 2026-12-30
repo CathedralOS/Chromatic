@@ -46,7 +46,7 @@ machine collect_links(
     links: @mutable Resources,
     base: @|url|::Target,
     grant: @[u8],
-    allow_metadata: bool8
+    live: bool8
 ) -> i32 {
     let nodes: @[|tree|::Node] = |tree|::nodes(@document.tree);
     // Both transports reject unsupported layout before authorizing a sheet.
@@ -55,12 +55,14 @@ machine collect_links(
         |tree|::bytes(@document.tree),
         |traversal|::document(nodes),
         links,
-        allow_metadata,
+        live,
+        base,
+        grant,
         nodes.length
     );
     let code: i32 = match {
         !valid || links.count > 8 -> 65,
-        !authorize(links, base, grant, 0) -> 77,
+        links.refused -> 77,
         _ -> 0
     };
     code
@@ -98,34 +100,7 @@ public machine render(
 public data Resources {
     rows: [Resource; 8];
     count: u64;
-}
-
-// Resolve and authorize every address before any stylesheet request.
-machine authorize(
-    links: @mutable Resources,
-    base: @|url|::Target,
-    grant: @[u8],
-    i: u64
-) -> bool8
-    terminates by 8u64 -| i
-{
-    mutable address: [u8; 4363];
-    let size: u64 = match i < 8 && i < links.count {
-        true -> resolve(@links.rows[i], base, grant, @mutable address),
-        false -> 0
-    };
-    match i < 8 && i < links.count {
-        true -> {
-            links.rows[i].href = address;
-            links.rows[i].length = size;
-        },
-        false -> {}
-    };
-    transition {
-        i == links.count -> true,
-        i >= 8 || size == 0 || size > 4363 -> false,
-        _ -> authorize(links, base, grant, i + 1)
-    }
+    refused: bool8;
 }
 
 public data Resource {
@@ -145,16 +120,19 @@ machine resolve(
         link.node == 0 || link.length == 0 || link.length > 4096 -> 0,
         _ -> {
             let target: |url|::Target = |url|::redirect(base, @link.href[..link.length]);
-            let n: u64 = target.origin_length;
-            let m: u64 = target.path_length;
-            match target.status == |url|::OK && target.tls && n <= 267 && m <= 4096 && |slice|::bytes_equal(@target.origin[..n], grant) && |slice|::copy_bytes_range(
-                    grant,
+            let origin_length: u64 = target.origin_length;
+            let path_length: u64 = target.path_length;
+            match target.status == |url|::OK && target.tls && origin_length <= 267 && path_length <= 4096 && |slice|::bytes_equal(
+                    @target.origin[..origin_length],
+                    grant
+                ) && |slice|::copy_bytes_range(grant, @mutable address[..], 0, 0, origin_length) && |slice|::copy_bytes_range(
+                    @target.path[..],
                     @mutable address[..],
                     0,
-                    0,
-                    n
-                ) && |slice|::copy_bytes_range(@target.path[..], @mutable address[..], 0, n, m) {
-                true -> n + m,
+                    origin_length,
+                    path_length
+                ) {
+                true -> origin_length + path_length,
                 false -> 0
             }
         }
@@ -167,7 +145,9 @@ machine visit(
     bytes: @[u8],
     position: |traversal|::Position,
     links: @mutable Resources,
-    allow_metadata: bool8,
+    live: bool8,
+    base: @|url|::Target,
+    grant: @[u8],
     remaining: u64
 ) -> bool8
     terminates by remaining
@@ -190,20 +170,13 @@ machine visit(
                             match {
                                 name == "base" -> false,
                                 name != "link" -> true,
-                                allow_metadata && |relations|::ignored(attrs) -> true,
-                                links.count >= 8 -> false,
-                                _ -> {
-                                    let resource_index: u64 = links.count;
-                                    let selected: bool8 = select_link(@mutable links.rows[resource_index], position.index, attrs);
-                                    links.count = resource_index + 1;
-                                    selected
-                                }
+                                _ -> inspect_link(links, position.index, attrs, live, base, grant)
                             }
                         }
                     }
             };
             match accepted {
-                true -> visit(nodes, bytes, |traversal|::next(nodes, position, 0), links, allow_metadata, remaining - 1),
+                true -> visit(nodes, bytes, |traversal|::next(nodes, position, 0), links, live, base, grant, remaining - 1),
                 false -> false
             }
         }
@@ -211,12 +184,87 @@ machine visit(
     ok
 }
 
-// The strict profile has no alternate styles, media queries, preload,
-// cross-origin mode or nested imports. Accept rel, href and optional integrity in any order.
+// Resolve active and inactive sheets against the same origin grant.
+// Only active sheets may add a job. The caller waits for the full traversal.
+machine inspect_link(
+    links: @mutable Resources,
+    node_id: u64,
+    attrs: @[u8],
+    live: bool8,
+    base: @|url|::Target,
+    grant: @[u8]
+) -> bool8 {
+    let kind: |relations|::Kind = |relations|::classify(attrs);
+    let active: bool8 = kind in |relations|::Kind::Active;
+    let sheet_index: u64 = links.count;
+    let accepted: bool8 = match {
+        kind in |relations|::Kind::Metadata -> live,
+        kind in |relations|::Kind::Unsupported || (active && sheet_index >= 8) -> false,
+        _ -> {
+            mutable link: Resource;
+            mutable address: [u8; 4363];
+            let parsed: bool8 = select_link(@mutable link, node_id, attrs, live);
+            let size: u64 = match parsed {
+                true -> resolve(@link, base, grant, @mutable address),
+                false -> 0
+            };
+            match {
+                !parsed -> false,
+                size == 0 || size > 4363 -> {
+                    // Preserve the fixture count check independently of
+                    // whether this URL passed origin authorization.
+                    match active && sheet_index < 8 {
+                        true -> {
+                            links.count = sheet_index + 1;
+                        },
+                        false -> {}
+                    };
+                    links.refused = true;
+                    true
+                },
+                active && sheet_index < 8 -> {
+                    link.href = address;
+                    link.length = size;
+                    links.rows[sheet_index] = move link;
+                    links.count = sheet_index + 1;
+                    true
+                },
+                _ -> live
+            }
+        }
+    };
+    accepted
+}
+
+// DOM keys and values are NUL-terminated. The tokenizer retains the
+// first value. Live discovery refuses duplicate link keys before this pass.
+machine permitted_fields(
+    attrs: @[u8],
+    offset: u64,
+    live: bool8
+) -> bool8
+    requires offset <= attrs.length
+    terminates by attrs.length - offset
+{
+    let key_end: u64 = |fields|::separator(attrs, offset);
+    let key: @[u8] = @attrs[offset..key_end];
+    let value_end: u64 = match key_end < attrs.length {
+        true -> |fields|::separator(attrs, key_end + 1),
+        false -> attrs.length
+    };
+    let supported: bool8 = key == "rel" || key == "href" || key == "integrity" || (live && (key == "media" || key == "type" || key == "disabled"));
+    transition {
+        offset == attrs.length -> true,
+        !supported || value_end < offset || value_end >= attrs.length -> false,
+        _ -> permitted_fields(attrs, value_end + 1, live)
+    }
+}
+
 machine select_link(
     link: @mutable Resource,
     node_id: u64,
-    attrs: @[u8]
+    attrs: @[u8],
+    live: bool8
 ) -> bool8 {
     let relation_start: u64 = |fields|::value(attrs, "rel", 0);
     let relation_end: u64 = |fields|::separator(attrs, relation_start);
@@ -226,16 +274,14 @@ machine select_link(
     let integrity_start: u64 = |fields|::value(attrs, "integrity", 0);
     let integrity_end: u64 = |fields|::separator(attrs, integrity_start);
     let integrity_length: u64 = integrity_end - integrity_start;
-    // The DOM encodes key and value as two NUL-terminated fields.
-    // rel=stylesheet and href use 21 fixed bytes, integrity adds 11.
     let allowed: bool8 = match {
-        href_length == 0 || href_length > 4096 -> false,
-        integrity_start == attrs.length -> attrs.length == href_length + 21,
-        integrity_end < attrs.length && integrity_length <= 1024 && attrs.length == href_length + 32 + integrity_length ->
-            |sri|::prepare(@attrs[integrity_start..integrity_end], @mutable link.metadata),
+        href_length == 0 || href_length > 4096 || !permitted_fields(attrs, 0, live) -> false,
+        integrity_start == attrs.length -> true,
+        integrity_end < attrs.length && integrity_length <= 1024 -> |sri|::prepare(@attrs[integrity_start..integrity_end], @mutable link.metadata),
         _ -> false
     };
-    let valid: bool8 = allowed && link.node == 0 && relation_end < attrs.length && href_end < attrs.length && @attrs[relation_start..relation_end] == "stylesheet"
+    // The pinned fixture contract still requires the exact spelling.
+    let valid: bool8 = allowed && link.node == 0 && relation_end < attrs.length && href_end < attrs.length && (live || @attrs[relation_start..relation_end] == "stylesheet")
         && |slice|::copy_bytes_range(attrs, @mutable link.href[..], href_start, 0, href_length);
     link.node = node_id;
     link.length = href_length;

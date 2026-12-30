@@ -287,16 +287,17 @@ class Quic(unittest.TestCase):
                 stop(peer)
             self.verify_cache_switches(base / "paired.log", first, second)
             paths = ["/docs/page", "/home", "/depart", "/middle", "/docs/page", "/docs/sheet.css",
-                     "/blocked", "/cross", "/broken", "/home", "/home", "/docs/page", "/docs/sheet.css",
+                     "/blocked", "/cross", "/inactive", "/conflict", "/broken", "/home", "/home",
+                     "/docs/page", "/docs/sheet.css",
                      "/return", "/home"]
             records = [line.split() for line in (base / "seen.log").read_text().splitlines()]
             self.assertEqual([record[6] for record in records], paths)
             for request_index, record in enumerate(records):
-                address, name, port = ("127.0.0.1", "fixture.test", first) if request_index in (1, 2, 6, 10, 14) else (
+                address, name, port = ("127.0.0.1", "fixture.test", first) if request_index in (1, 2, 6, 12, 16) else (
                     "127.0.0.2", "other.test", second)
                 self.assertEqual(record[2:6], [address, "h3", name, f"{name}:{port}"])
                 self.assertEqual(record[8:], ["-"] * 4)
-            children = (5, 9, 12)
+            children = (5, 11, 14)
             for request_index in children:
                 self.assertEqual(records[request_index][1], records[request_index - 1][1])
             if debug:

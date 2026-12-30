@@ -693,8 +693,11 @@ matching [Alt-Svc offer](../../docs/origin.md#live-http3) on the
 original peer. A 421 retires that route and fails the current load.
 
 Pass `stylesheets: true` to `withOrigin` for [linked CSS](../../docs/origin.md#linked-stylesheets).
-In that mode, `(await page.navigation()).stylesheets` reports the count
-and a failed stylesheet load rejects the whole navigation. Canonical
+In that mode, `(await page.navigation()).stylesheets` counts active
+sheets and a failed stylesheet load rejects the whole navigation. The
+screen view accepts `type=text/css`, `media=screen` and `media=all`.
+A disabled or print-only sheet needs a valid destination and uses no
+request. Duplicate link attributes fail before any CSS request. Canonical
 and icon links are ignored and their URLs are never requested. Omit the option
 to open HTML alone.
 

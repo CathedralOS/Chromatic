@@ -34,6 +34,19 @@ SITES = {
     "/layout": LAYOUT.replace(LINK, b'<link rel=canonical href="https://other.invalid/copy">' +
                               b'<link href="/unused" rel=" ICON " sizes="32x32">' * 8 + LINK +
                               b'<link rel="shortcut icon" href="/favicon.ico">'),
+    "/screen": LAYOUT.replace(
+        LINK, b'<link rel=" StyleSheet " media=" Screen " type=" TEXT/CSS " href="/assets/first">'
+        b'<link href="/unused" rel=stylesheet disabled><link rel="stylesheet" disabled="DISABLED" href="/disabled">'
+        b'<link rel=stylesheet media=" print " href="/print.css">'
+    ).replace(SECOND, SECOND.replace(b'rel=stylesheet', b'rel=STYLESHEET type=text/css media=all')),
+    "/conflict": LAYOUT.replace(SECOND, b'<link rel=stylesheet media=screen MEDIA=print href="/never">'),
+    "/retype": LAYOUT.replace(SECOND, b'<link rel=stylesheet type=text/css TYPE=text/plain href="/never">'),
+    "/twice": LAYOUT.replace(SECOND, b'<link rel=stylesheet href="/never" HREF="/other">'),
+    "/unsupported": LAYOUT.replace(SECOND, b'<link rel=stylesheet type=text/plain href="/never">'),
+    "/combination": LAYOUT.replace(SECOND, b'<link rel="stylesheet preload" href="/never">'),
+    "/query-list": LAYOUT.replace(SECOND, b'<link rel=stylesheet media="screen, print" href="/never">'),
+    "/inactive-url": LAYOUT.replace(SECOND, b'<link rel=stylesheet disabled href="data:text/css,div{}">'),
+    "/print-peer": LAYOUT.replace(SECOND, b'<link rel=stylesheet media=print href="https://other.invalid/x">'),
     "/mixed": LAYOUT.replace(SECOND, b'<link rel="icon stylesheet" href="/never">'),
     "/preload": LAYOUT.replace(SECOND, b'<link rel=preload as=style href="/never">'),
     "/legacy": LAYOUT, "/repeat": LAYOUT, "/duplicate": LAYOUT,
@@ -725,8 +738,9 @@ class Origin(unittest.TestCase):
         self.assertEqual(paths[3:5], ["/cross", "/tampered"])
         self.assertCountEqual(paths, ["/layout", "/cross", "/tampered", "/css-type", "/css-limit",
                                       "/sheet-away", "/many", "/legacy", "/repeat", "/duplicate",
-                                      "/css-label", "/mixed", "/preload"] +
-                              ["/assets/first"] * 6 + ["/assets/last"] * 2 +
+                                      "/css-label", "/mixed", "/preload", "/conflict", "/retype", "/twice",
+                                      "/unsupported", "/combination", "/query-list", "/inactive-url", "/print-peer", "/screen"] +
+                              ["/assets/first"] * 7 + ["/assets/last"] * 3 +
                               ["/assets/plain", "/assets/large", "/assets/away", "/assets/legacy"])
         for path, _, cookie in self.seen:
             self.assertEqual(cookie, "sheet=yes" if path.startswith("/assets/") else None)

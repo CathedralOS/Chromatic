@@ -520,10 +520,34 @@ worker. The callback receives no socket or profile handle.
 
 Set `stylesheets: true` in the grant to load up to eight linked stylesheets
 per document. Supply standards-mode HTML without foreign elements or a
-base tag. Each stylesheet link must have only `rel="stylesheet"`, `href`
-and optional `integrity` attributes. The origin process resolves every
-stylesheet against the final document URL and checks the entire list
-before starting any CSS requests. A bad destination stops the batch.
+base tag. The origin process resolves every stylesheet against the final
+document URL and checks the entire list before starting any CSS requests.
+A bad destination stops the batch, even on an inactive link.
+
+Use one `rel=stylesheet`, a nonempty `href` and optional `integrity`.
+The static screen renderer also accepts these presentation hints.
+
+| Attribute | Live behavior |
+| --- | --- |
+| `type` | Absent, empty or `text/css`. The response still needs the correct Content-Type. |
+| `media` | Absent, empty, `all` or `screen` selects the sheet. `print` skips it. |
+| `disabled` | Bare, empty or `disabled` skips the sheet. Other values fail. |
+
+Compare relation, media and type keywords without ASCII case or surrounding
+ASCII whitespace. Skipped links use no request or stylesheet slot. This
+screen-only projection omits speculative loads, including print styles
+that other browsers may fetch. Media lists, conditions, unknown keys,
+mixed preload and stylesheet relations and duplicate link attributes
+fail the group. The HTML parser keeps its normal first value for repeated
+keys and reports the conflict separately to the live loader.
+
+```html
+<link rel="StyleSheet" type="text/css" media="screen" href="base.css">
+<link rel="stylesheet" media="print" href="print.css">
+<link rel="stylesheet" disabled href="spare.css">
+```
+
+All three URLs must pass the same HTTPS grant. Only `base.css` loads.
 
 The live worker and offline renderer [ignore](../source/subsystems/html/navigation/relations.omg)
 the metadata relations `canonical`, `icon`, `shortcut icon`, `author`,
@@ -532,7 +556,8 @@ whitespace and letter case. A metadata link never contributes an
 address, transfer or stylesheet slot. Mixed relations, preloads and
 connection hints fail before the first sheet request. The separate
 [digest-pinned fixtures](hosted.md#linked-stylesheet-fixture) still
-require every link to select a stylesheet.
+require every link to select a stylesheet with the original exact
+relation, href and optional integrity fields.
 
 By default one concurrent group uses the same peer, trust, origin
 and credentials policy as the document. Each sheet must return 200, UTF-8 and a
