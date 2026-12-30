@@ -36,6 +36,7 @@ def checks():
         ("accessibility", "semantics_tests", "build/accessibility/semantics"),
         ("control-row", "control_row_tests", "build/control-row/control_row"),
         ("ahem-css", "ahem_css_tests", "build/ahem-css/ahem_css_tests"),
+        ("scan", "scan_tests", "build/scan/scan_tests"),
         ("outline-unit", "outline_tests", "build/outline-unit/outline_tests"),
         ("glyphs", "glyph_tests", "build/glyphs/glyph_tests"),
         ("lines", "lines_tests", "build/lines/lines_tests"),
@@ -70,6 +71,8 @@ def checks():
     yield "icu", "python3 tests/international.py -v"
     yield "icu", "python3 tests/urls.py --backend icu --check-baseline"
     yield "icu", "python3 tests/idna.py --backend icu --check-baseline"
+    yield "coverage", "omega build --build-dir build/coverage coverage.omg </dev/null"
+    yield "coverage", "python3 tests/coverage.py"
     yield "outlines", "omega build --build-dir build/outlines outlines.omg </dev/null"
     yield "outlines", "python3 tests/outlines.py"
     yield "shaping", "omega build --build-dir build/shaping shaping.omg </dev/null"
@@ -148,7 +151,7 @@ def check_hosted_dependencies(upstream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("native", "icu", "reference", "all", "hosted", "shaping", "shaping-reference", "outlines"))
+    parser.add_argument("suite", choices=("native", "icu", "reference", "all", "hosted", "shaping", "shaping-reference", "outlines", "coverage"))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
     args = parser.parse_args()
     data = json.loads(INVENTORY.read_bytes())
@@ -190,10 +193,13 @@ def main():
     if "shaping" in selected:
         report["shaping_inputs"] = data["upstream"]["latin_shaping"]["sha256"]
 
-    if "outlines" in selected:
+    if selected & {"outlines", "coverage"}:
         pins = data["upstream"]["latin_shaping"]["sha256"]
         report["outline_inputs"] = {name: pins[name] for name in ("DejaVuSans.ttf", "libcrypto.so.3")}
         report["fonttools"] = data["upstream"]["fonttools"]["version"]
+
+    if "coverage" in selected:
+        report["numpy"] = data["upstream"]["numpy"]["version"]
 
     def save():
         report["commands"] = {status: sum(s["status"] == status for s in steps)
@@ -223,6 +229,8 @@ def main():
             report["shaping_sha256"] = digest(ROOT / "build/shaping/shape")
         if step["group"] == "outlines" and step["argv"][:2] == ["omega", "build"] and code == 0:
             report["outlines_sha256"] = digest(ROOT / "build/outlines/outline_probe")
+        if step["group"] == "coverage" and step["argv"][:2] == ["omega", "build"] and code == 0:
+            report["coverage_sha256"] = digest(ROOT / "build/coverage/coverage_probe")
         save()
         if code:
             print(f"Failed, see {log}", file=sys.stderr)
