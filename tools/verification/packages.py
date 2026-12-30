@@ -66,6 +66,7 @@ def check_node_entries(root, catalog):
 # Keep the directory for each local provider next to its import name.
 PROVIDERS = {
     "{chromatic_engine}": "source",
+    "{chromatic_js_unicode}": "targets/javascript",
     "{chromatic_fixture}": "targets/fixture",
     "{chromatic_navigation}": "targets/navigation",
 }

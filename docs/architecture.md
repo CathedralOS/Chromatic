@@ -14,6 +14,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [targets/encoding](../targets/encoding) | Label resolution, decoder selection and byte order mark policy. Strings receives no process services. |
 | [targets/fixture](../targets/fixture) | Shared fixture policy, integrity checks and stylesheet discovery. No network services. |
 | [targets/hosted](../targets/hosted) | HTTPS over TCP through Network, including HTTP/2 stylesheet requests. |
+| [targets/javascript](../targets/javascript) | Optional Unicode identifier package. Strings supplies UTF-8 decoding and identifier properties with no process services. |
 | [targets/navigation](../targets/navigation) | Shared request framing, redirect policy, same-origin styles and admission to the renderer. No network services. |
 | [targets/origin](../targets/origin) | [Live HTTPS pages](origin.md) over TCP scoped to one origin, a numeric peer and a trust bundle. |
 | [targets/origin_quic](../targets/origin_quic) | [Live HTTP/3](origin.md#live-http3) with explicit local and peer addresses and a separate UDP provider. |
@@ -43,7 +44,7 @@ tests or optional packages.
 The runner also resolves local imports from application code, build plans,
 Omega tests and optional targets. It checks references to
 `{chromatic_engine}`, `{chromatic_fixture}` and `{chromatic_navigation}`
-against their own package roots. Missing external checkouts do not block
+against their own package roots. The same check covers `{chromatic_js_unicode}`. Missing external checkouts do not block
 these checks. Omega still resolves symbols, visibility and capability
 grants when building each profile.
 
@@ -136,7 +137,14 @@ that prefix as a completed name. Only `Ready` gives a usable token.
 start of an illegal escape or malformed encoding. Keep the escape flag
 for later keyword and binding checks.
 
-The `lexical` profile runs these checks in one process.
+The optional [Strings adapter](../targets/javascript/identifiers.omg)
+connects both providers. Import
+`{chromatic_js_unicode}/identifiers.omg` and call `scan(input, start)`
+to recognize raw UTF-8 and escaped names with Unicode 18 properties.
+It preserves source bytes and performs no normalization. See the
+[registered comparison](verification.md#unicode-identifier-names).
+
+The standalone `lexical` profile runs without the adapter.
 
 ```sh
 omega build --build-dir build/tests/lexical --profile lexical tests/omega/build.omg </dev/null

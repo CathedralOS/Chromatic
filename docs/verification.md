@@ -237,6 +237,17 @@ inputs and reject 1,018. The inventory pins both input and native result
 digests. This compares syntax only and gives no evidence of conversion,
 rounding, BigInt arithmetic or Test262 execution.
 
+## Unicode identifier names
+
+Use the [pinned Strings checkout](encoding.md) alongside Chromatic.
+Run `python3 tools/verify.py unicode-identifiers` to compare all three
+[registered checks](../targets/javascript/tests/names.omg) in native
+Omega and Psi. The optional package tests 11 raw inputs, nine escaped
+names and four malformed UTF-8 sequences. These checks cover token
+spans and error positions, including U+3FC3F at the end of the Unicode
+18 Small Seal range. They do not decide keyword legality or evaluate
+a script.
+
 ## Independent Firefox comparison
 
 The optional `gecko-reference` profile compares native document queries
