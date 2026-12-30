@@ -253,6 +253,36 @@ Next implement IDNA, credentials,
 non-special schemes and file paths. Separate opaque origin identity
 from the string `null`. Parsing alone grants no network authority.
 
+### Internationalized domain names
+
+The [IDNA runner](../tests/idna.py) compares URL construction using
+three additional pinned WPT resources. It checks host, hostname, pathname
+and href on success, and requires a syntax failure for a null expectation.
+It does not test setters or DOM elements. Of 2,783 objects, 2,782 are
+runnable. As in the upstream test, skip the empty host in `IdnaTestV2.json`
+object 40. In objects 348 and 349, Web IDL USVString conversion replaces
+isolated surrogates with U+FFFD before UTF-8 framing. The inventory keeps
+per-file totals, skipped and failing indices, and result digests.
+
+| Backend | Passed | Failed | Unrun |
+| --- | ---: | ---: | ---: |
+| Native | 1,021 | 0 | 1,761 |
+| Psi | 1,021 | 0 | 1,761 |
+| Node 24.22.3 | 2,775 | 7 | 0 |
+| Pinned Chromium | 2,728 | 54 | 0 |
+
+Chromium rejects `toascii.json` cases 41, 42, 44 and 45, including the
+combining slash example above. Node and WPT agree on the mapped labels.
+In case 56 Chromium accepts a non-breaking space mapped to ASCII space,
+where Node and WPT reject the domain. Node's seven divergences occur in
+`IdnaTestV2.json` cases 1482–1484, 2496, 2497, 2499 and 2500. Check
+Unicode versions and mapping data before attributing the differences.
+
+The generated WPT set excludes bidi, STD3 and IPv4-like tests. Add
+versioned Unicode conformance data independently when evaluating a
+UTS #46 provider. Track coverage of the provider separately from the
+pure Omega path.
+
 ## Compiler follow-up
 
 [Omega #30230](https://github.com/CathedralOS/Omega/pull/30230) fixed whole

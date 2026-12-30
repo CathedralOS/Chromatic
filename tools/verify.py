@@ -49,6 +49,7 @@ def checks():
     yield "native", "python3 tests/url_runner.py -v"
     for backend in ("native", "psi"):
         yield "native", f"python3 tests/urls.py --backend {backend} --check-baseline"
+        yield "native", f"python3 tests/idna.py --backend {backend} --check-baseline"
     for directory, plan, test in (("colors", "color_tests", "colors.py"),
                                   ("png", "png_tests", "encoder.py -v")):
         yield "native", f"omega build --build-dir build/{directory} {plan}.omg </dev/null"
@@ -57,6 +58,8 @@ def checks():
         yield "native", f"python3 tests/{test}.py -v"
     yield "reference", "python3 tests/urls.py --backend node"
     yield "reference", "python3 tests/urls.py --backend chromium --check-baseline"
+    for backend in ("node", "chromium"):
+        yield "reference", f"python3 tests/idna.py --backend {backend} --check-baseline"
     yield "reference", "node --test tools/automation/*.test.mjs"
     yield "reference", "node --test tools/reference/*.test.mjs"
     yield "reference", "node --test tests/reference.mjs"
