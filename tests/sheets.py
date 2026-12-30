@@ -8,6 +8,14 @@ from corpus import ROOT
 
 
 class EmbeddedRules(unittest.TestCase):
+    def test_template_contents_are_inert(self):
+        source = (DOCTYPE + '<body><template><style>div{color:red;height:20px}</style>'
+                  '<template><style>body{color:blue}</style></template><div></div>'
+                  '</template><div style="height:3px">')
+        self.assertEqual(styles(source), [row(name) for name in
+                                          ("html", "head", "body", "template", "div")])
+        self.assertEqual(boxes(source), boxes(DOCTYPE + '<div style="height:3px">'))
+
     def test_cascade(self):
         source = DOCTYPE + """
             <style>

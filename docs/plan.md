@@ -104,9 +104,8 @@ The parser now selects [document mode](html.md#document-compatibility-mode)
 once for style and layout. The DOM resolves [foreign attributes](html.md#foreign-attributes)
 on demand for parsed elements. The next independent steps are
 
-1. Verify inert template contents across stylesheet collection, semantic
-   snapshots and user input. Keep template owners and cloning explicit
-   when introducing multiple documents.
+1. Keep template owners and cloning explicit when introducing multiple
+   documents. Check adoption across document boundaries.
 2. Add quirks-specific selector matching before extending the renderer to
    legacy documents.
 3. Preserve explicit namespace, prefix and local name on future DOM
@@ -281,18 +280,25 @@ and keep ordinary sessions free of the native shaping dependency.
 The [agent API](../tools/automation/README.md) exposes screenshots on
 both backends. Each native session now keeps a parsed document alive
 across captures. A process exit invalidates the page. The initial native
-form-control snapshot uses document-scoped handles and matches 14
-textbox and checkbox records in nine fixtures against the corresponding
+form-control snapshot uses document-scoped handles and matches 16
+textbox and checkbox records in ten fixtures against the corresponding
 subset of Chromium's AX tree. A disabled text input with readonly set
 reports disabled with the AX readonly field false.
 
 The [static link projection](../source/subsystems/accessibility/anchors.omg)
-reads decoded names and hrefs from the native DOM. Agent tests compare eight
-link records across five static documents with pinned Chromium. Walk the
+reads decoded names and hrefs from the native DOM. Agent tests compare ten
+link records across six static documents with pinned Chromium. Walk the
 AX child IDs in preorder because the protocol array visits siblings before
 their descendants. Both drivers keep link handles distinct from form input.
 Offline pages require absolute URLs. General name computation, mixed form
 and link snapshots, visibility and hit testing remain open.
+
+Static template contents contribute no rules, boxes, pixels or agent
+records. A template between inputs occupies no space in a control row.
+[Session tests](../tests/session.py) address the underlying IDs directly
+and require bounds, editing and activation requests to fail without
+changing focus or visible state. Unsupported host attributes still pass
+through the same validation as other elements.
 
 The [single-line control layout](../source/subsystems/layout/control_row.omg)
 matches 150 input rectangles in 30 documents on pinned Chromium. At scale
