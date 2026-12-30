@@ -6,7 +6,7 @@ use subsystems/html/forms/state.omg as forms;
 
 // Checkedness replays insertion. Value missing uses the final form owner,
 // including forms inserted later. Keep one representative per nonempty
-// name and owner. Unnamed controls each represent themselves.
+// name and owner. Both reference engines exempt unnamed radios from valueMissing.
 data Group [copy] {
     form: u64;
     start: u64;
@@ -14,28 +14,34 @@ data Group [copy] {
     first: u64;
 }
 
+data Membership [copy] {
+    case Independent;
+    case Joined(first: u64);
+    case Unsupported;
+}
+
 machine member(
     groups: @mutable [Group],
     bytes: @[u8],
     key: Group
-) -> u64
+) -> Membership
     requires key.start <= key.stop, key.stop <= bytes.length
     terminates by groups.length
     reaches none
 {
-    let first: u64 = match {
-        groups.length == 0 -> 0,
+    let first: Membership = match {
+        groups.length == 0 -> Membership::Unsupported,
         groups[0].first == 0 -> {
             groups[0] = key;
-            key.first
+            Membership::Joined { first: key.first }
         },
         _ -> {
             let group: Group = groups[0];
             let a: u64 = group.start;
             let b: u64 = group.stop;
             match {
-                a > b || b > bytes.length -> 0,
-                group.form == key.form && @bytes[a..b] == @bytes[key.start..key.stop] -> group.first,
+                a > b || b > bytes.length -> Membership::Unsupported,
+                group.form == key.form && @bytes[a..b] == @bytes[key.start..key.stop] -> Membership::Joined { first: group.first },
                 _ -> member(@mutable groups[1..], bytes, key)
             }
         }
@@ -51,24 +57,24 @@ machine register(
     id: u64,
     offset: u64,
     ancestor: u64
-) -> u64
+) -> Membership
     requires offset <= bytes.length
     reaches none
 {
     let document: @[u8] = |tree|::bytes(store);
-    let result: u64 = match |attributes|::lookup(bytes, "name", offset) {
-        |attributes|::Lookup::Absent -> id,
+    let result: Membership = match |attributes|::lookup(bytes, "name", offset) {
+        |attributes|::Lookup::Absent -> Membership::Independent,
         |attributes|::Lookup::Value { start, stop } ->
             match {
-                start > stop || stop > document.length -> 0,
-                start == stop -> id,
+                start > stop || stop > document.length -> Membership::Unsupported,
+                start == stop -> Membership::Independent,
                 _ ->
                     match |owner|::lookup(store, refs, bytes, offset, ancestor) {
-                        |owner|::Owner::Unsupported -> 0,
+                        |owner|::Owner::Unsupported -> Membership::Unsupported,
                         |owner|::Owner::Resolved { form, position as _ } -> member(groups, document, Group { form: form, start: start, stop: stop, first: id })
                     }
             },
-        _ -> 0
+        _ -> Membership::Unsupported
     };
     result
 }
@@ -98,16 +104,20 @@ machine collect(
             match {
                 name >= end || end > bytes.length -> |checked|::Result::Invalid,
                 _ -> {
-                    let first: u64 = register(store, refs, groups, @bytes[..end], id, name + 1, entries[id].form);
-                    match {
-                        first == 0 -> |checked|::Result::Unsupported,
-                        first >= entries.length -> |checked|::Result::Invalid,
-                        _ -> {
-                            entries[id].radio_first = first;
-                            entries[first].radio_required = entries[first].radio_required || |forms|::present(@bytes[name + 1..end], "required");
-                            entries[first].radio_checked = entries[first].radio_checked || entries[id].checked;
-                            collect(store, entries, refs, groups, id + 1)
-                        }
+                    let group: Membership = register(store, refs, groups, @bytes[..end], id, name + 1, entries[id].form);
+                    match group {
+                        Membership::Unsupported -> |checked|::Result::Unsupported,
+                        Membership::Independent -> collect(store, entries, refs, groups, id + 1),
+                        Membership::Joined { first } ->
+                            match {
+                                first == 0 || first >= entries.length -> |checked|::Result::Invalid,
+                                _ -> {
+                                    entries[id].radio_first = first;
+                                    entries[first].radio_required = entries[first].radio_required || |forms|::present(@bytes[name + 1..end], "required");
+                                    entries[first].radio_checked = entries[first].radio_checked || entries[id].checked;
+                                    collect(store, entries, refs, groups, id + 1)
+                                }
+                            }
                     }
                 }
             }
