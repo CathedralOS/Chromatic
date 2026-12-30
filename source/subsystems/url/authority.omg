@@ -8,6 +8,7 @@ use {omega}/language/core/collections/byte_observation.omg as bytes;
 // must never be treated as successfully parsed or as syntax failures.
 public data Status [copy] {
     case Unsupported;
+    case NeedsIdna;
     case Invalid;
     case Capacity;
     case Ready;
@@ -17,6 +18,7 @@ public data Status [copy] {
 // IPv6 can grow during canonicalization, even with no port or suffix.
 public data Host [copy] {
     case Domain;
+    case Mapped;
     case Opaque;
     case IPv4(value: u32);
     case IPv6(bytes: [u8; 41], length: u64);
@@ -24,7 +26,8 @@ public data Host [copy] {
 
 // Half-open spans in the caller's scratch storage. For valid UTF-8 with
 // sufficient scratch, protocol and end are set even for unknown schemes.
-// Only Ready has usable authority component offsets.
+// NeedsIdna preserves a decoded UTF-8 [host..host_end] and the
+// independent raw component boundaries. It is never a usable address.
 // Port is [port..path], omitting any leading zeros and default port.
 // The path, query and fragment still need component-specific parsing.
 public data Authority [copy] {
@@ -383,7 +386,7 @@ machine domain(
     let status: Status = match {
         |bytes|::ascii_only(input) -> ascii_domain(input, 0),
         !|bytes|::valid_utf8(input) || replacement(input, 0) -> Status::Invalid,
-        _ -> Status::Unsupported
+        _ -> Status::NeedsIdna
     };
     status
 }
@@ -443,6 +446,31 @@ machine opaque_host(
     status
 }
 
+// Both paths run the same forbidden-code-point checks and IPv4
+// classification. Never percent-decode a provider result.
+machine classify(
+    input: @mutable [u8],
+    record: @mutable Authority
+) -> Status
+    reaches none
+{
+    let checked: Status = domain(input);
+    let status: Status = match checked in Status::Ready {
+        false -> checked,
+        true -> {
+            match |ipv4|::parse(input) {
+                |ipv4|::Result::Invalid -> Status::Invalid,
+                |ipv4|::Result::Domain -> Status::Ready,
+                |ipv4|::Result::Address { value } -> {
+                    record.address = Host::IPv4 { value: value };
+                    Status::Ready
+                }
+            }
+        }
+    };
+    status
+}
+
 machine parse_host(
     input: @mutable [u8],
     record: @mutable Authority,
@@ -478,20 +506,7 @@ machine parse_host(
             let size: u64 = decode(@mutable input[host..colon], 0, 0);
             let end: u64 = host + size;
             record.host_end = end;
-            let checked: Status = domain(@mutable input[host..end]);
-            match checked in Status::Ready {
-                false -> checked,
-                true -> {
-                    match |ipv4|::parse(@input[host..end]) {
-                        |ipv4|::Result::Invalid -> Status::Invalid,
-                        |ipv4|::Result::Domain -> Status::Ready,
-                        |ipv4|::Result::Address { value } -> {
-                            record.address = Host::IPv4 { value: value };
-                            Status::Ready
-                        }
-                    }
-                }
-            }
+            classify(@mutable input[host..end], record)
         }
     };
     status
@@ -570,6 +585,7 @@ machine authority(
         false -> scheme_end(input, 0)
     };
     let status: Status = match {
+        input.length == 0 -> Status::Invalid,
         start == 0 || start > input.length -> Status::Unsupported,
         protocol in Scheme::File -> file_authority(input, record, start),
         !special && (input.length - start < 2 || input[start] != 47 || input[start + 1] != 47) -> Status::Unsupported,
@@ -594,15 +610,15 @@ machine authority(
                 false -> parse_host(@mutable input[..path], record, host, colon)
             };
             match {
-                !(valid in Status::Ready) || colon >= path || path - colon == 1 -> valid,
+                (!(valid in Status::Ready) && !(valid in Status::NeedsIdna)) || colon >= path || path - colon == 1 -> valid,
                 _ -> {
                     let port: u64 = number(@input[..path], colon + 1, 0);
                     match {
                         port > 65535 -> Status::Invalid,
-                        port == default_port(protocol) -> Status::Ready,
+                        port == default_port(protocol) -> valid,
                         _ -> {
                             record.port = zeros(@input[..path], colon + 1);
-                            Status::Ready
+                            valid
                         }
                     }
                 }
@@ -637,6 +653,35 @@ public machine parse(
             let size: u64 = preprocess(input, work);
             record.end = size;
             authority(@mutable work[..size], @mutable record)
+        }
+    };
+    record.status = status;
+    record
+}
+
+// Resume only after successful ToASCII on the entire decoded domain.
+// Leave the original spans intact even if the result is longer. The
+// serializer receives mapped separately and never re-parses it as a URL.
+public machine resume_domain(
+    pending: Authority,
+    mapped: @mutable [u8]
+) -> Authority
+    reaches none
+{
+    mutable record: Authority = pending;
+    let status: Status = match {
+        !(pending.status in Status::NeedsIdna) || (pending.protocol in Scheme::Other) || !|bytes|::ascii_only(mapped) -> Status::Unsupported,
+        _ -> {
+            let valid: Status = classify(mapped, @mutable record);
+            match {
+                !(valid in Status::Ready) -> valid,
+                (pending.protocol in Scheme::File) && @mapped[..] == "localhost" -> empty_file_host(@mutable record, pending.path),
+                record.address in Host::Domain -> {
+                    record.address = Host::Mapped;
+                    Status::Ready
+                },
+                _ -> valid
+            }
         }
     };
     record.status = status;
