@@ -19,6 +19,10 @@ PAGE = "https://status.fixture.test:"
 ASSET = "https://static.fixture.test:"
 PAGE_PEER = "127.0.0.1"
 ASSET_PEER = "127.0.0.2"
+REFRESH = ("conditional", "stale", "blocked", "revoked", "retagged", "corrupt", "default")
+TAG = '"sheet-1"'
+FIELDS = ("Origin", "Cookie", "Authorization", "If-None-Match",
+          "Access-Control-Request-Method", "Access-Control-Request-Headers")
 
 
 def documents(asset):
@@ -36,7 +40,7 @@ def documents(asset):
         "reverse": link + '<link rel=stylesheet href="/never.css">',
         "local": '<link rel=stylesheet href="/local.css">',
     }
-    for name in ["private", "replaced", "wild", "moved", "absent"]:
+    for name in ["private", "replaced", "wild", "moved", "absent", *REFRESH]:
         variants[name] = link.replace("status.css", name + ".css")
     return {"/local.css": CSS} | {"/" + key: ("<!doctype html>" + value + "<body><div></div>").encode()
                                   for key, value in variants.items()}
@@ -73,9 +77,10 @@ def raw_refusals(test, ca, origin, asset, quic):
     ]:
         fields = [address.encode(), peer.encode(), pin]
         startup = b"".join(len(field).to_bytes(4, "big") + field for field in fields)
-        command = [worker, origin, PAGE_PEER, ca, credentials, *route, "asset-styles", *extra]
-        attempt = subprocess.run(command, cwd=ROOT, input=startup, capture_output=True, timeout=5)
-        test.assertEqual((attempt.returncode, attempt.stdout), (64, b""))
+        for mode in "asset-styles", "refresh-asset":
+            command = [worker, origin, PAGE_PEER, ca, credentials, *route, mode, *extra]
+            attempt = subprocess.run(command, cwd=ROOT, input=startup, capture_output=True, timeout=5)
+            test.assertEqual((attempt.returncode, attempt.stdout), (64, b""))
 
 
 def visit(test, ca, origin, asset, quic):
@@ -89,10 +94,13 @@ def visit(test, ca, origin, asset, quic):
 
 def transcript(origin, asset):
     def page(path):
-        return (origin[8:], PAGE_PEER, "GET", "/" + path, "", "", "", "")
+        return (origin[8:], PAGE_PEER, "GET", "/" + path, "", "", "", "", "", "")
 
-    def sheet(name):
-        return (asset[8:], ASSET_PEER, "GET", "/" + name + ".css", origin, "", "", "")
+    def sheet(name, validator=""):
+        return (asset[8:], ASSET_PEER, "GET", "/" + name + ".css", origin, "", "", validator, "", "")
+
+    def preflight(name):
+        return (asset[8:], ASSET_PEER, "OPTIONS", "/" + name + ".css", origin, "", "", "", "GET", "if-none-match")
 
     expected = [page("status"), sheet("status"), page("status")]
     expected += [page(name) for name in ("wrong", "other", "query", "mode", "implicit", "missing",
@@ -101,7 +109,22 @@ def transcript(origin, asset):
     expected += [page("private"), sheet("private")] * 2
     for name in ("replaced", "wild", "moved", "absent"):
         expected += [page(name), sheet(name)]
-    return expected + [page("status")]
+    expected.append(page("status"))
+    for name in REFRESH:
+        expected += [page(name), sheet(name), page(name)]
+        if name == "default":
+            expected.append(sheet(name))
+            continue
+        if name == "conditional":
+            expected.append(page(name))  # reload after the fresh hit
+        expected.append(preflight(name))
+        if name != "blocked":
+            expected.append(sheet(name, TAG))
+        if name == "conditional":
+            expected.append(page(name))
+        elif name != "stale":
+            expected += [page(name), sheet(name)]
+    return expected
 
 
 def run_tcp(test, ca, key):
@@ -113,14 +136,47 @@ def run_tcp(test, ca, key):
         def log_message(self, *_):
             pass
 
-        def do_GET(self):
+        def record(self):
             observed.append((self.headers["host"], self.server.server_address[0], self.command, self.path,
-                             *(self.headers.get(name, "") for name in ("Origin", "Cookie", "Authorization", "If-None-Match"))))
+                             *(self.headers.get(name, "") for name in FIELDS)))
+
+        def do_OPTIONS(self):
+            self.record()
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", origin)
+            if self.path != "/blocked.css":
+                self.send_header("Access-Control-Allow-Headers", "If-None-Match")
+            self.end_headers()
+
+        def validate(self):
+            conditional = self.headers.get("If-None-Match") == TAG
+            full = not conditional or self.path == "/corrupt.css"
+            self.send_response(200 if full else 304)
+            self.send_header("ETag", '"changed"' if conditional and self.path == "/retagged.css" else TAG)
+            if not conditional or self.path != "/revoked.css":
+                self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Expose-Headers", "ETag")
+            self.send_header("Cache-Control", "max-age=300" if self.path == "/conditional.css" else "max-age=0")
+            self.send_header("Vary", "Origin, Accept-Encoding")
+            if full:
+                body = gzip.compress(b"replacement" if conditional else CSS)
+                self.send_header("Content-Type", "text/css")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if full:
+                self.wfile.write(body)
+
+        def do_GET(self):
+            self.record()
             if self.server is pages:
                 body = content.get(self.path, b"")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/css" if self.path == "/local.css" else "text/html")
                 self.send_header("Cache-Control", "no-store")
+            elif self.path[1:-4] in REFRESH:
+                self.validate()
+                return
             else:
                 body = gzip.compress(b"changed" if self.path == "/replaced.css" else CSS)
                 self.send_response(307 if self.path == "/moved.css" else 200)
@@ -167,7 +223,7 @@ def run_quic(test, root, ca):
     public.mkdir()
     for path, body in documents(asset).items():
         (public / path[1:]).write_bytes(body)
-    for name in ("status", "wild", "replaced", "absent", "private"):
+    for name in ("status", "wild", "replaced", "absent", "private", *REFRESH):
         (public / (name + ".css")).write_bytes(gzip.compress(CSS if name != "replaced" else b"changed"))
     config = (ROOT / "tests/stylesheet_asset.conf").read_text()
     (root / "peer.conf").write_text(config.replace("PAGE_PORT", page_port).replace("ASSET_PORT", asset_port))

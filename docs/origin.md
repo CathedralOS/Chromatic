@@ -244,7 +244,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/d6f4ce3e8b9704b0a5df5b191d6357acee852142/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/fce5f21aa251a194c516fcbc0c8640e967558120/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -716,8 +716,8 @@ still uses the original batch. No new fetch command is exposed.
 
 The worker requires an explicit sharing response naming the exact
 page origin, HTTP 200 and one `Content-Type: text/css` without
-parameters. It sends one anonymous GET without cookies, validators,
-OPTIONS or redirect handling. Encoded and decoded size are capped
+parameters. By default it sends one anonymous GET without cookies,
+validators, OPTIONS or redirect handling. Encoded and decoded size are capped
 separately at 65,536 bytes. Header and idle budgets are three seconds
 each with a five-second total. A digest failure leaves the current
 document visible.
@@ -726,13 +726,34 @@ One separate in-memory slot holds the body within the current session.
 Every hit rechecks authorization, metadata and integrity. The maximum
 age is 600 seconds and requires explicit max-age. Only Origin and
 Accept-Encoding can select variants. Unsupported caching policy,
-Set-Cookie and no-store prevent reuse. Reload or expiry issues a new
-full GET. Start a new session when rotating the trust bundle or pin.
+Set-Cookie and no-store prevent reuse. By default, reload or expiry
+issues a new full GET. Start a new session when rotating the trust bundle or pin.
 
-The direct worker option `asset-styles` consumes three length-prefixed
-fields before CHC2. Send URL, numeric address and 32 raw digest bytes
-in order. See the [two-origin peer](../tests/stylesheet_asset.py) and
-[consumer](../tests/stylesheet_asset.mjs).
+#### Conditional access to the same asset
+
+Use `stylesheetAsset: {url, peer, integrity, revalidate: true}` to grant
+OPTIONS and conditional GET for this one URL. Keep the flag absent or
+false for the ordinary GET-only grant. Only the trusted launcher can
+select this permission.
+
+The first GET and any fresh hit still check the digest. A strong,
+CORS-exposed ETag on a cacheable representation allows a conditional
+GET after expiry or on reload. The worker checks the stored digest
+again and sends a fresh OPTIONS request for If-None-Match before
+each conditional GET. Both requests share the five-second deadline.
+The worker drops a validator after ten minutes of staleness.
+
+A 304 must again allow the exact page origin and expose the identical
+strong tag. Inconsistent variant or media metadata fails. A replacement
+200 goes through the original media, sharing and digest checks.
+A failure clears the candidate and leaves the previous page visible.
+A denied preflight stops before GET. Only a later navigation can
+request a new body.
+
+Direct worker options `asset-styles` and `refresh-asset` consume three
+length-prefixed fields before CHC2. Send URL, numeric address and 32
+raw digest bytes in order. See the [two-origin peer](../tests/stylesheet_asset.py)
+and [consumer](../tests/stylesheet_asset.mjs).
 
 ## Local protocol and tests
 
@@ -929,7 +950,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/d6f4ce3e8b9704b0a5df5b191d6357acee852142/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/fce5f21aa251a194c516fcbc0c8640e967558120/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

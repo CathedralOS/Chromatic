@@ -60,3 +60,31 @@ for (const name of ['replaced', 'wild', 'moved', 'absent']) {
 }
 const {stylesheetAsset: omitted, ...ordinary} = setup;
 await withOrigin(ordinary, async browser => assert.rejects(browser.openURL(origin + '/status'), /refused/));
+
+// Only the explicit grant may preflight a validator. The page and
+// storage context survive a refusal, the candidate does not.
+for (const name of ['conditional', 'stale', 'blocked', 'revoked', 'retagged', 'corrupt', 'default']) {
+  const permission = {...stylesheetAsset, url: asset + '/' + name + '.css'};
+  if (name !== 'default') permission.revalidate = true;
+  await withOrigin({...setup, stylesheetAsset: permission}, async browser => {
+    const target = origin + '/' + name;
+    const page = await browser.openURL(target);
+    const before = await page.navigation();
+    const pixels = await page.screenshot();
+    assert.equal(before.stylesheets, 1);
+    if (name === 'conditional') {
+      assert.equal((await page.navigateURL(target)).stylesheets, 1);
+      await page.reload();
+      assert.equal((await page.navigateURL(target)).stylesheets, 1);
+    } else if (name === 'stale' || name === 'default') {
+      assert.equal((await page.navigateURL(target)).stylesheets, 1);
+    } else {
+      await assert.rejects(page.navigateURL(target), /refused/);
+      assert.deepEqual(await page.navigation(), before);
+      assert.deepEqual(await page.screenshot(), pixels);
+      assert.equal((await page.navigateURL(target)).stylesheets, 1);
+    }
+    assert.deepEqual(await page.screenshot(), pixels);
+    await page.close();
+  });
+}
