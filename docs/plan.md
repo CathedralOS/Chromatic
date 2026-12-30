@@ -765,8 +765,9 @@ recognizes token spans and defers value conversion. Share the
 [Unicode escape reader](../source/subsystems/javascript/escapes.omg)
 between identifiers and strings. The
 [identifier scanner](../source/subsystems/javascript/identifiers.omg)
-preserves escape presence. Connect the Strings Unicode provider,
-then handle keyword comparison and string literals. Keep malformed
+preserves escape presence. The optional
+[Strings adapter](../targets/javascript/identifiers.omg) supplies
+Unicode properties. Continue with keyword comparison and string literals. Keep malformed
 input distinct from unsupported grammar and preserve raw spellings for
 strict-mode and escaped-keyword checks.
 
