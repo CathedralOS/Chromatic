@@ -894,6 +894,12 @@ await withOrigin({
 });
 ```
 
+To use local layout and override sheets on the same page, set
+[`allowLocalSheets: true`](../../docs/origin.md#place-the-pinned-stylesheet-between-local-sheets)
+on `stylesheetAsset`. The complete list still allows only one external
+sheet. All eight possible links share a five-second budget. Source
+order determines the cascade.
+
 An alternative port cannot participate. The cache can reuse a decoded
 response with `Vary: Accept-Encoding` when the coding preference
 matches. Other selectors and wildcards bypass reuse.

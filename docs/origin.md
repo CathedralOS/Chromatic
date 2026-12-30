@@ -877,10 +877,10 @@ different hostname. The permission grants no top-level navigation.
   base64 of the expected digest of the **decoded** CSS.
 
 Use the absolute URL literally in the document with
-`crossorigin="anonymous"` and that exact integrity token. It must be
-the only active stylesheet if selected. A mixed batch, duplicate
-attribute, changed path or query, or mismatched metadata fails before
-any child request. A page containing only ordinary same-origin sheets
+`crossorigin="anonymous"` and that exact integrity token. By default it
+must be the only active stylesheet if selected. An unauthorized combination,
+duplicate attribute, changed path or query, or mismatched metadata fails
+before any child request. A page containing only ordinary same-origin sheets
 still uses the original batch. No new fetch command is exposed.
 
 The worker requires an explicit sharing response naming the exact
@@ -897,6 +897,40 @@ age is 600 seconds and requires explicit max-age. Only Origin and
 Accept-Encoding can select variants. Unsupported caching policy,
 Set-Cookie and no-store prevent reuse. By default, reload or expiry
 issues a new full GET. Start a new session when rotating the trust bundle or pin.
+
+#### Place the pinned stylesheet between local sheets
+
+Choose `stylesheetAsset.allowLocalSheets: true` to include the single
+approved anonymous sheet before, between or after local sheets. A status
+dashboard can use its own layout, a shared release theme and a local
+override in that order. The total remains eight active links. The grant
+does not authorize a second external sheet, another URL or any cookies.
+
+The worker resolves and checks the complete list before starting the
+first request. In order, it reads each contiguous local group through
+the page cache and the one external row through its separate CORS cache.
+A media, digest or transport error in one stage prevents contact with the
+next stage. All stages together have five seconds on a monotonic clock.
+Successful earlier reads can still populate their own caches. The renderer
+only receives the complete verified group. An unsuccessful navigation
+leaves the previous document visible.
+
+`allowLocalSheets` grants no conditional CORS request by itself.
+Combine it with `revalidate: true` to permit the checks below. The
+direct workers accept `mixed-asset` or `mixed-refresh` with the same
+three setup fields as the corresponding single-asset modes.
+
+The [wire fixture](../tests/stylesheet_asset.py) checks exact request
+order, Origin, OPTIONS and validator isolation for TCP and QUIC. The
+[renderer](../tests/stylesheet_asset.mjs) compares each cascade with its
+inline equivalent. Run `python3 tests/stylesheet_reference.py -v` for an
+independent Chromium comparison using two loopback hosts and an ephemeral
+pinned TLS certificate. Chromium 156 measured chart heights of 15, 41
+and 23 pixels with the shared sheet first, middle and last. With a wrong
+integrity token on the last sheet, Chromium rendered the new page using
+the 15-pixel local layout alone. Chromatic refused the page before any
+child request and kept its previous 23-pixel rendering. A digest failure
+on fetched bytes also leaves the previous document and pixels unchanged.
 
 #### Conditional access to the same asset
 

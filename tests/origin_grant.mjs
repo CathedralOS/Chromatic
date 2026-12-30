@@ -123,8 +123,18 @@ const conditional = {...styled, stylesheetAsset: {...stylesheetAsset, revalidate
 assert.deepEqual(grant(conditional, 'https', ['refresh-asset'], 'CHC2').setup, asset.setup);
 grant({...conditional, ...http3}, 'quic', [http3.http3Source, 'refresh-asset'], 'CHC2');
 grant({...styled, stylesheetAsset: {...stylesheetAsset, revalidate: false}}, 'https', ['asset-styles'], 'CHC2');
+const mixed = {...styled, stylesheetAsset: {...stylesheetAsset, allowLocalSheets: true}};
+const mixedRefresh = {...styled, stylesheetAsset: {...mixed.stylesheetAsset, revalidate: true}};
+for (const [selection, mode] of [[mixed, 'mixed-asset'], [mixedRefresh, 'mixed-refresh']]) {
+  assert.deepEqual(grant(selection, 'https', [mode], 'CHC2').setup, asset.setup);
+  assert.deepEqual(grant({...selection, ...http3}, 'quic', [http3.http3Source, mode], 'CHC2').setup, asset.setup);
+}
+grant({...styled, stylesheetAsset: {...stylesheetAsset, allowLocalSheets: false}}, 'https', ['asset-styles'], 'CHC2');
 
 for (const invalid of [
+  {...mixed, credentials: 'same-origin'}, {...mixed, ...sites}, {...mixed, ...dnssec}, {...mixed, ...proxy},
+  {...styled, stylesheetAsset: {...stylesheetAsset, allowLocalSheets: 1}},
+  {...styled, stylesheetAsset: {...stylesheetAsset, allowLocalSheets: undefined}},
   {...personal, ...dnssec}, {...personal, ...sites}, {...personal, ...proxy},
   {...personal, ...http3, ...doq}, {...personal, ...http3, http3AlternativePort: 8443},
   {...conditional, ...dnssec}, {...conditional, ...stream}, {...conditional, credentials: 'same-origin'},

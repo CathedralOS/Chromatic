@@ -1,0 +1,106 @@
+use {chromatic_navigation}/asset.omg;
+use {network_hosted_cors}/stylesheet.omg;
+use {network_hosted_cors}/stream.omg;
+use {network_hosted_cors}/browser.omg as sharing;
+use {network_navigation}/session.omg as nav;
+use {network_navigation}/browser.omg;
+use {network_navigation}/cache_pool.omg;
+use {network_hosted_http}/pinning.omg;
+use {chromatic_navigation}/exchange.omg;
+use worker.omg;
+
+// Only verified local runs can surround the single pinned CORS request.
+// Each stage spends the remaining part of the same five-second budget.
+machine load(
+    app: @mutable |browser|::Browser,
+    route: |pinning|::Destination,
+    entry: @mutable |stylesheet|::Entry,
+    grant: @|worker|::Grant,
+    request: @mutable |exchange|::Request,
+    plan: |asset|::Plan,
+    first: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let origin_length: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+    let end: u64 = |asset|::stage_end(plan, first);
+    let timeout_ms: u32 = |asset|::remaining(plan);
+    let status: u8 = match {
+        !grant.asset_enabled || grant.credentials != |browser|::OMIT || origin_length >= 268 || ca_length >= 4096 -> |nav|::REFUSED,
+        first >= end || end > plan.count || plan.count > 8 -> |nav|::REFUSED,
+        timeout_ms == 0 -> |nav|::TIMEOUT,
+        first == plan.external_index -> blocks? shared(app, entry, grant, request.reload, timeout_ms, @mutable request.batch.jobs[first]),
+        _ ->
+            blocks? |cache_pool|::resources(
+                app,
+                grant.credentials,
+                route,
+                1,
+                @grant.origin[..origin_length],
+                @grant.ca[..ca_length],
+                timeout_ms,
+                request.reload,
+                @mutable request.batch.jobs[first..end]
+            )
+    };
+    let valid: bool8 = status == |nav|::OK && |asset|::accepted(@request.batch, first, end);
+    let expired: bool8 = |asset|::remaining(plan) == 0;
+    transition {
+        status != |nav|::OK -> status,
+        !valid || end <= first || first >= 8 -> |nav|::REFUSED,
+        expired -> |nav|::TIMEOUT,
+        end >= plan.count -> |nav|::OK,
+        _ -> blocks? load(app, route, entry, grant, request, plan, end)
+    }
+}
+
+machine shared(
+    app: @mutable |browser|::Browser,
+    entry: @mutable |stylesheet|::Entry,
+    grant: @|worker|::Grant,
+    reload: bool8,
+    timeout_ms: u32,
+    job: @mutable |nav|::Resource
+) -> u8
+    blocks?
+    terminates?
+{
+    let origin_length: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+    let address_length: u64 = job.size;
+    let outcome: u8 = match {
+        address_length > 4363 || origin_length >= 268 || ca_length >= 4096 -> |nav|::REFUSED,
+        _ -> {
+            let target: |asset|::Destination = |asset|::split(@grant.asset);
+            let asset_grant: |stream|::Grant = |stream|::Grant {
+                partition: 1,
+                source: @grant.origin[..origin_length],
+                destination: target.origin,
+                path: target.path,
+                peer: grant.asset.peer,
+                trust_file: @grant.ca[..ca_length],
+                allow_options: grant.asset.revalidate
+            };
+            let asset_request: |stylesheet|::Request = |stylesheet|::Request {
+                address: @job.address[..address_length],
+                pin: target.pin,
+                reload: reload
+            };
+            let budget: |stream|::Limits = |stream|::Limits {
+                max_encoded: |asset|::MAX_ENCODED,
+                max_decoded: |asset|::MAX_DECODED,
+                header_ms: |asset|::HEADER_MS,
+                idle_ms: |asset|::IDLE_MS,
+                total_ms: timeout_ms
+            };
+            let result: |stylesheet|::Result = match grant.asset.revalidate {
+                true -> blocks? |stylesheet|::revalidate_from::<|asset|::verified>(app, @asset_grant, @asset_request, budget, entry, @mutable job.bytes[..]),
+                false -> blocks? |stylesheet|::get_from::<|asset|::verified>(app, @asset_grant, @asset_request, budget, entry, @mutable job.bytes[..])
+            };
+            |asset|::attach(job, result.outcome == |sharing|::OK, result.length)
+        }
+    };
+    outcome
+}
