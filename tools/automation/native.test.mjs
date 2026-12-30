@@ -313,3 +313,46 @@ test('malformed link data cannot change a live private destination', () => {
   links.clear();
   assert.throws(() => links.resolve(other.handle), /stale/);
 });
+
+test('network events expose loss, single-reader pressure and session closure', async () => {
+  const {networkJournal} = await import('./events.mjs');
+  const log = networkJournal();
+  const reader = log.subscribe();
+  assert.throws(log.subscribe, /already/);
+  for (let id = 1; id <= 200; id++) log.emit({kind: 'start', id});
+  const first = await reader.next();
+  assert.deepEqual(first.value, {kind: 'start', id: 73, missed: 72});
+  assert.ok(Object.isFrozen(first.value));
+  assert.equal((await reader.next()).value.missed, 0);
+  await reader.return();
+  const live = log.subscribe();
+  const read = live.next();
+  await assert.rejects(live.next(), /pending/);
+  log.emit({kind: 'response', id: 201});
+  assert.equal((await read).value.id, 201);
+  const last = live.next();
+  log.close();
+  assert.deepEqual(await last, {done: true});
+  assert.throws(log.subscribe, /ended/);
+});
+
+test('live history evicts old URLs, preserves position after rejection and clears on replacement', async () => {
+  const {openPage} = await import('./page.mjs');
+  const make = async html => {
+    if (html === 'bad') throw new Error('Document rejected');
+    return {close: async () => {}};
+  };
+  const load = async url => ({html: url, navigation: {requestURL: url}});
+  const page = await openPage(make, () => {}, '', load, {requestURL: '0'}, true);
+  for (let i = 1; i < 80; i++) await page.navigateURL(String(i));
+  const history = await page.history();
+  assert.equal(history.index, 63);
+  assert.equal(history.urls[0], '16');
+  assert.ok(Object.isFrozen(history.urls));
+  await assert.rejects(page.navigateURL('bad'), /rejected/);
+  assert.deepEqual(await page.history(), history);
+  await page.back();
+  await page.replaceContent('');
+  assert.deepEqual(await page.history(), {index: -1, urls: []});
+  await page.close();
+});

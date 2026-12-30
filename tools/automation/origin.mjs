@@ -7,6 +7,7 @@ import {isIP} from 'node:net';
 import {isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {withNative} from './native.mjs';
+import {networkJournal} from './events.mjs';
 import {reader} from './reader.mjs';
 
 const executable = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
@@ -17,7 +18,7 @@ function text(value, limit) {
     !value.includes('\0') && Buffer.byteLength(value) <= limit;
 }
 
-function decode(origin, bytes) {
+function decode(origin, bytes, id) {
   const version = bytes[0];
   const redirects = bytes[1];
   const n = bytes.readUInt32BE(2);
@@ -29,7 +30,7 @@ function decode(origin, bytes) {
   }
   const body = bytes.subarray(6 + n);
   const html = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(body);
-  const navigation = Object.freeze({requestURL, redirects, version, sha256: digest(body)});
+  const navigation = Object.freeze({id, requestURL, redirects, version, sha256: digest(body)});
   return {html, navigation};
 }
 
@@ -47,6 +48,8 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
   const child = spawn(executable, [origin, peer, caFile, credentials],
     {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const read = reader(child.stdout);
+  const journal = networkJournal();
+  let serial = 0;
   let active = true;
   let failed = false;
   const exited = new Promise(resolve => child.once('close', resolve));
@@ -74,8 +77,7 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
     }
   }
 
-  async function request(url) {
-    if (!text(url, 4363)) throw new TypeError('Invalid navigation URL');
+  async function request(url, id) {
     const bytes = Buffer.from(url);
     const result = await guarded(async () => {
       const header = Buffer.alloc(4);
@@ -91,14 +93,32 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
       return read(length);
     });
     if (!result) throw new Error('Origin navigation refused or failed');
-    return decode(origin, result);
+    return decode(origin, result, id);
+  }
+
+  async function observe(url) {
+    if (!active || failed) throw new Error('Origin session ended');
+    if (!text(url, 4363)) throw new TypeError('Invalid navigation URL');
+    const id = ++serial;
+    const start = performance.now();
+    journal.emit({kind: 'start', id});
+    try {
+      const result = await request(url, id);
+      const {version, redirects} = result.navigation;
+      journal.emit({kind: 'response', id, version, redirects, bytes: Buffer.byteLength(result.html),
+        durationMs: performance.now() - start});
+      return result;
+    } catch (error) {
+      journal.emit({kind: signal?.aborted ? 'abort' : 'failure', id, durationMs: performance.now() - start});
+      throw error;
+    }
   }
 
   // All pages share one cookie and HSTS profile. Preserve submission order
   // across page queues and keep a rejected request from poisoning the queue.
   let queue = Promise.resolve();
   function load(url) {
-    const pending = queue.then(() => request(url));
+    const pending = queue.then(() => observe(url));
     queue = pending.catch(() => {});
     return pending;
   }
@@ -107,7 +127,7 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
     await guarded(async () => {
       if (!(await read(4)).equals(Buffer.from('CHO1'))) throw new Error();
     });
-    return await withNative(run, undefined, undefined, {load, revision});
+    return await withNative(run, undefined, undefined, {load, revision, events: journal.subscribe});
   } finally {
     active = false;
     signal?.removeEventListener('abort', stop);
@@ -116,5 +136,6 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
     await exited;
     clearTimeout(timer);
     await queue;
+    journal.close();
   }
 }

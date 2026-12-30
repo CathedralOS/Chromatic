@@ -186,6 +186,7 @@ export async function withNative(run, fixtures, profile, origin) {
       open: html => openPage(create, assertActive, html),
       ...(origin && {
         transportRevision: origin.revision,
+        networkEvents: origin.events,
         openURL: async url => {
           assertActive();
           const {html, navigation} = await origin.load(url);
