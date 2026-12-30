@@ -460,15 +460,34 @@ The default native editor supports interior offsets in printable ASCII
 values. The Unicode input profile and Chromium check grapheme boundaries
 using their own Unicode data. For example, in `'a😀b'`, the emoji spans
 offsets 1 to 3. Offset 2 splits the surrogate pair and is rejected.
-A forward selection survives a change of focus. Home and End move to
+A selection survives a change of focus. Home and End move to
 the field endpoints. ArrowLeft and ArrowRight collapse to the selection
 endpoints. Typing replaces just the selected text.
+
+## Extend a selection with the keyboard
+
+Use `Shift+ArrowLeft`, `Shift+ArrowRight`, `Shift+Home` and `Shift+End`
+to move one end of a selection. The starting point stays fixed. For
+example, to replace the final two characters of `'abcdef'` with `'X'`
+in a writable input, use
+
+```js
+await page.press(field.handle, 'End');
+await page.press(field.handle, 'Shift+ArrowLeft');
+await page.press(field.handle, 'Shift+ArrowLeft');
+await page.insertText(field.handle, 'X'); // abcdX
+```
+
+The arrow keys follow the same [movement limits](#unicode-input)
+as ordinary presses. Native movement uses logical text order. Visual
+movement in bidirectional text can differ.
 
 ## Read selection offsets
 
 Call `await page.selection(handle)` on the same kind of writable field.
 The result contains `start` and `end` offsets in UTF-16 code units.
-The end is exclusive. Equal offsets identify a caret. Reading leaves
+The offsets are ordered even after backward movement. The end is exclusive.
+Equal offsets identify a caret. Reading leaves
 focus and selection intact, including when a different control has focus.
 Snapshots omit these offsets. Queue a fresh read after an edit.
 
@@ -588,6 +607,8 @@ node --test tests/automation/*.test.mjs
 - `press(handle, code)` checks visibility and focus before dispatching a key
   press and release. Text fields and textareas accept `ArrowLeft`, `ArrowRight`,
   `Home`, `End`, `Backspace`, `Delete` and `Space`. Checkboxes accept `Space`.
+  Hold Shift with a horizontal arrow, Home or End on a text field to
+  [extend a selection](#extend-a-selection-with-the-keyboard).
   Both also accept `Tab` and `Shift+Tab` for focus traversal.
   Other keys, modifier chords and raw protocol options are rejected.
 - `screenshot()` returns an 800 × 600 PNG Buffer. The caller owns any file output.
@@ -635,7 +656,9 @@ from the repository root. All multi-byte integers use big-endian byte order.
    status 65 without moving focus. As for other framed IDs, a truncated
    ID or one above 1,048,576 terminates the session. `H`, `E`,
    `L`, `R`, `A`, `D` and `K` select Home, End, ArrowLeft, ArrowRight,
-   Backspace, Delete and Space. `T` inserts at the caret and `t` replaces
+   Backspace, Delete and Space. ASCII `1`, `2`, `3` and `4` extend the
+   selection with Shift+ArrowLeft, Shift+ArrowRight, Shift+Home and
+   Shift+End respectively. `T` inserts at the caret and `t` replaces
    the entire field. Both take a four-byte length and exactly that
    many UTF-8 bytes. A zero-length replacement clears the value. A length above 4096 or a
    truncated request terminates the session.

@@ -1,0 +1,104 @@
+use subsystems/input/edit.omg;
+use subsystems/input/caret.omg;
+use subsystems/input/text_offset.omg as offsets;
+
+// Preserve anchor and caret separately for keyboard movement. Editing
+// and HTML selection offsets always use the earlier endpoint first.
+public data Range [copy] {
+    start: u64;
+    stop: u64;
+}
+
+public machine ordered(
+    anchor: u64,
+    cursor: u64
+) -> Range
+    reaches none
+{
+    transition anchor <= cursor {
+        true -> Range { start: anchor, stop: cursor },
+        false -> Range { start: cursor, stop: anchor }
+    }
+}
+
+// Extended movement leaves the anchor fixed, including when the
+// caret crosses it. Never pass a mutating key through this path.
+public machine extend<const Locate: |caret|::Locate>(
+    storage: @mutable [u8],
+    cursor: @mutable |edit|::State,
+    key: |edit|::Key
+) -> bool8
+    reaches none
+{
+    let accepted: bool8 = match {
+        (key in |edit|::Key::Home) || (key in |edit|::Key::End)
+            || (key in |edit|::Key::Left) || (key in |edit|::Key::Right) ->
+            |edit|::press_with::<Locate>(storage, cursor, key),
+        _ -> false
+    };
+    accepted
+}
+
+// Either plain horizontal arrow collapses a selection without taking
+// an extra step into the value.
+public machine selected_key<const Locate: |caret|::Locate>(
+    storage: @mutable [u8],
+    cursor: @mutable |edit|::State,
+    anchor: u64,
+    key: |edit|::Key
+) -> bool8
+    reaches none
+{
+    let span: Range = ordered(anchor, cursor.caret);
+    let accepted: bool8 = match key {
+        |edit|::Key::Left -> {
+            cursor.caret = span.start;
+            true
+        },
+        |edit|::Key::Right -> {
+            cursor.caret = span.stop;
+            true
+        },
+        |edit|::Key::Home -> {
+            cursor.caret = 0;
+            true
+        },
+        |edit|::Key::End -> {
+            cursor.caret = cursor.length;
+            true
+        },
+        |edit|::Key::Space -> |edit|::replace_range_with::<Locate>(storage, cursor, span.start, span.stop, " "),
+        |edit|::Key::Backspace -> |edit|::replace_range_with::<Locate>(storage, cursor, span.start, span.stop, ""),
+        |edit|::Key::Delete -> |edit|::replace_range_with::<Locate>(storage, cursor, span.start, span.stop, "")
+    };
+    accepted
+}
+
+public machine select_with<const Locate: |caret|::Locate>(
+    text: @[u8],
+    start: u64,
+    end: u64,
+    anchor: @mutable u64,
+    cursor: @mutable |edit|::State
+) -> bool8
+    requires text.length <= 4096
+    reaches none
+{
+    let accepted: bool8 = match |offsets|::convert(text, |offsets|::Unit::Utf16, start) {
+        |offsets|::Result::Invalid -> false,
+        |offsets|::Result::Ready { offset as a } ->
+            match |offsets|::convert(text, |offsets|::Unit::Utf16, end) {
+                |offsets|::Result::Invalid -> false,
+                |offsets|::Result::Ready { offset as b } -> match {
+                    a > b || b > text.length -> false,
+                    !|edit|::boundary::<Locate>(text, a) || !|edit|::boundary::<Locate>(text, b) -> false,
+                    _ -> {
+                        $anchor = a;
+                        cursor.caret = b;
+                        true
+                    }
+                }
+            }
+    };
+    accepted
+}

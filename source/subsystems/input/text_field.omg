@@ -5,6 +5,7 @@ use subsystems/input/text_offset.omg as offsets;
 use subsystems/dom/input_state.omg;
 use subsystems/dom/tree.omg;
 use subsystems/input/edit.omg;
+use subsystems/input/selection.omg as ranges;
 use subsystems/input/actionability.omg;
 
 // Four default 185px text fields fit in a 784px line. Keep a bounded
@@ -22,6 +23,7 @@ public data Operation [copy] {
     case Insert;
     case Replace;
     case Press(key: |edit|::Key);
+    case Extend(key: |edit|::Key);
 }
 
 // Occupied slots are a prefix. A miss returns the next available slot,
@@ -40,67 +42,6 @@ public machine slot(
         i == fields.length || fields[i].id == id || fields[i].id == 0 -> i,
         _ -> slot(fields, id, i + 1)
     }
-}
-
-// A forward selection runs from anchor to caret. Either horizontal
-// arrow collapses it without taking an extra step into the value.
-machine selected_key<const Locate: |caret|::Locate>(
-    storage: @mutable [u8],
-    cursor: @mutable |edit|::State,
-    anchor: u64,
-    key: |edit|::Key
-) -> bool8
-    reaches none
-{
-    let stop: u64 = cursor.caret;
-    let accepted: bool8 = match key {
-        |edit|::Key::Left -> {
-            cursor.caret = anchor;
-            true
-        },
-        |edit|::Key::Right -> true,
-        |edit|::Key::Home -> {
-            cursor.caret = 0;
-            true
-        },
-        |edit|::Key::End -> {
-            cursor.caret = cursor.length;
-            true
-        },
-        |edit|::Key::Space -> |edit|::replace_range_with::<Locate>(storage, cursor, anchor, stop, " "),
-        |edit|::Key::Backspace -> |edit|::replace_range_with::<Locate>(storage, cursor, anchor, stop, ""),
-        |edit|::Key::Delete -> |edit|::replace_range_with::<Locate>(storage, cursor, anchor, stop, "")
-    };
-    accepted
-}
-
-machine select_with<const Locate: |caret|::Locate>(
-    text: @[u8],
-    start: u64,
-    end: u64,
-    anchor: @mutable u64,
-    cursor: @mutable |edit|::State
-) -> bool8
-    requires text.length <= 4096
-    reaches none
-{
-    let accepted: bool8 = match |offsets|::convert(text, |offsets|::Unit::Utf16, start) {
-        |offsets|::Result::Invalid -> false,
-        |offsets|::Result::Ready { offset as a } ->
-            match |offsets|::convert(text, |offsets|::Unit::Utf16, end) {
-                |offsets|::Result::Invalid -> false,
-                |offsets|::Result::Ready { offset as b } -> match {
-                    a > b || b > text.length -> false,
-                    !|edit|::boundary::<Locate>(text, a) || !|edit|::boundary::<Locate>(text, b) -> false,
-                    _ -> {
-                        $anchor = a;
-                        cursor.caret = b;
-                        true
-                    }
-                }
-            }
-    };
-    accepted
 }
 
 // Initialize only an unpublished slot. A rejected first edit leaves
@@ -142,7 +83,7 @@ machine update<const Locate: |caret|::Locate, const Back: |caret|::Locate>(
         _ -> {
             match operation {
                 Operation::Select { start, end } -> match cursor.length <= field.bytes.length {
-                    true -> select_with::<Locate>(@field.bytes[..cursor.length], start, end, @mutable anchor, @mutable cursor),
+                    true -> |ranges|::select_with::<Locate>(@field.bytes[..cursor.length], start, end, @mutable anchor, @mutable cursor),
                     false -> false
                 },
                 Operation::SelectAll -> {
@@ -152,12 +93,14 @@ machine update<const Locate: |caret|::Locate, const Back: |caret|::Locate>(
                 },
                 Operation::Replace -> |edit|::replace(@mutable field.bytes[..], @mutable cursor, input),
                 Operation::Insert -> {
-                    let stop: u64 = cursor.caret;
-                    |edit|::replace_range_with::<Locate>(@mutable field.bytes[..], @mutable cursor, anchor, stop, input)
+                    let span: |ranges|::Range = |ranges|::ordered(anchor, cursor.caret);
+                    |edit|::replace_range_with::<Locate>(@mutable field.bytes[..], @mutable cursor, span.start, span.stop, input)
                 },
+                Operation::Extend { key } ->
+                    |ranges|::extend::<Locate>(@mutable field.bytes[..], @mutable cursor, key),
                 Operation::Press { key } ->
                     match {
-                        anchor != cursor.caret -> selected_key::<Locate>(@mutable field.bytes[..], @mutable cursor, anchor, key),
+                        anchor != cursor.caret -> |ranges|::selected_key::<Locate>(@mutable field.bytes[..], @mutable cursor, anchor, key),
                         key in |edit|::Key::Backspace -> |edit|::press_with::<Back>(@mutable field.bytes[..], @mutable cursor, key),
                         _ -> |edit|::press_with::<Locate>(@mutable field.bytes[..], @mutable cursor, key)
                     }
@@ -168,7 +111,7 @@ machine update<const Locate: |caret|::Locate, const Back: |caret|::Locate>(
         true -> {
             field.id = id;
             field.state = cursor;
-            field.anchor = match (operation in Operation::SelectAll) || (operation in Operation::Select) {
+            field.anchor = match (operation in Operation::SelectAll) || (operation in Operation::Select) || (operation in Operation::Extend) {
                 true -> anchor,
                 false -> cursor.caret
             };
@@ -223,12 +166,12 @@ machine measure(
     requires text.length <= 4096
     reaches none
 {
-    let result: Selection = match |offsets|::convert(text, |offsets|::Unit::Bytes, cursor) {
+    let span: |ranges|::Range = |ranges|::ordered(anchor, cursor);
+    let result: Selection = match |offsets|::convert(text, |offsets|::Unit::Bytes, span.stop) {
         |offsets|::Result::Invalid -> Selection::Unsupported,
         |offsets|::Result::Ready { offset as end } -> match {
             anchor == cursor -> Selection::Ready { start: end, end: end },
-            anchor > cursor -> Selection::Unsupported,
-            _ -> match |offsets|::convert(text, |offsets|::Unit::Bytes, anchor) {
+            _ -> match |offsets|::convert(text, |offsets|::Unit::Bytes, span.start) {
                 |offsets|::Result::Invalid -> Selection::Unsupported,
                 |offsets|::Result::Ready { offset as start } -> Selection::Ready { start: start, end: end }
             }

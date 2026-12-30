@@ -7,6 +7,8 @@ import {nativeKey, virtualKey} from '../../../tools/automation/controls/keys.mjs
 
 test('each accepted key has a fixed native opcode and CDP key number', () => {
   for (const [code, opcode, number] of [
+    ['Shift+ArrowLeft', '1', 37], ['Shift+ArrowRight', '2', 39],
+    ['Shift+Home', '3', 36], ['Shift+End', '4', 35],
     ['Tab', 'j', 9], ['Shift+Tab', 'k', 9],
     ['Home', 'H', 36], ['End', 'E', 35], ['ArrowLeft', 'L', 37],
     ['ArrowRight', 'R', 39], ['Delete', 'D', 46], ['Backspace', 'A', 8], ['Space', 'K', 32],
@@ -14,7 +16,7 @@ test('each accepted key has a fixed native opcode and CDP key number', () => {
     assert.equal(nativeKey(code), opcode);
     assert.equal(virtualKey(code), number);
   }
-  for (const bad of ['Q', 'constructor', 'Enter', 32, {code: 'Space'}]) {
+  for (const bad of ['Shift+Delete', 'Shift+Space', 'Q', 'constructor', 'Enter', 32, {code: 'Space'}]) {
     assert.throws(() => nativeKey(bad), /Unsupported key/);
     assert.throws(() => virtualKey(bad), /Unsupported key/);
   }

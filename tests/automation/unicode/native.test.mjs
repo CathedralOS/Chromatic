@@ -1,5 +1,5 @@
 import {checkTabIndex, checkTraversal} from '../agent/traversal.mjs';
-import {checkRanges, checkSelection} from '../agent/selection.mjs';
+import {checkExtension, checkRanges, checkSelection} from '../agent/selection.mjs';
 import {checkFill} from '../agent/fill.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
@@ -45,6 +45,7 @@ test('editing preserves constraints and document-scoped control handles', async 
 
 test('fill replaces and clears Unicode fields', () => checkFill(options));
 
+test('Shift keys extend Unicode selections', () => checkExtension(options));
 test('selectText preserves and replaces Unicode fields', () => checkSelection(options));
 test('selectText validates and replaces Unicode ranges', () => checkRanges(options));
 

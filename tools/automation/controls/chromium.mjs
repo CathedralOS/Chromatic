@@ -3,10 +3,12 @@ import {accessibilityOrder} from '../accessibility.mjs';
 import {virtualKey} from './keys.mjs';
 
 async function pressKey(page, name) {
-  const code = name === 'Shift+Tab' ? 'Tab' : name;
+  const number = virtualKey(name);
+  const shifted = name.startsWith('Shift+');
+  const code = shifted ? name.slice(6) : name;
   const key = code === 'Space' ? ' ' : code;
-  const event = {key, code, windowsVirtualKeyCode: virtualKey(name)};
-  if (name === 'Shift+Tab') event.modifiers = 8;
+  const event = {key, code, windowsVirtualKeyCode: number};
+  if (shifted) event.modifiers = 8;
   const down = code === 'Space' ? {type: 'keyDown', text: key} : {type: 'rawKeyDown'};
   await page('Input.dispatchKeyEvent', {...event, ...down});
   await page('Input.dispatchKeyEvent', {...event, type: 'keyUp'});
