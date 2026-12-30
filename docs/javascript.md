@@ -234,6 +234,18 @@ prologue. It has no access to a page, realm or external services.
   access returns `Unsupported`. Calls alone use no bracket slots.
   An unescaped `let` at the start of a statement followed by `[`
   may introduce a declaration, so defer it even across a line break.
+- Recognize [binary expressions](../source/subsystems/javascript/parser/operators.omg)
+  with arithmetic, exponentiation, shifts, bitwise, equality, relational,
+  logical and coalescing operators. A binary expression cannot be an
+  assignment target. Inside `a + f(x = 1)`, the argument starts its own
+  expression, so its assignment is legal. Mixing `??` with `||` or `&&`
+  in one chain is a syntax error. A call or computed key can contain an
+  independent chain. Parenthesized grouping remains unsupported.
+- The parser stores up to 128 simultaneous binary chains, keyed by the
+  enclosing call and bracket depths. The next nested chain reports
+  `Unsupported`. More operators at the same level reuse the entry.
+  Recognition checks operand placement and early errors. Constructing
+  a tree in precedence order and evaluating operators remain open.
 - Each [assignment operator](https://tc39.es/ecma262/#sec-assignment-operators)
   must follow a valid target. Accept identifiers, dot properties and computed properties.
   In strict code reject an assignment to `eval` or `arguments`, including
@@ -271,6 +283,15 @@ Run the Script grammar cases with the `parser` profile.
 omega build --build-dir build/tests/parser --profile parser tests/omega/javascript/build.omg </dev/null
 build/tests/parser/parser_tests </dev/null
 omega run --profile parser tests/omega/javascript/build.omg </dev/null
+```
+
+Run the [binary expression cases](../tests/omega/javascript/expressions.omg)
+separately, including the nesting limit.
+
+```sh
+omega build --build-dir build/tests/expressions --profile expressions tests/omega/javascript/build.omg </dev/null
+build/tests/expressions/expressions_tests </dev/null
+omega run --profile expressions tests/omega/javascript/build.omg </dev/null
 ```
 
 Run scanner integration checks with the `syntax` profile.
