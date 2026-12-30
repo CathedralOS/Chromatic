@@ -42,6 +42,15 @@ def cases():
     for flag, body in product(('u', 'v'), (r'\c', r'\c_', r'\c9', r'\01', r'\09')):
         yield 'character', f'/{body}/{flag}', True
 
+    # ASCII ordering is the same for code points and UTF-16 units.
+    # Include an inner slash, an opening bracket and dash endpoints.
+    endpoints = (' ', '!', '-', '/', '0', '9', 'A', 'Z', '[', 'a', 'z')
+    for flag, invert, low, high in product(('', 'u'), ('', '^'), endpoints, endpoints):
+        yield 'class', f'/[{invert}{low}-{high}]+/{flag}', ord(low) > ord(high)
+    bodies = ('', '^', '-', '--', '---', 'a-', '-a', 'a-zA-Z', 'a-b-c', '[', '^^', '()|*?')
+    for flag, body in product(('', 'u'), bodies):
+        yield 'class', f'/[{body}]/{flag}', False
+
     repeated = sorted({a + b for a, b in product(quantifiers[1:], repeat=2)})
     lazy = {q + '?' for q in ('?', '+', '*', '{1}', '{0,}', '{3,5}')}
     for suffix in repeated:

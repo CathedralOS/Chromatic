@@ -224,7 +224,8 @@ Run `python3 tools/verify.py pattern-reference` with the same pinned tools
 as the [expression comparison](#expression-syntax-comparison). The
 [generator](../tests/javascript/patterns.py) combines atoms, assertions
 and quantifiers in legacy, Unicode and UnicodeSets modes. It also checks
-528 lookaround cases, 241 character escape cases, repeated quantifiers,
+528 lookaround cases, 241 character escape cases, 508 bracket classes,
+repeated quantifiers,
 225 ordered pairs of decimal bounds, 66 cases
 with stray delimiters, 600 combinations of scoped flags and 420 binary
 property escapes. The
@@ -233,9 +234,9 @@ the generated code or matches input against a pattern.
 
 | Grammar | Total | Agreed | Disagreed | Unsupported | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native Script | 2,672 | 2,672 | 0 | 0 | 0 |
-| Chromium Script | 2,672 | 2,657 | 15 | 0 | 0 |
-| Firefox FunctionBody | 2,672 | 2,657 | 15 | 0 | 0 |
+| Native Script | 3,180 | 3,180 | 0 | 0 | 0 |
+| Chromium Script | 3,180 | 3,165 | 15 | 0 | 0 |
+| Firefox FunctionBody | 3,180 | 3,165 | 15 | 0 | 0 |
 
 Both browsers accepted the same 15 reversed ranges. The smallest
 example here is `/a{2147483648,2147483647}/`. Both rejected
