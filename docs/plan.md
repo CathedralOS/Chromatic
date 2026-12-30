@@ -759,8 +759,10 @@ Minimize Omega failures with native and Psi evidence. Fix general compiler defec
 The [native scanner](javascript.md) reads tokens under caller-selected
 lexical goals. It preserves raw spellings, strictness flags and the
 distinction between invalid input and unsupported syntax. The optional
-Strings target supplies Unicode properties. Continue with directive
-prologues, templates, regular expressions and UTF-16 string values.
+Strings target supplies Unicode properties. The [directive state](javascript.md#directive-prologues)
+consumes parser-supplied expression spans. Continue with templates,
+regular expressions, UTF-16 string values and statement parsing. Connect
+directives once the parser can decide automatic semicolon insertion.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has run zero. The

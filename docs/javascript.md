@@ -82,10 +82,27 @@ reads single and double quotes from decoded UTF-8. `Ready` points one
 byte past the closing quote. `Invalid` points at the offending backslash,
 unescaped CR or LF, or the source end for an unclosed string. A CRLF
 continuation consumes both bytes. Raw U+2028 and U+2029 are legal.
-The scanner preserves the spelling and escape flags. During a directive
-prologue, only an unescaped spelling can enable strict mode. Keep the
-legacy flag of each preceding directive until strictness is known.
+The scanner preserves the spelling and escape flags. Only an exact
+unescaped spelling can enable strict mode.
 For example, `'\08'` is illegal in strict mode while `'\0'` is legal.
+
+## Directive prologues
+
+Start a fresh [prologue](../source/subsystems/javascript/directives.omg)
+with the inherited strictness of each script or function body. The
+parser determines statement boundaries, including automatic semicolon
+insertion. For each expression statement pass its full expression span,
+excluding outer trivia and the terminator. Parentheses remain part of
+the span. A line break followed by `+ value` continues the expression,
+so an initial `"use strict"` in that expression has no directive effect.
+Call `finish` at another statement type or the end of the body.
+
+An exact strict directive sets both `strict` and `explicit`. Keep the
+second flag for the early error on non-simple parameter lists, even
+if the function inherited strictness. An escaped spelling can be a
+directive but cannot enable strict mode. A legacy escape saves its
+first diagnostic offset until a strict directive makes it invalid or
+the prologue closes. A lexical error remains invalid after closure.
 
 ## Names and reserved words
 
