@@ -5,3 +5,8 @@ import './agent/documents.mjs';
 import './agent/queries.mjs';
 import './agent/elements.mjs';
 import './agent/collections.mjs';
+
+import {test} from 'node:test';
+import {checkFill} from './agent/fill.mjs';
+
+test('fill replaces and clears Chromium fields', () => checkFill({backend: 'chromium'}));

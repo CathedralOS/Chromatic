@@ -89,6 +89,12 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     snapshot: () => enqueue(doc => doc.snapshot()),
     click: handle => enqueue(doc => doc.click(handle)),
     press: (handle, code) => enqueue(doc => doc.press(handle, code)),
+    fill: (handle, text) => enqueue(doc => {
+      if (typeof text !== 'string' || !text.isWellFormed()) throw new TypeError('Expected well-formed text');
+      if (/[\0\r\n]/u.test(text)) throw new TypeError('Expected single-line text without NUL');
+      if (Buffer.byteLength(text) > 4096) throw new RangeError('Text exceeds 4096 bytes');
+      return doc.fill(handle, text);
+    }),
     insertText: (handle, text) => enqueue(doc => doc.insertText(handle, text)),
     screenshot: () => enqueue(doc => doc.screenshot()),
     replaceContent: html => enqueue(async previous => {

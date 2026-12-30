@@ -100,12 +100,13 @@ async function openSession(documents, assertActive, html, executable, profile, l
       throw new Error('Expected a text field');
     }
     if (target.readonly) throw new Error('Read-only target');
-    const size = command === 'T' ? Buffer.byteLength(text) : 0;
+    const payload = command === 'T' || command === 't';
+    const size = payload ? Buffer.byteLength(text) : 0;
     if (size > 4096) throw new RangeError('Text exceeds 4096 bytes');
-    const request = Buffer.alloc(command === 'T' ? 9 + size : 5);
+    const request = Buffer.alloc(payload ? 9 + size : 5);
     request[0] = command.charCodeAt(0);
     request.writeUInt32BE(target.id, 1);
-    if (command === 'T') {
+    if (payload) {
       request.writeUInt32BE(size, 5);
       request.write(text, 9);
     }
@@ -196,6 +197,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
       if (!keys.has(code)) throw new TypeError('Unsupported key');
       return act(handle, keys.get(code));
     }),
+    fill: (handle, text) => timed(() => act(handle, 't', text)),
     insertText: (handle, text) => timed(() => {
       if (typeof text !== 'string' || !text.isWellFormed()) throw new TypeError('Expected well-formed text');
       return act(handle, 'T', text);

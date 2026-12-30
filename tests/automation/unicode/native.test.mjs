@@ -1,3 +1,4 @@
+import {checkFill} from '../agent/fill.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {withBrowser, delta} from '../../../tools/automation/agent.mjs';
@@ -39,3 +40,5 @@ test('editing preserves constraints and document-scoped control handles', async 
     await page.close();
   });
 });
+
+test('fill replaces and clears Unicode fields', () => checkFill(options));

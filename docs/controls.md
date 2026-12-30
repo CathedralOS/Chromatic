@@ -42,6 +42,16 @@ build/tests/edit/edit_tests </dev/null
 omega run --profile edit tests/omega/build.omg </dev/null
 ```
 
+## Replacing the live value
+
+The [fill action](../tools/automation/README.md#replace-a-text-field)
+takes a complete value. The editor validates it before writing, clears
+any vacated bytes and sets the caret to the new byte length. It needs
+no grapheme provider. A rejected operation leaves the published value,
+validity and focus unchanged. The Chromium driver checks actionability
+and verifies the selection before sending input. Page text never
+becomes executable code.
+
 ## Unicode caret boundaries
 
 Run `python3 tools/verify.py input-unicode` with the [pinned Strings
