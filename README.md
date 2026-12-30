@@ -586,6 +586,27 @@ from the trusted fixture before navigation.
 timeout 45 build/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" >page.png
 ```
 
+For an offline consumer, append `document` as the final argument to
+obtain the verified HTML before newline normalization. The binary
+response consists of the following fields, in order.
+
+| Bytes | Field |
+| --- | --- |
+| 4 | ASCII `CHD1` |
+| 1 | Number of redirects, 0 through 5 |
+| 4 | Final request URL byte length, unsigned big-endian, 1 through 8,192 |
+| variable | Canonical final request URL, without fragment |
+| 1 | Reserved zero |
+| 4 | Body byte length, unsigned big-endian, at most 262,144 |
+| variable | Exact pinned body bytes |
+
+Require a successful process exit and one complete frame with no
+trailing bytes. Discard the entire output on failure. Request URLs
+can contain sensitive query data. Protect the arguments and output.
+The response carries no network authority. Passing the bytes to the
+offline session creates a fresh static document with no live origin or
+subresource loading.
+
 Only same-origin HTTPS is permitted, with at most five redirects and no
 userinfo. A successful document must be UTF-8, exactly text/html, status
 200, at most 256 KiB after decoding and match the supplied digest. The pin

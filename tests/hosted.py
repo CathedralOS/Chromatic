@@ -4,6 +4,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import ssl
+from struct import pack
 import subprocess
 import tempfile
 from threading import Thread
@@ -73,9 +74,9 @@ class Navigation(unittest.TestCase):
         cls.addClassCleanup(thread.join, 3)
         cls.addClassCleanup(server.shutdown)
 
-    def navigate(self, url, code, paths, pin=PIN, ca=None):
+    def navigate(self, url, code, paths, pin=PIN, ca=None, args=()):
         self.seen.clear()
-        result = subprocess.run([HOSTED, self.origin, url, ca or self.cert, pin],
+        result = subprocess.run([HOSTED, self.origin, url, ca or self.cert, pin, *args],
                                 input=b"", stdout=subprocess.PIPE, timeout=15)
         self.assertEqual(result.returncode, code)
         self.assertEqual(self.seen, paths)
@@ -97,6 +98,27 @@ class Navigation(unittest.TestCase):
         for path in ("/away", "/downgrade"):
             self.navigate(self.origin + path, 77, [path])
         self.navigate(self.origin + "/loop", 65, ["/loop"] * 6)
+
+    def test_verified_document(self):
+        for url, paths, target in (
+            ("/page#frag", ["/page"], "/page"),
+            ("/from/start", ["/from/start", "/page?q=1"], "/page?q=1"),
+        ):
+            with self.subTest(url=url):
+                response = self.navigate(self.origin + url, 0, paths, args=("document",))
+                request = (self.origin + target).encode()
+                self.assertEqual(response, b"CHD1" + pack(">BI", len(paths) - 1, len(request)) +
+                                 request + pack(">BI", 0, len(HTML)) + HTML)
+
+    def test_document_mode_refusal(self):
+        for args in (("unknown",), ("document", "extra"), ("documents",)):
+            self.navigate(self.origin, 64, [], args=args)
+        mode = ("document",)
+        self.navigate(self.origin + "/page", 65, ["/page"], "0" * 64, args=mode)
+        self.navigate(self.origin + "/text", 65, ["/text"], args=mode)
+        self.navigate(self.origin + "/away", 77, ["/away"], args=mode)
+        self.navigate(self.origin + "/invalid", 65, ["/invalid"], sha256(INVALID).hexdigest(), args=mode)
+        self.navigate(self.origin + "/page", 69, [], ca=self.untrusted, args=mode)
 
     def test_tls_trust(self):
         self.navigate(self.origin + "/page", 69, [], ca=self.untrusted)
