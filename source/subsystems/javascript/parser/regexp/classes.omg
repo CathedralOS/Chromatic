@@ -1,3 +1,5 @@
+use subsystems/javascript/parser/regexp/characters.omg;
+
 // Ordinary CharacterClass in legacy and Unicode modes. UnicodeSets has
 // a separate grammar with nested classes, set operators and reserved
 // punctuation. Leave that mode to its own reader.
@@ -7,12 +9,36 @@ public data Result [copy] {
     case Unsupported;
 }
 
-// With plain ASCII atoms both code unit and code point order are byte
-// order. Consume an entire range before testing the next atom so the
-// second dash in [a-b-c] is literal. A final dash is also literal.
+data Pending [copy] {
+    case None;
+    case Range(low: u32, multiple: bool8, dash: u64);
+}
+
+machine atom(
+    input: @[u8],
+    i: u64,
+    unicode: bool8
+) -> |characters|::Result
+    requires i < input.length
+    reaches none
+{
+    let result: |characters|::Result = match {
+        input[i] >= 128 -> |characters|::Result::Unsupported,
+        input[i] != 92 -> |characters|::Result::Atom { end: i + 1, value: input[i] as u32, multiple: false },
+        i + 1 == input.length -> |characters|::Result::Invalid { offset: i },
+        _ -> |characters|::read(input, i, unicode, true)
+    };
+    result
+}
+
+// Consume both endpoints before looking for another range. A final
+// dash is literal. Annex B permits set escapes at either endpoint
+// only in legacy mode, where the dash becomes a literal too.
 machine ranges(
     input: @[u8],
-    i: u64
+    i: u64,
+    unicode: bool8,
+    pending: Pending
 ) -> Result
     requires i <= input.length
     terminates by input.length - i
@@ -21,14 +47,28 @@ machine ranges(
     let result: Result = match {
         i == input.length -> Result::Invalid { offset: i },
         input[i] == 93 -> Result::Closed { end: i + 1 },
-        input[i] == 92 || input[i] >= 128 -> Result::Unsupported,
-        input.length - i >= 3 && input[i + 1] == 45 && input[i + 2] != 93 ->
-            match {
-                input[i + 2] == 92 || input[i + 2] >= 128 -> Result::Unsupported,
-                input[i] > input[i + 2] -> Result::Invalid { offset: i + 1 },
-                _ -> ranges(input, i + 3)
-            },
-        _ -> ranges(input, i + 1)
+        _ -> match atom(input, i, unicode) {
+            |characters|::Result::Invalid { offset } -> Result::Invalid { offset: offset },
+            |characters|::Result::Unsupported -> Result::Unsupported,
+            |characters|::Result::Atom { end, value, multiple } -> match {
+                end <= i || end > input.length -> Result::Unsupported,
+                _ -> match pending {
+                    Pending::Range { low, multiple as set_left, dash } -> match {
+                        set_left || multiple -> match unicode {
+                            true -> Result::Invalid { offset: dash },
+                            false -> ranges(input, end, unicode, Pending::None)
+                        },
+                        low > value -> Result::Invalid { offset: dash },
+                        _ -> ranges(input, end, unicode, Pending::None)
+                    },
+                    Pending::None -> match {
+                        input.length - end >= 2 && input[end] == 45 && input[end + 1] != 93 ->
+                            ranges(input, end + 1, unicode, Pending::Range { low: value, multiple: multiple, dash: end }),
+                        _ -> ranges(input, end, unicode, Pending::None)
+                    }
+                }
+            }
+        }
     };
     result
 }
@@ -37,7 +77,8 @@ machine ranges(
 // Empty classes are valid with and without that prefix.
 public machine read(
     input: @[u8],
-    start: u64
+    start: u64,
+    unicode: bool8
 ) -> Result
     requires start <= input.length
     reaches none
@@ -46,5 +87,5 @@ public machine read(
         true -> start + 1,
         false -> start
     };
-    ranges(input, first)
+    ranges(input, first, unicode, Pending::None)
 }

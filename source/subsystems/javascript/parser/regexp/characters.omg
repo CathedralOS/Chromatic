@@ -1,20 +1,18 @@
 use subsystems/javascript/escapes.omg;
 
 public data Result [copy] {
-    case Atom(end: u64);
+    case Atom(end: u64, value: u32, multiple: bool8);
     case Invalid(offset: u64);
     case Unsupported;
 }
 
-// CharacterClassEscape, ControlEscape, escaped syntax characters and slash.
-// Word assertions are handled separately because they cannot be quantified.
+// ControlEscape, escaped syntax characters and slash.
 machine simple(
     byte: u8
 ) -> bool8
     reaches none
 {
     transition {
-        byte == 100 || byte == 68 || byte == 115 || byte == 83 || byte == 119 || byte == 87 -> true,
         byte == 102 || byte == 110 || byte == 114 || byte == 116 || byte == 118 -> true,
         byte == 94 || byte == 36 || byte == 92 || byte == 46 || byte == 42 || byte == 43 || byte == 63 -> true,
         byte == 40 || byte == 41 || byte == 91 || byte == 93 || byte == 123 || byte == 125 -> true,
@@ -23,32 +21,65 @@ machine simple(
     }
 }
 
-// Read one escape outside a class. The caller owns word assertions,
-// property escapes and the enclosing pattern grammar. Never interpret
-// a decoded character as a new piece of pattern syntax.
+// Only adjacent fixed-width Unicode escapes can form a surrogate pair.
+// In a class the combined value may be either endpoint of a range.
+machine decoded(
+    input: @[u8],
+    slash: u64,
+    code: |escapes|::Escape,
+    unicode: bool8
+) -> Result
+    reaches none
+{
+    let first: Result = Result::Atom { end: code.next, value: code.value, multiple: false };
+    let result: Result = match {
+        !unicode || code.value < 0xd800 || code.value > 0xdbff -> first,
+        code.next > input.length || code.next < slash || code.next - slash != 6 -> first,
+        input.length - code.next < 6 || input[code.next + 2] == 123 -> first,
+        _ -> {
+            let low: |escapes|::Escape = |escapes|::unicode(input, code.next);
+            match low.valid && low.value >= 0xdc00 && low.value <= 0xdfff {
+                true -> Result::Atom {
+                    end: low.next,
+                    value: 0x10000 + (code.value - 0xd800) * 1024 + (low.value - 0xdc00),
+                    multiple: false
+                },
+                false -> first
+            }
+        }
+    };
+    result
+}
+
+// The caller owns word assertions and Unicode property escapes.
+// Multiple denotes a character set without a single range endpoint.
 public machine read(
     input: @[u8],
     slash: u64,
-    unicode: bool8
+    unicode: bool8,
+    inside: bool8
 ) -> Result
     requires slash < input.length, slash + 1 < input.length
     reaches none
 {
     let byte: u8 = input[slash + 1];
     let after: u64 = slash + 2;
-    let atom: Result = Result::Atom { end: after };
+    let atom: Result = Result::Atom { end: after, value: |escapes|::control_value(byte), multiple: false };
     let result: Result = match {
-        simple(byte) -> atom,
+        byte == 100 || byte == 68 || byte == 115 || byte == 83 || byte == 119 || byte == 87 ->
+            Result::Atom { end: after, value: 0, multiple: true },
+        simple(byte) || (inside && (byte == 98 || byte == 45)) -> atom,
         byte == 48 ->
             match {
-                after == input.length || input[after] < 48 || input[after] > 57 -> atom,
+                after == input.length || input[after] < 48 || input[after] > 57 -> Result::Atom { end: after, value: 0, multiple: false },
                 unicode -> Result::Invalid { offset: after },
                 _ -> Result::Unsupported
             },
         byte == 99 ->
             match {
                 after < input.length && ((input[after] >= 65 && input[after] <= 90)
-                    || (input[after] >= 97 && input[after] <= 122)) -> Result::Atom { end: after + 1 },
+                    || (input[after] >= 97 && input[after] <= 122)) ->
+                    Result::Atom { end: after + 1, value: (input[after] & 31) as u32, multiple: false },
                 unicode -> Result::Invalid { offset: after },
                 _ -> Result::Unsupported
             },
@@ -61,7 +92,7 @@ public machine read(
                 false -> |escapes|::hexadecimal(input, slash)
             };
             match {
-                code.valid -> Result::Atom { end: code.next },
+                code.valid -> decoded(input, slash, code, unicode),
                 unicode -> Result::Invalid { offset: code.next },
                 // Fall back to the single letter. Any digits or other
                 // pattern characters after it must be read again.

@@ -51,6 +51,23 @@ def cases():
     for flag, body in product(('', 'u'), bodies):
         yield 'class', f'/[{body}]/{flag}', False
 
+    # The last unit of a pair is the lower endpoint in legacy mode.
+    # The first unit is the upper endpoint. Unicode mode uses the scalar.
+    singles = {r'\0': 0, r'\cA': 1, r'\b': 8, r'\t': 9, r'\n': 10, r'\f': 12,
+               r'\r': 13, r'\-': 45, r'\x41': 65, r'\u0041': 65, r'\\': 92,
+               r'\]': 93, r'\uD800': 0xD800, r'\uFFFF': 0xFFFF}
+    pair = r'\uD83D\uDE00'
+    sets = (r'\d', r'\D', r'\w', r'\W', r'\s', r'\S')
+    for flag in ('', 'u'):
+        values = dict(singles)
+        if flag:
+            values.update({r'\u{1F601}': 0x1F601, r'\u{10FFFF}': 0x10FFFF})
+        left = {**values, pair: 0x1F600 if flag else 0xDE00}
+        right = {**values, pair: 0x1F600 if flag else 0xD83D}
+        for low, high in product((*left, *sets), (*right, *sets)):
+            invalid = bool(flag) if low in sets or high in sets else left[low] > right[high]
+            yield 'class_escape', f'/[{low}-{high}]/{flag}', invalid
+
     repeated = sorted({a + b for a, b in product(quantifiers[1:], repeat=2)})
     lazy = {q + '?' for q in ('?', '+', '*', '{1}', '{0,}', '{3,5}')}
     for suffix in repeated:

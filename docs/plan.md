@@ -799,13 +799,13 @@ subset of expressions, declarations, blocks, conditional statements and
 directive prologues. It checks simple regular expression patterns before
 accepting literals, including groups with lookahead and lookbehind.
 Continue with expression precedence, remaining
-semicolon insertion rules, single-statement branches, class escapes
-and UnicodeSets operations.
+semicolon insertion rules, single-statement branches, class property
+escapes and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has executed zero. In the
 [native syntax comparison](verification.md#native-script-recognition),
-1,616 negative cases and 213 acceptance controls match. Another 7,161
+1,624 negative cases and 213 acceptance controls match. Another 7,153
 Scripts are unsupported and 205 Module cases remain unrun. The
 [Chromium parse comparison](verification.md#test262-script-parsing)
 tracks 18 discrepancies and leaves Module inputs unrun. Track parse and early errors

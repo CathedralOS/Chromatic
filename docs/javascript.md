@@ -98,12 +98,19 @@ ASCII letter. Defer malformed legacy control escapes and legacy
 octal forms. A zero escape is valid on its own.
 
 The [class reader](../source/subsystems/javascript/parser/regexp/classes.omg)
-checks unescaped ASCII characters and ranges in legacy and Unicode
+checks ASCII characters, escapes and ranges in legacy and Unicode
 modes. Only an initial caret negates the class. Empty classes, an inner
 slash, a literal opening bracket and a final dash are valid. Each
 range consumes both endpoints. In `[a-b-c]` the second dash is literal.
-A reversed range points to its dash. Defer escaped or non-ASCII
-class atoms and UnicodeSets classes.
+A reversed range points to its dash.
+
+Inside a class, `\b` is backspace and `\-` is a literal dash.
+Compare decoded endpoints. In Unicode mode a pair of adjacent fixed-width
+surrogate escapes names a single code point. Braced escapes stay separate.
+In legacy mode each surrogate is a separate UTF-16 unit. Annex B allows
+a shorthand set such as `\d` at either end of a range in legacy mode and
+treats the dash as literal. Unicode mode rejects that range. Defer property
+escapes inside classes, raw non-ASCII class atoms and UnicodeSets classes.
 
 The [counted repetition parser](../source/subsystems/javascript/parser/regexp/repetitions.omg)
 compares decimal bounds after stripping leading zeros. It compares
