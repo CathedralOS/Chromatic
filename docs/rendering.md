@@ -109,8 +109,8 @@ omega build --build-dir build/tests/query --profile query tests/omega/build.omg 
 build/tests/query/query_tests </dev/null
 omega run --profile query tests/omega/build.omg </dev/null
 printf '<div id=Start><p class=note>' | build/chromatic query '.note, #start'
-python3 tests/styles.py -v
-python3 tests/style_blink.py -v
+python3 -m tests.css.queries -v
+python3 -m tests.css.query_blink -v
 ```
 
 The example prints 3 and 4 on separate lines. The implied `html`, `head`

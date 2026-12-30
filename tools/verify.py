@@ -71,6 +71,7 @@ def checks():
         yield "native", f"python3 tests/{test}"
     for test in ("boxes", "styles", "sheets", "dom", "tags", "input", "tokens"):
         yield "native", f"python3 tests/{test}.py -v"
+    yield "native", "python3 -m tests.css.queries -v"
     yield "native", "python3 -m tests.css.selectors --backend native --check-baseline"
     yield "icu", "omega build --build-dir build/targets/icu --profile icu targets/url/build.omg </dev/null"
     yield "icu", "build/targets/icu/icu_tests </dev/null"
@@ -110,6 +111,7 @@ def checks():
     yield "quic", "python3 tests/quic.py -v"
     yield "quic-dnssec", "omega build --build-dir build/targets/origin_quic_dnssec --profile dnssec targets/origin_quic/build.omg </dev/null"
     yield "quic-dnssec", "python3 tests/origin_quic_dnssec.py -v"
+    yield "reference", "python3 -m tests.css.query_blink -v"
     yield "reference", "python3 -m tests.css.selectors --backend chromium --check-baseline"
     yield "reference", "python3 tests/ahem.py --backend chromium"
     yield "reference", "python3 -m tests.url.file_urls"

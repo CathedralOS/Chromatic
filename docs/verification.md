@@ -58,6 +58,10 @@ baseline can include known failures. For example, the
 and separates native results from the pinned Chromium differences.
 Use `python3 tests/trees.py --backend chromium` for a strict comparison
 or add `--check-baseline` to check the exact expected set of mismatches.
+The [native and Psi query suite](../tests/css/queries.py) runs with
+`python3 -m tests.css.queries -v`. Run
+`python3 -m tests.css.query_blink -v` for the corresponding
+[local Chromium comparisons](../tests/css/query_blink.py).
 The [static selector comparison](rendering.md#static-wpt-selector-cases)
 reports unsupported rows separately from cases needing extra setup.
 The [Omega 91593256 evaluation](verification/897d8ea/README.md) records
