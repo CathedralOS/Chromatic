@@ -8,7 +8,7 @@ from subprocess import PIPE, run
 
 from ..corpus import INVENTORY, ROOT, UPSTREAM
 from ..reference.firefox import firefox
-from .native import BATCH, pack
+from .native import BATCH, LIMIT, pack
 
 NATIVE = ["build/tests/values/value_probe"]
 PSI = ["omega", "run", "--profile", "value_probe", "tests/omega/javascript/build.omg"]
@@ -44,7 +44,10 @@ def decode(data, sources):
         elif tag == 8:
             count = int.from_bytes(payload, "big")
             stop = cursor + 2 * count
-            if count > len(source) or stop > len(data):
+            # Addition can expand a scalar to more units than its source.
+            # The probe owns LIMIT UTF-16 slots regardless of input size.
+            capacity = LIMIT if b"+" in source else min(len(source), LIMIT)
+            if count > capacity or stop > len(data):
                 raise ValueError("Invalid UTF-16 payload")
             values.append("s:" + data[cursor:stop].hex())
             cursor = stop
@@ -80,6 +83,15 @@ def check_frames():
     expected = ["3ff0000000000000", ["unsupported", 2], ["invalid", 3], ["limit", 0], "null"]
     cases += [b"'a\\0'", b"''", b"'\\ud800'", b"false"]
     expected += ["s:00610000", "s:", "s:d800", "false"]
+    cases.append(b"''+!1+!1")
+    expected.append("s:" + "falsefalse".encode("utf-16be").hex())
+    oversized = RESPONSE.pack(8, (LIMIT + 1).to_bytes(8, "big")) + bytes(2 * (LIMIT + 1))
+    try:
+        decode(oversized, [cases[-1]])
+    except ValueError:
+        pass
+    else:
+        raise ValueError("Accepted a string beyond the probe buffer")
     header = RESPONSE.pack(8, (1).to_bytes(8, "big"))
     for malformed in (header[:-1], header, header + b"x", header + b"xyz",
                       RESPONSE.pack(8, (3).to_bytes(8, "big")) + bytes(6)):

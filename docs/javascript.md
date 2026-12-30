@@ -562,7 +562,7 @@ because the selected string replaces `'x'`. A skipped subtree still
 uses tree nodes, but consumes no evaluation frames or string slots.
 
 For [`typeof`](https://tc39.es/ecma262/#sec-typeof-operator), the
-[type name writer](../source/subsystems/javascript/runtime/type_name.omg)
+[type name writer](../source/subsystems/javascript/runtime/string_result.omg)
 replaces an evaluated operand with its name in the UTF-16 buffer.
 Numbers (including NaN), strings, booleans and undefined yield
 `"number"`, `"string"`, `"boolean"` and `"undefined"` respectively.
@@ -587,8 +587,9 @@ units without normalization, so a precomposed é and an e followed by
 a combining acute accent still differ. The provider changes only how
 the evaluator reads string content. The standalone grammar continues
 to determine which identifiers it recognizes.
-String storage grows for visited literals and type names. The source byte length
-is a sufficient number of UTF-16 slots. Exhaustion reports `Limit`
+String storage grows for visited literals, type names and mixed addition.
+A result can exceed the source byte length. For example, `''+!1+!1`
+produces ten UTF-16 units for `falsefalse`. Exhaustion reports `Limit`
 without publishing a partial value. For example, `1 || 'skip'` needs
 no string storage, while `'a' === 'b'` needs two slots.
 
@@ -597,7 +598,15 @@ converts strings to Numbers for unary `+`, `-` and `~`, numeric binary
 operations, mixed relational comparisons and loose equality with a
 Number or Boolean. For example, `'2' > '10'` compares code units and
 returns true, while `'2' > 10` returns false. Strict equality preserves
-types. Addition with a string still requires two strings.
+types.
+
+When one operand of `+` is a string, the evaluator can convert the other
+operand to `"true"`, `"false"`, `"null"` or `"undefined"`. It checks the
+combined length before writing. A suffix goes directly at the cursor.
+For a prefix, the evaluator moves the live string backward from its end
+to open a gap at the frame base. Nested results keep adjacent spans
+and preserve individual surrogates. String addition with a Number
+still reports `Unsupported`.
 
 [StringToNumber](../source/subsystems/javascript/runtime/string_number.omg)
 trims ECMAScript whitespace and line terminators at both ends. An empty
