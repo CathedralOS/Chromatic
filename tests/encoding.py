@@ -5,7 +5,7 @@ from subprocess import run
 from tempfile import TemporaryDirectory
 import unittest
 
-from encoding_multibyte import cjk_cases, gb_cases
+from encoding_multibyte import cjk_cases, gb_cases, iso2022_cases
 from paint import invoke as paint
 from corpus import ROOT, UPSTREAM, pinned_file, wpt_file
 
@@ -75,6 +75,7 @@ def label_probes():
         "big5": BAD + "A",
         "euc-kr": BAD + "A",
         "euc-jp": BAD + "A",
+        "iso-2022-jp": BAD + "A",
         "shift_jis": "\x80A",
         "utf-8": BAD + "A",
         "utf-16be": chr(0x8041),
@@ -130,6 +131,14 @@ class EncodingTests(unittest.TestCase):
         for label, data, text in gb_cases():
             with self.subTest(label=label, data=data.hex()):
                 self.assertEqual(decoded(label, data, raw=True), text)
+
+    def test_iso2022(self):
+        count = 0
+        for label, data, expected in iso2022_cases():
+            with self.subTest(prefix=data[:8].hex()):
+                self.assertEqual(decoded(label, data, raw=True), expected)
+            count += 1
+        self.assertEqual(count, 140)
 
     def test_big5_double_mappings(self):
         for key in ("8862", "8864", "88a3", "88a5"):

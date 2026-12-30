@@ -6,7 +6,7 @@ from random import Random
 from subprocess import run
 
 from encoding import CASES, decoded, label_probes, single_byte_tables, web_labels
-from encoding_multibyte import cjk_cases, gb_cases
+from encoding_multibyte import cjk_cases, gb_cases, iso2022_cases
 from corpus import ROOT
 
 parser = argparse.ArgumentParser()
@@ -16,11 +16,17 @@ args = parser.parse_args()
 # Pinned Blink returns a control or Latin-1 character and an unpaired
 # low surrogate for each of the four Big5 double mappings. Keep the
 # exact native scalars and Chromium UTF-16 units separate.
-BIG5_DIFFERENCES = {
-    "8862": ("Ê\u0304", "\x93\udf04"),
-    "8864": ("Ê\u030c", "\x93\udf0c"),
-    "88a3": ("ê\u0304", "\xb3\udf04"),
-    "88a5": ("ê\u030c", "\xb3\udf0c"),
+DIFFERENCES = {
+    ("big5", "8862"): ("Ê\u0304", "\x93\udf04"),
+    ("big5", "8864"): ("Ê\u030c", "\x93\udf0c"),
+    ("big5", "88a3"): ("ê\u0304", "\xb3\udf04"),
+    ("big5", "88a5"): ("ê\u030c", "\xb3\udf0c"),
+    # At EOF Chromium emits the last byte of a truncated escape as
+    # ASCII. The Encoding Standard uses the active output state on recovery.
+    ("iso-2022-jp", "1b24421b24"): ("��", "�$"),
+    ("iso-2022-jp", "1b24421b28"): ("��", "�("),
+    ("iso-2022-jp", "1b28491b24"): ("�､", "�$"),
+    ("iso-2022-jp", "1b28491b28"): ("�ｨ", "�("),
 }
 
 rng = Random(0x1252)
@@ -38,7 +44,7 @@ for label, codec in web_labels():
             data = bytes.fromhex("d6 d0 ce c4 80 94 39 fc 36 81 30")
         inputs.append(("\t" + label.upper() + "\r ", data))
 inputs.extend((codec, bytes(range(256))) for codec in tables)
-raw_inputs = [(label, data) for group in (gb_cases(), cjk_cases()) for label, data, _ in group]
+raw_inputs = [(label, data) for group in (gb_cases(), cjk_cases(), iso2022_cases()) for label, data, _ in group]
 
 
 def compare(fixtures, *, raw):
@@ -57,8 +63,9 @@ def compare(fixtures, *, raw):
     for index, ((label, data), text) in enumerate(zip(fixtures, expected, strict=True)):
         actual = decoded(label, data, raw=raw)
         if actual != text:
-            if raw and label == "big5" and len(data) == 2 and data.hex() in BIG5_DIFFERENCES:
-                differences[data.hex()] = (actual, text)
+            key = (label, data.hex())
+            if raw and key in DIFFERENCES and key not in differences:
+                differences[key] = (actual, text)
                 continue
             pos = next((i for i, (a, b) in enumerate(zip(actual, text)) if a != b),
                        min(len(actual), len(text)))
@@ -73,5 +80,5 @@ observed = compare(raw_inputs, raw=True)
 total = len(inputs) + len(raw_inputs)
 print(f"{len(inputs)} document and {len(raw_inputs)} raw byte fixtures, "
       f"{total - len(observed)}/{total} match Chromium TextDecoder")
-if observed != (BIG5_DIFFERENCES if args.check_baseline else {}):
-    raise AssertionError(f"Big5 double mapping differences (native, Chromium): {observed!a}")
+if observed != (DIFFERENCES if args.check_baseline else {}):
+    raise AssertionError(f"Decoder differences (native, Chromium): {observed!a}")

@@ -123,3 +123,66 @@ def cjk_cases():
                 expected.append(BAD + (chr(byte) if byte < 128 else "") + "A")
         yield "euc-jp", data, "".join(expected)
     yield "euc-jp", b"\x8f\x8e\xa4\xa2", BAD + "あ"
+
+
+def iso2022_cases():
+    label = "iso-2022-jp"
+    jis = index("jis0208")
+    # A trail ESC starts a fresh escape after the error. Switch to ASCII,
+    # emit a marker and return to the JIS plane before the following pair.
+    for row in range(94):
+        data = bytearray(b"\x1b$B")
+        expected = []
+        for trail in range(256):
+            data.extend((row + 0x21, trail))
+            if trail == 0x1b:
+                data.extend(b"(BA\x1b$B")
+                expected.append(BAD + "A")
+            elif 0x21 <= trail <= 0x7e:
+                point = jis[row * 94 + trail - 0x21]
+                expected.append(BAD if point is None else chr(point))
+            else:
+                expected.append(BAD)
+        yield label, bytes(data), "".join(expected)
+
+    # All other bytes in each single-byte state, including SO and SI.
+    plain = bytes(byte for byte in range(256) if byte != 0x1b)
+    ascii_text = "".join(chr(b) if b < 128 and b not in (14, 15) else BAD for b in plain)
+    yield label, plain, ascii_text
+    yield label, b"\x1b(J" + plain, ascii_text.replace("\\", "¥").replace("~", "‾")
+    yield label, b"\x1b(I" + plain, "".join(chr(b + 0xff40) if 0x21 <= b <= 0x5f else BAD for b in plain)
+
+    # A successful switch immediately following another is an error that
+    # still changes the output state. Sample a distinguishing character.
+    switches = {
+        b"\x1b(B": (b"\\", "\\"),
+        b"\x1b(J": (b"\\", "¥"),
+        b"\x1b(I": (b"!", "｡"),
+        b"\x1b$@": (b'$"', "あ"),
+        b"\x1b$B": (b'$"', "あ"),
+    }
+    for first in switches:
+        for second, (sample, text) in switches.items():
+            yield label, first + second + sample, BAD + text
+
+    for data, text in (
+        (b"\x1b", BAD),
+        (b"\x1b$", BAD + "$"),
+        (b"\x1b(", BAD + "("),
+        (b"\x1b(\x1b(B", BAD + "("),
+        (b"\x1b(J\x1b($~", BAD + "($‾"),
+        (b"\x1b(I\x1bZ!", BAD + "ﾚ｡"),
+        (b"\x1b$B!", BAD),
+        (b"\x1b$B!\x1b", BAD * 2),
+        (b"\x1b$B\x1b$", BAD * 2),
+        (b"\x1b$B\x1b(", BAD * 2),
+        (b"\x1b(I\x1b$", BAD + "､"),
+        (b"\x1b(I\x1b(", BAD + "ｨ"),
+        (b"\x1b(J\x1b$", BAD + "$"),
+        (b"\x1b(J\x1b(", BAD + "("),
+        (b"\x1b$B\x1b$#", BAD + "ぃ"),
+        (b"\x1b$B\x1b(#", BAD + "┌"),
+        (b"\x1b(I\x1b$#", BAD + "､｣"),
+        (b"\x1b(B\x1b(J\x1b(I!", BAD * 2 + "｡"),
+    ):
+        yield label, data, text
