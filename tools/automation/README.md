@@ -1376,3 +1376,10 @@ await withOrigin({
   return update;
 });
 ```
+
+For [HTTP/3 extended CONNECT](../../docs/origin.md#http3-profile-sockets)
+set `profileSocketTransport: 'h3'` in the same example and add
+`http3Source` with an approved local IP. The page and WebSocket each
+use a fresh QUIC connection. Keep the fixed WSS URL on the granted
+authority and require the server to advertise CONNECT support.
+Run `python3 tools/verify.py quic-socket` for the isolated profile.

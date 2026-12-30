@@ -57,6 +57,10 @@ grant({...http3, transfer: {...transfer.transfer, decode: true}}, 'quic', [http3
 function address(setup) {
   return setup.toString('utf8', 4, 4 + setup.readUInt32BE(0));
 }
+const quicSocket = {...profile, ...http3, profileSocketTransport: 'h3'};
+const extended = grant(quicSocket, 'quic', [http3.http3Source, 'profile-h3']);
+assert(extended.extendedSocket && extended.allowProfileSocket && !extended.allowProfileEvents);
+assert.equal(address(extended.setup), profile.profileSocket);
 const profileGrant = grant(socket, 'https', ['profile-h2']);
 assert(profileGrant.allowProfileSocket && !profileGrant.allowProfileEvents);
 assert.equal(address(profileGrant.setup), socket.profileSocket);
@@ -93,6 +97,9 @@ for (const invalid of [
   {dnssec: {...dnssec.dnssec, anchorFile: undefined}}, {...doq, ...http3, ...dnssec}, doq,
   {...dnssec, ...proxy}, {...http3, ...proxy}, {...dnssec, ...sites}, {...sites, ...pageCache, ...styles},
   {...http3, ...doq, ...pageCache}, {...dnssec, ...pageCache, credentials: 'same-origin'},
+  {...quicSocket, ...doq}, {...quicSocket, ...dnssec}, {...quicSocket, ...sites}, {...quicSocket, ...stream},
+  {...quicSocket, ...transfer}, {...quicSocket, http3AlternativePort: 4433}, {...quicSocket, http3Source: undefined},
+  {...quicSocket, profileSocketTransport: 'h2'}, {...quicSocket, profileSocketTransport: 'quic'},
   {...http3, ...profile}, {...socket, ...events}, {...socket, ...styles}, {...socket, credentials: 'same-origin'},
   {...transfer, ...stream}, {...transfer, ...pageCache}, {...transfer, ...proxy}, {...transfer, ...dnssec},
   {...events, ...stream}, {...stream, ...sites}, {...stream, ...styles}, {...stream, ...profile},

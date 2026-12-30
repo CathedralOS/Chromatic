@@ -11,8 +11,8 @@ function runSocket(executable, origin, peer, caFile, address, run, protocol, def
   return exchangeSocket(child, reader(child.stdout), exited, run, address, {protocol, deflate});
 }
 
-export function profileSession(child, read, exited, run, stop, http2 = false) {
-  return exchangeSocket(child, read, exited, run, undefined, {stop, limit: http2 ? 4096 : 16384}).session();
+export function profileSession(child, read, exited, run, stop, extended = false) {
+  return exchangeSocket(child, read, exited, run, undefined, {stop, limit: extended ? 4096 : 16384}).session();
 }
 
 function exchangeSocket(child, read, exited, run, address, {stop, protocol = '', deflate = false, limit = 16384}) {

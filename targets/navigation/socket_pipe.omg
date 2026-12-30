@@ -1,0 +1,124 @@
+use {chromatic_engine}/application/frame.omg;
+// A single nonblocking reader for the local WebSocket command pipe.
+// Consume exactly one header and its payload. Never read ahead into a
+// navigation command following the closing handshake.
+use grants.omg;
+use channel.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const OPEN: u8 = 0;
+public const TEXT: u8 = 1;
+public const BINARY: u8 = 2;
+public const WAIT: u8 = 0;
+public const CLOSE: u8 = 4;
+public const CANCEL: u8 = 5;
+
+public data State {
+    input: [u8; 16387];
+    used: u64;
+    length: u64;
+    confirm: bool8;
+}
+
+machine extent(
+    state: @State
+) -> u64 {
+    3u64 + ((state.input[1] as u64) << 8u64) + (state.input[2] as u64)
+}
+
+public machine poll_input(
+    state: @mutable State,
+    reply: @mutable [u8],
+    limit: u64
+) -> u8 {
+    state.length = 0;
+    mutable part: [u8; 16387];
+    let end: u64 = match state.used < 3 {
+        true -> 3,
+        false -> extent(state)
+    };
+    let available: i32 = |grants|::poll_input();
+    let result: u8 = match {
+        end > 16387 || end > limit +| 3 || state.used >= end -> CANCEL,
+        available == 0 -> WAIT,
+        available != 1 -> CANCEL,
+        _ -> {
+            let received_length: i64 = |channel|::receive(@mutable part, end - state.used);
+            match {
+                received_length <= 0 || received_length > 16387 -> CANCEL,
+                !|slice|::copy_bytes_range(@part[..], @mutable state.input[..], 0, state.used, received_length as u64) -> CANCEL,
+                _ -> {
+                    state.used = state.used +| (received_length as u64);
+                    consume(state, reply)
+                }
+            }
+        }
+    };
+    result
+}
+
+machine consume(
+    state: @mutable State,
+    reply: @mutable [u8]
+) -> u8 {
+    let end: u64 = extent(state);
+    let kind: u8 = state.input[0];
+    let result: u8 = match {
+        state.used < 3 -> WAIT,
+        end < 3 || end > 16387 || state.used > end -> CANCEL,
+        kind == CLOSE && end == 3 -> CLOSE,
+        kind != TEXT && kind != BINARY -> CANCEL,
+        state.used < end -> WAIT,
+        !|slice|::copy_bytes_range(@state.input[..], reply, 3, 0, end - 3) -> CANCEL,
+        _ -> {
+            state.used = 0;
+            state.confirm = true;
+            state.length = end - 3;
+            kind
+        }
+    };
+    result
+}
+
+public machine permitted(
+    origin: @[u8],
+    address: @[u8]
+) -> bool8 {
+    let length: u64 = origin.length;
+    length > 8 && length < 268 && address.length > length - 2 && address.length <= 4361 && @address[..6] == "wss://" && @address[6..length - 2] == @origin[8..]
+        && address[length - 2] == 47
+}
+
+public machine confirm_send(
+    state: @mutable State
+) -> bool8 {
+    let accepted: bool8 = !state.confirm || |channel|::emit(3, "");
+    state.confirm = false;
+    accepted
+}
+
+public machine clean_close(
+    state: @State,
+    code: u16
+) -> bool8 {
+    code == 1000 && state.used == 3 && state.input[0] == CLOSE
+}
+
+public data Grant {
+    address: [u8; 4361];
+    length: u64;
+}
+
+public machine authorize(
+    grant: @mutable Grant,
+    origin: @[u8]
+) -> bool8
+    blocks?
+{
+    let length: u64 = match blocks? |frame|::read_field(@mutable grant.address[..]) {
+        |frame|::Integer::Ready { size } -> size,
+        _ -> 0
+    };
+    grant.length = length;
+    length <= 4361 && permitted(origin, @grant.address[..length])
+}

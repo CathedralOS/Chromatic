@@ -135,7 +135,7 @@ def check(test, mode, peer="127.0.0.1"):
         authority = "browser.invalid:" + str(listener.getsockname()[1])
         origin = "https://" + authority
         lab = Peer(test, mode, authority)
-        command = ["node", "tests/socket_http2.mjs", origin, peer, test.ca, mode]
+        command = ["node", "tests/extended_socket.mjs", origin, peer, test.ca, mode]
         with subprocess.Popen(command, cwd=root, stderr=subprocess.PIPE) as child:
             try:
                 for contact in range(3 if mode == "echo" else 2):

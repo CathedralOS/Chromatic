@@ -68,7 +68,7 @@ function decode(origin, bytes, id, styled, http3, pageCache = false, sites) {
 export async function withOrigin(options, run) {
   const grant = authorizeOrigin(options);
   const {origin, peer, caFile, http3, sites, pageCache, stylesheets, cors, transfer, signal,
-    serverEvents, webSockets, webSocketProtocol, webSocketDeflate, http2Socket} = grant;
+    serverEvents, webSockets, webSocketProtocol, webSocketDeflate, extendedSocket} = grant;
   const executable = workers[grant.worker];
   const revision = 'sha256:' + digest(await readFile(executable));
   signal?.throwIfAborted();
@@ -334,7 +334,7 @@ export async function withOrigin(options, run) {
     try {
       await queue;
       if (!active || failed) throw new Error('Origin session ended');
-      return await profileSession(child, read, exited, callback, stop, http2Socket);
+      return await profileSession(child, read, exited, callback, stop, extendedSocket);
     } finally {
       exclusive = false;
     }
