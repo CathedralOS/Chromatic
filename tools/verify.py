@@ -87,6 +87,9 @@ def checks():
     yield "shaping", "python3 tests/shaping.py"
     yield "shaping-reference", "python3 tests/shaping_blink.py"
     yield "shaping-reference", "python3 tests/wrap_blink.py"
+    yield "encoding", "omega build --build-dir build/targets/encoding targets/encoding/build.omg </dev/null"
+    yield "encoding", "python3 tests/encoding.py -v"
+    yield "encoding-reference", "python3 tests/encoding_blink.py"
     yield "hosted", "omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null"
     yield "hosted", "python3 tests/hosted.py -v"
     yield "reference", "python3 tests/ahem.py --backend chromium"
@@ -111,7 +114,7 @@ def validate(inventory):
     roots = sorted(path.name for path in ROOT.glob("*.omg"))
     if roots != ["build.omg"]:
         raise ValueError(f"expected only build.omg at project root, found {roots}")
-    for package in ("source", "tests/omega", "targets/text", "targets/url", "targets/hosted"):
+    for package in ("source", "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/encoding"):
         if not (ROOT / package / "build.omg").is_file():
             raise ValueError(f"missing package entry for {package}")
     units = inventory["units"]
@@ -153,21 +156,24 @@ def digest(path):
     return sha256(Path(path).read_bytes()).hexdigest()
 
 
-def check_hosted_dependencies(upstream):
-    # Fixed sibling paths match targets/hosted/build.omg. Never fetch a dependency or
+def check_dependencies(suite, upstream):
+    # Fixed sibling paths match the optional build plans. Never fetch a dependency or
     # choose a path from metadata. Check before running either build plan.
-    for name in ("Network", "Cryptography"):
+    siblings = {"hosted": ("Network", "Cryptography"), "encoding": ("Strings",),
+                "encoding-reference": ("Strings",)}
+    for name in siblings.get(suite, ()):
         path = ROOT.parent / name
         pin = upstream[name.lower()]["commit"]
         if not (path / ".git").exists() or git("-C", str(path), "rev-parse", "HEAD") != pin:
-            raise ValueError(f"hosted requires {path} at {pin}")
+            raise ValueError(f"{suite} requires {path} at {pin}")
         if git("-C", str(path), "status", "--porcelain", "--untracked-files=all"):
-            raise ValueError(f"hosted requires a clean checkout at {path}")
+            raise ValueError(f"{suite} requires a clean checkout at {path}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
+        "encoding", "encoding-reference",
         "native", "icu", "reference", "all", "hosted", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
     ))
@@ -182,11 +188,13 @@ def main():
         selected.add("latin-pixels")
     if args.suite == "latin-reference" or "latin-pixels" in selected:
         selected.add("latin")
+    if args.suite == "encoding-reference":
+        selected.add("encoding")
     if args.suite == "shaping-reference":
         selected.add("shaping")
     if args.suite == "all":
         selected = {"build", "native", "icu", "reference"}
-    if args.suite in ("native", "reference", "hosted"):
+    if selected & {"native", "reference", "hosted", "encoding"}:
         selected.add("build")
     steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
              for group, command in checks() if group in selected]
@@ -195,11 +203,10 @@ def main():
             print(step["group"], shlex.join(step["argv"]))
         return 0
 
-    if args.suite == "hosted":
-        try:
-            check_hosted_dependencies(data["upstream"])
-        except (ValueError, subprocess.CalledProcessError) as error:
-            parser.error(str(error))
+    try:
+        check_dependencies(args.suite, data["upstream"])
+    except (ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
     compiler = shutil.which("omega")
     if not compiler:
         parser.error("omega is required on PATH, see README.md")
@@ -250,6 +257,8 @@ def main():
                     exit_code=code, status="passed" if code == 0 else "failed")
         if step["group"] == "build" and code == 0:
             report["binary_sha256"] = digest(ROOT / "build/chromatic")
+        if step["group"] == "encoding" and step["argv"][:2] == ["omega", "build"] and code == 0:
+            report["encoding_sha256"] = digest(ROOT / "build/targets/encoding/encoded_document")
         if step["group"] == "latin" and step["argv"][:2] == ["omega", "build"] and code == 0:
             report["latin_sha256"] = digest(ROOT / "build/targets/latin/latin_document")
         if step["group"] == "shaping" and step["argv"][:2] == ["omega", "build"] and code == 0:

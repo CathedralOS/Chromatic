@@ -1,0 +1,43 @@
+// Only the fixed decoder runs in the page. Fixture bytes travel as CDP data.
+import {readFileSync} from 'node:fs';
+import {withChromium} from './session.mjs';
+
+const {upstream} = JSON.parse(readFileSync(new URL('../../docs/inventory.json', import.meta.url)));
+const inputs = JSON.parse(await new Response(process.stdin).text());
+const labels = new Set(['windows-1252', 'utf-8', 'utf-16le', 'utf-16be']);
+if (!Array.isArray(inputs) || !inputs.length || inputs.length > 128 ||
+    !inputs.every(row => Array.isArray(row) && row.length === 2 && labels.has(row[0]) &&
+      typeof row[1] === 'string' && row[1].length <= 8192 &&
+      Buffer.from(row[1], 'base64').toString('base64') === row[1])) {
+  throw new Error('Invalid byte fixtures');
+}
+
+function decode(batch) {
+  return batch.map(([label, data]) => {
+    const bytes = Uint8Array.fromBase64(data);
+    // TextDecoder consumes a matching signature. Choose the effective
+    // encoding up front since it does not override a conflicting label.
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) label = 'utf-16le';
+    else if (bytes[0] === 0xfe && bytes[1] === 0xff) label = 'utf-16be';
+    else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) label = 'utf-8';
+    return new TextDecoder(label).decode(bytes);
+  });
+}
+
+const result = await withChromium(async ({version, revision, createPage}) => {
+  if (version.split('/')[1] !== upstream.chromium.version || revision !== '@' + upstream.chromium.commit) {
+    throw new Error('Chromium reference revision drift');
+  }
+  const {page, close} = await createPage('<!doctype html>');
+  try {
+    const {result: {objectId}} = await page('Runtime.evaluate', {expression: 'document'});
+    const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
+      objectId, functionDeclaration: decode.toString(), arguments: [{value: inputs}], returnByValue: true,
+    });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? 'Decoder failed');
+    return result.value;
+  } finally {
+    await close();
+  }
+});
+console.log(JSON.stringify(result));

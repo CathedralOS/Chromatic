@@ -78,6 +78,14 @@ The Python implementation is an optional cross-check outside the native build.
 Before exposing this path to untrusted pages, bound duplicate attribute lookup
 cost on wide tags and measure allocations on adversarial input sizes.
 
+## Document encoding
+
+The [labelled fixture target](encoding.md) uses Strings for four decoders.
+Before enabling automatic detection, add the HTML label mapping and byte
+prescan with independent transport, declaration and fallback fixtures.
+Preserve the original bytes for restarts and bound the decoded document.
+Keep the authenticated response digest over the original response body.
+
 ## First style steps
 
 The [color module](../source/subsystems/css/color.omg) resolves straight
