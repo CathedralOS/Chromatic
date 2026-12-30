@@ -514,6 +514,20 @@ children of the body. Revisit indexing before allowing focus at arbitrary
 depth. Shadow trees, tab traversal, autofocus, focus events and focus
 styling remain open.
 
+[`:focus-visible`](https://drafts.csswg.org/selectors-4/#the-focus-visible-pseudo)
+adds a heuristic to `:focus`. A focused textbox matches even if it is
+read-only. A focused checkbox initially matches. A pointer transfer to a
+different checkbox hides its indicator. A click on an already focused
+checkbox leaves its indicator unchanged. A successful key press restores
+keyboard indication. Explicit focus and blur preserve this history.
+Clearing a field through `fill` dispatches Backspace on the reference
+backend. Other fills, selection and direct insertion have no key event.
+
+The [focus tests](../tests/automation/agent/focus.mjs) compare the native
+single-row model against the pinned Chromium session. This models selector
+matching only. User preferences, tab order and painting a focus ring
+remain open.
+
 ### Placeholder display
 
 The [placeholder pass](../source/subsystems/html/forms/placeholder.omg)
