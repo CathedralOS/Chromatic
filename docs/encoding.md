@@ -247,3 +247,47 @@ Run `python3 tests/encoding_blink.py` for strict agreement. The
 exact eight differences, including both outputs. A change on either side
 requires review. The native index checks always require the standard
 result.
+
+## ASCII scanning benchmark
+
+The [paired benchmark](../tests/benchmarks/encoding.py) compares two
+standalone decoders. Build the same Chromatic checkout with the same
+Omega compiler and library for both runs. To reproduce the Strings
+comparison, first check out Strings at `e06a3a9` in the sibling directory.
+From Chromatic run
+
+```sh
+omega build --build-dir build/before targets/encoding/build.omg </dev/null
+git -C ../Strings switch --detach 25850d7
+omega build --build-dir build/targets/encoding targets/encoding/build.omg </dev/null
+python3 tests/benchmarks/encoding.py --repeats 9 build/before/encoded_document \
+  build/targets/encoding/encoded_document >build/encoding-times.json
+```
+
+Each pair alternates process order after a warmup. Every output must match
+Python's Windows-1252 decoding for these inputs. Results include process
+startup, input, conversion and output. The report includes binary hashes,
+individual wall and CPU times and median wall times. The gap counts ASCII
+bytes before each `0x80` byte. These cases probe the switch from portable
+scanning to AVX2 feature detection after 128 bytes. They measure neither
+whole-page performance nor all possible byte distributions.
+
+On one shared Linux x86-64 VM with processes pinned to a single CPU,
+Chromatic `bbe42f0` and Omega `7a7089a`, the nine-pair medians were
+
+| Input | Strings e06a3a9 | Strings 25850d7 |
+| --- | ---: | ---: |
+| 65,536 ASCII bytes | 1.92 ms | 2.10 ms |
+| 8,192 bytes, gap 0 | 242.72 ms | 2.17 ms |
+| gap 1 | 258.39 ms | 2.65 ms |
+| gap 15 | 32.28 ms | 2.00 ms |
+| gap 16 | 30.21 ms | 1.91 ms |
+| gap 64 | 9.59 ms | 1.93 ms |
+| gap 127 | 5.68 ms | 1.83 ms |
+| gap 128 | 6.03 ms | 3.60 ms |
+| gap 256 | 3.83 ms | 2.80 ms |
+
+All gap fixtures are 8,192 input bytes. A separate 101-pair ASCII run
+measured 1.97 ms and 1.96 ms. The short ASCII timings vary with process
+startup. CPU feature checks can be particularly costly in a VM. These
+observations carry no cross-machine performance threshold.
