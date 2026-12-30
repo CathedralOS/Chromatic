@@ -1,7 +1,7 @@
 // A page slot outlives one static document. Each replacement uses the
 // selected backend's usual isolated open path. Never pass old bindings to
 // the new document or resolve a queued operation before its predecessor.
-export async function openPage(create, assertActive, html, loader, navigation = null) {
+export async function openPage(create, assertActive, html, loader, navigation = null, live = false) {
   let current = await create(html);
   let queue = Promise.resolve();
 
@@ -45,7 +45,15 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     insertText: (handle, text) => enqueue(doc => doc.insertText(handle, text)),
     screenshot: () => enqueue(doc => doc.screenshot()),
     replaceContent: html => enqueue(previous => replace(previous, html, null)),
-    ...(loader && {
+    ...(live && {
+      navigation: () => enqueue(() => navigation),
+      navigateURL: url => enqueue(previous => navigate(previous, url)),
+      follow: handle => enqueue(previous => {
+        if (!navigation) throw new Error('Expected an origin document');
+        return navigate(previous, previous.linkDestination(handle));
+      }),
+    }),
+    ...(loader && !live && {
       navigation: () => enqueue(() => navigation),
       navigateFixture: name => enqueue(previous => navigate(previous, name)),
       followFixture: (handle, name) => enqueue(previous => {

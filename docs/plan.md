@@ -302,8 +302,10 @@ relative link resolution, matching a link with an approved destination,
 a fresh form snapshot and a checkbox action. The server asserts the exact
 request sequence, including the rejected digest. Optional [per-hop timing](hosted.md#per-hop-timing)
 adds HTTP status, version, byte counts and timing to verified navigation
-results. Live event subscriptions, general URL navigation,
-history and origin-scoped persistence remain open.
+results. [Trusted origin sessions](origin.md) support live HTTPS links,
+private cookies, HSTS and cancellation for a single numeric peer. Live
+event subscriptions, unrestricted browsing, history and persistent storage
+remain open.
 The [WPT image runner](../tests/reftests.py) starts with three infrastructure
 pairs. The first differs by exactly 100 pixels with maximum channel delta
 255. The other two match exactly, exercising both zero-range rules.

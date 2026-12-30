@@ -345,3 +345,28 @@ The same redirect, origin and final digest checks apply. Mutating the
 returned node cannot redirect a load. Following requires a verified source
 document and fails after `replaceContent` until another named load succeeds.
 This is an explicit navigation request with no simulated click or events.
+
+## Live pages from a trusted origin
+
+Use the [origin session](../../docs/origin.md) to open URLs and follow
+links inside one explicitly granted HTTPS origin. Supply the numeric
+peer independently. Choose this mode only when the origin is trusted
+to return changing content, including every redirect and link target.
+The native parser and renderer run without a security sandbox.
+
+```js
+import {withOrigin} from './tools/automation/origin.mjs';
+
+await withOrigin({backend: 'native', origin, peer, caFile}, async browser => {
+  const page = await browser.openURL(origin + '/');
+  const {nodes} = await page.links();
+  const next = nodes.find(link => link.name === 'Next');
+  if (next) await page.follow(next.handle);
+  console.log(await page.navigation());
+  await page.close();
+});
+```
+
+Use `page.navigateURL(url)` for a new absolute URL. An abort signal
+passed as `signal` to withOrigin ends network access for all its pages.
+Cached snapshots and local page actions may still be used until teardown.

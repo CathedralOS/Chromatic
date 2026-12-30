@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/4bdd4841a48efe99d0557f9346a1add7e397fb06)
+Check out [Network](https://github.com/CathedralOS/Network/commit/71e0329013484d2c70d0f189187534ccde59e23f)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
@@ -25,7 +25,11 @@ drift. Use trusted worktrees and trusted system libraries.
 omega build build.omg </dev/null
 omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null
 python3 tests/hosted.py -v
+omega build --build-dir build/targets/origin targets/origin/build.omg </dev/null
+python3 tests/origin.py -v
 ```
+
+The last two commands exercise [live origin sessions](origin.md) in a separate process.
 
 The suite needs Node 24 for the [named-fixture agent test](../tools/automation/README.md#trusted-https-fixtures).
 It creates an ephemeral certificate and loopback HTTPS server. It
@@ -187,7 +191,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/4bdd4841a48efe99d0557f9346a1add7e397fb06/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/71e0329013484d2c70d0f189187534ccde59e23f/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.

@@ -1,0 +1,187 @@
+// One origin, one explicitly chosen numeric peer, one private browser profile.
+// Document URLs and responses stay on the pipes. No pinless fixture fallback.
+use {chromatic_engine}/application/frame.omg;
+use {chromatic_engine}/application/trace.omg;
+use {network_navigation}/browser.omg;
+use {network_navigation}/session.omg as nav;
+use {network_url}/target.omg as url;
+use {network_url}/host.omg as hosts;
+use {network_racing}/race.omg;
+use {network_hosted_http}/pinning.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable grant: [u8; 268];
+    mutable ip: [u8; 64];
+    mutable ca: [u8; 4096];
+    mutable mode: [u8; 16];
+    let g: u64 = argument(1, @mutable grant[..]);
+    let p: u64 = argument(2, @mutable ip[..]);
+    let c: u64 = argument(3, @mutable ca[..]);
+    let m: u64 = argument(4, @mutable mode[..]);
+    let credentials: u8 = match {
+        m == 4 && @mode[..4] == "omit" -> |browser|::OMIT,
+        m == 11 && @mode[..11] == "same-origin" -> |browser|::SAME_ORIGIN,
+        _ -> 255
+    };
+    let result: i32 = match g > 0 && g < 268 && p > 0 && p < 64 && c > 0 && c < 4096 && ca[0] == 47 && credentials != 255 {
+        true -> blocks? open(@grant[..g], @ip[..p], @ca[..c], credentials),
+        false -> 64
+    };
+    |proc|::ProcessExit::exit_process(result)
+}
+
+machine argument(
+    index: u64,
+    b: @mutable [u8]
+) -> u64 {
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, b);
+    transition r {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    }
+}
+
+machine open(
+    grant: @[u8],
+    ip: @[u8],
+    ca: @[u8],
+    credentials: u8
+) -> i32
+    blocks?
+    terminates?
+{
+    let target: |url|::Target = |url|::prepare(grant);
+    let v4: |hosts|::Host = |hosts|::parse(ip, false);
+    let v6: |hosts|::Host = |hosts|::parse(ip, true);
+    mutable endpoint: |race|::Candidate;
+    endpoint.port = target.port;
+    endpoint.grant = 1;
+    match {
+        v4.kind == |hosts|::IPV4 -> {
+            endpoint.family = 4;
+            endpoint.octets = v4.address;
+        },
+        v6.kind == |hosts|::IPV6 -> {
+            endpoint.family = 6;
+            endpoint.octets = v6.address;
+        },
+        _ -> {}
+    };
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: endpoint };
+    mutable state: |browser|::Browser;
+    mutable jobs: [|nav|::Resource; 1];
+    let result: i32 = match {
+        !|pinning|::allowed(route, grant) -> 77,
+        |trace|::write("CHO1") != 0 -> 74,
+        _ -> blocks? session(@mutable state, @mutable jobs, route, grant, ca, credentials, 1024)
+    };
+    |browser|::revoke(@mutable state);
+    result
+}
+
+machine session(
+    state: @mutable |browser|::Browser,
+    jobs: @mutable [|nav|::Resource; 1],
+    route: |pinning|::Destination,
+    grant: @[u8],
+    ca: @[u8],
+    credentials: u8,
+    budget: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable bytes: [u8; 4];
+    let n: u64 = match blocks? |frame|::read_word(@mutable bytes[..], 0) {
+        |frame|::Integer::Ready { size } -> size,
+        _ -> 4364
+    };
+    let result: i32 = match {
+        n == 0 -> 0,
+        budget == 0 || n > 4363 -> 64,
+        blocks? |frame|::read_exact(@mutable jobs[0].address[..n], 0) != 0 -> 64,
+        _ -> {
+            jobs[0].size = n;
+            jobs[0].max_encoded = 262144;
+            jobs[0].max_decoded = 65536;
+            blocks? visit(state, jobs, route, grant, ca, credentials, 0)
+        }
+    };
+    transition {
+        result != 0 || n == 0 || budget == 0 -> result,
+        _ -> blocks? session(state, jobs, route, grant, ca, credentials, budget - 1)
+    }
+}
+
+machine visit(
+    state: @mutable |browser|::Browser,
+    jobs: @mutable [|nav|::Resource; 1],
+    route: |pinning|::Destination,
+    grant: @[u8],
+    ca: @[u8],
+    credentials: u8,
+    hops: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let status: u8 = blocks? |browser|::pages(state, credentials, route, 1, grant, ca, 5000, @mutable jobs[..]);
+    let outcome: u8 = jobs[0].page.outcome;
+    let path: u64 = jobs[0].page.target.path_length;
+    let next: u64 = grant.length +| path;
+    let moved: bool8 = outcome == |nav|::REDIRECT && status == |nav|::STOPPED;
+    let valid: bool8 = (outcome == |nav|::OK || moved) && path > 0 && path <= 4096 && next <= 4363 && |slice|::copy_bytes_range(
+        grant,
+        @mutable jobs[0].address[..],
+        0,
+        0,
+        grant.length
+    ) && |slice|::copy_bytes_range(@jobs[0].page.target.path[..], @mutable jobs[0].address[..], 0, grant.length, path);
+    jobs[0].size = next;
+    transition {
+        status == |nav|::REFUSED || outcome == |nav|::REFUSED -> |frame|::header(1, 0),
+        moved && valid && hops < 5 -> blocks? visit(state, jobs, route, grant, ca, credentials, hops + 1),
+        !valid || status != |nav|::OK || outcome != |nav|::OK || hops > 5 -> |frame|::header(2, 0),
+        _ -> emit(@jobs[0], hops)
+    }
+}
+
+machine emit(
+    job: @|nav|::Resource,
+    hops: u64
+) -> i32 {
+    let n: u64 = job.size;
+    let length: u64 = job.page.length;
+    let media: u64 = job.page.media.length;
+    let html: bool8 = (media == 9 && @job.page.media.bytes[..9] == "text/html") || (media == 24 && @job.page.media.bytes[..24] == "text/html; charset=utf-8");
+    let version: u8 = match job.version {
+        1 -> 1,
+        2 -> 2,
+        _ -> 0
+    };
+    let result: i32 = match {
+        !html || job.page.status != 200 || length > 65536 || n > 4363 || version == 0 || hops > 5 -> |frame|::header(3, 0),
+        |frame|::header(0, 6 +| n +| length) != 0 -> 74,
+        _ -> {
+            let metadata: [u8; 6] = [
+                version,
+                hops as u8,
+                0,
+                0,
+                ((n >> 8) & 255) as u8,
+                (n & 255) as u8
+            ];
+            match |trace|::write(@metadata[..]) == 0 && |trace|::write(@job.address[..n]) == 0 && (length == 0 || |trace|::write(@job.bytes[..length]) == 0) {
+                true -> 0,
+                false -> 74
+            }
+        }
+    };
+    result
+}
