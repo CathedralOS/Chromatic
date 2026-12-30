@@ -209,11 +209,17 @@ prologue. It has no access to a page, realm or external services.
 
 - A statement may be empty, an expression or a single `var` binding.
 - An expression or initializer may be a number, quoted string, boolean,
-  `null` or identifier reference. The [grammar](../source/subsystems/javascript/parser/grammar.omg)
+  `null`, `this` or an identifier reference. The [grammar](../source/subsystems/javascript/parser/grammar.omg)
   also handles repeated dot access and calls on those expressions.
   Properties accept IdentifierName, including reserved words. Calls
   can nest and take a trailing comma after the last argument. Defer
   computed properties, spread arguments and private names.
+- Each [assignment operator](https://tc39.es/ecma262/#sec-assignment-operators)
+  must follow a valid target. Accept identifiers and dot properties.
+  In strict code reject an assignment to `eval` or `arguments`, including
+  escaped spellings. Properties with those names are valid targets.
+  An assignment can start another assignment on the right. Defer
+  destructuring and direct assignments to call results.
 - A [template](#template-literals) without substitutions can start
   an expression or follow a tag, even across a line break. Only an
   untagged template rejects an invalid escape. Report the byte offset
