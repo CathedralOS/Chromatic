@@ -217,20 +217,95 @@ public machine boundary(
     }
 }
 
+// https://url.spec.whatwg.org/#windows-drive-letter
+public machine drive_letter(
+    segment: @[u8]
+) -> bool8
+    reaches none
+{
+    segment.length == 2 && ((segment[0] >= 65 && segment[0] <= 90) || (segment[0] >= 97 && segment[0] <= 122)) && (segment[1] == 58 || segment[1] == 124)
+}
+
+// Detect a drive only when the normalized segment list is empty. Until
+// then the depth alone suffices, even if cancellations expose a drive
+// well after the initial slash. Zero means no protected drive.
+machine drive_root(
+    input: @[u8],
+    start: u64,
+    i: u64,
+    depth: u64
+) -> u64
+    requires start <= i, i <= input.length, depth <= i
+    terminates by input.length - i
+    reaches none
+{
+    let root: u64 = match {
+        i < input.length && input[i] != 47 && input[i] != 92 -> drive_root(input, start, i + 1, depth),
+        _ -> {
+            let segment: @[u8] = @input[start..i];
+            let count: u64 = dots(segment);
+            match {
+                depth == 0 && drive_letter(segment) -> start,
+                i == input.length -> 0,
+                count == 0 -> drive_root(input, i + 1, i + 1, depth + 1),
+                count == 2 && depth > 0 -> drive_root(input, i + 1, i + 1, depth - 1),
+                _ -> drive_root(input, i + 1, i + 1, depth)
+            }
+        }
+    };
+    root
+}
+
+// Shortening a file URL cannot remove its first normalized drive.
+// Resolve only the tail against that root, then append the drive in
+// the same reversed representation as the shared path encoder.
+machine file_path(
+    input: @[u8],
+    output: @mutable [u8]
+) -> u64
+    requires input.length > 0
+    reaches none
+{
+    let root: u64 = drive_root(input, 1, 1, 0);
+    let result: u64 = match {
+        input[0] != 47 && input[0] != 92 -> 0,
+        root == 0 -> path(input, input.length, 0, true, output, 0),
+        root > input.length || input.length - root < 2 -> 0,
+        _ -> {
+            let tail: @[u8] = @input[root + 2..];
+            let size: u64 = path(tail, tail.length, 0, true, output, 0);
+            let drive: [u8; 2] = [input[root], 58u8];
+            match size == 0 && tail.length > 0 {
+                true -> 0,
+                false -> encode(@drive[..], 0, Component::Path, output, size)
+            }
+        }
+    };
+    result
+}
+
+data Mode [copy] {
+    case Network;
+    case File;
+    case Other;
+}
+
 // Special URLs have a root path even when no slash was supplied. For
 // other schemes an absent path serializes to zero bytes. Check each
 // nonempty component for the encoder's zero capacity-failure result.
 machine hierarchical(
     input: @[u8],
     output: @mutable [u8],
-    special: bool8
+    mode: Mode
 ) -> Parts
     reaches none
 {
     mutable failed: Parts;
+    let special: bool8 = !(mode in Mode::Other);
     let split: u64 = boundary(input, 0, false);
     let fragment: u64 = boundary(input, split, true);
     let length: u64 = match {
+        split > 0 && (mode in Mode::File) -> file_path(@input[..split], output),
         split > 0 -> path(@input[..split], split, 0, special, output, 0),
         special -> encode("", 0, Component::Path, output, 0),
         _ -> 0
@@ -268,7 +343,7 @@ public machine serialize(
 ) -> Parts
     reaches none
 {
-    hierarchical(input, output, true)
+    hierarchical(input, output, Mode::Network)
 }
 
 // For a non-special authority suffix or a hostless slash-led path.
@@ -280,5 +355,16 @@ public machine hierarchy(
 ) -> Parts
     reaches none
 {
-    hierarchical(input, output, false)
+    hierarchical(input, output, Mode::Other)
+}
+
+// File suffix after authority processing. Supply a leading slash for a
+// bare path or a drive transferred from the authority into the path.
+public machine file(
+    input: @[u8],
+    output: @mutable [u8]
+) -> Parts
+    reaches none
+{
+    hierarchical(input, output, Mode::File)
 }

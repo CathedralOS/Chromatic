@@ -1,3 +1,4 @@
+use source/subsystems/url/components.omg;
 use source/subsystems/url/ipv6.omg;
 use source/subsystems/url/ipv4.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
@@ -94,6 +95,7 @@ public data Scheme [copy] {
     case Ws;
     case Wss;
     case Ftp;
+    case File;
 }
 
 // Return the offset after a syntactically valid scheme, including its
@@ -151,6 +153,7 @@ public machine scheme(
         starts(input, "ws:", 0) -> Scheme::Ws,
         starts(input, "wss:", 0) -> Scheme::Wss,
         starts(input, "ftp:", 0) -> Scheme::Ftp,
+        starts(input, "file:", 0) -> Scheme::File,
         _ -> Scheme::Other
     };
     result
@@ -168,6 +171,7 @@ public machine width(
         Scheme::Ws -> 3,
         Scheme::Wss -> 4,
         Scheme::Ftp -> 4,
+        Scheme::File -> 5,
         Scheme::Other -> 0
     }
 }
@@ -183,6 +187,7 @@ machine default_port(
         Scheme::Ws -> 80,
         Scheme::Wss -> 443,
         Scheme::Ftp -> 21,
+        Scheme::File -> 65536,
         Scheme::Other -> 65536
     }
 }
@@ -492,6 +497,65 @@ machine parse_host(
     status
 }
 
+machine empty_file_host(
+    record: @mutable Authority,
+    path: u64
+) -> Status
+    reaches none
+{
+    record.user = path;
+    record.host = path;
+    record.host_end = path;
+    record.port = path;
+    record.path = path;
+    record.address = Host::Domain;
+    Status::Ready
+}
+
+// https://url.spec.whatwg.org/#file-host-state
+// File URLs have no credentials or port. Pass the entire host to host
+// parsing, including any colon. A drive in the authority becomes the
+// first path segment, reusing the second slash as its separator.
+machine file_authority(
+    input: @mutable [u8],
+    record: @mutable Authority,
+    start: u64
+) -> Status
+    requires start > 0, start <= input.length
+    reaches none
+{
+    let status: Status = match {
+        input.length - start >= 2 && (input[start] == 47 || input[start] == 92) && (input[start + 1] == 47 || input[start + 1] == 92) -> {
+            let host: u64 = start + 2;
+            let path: u64 = boundary(true, input, host);
+            match {
+                path == host -> empty_file_host(record, path),
+                |components|::drive_letter(@input[host..path]) -> empty_file_host(record, start + 1),
+                _ -> {
+                    record.user = host;
+                    record.host = host;
+                    record.port = path;
+                    record.path = path;
+                    let valid: Status = parse_host(@mutable input[..path], record, host, path);
+                    let end: u64 = record.host_end;
+                    match (valid in Status::Ready) && host <= end && end <= path && @input[host..end] == "localhost" {
+                        true -> empty_file_host(record, path),
+                        false -> valid
+                    }
+                }
+            }
+        },
+        start == input.length || input[start] == 47 || input[start] == 92 || input[start] == 63 || input[start] == 35 -> empty_file_host(record, start),
+        _ -> {
+            // The scheme is already typed, so its colon is available for
+            // the implicit leading slash in a bare file path.
+            input[start - 1] = 47;
+            empty_file_host(record, start - 1)
+        }
+    };
+    status
+}
+
 machine authority(
     input: @mutable [u8],
     record: @mutable Authority
@@ -507,7 +571,7 @@ machine authority(
     };
     let status: Status = match {
         start == 0 || start > input.length -> Status::Unsupported,
-        !special && starts(input, "file:", 0) -> Status::Unsupported,
+        protocol in Scheme::File -> file_authority(input, record, start),
         !special && (input.length - start < 2 || input[start] != 47 || input[start + 1] != 47) -> Status::Unsupported,
         _ -> {
             let user: u64 = match special {
