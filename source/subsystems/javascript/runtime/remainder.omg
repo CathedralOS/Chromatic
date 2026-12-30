@@ -1,63 +1,84 @@
 use {omega}/language/core/float/float.omg as ieee;
+use {omega}/language/core/float/float_operations.omg;
 
-// The largest finite binary64 has leading bit 1023. The smallest
-// positive subnormal has leading bit -1074.
-const MAX_SHIFT: u64 = 2097;
+const INFINITY: u64 = 0x7ff0000000000000;
+const FRACTION: u64 = 0xfffffffffffff;
+const HIDDEN: u64 = 0x10000000000000;
 
-// Long division, discarding each quotient bit. Before subtraction
-// the residual is less than twice the scaled divisor. Consequently
-// every subtraction is exact, even in the subnormal range.
+// A subnormal has the same scale as the smallest normal but no
+// implicit leading bit. The sign has already been removed.
+machine scale(
+    bits: u64
+) -> u64
+    ensures result <= 0x7ff
+    reaches none
+{
+    transition bits < HIDDEN {
+        true -> 1,
+        false -> (bits >> 52u64) & 0x7ffu64
+    }
+}
+
+machine coefficient(
+    bits: u64
+) -> u64
+    ensures result <= 0x1fffffffffffff
+    reaches none
+{
+    transition bits < HIDDEN {
+        true -> bits,
+        false -> (bits & FRACTION) + HIDDEN
+    }
+}
+
+// Compute dividend * 2^gap modulo divisor. After each reduction the
+// remainder has at most 53 bits, leaving room for 11 exact shifts.
+// Even the largest finite exponent gap needs at most 186 shifts.
 machine reduce(
-    residual: f64,
-    divisor: f64,
-    shift: u64
-) -> f64
-    terminates by shift
+    dividend: u64,
+    divisor: u64,
+    gap: u64
+) -> u64
+    requires divisor > 0, divisor <= 0x1fffffffffffff
+    terminates by gap
     reaches none
 {
-    let next: f64 = match residual >= divisor {
-        true -> residual - divisor,
-        false -> residual
-    };
+    let rest: u64 = dividend % divisor;
     transition {
-        shift == 0 || next == 0.0f64 -> next,
-        _ -> reduce(next, divisor * 0.5f64, shift - 1)
+        gap == 0 || rest == 0 -> rest,
+        gap < 11 -> (rest << gap) % divisor,
+        _ -> reduce(rest << 11u64, divisor, gap - 11)
     }
 }
 
-// Keep the last finite multiple if doubling would overflow. Halving
-// during reduction only retraces these exact powers of two.
-machine align(
-    dividend: f64,
-    divisor: f64,
-    shift: u64
-) -> f64
-    requires shift <= MAX_SHIFT
-    terminates by MAX_SHIFT - shift
-    reaches none
-{
-    let twice: f64 = divisor + divisor;
-    transition {
-        shift == MAX_SHIFT || twice > dividend -> reduce(dividend, divisor, shift),
-        _ -> align(dividend, twice, shift + 1)
-    }
-}
-
-// ECMAScript Number::remainder truncates the quotient toward zero.
-// Apply the dividend sign after reduction so exact multiples retain -0.
+// ECMAScript Number::remainder uses the dividend sign, even for zero.
+// Work in integer significands to avoid any rounding of the quotient.
 public machine apply(
     dividend: f64,
     divisor: f64
 ) -> f64
     reaches none
 {
-    let x: f64 = |ieee|::from_bits(|ieee|::to_bits(dividend) & 0x7fffffffffffffffu64);
-    let y: f64 = |ieee|::from_bits(|ieee|::to_bits(divisor) & 0x7fffffffffffffffu64);
+    let x: u64 = |ieee|::to_bits(dividend) & 0x7fffffffffffffffu64;
+    let y: u64 = |ieee|::to_bits(divisor) & 0x7fffffffffffffffu64;
+    let a: u64 = scale(x);
+    let b: u64 = scale(y);
+    let denominator: u64 = coefficient(y);
     let result: f64 = match {
-        x != x || y != y || x == |ieee|::infinity::<f64>() || y == 0.0f64 -> |ieee|::quiet_nan::<f64>(),
-        x < y -> dividend,
-        dividend < 0.0f64 -> -align(x, y, 0),
-        _ -> align(x, y, 0)
+        x >= INFINITY || y > INFINITY || denominator == 0 -> |ieee|::quiet_nan::<f64>(),
+        x < y || a < b -> dividend,
+        _ -> {
+            let rest: u64 = reduce(coefficient(x), denominator, a - b);
+            // Both the integer and the division by 2^52 are exact.
+            // Scaling by the divisor's binade also works at exponent
+            // field one, where a small result can be subnormal.
+            let normalized: f64 = |float_operations|::F64::from_u64(rest) / 4503599627370496.0f64;
+            let magnitude: f64 = normalized * |ieee|::from_bits(b << 52u64);
+            match dividend < 0.0f64 {
+                true -> -magnitude,
+                false -> magnitude
+            }
+        }
     };
     result
 }
