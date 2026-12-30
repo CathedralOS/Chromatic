@@ -4,9 +4,9 @@ import {withChromium} from './session.mjs';
 
 const {upstream} = JSON.parse(readFileSync(new URL('../../docs/inventory.json', import.meta.url)));
 const inputs = JSON.parse(await new Response(process.stdin).text());
-const labels = new Set(['windows-1252', 'utf-8', 'utf-16le', 'utf-16be']);
 if (!Array.isArray(inputs) || !inputs.length || inputs.length > 128 ||
-    !inputs.every(row => Array.isArray(row) && row.length === 2 && labels.has(row[0]) &&
+    !inputs.every(row => Array.isArray(row) && row.length === 2 &&
+      typeof row[0] === 'string' && /^[a-zA-Z0-9_.:\t\n\r\f -]{1,64}$/.test(row[0]) &&
       typeof row[1] === 'string' && row[1].length <= 8192 &&
       Buffer.from(row[1], 'base64').toString('base64') === row[1])) {
   throw new Error('Invalid byte fixtures');
@@ -14,6 +14,10 @@ if (!Array.isArray(inputs) || !inputs.length || inputs.length > 128 ||
 
 function decode(batch) {
   return batch.map(([label, data]) => {
+    const encoding = new TextDecoder(label).encoding;
+    if (!['windows-1252', 'utf-8', 'utf-16le', 'utf-16be'].includes(encoding)) {
+      throw new Error('Unsupported fixture encoding');
+    }
     const bytes = Uint8Array.fromBase64(data);
     // TextDecoder consumes a matching signature. Choose the effective
     // encoding up front since it does not override a conflicting label.

@@ -104,8 +104,9 @@ for deeply nested trees.
 ## Document encoding
 
 The [labelled fixture target](encoding.md) uses Strings for four decoders.
-Before enabling automatic detection, add the HTML label mapping and byte
-prescan with independent transport, declaration and fallback fixtures.
+The engine maps 32 web labels to those decoders. Add the HTML byte prescan
+with independent transport, declaration and fallback fixtures. Handle
+UTF-16 declarations and x-user-defined according to the HTML-specific rules.
 Preserve the original bytes for restarts and bound the decoded document.
 Keep the authenticated response digest over the original response body.
 

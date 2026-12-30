@@ -25,9 +25,22 @@ An independent Psi smoke test uses
 printf '\200\201' | omega run targets/encoding/build.omg -- decode windows-1252
 ```
 
-The two input bytes decode to U+20AC and U+0081. The accepted labels are
-`windows-1252`, `utf-8`, `utf-16le` and `utf-16be`, ignoring ASCII case.
-No aliases or surrounding whitespace are accepted. The [adapter](../targets/encoding/document.omg)
+The two input bytes decode to U+20AC and U+0081. The engine's
+[label resolver](../source/subsystems/encoding/labels.omg) implements the
+[Encoding Standard](https://encoding.spec.whatwg.org/#concept-encoding-get)
+for the four decoders here. It trims leading and trailing ASCII whitespace
+and ignores ASCII case. Vertical tab and nonbreaking space are significant.
+The command accepts at most 1,024 label bytes, including whitespace.
+
+| Decoder | Label count | Examples |
+| --- | ---: | --- |
+| Windows-1252 | 17 | `windows-1252`, `ascii`, `iso-8859-1`, `latin1` |
+| UTF-8 | 6 | `utf-8`, `utf8` |
+| UTF-16LE | 7 | `utf-16le`, `utf-16`, `unicode` |
+| UTF-16BE | 2 | `utf-16be`, `unicodefffe` |
+
+An unknown or unsupported explicit label fails before decoding, even for
+input with a byte order mark. The [adapter](../targets/encoding/document.omg)
 consumes one leading UTF-8 or UTF-16 byte order mark, overriding a valid
 fallback. The [Encoding Standard](https://encoding.spec.whatwg.org/#decode)
 defines no UTF-32 signature. The bytes FF FE 00 00 decode to one U+0000.
@@ -44,11 +57,14 @@ Successful decoding alone does not guarantee a renderable document.
 
 * [Native tests](../tests/encoding.py) check all 256 single-byte inputs
   against ASCII and the pinned WPT Windows-1252 index. The runner extracts
-  one JSON array from the verified resource. It does not execute the WPT
-  JavaScript harness. Tests also cover empty input, size boundaries, invalid
-  labels and PNG equivalence with the existing UTF-8 path.
+  JSON data from checksum-verified WPT resources without running the
+  JavaScript harness. Of 228 labels for 40 encodings, 32 supported labels
+  each have 17 spelling and whitespace cases. The other 196 must fail
+  explicitly. Tests also cover empty input, size boundaries, invalid
+  labels, BOM precedence and PNG equivalence with the UTF-8 path.
 * [Differential tests](../tests/encoding_blink.py) run 21 directed cases
-  and 64 deterministic byte sequences. The [offline page](../tools/reference/encoding.mjs)
+  plus 64 deterministic byte sequences and 32 mixed-whitespace uppercase
+  labels, for 117 comparisons. The [offline page](../tools/reference/encoding.mjs)
   selects the effective encoding by signature, then uses Chromium's
   `TextDecoder` to consume the signature and decode the original bytes.
   This comparison covers scalar output. HTML encoding discovery remains open.
