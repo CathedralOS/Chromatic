@@ -200,6 +200,16 @@ for (const point of [
   rows.push(['numericSpace', "+'4" + unit + "2'"]);
 }
 
+for (const scalar of ['null', '(void 0)', 'true', 'false']) {
+  for (const text of strings) {
+    rows.push(['mixed', scalar + ' + ' + text], ['mixed', text + ' + ' + scalar]);
+  }
+  for (const part of ["'abcdefghij'", "typeof 1", "('discard' && 'b')", "('' + !1 + !1)"]) {
+    rows.push(['mixed', "'a' + (" + scalar + " + " + part + ")"]);
+    rows.push(['mixed', "(" + part + " + " + scalar + ") + 'z'"]);
+  }
+}
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);

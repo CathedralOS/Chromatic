@@ -2,7 +2,7 @@ use subsystems/javascript/parser/expression/lower.omg;
 use subsystems/javascript/parser/expression/tree.omg;
 use subsystems/javascript/runtime/primitive.omg;
 use subsystems/javascript/runtime/coercion.omg;
-use subsystems/javascript/runtime/type_name.omg;
+use subsystems/javascript/runtime/string_result.omg;
 use subsystems/javascript/runtime/literal.omg;
 use subsystems/javascript/source_text.omg as text;
 use subsystems/javascript/string_value.omg as quoted;
@@ -133,10 +133,36 @@ machine finish(
     deliver(result, offset)
 }
 
-// A type name replaces the operand at the original frame base.
-// This keeps adjacent string concatenation valid even for nested typeof.
-machine describe(
-    value: |primitive|::Value,
+// Both typeof and mixed addition replace the frame's live range
+// with one contiguous result. Publish the new end only on success.
+machine publish(
+    written: |string_result|::Result,
+    capacity: u64,
+    cursor: @mutable u64,
+    base: u64,
+    offset: u64
+) -> Step
+    reaches none
+{
+    let result: Step = match written {
+        |string_result|::Result::Full -> Step::Stop { result: Result::Limit },
+        |string_result|::Result::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+        |string_result|::Result::Written { count } -> match {
+            base > capacity || count > capacity - base -> Step::Stop { result: Result::Limit },
+            _ -> {
+                let stop: u64 = base + count;
+                $cursor = stop;
+                Step::Return { value: |primitive|::Value::String { start: base, stop: stop } }
+            }
+        }
+    };
+    result
+}
+
+machine binary(
+    op: @[u8],
+    left: |primitive|::Value,
+    right: |primitive|::Value,
     units: @mutable [u16],
     cursor: @mutable u64,
     base: u64,
@@ -144,23 +170,19 @@ machine describe(
 ) -> Step
     reaches none
 {
-    let limit: Step = Step::Stop { result: Result::Limit };
-    let step: Step = match {
-        base > units.length -> limit,
-        _ -> match |type_name|::store(value, @mutable units[base..]) {
-            |type_name|::Result::Full -> limit,
-            |type_name|::Result::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
-            |type_name|::Result::Written { count } -> match count <= units.length - base {
-                true -> {
-                    let stop: u64 = base + count;
-                    $cursor = stop;
-                    Step::Return { value: |primitive|::Value::String { start: base, stop: stop } }
-                },
-                false -> limit
-            }
-        }
+    let a: bool8 = left in |primitive|::Value::String;
+    let b: bool8 = right in |primitive|::Value::String;
+    let end: u64 = $cursor;
+    let result: Step = match {
+        base > end || end > units.length -> Step::Stop { result: Result::Limit },
+        op == "+" && a != b -> {
+            let scalar: |primitive|::Value = match a { true -> right, false -> left };
+            let joined: |string_result|::Result = |string_result|::join(scalar, b, end - base, @mutable units[base..]);
+            publish(joined, units.length, cursor, base, offset)
+        },
+        _ -> finish(|coercion|::binary(op, left, right, @units[..]), offset, cursor, base)
     };
-    step
+    result
 }
 
 // Complete a parent, or replace its first-child frame before entering
@@ -192,13 +214,12 @@ machine resume(
                     let op: @[u8] = @source[node.start..node.stop];
                     match saved {
                         Frame::Forward { parent as _ } -> Step::Return { value: value },
-                        Frame::Second { base, left,.. } -> {
-                            let result: |primitive|::Value = |coercion|::binary(op, left, value, @units[..]);
-                            finish(result, node.start, cursor, base)
-                        },
+                        Frame::Second { base, left,.. } -> binary(op, left, value, units, cursor, base, node.start),
                         Frame::First { base,.. } ->
                             match {
-                                (node.form in |tree|::Form::Prefix) && op == "typeof" -> describe(value, units, cursor, base, node.start),
+                                base > units.length -> limit,
+                                (node.form in |tree|::Form::Prefix) && op == "typeof" ->
+                                    publish(|string_result|::type_of(value, @mutable units[base..]), units.length, cursor, base, node.start),
                                 node.form in |tree|::Form::Prefix -> finish(|coercion|::prefix(op, value, @units[..]), node.start, cursor, base),
                                 node.form in |tree|::Form::Conditional -> {
                                     let alternate: u64 = nodes[index - 1].first;

@@ -817,7 +817,8 @@ can convert strings to Numbers.
 The [value comparison](verification.md#expression-value-comparison)
 checks native, Psi, Chromium and Firefox together. The optional Strings decoder
 also supports raw UTF-8 in quoted operands. The evaluator concatenates
-adjacent string spans. Continue with mixed-type concatenation, remaining
+adjacent string spans and converts booleans, null and undefined when
+adding them to strings. Continue with Number formatting, remaining
 semicolon insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
