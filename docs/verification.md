@@ -60,6 +60,9 @@ Use `python3 tests/trees.py --backend chromium` for a strict comparison
 or add `--check-baseline` to check the exact expected set of mismatches.
 The [static selector comparison](rendering.md#static-wpt-selector-cases)
 reports unsupported rows separately from cases needing extra setup.
+The [Omega 91593256 evaluation](verification/897d8ea/README.md) records
+117 of 119 commands passing on an earlier snapshot, two timed-out suites
+that passed separately and the hosted and HTTP/3 results.
 The [100-command run at 8565195](verification/8565195/README.md) covers
 Ahem layout, ICU and a separate hosted HTTPS profile.
 The [84-command run at 5ed1e80](verification/5ed1e80/README.md) records
