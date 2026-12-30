@@ -3,6 +3,7 @@ use {system}/virtual_memory/virtual_memory.omg;
 
 public data Kind [copy] {
     case Document;
+    case Fragment;
     case Element;
     case Text;
     case Comment;
@@ -24,6 +25,8 @@ public data Space [copy] {
 public data Node [copy] {
     kind: Kind;
     space: Space;
+    // Reciprocal host/content indices, never DOM parent or child links.
+    template_peer: u64;
     parent: u64;
     first: u64;
     last: u64;
@@ -141,6 +144,60 @@ public machine named(
         false -> false
     };
     found
+}
+
+// Explicit fragment creation keeps the parser's stack of open elements
+// independent of the tree into which it inserts template contents.
+public machine create_contents(
+    store: @mutable Store,
+    host: u64
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    let items: @[Node] = nodes(store);
+    let index: u64 = items.length;
+    let result: u64 = match {
+        host == 0 || host >= index || !named(store, host, "template") -> 0,
+        items[host].template_peer != 0 || items[host].first != 0 || items[host].last != 0 -> 0,
+        _ -> {
+            mutable fragment: Node;
+            fragment.kind = Kind::Fragment;
+            fragment.template_peer = host;
+            match |buffer|::push_in_place::<Node>(@mutable store.nodes, fragment) {
+                false -> 0,
+                true -> {
+                    let updated: @mutable [Node] = |buffer|::as_mut_slice::<Node>(@mutable store.nodes);
+                    match host < updated.length {
+                        false -> 0,
+                        true -> {
+                            updated[host].template_peer = index;
+                            index
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine contents_pair(
+    items: @[Node],
+    host: u64,
+    fragment: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = match {
+        host == 0 || host >= items.length || fragment == 0 || fragment >= items.length -> false,
+        _ -> {
+            let element: Node = items[host];
+            let root: Node = items[fragment];
+            (element.kind in Kind::Element) && (element.space in Space::Html) && element.template_peer == fragment && (root.kind in Kind::Fragment)
+                && root.template_peer == host && root.parent == 0 && root.previous == 0 && root.next == 0
+        }
+    };
+    valid
 }
 
 // A detached node and a document child both have parent zero. Check
@@ -304,7 +361,7 @@ machine insert(
 {
     let start: u64 = store.bytes.length;
     let inserted: u64 = match {
-        !pos.valid || name_length > payload.length -> 0,
+        (kind in Kind::Fragment) || !pos.valid || name_length > payload.length -> 0,
         !|buffer|::extend_bytes_in_place(@mutable store.bytes, payload) -> 0,
         _ -> publish(store, pos, kind, start, name_length, store.bytes.length)
     };
@@ -590,6 +647,7 @@ public machine detach(
 // After reparenting a parent may have a larger ID than its child.
 // Bound the walk by the number of allocated nodes and require an
 // unbroken chain to the document that never visits the excluded node.
+// Include hosts only for cycle prevention, never as fragment parents.
 machine connected(
     items: @[Node],
     cursor: u64,
@@ -602,6 +660,13 @@ machine connected(
     let ok: bool8 = match {
         remaining == 0 || cursor >= items.length || cursor == excluded -> false,
         cursor == 0 -> items[0].kind in Kind::Document,
+        items[cursor].kind in Kind::Fragment -> {
+            let host: u64 = items[cursor].template_peer;
+            match contents_pair(items, host, cursor) {
+                false -> false,
+                true -> connected(items, host, excluded, remaining - 1)
+            }
+        },
         !(items[cursor].kind in Kind::Element) -> false,
         !attached(items, items[cursor].parent, cursor) -> false,
         _ -> connected(items, items[cursor].parent, excluded, remaining - 1)
