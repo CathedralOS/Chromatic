@@ -1,0 +1,242 @@
+use subsystems/javascript/tokens.omg as lex;
+use subsystems/javascript/identifiers.omg as names;
+use subsystems/javascript/words.omg;
+use subsystems/javascript/trivia.omg;
+use subsystems/javascript/punctuation.omg as punct;
+use subsystems/javascript/directives.omg;
+
+// Recognition only. Accepted requires a complete Script in this
+// grammar. Unsupported makes no claim about syntax or execution.
+public data Status [copy] {
+    case Accepted;
+    case Invalid;
+    case Unsupported;
+}
+
+public data Result [copy] {
+    status: Status;
+    next: u64;
+    strict: bool8;
+}
+
+data Phase [copy] {
+    case Statement;
+    case Binding;
+    case Bound;
+    case Initializer;
+    case Reference;
+    case Arguments;
+    case End;
+    case StringStatement(start: u64);
+}
+
+data Action [copy] {
+    case Advance(phase: Phase);
+    case Invalid;
+    case Unsupported;
+}
+
+machine context(
+    strict: bool8
+) -> |words|::Context
+    reaches none
+{
+    |words|::Context {
+        strict: strict,
+        module_code: false,
+        yield_parameter: false,
+        await_parameter: false
+    }
+}
+
+machine binding(
+    kind: |lex|::Kind,
+    raw: @[u8],
+    strict: bool8
+) -> Action
+    reaches none
+{
+    let action: Action = match kind {
+        |lex|::Kind::Identifier { escaped } -> {
+            let word: |words|::Class = |words|::classify(raw, escaped);
+            match |words|::binding_identifier(word, context(strict)) {
+                true -> Action::Advance { phase: Phase::Bound },
+                false -> Action::Invalid
+            }
+        },
+        |lex|::Kind::Punctuation ->
+            match raw == "[" || raw == "{" {
+                true -> Action::Unsupported,
+                false -> Action::Invalid
+            },
+        _ -> Action::Invalid
+    };
+    action
+}
+
+machine primary(
+    kind: |lex|::Kind,
+    raw: @[u8],
+    start: u64,
+    statement: bool8,
+    strict: bool8
+) -> Action
+    reaches none
+{
+    let complete: Action = Action::Advance { phase: Phase::End };
+    let action: Action = match kind {
+        |lex|::Kind::Identifier { escaped } -> {
+            let word: |words|::Class = |words|::classify(raw, escaped);
+            let reference: bool8 = |words|::identifier_reference(word, context(strict));
+            match {
+                statement && raw == "var" -> Action::Advance { phase: Phase::Binding },
+                raw == "true" || raw == "false" || raw == "null" -> complete,
+                reference -> Action::Advance { phase: Phase::Reference },
+                _ -> Action::Unsupported
+            }
+        },
+        |lex|::Kind::Numeric { form as _, bigint as _ } -> complete,
+        |lex|::Kind::Quoted { escaped as _, legacy as _ } ->
+            match statement {
+                true -> Action::Advance { phase: Phase::StringStatement { start: start } },
+                false -> complete
+            },
+        _ -> Action::Unsupported
+    };
+    action
+}
+
+// A terminator is explicit or inserted at EOF. Further ASI cases
+// require a decision about whether a following token can continue
+// this expression. Do not commit a directive before that decision.
+machine step(
+    phase: Phase,
+    token: |lex|::Token,
+    raw: @[u8],
+    strict: bool8
+) -> Action
+    reaches none
+{
+    let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";";
+    let action: Action = match {
+        phase in Phase::Binding -> binding(token.kind, raw, strict),
+        phase in Phase::Arguments ->
+            match {
+                raw == ")" -> Action::Advance { phase: Phase::End },
+                terminator -> Action::Invalid,
+                _ -> Action::Unsupported
+            },
+        (phase in Phase::Initializer) && terminator -> Action::Invalid,
+        terminator -> Action::Advance { phase: Phase::Statement },
+        (phase in Phase::Bound) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
+        (phase in Phase::Reference) && raw == "(" -> Action::Advance { phase: Phase::Arguments },
+        (phase in Phase::Statement) || (phase in Phase::Initializer) -> primary(token.kind, raw, token.start, phase in Phase::Statement, strict),
+        _ -> Action::Unsupported
+    };
+    action
+}
+
+machine update(
+    input: @[u8],
+    end: u64,
+    phase: Phase,
+    next: Phase,
+    scope: |directives|::Prologue
+) -> |directives|::Prologue
+    requires end <= input.length
+    reaches none
+{
+    let result: |directives|::Prologue = match next in Phase::StringStatement {
+        true -> scope,
+        false ->
+            match phase {
+                Phase::StringStatement { start } ->
+                    match start <= end {
+                        true -> |directives|::expression(scope, input, start, end),
+                        false -> |directives|::finish(scope)
+                    },
+                _ -> |directives|::finish(scope)
+            }
+    };
+    result
+}
+
+machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    i: u64,
+    phase: Phase,
+    scope: |directives|::Prologue
+) -> Result
+    requires i <= input.length
+    ensures result.next <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let goal: |punct|::Goal = match (phase in Phase::Statement) || (phase in Phase::Initializer) {
+        true -> |punct|::Goal::RegExp,
+        false -> |punct|::Goal::Div
+    };
+    let token: |lex|::Token = |lex|::scan_with::<Read, Check>(input, i, |trivia|::Goal::Script, goal, scope.strict);
+    let unsupported: Result = Result {
+        status: Status::Unsupported,
+        next: token.start,
+        strict: scope.strict
+    };
+    let result: Result = match {
+        token.kind in |lex|::Kind::Invalid -> Result {
+                status: Status::Invalid,
+                next: token.next,
+                strict: scope.strict
+            },
+        token.kind in |lex|::Kind::Unsupported -> unsupported,
+        _ ->
+            match step(phase, token, @input[token.start..token.next], scope.strict) {
+                Action::Unsupported -> unsupported,
+                Action::Invalid -> Result {
+                        status: Status::Invalid,
+                        next: token.start,
+                        strict: scope.strict
+                    },
+                Action::Advance { phase as next } -> {
+                    let state: |directives|::Prologue = update(input, i, phase, next, scope);
+                    match state.phase {
+                        |directives|::Phase::Invalid { offset } ->
+                            match offset <= input.length {
+                                true -> Result { status: Status::Invalid, next: offset, strict: state.strict },
+                                false -> unsupported
+                            },
+                        _ ->
+                            match {
+                                token.kind in |lex|::Kind::End -> Result {
+                                        status: Status::Accepted,
+                                        next: input.length,
+                                        strict: state.strict
+                                    },
+                                token.next == i -> unsupported,
+                                _ -> run::<Read,
+                                Check>(input, token.next, next, state)
+                            }
+                    }
+                }
+            }
+    };
+    result
+}
+
+public machine parse_with<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8]
+) -> Result
+    ensures result.next <= input.length
+    reaches none
+{
+    run::<Read, Check>(input, 0, Phase::Statement, |directives|::begin(false))
+}
+
+public machine parse(
+    input: @[u8]
+) -> Result
+    ensures result.next <= input.length
+    reaches none
+{
+    parse_with::<|lex|::ascii, |names|::ascii_lookahead>(input)
+}
