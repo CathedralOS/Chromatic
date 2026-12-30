@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/a2d300dd70ebdcb22c3cfb588d9bfcc2a079bef6)
+Check out [Network](https://github.com/CathedralOS/Network/commit/9bbf1bf527698df021f3efe6e4abe3fd54c8597f)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
@@ -212,7 +212,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/a2d300dd70ebdcb22c3cfb588d9bfcc2a079bef6/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/9bbf1bf527698df021f3efe6e4abe3fd54c8597f/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.

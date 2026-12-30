@@ -23,6 +23,7 @@ public data Delivery [copy] {
     # 6 case Put;
     # 7 case Range;
     # 8 case Follow;
+    # 9 case Revalidate;
 }
 
 public machine delivery(
@@ -36,6 +37,7 @@ public machine delivery(
         option == "cors-put" -> Delivery::Put,
         option == "cors-range" -> Delivery::Range,
         option == "cors-follow" -> Delivery::Follow,
+        option == "cors-refresh" -> Delivery::Revalidate,
         _ -> Delivery::None
     }
 }
@@ -43,7 +45,7 @@ public machine delivery(
 public machine get_stream(
     mode: Delivery
 ) -> bool8 {
-    mode == Delivery::Stream || mode == Delivery::CachedStream || mode == Delivery::Follow
+    mode == Delivery::Stream || mode == Delivery::CachedStream || mode == Delivery::Follow || mode == Delivery::Revalidate
 }
 
 public machine streaming(
@@ -66,6 +68,45 @@ public machine claim(
         false -> {}
     };
     allowed
+}
+
+// Existing grants use the plain command. Only the refresh grant reads
+// a second control word. It cannot change the URL or supply a validator.
+public data Action [copy] {
+    # 1 case Read;
+    # 2 case Discard;
+    # 3 case Invalid;
+}
+
+public machine action(
+    mode: Delivery
+) -> Action
+    blocks?
+{
+    mutable bytes: [u8; 4];
+    let result: Action = match mode == Delivery::Revalidate {
+        false -> Action::Read,
+        true ->
+            match blocks? |frame|::read_word(@mutable bytes[..], 0) {
+                |frame|::Integer::Ready { size } ->
+                    match size {
+                        1 -> Action::Read,
+                        2 -> Action::Discard,
+                        _ -> Action::Invalid
+                    },
+                _ -> Action::Invalid
+            }
+    };
+    result
+}
+
+public machine discarded(
+) -> i32 {
+    let emitted: bool8 = |channel|::emit(4, "");
+    transition emitted {
+        true -> 0,
+        false -> 74
+    }
 }
 
 public data Permission {
@@ -184,6 +225,7 @@ public machine authorize<State, const Add: Append<State>>(
         mode == Delivery::Range && (header_length != 0 || !(blocks? |ranges|::read(@mutable permission.window, permission.options))) -> false,
         mode == Delivery::Put && (permission.put_limit == 0 || permission.put_limit > 65536) -> false,
         mode == Delivery::None || (mode == Delivery::Events && (permission.options || header_length != 0)) -> false,
+        mode == Delivery::Revalidate && (!permission.options || header_length != 0) -> false,
         mode == Delivery::CachedStream && (!permission.options || header_length == 0) -> false,
         length == 0 || length > 4363 || peer_length == 0 || peer_length > 63 || option_length != 1 || option[0] > 1 || header_length > 256 -> false,
         _ -> {
