@@ -62,11 +62,28 @@ function resolverArguments(config, doq = false) {
   return [peer, String(port), identity, caFile, transport];
 }
 
-function profileAddress(address) {
-  const bytes = Buffer.from(address);
+function startupField(value) {
+  const bytes = Buffer.from(value);
   const size = Buffer.alloc(4);
   size.writeUInt32BE(bytes.length);
   return Buffer.concat([size, bytes]);
+}
+
+function stylesheetAsset(origin, http3Source, asset) {
+  const names = ['url', 'peer', 'integrity'];
+  if (!asset || typeof asset !== 'object' || Reflect.ownKeys(asset).length !== names.length ||
+      !names.every(name => Object.hasOwn(asset, name))) throw new TypeError('Invalid stylesheet asset grant');
+  const {url, peer, integrity} = asset;
+  const target = boundedText(url, 4096) && URL.parse(url);
+  if (!target || target.protocol !== 'https:' || target.origin === origin || target.href !== url ||
+      !url.startsWith(target.origin + '/') || url.includes('#') || !numericAddress(peer) ||
+      (http3Source && isIP(http3Source) !== isIP(peer)) || typeof integrity !== 'string' ||
+      !/^sha256-[A-Za-z0-9+/]{43}=$/.test(integrity)) throw new TypeError('Invalid stylesheet asset grant');
+  const pin = Buffer.from(integrity.slice(7), 'base64');
+  if (pin.length !== 32 || 'sha256-' + pin.toString('base64') !== integrity) {
+    throw new TypeError('Invalid stylesheet integrity grant');
+  }
+  return Buffer.concat([startupField(url), startupField(peer), startupField(pin)]);
 }
 
 export function authorizeOrigin(options) {
@@ -128,6 +145,9 @@ export function authorizeOrigin(options) {
       shared || subscription || cors || transfer))) {
     throw new TypeError('Invalid page cache grant');
   }
+  const asset = 'stylesheetAsset' in options;
+  if (asset && (!pageCache || !stylesheets || resolver)) throw new TypeError('Invalid stylesheet asset grant');
+  const sheet = asset ? stylesheetAsset(origin, http3Source, options.stylesheetAsset) : undefined;
   const alternate = http3AlternativePort !== undefined;
   const sites = 'navigationOrigins' in options
     ? navigationGrants(origin, options.navigationOrigins, http3Source, stylesheets, pageCache)
@@ -159,6 +179,7 @@ export function authorizeOrigin(options) {
     if (alternate) args.push('alt=' + http3AlternativePort);
   }
   if (sites) args.push(...sites.args);
+  else if (sheet) args.push('asset-styles');
   else if (pageCache && resolver) args.push(stylesheets ? 'signed-styles' : 'signed-cache');
   else if (pageCache) args.push(stylesheets ? 'cached-styles' : 'page-cache');
   if (cors) {
@@ -173,8 +194,8 @@ export function authorizeOrigin(options) {
 
   const worker = doq ? 'quicConfirmed' : http3 ? (resolver ? 'quicValidated' : 'quic') : (resolver ? 'validated' : 'https');
   const protocol = pageCache ? (stylesheets ? 'CHC2' : 'CHC1') : (stylesheets ? 'CHO2' : 'CHO1');
-  const setup = shared || subscription ? profileAddress(subscription ? profileEventSource : profileSocket)
-    : cors?.setup ?? transfer?.setup;
+  const setup = shared || subscription ? startupField(subscription ? profileEventSource : profileSocket)
+    : cors?.setup ?? transfer?.setup ?? sheet;
 
   // Pools require direct transport. Ordered batches can use an explicit
   // proxy, while signed profiles revalidate authority between page loads.

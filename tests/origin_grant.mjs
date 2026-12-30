@@ -62,7 +62,21 @@ assert(eventGrant.allowProfileEvents && !eventGrant.allowProfileSocket);
 assert.equal(address(eventGrant.setup), events.profileEventSource);
 assert.equal(address(grant({...styles, ...profile}, 'https', ['profile-styles'], 'CHO2').setup), profile.profileSocket);
 
+const stylesheetAsset = {
+  url: 'https://static.invalid/style.css', peer: '192.0.2.25',
+  integrity: 'sha256-' + Buffer.alloc(32, 25).toString('base64'),
+};
+const styled = {...styles, ...pageCache, stylesheetAsset};
+const asset = grant(styled, 'https', ['asset-styles'], 'CHC2');
+assert.equal(address(asset.setup), stylesheetAsset.url);
+assert.deepEqual(asset.setup.subarray(-32), Buffer.alloc(32, 25));
+grant({...styled, ...http3}, 'quic', [http3.http3Source, 'asset-styles'], 'CHC2');
+
 for (const invalid of [
+  {stylesheetAsset}, {...styles, stylesheetAsset}, {...pageCache, stylesheetAsset},
+  {...styled, ...dnssec}, {...styled, ...proxy}, {...styled, ...sites}, {...styled, ...stream},
+  {...styled, credentials: 'same-origin'}, {...styled, ...http3, stylesheetAsset: {...stylesheetAsset, peer: '::1'}},
+  {...styled, stylesheetAsset: {...stylesheetAsset, integrity: 'sha256-' + 'A'.repeat(42) + 'B='}},
   {peer: 'localhost'}, {caFile: 'ca.pem'}, {origin: direct.origin + '/'}, {http3Source: '::1'},
   {dnssec: {...dnssec.dnssec, anchorFile: undefined}}, {...doq, ...http3, ...dnssec}, doq,
   {...dnssec, ...proxy}, {...http3, ...proxy}, {...dnssec, ...sites}, {...sites, ...pageCache, ...styles},

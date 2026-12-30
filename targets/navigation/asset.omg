@@ -1,0 +1,138 @@
+// One immutable startup route. Parsing it cannot open a connection.
+use {chromatic_engine}/application/frame.omg;
+use {chromatic_fixture}/sheets.omg;
+use {chromatic_fixture}/subresource.omg;
+use {network_url}/target.omg as url;
+use {network_racing}/race.omg;
+use {network_navigation}/session.omg as nav;
+use {omega}/language/core/collections/slice.omg;
+use grants.omg;
+use styles.omg;
+
+// Encoded and decoded bodies have independent ceilings. Both worker
+// profiles share these deadlines and one private entry per active grant.
+public const MAX_ENCODED: u64 = 65536;
+public const MAX_DECODED: u64 = 65536;
+public const HEADER_MS: u32 = 3000;
+public const IDLE_MS: u32 = 3000;
+public const TOTAL_MS: u32 = 5000;
+
+public data Permission {
+    key: |sheets|::Asset;
+    origin_length: u64;
+    peer: |race|::Candidate;
+}
+
+public machine bind(
+    state: @mutable |styles|::Discovery,
+    permission: @Permission
+) {
+    state.links.asset = permission.key;
+}
+
+public machine selected(
+    state: @|styles|::Discovery
+) -> bool8 {
+    state.links.external
+}
+
+machine field(
+    bytes: @mutable [u8]
+) -> u64
+    blocks?
+{
+    let length: u64 = match blocks? |frame|::read_field(bytes) {
+        |frame|::Integer::Ready { size } -> size,
+        _ -> 0
+    };
+    length
+}
+
+public machine authorize(
+    permission: @mutable Permission,
+    source: @[u8],
+    family: u8
+) -> bool8
+    blocks?
+{
+    mutable address: [u8; 64];
+    let length: u64 = blocks? field(@mutable permission.key.address[..]);
+    let peer_length: u64 = blocks? field(@mutable address[..]);
+    let pin_length: u64 = blocks? field(@mutable permission.key.pin[..]);
+    let valid: bool8 = match length > 0 && length <= 4096 && peer_length > 0 && peer_length < 64 && pin_length == 32 {
+        false -> false,
+        true -> {
+            let target: |url|::Target = |url|::prepare(@permission.key.address[..length]);
+            let origin_length: u64 = target.origin_length;
+            let path_length: u64 = target.path_length;
+            permission.peer = |grants|::endpoint(@address[..peer_length], target.port, 2);
+            permission.origin_length = origin_length;
+            permission.key.length = length;
+            target.status == |url|::OK && target.tls && target.host_kind == |url|::DOMAIN && origin_length > 0 && origin_length <= 267 && origin_length < length
+                && path_length == length - origin_length && path_length <= 4096 && !|slice|::bytes_equal(source, @target.origin[..origin_length])
+                && |slice|::bytes_equal(@permission.key.address[..origin_length], @target.origin[..origin_length]) && |slice|::bytes_equal(
+                @permission.key.address[origin_length..length],
+                @target.path[..path_length]
+            ) && permission.peer.family != 0 && (family == 0 || family == permission.peer.family)
+        }
+    };
+    valid
+}
+
+public machine verified(
+    pin: @[u8],
+    decoded: @[u8]
+) -> bool8 {
+    |subresource|::verified(pin, decoded)
+}
+
+// The specialized provider admits only 200 with a single text/css field.
+// Preserve the same verification and attachment path for both transports.
+public machine attach(
+    sheet: @mutable |nav|::Resource,
+    accepted: bool8,
+    length: u64
+) -> u8 {
+    let complete: bool8 = accepted && length <= 65536 && |slice|::copy_bytes_range("text/css", @mutable sheet.page.media.bytes[..], 0, 0, 8);
+    sheet.page.media.present = complete;
+    sheet.page.media.length = match complete {
+        true -> 8,
+        false -> 0
+    };
+    sheet.page.status = match complete {
+        true -> 200,
+        false -> 0
+    };
+    sheet.page.length = match complete {
+        true -> length,
+        false -> 0
+    };
+    sheet.page.outcome = match complete {
+        true -> |nav|::OK,
+        false -> |nav|::REFUSED
+    };
+    sheet.page.outcome
+}
+
+public data Destination<'request> {
+    origin: @'request [u8];
+    path: @'request [u8];
+    pin: @'request [u8];
+}
+
+public machine split<'request>(
+    permission: @'request Permission
+) -> Destination<'request> {
+    let origin_length: u64 = permission.origin_length;
+    let length: u64 = permission.key.length;
+    let result: Destination = match origin_length > 0 && origin_length < length && length <= 4096 {
+        true ->
+            Destination {
+                origin: @permission.key.address[..origin_length],
+                path: @permission.key.address[origin_length..length],
+                pin: @permission.key.pin[..]
+            },
+        false -> Destination { origin: "", path: "", pin: "" }
+    };
+    result
+}

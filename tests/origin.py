@@ -264,6 +264,10 @@ class Origin(unittest.TestCase):
         self.assertEqual(self.seen, [(*request, ["gzip, deflate, br, zstd"]) for request in EXPECTED])
         self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
 
+    def test_stylesheet_asset(self):
+        import stylesheet_asset
+        stylesheet_asset.check(self, False)
+
     def test_cached_styles(self):
         import cached_styles
         self.serve("127.0.0.1", handler=cached_styles.Peer)

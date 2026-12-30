@@ -1,0 +1,184 @@
+"""A two-origin status dashboard with one anonymous, pinned stylesheet."""
+from base64 import b64encode
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+import gzip
+import os
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+CSS = b"div{background-color:navy;height:23px}"
+PIN = "sha256-" + b64encode(sha256(CSS).digest()).decode()
+PAGE = "https://status.fixture.test:"
+ASSET = "https://static.fixture.test:"
+PAGE_PEER = "127.0.0.1"
+ASSET_PEER = "127.0.0.2"
+
+
+def documents(asset):
+    link = f'<link rel=stylesheet crossorigin=anonymous integrity="{PIN}" href="{asset}/status.css">'
+    variants = {
+        "status": link, "inactive": link.replace("rel=", "disabled rel="),
+        "wrong": link.replace(PIN, "sha256-" + b64encode(bytes(32)).decode()),
+        "other": link.replace(asset, "https://elsewhere.invalid"),
+        "query": link.replace("status.css", "status.css?changed"),
+        "mode": link.replace("anonymous", "use-credentials"),
+        "implicit": link.replace("crossorigin=anonymous", ""),
+        "missing": link.replace(f'integrity="{PIN}"', ""),
+        "duplicate": link.replace("anonymous", "anonymous CROSSORIGIN=anonymous"),
+        "mixed": '<link rel=stylesheet href="/never.css">' + link,
+        "reverse": link + '<link rel=stylesheet href="/never.css">',
+        "local": '<link rel=stylesheet href="/local.css">',
+    }
+    for name in ["private", "replaced", "wild", "moved", "absent"]:
+        variants[name] = link.replace("status.css", name + ".css")
+    return {"/local.css": CSS} | {"/" + key: ("<!doctype html>" + value + "<body><div></div>").encode()
+                                  for key, value in variants.items()}
+
+
+def check(test, quic):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        ca = root / "cert.pem"
+        key = root / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-nodes", "-days", "1", "-subj", "/CN=status.fixture.test", "-addext",
+                        "subjectAltName=DNS:status.fixture.test,DNS:static.fixture.test",
+                        "-keyout", key, "-out", ca], check=True, timeout=10)
+        if quic:
+            run_quic(test, root, ca)
+        else:
+            run_tcp(test, ca, key)
+
+
+def raw_refusals(test, ca, origin, asset, quic):
+    executable = "origin_quic" if quic else "origin"
+    worker = ROOT / "build" / "targets" / executable / ("chromatic_" + executable)
+    route = [PAGE_PEER] if quic else []
+    url = asset + "/status.css"
+    digest = sha256(CSS).digest()
+    for credentials, address, peer, pin, extra in [
+        ("same-origin", url, ASSET_PEER, digest, []),
+        ("omit", origin + "/status.css", ASSET_PEER, digest, []),
+        ("omit", url + "#changed", ASSET_PEER, digest, []),
+        ("omit", url, "localhost", digest, []),
+        ("omit", url, ASSET_PEER, digest[:-1], []),
+        ("omit", url, ASSET_PEER, digest, ["styles"]),
+    ]:
+        fields = [address.encode(), peer.encode(), pin]
+        startup = b"".join(len(field).to_bytes(4, "big") + field for field in fields)
+        command = [worker, origin, PAGE_PEER, ca, credentials, *route, "asset-styles", *extra]
+        attempt = subprocess.run(command, cwd=ROOT, input=startup, capture_output=True, timeout=5)
+        test.assertEqual((attempt.returncode, attempt.stdout), (64, b""))
+
+
+def visit(test, ca, origin, asset, quic):
+    raw_refusals(test, ca, origin, asset, quic)
+    command = ["node", "tests/stylesheet_asset.mjs", origin, asset, ca, PIN]
+    if quic:
+        command.append(PAGE_PEER)
+    result = subprocess.run(command, cwd=ROOT, timeout=55, capture_output=True)
+    test.assertEqual(result.returncode, 0, result.stderr[-1800:])
+
+
+def transcript(origin, asset):
+    def page(path):
+        return (origin[8:], PAGE_PEER, "GET", "/" + path, "", "", "", "")
+
+    def sheet(name):
+        return (asset[8:], ASSET_PEER, "GET", "/" + name + ".css", origin, "", "", "")
+
+    expected = [page("status"), sheet("status"), page("status")]
+    expected += [page(name) for name in ("wrong", "other", "query", "mode", "implicit", "missing",
+                                        "duplicate", "mixed", "reverse", "inactive", "local", "local.css", "status")]
+    expected += [page("status"), sheet("status"), page("status"), sheet("status")]
+    expected += [page("private"), sheet("private")] * 2
+    for name in ("replaced", "wild", "moved", "absent"):
+        expected += [page(name), sheet(name)]
+    return expected + [page("status")]
+
+
+def run_tcp(test, ca, key):
+    observed = []
+
+    class Peer(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            observed.append((self.headers["host"], self.server.server_address[0], self.command, self.path,
+                             *(self.headers.get(name, "") for name in ("Origin", "Cookie", "Authorization", "If-None-Match"))))
+            if self.server is pages:
+                body = content.get(self.path, b"")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/css" if self.path == "/local.css" else "text/html")
+                self.send_header("Cache-Control", "no-store")
+            else:
+                body = gzip.compress(b"changed" if self.path == "/replaced.css" else CSS)
+                self.send_response(307 if self.path == "/moved.css" else 200)
+                self.send_header("Location", "/never.css")
+                self.send_header("Content-Type", "text/css")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Cache-Control", "no-store, max-age=300" if self.path == "/private.css" else "max-age=300")
+                self.send_header("Vary", "Origin, Accept-Encoding")
+                if self.path != "/absent.css":
+                    self.send_header("Access-Control-Allow-Origin", "*" if self.path == "/wild.css" else origin)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(ca, key)
+    with HTTPServer((PAGE_PEER, 0), Peer) as pages, HTTPServer((ASSET_PEER, 0), Peer) as sheets:
+        origin = PAGE + str(pages.server_port)
+        asset = ASSET + str(sheets.server_port)
+        content = documents(asset)
+        for server in pages, sheets:
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            visit(test, ca, origin, asset, False)
+            test.assertEqual(observed, transcript(origin, asset))
+        finally:
+            pages.shutdown()
+            sheets.shutdown()
+
+
+def port(peer):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        listener.bind((peer, 0))
+        return str(listener.getsockname()[1])
+
+
+def run_quic(test, root, ca):
+    page_port = port(PAGE_PEER)
+    asset_port = port(ASSET_PEER)
+    origin = PAGE + page_port
+    asset = ASSET + asset_port
+    public = root / "public"
+    public.mkdir()
+    for path, body in documents(asset).items():
+        (public / path[1:]).write_bytes(body)
+    for name in ("status", "wild", "replaced", "absent", "private"):
+        (public / (name + ".css")).write_bytes(gzip.compress(CSS if name != "replaced" else b"changed"))
+    config = (ROOT / "tests/stylesheet_asset.conf").read_text()
+    (root / "peer.conf").write_text(config.replace("PAGE_PORT", page_port).replace("ASSET_PORT", asset_port))
+    peer = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", str(root) + "/",
+                             "-c", "peer.conf", "-e", "stderr"])
+    try:
+        time.sleep(.3)
+        test.assertIsNone(peer.poll())
+        visit(test, ca, origin, asset, True)
+        lines = (root / "observed.log").read_text().splitlines()
+        test.assertEqual([tuple(line.split("|")) for line in lines], transcript(origin, asset))
+    finally:
+        peer.terminate()
+        peer.wait(timeout=5)
