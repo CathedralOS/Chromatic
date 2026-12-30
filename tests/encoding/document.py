@@ -5,9 +5,9 @@ from subprocess import run
 from tempfile import TemporaryDirectory
 import unittest
 
-from encoding_multibyte import cjk_cases, gb_cases, iso2022_cases
-from paint import invoke as paint
-from corpus import ROOT, UPSTREAM, pinned_file, wpt_file
+from .multibyte import cjk_cases, gb_cases, iso2022_cases
+from ..rendering.paint import invoke as paint
+from ..corpus import ROOT, UPSTREAM, pinned_file, wpt_file
 
 EXE = ROOT / "build/targets/encoding/encoded_document"
 BAD = "\ufffd"

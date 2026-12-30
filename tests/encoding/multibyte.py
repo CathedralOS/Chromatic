@@ -2,7 +2,7 @@
 import json
 import re
 
-from corpus import UPSTREAM, wpt_file
+from ..corpus import UPSTREAM, wpt_file
 
 BAD = "\ufffd"
 

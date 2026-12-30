@@ -27,9 +27,10 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [tests](../tests) | Integration tests, pinned corpus runners and differential checks. |
 | [tests/automation](../tests/automation) | Native session and binding tests, plus agent comparisons against pinned Chromium. |
 | [tests/css](../tests/css) | Selector queries, color data, computed styles and embedded sheets. |
+| [tests/encoding](../tests/encoding) | Document decoding, multibyte fixtures and reference comparisons. Decoded pages share the [offline paint helper](../tests/rendering/paint.py) with rendering tests. |
 | [tests/html](../tests/html) | Tokenizer, attribute, document, fragment and compatibility mode tests. The tree comparison runner checks pinned WPT data against native and Chromium outputs. |
 | [tests/javascript](../tests/javascript) | Test262 archive integrity, execution inventory, syntax and primitive value comparisons. |
-| [tests/rendering](../tests/rendering) | Block geometry and pixel tests. The shared [capture helper](../tests/rendering/reference.py) verifies Chromium identity and batch size for queries, styles, boxes and screenshots. |
+| [tests/rendering](../tests/rendering) | Block geometry, PNG encoding, paint and WPT pixel comparisons. The shared [capture helper](../tests/rendering/reference.py) verifies Chromium identity and batch size for queries, styles, boxes and screenshots. |
 | [tests/rendering/text](../tests/rendering/text) | Ahem and Latin layout, shaping, font outlines, glyph masks and session checks. Pixel comparisons share the [native PNG reader](../tests/rendering/png.py) with the encoder tests. |
 | [tests/reference](../tests/reference) | Chromium capture, session isolation, tree probes, [Firefox identity checks](../tests/reference/firefox.py) and native/Psi newline comparison. |
 | [tests/url](../tests/url) | URL constructor, file and IDNA comparisons. Shared transport validates native frames and reference results. |
@@ -38,8 +39,9 @@ Executables import its public definitions through `{chromatic_engine}`.
 
 Run the HTML checks as modules, for example `python3 -m tests.html.tree_runner`.
 Keep `tests/html/` a namespace package without `__init__.py`. Direct
-scripts under `tests/` put that directory first on Python’s import path
-and need the standard library’s `html.parser`.
+scripts under `tests/` put that directory first on Python’s import path.
+An initializer would shadow the standard library’s `html` package for
+those scripts and their dependencies.
 
 ## Dependency direction
 

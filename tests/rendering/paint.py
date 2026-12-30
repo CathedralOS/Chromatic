@@ -3,9 +3,9 @@ from subprocess import PIPE, run
 from tempfile import TemporaryDirectory
 import unittest
 
-from rendering import DOCTYPE
-from rendering.png import decode
-from corpus import ROOT
+from . import DOCTYPE
+from .png import decode
+from ..corpus import ROOT
 
 WHITE = b"\xff" * 3
 BLUE = b"\x00\x00\xff"

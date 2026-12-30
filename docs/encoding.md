@@ -172,7 +172,7 @@ for offline fixtures. It has no network, history or scripting effects.
   initial differences and all 81 final names to match after parsing.
 * All 228 web labels are checked as meta declarations, including the
   unsupported codecs and the HTML-specific remappings.
-* [Native tests](../tests/encoding.py) check all 256 bytes for each of 29
+* [Native tests](../tests/encoding/document.py) check all 256 bytes for each of 29
   single-byte decoders. The runner reads JSON data from 27 checksum-verified
   WPT indexes without executing JavaScript. ISO-8859-8-I shares the
   ISO-8859-8 index. `x-user-defined` maps its high bytes to U+F780 through
@@ -186,7 +186,7 @@ for offline fixtures. It has no network, history or scripting effects.
   check two-byte mappings. These 632 byte streams run individually to
   preserve EOF behavior. The runner extracts numbers and strings without
   evaluating the upstream JavaScript.
-* [Multibyte vectors](../tests/encoding_multibyte.py) cover 500 rows
+* [Multibyte vectors](../tests/encoding/multibyte.py) cover 500 rows
   of 256 trails across EUC-KR, Big5, Shift_JIS and both Japanese EUC
   planes. They use four pinned WPT index arrays. The four Big5 double
   mappings run separately. Another 30 streams exercise half-width kana,
@@ -199,7 +199,7 @@ for offline fixtures. It has no network, history or scripting effects.
   sequences and 18 recovery cases. A trailing ESC starts a fresh escape.
   Other invalid JIS trails belong to the current pair. Adjacent valid
   switches cause an error but still change the output state.
-* [Differential tests](../tests/encoding_blink.py) run 21 directed cases,
+* [Differential tests](../tests/encoding/blink.py) run 21 directed cases,
   64 deterministic byte sequences, 222 mixed-whitespace uppercase labels,
   29 full byte ranges and 1,306 raw streams for 1,642 comparisons. The
   [offline page](../tools/reference/encoding.mjs) selects the effective
@@ -245,7 +245,7 @@ half-width character. Chromium instead emits the literal ASCII byte.
 | 1B 28 49 1B 24 | FFFD FF64 | FFFD 0024 |
 | 1B 28 49 1B 28 | FFFD FF68 | FFFD 0028 |
 
-Run `python3 tests/encoding_blink.py` for strict agreement. The
+Run `python3 -m tests.encoding.blink` for strict agreement. The
 `encoding-reference` profile uses `--check-baseline` to require these
 exact eight differences, including both outputs. A change on either side
 requires review. The native index checks always require the standard
