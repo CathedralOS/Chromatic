@@ -15,19 +15,31 @@ leaves that state intact. Layout and snapshots read the same rows. The initial s
 inputs with simple wrappers.
 The projection resolves names after reading the entire input tag, so
 attribute order cannot change the role or its name. Within this subset
-a nonblank `aria-label` wins. Next comes a wrapping label, then a
+a nonblank `aria-label` wins. Next comes an associated label, then a
 nonblank `title`. Textboxes then try
 `placeholder` followed by `aria-placeholder`, skipping empty strings.
 Checkboxes ignore both. The HTML `name` attribute never supplies this
 name. Editing the live value leaves the name and handle intact.
 
-A [wrapping label](../source/subsystems/accessibility/wrapping_label.omg)
+A [wrapping label](../source/subsystems/accessibility/control_labels.omg)
 can contain one direct input and up to one text node before or after
 it. For example, `<label> Name <input title="Fallback"></label>` gives
 the field the name `Name`. Leading and trailing ASCII whitespace in
 label text is removed. Even an empty label takes precedence over
 title and placeholder. These snapshots keep the input handle. They
 confer no new geometry or action support.
+
+A label with `for` uses the first exact, nonempty ID match in active
+document order. A label can come before or after the input. In
+`<label for=q>Search</label><input id=q>` the input has the name
+`Search`. A missing target or an earlier non-input with that ID
+leaves the input unnamed by this label. Detached template content
+does not participate. A label with `for` can also wrap its own target.
+
+Each explicit association uses one [ID lookup](../source/subsystems/dom/identifiers.omg).
+With many distinct labels this can visit the document once per label.
+Keep the current projection limited to trusted fixtures. A reusable
+ID index and names composed from multiple text spans remain open work.
 
 The [control name formatter](../source/subsystems/accessibility/control_names.omg)
 collapses each run of ASCII whitespace to one space, preserving a space at
@@ -43,10 +55,10 @@ reads retain the decoded attribute bytes. Text field values keep tabs
 and spaces.
 
 The [pinned AX comparison](../tests/automation/agent/controls.mjs)
-checks 64 records across 17 documents. A separate [action test](../tests/automation/agent/names.mjs)
+checks 78 records across 24 documents. A separate [action test](../tests/automation/agent/names.mjs)
 checks names after filling a field and activating a checkbox.
-Explicit `for` associations, multiple children beyond that subset and
-unsupported markup reject the projection. Passing this
+Multiple labels for one input, a label wrapping a different control
+from its target, and unsupported markup reject the projection. Passing this
 check says nothing about visibility, focus or actionability.
 
 ```sh

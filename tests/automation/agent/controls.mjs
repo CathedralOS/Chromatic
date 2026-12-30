@@ -185,6 +185,19 @@ test('native control records match the textbox and checkbox subset of pinned AX'
     '<input aria-label="Duplicated"><input aria-label="Duplicated">',
     '<input aria-label="Shown"><template><input aria-label="Hidden"></template>' +
       '<input type=checkbox aria-label="After">',
+    '<label for=a>  First &amp;  last  </label><input title=Tip id=a>' +
+      '<input id=b placeholder=Hint><label for=b>  After  </label>',
+    '<label for=x> Select </label><input type=checkbox id=x checked>' +
+      '<input type=checkbox id=y disabled><label for=y> Decline </label>',
+    '<label for=x> First </label><input id=x title=Wrong><input id=x title=Second>',
+    '<div id=x></div><label for=x>Blocked</label><input id=x title=Second>' +
+      '<label for=Y>Wrong case</label><input id=y title=Lower>',
+    '<label for=a>Before</label><input id=a aria-label=Override>' +
+      '<input id=b aria-label=Priority><label for=b>After</label>',
+    '<label for=x>Nested<input id=x title=T></label>' +
+      '<input id=y placeholder=Hint><label for=y></label>',
+    '<label for="">Empty</label><input id="" title=Title>' +
+      '<template><input id=x></template><input id=x><label for=x>Visible</label>',
     '<label>  A &amp;\tB  <input title=T placeholder=P></label>' +
       '<label><input title=T value=V>   After \n</label><label>雪<input readonly></label>',
     '<label> First <input aria-label=" Override "></label>' +
@@ -224,6 +237,10 @@ test('native control records match the textbox and checkbox subset of pinned AX'
   const expected = await project('chromium');
   assert.deepEqual(expected.find(records => records.length === 12).map(record => record.name),
     ['A', 'A', 'T', 'P', 'P', 'H', '', 'T', '', 'A & B', 'T', '雪']);
+  assert.deepEqual(expected.slice(-13, -6).map(records => records.map(record => record.name)), [
+    ['First & last', 'After'], ['Select', 'Decline'], ['First', 'Second'], ['Second', 'Lower'],
+    ['Override', 'Priority'], ['Nested', ''], ['Title', 'Visible'],
+  ]);
   assert.deepEqual(expected.slice(-6, -2).map(records => records.map(record => record.name)), [
     ['A & B', 'After', '雪'], [' Override ', 'Second', 'A\u00a0 B'],
     ['', '', ''], ['Agree', 'Decline', 'Choice'],

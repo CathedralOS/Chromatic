@@ -1,5 +1,5 @@
 use subsystems/accessibility/control_names.omg;
-use subsystems/accessibility/wrapping_label.omg as wrapper;
+use subsystems/accessibility/control_labels.omg;
 use subsystems/dom/input_state.omg;
 use subsystems/encoding/labels.omg as encoding;
 use subsystems/html/forms/single_line.omg;
@@ -11,6 +11,7 @@ use subsystems/infra/ascii.omg;
 data Kind [copy] {
     case Skip;
     case Input;
+    case Label;
     case Unsupported;
 }
 
@@ -39,12 +40,14 @@ machine control(
         _ -> names.hint
     };
     let result: Kind = match {
+        row.has_label && names.label == 0 -> Kind::Input,
         start == 0 -> Kind::Input,
         start >= bytes.length -> Kind::Unsupported,
         _ -> {
             let stop: u64 = |fields|::separator(bytes, start);
             match stop < bytes.length {
                 true -> {
+                    row.name_from_aria = start == names.label;
                     row.name_from_placeholder = start == names.placeholder;
                     row.name_start = start;
                     row.name_end = stop;
@@ -75,6 +78,7 @@ machine attribute(
     let ok: bool8 = match {
         key == "id" || key == "class" -> true,
         tag == "meta" && key == "charset" -> |encoding|::resolve(value) in |encoding|::Encoding::Utf8,
+        tag == "label" && key == "for" -> true,
         tag != "input" -> false,
         key == "name" || key == "required" -> true,
         key == "type" -> {
@@ -154,44 +158,14 @@ machine attributes(
     ok
 }
 
-// An implicit label overrides title and placeholder even when empty.
-// Its text can follow the input, outside the element attribute span.
-machine wrapped(
-    nodes: @[|tree|::Node],
-    bytes: @[u8],
-    parent: |tree|::Node,
-    id: u64,
-    row: @mutable |input_state|::Row
-) -> Kind
-    reaches none
-{
-    let label: |wrapper|::Children = |wrapper|::children(nodes, bytes, parent);
-    let text: u64 = label.text;
-    let result: Kind = match {
-        label.control != id || text >= nodes.length -> Kind::Unsupported,
-        text == 0 -> Kind::Input,
-        nodes[text].start > nodes[text].stop || nodes[text].stop > bytes.length -> Kind::Unsupported,
-        _ -> {
-            let span: |wrapper|::Span = |wrapper|::trim(bytes, nodes[text].start, nodes[text].stop);
-            row.name_start = span.start;
-            row.name_end = span.stop;
-            Kind::Input
-        }
-    };
-    result
-}
-
 machine classify(
-    nodes: @[|tree|::Node],
-    id: u64,
+    node: |tree|::Node,
     parent: |tree|::Node,
     bytes: @[u8],
     row: @mutable |input_state|::Row
 ) -> Kind
-    requires id < nodes.length
     reaches none
 {
-    let node: |tree|::Node = nodes[id];
     let labelled: bool8 = |tree|::html_named(parent, bytes, "label");
     let result: Kind = match {
         node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> Kind::Unsupported,
@@ -209,14 +183,7 @@ machine classify(
             let tag: @[u8] = @bytes[node.start..node.name_end];
             match {
                 !attributes(row, @mutable names, tag, @bytes[..node.stop], node.name_end + 1) -> Kind::Unsupported,
-                tag == "label" -> {
-                    let children: |wrapper|::Children = |wrapper|::children(nodes, bytes, node);
-                    match children.control == 0 {
-                        true -> Kind::Unsupported,
-                        false -> Kind::Skip
-                    }
-                },
-                tag == "input" && node.first == 0 && labelled && names.label == 0 -> wrapped(nodes, bytes, parent, id, row),
+                tag == "label" -> Kind::Label,
                 tag == "input" && node.first == 0 -> control(row, names, @bytes[..node.stop]),
                 tag == "template" && |tree|::empty_template_host(node) -> Kind::Skip,
                 tag == "html" || tag == "head" || tag == "body" || tag == "title" || tag == "meta" -> Kind::Skip,
@@ -246,11 +213,16 @@ machine visit(
         id == 0 -> true,
         remaining == 0 || id >= nodes.length || nodes[id].parent >= nodes.length -> false,
         _ -> {
-            mutable row: |input_state|::Row;
+            // A preceding label may already have supplied the name.
+            mutable row: |input_state|::Row = rows[id];
             let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
-            match classify(nodes, id, nodes[nodes[id].parent], bytes, @mutable row) {
+            match classify(nodes[id], nodes[nodes[id].parent], bytes, @mutable row) {
                 Kind::Unsupported -> false,
                 Kind::Skip -> visit(nodes, bytes, rows, next, previous, remaining - 1),
+                Kind::Label -> match |control_labels|::associate(nodes, bytes, nodes[id], rows) {
+                    false -> false,
+                    true -> visit(nodes, bytes, rows, next, previous, remaining - 1)
+                },
                 Kind::Input -> {
                     rows[previous].next = id;
                     rows[id] = row;
