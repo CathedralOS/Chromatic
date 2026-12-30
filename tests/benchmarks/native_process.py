@@ -18,6 +18,7 @@ def mappings(trace, session):
     live = {}
     ready = None
     peak = 0
+    total = 0
     count = 0
     for line in trace.decode().splitlines():
         mapped = re.fullmatch(r"mmap\(NULL, (\d+), .+\) += (0x[0-9a-f]+)", line)
@@ -26,6 +27,7 @@ def mappings(trace, session):
             live[mapped[2]] = int(mapped[1])
             peak = max(peak, sum(live.values()))
             count += 1
+            total += int(mapped[1])
         elif freed and live.pop(freed[1], None) == int(freed[2]):
             continue
         elif session and ready is None and re.fullmatch(r"write\(1, .+, 5\) += 5", line):
@@ -35,7 +37,7 @@ def mappings(trace, session):
             raise ValueError(f"unexpected mapping operation {line!r}")
     if live or count == 0:
         raise ValueError(f"unbalanced or missing mapping trace {live!r}")
-    result = {"allocations": count, "peak_mapped_bytes": peak}
+    result = {"allocations": count, "peak_mapped_bytes": peak, "total_mapped_bytes": total}
     if session:
         if ready is None:
             raise ValueError("missing session acknowledgement")

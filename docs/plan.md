@@ -191,8 +191,9 @@ Chromium matches all 193. Each backend rejects all 34 invalid cases on
 both operations. Typed and untyped child positions agree on 378/378
 additional queries, including negative strides and foster parenting.
 The [sibling index](rendering.md#typed-sibling-cost) skips sorting for
-untyped positions. Next separate the scratch storage used by untyped
-queries and expand coverage of functional pseudo-classes.
+untyped positions. Independent scratch tables limit each query to the
+positions its compounds require. Next expand coverage of functional
+pseudo-classes and measure mixed queries on small documents.
 
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores

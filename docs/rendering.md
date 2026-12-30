@@ -238,16 +238,31 @@ remained 831,488 bytes. All mappings were released. The `:first-child[hidden]`
 control added no mappings and took 9.10 and 9.39 ms respectively with
 4,097 distinct names. Small timing differences are sensitive to host load.
 
-To include reverse positions with a current build, run
-`python3 tests/benchmarks/typed_siblings.py --positions --mappings build/chromatic`.
-The benchmark checks the first sibling by its distance from the end
-and its position within its type. Each variant must return ordinal 3.
-At 4,097 distinct names all three indexed queries used 14 mappings
-with a peak of 831,488 bytes. The unindexed control used 13. All four
-released every mapping. The overall peak occurs during parsing on this
-fixture. Adding both typed positions increased the later scratch mapping
-from 147,456 bytes at `aace5af` to 212,992 bytes, including on queries
-that use only untyped positions.
+To compare position storage, use the same script with the binary from
+`e10625a` first. The harness checks reverse child, reverse typed and mixed
+queries as well as the two controls. Every query must return ordinal 3.
+
+```sh
+python3 tests/benchmarks/typed_siblings.py --positions --mappings /path/to/e10625a build/chromatic
+```
+
+The `extra_mapped_bytes` field subtracts the cumulative mapped bytes of
+the `:first-child[hidden]` control on the same input. It measures the
+additional mapping requests independently of the process peak. With
+4,097 distinct names the process peak stayed at 831,488 bytes during
+parsing for every variant. The later scratch allocations changed as follows.
+
+| Positions requested | Previous bytes | Separate tables, bytes | Extra mappings |
+| --- | ---: | ---: | ---: |
+| Child | 212,992 | 81,920 | 1 |
+| Typed | 212,992 | 114,688 | 1 |
+| Both | 212,992 | 196,608 | 2 |
+
+A mixed query now requests two mappings. On the 257-sibling fixture,
+minimum allocation sizes raised combined scratch space from 16 to 32 KiB.
+It was unchanged at 513, 1,025 and 2,049 siblings. All 100 mapping
+traces across both binaries, five sizes and two name distributions
+balanced. These sizes describe the Linux page allocator used in this run.
 
 ### Static WPT selector cases
 
