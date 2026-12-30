@@ -74,7 +74,12 @@ def main():
                "failed": len(differences), "unrun": 0, "unsupported": results["native"].count("unsupported"),
                "accepted": {name: rows.count("accept") for name, rows in results.items()},
                "inputs_sha256": sha256(data).hexdigest(), "differences": differences}
+    summary["native_sha256"] = sha256(bytes({"accept": 1, "reject": 0, "unsupported": 2}[value]
+                                            for value in results["native"])).hexdigest()
     print(json.dumps(summary))
+    unit = next(item for item in INVENTORY["units"] if item["id"] == "javascript.numeric_comparison")
+    if summary != unit["baseline"]:
+        raise ValueError("Numeric literal comparison changed")
 
 
 if __name__ == "__main__":
