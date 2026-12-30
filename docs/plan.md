@@ -142,9 +142,10 @@ upgrades.
 The [HTML prescan](encoding.md#html-byte-prescan) returns candidate spans
 within the first 1,024 bytes. The optional target resolves these against
 Strings and tests signature, transport, declaration and fallback precedence.
-Next, pass encoding confidence to the parser, keep the original bytes for
-a bounded restart and check the seven late html5lib declarations. Bound the
-decoded document and discard all provisional parser output on restart.
+The [in-memory restart](encoding.md#confirming-the-encoding) corrects all
+seven late declarations in the html5lib fixtures. Next, test transport
+charset parsing and integrate selection with trusted network responses.
+Never repeat a request for a restart.
 Keep the authenticated response digest over the original response body.
 
 ## First style steps

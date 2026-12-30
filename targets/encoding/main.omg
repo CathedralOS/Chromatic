@@ -1,5 +1,6 @@
 use document.omg;
 use selection.omg;
+use restart.omg;
 use {strings}/encodings/registry.omg;
 use {strings}/encodings/domains.omg;
 use {chromatic_engine}/application/frame.omg;
@@ -16,8 +17,59 @@ data Mode [copy] {
     case Raw;
     case Png;
     case Sniff;
+    case Charset;
     case Html;
     case HtmlPng;
+}
+
+machine publish(
+    mode: Mode,
+    codec: |domains|::EncodingId,
+    bytes: @mutable [u8]
+) -> i32
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let status: i32 = match {
+        mode in Mode::Charset -> |trace|::write(|registry|::encoding_name(codec)),
+        (mode in Mode::Png) || (mode in Mode::HtmlPng) -> |renderer|::render_png(bytes),
+        bytes.length == 0 -> 0,
+        _ -> |trace|::write(bytes)
+    };
+    status
+}
+
+// At most one restart from the original bytes. The tentative pass is
+// released before we overwrite its output or publish the confirmed bytes.
+machine convert(
+    mode: Mode,
+    codec: |domains|::EncodingId,
+    bytes: @[u8],
+    output: @mutable [u8],
+    restarts: u64
+) -> i32
+    requires restarts <= 1
+    terminates by restarts
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let status: i32 = match {
+        !|selection|::supported(codec) -> 65,
+        _ ->
+            match |document|::decode_raw(codec, bytes, output) {
+                |domains|::TranscodeResult::Ok { written_length,.. } ->
+                    match {
+                        written_length > output.length -> 70,
+                        restarts == 0 -> publish(mode, codec, @mutable output[..written_length]),
+                        _ ->
+                            match |restart|::decide(@output[..written_length], codec) {
+                                |restart|::Decision::Failed -> 71,
+                                |restart|::Decision::Keep -> publish(mode, codec, @mutable output[..written_length]),
+                                |restart|::Decision::Change { codec as updated } -> convert(mode, updated, bytes, output, restarts - 1)
+                            }
+                    },
+                _ -> 70
+            }
+    };
+    status
 }
 
 machine run(
@@ -37,27 +89,20 @@ machine run(
             match size > 65536 {
                 true -> 64,
                 false -> {
-                    let scan: bool8 = (mode in Mode::Sniff) || (mode in Mode::Html) || (mode in Mode::HtmlPng);
+                    let scan: bool8 = (mode in Mode::Charset) || (mode in Mode::Sniff) || (mode in Mode::Html) || (mode in Mode::HtmlPng);
                     let choice: |selection|::Choice = match mode in Mode::Raw {
                         true -> |selection|::Choice { codec: codec, skip: 0 },
                         false -> |selection|::choose(@input[..size], codec, scan)
                     };
                     let start: u64 = choice.skip;
+                    let restarts: u64 = match scan && start == 0 {
+                        true -> 1,
+                        false -> 0
+                    };
                     match {
                         start > size -> 70,
                         mode in Mode::Sniff -> |trace|::write(|registry|::encoding_name(choice.codec)),
-                        !|selection|::supported(choice.codec) -> 65,
-                        _ ->
-                            match |document|::decode_raw(choice.codec, @input[start..size], @mutable output[..]) {
-                                |domains|::TranscodeResult::Ok { written_length,.. } ->
-                                    match {
-                                        written_length > output.length -> 70,
-                                        (mode in Mode::Png) || (mode in Mode::HtmlPng) -> |renderer|::render_png(@mutable output[..written_length]),
-                                        written_length == 0 -> 0,
-                                        _ -> |trace|::write(@output[..written_length])
-                                    },
-                                _ -> 70
-                            }
+                        _ -> convert(mode, choice.codec, @input[start..size], @mutable output[..], restarts)
                     }
                 }
             }
@@ -75,6 +120,7 @@ machine entry_start()
             match {
                 length == 6 && @arg[..6] == "decode" -> Mode::Decode,
                 length == 10 && @arg[..10] == "decode-raw" -> Mode::Raw,
+                length == 7 && @arg[..7] == "charset" -> Mode::Charset,
                 length == 5 && @arg[..5] == "sniff" -> Mode::Sniff,
                 length == 4 && @arg[..4] == "html" -> Mode::Html,
                 length == 8 && @arg[..8] == "html-png" -> Mode::HtmlPng,

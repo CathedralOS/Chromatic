@@ -227,6 +227,67 @@ class EncodingTests(unittest.TestCase):
         data = b"<meta charset=gbk>" + bytes.fromhex("94 39 fc 36")
         self.assertEqual(invoke(data, "html", "utf8").stdout.decode(), "<meta charset=gbk>😀")
 
+    def charset(self, data, fallback="windows-1252"):
+        result = invoke(data, "charset", fallback)
+        result.check_returncode()
+        return result.stdout.decode("ascii").lower()
+
+    def test_restart(self):
+        # A late switch reinterprets the entire input, including earlier
+        # text. The UTF-8 output preserves CRLF before HTML preprocessing.
+        for offset in (1024, 4091, 4096, 8191):
+            before = b"\xa1\r\n" + b" " * (offset - 3)
+            data = before + b"<meta charset=iso-8859-2>\xa1\r\n"
+            with self.subTest(offset=offset):
+                self.assertEqual(self.sniff(data), "windows-1252")
+                self.assertEqual(self.charset(data), "iso-8859-2")
+                result = invoke(data, "html", "windows-1252")
+                result.check_returncode()
+                self.assertEqual(result.stdout.decode(), data.decode("iso8859-2"))
+                self.assertEqual(decoded("windows-1252", data), data.decode("cp1252"))
+
+        # The parser sees character references and can fall through an
+        # unknown direct charset to the same element's pragma.
+        for tag, expected in (
+            (b"<meta charset='u&#116;f8'>", "utf-8"),
+            (b"<meta charset=bogus http-equiv=CONTENT-TYPE content='charset=gbk'>", "gbk"),
+            (b"<meta charset=utf-16>", "utf-8"),
+            (b"<meta charset=x-user-defined>", "windows-1252"),
+            (b"<meta charset=unknown><meta charset=big5>", "big5"),
+            (b"<meta charset=latin1><meta charset=utf8>", "windows-1252"),
+            (b"<meta charset=gbk><meta charset=utf8>", "gbk"),
+        ):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.charset(b" " * 1100 + tag), expected)
+
+    def test_restart_limits(self):
+        tail = b"<meta charset=iso-8859-2>\xa1"
+        data = b"\xa1" * (65536 - len(tail)) + tail
+        result = invoke(data, "html", "windows-1252")
+        result.check_returncode()
+        self.assertEqual(result.stdout.decode(), data.decode("iso8859-2"))
+        self.assertEqual(self.charset(b'<meta charset="' + b' ' * 64000 + b'utf8">'), "utf-8")
+        self.assertEqual(self.charset(b'\x80' * 65536), "windows-1252")
+
+    def test_provisional_parser(self):
+        late = b" " * 1024
+        for fake in (b"<!-- <meta charset=gbk> -->",
+                     b"<script><meta charset=gbk></script>",
+                     b"<textarea><meta charset=gbk></textarea>",
+                     b"<div title='<meta charset=gbk>'></div>"):
+            with self.subTest(fake=fake):
+                self.assertEqual(self.charset(late + fake), "windows-1252")
+                self.assertEqual(self.charset(late + fake + b"<meta charset=utf8>"), "utf-8")
+        # Confirm even when an early prescan found markup inside a script.
+        data = b"<script><meta charset=gbk></script><meta charset=utf8>"
+        self.assertEqual(self.sniff(data), "gbk")
+        self.assertEqual(self.charset(data), "utf-8")
+        self.assertEqual(self.charset(b"\xef\xbb\xbf" + late + b"<meta charset=gbk>"), "utf-8")
+        self.assertEqual(self.charset("<meta charset=gbk>".encode("utf-16be"), "utf-16be"), "utf-16be")
+        for mode in ("charset", "html", "html-png"):
+            result = invoke(late + b"<meta charset=replacement>", mode, "utf8")
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+
     def test_html5lib_prescan(self):
         # html5lib expects the final encoding after possible parser restarts.
         # Compare the complete mismatch set, including both encoding names.
@@ -238,6 +299,8 @@ class EncodingTests(unittest.TestCase):
             for number, record in enumerate(records, 1):
                 data, label = record.split(b"\n#encoding\n")
                 expected = label.strip().decode("ascii").lower()
+                with self.subTest(path=entry["path"], case=number):
+                    self.assertEqual(self.charset(data), expected)
                 actual = self.sniff(data)
                 if actual != expected:
                     differences.append((entry["path"], number, expected, actual))
@@ -251,7 +314,7 @@ class EncodingTests(unittest.TestCase):
         self.assertEqual(decoded("windows-1252", b"\x80" * 65536), "€" * 65536)
         self.assertEqual(decoded("x-user-defined", b"\xff" * 65536), "\uf7ff" * 65536)
         self.assertEqual(decoded("iso-8859-3", b"\xa5" * 65536), BAD * 65536)
-        for mode in ("decode", "decode-raw", "png", "html", "html-png", "sniff"):
+        for mode in ("decode", "decode-raw", "png", "html", "html-png", "sniff", "charset"):
             result = invoke(b"x" * 65537, mode, "utf-8")
             self.assertEqual((result.returncode, result.stdout), (64, b""))
 
@@ -280,6 +343,10 @@ class EncodingTests(unittest.TestCase):
         result = invoke(declared.encode("cp1252"), "html-png", "utf8")
         result.check_returncode()
         self.assertTrue(result.stdout == reference.stdout)
+        late = html.replace("<body", " " * 4100 + "<meta charset=windows-1252><body")
+        result = invoke(late.encode("cp1252"), "html-png", "utf8")
+        result.check_returncode()
+        self.assertEqual(result.stdout, reference.stdout)
         result = invoke(b"<div>", "png", "utf-8")
         self.assertEqual((result.returncode, result.stdout), (65, b""))
 

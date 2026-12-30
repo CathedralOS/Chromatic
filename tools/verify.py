@@ -166,7 +166,7 @@ def validate(inventory):
         if unit["status"] != "planned" and not unit.get("tests"):
             raise ValueError(f"missing test inventory for {unit['id']}")
         declared.update(unit.get("tests", []))
-        for field in ("source", "diagnostic", "resolver", "origin", "bindings", "page", "native_transport", "framing", "transport"):
+        for field in ("source", "diagnostic", "resolver", "restart", "origin", "bindings", "page", "native_transport", "framing", "transport"):
             if field in unit and not (ROOT / unit[field]).is_file():
                 raise ValueError(f"missing {field} for {unit['id']}")
     catalog = [command for group, command in checks() if group != "build"]
