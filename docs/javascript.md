@@ -173,6 +173,6 @@ Run `python3 tools/verify.py unicode-identifiers` with the
 [pinned Strings checkout](encoding.md) to exercise the optional package.
 See [Unicode identifier names](verification.md#unicode-identifier-names)
 for the independent browser checks and known Unicode version differences.
-See [literal comparison](verification.md#numeric-and-string-literal-comparison)
-for the separate numeric and string syntax results. None of these checks
+See [literal comparison](verification.md#literal-comparison)
+for the separate numeric, string and template syntax results. None of these checks
 counts as [Test262 execution](verification.md#test262-inventory).

@@ -219,7 +219,7 @@ these results as supporting evidence for the two specific rules.
 Keep them separate from Test262 counts. Both probes run offline with
 page scripts disabled.
 
-### Numeric and string literal comparison
+### Literal comparison
 
 Run `python3 tools/verify.py literal-reference` with the [Firefox setup](#independent-firefox-comparison), pinned Chromium and Omega.
 The [generator](../tests/javascript/literals.py) supplies 707 distinct numeric
@@ -229,7 +229,7 @@ such as `0x1e+2`, which parses as addition. Both browser probes wrap
 one candidate in parentheses without executing it.
 
 The [Omega probe](../tests/omega/javascript/literal_probe.omg) accepts
-a spelling only if the token covers the whole input. The native
+a spelling only if the probe accounts for the whole input. The native
 executable and Psi each emit a pair of status bytes per spelling.
 The probe checks framing separately and preserves unsupported results.
 All four paths agree on 1,414 numeric cases. They accept 225 sloppy and 171 strict
@@ -240,7 +240,16 @@ both delimiters, embedded NUL, raw and escaped line terminators,
 decimal and octal escapes, and incomplete or out-of-range Unicode
 escapes. All four paths agree on 724 string cases. Each accepts
 392 and rejects 332.
-The previous `numeric-reference` command also runs both groups.
+
+The third group checks 109 [template spellings](javascript.md#template-literals)
+in tagged and untagged contexts. The generator puts each body in a
+whole template and on either side of a fixed `${0}` substitution.
+It also includes five unterminated inputs. The probe handles only the
+exact digit zero in a substitution. Other expressions remain unsupported.
+All four paths agree on 218 cases. They accept 44 untagged templates and
+104 tagged templates and reject 70 cases. The tag is never called.
+
+The previous `numeric-reference` command also runs all three groups.
 
 The inventory pins input and native result digests separately per group.
 This compares syntax only and gives no evidence of string values, number

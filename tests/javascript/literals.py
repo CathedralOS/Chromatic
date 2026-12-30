@@ -1,4 +1,4 @@
-"""Compare whole numeric and string literals. No generated expression runs in a browser."""
+"""Compare numeric, string and template literals. No generated expression runs in a browser."""
 from hashlib import sha256
 from itertools import product
 import json
@@ -40,6 +40,20 @@ def strings():
     return sorted({quote + body + quote for quote, body in product(("'", '"'), bodies)})
 
 
+def templates():
+    # Vary the same body in a whole template, a head and a tail.
+    # Keep the only substitution fixed so no expression parser is needed.
+    bodies = ["", "a", "\r\n", "\u2028", "\\\r\n", r"\`", r"\${a}", r"\\", r"\0",
+              r"\z", r"\xFF", r"\u0041", r"\uD800", r"\u{10ffff}", r"\u{0000}",
+              r"\00", r"\08", r"\09", r"\1", r"\7", r"\8", r"\9", r"\x", r"\x0",
+              r"\xG0", r"\u", r"\u000", r"\u{}", r"\u{0", r"\u{z}", r"\u{110000}",
+              r"\u{1_2}", r"\x\`", r"\u\`", r"\8\x"]
+    values = {"`", "`\\", "`\\`", "`${0}", "`${0}\\"}
+    for body in bodies:
+        values.update(("`" + body + "`", "`" + body + "${0}`", "`${0}" + body + "`"))
+    return sorted(values)
+
+
 def frame(values):
     data = bytearray()
     for value in values:
@@ -68,11 +82,14 @@ def parse(probe, scripts):
 
 
 def main():
-    corpora = [("numeric", numbers()), ("string", strings())]
-    values = [value for _, group in corpora for value in group]
-    data = frame(values)
-    cases = list(product(values, ("sloppy", "strict")))
-    scripts = [('' if mode == 'sloppy' else '"use strict";') + f'({value})' for value, mode in cases]
+    corpora = [("numeric", numbers()), ("string", strings()), ("template", templates())]
+    data = frame([value for _, group in corpora for value in group])
+    cases = []
+    for name, values in corpora:
+        modes = ("untagged", "tagged") if name == "template" else ("sloppy", "strict")
+        cases.extend(product(values, modes))
+    scripts = [('"use strict";' if mode == "strict" else "") +
+               "(" + ("tag" if mode == "tagged" else "") + value + ")" for value, mode in cases]
     native = ["build/tests/literals/literal_probe"]
     for broken in [b"", b"\0", b"\x02a", b"\x01\xff", b"\x01a" * 4097]:
         result = run(native, cwd=ROOT, input=broken, stdout=PIPE, timeout=5)
