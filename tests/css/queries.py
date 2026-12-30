@@ -267,6 +267,23 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, "[missing]"), [])
         self.assertEqual(query("<p>", "*, [hidden]"), [0, 1, 2, 3])
 
+    def test_attribute_at_eof(self):
+        source = '<!doctype html><main><p data-v="abc"></p><p></p></main>'
+        for suffix in ('[data-v', '[data-v   ', '[data-v/**/', '[data-v=abc',
+                       '[data-v="abc"', '[data-v="ABC" i', '[data-v~=abc',
+                       '[data-v|=abc', '[data-v^=a', '[data-v$=c', '[data-v*=b',
+                       r'[data-v="a\62 c"'):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(query(source, f'main > p{suffix}'), [4])
+        self.assertEqual(query(source, 'p[data-v="ABC"'), [])
+        self.assertEqual(query(source, 'main, [missing'), [3])
+        for selector in ('[', '[data-v=', '[data-v~', '[data-v^=', '[data-v, p',
+                         '[data-v=abc, p', '[data-v=abc i x', ':not([data-v)'):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', '*, ' + selector],
+                             input=source.encode(), cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_attribute_equality(self):
         source = '<div id=X class=Y title="A] ,>~+/* B" data-name="café"></div><p title="">'
         self.assertEqual(query(source, "body > div[title='A] ,>~+/* B']"), [3])

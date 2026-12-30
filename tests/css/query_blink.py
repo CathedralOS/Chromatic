@@ -198,6 +198,14 @@ class DocumentQueries(unittest.TestCase):
         self.compare([{"html": prefix + html, "selectors": queries}
                       for prefix in ('', '<!doctype html>')])
 
+    def test_attribute_at_eof(self):
+        html = '<main><p data-v="abc"></p><p></p><div align=center></div></main>'
+        trailing = ['[data-v', '[missing', '[data-v /**/', '[data-v=abc', '[data-v="ABC" i',
+                    '[data-v~=abc', '[data-v|=abc', '[data-v^=a', '[data-v$=c',
+                    '[data-v*="b"', '[align="CENTER"', r'[data-v="a\62 c"']
+        selectors = [prefix + suffix for prefix in ('', 'main > ', 'main, ') for suffix in trailing]
+        self.compare([{"html": "<!doctype html>" + html, "selectors": selectors}])
+
     def test_attribute_escapes(self):
         html = ('<!doctype html><p title="a&quot;] ,+b" data-v="café"></p>'
                 '<p title="🚀" data-v="ab"></p><p title="�" data-v="&#92;"></p><p title="a b">')
