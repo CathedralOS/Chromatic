@@ -189,6 +189,14 @@ textbox and checkbox records in eight fixtures against the corresponding
 subset of Chromium's AX tree. A disabled text input with readonly set
 reports disabled with the AX readonly field false.
 
+The [static link projection](../source/subsystems/accessibility/anchors.omg)
+reads decoded names and hrefs from the native DOM. Agent tests compare six
+link records across four static documents with pinned Chromium. Walk the
+AX child IDs in preorder because the protocol array visits siblings before
+their descendants. Both drivers keep link handles distinct from form input.
+Offline pages require absolute URLs. General name computation, mixed form
+and link snapshots, visibility and hit testing remain open.
+
 The [single-line control layout](../source/subsystems/layout/control_row.omg)
 matches 150 input rectangles in 30 documents on pinned Chromium. At scale
 one, unstyled checkboxes occupy 13×13 pixels with 20px horizontal advance.

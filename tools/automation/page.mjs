@@ -32,6 +32,7 @@ export async function openPage(create, assertActive, html, loader, navigation = 
   }
 
   return {
+    links: () => enqueue(doc => doc.links(navigation?.requestURL ?? '')),
     snapshot: () => enqueue(doc => doc.snapshot()),
     click: handle => enqueue(doc => doc.click(handle)),
     press: (handle, code) => enqueue(doc => doc.press(handle, code)),

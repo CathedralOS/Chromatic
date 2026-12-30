@@ -5,6 +5,7 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 import {inflateSync} from 'node:zlib';
 import {controlSnapshots} from './controls.mjs';
+import {decodeLinks, linkRequest, linkSnapshots} from './links.mjs';
 import {delta, withBrowser} from './agent.mjs';
 
 const backend = 'native';
@@ -257,4 +258,58 @@ test('native replacement retires its process and leaves no state on the next doc
     assert.equal(children[1].exitCode, null);
   });
   assert.ok(children[1].signalCode || children[1].exitCode === 0);
+});
+
+test('static links are private to each document and never authorize control input', async () => {
+  await withBrowser({backend}, async ({open}) => {
+    const html = '<nav><a href="https://H:443/a/../#x">Open &amp; Read</a></nav>';
+    const page = await open(html);
+    assert.equal(page.followFixture, undefined);
+    const first = await page.links();
+    const {handle, ...link} = first.nodes[0];
+    assert.deepEqual(link, {role: 'link', name: 'Open & Read', href: 'https://h/#x'});
+    await assert.rejects(page.click(handle), /stale handle/);
+    await assert.rejects(page.snapshot(), /control projection/);
+    assert.deepEqual(delta(first, await page.links()), {
+      added: [], changed: [], removed: [], order: [handle],
+    });
+    first.nodes[0].href = 'https://spoof.invalid/';
+    assert.equal((await page.links()).nodes[0].href, link.href);
+    const [before, , after] = await Promise.all([page.links(), page.replaceContent(html), page.links()]);
+    assert.equal(before.nodes[0].handle, handle);
+    assert.notEqual(after.nodes[0].handle, handle);
+    assert.throws(() => delta(before, after), /scope/);
+    for (const href of ['../path', 'javascript:void(0)', 'https://u@h/']) {
+      await page.replaceContent(`<a href="${href}">Name</a>`);
+      await assert.rejects(page.links(), /link projection/);
+    }
+    await page.replaceContent('<div></div>');
+    assert.deepEqual((await page.links()).nodes, []);
+    await page.close();
+    await assert.rejects(page.links(), /Closed document/);
+  });
+});
+
+test('malformed link data cannot change a live private destination', () => {
+  const links = linkSnapshots('native');
+  const href = 'https://h/';
+  const row = {id: 7, name: 'X', href};
+  const data = Buffer.concat([Buffer.alloc(12), Buffer.from('X' + href)]);
+  data.writeUInt32BE(7);
+  data.writeUInt32BE(1, 4);
+  data.writeUInt32BE(href.length, 8);
+  assert.deepEqual(decodeLinks(data), [row]);
+  for (let n = 1; n < data.length; n++) assert.throws(() => decodeLinks(data.subarray(0, n)));
+  const [{handle}] = links.project([row]).nodes;
+  assert.throws(() => links.project([row, row]));
+  for (const invalid of ['https://u:p@h/', 'file:///p', 'https://h/\n', '']) {
+    assert.throws(() => links.project([{...row, href: invalid}]));
+  }
+  assert.throws(() => linkRequest('雪'.repeat(2731)));
+  assert.equal(links.resolve(handle), href);
+  const [other] = links.project([{...row, href: href + 'new'}]).nodes;
+  assert.throws(() => links.resolve(handle), /stale/);
+  assert.equal(links.resolve(other.handle), href + 'new');
+  links.clear();
+  assert.throws(() => links.resolve(other.handle), /stale/);
 });

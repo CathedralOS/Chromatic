@@ -1,5 +1,6 @@
 // Bounded automation of trusted, offline fixtures. The callback never gets
 // a debugger connection or an interface for executing page-provided code.
+import {accessibilityLinks, linkSnapshots} from './links.mjs';
 import {openPage} from './page.mjs';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
@@ -45,13 +46,23 @@ async function pressKey(page, code) {
 }
 
 function documentSession({page, close}) {
+  const links = linkSnapshots('chromium');
   const scope = randomUUID();
   let previous;
   let live = new Map();
 
-  async function snapshot() {
-    if (!previous) await page('Accessibility.enable');
+  let enabled = false;
+  async function tree() {
+    if (!enabled) {
+      await page('Accessibility.enable');
+      enabled = true;
+    }
     const {nodes} = await page('Accessibility.getFullAXTree');
+    return nodes;
+  }
+
+  async function snapshot() {
+    const nodes = await tree();
     const current = new Map();
     const records = [];
     for (const node of nodes) {
@@ -110,6 +121,7 @@ function documentSession({page, close}) {
   }
 
   return {
+    links: async () => links.project(accessibilityLinks(await tree())),
     snapshot,
     click: handle => act(handle, 'click'),
     press(handle, code) {
@@ -126,6 +138,7 @@ function documentSession({page, close}) {
     },
     async close() {
       live.clear();
+      links.clear();
       previous = undefined;
       await close();
     },
