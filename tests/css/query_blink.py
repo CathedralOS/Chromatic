@@ -160,6 +160,23 @@ class DocumentQueries(unittest.TestCase):
         self.compare([{"html": prefix + html, "selectors": queries}
                       for prefix in ('', '<!doctype html>')])
 
+    def test_complex_arguments(self):
+        html = ('<!doctype html><main><p class=x></p><div><i></i></div><div><i></i></div>'
+                '<input type=checkbox required><template><div><i></i></div></template></main>')
+        chains = ['.x ~ div i', '.x + div > i', 'div + div i', 'div:nth-child(3) i',
+                  '.x ~ div > :first-of-type', 'div + :invalid', 'div > i, .x + div',
+                  'div > i:not([hidden]), main > p.x']
+        selectors = [
+            template.format(predicate=f':{fn}({chain})')
+            for fn, chain, template in product(
+                ['is', 'where', 'not'], chains,
+                ['{predicate}', 'main {predicate}', 'div:has({predicate})', 'main:has(> {predicate})',
+                 'div:has(> i){predicate}', 'main:has(> {predicate} > i)', 'main:has({predicate}, .none)',
+                 'div:has(:is(div > i){predicate})'])
+        ]
+        self.assertEqual(len(set(selectors)), 192)
+        self.compare([{"html": html, "selectors": selectors}])
+
     def test_radio_validation(self):
         fixtures = radio_validation()
         self.assertEqual(sum(len(f["selectors"]) for f in fixtures), 192)

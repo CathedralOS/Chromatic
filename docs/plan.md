@@ -403,8 +403,10 @@ relative chains inside `:has()` across all four combinators. It agrees
 with Chromium on all 88 single-step queries, 264 chain and list queries
 and 196 queries with multiple predicates. In particular,
 `:is(div:has(input), svg:has(a))` returns positions 5 and 13 on both
-backends. Native passes 51/53 cases in two WPT fixtures for `:has()`.
-Complex selectors inside `:is()` remain open.
+backends. Native passes 53/53 cases in two WPT fixtures for `:has()`.
+[Complex arguments](rendering.md#document-queries) in `:is()`, `:where()`
+and `:not()` agree with Chromium on 192/192 additional comparisons.
+Further nesting and full forgiving parsing remain open.
 For mixed HTML, SVG and MathML documents, [tag lookup](../source/subsystems/dom/elements.omg)
 supports qualified names and namespace lookups. Class lookup also
 uses the same element records and document order. Only full quirks

@@ -366,3 +366,19 @@ test('a required radio outside the query scope affects the whole group', async (
     });
   }
 });
+
+test('complex logical arguments keep query scope and inspect earlier siblings', async () => {
+  const html = '<!doctype html><main><p></p><div><i></i></div><div><i></i></div></main>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const div = await page.query('div');
+      const i = await page.query('i');
+      assert.deepEqual((await page.queryAllWithin(div.handle, ':is(p + :scope > i)')).nodes, [i]);
+      assert.deepEqual(await page.query('div:has(:where(p + div i))'), div);
+      assert.deepEqual(await page.closest(i.handle, 'div:has(:is(p + div > :scope))'), div);
+      assert.equal(await page.matches(i.handle, ':not(p + div i)'), false);
+      await page.close();
+    });
+  }
+});
