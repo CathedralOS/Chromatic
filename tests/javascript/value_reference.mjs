@@ -7,7 +7,7 @@ const atoms = [
   '(1 / 3)', '(1 / 0)', '(-1 / 0)', '(0 / 0)', '9_007_199_254_740_991',
 ];
 const operators = [
-  '+', '-', '*', '/', '==', '===', '!=', '!==', '<', '<=', '>', '>=', '&&', '||', '??',
+  '+', '-', '*', '/', '%', '==', '===', '!=', '!==', '<', '<=', '>', '>=', '&&', '||', '??',
   '&', '|', '^', '<<', '>>', '>>>',
 ];
 const rows = [];
@@ -98,6 +98,21 @@ for (const operand of [
     for (const count of [-33, -1.5, 0, 1, 30, 31, 32, 33, 4294967297]) {
       rows.push(['word', '(' + operand + ') ' + op + ' ' + count]);
     }
+  }
+}
+
+// Cross signs and exponent gaps, including scaled divisors near
+// overflow and tiny residues at the normal/subnormal boundary.
+for (const left of [
+  '1.7976931348623157e308', '9.99e307', '9007199254740993', '7.75',
+  '1.0', '0.3', '2.2250738585072014e-308', '1e-323', '5e-324',
+]) {
+  for (const right of [
+    '1e308', '9007199254740991', '3.25', '0.1', '1e-100',
+    '2.225073858507201e-308', '1.5e-323', '5e-324',
+  ]) {
+    rows.push(['remainder', left + ' % ' + right]);
+    rows.push(['remainder', '-' + left + ' % -' + right]);
   }
 }
 

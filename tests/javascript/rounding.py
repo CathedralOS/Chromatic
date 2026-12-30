@@ -1,9 +1,5 @@
 """Check decimal-to-binary64 rounding against integer-derived neighbors."""
-from hashlib import sha256
-import json
-
-from ..corpus import INVENTORY
-from .values import BATCH, NATIVE, evaluate
+from .values import check_native
 
 
 def midpoints():
@@ -26,25 +22,5 @@ def midpoints():
                 yield source, f"{lower + upper:016x}"
 
 
-def main():
-    unit = next(u for u in INVENTORY["units"] if u["id"] == "compare.decimal_midpoints")
-    rows = list(midpoints())
-    digest = sha256(json.dumps(rows, separators=(',', ':')).encode()).hexdigest()
-    if len(rows) != 2047 * 2 * 3 or digest != unit["inputs_sha256"]:
-        raise ValueError(f"Midpoint fixtures changed {digest}")
-
-    failures = []
-    for start in range(0, len(rows), BATCH):
-        batch = rows[start:start + BATCH]
-        results = evaluate(NATIVE, [source.encode() for source, _ in batch])
-        for (source, expected), actual in zip(batch, results, strict=True):
-            if actual != expected:
-                failures.append(dict(source=source, expected=expected, actual=actual))
-    counts = dict(total=len(rows), passed=len(rows) - len(failures),
-                  failed=len(failures), skipped=0, unrun=0)
-    print(json.dumps(dict(native=counts, differences=failures)))
-    return int(bool(failures) or counts != unit["baseline"])
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(check_native("compare.decimal_midpoints", midpoints(), 2047 * 2 * 3))
