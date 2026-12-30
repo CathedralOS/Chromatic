@@ -433,6 +433,72 @@ class BlinkComparison(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
 
+    def test_detached_contexts(self):
+        cases = [
+            ("body", "<frameset><frame></frameset><body><div>A"),
+            ("html", "<title>title</title><p>text"),
+            ("html", "<head></head><body>A</body></html><!--after-->"),
+            ("html", "<frameset><frame></frameset><!--after-->"),
+            ("frameset", "</frameset><frameset><frame></frameset><frame>"),
+            ("select", "<select><option>X</select>Y"),
+            ("select", "<textarea><option>"),
+            ("select", "<div><select><option>X</select>Y"),
+        ]
+        inputs = [{"context": context, "html": html} for context, html in cases]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
+    def test_select_fragment_input_divergence(self):
+        # In-body input tokens are ignored throughout a select fragment,
+        # including when the current node is an inserted descendant.
+        inputs = [{"context": "select", "html": html}
+                  for html in ("<input><option>", "<div><input><option>Z")]
+        self.assertEqual(list(chromium(inputs)), [
+            '| <input>\n| <option>',
+            '| <div>\n|   <input>\n|   <option>\n|     "Z"',
+        ])
+        self.assertEqual([tree(source) for source in inputs], [
+            '| <option>',
+            '| <div>\n|   <option>\n|     "Z"',
+        ])
+
+    def test_table_fragments(self):
+        cases = [
+            ('table', 'A<tr>B<td>C</td>D</tr>E'),
+            ('table', '<tbody>A<b>B</b>C<td>D'),
+            ('table', '<tr><div>one</div><td>two'),
+            ('table', '<tr><svg><circle/></svg><td>X'),
+            ('table', '<col>X<col>'),
+            ('table', '<caption>A</table>B<tr>C<td>D'),
+            ('table', '<td>a</table>b<th>c'),
+            ('table', '<form>A<input><tr><td>B'),
+            ('table', '<tr> \n<td>A</td>X<td>B'),
+            ('tbody', '<tr>A<td>B<tr>C<td>D'),
+            ('tbody', '<tr><b>x<td>y</td>z'),
+            ('tbody', '<td>A<tbody>B<td>C'),
+            ('thead', '<th>A<td>B</tr>c<tr><td>d'),
+            ('tfoot', '<td>A<tbody>B</td><td>C'),
+            ('tr', '<td>A<tr>B<td>C'),
+            ('tr', '<td>1</tr>2<th>3'),
+            ('tr', '<td><table><tr><td>nested</table><th>two'),
+            ('th', '<table><tr><td>child</table><th>after'),
+            ('colgroup', 'a &Tab;<!--ok--><div><col id=c></colgroup><col>'),
+            ('table', '<a><tr>before<td>inside</td>after'),
+            ('tbody', '<tr><svg/><math/>X<td>Y'),
+            ('table', '<colgroup>A<tr>B<td>C'),
+            ('table', '<tr><image><td>X'),
+            ('table', '<tr><!--hi-->A<input type=hidden><input><td>C'),
+            ('table', '<tr><a>text<p>y</a>z<td>end'),
+            ('table', '<colgroup>\n<col><tbody><td>x'),
+            ('table', '<tr><td>1<td>2</tr><tr><td>3'),
+            ('table', '<td>A<table>hi<td>1</table>tail<td>B'),
+        ]
+        sources = [{"context": name, "html": html} for name, html in cases]
+        for source, expected in zip(sources, chromium(sources), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
     def test_table_structure(self):
         inputs = [
             "<table id=x><th>A<td>B<tr><td>C</table>after",

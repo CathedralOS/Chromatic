@@ -1,0 +1,84 @@
+use {chromatic_engine}/subsystems/html/parser/document.omg;
+use {chromatic_engine}/subsystems/html/parser/storage.omg;
+use {chromatic_engine}/subsystems/html/tokenizer/doctype.omg;
+use {chromatic_engine}/subsystems/html/tokenizer/tokenizer.omg;
+use {chromatic_engine}/subsystems/dom/tree.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+machine event(
+    action: |doctype|::Action
+) -> |tokenizer|::Event
+    reaches none
+{
+    |tokenizer|::Event::Doctype {
+        step: |doctype|::Step { problem: |doctype|::Problem::None, action: action }
+    }
+}
+
+// DOM-facing strings alone cannot show whether an empty identifier
+// was supplied. Check the native representation after releasing scratch.
+machine record(
+    store: @mutable |storage|::Storage,
+    scratch: @mutable |buffer|::DynamicBuffer<u8>,
+    pub: bool8,
+    sys: bool8
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable state: |document|::State;
+    mutable lexer: |tokenizer|::Tokenizer;
+    let ok: bool8 = match {
+        !|document|::begin(@mutable state, store) -> false,
+        !|document|::accept(@mutable state, store, @mutable lexer, scratch, event(|doctype|::Action::Begin)) -> false,
+        !|document|::accept(@mutable state, store, @mutable lexer, scratch, event(|doctype|::Action::NameByte { byte: 104 })) -> false,
+        pub && !|document|::accept(@mutable state, store, @mutable lexer, scratch, event(|doctype|::Action::BeginIdentifier { is_public: true })) -> false,
+        sys && !|document|::accept(@mutable state, store, @mutable lexer, scratch, event(|doctype|::Action::BeginIdentifier { is_public: false })) -> false,
+        _ -> |document|::accept(@mutable state, store, @mutable lexer, scratch, event(|doctype|::Action::Commit { force_quirks: false }))
+    };
+    ok
+}
+
+machine sample(
+    pub: bool8,
+    sys: bool8,
+    expected: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let ok: bool8 = match |storage|::allocate() {
+        |storage|::Allocation::Failed -> false,
+        |storage|::Allocation::Ready { storage as owned } -> {
+            mutable store: |storage|::Storage = move owned;
+            let ready: bool8 = match |buffer|::allocate::<u8>(0) {
+                |buffer|::CreateOutcome::Failed -> false,
+                |buffer|::CreateOutcome::Ok { buffer as data_bytes } -> {
+                    mutable scratch: |buffer|::DynamicBuffer<u8> = move data_bytes;
+                    let saved: bool8 = record(@mutable store, @mutable scratch, pub, sys);
+                    |buffer|::release::<u8>(move scratch);
+                    saved
+                }
+            };
+            let nodes: @[|tree|::Node] = |tree|::nodes(@store.tree);
+            let valid: bool8 = ready && nodes.length == 2 && (nodes[1].kind in |tree|::Kind::Doctype) && nodes[1].start == 0 && nodes[1].name_end == 1
+                && nodes[1].stop == expected.length && |tree|::bytes(@store.tree) == expected;
+            |storage|::release(move store);
+            valid
+        }
+    };
+    ok
+}
+
+public machine check(
+) -> i32
+    reaches |virtual_memory|::OsPageMemory
+{
+    let code: i32 = match {
+        !sample(false, false, "h") -> 31,
+        !sample(true, false, "h\x00P") -> 32,
+        !sample(false, true, "h\x00S") -> 33,
+        !sample(true, true, "h\x00P\x00S") -> 34,
+        _ -> 0
+    };
+    code
+}

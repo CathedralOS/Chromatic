@@ -41,15 +41,19 @@ wraps block children and updates both parser lists. All 112 documents in
 `tests1.dat` pass.
 
 Namespace-aware insertion and scope checks resolve the remaining SVG
-cases. The fragment parser creates a synthetic html root. Supported contexts
-start in the in-body insertion mode with a context-specific tokenizer state.
+cases. The [fragment configuration](../source/subsystems/html/parser/fragment.omg)
+selects the tokenizer and initial insertion mode. Only the synthetic html
+root goes on the open stack. A detached table, row group or row guides
+insertion without becoming a target for end tags. The html context
+admits implied head and body elements. Frameset contexts keep the root
+when closing a nested frameset. A detached select ignores input tokens.
 Foreign fragments use the detached context as the adjusted current node when
 only the synthetic root is on the stack.
 
 ### NUL handling
 
-Native passes all 346 selected WPT cases with scripts disabled. Pinned
-Chromium passes 341. Its five failures are in `plain-text-unsafe.dat`.
+Native passes all 532 selected WPT cases with scripts disabled. Pinned
+Chromium passes 526. Five failures are in `plain-text-unsafe.dat`.
 The [runner](../tests/trees.py) checks both the indices and the digest of
 the failing trees. The [Blink tests](../tests/blink.py) also check minimized
 CDATA and RCDATA examples.
@@ -65,13 +69,24 @@ For the independent check use `html5lib.parse(source)` for whole documents
 and `html5lib.parseFragment(source, container=context)` for the fragments.
 The Python implementation is an optional cross-check outside the native build.
 
+### Input inside a detached select
+
+In `tests_innerHTML_1.dat` case 76, the fragment is `<input><option>`.
+The [in-body rule for input](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody)
+ignores the start tag when the fragment context is a select element.
+Chromatic and WPT have one option. Pinned Chromium includes the input.
+The [regression test](../tests/blink.py) also checks the token under a
+div inside the same context. In a full document the input rule can pop
+an open select and insert the input outside it.
+
 ### Next work
 
-1. Add table insertion modes to the fragment parser and cover the SVG and
-   MathML tests with detached table contexts.
+1. Select quirks and limited-quirks mode using the stored DOCTYPE name,
+   public and system identifiers and the tokenizer's force-quirks flag.
+   The dump follows WPT conventions. Internal storage also distinguishes
+   an absent identifier from an explicitly empty one.
 2. Resolve qualified attribute namespaces.
 3. Complete template handling, including template-specific foster insertion.
-   Preserve DOCTYPE identifiers and select quirks mode.
 4. Before exposing node handles, verify that a discarded document's handles
    cannot address a new tree.
 

@@ -13,6 +13,22 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), SHELL)
 
+    def test_doctype_identifiers(self):
+        for text, ids in (
+            ('', ''),
+            (' PUBLIC ""', ''),
+            (' SYSTEM ""', ''),
+            (' PUBLIC "" ""', ''),
+            (' PUBLIC "-//W3C//DTD HTML 4.01//EN"', ' "-//W3C//DTD HTML 4.01//EN" ""'),
+            (' SYSTEM "CaseSensitive"', ' "" "CaseSensitive"'),
+            (' PUBLIC "pub" "sys"', ' "pub" "sys"'),
+            (' PUBLIC "a\0b" "c\0d"', ' "a�b" "c�d"'),
+            (' SYSTEM "café', ' "" "café"'),
+            (' PUBLIC "abrupt', ' "abrupt" ""'),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(tree('<!doctype HTML' + text + '>'), '| <!DOCTYPE html' + ids + '>\n' + SHELL)
+
     def test_native_and_psi(self):
         source = "<!doctype HTML><div>one &amp; two<br/>雪&#33;</div>"
         expected = '''| <!DOCTYPE html>
@@ -425,6 +441,40 @@ class DocumentTests(unittest.TestCase):
                 self.assertEqual(tree({"context": context, "html": source}),
                                  f'| "\n{escaped}<b>�</{context}>tail"')
 
+    def test_table_fragments(self):
+        # A detached context selects the insertion mode but is never
+        # an open element. Fostered nodes can be children of the root.
+        cases = [
+            ('table', 'A<tr>B<td>C</td>D</tr>E',
+             '| "A"\n| <tbody>\n|   <tr>\n|     <td>\n|       "C"\n| "BDE"'),
+            ('tbody', '<tr><b>x<td>y</td>z',
+             '| <tr>\n|   <td>\n|     "y"\n| <b>\n|   "x"\n| <b>\n|   "z"'),
+            ('thead', '<th>A<td>B</tr>c<tr><td>d',
+             '| <tr>\n|   <th>\n|     "A"\n|   <td>\n|     "B"\n| "c"\n| <tr>\n|   <td>\n|     "d"'),
+            ('tfoot', '<td>A<tbody>B</td><td>C',
+             '| <tr>\n|   <td>\n|     "A"\n| "B"\n| <tr>\n|   <td>\n|     "C"'),
+            ('tr', '<td><table><tr><td>nested</table><th>two',
+             '| <td>\n|   <table>\n|     <tbody>\n|       <tr>\n|         <td>\n|           "nested"\n| <th>\n|   "two"'),
+            ('td', '<span><tr><td>X',
+             '| <span>\n|   "X"'),
+            ('th', '<table><tr><td>child</table><th>after',
+             '| <table>\n|   <tbody>\n|     <tr>\n|       <td>\n|         "child"\n| "after"'),
+            ('caption', '<span><td>X',
+             '| <span>\n|   "X"'),
+            ('colgroup', 'a &Tab;<!--ok--><div><col id=c></colgroup><col>',
+             '| " \t"\n| <!-- ok -->\n| <col>\n|   id="c"\n| <col>'),
+            ('tbody', '<tr><svg/><math/>X<td>Y',
+             '| <tr>\n|   <td>\n|     "Y"\n| <svg svg>\n| <math math>\n| "X"'),
+            ('table', '<tr><a>text<p>y</a>z<td>end',
+             '| <tbody>\n|   <tr>\n|     <td>\n|       "end"\n| <a>\n|   "text"\n| <p>\n|   <a>\n|     "y"\n|   "z"'),
+        ]
+        for context, html, expected in cases:
+            with self.subTest(context=context, html=html):
+                fragment = {"context": context, "html": html}
+                self.assertEqual(tree(fragment), expected)
+                if html == "A<tr>B<td>C</td>D</tr>E":
+                    self.assertEqual(tree(fragment, psi=True), expected)
+
     def test_foreign_fragments(self):
         cases = [
             ("svg path", "<lineargradient/><p>A</p><image/>",
@@ -442,7 +492,8 @@ class DocumentTests(unittest.TestCase):
                     self.assertEqual(tree(record, psi=True), expected)
 
     def test_invalid_arguments(self):
-        for args in (["extra"], ["span"], ["div", "extra"], ["divx"], ["svg", "path"], ["math annotation-xmlz"], [""]):
+        for args in (["extra"], ["span"], ["div", "extra"], ["divx"], ["svg", "path"],
+                     ["math annotation-xmlz"], ["table x"], ["col"], [""]):
             with self.subTest(args=args):
                 result = run([ROOT / "build/chromatic", "tree", *args], cwd=ROOT,
                              input=b"<p>", stdout=PIPE, timeout=5)

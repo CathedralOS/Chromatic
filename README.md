@@ -67,7 +67,7 @@ and the runner continues. Any failed or unrun command fails the run.
 
 Report totals count commands. Read the logs for case counts, known
 reference differences and unsupported inputs. Matching a recorded
-baseline can include known failures, such as the five Chromium tree cases.
+baseline can include known failures, such as the six Chromium tree cases.
 The [100-command run at 8565195](docs/verification-8565195.md) covers
 Ahem layout, ICU and a separate hosted HTTPS profile.
 The [84-command run at 5ed1e80](docs/verification-5ed1e80.md) records
@@ -295,13 +295,18 @@ Run `python3 tests/trees.py --backend native` for strict conformance. Any mismat
 | namespace-sensitivity.dat | 1 | 1 | 0 | 1 | 0 |
 | plain-text-unsafe.dat | 53 | 53 | 0 | 48 | 0 |
 | foreign-fragment.dat | 66 | 66 | 0 | 66 | 0 |
-| **Total** | **346** | **346** | **0** | **341** | **0** |
+| svg.dat | 8 | 8 | 0 | 8 | 0 |
+| math.dat | 8 | 8 | 0 | 8 | 0 |
+| tests_innerHTML_1.dat | 81 | 81 | 0 | 80 | 0 |
+| tests6.dat | 52 | 52 | 0 | 52 | 0 |
+| doctype01.dat | 37 | 37 | 0 | 37 | 0 |
+| **Total** | **532** | **532** | **0** | **526** | **0** |
 
-Both backends run 268 whole documents and 78 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](docs/inventory.json) lists the 21 supported contexts. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
+Both backends run 344 whole documents and 188 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](docs/inventory.json) lists the 34 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
 
-The five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. See the [case analysis](docs/plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
+Five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. The sixth is an `input` tag in a detached `select` in `tests_innerHTML_1.dat`. See the [case analysis](docs/plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
 
-This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Qualified attribute namespaces and template contents remain incomplete. The tree records only the DOCTYPE name and lacks quirks mode selection. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Qualified attribute namespaces and template contents remain incomplete. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. Quirks mode selection remains open. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
 
 ## CSS color values
 

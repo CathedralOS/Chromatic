@@ -32,6 +32,19 @@ class EmbeddedRules(unittest.TestCase):
             row("aside", "#008080ff", "#008080ff"),
         ])
 
+    def test_doctype_name_with_identifiers(self):
+        tail = "<style>div{height:3px;color:red}</style><div>"
+        modern = DOCTYPE + tail
+        for identifier in (' SYSTEM "about:legacy-compat"', ' PUBLIC "-//W3C//DTD HTML 4.01//EN"'):
+            source = "<!doctype html" + identifier + ">" + tail
+            self.assertEqual(styles(source), styles(modern))
+            self.assertEqual(boxes(source), boxes(modern))
+        for command in ("style", "boxes"):
+            result = run([ROOT / "build/chromatic", command],
+                         input=('<!doctype other SYSTEM "html">' + tail).encode(),
+                         cwd=ROOT, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+
     def test_boundaries(self):
         declaration = "div{height:2px}"
         source = DOCTYPE + "<style>" + declaration * 1024 + "</style><div>"

@@ -30,9 +30,11 @@ def documents(data, suite):
             if not marker:
                 raise ValueError(f"missing WPT data in {suite['path']} #{index}")
             block = "#data\n" + body
-        match = re.fullmatch(r"#data\n(.*?)\n#errors\n(.*?)^#document\n(.*)", block, re.S | re.M)
+        match = re.fullmatch(r"#data\n(.*?)^#errors\n(.*?)^#document\n(.*)", block, re.S | re.M)
         if not match or re.search(r"^#script-", match[2], re.M):
             raise ValueError(f"unsupported WPT format in {suite['path']} #{index}")
+        # A genuinely empty input can have #errors immediately after #data.
+        source = match[1].removesuffix("\n")
         fragment = re.search(r"^#document-fragment\n([^\n]+)\n\Z", match[2], re.M)
         errors = match[2][:fragment.start()] if fragment else match[2]
         if re.search(r"^#(?!new-errors$)", errors, re.M):
@@ -40,9 +42,9 @@ def documents(data, suite):
         if fragment:
             fragments.append(index)
             if fragment[1] in CONTEXTS:
-                cases.append((index, {"html": match[1], "context": fragment[1]}, match[3]))
+                cases.append((index, {"html": source, "context": fragment[1]}, match[3]))
         else:
-            cases.append((index, match[1], match[3]))
+            cases.append((index, source, match[3]))
     if not data or len(blocks) != suite["cases"] or fragments != suite["fragments"]:
         raise ValueError(f"unexpected WPT case inventory for {suite['path']}")
     return cases
