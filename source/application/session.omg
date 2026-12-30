@@ -1,3 +1,4 @@
+use subsystems/input/caret.omg;
 use application/fragment_target.omg;
 use application/element.omg;
 use application/query.omg;
@@ -50,7 +51,7 @@ public data State {
     fields: [|text_field|::Field; 4];
 }
 
-machine targeted(
+machine targeted<const Locate: |caret|::Locate>(
     nodes: @[|tree|::Node],
     bytes: @[u8],
     rows: @mutable [|input_state|::Row],
@@ -71,7 +72,7 @@ machine targeted(
                         true -> id,
                         false -> 0
                     };
-                    let code: i32 = blocks? |editing|::request(nodes, bytes, rows, @mutable state.fields[..], active, command);
+                    let code: i32 = blocks? |editing|::request_with::<Locate>(nodes, bytes, rows, @mutable state.fields[..], active, command);
                     match code == 0 {
                         true -> {
                             state.input.focused = id;
@@ -104,7 +105,7 @@ machine targeted(
 
 // Project once on the first snapshot. Only a successful projection
 // authorizes subsequent operations on document-local control IDs.
-machine request(
+machine request<const Locate: |caret|::Locate>(
     store: @|tree|::Store,
     rows: @mutable [|input_state|::Row],
     state: @mutable State,
@@ -131,7 +132,8 @@ machine request(
         command == ATTRIBUTE -> blocks? |element|::request(store, |element|::Read::Attribute),
         command == ATTRIBUTE_NS -> blocks? |element|::request(store, |element|::Read::AttributeNS),
         command == LINKS -> blocks? |links|::request(nodes, bytes),
-        command == BOUNDS || command == CLICK || command == SPACE || |editing|::handles(command) -> blocks? targeted(nodes, bytes, rows, state, command),
+        command == BOUNDS || command == CLICK || command == SPACE || |editing|::handles(command) ->
+            blocks? targeted::<Locate>(nodes, bytes, rows, state, command),
         command != SNAPSHOT -> 64,
         rows.length == 0 -> 70,
         _ -> {
@@ -186,6 +188,18 @@ public machine next_capture(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
+    blocks? next_capture_using::<|caret|::ascii>(store, rows, state)
+}
+
+public machine next_capture_using<const Locate: |caret|::Locate>(
+    store: @|tree|::Store,
+    rows: @mutable [|input_state|::Row],
+    state: @mutable State
+) -> Turn
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
     mutable op: [u8; 1];
     let outcome: Turn = match blocks? |console|::Console::read_stdin_bytes(@mutable op[..]) {
         |fs|::IoResult::Error { kind as _ } -> Turn::Close { code: 74 },
@@ -194,10 +208,10 @@ public machine next_capture(
                 count == 0 || op[0] == QUIT -> Turn::Close { code: 0 },
                 op[0] == PNG -> Turn::Capture,
                 _ -> {
-                    let status: i32 = blocks? request(store, rows, state, op[0]);
+                    let status: i32 = blocks? request::<Locate>(store, rows, state, op[0]);
                     let code: i32 = complete(status);
                     match code == 0 {
-                        true -> blocks? next_capture(store, rows, state),
+                        true -> blocks? next_capture_using::<Locate>(store, rows, state),
                         false -> Turn::Close { code: code }
                     }
                 }
@@ -206,7 +220,7 @@ public machine next_capture(
     outcome
 }
 
-machine listen(
+machine listen<const Locate: |caret|::Locate>(
     linked_sheets: @[|sheet|::Attachment],
     store: @|tree|::Store,
     rows: @mutable [|input_state|::Row],
@@ -216,14 +230,14 @@ machine listen(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
-    let turn: Turn = blocks? next_capture(store, rows, state);
+    let turn: Turn = blocks? next_capture_using::<Locate>(store, rows, state);
     let result: i32 = match turn {
         Turn::Close { code } -> code,
         Turn::Capture -> {
             let status: i32 = |styles|::with_sheets(|output|::Output::Session, store, linked_sheets);
             let code: i32 = complete(status);
             match code == 0 {
-                true -> blocks? listen(linked_sheets, store, rows, state),
+                true -> blocks? listen::<Locate>(linked_sheets, store, rows, state),
                 false -> code
             }
         }
@@ -238,11 +252,21 @@ public machine serve(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
-    mutable empty: [|sheet|::Attachment; 1];
-    blocks? serve_with(@empty[..0], store)
+    blocks? serve_using::<|caret|::ascii>(store)
 }
 
-machine serve_with(
+public machine serve_using<const Locate: |caret|::Locate>(
+    store: @|tree|::Store
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    mutable empty: [|sheet|::Attachment; 1];
+    blocks? serve_with::<Locate>(@empty[..0], store)
+}
+
+machine serve_with<const Locate: |caret|::Locate>(
     linked_sheets: @[|sheet|::Attachment],
     store: @|tree|::Store
 ) -> i32
@@ -259,7 +283,7 @@ machine serve_with(
             mutable state: State;
             let code: i32 = match |frame|::header(0, 0) == 0 {
                 false -> 74,
-                true -> blocks? listen(linked_sheets, store, rows, @mutable state)
+                true -> blocks? listen::<Locate>(linked_sheets, store, rows, @mutable state)
             };
             |buffer|::release::<|input_state|::Row>(move table);
             code
@@ -276,6 +300,15 @@ public machine linked(
     blocks?
     terminates?
 {
+    blocks? linked_using::<|caret|::ascii>(store)
+}
+
+public machine linked_using<const Locate: |caret|::Locate>(
+    store: @mutable |tree|::Store
+) -> i32
+    blocks?
+    terminates?
+{
     mutable rows: [|sheet|::Attachment; 8];
     mutable word: [u8; 4];
     mutable bytes: [u8; 65536];
@@ -284,7 +317,7 @@ public machine linked(
             match {
                 size == 0 || size > 8 || !(store.mode in |tree|::Mode::NoQuirks) -> 65,
                 !blocks? load(store, @mutable rows, @mutable bytes, size, 0) -> 65,
-                _ -> blocks? serve_with(@rows[..size], store)
+                _ -> blocks? serve_with::<Locate>(@rows[..size], store)
             },
         _ -> 64
     };
