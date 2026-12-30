@@ -182,7 +182,7 @@ export async function withOrigin(options, run) {
   }
   if (sites) args.push(...sites.args);
   else if (pageCache) args.push('page-cache');
-  if (cors) args.push(cors.stream ? 'cors-stream' : 'cors');
+  if (cors) args.push(cors.events ? 'cors-events' : cors.stream ? 'cors-stream' : 'cors');
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
@@ -332,18 +332,24 @@ export async function withOrigin(options, run) {
     return consume((receive, send) => transferSession(receive, send, transfer, callback));
   }
 
-  async function withCorsStream(url, callback) {
+  async function withCorsReader(url, callback) {
     if (!active || failed) throw new Error('Origin session ended');
     if (!visited) throw new Error('Visit a page before a CORS request');
     if (url !== cors.url) throw new TypeError('CORS URL outside grant');
     if (typeof callback !== 'function') throw new TypeError('Expected a CORS callback');
     if (exclusive) throw new Error('Profile operation is active');
+    if (cors.events) {
+      return consume((receive, send) => {
+        send(Buffer.of(0, 0, 255, 253));
+        return profileEvents(receive, cors.destination, callback, stop, true);
+      }, 305000);
+    }
     const response = await consume((receive, send) => corsSession(receive, send, callback));
     if (!response) throw new Error('CORS request failed');
     return response.value;
   }
 
-  async function consume(session) {
+  async function consume(session, timeout) {
     exclusive = true;
     function checkScope() {
       if (!active || failed || !exclusive) throw new Error('Transfer scope ended');
@@ -362,7 +368,7 @@ export async function withOrigin(options, run) {
       return await guarded(() => Promise.race([
         session(receive, send),
         exited.then(() => { throw new Error('Origin session ended'); }),
-      ]));
+      ]), timeout);
     } finally {
       exclusive = false;
     }
@@ -432,8 +438,9 @@ export async function withOrigin(options, run) {
       load, revision, events: journal.subscribe,
       withPagePool: !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
       loadPages: !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
-      fetchCors: cors && !cors.stream && fetchCors,
-      withCorsStream: cors?.stream && withCorsStream,
+      fetchCors: cors && !cors.stream && !cors.events && fetchCors,
+      withCorsStream: cors?.stream && withCorsReader,
+      withCorsEvents: cors?.events && withCorsReader,
       withTransfer: transfer && withTransfer,
       withProfileEvents: subscription && withProfileEvents,
       withProfileSocket: shared && withProfileSocket,

@@ -3,13 +3,17 @@ import {consumeBody} from './transfer.mjs';
 // The destination is a trusted setup input. Copy the complete grant ahead
 // of any asynchronous operation. Runtime reads only send a control word.
 export function authorizeCors(source, grant, numeric) {
-  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream'];
+  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events'];
   if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
       Reflect.ownKeys(grant).some(key => !fields.includes(key)) ||
       !fields.slice(0, 3).every(key => Object.hasOwn(grant, key))) throw new TypeError('Invalid CORS grant');
   const {url, peer, allowOptions} = grant;
   const stream = Object.hasOwn(grant, 'stream');
   if (stream && grant.stream !== true) throw new TypeError('Invalid CORS stream grant');
+  const events = Object.hasOwn(grant, 'events');
+  if (events && (grant.events !== true || stream || allowOptions || Object.hasOwn(grant, 'requestedWith'))) {
+    throw new TypeError('Invalid CORS event grant');
+  }
   const requestedWith = Object.hasOwn(grant, 'requestedWith') ? grant.requestedWith : '';
   const target = typeof url === 'string' && url.length <= 4363 && URL.parse(url);
   if (!target || target.protocol !== 'https:' || target.origin === source || target.href !== url ||
@@ -24,7 +28,7 @@ export function authorizeCors(source, grant, numeric) {
     length.writeUInt32BE(bytes.length);
     return [length, bytes];
   }));
-  return Object.freeze({url, peer, setup, stream});
+  return Object.freeze({url, peer, setup, stream, events, destination: target.origin});
 }
 
 export async function readCors(read) {

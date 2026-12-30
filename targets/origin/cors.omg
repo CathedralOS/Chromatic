@@ -1,3 +1,8 @@
+use {chromatic_navigation}/channel.omg;
+use {network_sse}/stream.omg as sse;
+use {network_hosted_eventsource}/cross_origin.omg as events;
+use {network_hosted_eventsource}/session.omg;
+use events.omg as lifecycle;
 use {chromatic_navigation}/cors.omg as frame;
 use {chromatic_navigation}/transfer.omg as binary;
 use {network_hosted_cors}/stream.omg;
@@ -21,7 +26,7 @@ machine get(
     let header_length: u64 = permission.header_length;
     let code: i32 = match {
         source_length >= 268 || ca_length >= 4096 || origin_length >= length || length > 4363 || header_length > 256 -> 64,
-        grant.cors_stream -> {
+        grant.cors == |frame|::Delivery::Stream || grant.cors == |frame|::Delivery::Events -> {
             let route: |stream|::Grant = |stream|::Grant {
                 partition: 1,
                 source: @grant.origin[..source_length],
@@ -31,27 +36,32 @@ machine get(
                 allow_options: permission.options,
                 trust_file: @grant.ca[..ca_length]
             };
-            let request: |stream|::Request = |stream|::Request {
-                address: @permission.address[..length],
-                accept: "",
-                language: "",
-                requested_with: @permission.requested_with[..header_length]
-            };
-            mutable output: |binary|::Channel;
-            let response: |sharing|::Result = blocks? |stream|::get_from::<|binary|::Channel, |frame|::publish>(
-                app,
-                @route,
-                @request,
-                |stream|::Limits {
-                    max_encoded: |frame|::MAX_ENCODED,
-                    max_decoded: |frame|::MAX_DECODED,
-                    header_ms: |frame|::HEADER_MS,
-                    idle_ms: |frame|::IDLE_MS,
-                    total_ms: |frame|::TOTAL_MS
-                },
-                @mutable output
-            );
-            |binary|::finish_response(@output, response.outcome == |sharing|::OK)
+            match grant.cors == |frame|::Delivery::Events {
+                true -> blocks? subscribe(app, @route, @permission.address[..length]),
+                false -> {
+                    let request: |stream|::Request = |stream|::Request {
+                        address: @permission.address[..length],
+                        accept: "",
+                        language: "",
+                        requested_with: @permission.requested_with[..header_length]
+                    };
+                    mutable output: |binary|::Channel;
+                    let response: |sharing|::Result = blocks? |stream|::get_from::<|binary|::Channel, |frame|::publish>(
+                        app,
+                        @route,
+                        @request,
+                        |stream|::Limits {
+                            max_encoded: |frame|::MAX_ENCODED,
+                            max_decoded: |frame|::MAX_DECODED,
+                            header_ms: |frame|::HEADER_MS,
+                            idle_ms: |frame|::IDLE_MS,
+                            total_ms: |frame|::TOTAL_MS
+                        },
+                        @mutable output
+                    );
+                    |binary|::finish_response(@output, response.outcome == |sharing|::OK)
+                }
+            }
         },
         _ -> {
             mutable body: [u8; 65536];
@@ -75,4 +85,60 @@ machine get(
         }
     };
     code
+}
+
+// The profile and its exact grant stay exclusively borrowed until a
+// shared 204 closes the feed. Each new connection must pass CORS again.
+machine select(
+    subscription: @mutable |events|::Subscription
+) -> @mutable |events|::Subscription {
+    subscription
+}
+
+machine publish(
+    subscription: @mutable |events|::Subscription,
+    message: @|sse|::Event
+) -> bool8 {
+    subscription.channel.delivered <= 1024 && |channel|::event(message)
+}
+
+machine subscribe(
+    app: @mutable |browser|::Browser,
+    route: @|stream|::Grant,
+
+    address: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable subscription: |events|::Subscription;
+    let ready: bool8 = |events|::open(app, @mutable subscription, route, "", address, |channel|::EVENT_RETRY, |session|::now() +| 300000);
+    transition ready {
+        false -> 77,
+        true -> blocks? resume(app, route, @mutable subscription)
+    }
+}
+
+machine resume(
+    app: @mutable |browser|::Browser,
+    route: @|stream|::Grant,
+
+    subscription: @mutable |events|::Subscription
+) -> i32
+    blocks?
+    terminates?
+{
+    let limits: |stream|::Limits = |stream|::Limits {
+        max_encoded: 4194304,
+        max_decoded: 16777216,
+        header_ms: 5000,
+        idle_ms: 30000,
+        total_ms: 300000
+    };
+    let result: |session|::Result = blocks? |events|::publish::<|events|::Subscription, select, publish>(app, subscription, route, limits);
+    let outcome: i32 = blocks? |lifecycle|::finish_attempt(result);
+    transition outcome == |lifecycle|::RETRY_DUE {
+        true -> blocks? resume(app, route, subscription),
+        false -> outcome
+    }
 }

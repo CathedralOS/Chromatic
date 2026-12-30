@@ -1,3 +1,10 @@
+use {chromatic_navigation}/channel.omg;
+use {network_sse}/stream.omg as sse;
+use {network_hosted_eventsource}/cross_origin.omg as events;
+use {network_hosted_eventsource}/session.omg;
+use {network_navigation}/browser.omg;
+use {network_eventsource}/schedule.omg;
+use {system}/time/time_host.omg as timer;
 // Reuse only the granted local interface and trust file. The target
 // connection is independent of the first-party HTTP/3 session.
 use {chromatic_navigation}/cors.omg as frame;
@@ -27,7 +34,7 @@ machine run(
         _ -> {
             worker.remaining = worker.remaining - 1;
             worker.step = 0;
-            match grant.cors_stream {
+            match grant.cors == |frame|::Delivery::Stream || grant.cors == |frame|::Delivery::Events {
                 true -> {
                     let route: |stream|::Grant = |stream|::Grant {
                         partition: 1,
@@ -38,28 +45,33 @@ machine run(
                         allow_options: grant.cross.options,
                         trust_file: @grant.ca[..ca_length]
                     };
-                    let request: |stream|::Request = |stream|::Request {
-                        address: @grant.cross.address[..length],
-                        accept: "",
-                        language: "",
-                        requested_with: @grant.cross.requested_with[..header_length]
-                    };
-                    mutable output: |binary|::Channel;
-                    let response: |sharing|::Result = blocks? |quic_stream|::get_from::<|binary|::Channel, |frame|::publish>(
-                        @mutable worker.app.app,
-                        @route,
-                        @grant.source[..width],
-                        @request,
-                        |stream|::Limits {
-                            max_encoded: |frame|::MAX_ENCODED,
-                            max_decoded: |frame|::MAX_DECODED,
-                            header_ms: |frame|::HEADER_MS,
-                            idle_ms: |frame|::IDLE_MS,
-                            total_ms: |frame|::TOTAL_MS
-                        },
-                        @mutable output
-                    );
-                    |binary|::finish_response(@output, response.outcome == |sharing|::OK)
+                    match grant.cors == |frame|::Delivery::Events {
+                        true -> blocks? subscribe(@mutable worker.app.app, @route, @grant.source[..width], @grant.cross.address[..length]),
+                        false -> {
+                            let request: |stream|::Request = |stream|::Request {
+                                address: @grant.cross.address[..length],
+                                accept: "",
+                                language: "",
+                                requested_with: @grant.cross.requested_with[..header_length]
+                            };
+                            mutable output: |binary|::Channel;
+                            let response: |sharing|::Result = blocks? |quic_stream|::get_from::<|binary|::Channel, |frame|::publish>(
+                                @mutable worker.app.app,
+                                @route,
+                                @grant.source[..width],
+                                @request,
+                                |stream|::Limits {
+                                    max_encoded: |frame|::MAX_ENCODED,
+                                    max_decoded: |frame|::MAX_DECODED,
+                                    header_ms: |frame|::HEADER_MS,
+                                    idle_ms: |frame|::IDLE_MS,
+                                    total_ms: |frame|::TOTAL_MS
+                                },
+                                @mutable output
+                            );
+                            |binary|::finish_response(@output, response.outcome == |sharing|::OK)
+                        }
+                    }
                 },
                 false -> {
                     mutable body: [u8; 65536];
@@ -86,4 +98,67 @@ machine run(
         }
     };
     code
+}
+
+// The profile and its exact grant stay exclusively borrowed until a
+// shared 204 closes the feed. Each new connection must pass CORS again.
+machine select(
+    subscription: @mutable |events|::Subscription
+) -> @mutable |events|::Subscription {
+    subscription
+}
+
+machine publish(
+    subscription: @mutable |events|::Subscription,
+    message: @|sse|::Event
+) -> bool8 {
+    subscription.channel.delivered <= 1024 && |channel|::event(message)
+}
+
+machine subscribe(
+    app: @mutable |browser|::Browser,
+    route: @|stream|::Grant,
+    local: @[u8],
+    address: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable subscription: |events|::Subscription;
+    let ready: bool8 = |events|::open(app, @mutable subscription, route, local, address, |channel|::EVENT_RETRY, |session|::now() +| 300000);
+    transition ready {
+        false -> 77,
+        true -> blocks? resume(app, route, local, @mutable subscription)
+    }
+}
+
+machine resume(
+    app: @mutable |browser|::Browser,
+    route: @|stream|::Grant,
+    local: @[u8],
+    subscription: @mutable |events|::Subscription
+) -> i32
+    blocks?
+    terminates?
+{
+    let limits: |stream|::Limits = |stream|::Limits {
+        max_encoded: 4194304,
+        max_decoded: 16777216,
+        header_ms: 5000,
+        idle_ms: 30000,
+        total_ms: 300000
+    };
+    let result: |session|::Result = blocks? |events|::publish_quic::<|events|::Subscription, select, publish>(app, subscription, route, local, limits);
+    let delay: u64 = result.due -| |session|::now();
+    let retry: bool8 = result.phase == |schedule|::WAITING && delay <= 30000;
+    match retry && delay > 0 {
+        true -> blocks? |timer|::TimeHost::sleep(delay as u32),
+        false -> {}
+    };
+    let closed: bool8 = result.phase == |schedule|::CLOSED && result.status == 204 && |channel|::emit(0, "");
+    transition {
+        closed -> 0,
+        retry -> blocks? resume(app, route, local, subscription),
+        _ -> 74
+    }
 }

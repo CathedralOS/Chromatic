@@ -171,7 +171,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/d7628ce7b0517730b949abfedac932177983a056/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/fdcd65fd9b0b73dae726622f5ccc4fae80cf4dda/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -408,7 +408,7 @@ marks a skipped tail. Status 3 includes redirects in this command. The
 hops on success. A malformed count, oversized URL or truncated tail ends
 the worker.
 
-For `cors` or `cors-stream` startup, send four length-prefixed fields before the CHO1
+For `cors`, `cors-stream` or `cors-events` startup, send four length-prefixed fields before the CHO1
 greeting. They contain the URL, numeric peer, one raw byte granting
 OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
 word 65,533 has no arguments. A buffered reply begins with four-byte
@@ -424,6 +424,14 @@ to each of these frames with one raw byte, 1 to continue or 0 to stop.
 Empty terminal frames signal complete (4), failure (5) or cancelled
 (6). A refusal sends only the failure frame. An invalid or missing
 acknowledgement terminates the worker.
+
+For `cors-events`, send OPTIONS permission 0 and an empty author field.
+Command 65,533 now starts an anonymous EventSource subscription. Each
+event uses three frames with a one-byte tag and two-byte big-endian
+length. Tag 1 is the UTF-8 event ID, 2 the type and 3 the data. The
+limits are 1,024, 256 and 8,192 bytes. Only a shared terminal 204
+produces the empty tag 0 frame. A failed subscription ends the worker
+so a partial event cannot be mistaken for a page reply.
 
 The optional final argument `styles` selects CHO2. Success now includes a
 four-byte HTML length before the HTML and a four-byte stylesheet count
@@ -486,6 +494,7 @@ grant at startup. Never derive this grant from page content.
 | `allowOptions` | Explicit boolean permission for an OPTIONS preflight when required |
 | `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
 | `stream` | Optional literal `true` selects acknowledged streaming in place of the buffered call. |
+| `events` | Optional literal `true` selects [anonymous EventSource](#receive-cross-origin-events). Omit `stream` and `requestedWith`. Set `allowOptions` to false. |
 
 To use HTTP/3, add the same `http3Source` used for page navigation.
 Both peers must match its address family. The destination uses that
@@ -505,7 +514,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/d7628ce7b0517730b949abfedac932177983a056/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/fdcd65fd9b0b73dae726622f5ccc4fae80cf4dda/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -550,6 +559,33 @@ cancels the read and drains its terminal frame, leaving the profile
 available. An uncaught callback error, aborted signal or interrupted
 body closes the private profile. The peer test withholds the tail
 until the consumer confirms its first span.
+
+### Receive cross-origin events
+
+Use `cors.events: true` on a direct numeric profile. Once the first
+page loads, call `browser.withCorsEvents(url, async events => …)`.
+The URL must exactly match the startup string. The callback receives
+an async iterator after the first permitted event or a shared terminal
+204. Each frozen record contains `lastEventId`, `type`, `data` and
+the destination `origin`. The caller receives no raw headers, status
+or unshared data.
+
+Each GET sends the page Origin, requests text/event-stream and omits
+credentials. A valid 200 stream can reconnect on clean EOF or a
+retryable interruption. Each fresh request rechecks the browser
+profile, numeric grant and exact target. Only a committed event ID
+can become Last-Event-ID. Each response must authorize sharing again.
+A redirect, lost permission or invalid MIME type ends the feed.
+
+The worker holds the profile exclusively for up to five minutes and
+16 attempts, delivering up to 1,024 events. Retry delays are clamped
+to 100 ms through 30 seconds, with a three-second default. Each attempt
+has a five-second header deadline, a 30-second idle limit, 4 MiB encoded
+and 16 MiB decoded. The launcher supervises the worker for 305 seconds.
+As with profile events, consume promptly. An early return, callback
+error, abort or stream failure closes the worker and rejects the
+operation. A shared 204 ends iteration normally and releases the
+profile for further navigation.
 
 ## Single-use binary transfers
 
