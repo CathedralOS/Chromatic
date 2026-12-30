@@ -141,7 +141,17 @@ malformed URL still qualifies. A `link` element in the head does not.
 `:visited` always yields no matches. Querying does not grant navigation
 or network access.
 
-The parser records which compounds need sibling or child traversal in
+The [form state matcher](../source/subsystems/css/matching/controls.omg)
+supports `:enabled` and `:disabled` on HTML buttons, inputs, textareas,
+selects, fieldsets, options and option groups. A disabled fieldset
+exempts the subtree of its first legend child. Each outer fieldset
+still applies its own rule. Following pinned Chromium, options and
+groups take the disabled state of an owning select into account.
+Without a select they do not inherit from a fieldset directly.
+An arbitrary element with a `disabled` attribute matches neither
+pseudo-class. These static queries confer no input permissions.
+
+The parser records which compounds need sibling, child or form traversal in
 the same pass that checks their syntax. For example, in `a:link + p:empty`,
 only the paragraph needs its children inspected. The adjacent combinator
 locates the preceding element independently. Embedded stylesheets still
@@ -165,7 +175,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 138 | 0 | 55 | 5 |
+| Native | 193 | 142 | 0 | 51 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh

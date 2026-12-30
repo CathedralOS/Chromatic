@@ -26,6 +26,11 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<fieldset disabled><input><legend><input><fieldset disabled>'
+             '<legend><input></legend><input></fieldset></legend><legend><input></legend>'
+             '</fieldset><input type=hidden readonly><a href disabled></a><output disabled></output>',
+             [':enabled', ':DISABLED', ':enabled:only-child', 'legend:enabled, legend:disabled',
+              'fieldset:disabled input:enabled', 'input:disabled + legend']),
             ('<link href="#frag"><main><a name="target"></a><a href></a>'
              '<area href="#test" nohref><a href="http://["></a>'
              '<div href></div><area><a href="#frag"></a></main>',
@@ -98,6 +103,21 @@ class DocumentQueries(unittest.TestCase):
             selectors = [', '.join(group() for _ in range(rng.randint(1, 3))) for _ in range(100)]
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
+
+    def test_control_products(self):
+        # Compare the whole ordered result set for all 64 combinations
+        # of six independent boolean attributes in a single document.
+        groups = []
+        for outer, inner, field, select, group, option in product(('', ' disabled=false'), repeat=6):
+            groups.append(
+                f'<fieldset{outer}><span></span><legend><fieldset{inner}><legend><input{field}></legend>'
+                f'<textarea{field}></textarea></fieldset></legend><legend><input{field}></legend>'
+                f'<select{select}><option{option}><optgroup{group}><option{option}></select>'
+                f'<button{field}></button></fieldset>')
+        selectors = [f'{name}:{state}' for name in ('', 'input', 'button', 'textarea', 'fieldset',
+                                                    'select', 'optgroup', 'option')
+                     for state in ('enabled', 'disabled')]
+        self.compare([{"html": "<!doctype html>" + "".join(groups), "selectors": selectors}])
 
     def test_attribute_value_case(self):
         # HTML 4.16.2 plus case-sensitive controls, on a non-special element.

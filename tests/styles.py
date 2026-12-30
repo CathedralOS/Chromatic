@@ -81,6 +81,20 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'main + em'), [10])
         self.assertEqual(query('<div><span>', 'div + span'), [])
 
+    def test_form_state(self):
+        source = ('<fieldset disabled><input><legend><input><fieldset disabled>'
+                  '<legend><input></legend><input></fieldset></legend><legend><input></legend>')
+        self.assertEqual(query(source, ':enabled'), [6, 9])
+        self.assertEqual(query(source, ':disabled'), [3, 4, 7, 10, 12])
+        self.assertEqual(query(source, 'legend:disabled, legend:enabled'), [])
+        source = ('<fieldset disabled><option></option><optgroup><option></optgroup>'
+                  '<button></button><output disabled></output></fieldset>')
+        self.assertEqual(query(source, ':enabled'), [4, 5, 6])
+        self.assertEqual(query(source, ':disabled'), [3, 7])
+        self.assertEqual(query('<div disabled><a href disabled><input readonly type=hidden>', ':enabled'), [5])
+        self.assertEqual(query('<select disabled><option><optgroup><option></select>',
+                               ':disabled'), [3, 4, 5, 6])
+
     def test_link_state(self):
         source = ('<link href="#frag"><main><a name="target"></a><a href></a>'
                   '<area href="#test" nohref><a href="http://["></a>'
