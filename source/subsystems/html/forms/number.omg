@@ -1,0 +1,163 @@
+// A number input needs to know whether the attribute survives value
+// sanitization. No floating-point value is being returned here.
+machine digits(
+    bytes: @[u8],
+    i: u64
+) -> u64
+    requires i <= bytes.length
+    ensures i <= result, result <= bytes.length
+    terminates by bytes.length - i
+    reaches none
+{
+    transition {
+        i == bytes.length || bytes[i] < 48 || bytes[i] > 57 -> i,
+        _ -> digits(bytes, i + 1)
+    }
+}
+
+// All exponent characters have already been checked. Saturation preserves
+// the comparison with the number of places in any addressable coefficient.
+machine magnitude(
+    bytes: @[u8],
+    n: u64
+) -> u64
+    terminates by bytes.length
+    reaches none
+{
+    let byte: u8 = match bytes.length == 0 {
+        true -> 0,
+        false -> bytes[0]
+    };
+    transition {
+        bytes.length == 0 || byte < 48 || byte > 57 -> n,
+        n > 1844674407370955161 -> 18446744073709551615,
+        n == 1844674407370955161 && byte > 53 -> 18446744073709551615,
+        n == 1844674407370955161 -> magnitude(@bytes[1..], 18446744073709551610 + ((byte - 48) as u64)),
+        _ -> magnitude(@bytes[1..], n * 10 + ((byte - 48) as u64))
+    }
+}
+
+// At the overflow midpoint (2^1024 - 2^970) ties round to infinity.
+// Compare the normalized significant digits directly. The midpoint ends
+// in a nonzero digit, so padding a shorter matching prefix always wins.
+machine below(
+    significand: @[u8],
+    midpoint: @[u8]
+) -> bool8
+    terminates by significand.length
+    reaches none
+{
+    transition {
+        midpoint.length == 0 -> false,
+        significand.length == 0 -> true,
+        significand[0] == 46 -> below(@significand[1..], midpoint),
+        significand[0] != midpoint[0] -> significand[0] < midpoint[0],
+        _ -> below(@significand[1..], @midpoint[1..])
+    }
+}
+
+machine finite(
+    coefficient: @[u8],
+    whole: u64,
+    negative: bool8,
+    exponent: u64
+) -> bool8
+    terminates by coefficient.length
+    reaches none
+{
+    transition {
+        coefficient.length == 0 -> true,
+        coefficient[0] == 48 && whole > 0 -> finite(@coefficient[1..], whole - 1, negative, exponent),
+        coefficient[0] == 46 -> fraction(@coefficient[1..], negative, exponent, 0),
+        _ -> fits(coefficient, whole, negative, exponent)
+    }
+}
+
+machine fraction(
+    coefficient: @[u8],
+    negative: bool8,
+    exponent: u64,
+    zeros: u64
+) -> bool8
+    terminates by coefficient.length
+    reaches none
+{
+    transition {
+        coefficient.length == 0 || negative || exponent <= zeros -> true,
+        coefficient[0] == 48 -> fraction(@coefficient[1..], negative, exponent, zeros + 1),
+        _ -> fits(coefficient, exponent - zeros, false, 0)
+    }
+}
+
+machine fits(
+    significant: @[u8],
+    whole: u64,
+    negative: bool8,
+    exponent: u64
+) -> bool8
+    reaches none
+{
+    let limit: @[u8] = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792";
+    let ok: bool8 = match {
+        negative && exponent >= whole -> true,
+        negative && whole - exponent != 309 -> whole - exponent < 309,
+        !negative && (whole > 309 || exponent > 309) -> false,
+        !negative && whole + exponent != 309 -> whole + exponent < 309,
+        _ -> below(significant, limit)
+    };
+    ok
+}
+
+machine suffix(
+    coefficient: @[u8],
+    whole: u64,
+    rest: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        rest.length == 0 -> finite(coefficient, whole, false, 0),
+        rest.length < 2 || (rest[0] != 69 && rest[0] != 101) -> false,
+        _ -> {
+            let start: u64 = match rest[1] == 43 || rest[1] == 45 {
+                true -> 2,
+                false -> 1
+            };
+            start < rest.length && digits(rest, start) == rest.length &&
+                finite(coefficient, whole, rest[1] == 45, magnitude(@rest[start..], 0))
+        }
+    };
+    ok
+}
+
+// Chromium and Firefox both preserve "2.e2". A trailing point without
+// an exponent is cleared by Chromium. A leading plus is never allowed.
+machine unsigned(
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let whole: u64 = digits(bytes, 0);
+    let ok: bool8 = match {
+        whole == bytes.length -> whole != 0 && finite(bytes, whole, false, 0),
+        bytes[whole] != 46 -> whole != 0 && suffix(@bytes[..whole], whole, @bytes[whole..]),
+        whole + 1 == bytes.length -> false,
+        _ -> {
+            let end: u64 = digits(bytes, whole + 1);
+            (whole != 0 || end > whole + 1) && suffix(@bytes[..end], whole, @bytes[end..])
+        }
+    };
+    ok
+}
+
+public machine accepted(
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    transition {
+        bytes.length == 0 -> false,
+        bytes[0] == 45 -> unsigned(@bytes[1..]),
+        _ -> unsigned(bytes)
+    }
+}

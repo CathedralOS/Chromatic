@@ -512,10 +512,9 @@ state takes precedence over the original input attribute. This works
 inside relative and logical selectors, including after clearing a field.
 The pass does not depend on checking validity or resolving radio groups.
 
-A number input with a placeholder and a populated value attribute
-requires numeric sanitization. Until then the query reports unsupported
-before publishing any matches. The selector does not measure placeholder
-painting or implement a `::placeholder` style.
+A [number input](https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number))
+with an invalid value attribute has an empty live value. The selector
+does not measure placeholder painting or implement a `::placeholder` style.
 
 [Six documents](../tests/css/form_cases.py) cover 72 queries. All agree
 with pinned Chromium. Firefox agrees on 66. For example, with
@@ -525,6 +524,25 @@ The same difference occurs for `week`. The [Firefox comparison](../tests/css/que
 checks both ordered results for all six differences. HTML excludes
 `placeholder` from the [Month state](https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month))
 and [Week state](https://html.spec.whatwg.org/multipage/input.html#week-state-(type=week)).
+
+#### Numeric attributes
+
+The [numeric check](../source/subsystems/html/forms/number.omg) determines
+whether a decimal attribute survives sanitization. It skips leading zeros,
+counts decimal places and applies the exponent. At 309 places it compares
+the significant digits with the exact overflow midpoint
+`2^1024 - 2^970`. Equality rounds to infinity. Underflow to zero still
+leaves a nonempty value. A saturated exponent never skips lexical checks.
+This supplies only the predicate needed here. Numeric editing, step and
+range validation and `valueAsNumber` remain open.
+
+The [native tests](../tests/css/queries.py) use Python binary64 conversion
+and a separate grammar for 1,138 cases. In the [64 browser comparisons](../tests/css/form_cases.py),
+all matched Chromium. Firefox matched 62. For `2.` and the full-width
+digit `０`, Chromium clears the value while Firefox retains it. Both
+accept `2.e2`, even though HTML's [valid floating-point number](https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#valid-floating-point-number)
+syntax requires a digit after a decimal point. This narrow compatibility
+choice applies to number input sanitization.
 
 ### Checkedness
 
