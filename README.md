@@ -577,7 +577,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/85e881a4c6b983aad9d9a48f9fa84ade053d5920)
+Check out [Network](https://github.com/CathedralOS/Network/commit/8a0884735154104b5172ddb0c054bf840a31ceda)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl and OpenSSL 3.
 Run `python3 tools/verify.py hosted` for the recorded profile. It checks
@@ -639,11 +639,13 @@ modes have no cookie jar, subresource fetching or script execution.
 
 ### Linked stylesheet fixture
 
-Use this separate PNG mode for a trusted page that links one stylesheet.
-Supply SHA-256 digests of both decoded UTF-8 resources in advance.
+Use this separate PNG mode for a trusted page that links one to eight stylesheets.
+Supply the document SHA-256 digest followed by the mode and one SHA-256
+digest per stylesheet, in DOM order. Each digest covers the decoded UTF-8
+bytes of one resource. Repeat a digest for repeated links.
 
 ```sh
-timeout 75 build/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" stylesheet "$CSS_SHA256" >styled.png
+timeout 75 build/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" stylesheet "$CSS_SHA256" "$SECOND_CSS_SHA256" >styled.png
 ```
 
 This mode uses Network's strict URL and IDNA handling and one fresh private
@@ -653,12 +655,16 @@ Cookies can flow between permitted requests, including redirects. Session
 state is discarded at process exit. Use only a dedicated fixture origin.
 
 The document pin must match before parsing and link discovery. Use
-`<!doctype html>` and one attached `<link rel="stylesheet" href="…">`.
-Only those two attributes are supported, in either order. Resolve the href
-against the final document URL. The stylesheet requires status 200,
-exactly text/css and the second pin. Its rules join the embedded cascade
-at the link's position. CSS bytes never pass through the HTML tokenizer.
-The fixture rejects base elements, extra links, media conditions, foreign
+`<!doctype html>` and attached `<link rel="stylesheet" href="…">` elements.
+Only those two attributes are supported, in either order. Before sending
+any stylesheet request, check the link count against the digest count and
+resolve every href against the final document URL. Reject any forbidden
+origin at this stage. Load sheets serially. Each must have status 200,
+exactly text/css and its own matching digest. A failed check stops further
+requests. Each verified sheet joins the cascade at its link's position.
+CSS bytes never pass through the HTML tokenizer. A caller should bound the
+whole run as shown above, including all redirects.
+The fixture rejects base elements, other links, media conditions, foreign
 elements and nested imports. These restrictions leave the offline renderer
 and the named-fixture document format unchanged.
 

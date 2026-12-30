@@ -24,7 +24,15 @@ CSS = b'body{background-color:navy}div{height:40px;background-color:gold}'
 LINK = b'<link rel=stylesheet href="../assets/site.css?test#part">'
 STYLED = (b'<!doctype html><style>body{background-color:red}</style>' + LINK +
           b'<style>div{background-color:lime}</style><body><div></div>')
+LAST = b'<link href="/assets/last.css" rel=stylesheet>'
+LAST_CSS = b'div{height:20px;background-color:blue}'
+LAST_PIN = sha256(LAST_CSS).hexdigest()
+MULTI = STYLED.replace(b'<body>', LAST + b'<body>')
 SHEETS = {
+    "/docs/multi": MULTI,
+    "/docs/eight": STYLED.replace(LINK, LINK * 8),
+    "/docs/nine": STYLED.replace(LINK, LINK * 9),
+    "/docs/late-denial": MULTI.replace(b'/assets/last.css', b'https://127.0.0.1:1/forbidden'),
     "/docs/index": STYLED,
     "/docs/base": STYLED.replace(LINK, b'<base href="/">' + LINK),
     "/docs/two": STYLED.replace(LINK, LINK + LINK),
@@ -55,12 +63,13 @@ class Peer(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if self.path == "/assets/site.css?test":
+        if self.path in ("/assets/site.css?test", "/assets/last.css"):
+            sheet = CSS if self.path.endswith("?test") else LAST_CSS
             self.send_response(200 if self.headers.get("Cookie") == "sheet=ok" else 403)
             self.send_header("Content-Type", "text/css")
-            self.send_header("Content-Length", str(len(CSS)))
+            self.send_header("Content-Length", str(len(sheet)))
             self.end_headers()
-            self.wfile.write(CSS)
+            self.wfile.write(sheet)
             return
         body = {**SHEETS, "/index": LINKS, "/invalid": INVALID, "/oversize": OVERSIZE, "/controls": CONTROLS}.get(self.path, HTML)
         self.send_response(404 if self.path == "/missing" else 200)
@@ -122,6 +131,35 @@ class Navigation(unittest.TestCase):
                               sha256(STYLED).hexdigest(), args=("stylesheet", CSS_PIN))
         self.assertEqual(image, expected)
         self.navigate(self.origin + "/docs/index", 65, ["/docs/index"], sha256(STYLED).hexdigest())
+
+    def test_multiple_stylesheets(self):
+        args = ("stylesheet", CSS_PIN, LAST_PIN)
+        path = "/docs/multi"
+        pin = sha256(MULTI).hexdigest()
+        first = "/assets/site.css?test"
+        last = "/assets/last.css"
+        image = self.navigate(self.origin + path, 0, [path, first, last], pin, args=args)
+        inline = MULTI.replace(LINK, b'<style>' + CSS + b'</style>').replace(
+            LAST, b'<style>' + LAST_CSS + b'</style>')
+        self.assertEqual(image, subprocess.check_output([OFFLINE, "png"], input=inline, timeout=15))
+        self.assertNotEqual(image, subprocess.check_output(
+            [OFFLINE, "png"], input=inline.replace(LAST_CSS, b""), timeout=15))
+        self.navigate(self.origin + path, 65, [path, first], pin, args=("stylesheet", LAST_PIN, CSS_PIN))
+        self.navigate(self.origin + path, 65, [path, first, last], pin, args=("stylesheet", CSS_PIN, CSS_PIN))
+        blocked = "/docs/late-denial"
+        self.navigate(self.origin + blocked, 77, [blocked], sha256(SHEETS[blocked]).hexdigest(), args=args)
+
+    def test_stylesheet_count_limit(self):
+        first = "/assets/site.css?test"
+        path = "/docs/eight"
+        args = ("stylesheet",) + (CSS_PIN,) * 8
+        pin = sha256(SHEETS[path]).hexdigest()
+        image = self.navigate(self.origin + path, 0, [path] + [first] * 8, pin, args=args)
+        inline = SHEETS[path].replace(LINK, b'<style>' + CSS + b'</style>')
+        self.assertEqual(image, subprocess.check_output([OFFLINE, "png"], input=inline, timeout=15))
+        self.navigate(self.origin + path, 64, [], pin, args=(*args, CSS_PIN))
+        path = "/docs/nine"
+        self.navigate(self.origin + path, 65, [path], sha256(SHEETS[path]).hexdigest(), args=args)
 
     def test_linked_stylesheet_refusal(self):
         mode = ("stylesheet", CSS_PIN)
