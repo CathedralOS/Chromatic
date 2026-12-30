@@ -1,0 +1,91 @@
+use {chromatic_engine}/application/frame.omg;
+use {chromatic_engine}/application/trace.omg;
+use {chromatic_engine}/subsystems/input/caret.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/process/process_exit.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use graphemes.omg;
+
+// Each record starts with its byte length (0..254). Output a pair
+// for every byte position, including EOF. FF FF marks a non-boundary.
+machine report(
+    text: @[u8],
+    offset: u64
+) -> i32
+    requires offset <= text.length, text.length < 255
+    terminates by text.length - offset
+    reaches |process|::StandardOutput
+{
+    let code: i32 = match |graphemes|::locate(text, offset) {
+        |caret|::Neighbors::Unsupported -> |trace|::write("\xff\xff"),
+        |caret|::Neighbors::Ready { left, right } ->
+            match left <= offset && offset <= right && right <= text.length {
+                true -> {
+                    let pair: [u8; 2] = [left as u8, right as u8];
+                    |trace|::write(@pair[..])
+                },
+                false -> 70
+            }
+    };
+    transition {
+        code != 0 || offset == text.length -> code,
+        _ -> report(text, offset + 1)
+    }
+}
+
+machine field(
+    text: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let code: i32 = match {
+        text.length >= 255 || !|bytes|::valid_utf8(text) -> 65,
+        _ -> report(text, 0)
+    };
+    code
+}
+
+machine batch(
+    input: @[u8],
+    start: u64
+) -> i32
+    requires start <= input.length
+    terminates by input.length - start
+    reaches |process|::StandardOutput
+{
+    let code: i32 = match start == input.length {
+        true -> 0,
+        false -> {
+            let size: u64 = input[start] as u64;
+            let cursor: u64 = start + 1;
+            match {
+                size > input.length - cursor -> 65,
+                _ -> {
+                    let result: i32 = field(@input[cursor..cursor + size]);
+                    match result == 0 {
+                        true -> batch(input, cursor + size),
+                        false -> result
+                    }
+                }
+            }
+        }
+    };
+    code
+}
+
+machine entry_start()
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit
+{
+    mutable input: [u8; 8193];
+    let code: i32 = match blocks? |frame|::read_to_limit(@mutable input[..], 0) {
+        |frame|::Integer::Ready { size } ->
+            match size > 0 && size < input.length {
+                true -> batch(@input[..size], 0),
+                false -> 65
+            },
+        |frame|::Integer::Invalid -> 65,
+        |frame|::Integer::Failed -> 74
+    };
+    |process_exit|::ProcessExit::exit_process(code);
+}

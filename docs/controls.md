@@ -34,14 +34,29 @@ deletion, a rejected newline and an accepted space.
 The [single-line editor](../source/subsystems/input/edit.omg) validates UTF-8,
 capacity and caret boundaries before writes. Home, End and insertion at
 either end support multibyte text. Interior insertion, single-character
-motion and deletion require printable ASCII in the existing value until
-grapheme segmentation is available.
+motion and deletion require printable ASCII in the existing value in the default build.
 
 ```sh
 omega build --build-dir build/tests/edit --profile edit tests/omega/build.omg </dev/null
 build/tests/edit/edit_tests </dev/null
 omega run --profile edit tests/omega/build.omg </dev/null
 ```
+
+## Unicode caret boundaries
+
+Run `python3 tools/verify.py input-unicode` with the [pinned Strings
+checkout](encoding.md). This optional [adapter](../targets/input/graphemes.omg)
+returns the previous and next extended grapheme boundaries for a valid
+UTF-8 byte position. Offsets inside a character or cluster are unsupported.
+At either end, the missing neighbor is the same endpoint.
+
+The [probe runner](../tests/automation/graphemes.py) verifies the
+[Unicode 18 test file](https://www.unicode.org/Public/18.0.0/ucd/auxiliary/GraphemeBreakTest.txt)
+against the [inventory](inventory.json) before use. Native and Psi each
+passed all 853 rows. These include 2,400 legal caret positions and
+3,763 interior byte positions. The probe also checks the empty string
+and malformed input separately on native. This measures logical
+boundaries only. The default session still uses the ASCII editor.
 
 ## Agent workflows
 
