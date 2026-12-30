@@ -829,13 +829,18 @@ The [page cache](../../docs/origin.md#private-page-cache) is opt-in on
 a direct numeric HTTPS grant. The server controls freshness. Reload
 always contacts the peer and can use a conditional GET. Add
 `http3Source` for HTTP/3. The cache keeps only the active origin.
-For a single anonymous origin, add `stylesheets: true` to
+For one numeric origin, add `stylesheets: true` to
 [cache linked sheets](../../docs/origin.md#cache-linked-stylesheets)
 in the same four slots. Reload then validates every linked sheet.
 Each miss opens a separate connection and runs in document order.
 The default uncached group retains concurrent transfers.
 
-To separate one pinned asset from the document server, choose
+With `credentials: 'same-origin'`, a sheet outside a login cookie's
+path can be fresh while personalized sheets are fetched again.
+[Cookie changes](../../docs/origin.md#private-stylesheets) invalidate
+the cache before loading the next sheet.
+
+For an anonymous grant, to separate one pinned asset from the document server, choose
 [the exact URL, numeric peer and SHA-256 pin](../../docs/origin.md#one-stylesheet-on-a-separate-origin)
 from a trusted release manifest. The link needs `crossorigin="anonymous"`
 and that same `integrity` value. The worker verifies the bytes on each use.

@@ -354,8 +354,9 @@ class Quic(unittest.TestCase):
         worker = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
         address = "127.0.0.1"
         args = [worker, self.origins["ipv4"], address, self.ca, "omit", address, "page-cache"]
-        for credentials, extra in [("same-origin", []), ("omit", ["styles"])]:
-            refused = subprocess.run([*args[:4], credentials, address, "cached-styles", *extra],
+        for credentials, mode, extra in [("same-origin", "cached-styles", []), ("omit", "cached-styles", ["styles"]),
+                                         ("omit", "private-styles", []), ("same-origin", "private-styles", ["sites"])]:
+            refused = subprocess.run([*args[:4], credentials, address, mode, *extra],
                                      input=b"", capture_output=True, timeout=5)
             self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         for option in ("styles", "sites", "alt=443", "transfer", "cors-stream"):
@@ -376,6 +377,10 @@ class Quic(unittest.TestCase):
     def test_stylesheet_asset(self):
         import stylesheet_asset
         stylesheet_asset.check(self, True)
+
+    def test_private_styles(self):
+        from private_styles import EXPECTED
+        self.check_cache("private_styles", EXPECTED)
 
     def test_cached_styles(self):
         from cached_styles import EXPECTED

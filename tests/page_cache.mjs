@@ -3,7 +3,8 @@ import {withOrigin} from '../tools/automation/origin.mjs';
 
 const [origin, peer, caFile, http3Source] = process.argv.slice(2);
 const grant = {backend: 'native', origin, peer, caFile, credentials: 'same-origin', pageCache: true, http3Source};
-for (const change of [{pageCache: 1}, {stylesheets: true}, {serverEvents: true}, {webSockets: true},
+for (const change of [{pageCache: 1}, {stylesheets: 1}, {serverEvents: true},
+                      {stylesheets: true, navigationOrigins: [{origin, peer}]}, {webSockets: true},
                       {http3AlternativePort: 443}, {profileEventSource: origin + '/events'}]) {
   await assert.rejects(withOrigin({...grant, ...change}, () => assert.fail()), /grant/);
 }

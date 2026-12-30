@@ -3,7 +3,7 @@ import {withOrigin} from '../tools/automation/origin.mjs';
 
 const [origin, peer, caFile, http3Source] = process.argv.slice(2);
 const grant = {backend: 'native', origin, peer, caFile, http3Source, pageCache: true, stylesheets: true};
-for (const extension of [{credentials: 'same-origin'}, {navigationOrigins: [{origin, peer}]},
+for (const extension of [{credentials: 'include'}, {navigationOrigins: [{origin, peer}]},
   {http3AlternativePort: 8443}, {serverEvents: true}]) {
   await assert.rejects(withOrigin({...grant, ...extension}, () => assert.fail()), /grant/);
 }

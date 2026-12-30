@@ -268,11 +268,22 @@ class Origin(unittest.TestCase):
         import stylesheet_asset
         stylesheet_asset.check(self, False)
 
+    def test_private_styles(self):
+        import private_styles
+        self.serve("127.0.0.1", handler=private_styles.Peer)
+        run = subprocess.run(["node", "tests/private_styles.mjs", self.origin, self.peer, self.ca],
+                             cwd=ROOT, timeout=40, capture_output=True)
+        self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
+        self.assertEqual(self.seen, [(path, status, tag, ["gzip, deflate, br, zstd"], cookie, None)
+                                     for path, status, tag, cookie in private_styles.EXPECTED])
+        self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
+
     def test_cached_styles(self):
         import cached_styles
         self.serve("127.0.0.1", handler=cached_styles.Peer)
         worker = [ORIGIN, self.origin, self.peer, self.ca]
-        for options in [["same-origin", "cached-styles"], ["omit", "cached-styles", "sites"]]:
+        for options in [["same-origin", "cached-styles"], ["omit", "cached-styles", "sites"],
+                        ["omit", "private-styles"], ["same-origin", "private-styles", "sites"]]:
             refused = subprocess.run([*worker, *options], input=b"", capture_output=True, timeout=5)
             self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         run = subprocess.run(["node", "tests/cached_styles.mjs", self.origin, self.peer, self.ca],

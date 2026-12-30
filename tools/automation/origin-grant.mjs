@@ -141,12 +141,12 @@ export function authorizeOrigin(options) {
   if (typeof pageCache !== 'boolean' || (pageCache && (tunnel || serverEvents || webSockets ||
       (http3 && (http3AlternativePort !== undefined || 'doq' in options)) ||
       (resolver && credentials !== 'omit') ||
-      (stylesheets && (credentials !== 'omit' || 'navigationOrigins' in options)) ||
+      (stylesheets && 'navigationOrigins' in options) ||
       shared || subscription || cors || transfer))) {
     throw new TypeError('Invalid page cache grant');
   }
   const asset = 'stylesheetAsset' in options;
-  if (asset && (!pageCache || !stylesheets || resolver)) throw new TypeError('Invalid stylesheet asset grant');
+  if (asset && (!pageCache || !stylesheets || resolver || credentials !== 'omit')) throw new TypeError('Invalid stylesheet asset grant');
   const sheet = asset ? stylesheetAsset(origin, http3Source, options.stylesheetAsset) : undefined;
   const alternate = http3AlternativePort !== undefined;
   const sites = 'navigationOrigins' in options
@@ -181,7 +181,8 @@ export function authorizeOrigin(options) {
   if (sites) args.push(...sites.args);
   else if (sheet) args.push('asset-styles');
   else if (pageCache && resolver) args.push(stylesheets ? 'signed-styles' : 'signed-cache');
-  else if (pageCache) args.push(stylesheets ? 'cached-styles' : 'page-cache');
+  else if (pageCache && stylesheets) args.push(credentials === 'omit' ? 'cached-styles' : 'private-styles');
+  else if (pageCache) args.push('page-cache');
   if (cors) {
     const signed = cors.mode === 'cors-refresh' ? 'signed-refresh' : 'signed-cors';
     args.push(resolver ? signed : cors.mode);

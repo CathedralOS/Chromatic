@@ -25,7 +25,7 @@ function grant(options, worker, suffix, protocol = 'CHO1', pool = false, ordered
   const plan = authorizeOrigin({...direct, ...options});
   assert.equal(plan.worker, worker);
   assert.equal(plan.protocol, protocol);
-  assert.deepEqual(plan.args, [direct.origin, options.connectProxy ?? direct.peer, direct.caFile, 'omit', ...suffix]);
+  assert.deepEqual(plan.args, [direct.origin, options.connectProxy ?? direct.peer, direct.caFile, options.credentials ?? 'omit', ...suffix]);
   assert.equal(plan.allowPagePool, pool);
   assert.equal(plan.allowOrderedPages, ordered);
   return plan;
@@ -42,6 +42,9 @@ grant({...doq, ...http3}, 'quicConfirmed', [
   resolver.peer, '853', resolver.identity, resolver.caFile, doq.doq.source, http3.http3Source,
 ]);
 grant({...styles, ...pageCache}, 'https', ['cached-styles'], 'CHC2');
+const personal = {...styles, ...pageCache, credentials: 'same-origin'};
+grant(personal, 'https', ['private-styles'], 'CHC2');
+grant({...personal, ...http3}, 'quic', [http3.http3Source, 'private-styles'], 'CHC2');
 grant({...dnssec, ...pageCache}, 'validated', [...signedArgs, 'signed-cache'], 'CHC1');
 grant({...dnssec, ...http3, ...styles, ...pageCache}, 'quicValidated', [...signedQuic, 'signed-styles'], 'CHC2');
 grant({...sites, ...pageCache}, 'https', ['sites', site.origin, site.peer], 'CHC1');
@@ -73,6 +76,8 @@ assert.deepEqual(asset.setup.subarray(-32), Buffer.alloc(32, 25));
 grant({...styled, ...http3}, 'quic', [http3.http3Source, 'asset-styles'], 'CHC2');
 
 for (const invalid of [
+  {...personal, ...dnssec}, {...personal, ...sites}, {...personal, ...proxy},
+  {...personal, ...http3, ...doq}, {...personal, ...http3, http3AlternativePort: 8443},
   {stylesheetAsset}, {...styles, stylesheetAsset}, {...pageCache, stylesheetAsset},
   {...styled, ...dnssec}, {...styled, ...proxy}, {...styled, ...sites}, {...styled, ...stream},
   {...styled, credentials: 'same-origin'}, {...styled, ...http3, stylesheetAsset: {...stylesheetAsset, peer: '::1'}},
