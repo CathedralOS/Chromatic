@@ -8,7 +8,7 @@ import {
   idRequest, classRequest, tagRequest, tagNSRequest, queryRequest, withinRequest, matchRequest, closestRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
   decodeAttribute, querySnapshots,
 } from './queries.mjs';
-import {controlSnapshots} from './controls.mjs';
+import {nativeControls} from './controls/native.mjs';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -19,10 +19,6 @@ const unicode = fileURLToPath(new URL('../../build/targets/input-session/unicode
 const latin = fileURLToPath(new URL('../../build/targets/latin/latin_document', import.meta.url));
 const maxInput = 1024 * 1024;
 const maxPayload = 2 * 1024 * 1024;
-const keys = new Map([
-  ['Home', 'H'], ['End', 'E'], ['ArrowLeft', 'L'], ['ArrowRight', 'R'],
-  ['Backspace', 'A'], ['Delete', 'D'], ['Space', 'K'],
-]);
 const signature = Buffer.from('89504e470d0a1a0a', 'hex');
 
 async function fingerprint(executable) {
@@ -36,9 +32,9 @@ async function openSession(documents, assertActive, html, executable, profile, l
   const read = reader(child.stdout);
   const queries = querySnapshots('native');
   const links = linkSnapshots('native');
-  const snapshots = controlSnapshots();
+  const controls = nativeControls(timed, exchange);
   const exited = new Promise(resolve => child.once('close', status => {
-    snapshots.clear();
+    controls.clear();
     links.clear();
     queries.clear();
     resolve(status);
@@ -91,40 +87,6 @@ async function openSession(documents, assertActive, html, executable, profile, l
       fail(error);
       throw error;
     }
-  }
-
-  async function act(handle, command, text) {
-    const target = snapshots.resolve(handle);
-    const focusAction = command === 'O' || command === 'o';
-    const checkbox = command === 'C' || command === '+' || command === '-';
-    if (checkbox && target.role !== 'checkbox') throw new Error('Expected a checkbox');
-    if (target.role === 'checkbox' && !checkbox && command !== 'K' && !focusAction) {
-      throw new Error('Expected a text field');
-    }
-    if (target.readonly && !focusAction) throw new Error('Read-only target');
-    const payload = command === 'T' || command === 't';
-    const size = payload ? Buffer.byteLength(text) : 0;
-    if (size > 4096) throw new RangeError('Text exceeds 4096 bytes');
-    const request = Buffer.alloc(payload ? 9 + size : command === 'u' ? 13 : 5);
-    request[0] = command.charCodeAt(0);
-    request.writeUInt32BE(target.id, 1);
-    if (command === 'u') {
-      request.writeUInt32BE(text.start, 5);
-      request.writeUInt32BE(text.end, 9);
-    } else if (payload) {
-      request.writeUInt32BE(size, 5);
-      request.write(text, 9);
-    }
-    const response = await exchange(request);
-    if (!response) throw new Error('Unsupported native control geometry or edit');
-    if (command === 'r') {
-      if (response.length !== 8) throw new Error('Invalid selection response');
-      const start = response.readUInt32BE(0);
-      const end = response.readUInt32BE(4);
-      if (start > end || end > 4096) throw new Error('Invalid selection range');
-      return {start, end};
-    }
-    if (response.length) throw new Error('Unexpected input response');
   }
 
   function find(selector, first, scope) {
@@ -199,26 +161,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
       if (!payload) throw new Error('Unsupported native link projection');
       return links.project(decodeLinks(payload));
     }),
-    snapshot: () => timed(async () => {
-      const payload = await exchange('S');
-      if (!payload) throw new Error('Unsupported native control projection');
-      return snapshots.decode(payload);
-    }),
-    selection: handle => timed(() => act(handle, 'r')),
-    selectText: (handle, range) => timed(() => act(handle, range ? 'u' : 's', range)),
-    focus: handle => timed(() => act(handle, 'O')),
-    blur: handle => timed(() => act(handle, 'o')),
-    click: handle => timed(() => act(handle, 'C')),
-    setChecked: (handle, checked) => timed(() => act(handle, checked ? '+' : '-')),
-    press: (handle, code) => timed(() => {
-      if (!keys.has(code)) throw new TypeError('Unsupported key');
-      return act(handle, keys.get(code));
-    }),
-    fill: (handle, text) => timed(() => act(handle, 't', text)),
-    insertText: (handle, text) => timed(() => {
-      if (typeof text !== 'string' || !text.isWellFormed()) throw new TypeError('Expected well-formed text');
-      return act(handle, 'T', text);
-    }),
+    ...controls.actions,
     screenshot: () => timed(async () => {
       const png = await exchange('P');
       if (!png) throw new Error('Unsupported native layout');
