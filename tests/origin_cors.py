@@ -39,6 +39,7 @@ class Site(BaseHTTPRequestHandler):
                        ("Set-Cookie", "id=private; Path=/; Domain=cors.test; Secure; HttpOnly")])
             return
         if self.path == "/cancel?exact":
+            self.close_connection = True
             self.server.waiting.set()
             self.connection.settimeout(5)
             try:
@@ -62,6 +63,9 @@ class Site(BaseHTTPRequestHandler):
 
 
 class Cors(unittest.TestCase):
+    executable = ORIGIN
+    interface = ()
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -102,7 +106,7 @@ class Cors(unittest.TestCase):
         url = self.destination + path
         if mode == "identity":
             url = url.replace("api.cors.test", "wrong.cors.test")
-        command = ["node", "tests/origin_cors.mjs", self.source, "127.0.0.1", self.ca, url, "127.0.0.2", mode]
+        command = ["node", "tests/origin_cors.mjs", self.source, "127.0.0.1", self.ca, url, "127.0.0.2", mode, *self.interface]
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, cwd=ROOT) as child:
             try:
@@ -131,7 +135,7 @@ class Cors(unittest.TestCase):
             else:
                 self.assertEqual(headers["X-Requested-With"], None if mode == "simple" else "Chromatic")
         if mode == "identity":
-            self.assertEqual(self.api.names, ["wrong.cors.test"])
+            self.assertEqual(self.api.names, [] if self.interface else ["wrong.cors.test"])
         else:
             self.assertEqual(self.api.names, ["api.cors.test"] * len(methods))
 
@@ -162,7 +166,7 @@ class Cors(unittest.TestCase):
                                (field(address + b"#frag") + tail, b""),
                                (field(address) + tail[:-1], b""),
                                (field(address) + tail + command, b"CHO1")]:
-            run = subprocess.run([ORIGIN, self.source, "127.0.0.1", self.ca, "omit", "cors"],
+            run = subprocess.run([self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, "cors"],
                                  input=data, capture_output=True, timeout=5)
             self.assertNotEqual(run.returncode, 0)
             self.assertEqual(run.stdout, expected)

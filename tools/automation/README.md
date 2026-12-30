@@ -581,7 +581,9 @@ as ordinary batches. An uncaught callback error terminates the worker.
 ### Read a cross-origin resource
 
 Grant one independent [CORS destination](../../docs/origin.md#anonymous-cors-reads)
-on a direct numeric profile. Set `allowOptions` to false for a simple GET
+on a direct numeric profile. Supply `http3Source` for a direct HTTP/3
+session with the same address family on both peers. The destination
+receives no credentials. Set `allowOptions` to false for a simple GET
 without the optional `requestedWith` value.
 
 ```js

@@ -119,7 +119,7 @@ export async function withOrigin(options, run) {
     throw new TypeError('Invalid profile socket grant');
   }
   const cors = 'cors' in options ? authorizeCors(origin, options.cors, numeric) : undefined;
-  if (cors && (tunnel || http3 || resolver || shared || stylesheets || serverEvents || webSockets)) {
+  if (cors && (tunnel || (http3 && isIP(cors.peer) !== isIP(http3Source)) || resolver || shared || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible CORS grant');
   }
   const transfer = 'transfer' in options ? authorizeTransfer(origin, options.transfer) : undefined;
@@ -134,7 +134,6 @@ export async function withOrigin(options, run) {
   signal?.throwIfAborted();
   const args = [origin, tunnel ? connectProxy : peer, caFile, credentials];
   if (tunnel) args.push('proxy');
-  if (cors) args.push('cors');
   if (resolver) args.push(...resolver);
   const env = {PATH: ''};
   if (http3) {
@@ -142,6 +141,7 @@ export async function withOrigin(options, run) {
     // Only the explicitly selected native QUIC provider needs this path.
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
+  if (cors) args.push('cors');
   if (transfer) args.push('transfer');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
   else if (stylesheets) args.push('styles');

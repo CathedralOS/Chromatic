@@ -112,7 +112,7 @@ machine predicate(
         part.gap || part.classes >= 255 -> 0,
         _ -> {
             let test: |lex|::Test = match input[i] == 91 {
-                true -> |attribute|::evaluate(input, attrs, i),
+                true -> |attribute|::evaluate(context.available, input, attrs, i),
                 false -> |pseudo|::evaluate(needs, input, context, language, tag, attrs, i)
             };
             part.present = true;
@@ -124,7 +124,28 @@ machine predicate(
     next
 }
 
+// Document queries use only the distinction between a match, a miss
+// and invalid syntax. Keep logical selectors out of stylesheet scoring.
+machine negation(
+    input: @[u8],
+    i: u64
+) -> bool8
+    requires i <= input.length
+    reaches none
+{
+    input.length - i >= 5 && |ascii|::matches_lower(@input[i..i + 5], ":not(", 0)
+}
+
+// Save the enclosing list when entering :not(). The scan cursor only
+// advances, so nested arguments never restart the selector scanner.
+data Frame [copy] {
+    part: Compound;
+    best: u64;
+}
+
 machine scan(
+    stack: @mutable [Frame],
+    depth: u64,
     needs: @mutable |structural|::Needs,
     context: |structural|::Context,
     language: @[u8],
@@ -144,24 +165,56 @@ machine scan(
 {
     mutable current: Compound = part;
     let result: u64 = match {
+        i == input.length && depth != 0 -> 0,
         i == input.length -> winner(part, best),
+        input[i] == 41 -> {
+            let inner: u64 = winner(part, best);
+            match {
+                depth == 0 || depth > stack.length || inner == 0 || needs.pseudo_element -> 0,
+                _ -> {
+                    let outer: Frame = stack[depth - 1];
+                    current = outer.part;
+                    current.mismatch = outer.part.mismatch || inner > 1;
+                    scan(stack, depth - 1, needs, context, language, input, name, attrs, id, classes, quirks, i + 1, current, outer.best)
+                }
+            }
+        },
         input[i] == 44 -> {
             let score: u64 = winner(part, best);
             mutable fresh: Compound;
             match score == 0 {
                 true -> 0,
-                false -> scan(needs, context, language, input, name, attrs, id, classes, quirks, i + 1, fresh, score)
+                false -> scan(stack, depth, needs, context, language, input, name, attrs, id, classes, quirks, i + 1, fresh, score)
             }
         },
         |ascii|::space(input[i]) -> {
             current.gap = part.present;
-            scan(needs, context, language, input, name, attrs, id, classes, quirks, i + 1, current, best)
+            scan(stack, depth, needs, context, language, input, name, attrs, id, classes, quirks, i + 1, current, best)
         },
         input.length - i >= 2 && input[i] == 47 && input[i + 1] == 42 -> {
             let end: u64 = |lex|::comment_end(input, i + 2);
             match end > i && end <= input.length {
-                true -> scan(needs, context, language, input, name, attrs, id, classes, quirks, end, part, best),
+                true -> scan(stack, depth, needs, context, language, input, name, attrs, id, classes, quirks, end, part, best),
                 false -> 0
+            }
+        },
+        context.available && input[i] == 42 && input.length - i >= 3 && @input[i..i + 3] == "*|*" -> {
+            current.present = true;
+            match part.present || part.gap {
+                true -> 0,
+                false -> scan(stack, depth, needs, context, language, input, name, attrs, id, classes, quirks, i + 3, current, best)
+            }
+        },
+        context.available && input.length - i >= 5 && negation(input, i) -> {
+            match {
+                part.gap || part.classes >= 255 || depth >= stack.length -> 0,
+                _ -> {
+                    current.present = true;
+                    current.classes = part.classes + 1;
+                    stack[depth] = Frame { part: current, best: best };
+                    mutable fresh: Compound;
+                    scan(stack, depth + 1, needs, context, language, input, name, attrs, id, classes, quirks, i + 5, fresh, 1)
+                }
             }
         },
         _ -> {
@@ -170,7 +223,7 @@ machine scan(
                 false -> component(@mutable current, input, name, id, classes, quirks, i)
             };
             match next > i && next <= input.length {
-                true -> scan(needs, context, language, input, name, attrs, id, classes, quirks, next, current, best),
+                true -> scan(stack, depth, needs, context, language, input, name, attrs, id, classes, quirks, next, current, best),
                 false -> 0
             }
         }
@@ -198,11 +251,28 @@ public machine match_at(
     let classes: u64 = |fields|::value(attrs, "class", 0);
     let class_end: u64 = |fields|::separator(attrs, classes);
     mutable first: Compound;
+    mutable stack: [Frame; 16];
     let result: u64 = match {
         !|bytes|::valid_utf8(input) -> 0,
         id < attrs.length && id_end == attrs.length -> 0,
         classes < attrs.length && class_end == attrs.length -> 0,
-        _ -> scan(needs, context, language, input, name, attrs, @attrs[id..id_end], @attrs[classes..class_end], mode in |tree|::Mode::Quirks, 0, first, 1)
+        _ ->
+            scan(
+                @mutable stack[..],
+                0,
+                needs,
+                context,
+                language,
+                input,
+                name,
+                attrs,
+                @attrs[id..id_end],
+                @attrs[classes..class_end],
+                mode in |tree|::Mode::Quirks,
+                0,
+                first,
+                1
+            )
     };
     result
 }

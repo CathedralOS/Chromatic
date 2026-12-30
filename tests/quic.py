@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 
+import origin_cors
 import origin_transfer
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +45,47 @@ def stop(peer):
     except subprocess.TimeoutExpired:
         peer.kill()
         peer.wait()
+
+
+class QuicCors(origin_cors.Cors):
+    """Run the same source and destination handlers behind two QUIC listeners."""
+    executable = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
+    interface = ("127.0.0.1",)
+
+    def setUp(self):
+        super().setUp()
+        root = self.ca.parent
+        config = (ROOT / "tests/origin_quic_cors.conf").read_text()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as page, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as api:
+            page.bind(("127.0.0.1", 0))
+            api.bind(("127.0.0.2", 0))
+            page_port = page.getsockname()[1]
+            api_port = api.getsockname()[1]
+        config = config.replace("PAGE_PORT", str(page_port)).replace("API_PORT", str(api_port))
+        config = config.replace("PAGE_BACKEND", str(self.page.server_port)).replace("API_BACKEND", str(self.api.server_port))
+        (root / "nginx.conf").write_text(config)
+        self.source = self.api.source = f"https://page.cors.test:{page_port}"
+        self.destination = f"https://api.cors.test:{api_port}"
+        peer = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", str(root) + "/",
+                                 "-c", "nginx.conf", "-e", "stderr"])
+        self.addCleanup(stop, peer)
+        time.sleep(0.3)
+        self.assertIsNone(peer.poll())
+
+    def tearDown(self):
+        for line in (self.ca.parent / "seen.log").read_text().splitlines():
+            version, name, authority, method, path, cookie = line.split()
+            self.assertEqual(version, "h3")
+            self.assertIn(method, ("OPTIONS", "GET"))
+            self.assertNotIn("/leak", path)
+            self.assertEqual(name, authority.split(":")[0])
+            self.assertIn("https://" + authority, (self.source, self.destination))
+            self.assertEqual(cookie, "id=private" if path == "/check" else "-")
+
+    def test_cancellation(self):
+        # The launcher terminates its worker. UDP has no close notification
+        # for nginx to propagate to the pending upstream TLS connection.
+        self.check("cancel", ["OPTIONS", "GET"])
 
 
 class QuicTransfers(origin_transfer.Transfer):

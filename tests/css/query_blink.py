@@ -62,9 +62,12 @@ class DocumentQueries(unittest.TestCase):
             ('<div class=x></div><frameset><frame id=F>',
              ["*", ".x", "frame#f", "FRAME#F", "body, frameset", "#F, html"]),
         ]
-        inputs = [{"html": prefix + html, "selectors": selectors}
-                  for prefix in doctypes for html, selectors in fixtures]
-        self.compare(inputs)
+        # Bound each Chromium session to one document mode. A slow
+        # capture in one mode must not consume the next mode's deadline.
+        for prefix in doctypes:
+            with self.subTest(doctype=prefix):
+                self.compare([{"html": prefix + html, "selectors": selectors}
+                              for html, selectors in fixtures])
 
     def test_generated_relationships(self):
         # Nested candidates, foster parenting and detached contents in
@@ -90,6 +93,21 @@ class DocumentQueries(unittest.TestCase):
             selectors = [', '.join(group() for _ in range(rng.randint(1, 3))) for _ in range(100)]
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
+
+    def test_negation(self):
+        html = ('<main lang=en><p class=X></p><b data-k="),("></b><p id=y hidden></p>'
+                '<p></p><fieldset disabled><input><input disabled></fieldset>'
+                '<a href=x></a><i class="a)b"></i></main>')
+        arguments = ['*', '*|*', 'p', 'p.x', '.x, #y', '[hidden]', '[data-k="),("]',
+                     ':first-child', ':last-of-type, .x', ':nth-child(2n + 1)',
+                     ':nth-last-of-type(-n+2)', ':disabled', ':any-link', ':empty',
+                     ':not(.x)', ':not(:first-child, [hidden])', ':lang(en)', r'.a\)b']
+        queries = [f'{prefix}:not({arg})' for prefix in ('', 'main > ', 'p', 'p + ')
+                   for arg in arguments]
+        queries += ['p:not(.x) + p:not([hidden])', 'p:not([hidden])::before',
+                    ':not(:root) > :not(:only-of-type)', 'p:NOT( div )', 'p:not(:visited)']
+        self.compare([{"html": prefix + html, "selectors": queries}
+                      for prefix in ('', '<!doctype html>')])
 
     def test_language(self):
         values = ('en', 'en-US', 'EN-us', 'en_US', 'en-', 'en--US', 'en-Latn-US',
@@ -179,6 +197,14 @@ class DocumentQueries(unittest.TestCase):
             queries.append('#\\31' + newline + '0')
         self.compare([{"html": prefix + html, "selectors": queries}
                       for prefix in ('', '<!doctype html>')])
+
+    def test_attribute_at_eof(self):
+        html = '<main><p data-v="abc"></p><p></p><div align=center></div></main>'
+        trailing = ['[data-v', '[missing', '[data-v /**/', '[data-v=abc', '[data-v="ABC" i',
+                    '[data-v~=abc', '[data-v|=abc', '[data-v^=a', '[data-v$=c',
+                    '[data-v*="b"', '[align="CENTER"', r'[data-v="a\62 c"']
+        selectors = [prefix + suffix for prefix in ('', 'main > ', 'main, ') for suffix in trailing]
+        self.compare([{"html": "<!doctype html>" + html, "selectors": selectors}])
 
     def test_attribute_escapes(self):
         html = ('<!doctype html><p title="a&quot;] ,+b" data-v="café"></p>'

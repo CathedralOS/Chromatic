@@ -75,6 +75,35 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<select disabled><option><optgroup><option></select>',
                                ':disabled'), [3, 4, 5, 6])
 
+    def test_negation(self):
+        html = ('<!doctype html><main lang=en><p class=x></p><div data-k="),("></div>'
+                '<p id=y hidden></p><p></p></main>')
+        for selector, expected in [
+            (':not(*)', []), (':not(*|*)', []), ('main > :NOT( div )', [4, 6, 7]),
+            ('main > *|*:not(p.x, #y)', [5, 7]), ('p:not([hidden]):not(.x)', [7]),
+            ('p:not(:not(:nth-child(3)))', [6]), ('p:not(:lang(en))', []),
+            ('p:not(:first-of-type, :last-of-type)', [6]), ('p:not(.x) + p', [7]),
+            ('main > :not([data-k="),("])', [4, 6, 7]),
+            ('main > :not(.x/**/) ~ p:not(#y)', [7]),
+            ('p:not(:nth-child(2n+1), :nth-of-type(2))', [7]),
+            ('p:not(:first-child), div:not(:last-child)', [5, 6, 7]),
+            ('p:not(:visited)', [4, 6, 7]), ('p:not([hidden])::before', []),
+            ('main > :not(.x, .y/**/) + :not(#y)', [7]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(html, selector), expected)
+        self.assertEqual(query(html, ':not(' * 16 + 'p' + ')' * 16), [4, 6, 7])
+
+    def test_negation_refusal(self):
+        for selector in (':not()', ':not(/**/)', ':not(,p)', ':not(p,)', ':not(p,,i)',
+                         ':not(p:not())', ':not(:before)', ':not(i::after)', ':not(i::after, p)',
+                         ':not([a=])', ':not(.x, :unknown)', ':not(>)', ':not(.x > b)',
+                         ':not(p))', ':not(p', ':not(' * 17 + 'p' + ')' * 17):
+            with self.subTest(selector=selector):
+                result = run([ROOT / "build/chromatic", "query", f'*, {selector}'],
+                             cwd=ROOT, input=b'<p>', stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_language(self):
         html = ('<!doctype html><html lang="en-US"><body><main><p></p>'
                 '<p lang="FR-ca"><i></i></p><p lang=""><i></i></p>'
@@ -237,6 +266,23 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, "[data-a].x[href]"), [3])
         self.assertEqual(query(source, "[missing]"), [])
         self.assertEqual(query("<p>", "*, [hidden]"), [0, 1, 2, 3])
+
+    def test_attribute_at_eof(self):
+        source = '<!doctype html><main><p data-v="abc"></p><p></p></main>'
+        for suffix in ('[data-v', '[data-v   ', '[data-v/**/', '[data-v=abc',
+                       '[data-v="abc"', '[data-v="ABC" i', '[data-v~=abc',
+                       '[data-v|=abc', '[data-v^=a', '[data-v$=c', '[data-v*=b',
+                       r'[data-v="a\62 c"'):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(query(source, f'main > p{suffix}'), [4])
+        self.assertEqual(query(source, 'p[data-v="ABC"'), [])
+        self.assertEqual(query(source, 'main, [missing'), [3])
+        for selector in ('[', '[data-v=', '[data-v~', '[data-v^=', '[data-v, p',
+                         '[data-v=abc, p', '[data-v=abc i x', ':not([data-v)'):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', '*, ' + selector],
+                             input=source.encode(), cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
 
     def test_attribute_equality(self):
         source = '<div id=X class=Y title="A] ,>~+/* B" data-name="café"></div><p title="">'
