@@ -392,7 +392,38 @@ HTML excludes both, as do native and Firefox. The [differential tests](../tests/
 check the ordered positions in each engine, including negated,
 adjacent and enabled selectors.
 
-The [form state matcher](../source/subsystems/css/matching/controls.omg)
+The [validity walk](../source/subsystems/html/forms/validity.omg) runs
+after initial selections have settled and only for queries that need
+[`:valid`](https://html.spec.whatwg.org/multipage/semantics-other.html#selector-valid)
+or [`:invalid`](https://html.spec.whatwg.org/multipage/semantics-other.html#selector-invalid).
+A missing value marks the control, its form owner and each containing
+fieldset. An explicit `form` ID can name an earlier or later form,
+or leave a control without an owner. A disabled fieldset exempts
+descendants of its first legend from inherited disabledness. The
+fieldset itself still reflects the validity of those descendants.
+
+The [candidate rules](../source/subsystems/html/forms/constraints.omg)
+cover required plain text, search, telephone and password inputs,
+checkboxes, empty file inputs, textareas and selects in offline HTML.
+A required single-row dropdown rejects an empty first placeholder
+option that is a direct child. Other selected empty options can satisfy
+the requirement. Disabled controls, read-only inputs and textareas
+and descendants of a datalist are barred from validation. Enabled
+radio groups, typed numeric and temporal values, color, URL, email,
+pattern constraints and complex option content can still refuse the
+whole query. This scope excludes scripted custom errors, form submission
+and the `:user-valid` and `:user-invalid` states.
+
+Across 168 queries, native agrees with Chromium on 166 and Firefox on
+164. The two Chromium differences involve an
+[image submit button](https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image)).
+HTML and Firefox include it in validation. The four Firefox differences
+involve a disabled fieldset with an invalid, enabled input inside its
+first legend. HTML and Chromium treat the fieldset as invalid.
+The [fixtures](../tests/css/foreign.py) exercise each difference with
+the same document on both reference engines.
+
+The [form state matcher](../source/subsystems/html/forms/disabled.omg)
 supports `:enabled` and `:disabled` on HTML buttons, inputs, textareas,
 selects, fieldsets, options and option groups. A disabled fieldset
 exempts the subtree of its first legend child. Each outer fieldset
@@ -608,8 +639,8 @@ The same probe opens
 in a fresh page with scripts disabled. It reads the 29 literal
 `do_test` triples as data. A successful lookup must return the same
 handle as a direct ID lookup. An empty expected ID requires a null
-result. Pinned Chromium passes all 29. Native passes 28 including
-row 29 (`:has(> :scope)`). It refuses row 25 (`:invalid`). The baseline
+result. Both backends pass all 29, including row 25 (`:invalid`)
+and row 29 (`:has(> :scope)`). The baseline
 records the exact refused rows for each backend.
 
 The [relative selector probe](../tests/css/relational.py) extracts

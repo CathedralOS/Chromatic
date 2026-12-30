@@ -1,0 +1,214 @@
+use subsystems/html/forms/requirements.omg;
+use subsystems/html/forms/disabled.omg;
+use subsystems/dom/attributes.omg;
+use subsystems/dom/tree.omg;
+use subsystems/dom/traversal.omg;
+use subsystems/html/forms/state.omg as forms;
+use subsystems/infra/ascii.omg;
+
+// This is the validity of one candidate, before aggregation by form
+// owner and by containing fieldset. Unsupported constraints refuse the
+// query rather than publishing a partial list of valid controls.
+public data Result [copy] {
+    case Barred;
+    case Satisfied;
+    case Missing;
+    case Unsupported;
+    case Invalid;
+}
+
+machine required_text(
+    bytes: @[u8]
+) -> Result
+    terminates by bytes.length
+    reaches none
+{
+    transition {
+        bytes.length == 0 -> Result::Missing,
+        bytes[0] != 10 && bytes[0] != 13 -> Result::Satisfied,
+        _ -> required_text(@bytes[1..])
+    }
+}
+
+// Input value sanitization removes CR and LF from single-line text.
+// Newline removal is unnecessary for controls with no constraints.
+machine text(
+    attrs: @[u8],
+    required: bool8
+) -> Result
+    reaches none
+{
+    let result: Result = match {
+        |forms|::present(attrs, "pattern") -> Result::Unsupported,
+        !required -> Result::Satisfied,
+        _ ->
+            match |attributes|::lookup(attrs, "value", 0) {
+                |attributes|::Lookup::Absent -> Result::Missing,
+                |attributes|::Lookup::Value { start, stop } ->
+                    match {
+                        start > stop || stop > attrs.length -> Result::Invalid,
+                        _ -> required_text(@attrs[start..stop])
+                    },
+                _ -> Result::Invalid
+            }
+    };
+    result
+}
+
+machine input(
+    kind: @[u8],
+    attrs: @[u8],
+    required: bool8,
+    checked: bool8
+) -> Result
+    reaches none
+{
+    let result: Result = match {
+        |ascii|::matches_lower(kind, "hidden", 0) || |ascii|::matches_lower(kind, "button", 0) || |ascii|::matches_lower(kind, "reset", 0) -> Result::Barred,
+        |ascii|::matches_lower(kind, "submit", 0) || |ascii|::matches_lower(kind, "image", 0) -> Result::Satisfied,
+        |ascii|::matches_lower(kind, "checkbox", 0) ->
+            match required && !checked {
+                true -> Result::Missing,
+                false -> Result::Satisfied
+            },
+        |ascii|::matches_lower(kind, "radio", 0) -> Result::Unsupported,
+        |ascii|::matches_lower(kind, "file", 0) ->
+            match required {
+                true -> Result::Missing,
+                false -> Result::Satisfied
+            },
+        |ascii|::matches_lower(kind, "email", 0) || |ascii|::matches_lower(kind, "url", 0) || |ascii|::matches_lower(kind, "number", 0) || |ascii|::matches_lower(kind, "date", 0) || |ascii|::matches_lower(kind, "month", 0) || |ascii|::matches_lower(kind, "week", 0) || |ascii|::matches_lower(kind, "time", 0) || |ascii|::matches_lower(kind, "datetime-local", 0) || |ascii|::matches_lower(kind, "range", 0) || |ascii|::matches_lower(kind, "color", 0) ->
+            Result::Unsupported,
+        _ -> text(attrs, required)
+    };
+    result
+}
+
+// Option text collapses ASCII whitespace. A textarea containing only
+// whitespace has a value. Neither operation consults the layout tree.
+machine content(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    parent: u64,
+    pos: |traversal|::Position,
+    trim: bool8,
+    remaining: u64
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let id: u64 = pos.index;
+    let result: Result = match {
+        pos.failed || id >= nodes.length -> Result::Invalid,
+        id == 0 -> Result::Missing,
+        remaining == 0 -> Result::Invalid,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            let part: Result = match {
+                node.kind in |tree|::Kind::Element -> Result::Unsupported,
+                !(node.kind in |tree|::Kind::Text) -> Result::Missing,
+                node.start > node.stop || node.stop > bytes.length -> Result::Invalid,
+                node.start == node.stop -> Result::Missing,
+                trim && |ascii|::all_space(@bytes[node.start..node.stop], 0) -> Result::Missing,
+                _ -> Result::Satisfied
+            };
+            match part in Result::Missing {
+                false -> part,
+                true -> content(nodes, bytes, parent, |traversal|::next(nodes, pos, parent), trim, remaining - 1)
+            }
+        }
+    };
+    result
+}
+
+// Only the first option in a single-row, non-multiple select can
+// be a placeholder, and only if it is a direct child with empty value.
+machine selection(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    entries: @[|forms|::Entry],
+    id: u64
+) -> Result
+    requires id < entries.length
+    reaches none
+{
+    let row: |forms|::Entry = entries[id];
+    let option: u64 = row.winner;
+    let result: Result = match {
+        option == 0 -> Result::Missing,
+        option >= nodes.length || option >= entries.length -> Result::Invalid,
+        row.multiple || !row.dropdown || !entries[option].first_option || nodes[option].parent != id -> Result::Satisfied,
+        _ -> {
+            let node: |tree|::Node = nodes[option];
+            match {
+                node.name_end >= node.stop || node.stop > bytes.length -> Result::Invalid,
+                _ ->
+                    match |attributes|::lookup(@bytes[..node.stop], "value", node.name_end + 1) {
+                        |attributes|::Lookup::Value { start, stop } ->
+                            match start == stop {
+                                true -> Result::Missing,
+                                false -> Result::Satisfied
+                            },
+                        |attributes|::Lookup::Absent -> content(nodes, bytes, option, |traversal|::children(nodes, option), true, nodes.length),
+                        _ -> Result::Invalid
+                    }
+            }
+        }
+    };
+    result
+}
+
+machine typed(
+    kind: @[u8],
+    attrs: @[u8],
+    button: bool8,
+    required: bool8,
+    checked: bool8
+) -> Result
+    reaches none
+{
+    let state: Result = match {
+        !button -> input(kind, attrs, required, checked),
+        |ascii|::matches_lower(kind, "button", 0) || |ascii|::matches_lower(kind, "reset", 0) -> Result::Barred,
+        |forms|::present(attrs, "command") || |forms|::present(attrs, "commandfor") -> Result::Unsupported,
+        _ -> Result::Satisfied
+    };
+    state
+}
+
+public machine candidate(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    entries: @[|forms|::Entry],
+    id: u64,
+    tag: @[u8],
+    attrs: @[u8]
+) -> Result
+    requires id < nodes.length, id < entries.length
+    reaches none
+{
+    let requirement: |requirements|::State = |requirements|::state (nodes[id].space, tag, attrs);
+    let required: bool8 = requirement in |requirements|::State::Required;
+    let enabled: |disabled|::State = |disabled|::state (nodes, bytes, id);
+    let result: Result = match {
+        (requirement in |requirements|::State::Invalid) || (enabled in |disabled|::State::Invalid) -> Result::Invalid,
+        entries[id].in_datalist || (enabled in |disabled|::State::Disabled) -> Result::Barred,
+        tag == "select" && required -> selection(nodes, bytes, entries, id),
+        tag == "select" -> Result::Satisfied,
+        (tag == "input" || tag == "textarea") && |forms|::present(attrs, "readonly") -> Result::Barred,
+        tag == "textarea" && required -> content(nodes, bytes, id, |traversal|::children(nodes, id), false, nodes.length),
+        tag == "textarea" -> Result::Satisfied,
+        tag != "input" && tag != "button" -> Result::Barred,
+        _ ->
+            match |attributes|::lookup(attrs, "type", 0) {
+                |attributes|::Lookup::Absent -> typed("", attrs, tag == "button", required, entries[id].checked),
+                |attributes|::Lookup::Value { start, stop } ->
+                    match {
+                        start > stop || stop > attrs.length -> Result::Invalid,
+                        _ -> typed(@attrs[start..stop], attrs, tag == "button", required, entries[id].checked)
+                    },
+                _ -> Result::Invalid
+            }
+    };
+    result
+}

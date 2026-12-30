@@ -1,0 +1,157 @@
+use subsystems/dom/traversal.omg;
+use subsystems/dom/tree.omg;
+use subsystems/html/forms/checked.omg;
+use subsystems/html/forms/constraints.omg;
+use subsystems/html/forms/owner.omg;
+use subsystems/html/forms/state.omg as forms;
+
+// Forms aggregate by owner, fieldsets by ancestry. A previously marked
+// fieldset has already propagated the failure to every containing one.
+machine fieldsets(
+    store: @|tree|::Store,
+    entries: @mutable [|forms|::Entry],
+    id: u64,
+    remaining: u64
+) -> |checked|::Result
+    terminates by remaining
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let result: |checked|::Result = match {
+        id == 0 -> |checked|::Result::Ready,
+        remaining == 0 || id >= nodes.length || id >= entries.length -> |checked|::Result::Invalid,
+        !|tree|::named(store, id, "fieldset") -> fieldsets(store, entries, nodes[id].parent, remaining - 1),
+        entries[id].invalid -> |checked|::Result::Ready,
+        _ -> {
+            entries[id].invalid = true;
+            fieldsets(store, entries, nodes[id].parent, remaining - 1)
+        }
+    };
+    result
+}
+
+machine missing(
+    store: @|tree|::Store,
+    entries: @mutable [|forms|::Entry],
+    refs: @mutable [|owner|::Reference],
+    id: u64,
+    parent: u64,
+    bytes: @[u8],
+    offset: u64
+) -> |checked|::Result
+    requires id < entries.length, offset <= bytes.length
+    reaches none
+{
+    entries[id].participates = true;
+    entries[id].invalid = true;
+    let result: |checked|::Result = match |owner|::lookup(store, refs, bytes, offset, entries[id].form) {
+        |owner|::Owner::Unsupported -> |checked|::Result::Unsupported,
+        |owner|::Owner::Resolved { form, position as _ } ->
+            match {
+                form >= entries.length -> |checked|::Result::Invalid,
+                _ -> {
+                    match form != 0 {
+                        true -> {
+                            entries[form].invalid = true;
+                        },
+                        false -> {}
+                    };
+                    fieldsets(store, entries, parent, entries.length)
+                }
+            }
+    };
+    result
+}
+
+machine element(
+    store: @|tree|::Store,
+    entries: @mutable [|forms|::Entry],
+    refs: @mutable [|owner|::Reference],
+    id: u64
+) -> |checked|::Result
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let result: |checked|::Result = match {
+        id >= nodes.length || id >= entries.length -> |checked|::Result::Invalid,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            match {
+                node.parent >= entries.length -> |checked|::Result::Invalid,
+                node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length -> |checked|::Result::Invalid,
+                !(node.space in |tree|::Space::Html) -> {
+                    entries[id].in_datalist = entries[node.parent].in_datalist;
+                    |checked|::Result::Ready
+                },
+                _ -> {
+                    let tag: @[u8] = @bytes[node.start..node.name_end];
+                    entries[id].in_datalist = entries[node.parent].in_datalist || tag == "datalist";
+                    match {
+                        tag == "form" || tag == "fieldset" -> {
+                            // An earlier control can already have targeted this form by ID.
+                            entries[id].participates = true;
+                            |checked|::Result::Ready
+                        },
+                        tag != "input" && tag != "select" && tag != "textarea" && tag != "button" -> |checked|::Result::Ready,
+                        _ ->
+                            match |constraints|::candidate(nodes, bytes, @entries[..], id, tag, @bytes[node.name_end + 1..node.stop]) {
+                                |constraints|::Result::Barred -> |checked|::Result::Ready,
+                                |constraints|::Result::Unsupported -> |checked|::Result::Unsupported,
+                                |constraints|::Result::Invalid -> |checked|::Result::Invalid,
+                                |constraints|::Result::Satisfied -> {
+                                    entries[id].participates = true;
+                                    |checked|::Result::Ready
+                                },
+                                |constraints|::Result::Missing -> missing(store, entries, refs, id, node.parent, @bytes[..node.stop], node.name_end + 1)
+                            }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Run only after selectedness and checkedness have settled. A failed
+// constraint pass prevents even a first-match query from publishing hits.
+public machine build(
+    store: @|tree|::Store,
+    entries: @mutable [|forms|::Entry]
+) -> |checked|::Result
+    reaches none
+{
+    mutable refs: [|owner|::Reference; 64];
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    walk(store, entries, @mutable refs[..], |traversal|::document(nodes), nodes.length)
+}
+
+machine walk(
+    store: @|tree|::Store,
+    entries: @mutable [|forms|::Entry],
+    refs: @mutable [|owner|::Reference],
+    pos: |traversal|::Position,
+    remaining: u64
+) -> |checked|::Result
+    terminates by remaining
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let id: u64 = pos.index;
+    let result: |checked|::Result = match {
+        pos.failed || id >= nodes.length -> |checked|::Result::Invalid,
+        id == 0 -> |checked|::Result::Ready,
+        remaining == 0 -> |checked|::Result::Invalid,
+        _ -> {
+            let step: |checked|::Result = match nodes[id].kind {
+                |tree|::Kind::Element -> element(store, entries, refs, id),
+                _ -> |checked|::Result::Ready
+            };
+            match step in |checked|::Result::Ready {
+                false -> step,
+                true -> walk(store, entries, refs, |traversal|::next(nodes, pos, 0), remaining - 1)
+            }
+        }
+    };
+    result
+}
