@@ -207,7 +207,14 @@ recognizes a subset of the [Script grammar](https://tc39.es/ecma262/#sec-scripts
 It borrows the full decoded UTF-8 input. Each call starts a new directive
 prologue. It has no access to a page, realm or external services.
 
-- A statement may be empty, an expression or a single `var` binding.
+- A statement may be empty, an expression or a [variable statement](https://tc39.es/ecma262/#sec-variable-statement)
+  with one or more identifier bindings. Each binding can have its own
+  initializer. Apply strict-mode name checks to every binding.
+- A comma inside a call separates arguments. Outside a call it starts
+  another binding in a `var` list or continues a [comma expression](https://tc39.es/ecma262/#sec-comma-operator).
+  For example, `var x = f(a, b), y = x` has two bindings. In contrast,
+  `'use strict', x` is one expression and never enables strict mode.
+  Only the call permits a trailing comma.
 - An expression or initializer may be a number, quoted string, boolean,
   `null`, `this` or an identifier reference. The [grammar](../source/subsystems/javascript/parser/grammar.omg)
   also handles repeated dot access and calls on those expressions.
