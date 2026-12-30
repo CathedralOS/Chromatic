@@ -1,82 +1,11 @@
-// The trusted launcher binds one exact URL and numeric peer at startup.
-// Commands carry no authorities, header values or credentials.
-use {chromatic_engine}/application/frame.omg;
-use {chromatic_engine}/application/trace.omg;
+use {chromatic_navigation}/cors.omg as frame;
 use {network_navigation}/browser.omg;
-use {network_url}/target.omg as url;
 use {network_hosted_http}/pinning.omg;
 use {network_hosted_cors}/browser.omg as sharing;
-use {omega}/language/core/collections/slice.omg;
 use worker.omg;
 
-data Permission {
-    address: [u8; 4363];
-    length: u64;
-    origin_length: u64;
-    route: |pinning|::Destination;
-    options: bool8;
-    requested_with: [u8; 256];
-    header_length: u64;
-}
-
-machine field(
-    bytes: @mutable [u8]
-) -> u64
-    blocks?
-{
-    let length: u64 = match blocks? |frame|::read_field(bytes) {
-        |frame|::Integer::Ready { size } -> size,
-        _ -> 65536
-    };
-    length
-}
-
-machine authorize(
-    permission: @mutable Permission,
-    source: @[u8]
-) -> bool8
-    blocks?
-{
-    mutable peer: [u8; 63];
-    mutable option: [u8; 1];
-    let length: u64 = blocks? field(@mutable permission.address[..]);
-    let peer_length: u64 = match length > 0 && length <= 4363 {
-        true -> blocks? field(@mutable peer[..]),
-        false -> 0
-    };
-    let option_length: u64 = match peer_length > 0 && peer_length <= 63 {
-        true -> blocks? field(@mutable option[..]),
-        false -> 0
-    };
-    let header_length: u64 = match option_length == 1 && option[0] <= 1 {
-        true -> blocks? field(@mutable permission.requested_with[..]),
-        false -> 65536
-    };
-    permission.length = length;
-    permission.header_length = header_length;
-    permission.options = option[0] == 1;
-    let allowed: bool8 = match {
-        length == 0 || length > 4363 || peer_length == 0 || peer_length > 63 || option_length != 1 || option[0] > 1 || header_length > 256 -> false,
-        _ -> {
-            let target: |url|::Target = |url|::prepare(@permission.address[..length]);
-            let origin_length: u64 = target.origin_length;
-            let path_length: u64 = target.path_length;
-            permission.origin_length = origin_length;
-            permission.route = |pinning|::Destination::Pinned {
-                endpoint: |worker|::endpoint(@peer[..peer_length], target.port, 2)
-            };
-            target.status == |url|::OK && target.tls && origin_length > 0 && origin_length <= 267 && origin_length < length && path_length <= 4096
-                && |slice|::bytes_equal(@target.origin[..origin_length], @permission.address[..origin_length]) && |slice|::bytes_equal(
-                @target.path[..path_length],
-                @permission.address[origin_length..length]
-            ) && !|slice|::bytes_equal(source, @target.origin[..origin_length]) && |pinning|::allowed(permission.route, @target.origin[..origin_length])
-        }
-    };
-    allowed
-}
-
 machine get(
-    permission: @Permission,
+    permission: @|frame|::Permission,
     app: @mutable |browser|::Browser,
     grant: @|worker|::Grant
 ) -> i32
@@ -93,7 +22,7 @@ machine get(
         _ -> {
             let response: |sharing|::Result = blocks? |sharing|::get_from(
                 app,
-                permission.route,
+                |pinning|::Destination::Pinned { endpoint: permission.peer },
                 1,
                 @grant.origin[..source_length],
                 @permission.address[..origin_length],
@@ -107,29 +36,8 @@ machine get(
                 5,
                 @mutable body[..]
             );
-            emit(@response, @body[..])
+            |frame|::emit(@response, @body[..])
         }
-    };
-    code
-}
-
-// All policy and transport failures have the same empty reply. Only an
-// exposed response has a status, filtered header section or body bytes.
-machine emit(
-    response: @|sharing|::Result,
-    body: @[u8]
-) -> i32 {
-    let fields: u64 = response.field_length;
-    let length: u64 = response.length;
-    mutable metadata: [u8; 8];
-    |frame|::word(@mutable metadata[..4], response.status as u64);
-    |frame|::word(@mutable metadata[4..], fields);
-    let code: i32 = match {
-        response.outcome != |sharing|::OK || fields > 8192 || length > body.length || length > 65536 -> |frame|::header(1, 0),
-        |frame|::header(0, 8 +| fields +| length) != 0 || |trace|::write(@metadata[..]) != 0 -> 74,
-        fields > 0 && |trace|::write(@response.fields[..fields]) != 0 -> 74,
-        length > 0 -> |trace|::write(@body[..length]),
-        _ -> 0
     };
     code
 }
