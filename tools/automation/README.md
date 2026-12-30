@@ -41,6 +41,12 @@ The Chromium backend reads non-ignored links from its accessibility tree
 in tree order. It can cover richer documents. Neither projection provides
 hit testing or click activation.
 
+Both native projections accept UTF-8 metadata with any of the six
+[web labels](../../docs/encoding.md) for UTF-8, including `utf8` and
+`unicode-1-1-utf-8`. The input to `open` is already decoded. A different
+or unrecognized charset makes the query unsupported. Metadata never
+causes the driver to reinterpret bytes.
+
 ## Native screenshots
 
 Build [Chromatic](../../README.md) first. Run from the repository root.

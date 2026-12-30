@@ -261,14 +261,14 @@ and keep ordinary sessions free of the native shaping dependency.
 The [agent API](../tools/automation/README.md) exposes screenshots on
 both backends. Each native session now keeps a parsed document alive
 across captures. A process exit invalidates the page. The initial native
-form-control snapshot uses document-scoped handles and matches 13
-textbox and checkbox records in eight fixtures against the corresponding
+form-control snapshot uses document-scoped handles and matches 14
+textbox and checkbox records in nine fixtures against the corresponding
 subset of Chromium's AX tree. A disabled text input with readonly set
 reports disabled with the AX readonly field false.
 
 The [static link projection](../source/subsystems/accessibility/anchors.omg)
-reads decoded names and hrefs from the native DOM. Agent tests compare six
-link records across four static documents with pinned Chromium. Walk the
+reads decoded names and hrefs from the native DOM. Agent tests compare eight
+link records across five static documents with pinned Chromium. Walk the
 AX child IDs in preorder because the protocol array visits siblings before
 their descendants. Both drivers keep link handles distinct from form input.
 Offline pages require absolute URLs. General name computation, mixed form
