@@ -3,11 +3,14 @@ use source/subsystems/url/authority.omg;
 use source/subsystems/url/components.omg;
 
 // Canonical bytes are in caller storage. Only Ready has readable spans.
-// The origin is [0..path], the host with port is [host..path], and the
+// Userinfo occupies [user..host] including the trailing '@' if present.
+// The origin excludes that span. The host with port is [host..path]. The
 // final component boundaries retain '?' and '#' even for empty values.
 public data Record [copy] {
     status: |authority|::Status;
     protocol: |authority|::Scheme;
+    user: u64;
+    username_end: u64;
     host: u64;
     host_end: u64;
     path: u64;
@@ -36,6 +39,73 @@ public machine put(
         }
     };
     end
+}
+
+// Serialize a network origin using only the scheme and canonical host
+// with its optional port. Returns zero for insufficient capacity or an
+// invalid record. The caller supplies the matching canonical href.
+public machine origin(
+    row: Record,
+    href: @[u8],
+    output: @mutable [u8]
+) -> u64
+    ensures result <= output.length
+    reaches none
+{
+    let prefix: u64 = |authority|::width(row.protocol);
+    let length: u64 = match {
+        !(row.status in |authority|::Status::Ready) || prefix == 0 || prefix > href.length -> 0,
+        row.user != prefix + 2 || row.user > row.host || row.host >= row.path || row.path > href.length -> 0,
+        row.user > output.length || put(output, 0, @href[..row.user], 0) != row.user -> 0,
+        _ -> put(output, row.user, @href[row.host..row.path], 0)
+    };
+    length
+}
+
+machine password(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length || input[i] == 58 -> i,
+        _ -> password(input, i + 1)
+    }
+}
+
+machine credentials(
+    input: @[u8],
+    output: @mutable [u8],
+    start: u64,
+    record: @mutable Record
+) -> u64
+    requires start > 0, start <= output.length
+    reaches none
+{
+    let split: u64 = password(input, 0);
+    let name: u64 = |components|::userinfo(@input[..split], output, start);
+    record.username_end = name;
+    let end: u64 = match {
+        name == 0 || name >= output.length -> 0,
+        input.length - split <= 1 -> name,
+        _ -> {
+            output[name] = 58;
+            |components|::userinfo(@input[split + 1..], output, name + 1)
+        }
+    };
+    let cursor: u64 = match {
+        end == 0 || end >= output.length -> 0,
+        end == start -> start,
+        _ -> {
+            output[end] = 64;
+            end + 1
+        }
+    };
+    cursor
 }
 
 machine suffix(
@@ -87,17 +157,24 @@ public machine parse(
     let parsed: |authority|::Authority = |authority|::parse(input, work);
     let status: |authority|::Status = match {
         !(parsed.status in |authority|::Status::Ready) -> parsed.status,
-        parsed.host >= parsed.host_end || parsed.host_end > parsed.port || parsed.port > parsed.path || parsed.path > parsed.end || parsed.end > work.length ->
+        parsed.user > parsed.host || parsed.host >= parsed.host_end || parsed.host_end > parsed.port || parsed.port > parsed.path || parsed.path > parsed.end || parsed.end > work.length ->
             |authority|::Status::Unsupported,
         _ -> {
             record.protocol = parsed.protocol;
-            let start: u64 = match parsed.protocol {
+            let user: u64 = match parsed.protocol {
                 |authority|::Scheme::Http -> put(output, 0, "http://", 0),
                 |authority|::Scheme::Https -> put(output, 0, "https://", 0),
                 |authority|::Scheme::Ws -> put(output, 0, "ws://", 0),
                 |authority|::Scheme::Wss -> put(output, 0, "wss://", 0),
                 |authority|::Scheme::Ftp -> put(output, 0, "ftp://", 0),
                 |authority|::Scheme::Other -> 0
+            };
+            record.user = user;
+            record.username_end = user;
+            let start: u64 = match {
+                user == 0 || user > output.length -> 0,
+                parsed.user == parsed.host -> user,
+                _ -> credentials(@work[parsed.user..parsed.host -1], output, user, @mutable record)
             };
             match start == 0 || start > output.length {
                 true -> |authority|::Status::Capacity,

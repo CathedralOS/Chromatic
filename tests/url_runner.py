@@ -16,16 +16,29 @@ class URLBatch(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
 
     def test_bad_response(self):
-        for payload in (b"", b"!", b"UI", b"R" + bytes(12),
-                        b"R" + pack(">6H", 7, 8, 8, 9, 9, 9) + b"http://a"):
+        for payload in (b"", b"!", b"UI", b"R" + bytes(16),
+                        b"R" + pack(">8H", 7, 7, 7, 8, 8, 9, 9, 9) + b"http://a"):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 list(decode(payload, 1))
 
     def test_parameter_frames(self):
-        row = b"R" + pack(">6H", 7, 8, 8, 9, 9, 9) + b"http://a/"
+        row = b"R" + pack(">8H", 7, 7, 7, 8, 8, 9, 9, 9) + b"http://a/"
         for tail in (b"", b"\0", b"\0\x02a", b"\0\0x"):
             with self.subTest(tail=tail), self.assertRaises(ValueError):
                 list(decode(row + tail, 1))
+
+    def test_credential_frames(self):
+        href = b"http://u:p@a/"
+        header = b"R" + pack(">8H", 7, 8, 11, 12, 12, 13, 13, 13)
+        form = b"\0\0"
+        origin = b"\0\x08http://a"
+        row, = decode(header + href + form + origin, 1)
+        self.assertEqual((row["username"], row["password"], row["origin"]), ("u", "p", "http://a"))
+        leaked = b"\0\x0chttp://u:p@a"
+        for body in (href + form + leaked, href.replace(b"@", b".") + form + origin,
+                     href.replace(b"u:", b"u.") + form + origin):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                list(decode(header + body, 1))
 
     def test_query_parameters(self):
         rows = native("native", [
@@ -140,6 +153,26 @@ class URLBatch(unittest.TestCase):
         self.assertEqual(rows[2]["hostname"], "255.255.255.255")
         self.assertEqual(rows[3:5], [{"failure": True}, {"failure": True}])
         self.assertEqual(rows[5]["hostname"], "abc.123site")
+
+    def test_credentials(self):
+        source = "https://name:secret@[::1]:8080/x/y"
+        cases = [
+            ("../z", source, "https://name:secret@[::1]:8080/z", "name", "secret", "https://[::1]:8080"),
+            ("//other", source, "https://other/", "", "", "https://other"),
+            ("http://@a", None, "http://a/", "", "", "http://a"),
+            ("http://:@a", None, "http://a/", "", "", "http://a"),
+            ("http://x:@a", None, "http://x@a/", "x", "", "http://a"),
+            ("http://:p@a", None, "http://:p@a/", "", "p", "http://a"),
+            ("ws://a@b:c:d@0x7f.1:80", None, "ws://a%40b:c%3Ad@127.0.0.1/",
+             "a%40b", "c%3Ad", "ws://127.0.0.1"),
+            ("ftp://a%40b:[x]=;|@A", None, "ftp://a%40b:%5Bx%5D%3D%3B%7C@a/",
+             "a%40b", "%5Bx%5D%3D%3B%7C", "ftp://a"),
+        ]
+        rows = native("native", [(url, base) for url, base, *_ in cases])
+        for case, row in zip(cases, rows, strict=True):
+            with self.subTest(url=case[0]):
+                self.assertEqual(tuple(row[k] for k in ("href", "username", "password", "origin")), case[2:])
+        self.assertEqual(native("native", [("https://user@/", None)]), [{"failure": True}])
 
     def test_network_schemes(self):
         cases = [
