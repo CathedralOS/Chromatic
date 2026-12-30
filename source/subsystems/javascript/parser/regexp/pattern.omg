@@ -1,5 +1,5 @@
 use subsystems/javascript/parser/regexp/properties.omg;
-use subsystems/javascript/parser/regexp/modifiers.omg;
+use subsystems/javascript/parser/regexp/groups.omg as header;
 use subsystems/javascript/parser/regexp/repetitions.omg;
 
 // Pattern syntax under the mode selected by the literal flags.
@@ -56,11 +56,13 @@ machine mode(
 machine terms<const Resolve: |properties|::Resolver>(
     input: @[u8],
     selected: Mode,
+    assertions: @mutable [u64],
+    depth: u64,
     i: u64,
     groups: u64,
     atom: bool8
 ) -> Status
-    requires groups <= i, i <= input.length
+    requires groups <= i, i <= input.length, depth <= assertions.length
     terminates by input.length - i
     reaches none
 {
@@ -74,10 +76,10 @@ machine terms<const Resolve: |properties|::Resolver>(
         input[i] == 92 ->
             match {
                 i + 1 == input.length -> bad,
-                input[i + 1] == 98 || input[i + 1] == 66 -> terms::<Resolve>(input, selected, i + 2, groups, false),
+                input[i + 1] == 98 || input[i + 1] == 66 -> terms::<Resolve>(input, selected, assertions, depth, i + 2, groups, false),
                 input[i + 1] == 112 || input[i + 1] == 80 ->
                     match selected in Mode::Legacy {
-                        true -> terms::<Resolve>(input, selected, i + 2, groups, true),
+                        true -> terms::<Resolve>(input, selected, assertions, depth, i + 2, groups, true),
                         false ->
                             match |properties|::read(input, i + 2) {
                                 |properties|::Result::Invalid { offset } -> Status::Invalid { offset: offset },
@@ -86,35 +88,37 @@ machine terms<const Resolve: |properties|::Resolver>(
                                         false -> Status::Unsupported,
                                         true ->
                                             match |properties|::classify::<Resolve>(kind, @input[start..end], selected in Mode::UnicodeSets, input[i + 1] == 80) {
-                                                |properties|::Decision::Known -> terms::<Resolve>(input, selected, end + 1, groups, true),
+                                                |properties|::Decision::Known -> terms::<Resolve>(input, selected, assertions, depth, end + 1, groups, true),
                                                 |properties|::Decision::Invalid -> Status::Invalid { offset: start },
                                                 |properties|::Decision::Unavailable -> Status::Unsupported
                                             }
                                     }
                             }
                     },
-                atom_escape(input[i + 1]) -> terms::<Resolve>(input, selected, i + 2, groups, true),
+                atom_escape(input[i + 1]) -> terms::<Resolve>(input, selected, assertions, depth, i + 2, groups, true),
                 _ -> Status::Unsupported
             },
         input[i] == 40 ->
-            match {
-                i + 1 == input.length || input[i + 1] != 63 -> terms::<Resolve>(input, selected, i + 1, groups + 1, false),
-                // Lookarounds and named groups have their own grammar.
-                i + 2 < input.length && (input[i + 2] == 61 || input[i + 2] == 33 || input[i + 2] == 60) -> Status::Unsupported,
-                _ ->
-                    match |modifiers|::read(input, i + 2) {
-                        |modifiers|::Header::Invalid { offset } -> Status::Invalid { offset: offset },
-                        |modifiers|::Header::Body { start } ->
-                            match start > i && start <= input.length {
-                                true -> terms::<Resolve>(input, selected, start, groups + 1, false),
-                                false -> Status::Unsupported
-                            }
+            match |header|::read(input, i + 1, selected in Mode::Legacy) {
+                |header|::Header::Named -> Status::Unsupported,
+                |header|::Header::Invalid { offset } -> Status::Invalid { offset: offset },
+                |header|::Header::Body { start, quantifiable } ->
+                    match {
+                        start <= i || start > input.length -> Status::Unsupported,
+                        quantifiable -> terms::<Resolve>(input, selected, assertions, depth, start, groups + 1, false),
+                        depth == assertions.length -> Status::Unsupported,
+                        _ -> {
+                            assertions[depth] = groups + 1;
+                            terms::<Resolve>(input, selected, assertions, depth + 1, start, groups + 1, false)
+                        }
                     }
             },
         input[i] == 41 ->
-            match groups > 0 {
-                true -> terms::<Resolve>(input, selected, i + 1, groups - 1, true),
-                false -> bad
+            match {
+                groups == 0 -> bad,
+                depth > 0 && assertions[depth - 1] == groups ->
+                    terms::<Resolve>(input, selected, assertions, depth - 1, i + 1, groups - 1, false),
+                _ -> terms::<Resolve>(input, selected, assertions, depth, i + 1, groups - 1, true)
             },
         // An optional lazy suffix belongs to the preceding quantifier.
         input[i] == 42 || input[i] == 43 || input[i] == 63 || input[i] == 123 -> {
@@ -127,7 +131,7 @@ machine terms<const Resolve: |properties|::Resolver>(
                 // brace only under the Annex B extended atom grammar.
                 |repetitions|::Result::Deferred ->
                     match selected in Mode::Legacy {
-                        true -> terms::<Resolve>(input, selected, i + 1, groups, true),
+                        true -> terms::<Resolve>(input, selected, assertions, depth, i + 1, groups, true),
                         false -> bad
                     },
                 |repetitions|::Result::Reversed -> bad,
@@ -135,15 +139,15 @@ machine terms<const Resolve: |properties|::Resolver>(
                     match {
                         !atom -> bad,
                         width == 0 || width > input.length - i -> Status::Unsupported,
-                        i + width < input.length && input[i + width] == 63 -> terms::<Resolve>(input, selected, i + width + 1, groups, false),
-                        _ -> terms::<Resolve>(input, selected, i + width, groups, false)
+                        i + width < input.length && input[i + width] == 63 -> terms::<Resolve>(input, selected, assertions, depth, i + width + 1, groups, false),
+                        _ -> terms::<Resolve>(input, selected, assertions, depth, i + width, groups, false)
                     }
             }
         },
-        input[i] == 94 || input[i] == 36 || input[i] == 124 -> terms::<Resolve>(input, selected, i + 1, groups, false),
+        input[i] == 94 || input[i] == 36 || input[i] == 124 -> terms::<Resolve>(input, selected, assertions, depth, i + 1, groups, false),
         input[i] == 91 -> Status::Unsupported,
         (input[i] == 93 || input[i] == 125) && !(selected in Mode::Legacy) -> bad,
-        _ -> terms::<Resolve>(input, selected, i + 1, groups, true)
+        _ -> terms::<Resolve>(input, selected, assertions, depth, i + 1, groups, true)
     };
     result
 }
@@ -154,5 +158,8 @@ public machine check<const Resolve: |properties|::Resolver>(
 ) -> Status
     reaches none
 {
-    terms::<Resolve>(input, mode(flags, 0), 0, 0, false)
+    // Keep only the group numbers that must close as assertions.
+    // Ordinary nested groups and sequential assertions use no extra slots.
+    mutable assertions: [u64; 64];
+    terms::<Resolve>(input, mode(flags, 0), @mutable assertions[..], 0, 0, 0, false)
 }
