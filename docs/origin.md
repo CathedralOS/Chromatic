@@ -117,7 +117,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/b2b541778ee590dbaf29e129656d0e004c072395/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/f5d9e68034ffc998bac66697f13c06c0c90278b2/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. Only a secure answer containing the original granted peer
@@ -185,7 +185,7 @@ across these trust configurations. Only use trusted provider directories
 in `LD_LIBRARY_PATH`, which the automation adapter forwards to the QUIC
 process. It does not forward that variable to the offline renderer.
 
-With a numeric grant, each navigation or redirect opens a fresh connection.
+For ordinary numeric navigation, each page or redirect opens a fresh connection.
 The page uses stream 0. With `stylesheets: true`, the worker discovers
 and checks up to eight links, then sends the whole group on streams 4
 through 32 on that same connection. The page, discovery and CSS share
@@ -211,6 +211,30 @@ during a redirect, cookie propagation, gzip documents and deflate and
 gzip styles. It sends truncated and over-limit gzip responses with new
 cookie and HSTS headers. The next successful request must still be
 upgraded and carry the previous cookie.
+
+### Ordered HTTP/3 pages
+
+Use [`browser.navigatePages(urls)`](../tools/automation/README.md#open-ordered-pages)
+to load one to eight HTML documents in order. This method is available
+for a numeric HTTP/3 grant with linked styles disabled. The [worker](../targets/origin_quic/batch.omg)
+checks every origin before opening UDP. A refused URL in the list
+prevents contact for the entire command. Credentials and HSTS are
+checked again for each request after the preceding response.
+
+One five-second deadline covers the connection and all GETs. The client
+uses streams 0, 4, ..., 28 on that connection. A subsequent command
+uses a fresh connection. A redirect stops execution without following
+the target. Expiry, provider failure and server GOAWAY also stop the
+sequence. A completed response can still be unsuitable for rendering,
+for example because of its media type or text encoding.
+
+Results retain input order. A successful entry includes a normal Page
+with its own navigation history. Check every status before accessing
+a page. Earlier accepted pages and profile updates can survive a later
+failure. Each URL counts against the 1,024-command budget and has its
+own journal ID. Events measure the elapsed batch time through receipt
+of all frames. A skipped entry reports a failure event even though its
+request was never sent.
 
 ## Linked stylesheets
 
@@ -258,6 +282,15 @@ redirect failure (2), or unsupported document (3). A success contains
 one byte each for HTTP version and redirect count, four bytes of URL
 length, the final ASCII request URL and the remaining HTML bytes.
 Malformed or truncated framing terminates the channel.
+
+The numeric QUIC worker in CHO1 accepts command word 65,534 followed
+by a four-byte count and that many ordinary URL frames. The [shared
+batch helper](../targets/navigation/batch.omg) reads all frames before
+contact. It returns exactly one reply per URL. Status 4 with zero length
+marks a skipped tail. Status 3 includes redirects in this command. The
+[automation reader](../tools/automation/batch.mjs) requires zero redirect
+hops on success. A malformed count, oversized URL or truncated tail ends
+the worker.
 
 The optional final argument `styles` selects CHO2. Success now includes a
 four-byte HTML length before the HTML and a four-byte stylesheet count

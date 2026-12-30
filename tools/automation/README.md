@@ -485,6 +485,41 @@ try {
 }
 ```
 
+### Open ordered pages
+
+With numeric HTTP/3 and linked styles disabled, submit up to eight
+absolute URLs on [one connection](../../docs/origin.md#ordered-http3-pages).
+The entire list is checked before contact. Each GET uses the latest
+cookie and HSTS state. A redirect stops the batch. Use `openURL` for
+ordinary redirect following.
+
+```js
+await withOrigin({backend: 'native', origin, peer, caFile, http3Source}, async browser => {
+  const entries = await browser.navigatePages([origin + '/one', origin + '/two']);
+  for (const entry of entries) {
+    if (entry.status === 'ok') {
+      console.log(await entry.page.navigation());
+      await entry.page.close();
+    } else {
+      console.log(entry.status);
+    }
+  }
+});
+```
+
+| Status | Meaning |
+| --- | --- |
+| `ok` | The entry includes a rendered page. |
+| `refused` | Policy denied access. A preflight refusal applies to all entries. |
+| `failed` | A transport or response processing error prevented completion. |
+| `invalid` | The completed response was unsuitable for HTML navigation or was a redirect. |
+| `skipped` | The sequence stopped before this URL could be processed. |
+
+A malformed command, aborted session or renderer failure rejects the call.
+The ordinary profile queue serializes batches with `openURL` and page
+navigation. The [peer tests](../../tests/origin_quic.mjs) show mixed
+results and queue ordering.
+
 ### Subscribe to server-sent events
 
 Use a [pinned event stream](../../docs/origin.md#server-sent-events)
