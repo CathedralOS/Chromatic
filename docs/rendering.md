@@ -183,6 +183,14 @@ only the paragraph needs its children inspected. The adjacent combinator
 locates the preceding element independently. Embedded stylesheets still
 accept only compound selector lists without pseudo-classes.
 
+The four [legacy pseudo-elements](https://drafts.csswg.org/selectors-4/#pseudo-elements)
+`::before`, `::after`, `::first-line` and `::first-letter` also accept
+one colon. They must end a selector in this subset. A document query can
+return only elements, so `p::before` has no hits and `p::before, b`
+returns the same elements as `b`. The parser validates the full list
+before matching. An invalid continuation such as `b, p::before > i`
+rejects the entire query. This adds no generated content to layout.
+
 ### Typed sibling cost
 
 Build revision `5f89985` separately and pass its binary first. Run both
@@ -231,8 +239,8 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | `query` | 193 | 158 | 0 | 35 | 5 |
-| Native | `queryAll` | 193 | 158 | 0 | 35 | 5 |
+| Native | `query` | 193 | 166 | 0 | 27 | 5 |
+| Native | `queryAll` | 193 | 166 | 0 | 27 | 5 |
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
 

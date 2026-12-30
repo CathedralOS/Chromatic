@@ -186,7 +186,7 @@ foster parenting, inert templates and retired bodies. Active SVG and MathML rema
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
-both first-match and ordered queries native matches 158 and rejects 35.
+both first-match and ordered queries native matches 166 and rejects 27.
 Chromium matches all 193. Each backend rejects all 34 invalid cases on
 both operations. The [type index](rendering.md#typed-sibling-cost) groups
 siblings in tree order. Next expand coverage of attribute escapes and

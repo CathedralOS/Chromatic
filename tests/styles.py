@@ -126,6 +126,14 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'template > :first-child'), [])
         self.assertEqual(query(source, ':scope/**/ > head:first-child'), [1])
 
+    def test_pseudo_elements(self):
+        source = '<!doctype html><main><p>text</p><b></b></main>'
+        for prefix in (':', '::'):
+            for name in ('before', 'AFTER', 'First-Line', 'first-letter'):
+                selector = 'main > p' + prefix + name + '/**/'
+                self.assertEqual(query(source, selector), [])
+                self.assertEqual(query(source, f'{selector}, b, ::before, p'), [4, 5])
+
     def test_typed_siblings(self):
         html = ('<!doctype html><main><I></i>gap<!--c--><b></b><i class=x></i>'
                 '<em><i></i></em><x-É></x-É><x-é></x-é></main>')
@@ -267,6 +275,10 @@ class SelectorQueries(unittest.TestCase):
             ([":scope, :only-child()"], b"<p>", 65), ([":first-child-x"], b"<p>", 65),
             (["*, :first-of-type()"], b"<p>", 65), ([":only-of-type-x"], b"<p>", 65),
             ([": :last-child"], b"<p>", 65), ([":root, ::root"], b"<p>", 65),
+            (["*, p::after.x"], b"<p>", 65), (["*, p:after::before"], b"<p>", 65),
+            (["*, p::after i"], b"<p>", 65), (["*, ::before/**/>p"], b"<p>", 65),
+            (["*, ::before()"], b"<p>", 65), (["*, :::before"], b"<p>", 65),
+            (["*, ::after-x"], b"<p>", 65), (["*, ::first-child"], b"<p>", 65),
             (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
             ([":only-of-type"], b"<div></div><svg/>", 65),
