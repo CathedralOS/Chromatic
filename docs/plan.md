@@ -768,7 +768,8 @@ between identifiers and strings. The
 preserves escape presence. The optional
 [Strings adapter](../targets/javascript/identifiers.omg) supplies
 Unicode properties. The [string scanner](../source/subsystems/javascript/strings.omg)
-tracks escapes for strict mode. Continue with keyword comparison,
+tracks escapes for strict mode. The [word classifier](../source/subsystems/javascript/words.omg)
+handles context-sensitive binding names. Continue with token streams,
 directive prologues and UTF-16 string values. Keep malformed
 input distinct from unsupported grammar and preserve raw spellings for
 strict-mode and escaped-keyword checks.

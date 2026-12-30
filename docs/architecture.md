@@ -151,7 +151,17 @@ property yields `Unsupported` even after an ASCII prefix. Never treat
 that prefix as a completed name. Only `Ready` gives a usable token.
 `Absent` means a different token may start here. `Invalid` reports the
 start of an illegal escape or malformed encoding. Keep the escape flag
-for later keyword and binding checks.
+for exact keyword matching.
+
+Pass a complete name span and its escape flag to the
+[word classifier](../source/subsystems/javascript/words.omg).
+It compares the decoded name case-sensitively. Both `if` and
+`\u0069f` are reserved as bindings, but only the raw spelling starts
+an if statement. Neither rule applies to names after a dot.
+The parser supplies strict mode, module code and the Yield and Await
+grammar parameters. This separates strict binding errors such as
+`var eval` from valid reads of `eval`. Declaration-specific restrictions
+such as `let let` still belong to the enclosing production.
 
 The optional [Strings adapter](../targets/javascript/identifiers.omg)
 connects both providers. Import
