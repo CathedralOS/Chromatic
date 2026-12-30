@@ -162,6 +162,28 @@ class SelectorQueries(unittest.TestCase):
                              cwd=ROOT, stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, b''))
 
+    def test_escaped_names(self):
+        html = ('<!doctype html><div id="10" class="x:y a+b a,b x[1]"><i class="a.b"></i></div>'
+                '<p id="a b" class="�"><b></b></p><p id="a>b" class="🚀">')
+        for selector, expected in [
+            (r'#\31 0', [3]), (r'.x\:y', [3]), (r'.a\+b, #a\>b', [3, 7]),
+            (r'.a\,b > .a\.b', [4]), (r'.x\[1\] + p', [5]), (r'#a\ b', [5]),
+            (r'#a\20 b > b', [6]), (r'.\0  b', [6]), (r'.\0 b', []),
+            (r'd\69 v > \69', [4]), (r'.\1F680', [7]), ('.\\', [5]),
+            (r'\.x', []), (r'#\0000310', [3]), (r'.\🚀', [7]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(html, selector), expected)
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            self.assertEqual(query(html, '#\\31' + newline + '0'), [3])
+            result = run([ROOT / 'build/chromatic', 'query', '*, #a\\' + newline + 'b'],
+                         cwd=ROOT, input=html.encode(), stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b''))
+        # A terminal escape can add two bytes to a type name.
+        longest = 'x' + r'\0' * 511 + '\\'
+        self.assertEqual(len(longest), 1024)
+        self.assertEqual(query('<x' + '�' * 512 + '>', longest), [3])
+
     def test_attribute_escapes(self):
         source = ('<p title="a&quot;] ,+b" data-v="café"></p><p title="🚀" data-v="ab"></p>'
                   '<p title="�" data-v="&#92;"></p><p title="a b">')

@@ -54,11 +54,16 @@ For example, `a[href]` matches anchors with any `href`, including an empty
 string. The attribute contributes the same specificity as a class. HTML
 type and attribute names ignore ASCII case. IDs and class tokens ignore ASCII case only in full quirks
 mode. They use exact case in limited-quirks and no-quirks documents.
-Unescaped UTF-8 identifiers and comments between complete tokens are
+UTF-8 identifiers and comments between complete tokens are
 supported. Names keep their Unicode spelling. For example, `.é` differs
 from a class spelled with `e` followed by U+0301. Case-insensitive matching
 folds only ASCII. Malformed UTF-8 rejects the entire selector list.
-Namespaces and identifier escapes remain open.
+Document queries decode escapes in [type, class and ID names](../source/subsystems/css/matching/names.omg).
+For example, `#\31 0` matches `id="10"` and `.one\,two` matches the single
+class `one,two`. Escaped punctuation stays in the token. A final
+backslash contributes U+FFFD. A backslash followed by a newline rejects
+the list. Escapes in attribute names, unquoted operands and pseudo-class
+names remain open, as do namespaces.
 
 [Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
@@ -184,7 +189,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 146 | 0 | 47 | 5 |
+| Native | 193 | 150 | 0 | 43 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh

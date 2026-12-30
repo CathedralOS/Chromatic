@@ -78,7 +78,16 @@ machine read(
 {
     mutable invalid: Escape;
     let result: Escape = match {
-        input[i] != 92 || input.length - i < 2 || input[i + 1] == 0 -> invalid,
+        input[i] != 92 -> invalid,
+        // At EOF an escaped code point is U+FFFD. A string still
+        // requires its closing delimiter.
+        input.length - i == 1 && !string -> Escape {
+                next: i + 1,
+                scalar: 0xfffd,
+                literal: false,
+                continuation: false
+            },
+        input.length - i < 2 || input[i + 1] == 0 -> invalid,
         digit(input[i + 1]) < 16 -> hexadecimal(input, i + 1, 0, 0),
         input[i + 1] == 10 || input[i + 1] == 12 || input[i + 1] == 13 ->
             match string {
@@ -122,12 +131,29 @@ public machine present(
     }
 }
 
+// In a 1024-byte query each two-byte zero escape can yield three
+// bytes. A final lone backslash yields U+FFFD too. The worst case
+// is one literal byte, 511 zero escapes and one trailing backslash.
+public data Buffer {
+    bytes: [u8; 1537];
+}
+
 public data Result [copy] {
     case Invalid;
     case Ready(size: u64);
 }
 
 public machine decode(
+    input: @[u8],
+    output: @mutable Buffer,
+    string: bool8
+) -> Result
+    reaches none
+{
+    append(input, @mutable output.bytes[..], string, 0, 0)
+}
+
+machine append(
     input: @[u8],
     output: @mutable [u8],
     string: bool8,
@@ -142,25 +168,25 @@ public machine decode(
         i == input.length -> Result::Ready { size: used },
         input[i] != 92 && used < output.length -> {
             output[used] = input[i];
-            decode(input, output, string, i + 1, used + 1)
+            append(input, output, string, i + 1, used + 1)
         },
         _ -> {
             let token: Escape = read(input, i, string);
             match {
                 token.next <= i || token.next > input.length -> Result::Invalid,
-                token.continuation -> decode(input, output, string, token.next, used),
+                token.continuation -> append(input, output, string, token.next, used),
                 used == output.length -> Result::Invalid,
                 token.literal -> {
                     // Copy the leading byte now. UTF-8 continuation bytes
                     // pass unchanged through the ordinary byte path.
                     output[used] = input[token.next - 1];
-                    decode(input, output, string, token.next, used + 1)
+                    append(input, output, string, token.next, used + 1)
                 },
                 _ -> {
                     let n: u64 = |utf8|::write(output, used, token.scalar);
                     match n == 0 || n > output.length - used {
                         true -> Result::Invalid,
-                        false -> decode(input, output, string, token.next, used + n)
+                        false -> append(input, output, string, token.next, used + n)
                     }
                 }
             }
