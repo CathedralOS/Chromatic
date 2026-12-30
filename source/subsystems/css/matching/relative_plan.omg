@@ -1,0 +1,142 @@
+use subsystems/css/matching/structural.omg;
+use subsystems/css/matching/tokens.omg as lex;
+use subsystems/css/selectors.omg;
+use subsystems/dom/tree.omg;
+
+// Each step owns a distinct bit. A nonterminal step can only use a
+// witness already marked by its successor in the same chain.
+public data Step [copy] {
+    axis: |structural|::Axis;
+    start: u64;
+    stop: u64;
+    needs: |structural|::Needs;
+    mask: u64;
+    successor: u64;
+}
+
+public data Buffer [copy] {
+    steps: [Step; 64];
+    count: u64;
+    free: u64;
+    position: bool8;
+    typed: bool8;
+    checked: bool8;
+}
+
+public data Result [copy] {
+    case Ready(mask: u64);
+    case Invalid;
+    case Limit;
+}
+
+public machine include(
+    buffer: @mutable Buffer,
+    input: @[u8],
+    start: u64,
+    stop: u64,
+    span: |structural|::Relative
+) -> Result
+    reaches none
+{
+    let result: Result = match {
+        span.stop == 0 -> Result::Ready { mask: 0 },
+        start >= stop -> Result::Invalid,
+        stop > input.length -> Result::Invalid,
+        span.start >= span.stop -> Result::Invalid,
+        span.stop > stop - start -> Result::Invalid,
+        _ -> append(buffer, @input[..start + span.stop], start + span.start, true, 0)
+    };
+    result
+}
+
+// Parse left to right in source order. Only the leading steps of
+// alternatives contribute to the enclosing compound's mask.
+machine append(
+    buffer: @mutable Buffer,
+    input: @[u8],
+    cursor: u64,
+    first: bool8,
+    heads: u64
+) -> Result
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let prefix: u64 = |lex|::trivia(input, cursor);
+    let result: Result = match {
+        prefix < cursor || prefix >= input.length -> Result::Invalid,
+        buffer.count >= buffer.steps.length -> Result::Limit,
+        _ -> {
+            let axis: |structural|::Axis = match input[prefix] {
+                62 -> |structural|::Axis::Child,
+                43 -> |structural|::Axis::Adjacent,
+                126 -> |structural|::Axis::Subsequent,
+                _ -> |structural|::Axis::Descendant
+            };
+            let start: u64 = match axis {
+                |structural|::Axis::Descendant -> prefix,
+                _ -> |lex|::trivia(input, prefix + 1)
+            };
+            match {
+                start < prefix || start >= input.length -> Result::Invalid,
+                _ -> {
+                    let stop: u64 = |lex|::compound_end(input, start);
+                    match {
+                        stop <= start || stop > input.length -> Result::Invalid,
+                        _ -> {
+                            mutable probe: |structural|::Context;
+                            probe.space = |tree|::Space::Html;
+                            probe.available = true;
+                            mutable needs: |structural|::Needs;
+                            let rank: u64 = |selectors|::match_at(@mutable needs, probe, "", |tree|::Mode::NoQuirks, @input[start..stop], "html", "");
+                            let next: u64 = |lex|::trivia(input, stop);
+                            match {
+                                rank == 0 || needs.pseudo_element || needs.relative.stop != 0 -> Result::Invalid,
+                                next < stop || next > input.length -> Result::Invalid,
+                                _ -> {
+                                    let terminal: bool8 = next == input.length || (next < input.length && input[next] == 44);
+                                    let mask: u64 = match buffer.count == 0 {
+                                        true -> 1,
+                                        false -> buffer.free
+                                    };
+                                    let free: u64 = match mask <= 0x7fffffffffffffff {
+                                        true -> mask << 1,
+                                        false -> 0
+                                    };
+                                    let successor: u64 = match terminal {
+                                        true -> 0,
+                                        false -> free
+                                    };
+                                    let selected: u64 = match first {
+                                        true -> heads | mask,
+                                        false -> heads
+                                    };
+                                    buffer.steps[buffer.count] = Step {
+                                        axis: axis,
+                                        start: start,
+                                        stop: stop,
+                                        needs: needs,
+                                        mask: mask,
+                                        successor: successor
+                                    };
+                                    buffer.position = buffer.position || needs.position;
+                                    buffer.typed = buffer.typed || needs.earlier_type || needs.later_type;
+                                    buffer.checked = buffer.checked || needs.checked;
+                                    buffer.free = free;
+                                    buffer.count = buffer.count + 1;
+                                    match {
+                                        next >= input.length -> Result::Ready { mask: selected },
+                                        terminal -> append(buffer, input, next + 1, true, selected),
+                                        next == stop && input[next] != 62 && input[next] != 43 && input[next] != 126 -> Result::Invalid,
+                                        _ -> append(buffer, input, next, false, selected)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
