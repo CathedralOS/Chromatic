@@ -57,14 +57,20 @@ mode. They use exact case in limited-quirks and no-quirks documents.
 Unescaped ASCII identifiers and comments between complete tokens are
 supported. Namespaces, escapes and pseudo-classes remain open.
 
-[Attribute equality](../source/subsystems/css/matching/attribute.omg)
+[Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
 case-insensitive flag as in `[data-state=open i]`. Document queries also
-accept single- or double-quoted strings. The empty string matches only a
-present empty value. By default the [HTML case rules](https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors)
+accept single- or double-quoted strings. Equality with an empty operand
+requires a present empty value. By default the [HTML case rules](https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors)
 fold ASCII for 46 names including `type` and `lang`. In quirks mode
 `#ID` can match `id="id"`, while `[id=ID]` still compares the exact value.
-The `s` flag and other value operators remain unsupported.
+The `s` flag remains unsupported.
+
+The [value matcher](../source/subsystems/css/matching/values.omg) compares
+whole words separated by ASCII whitespace for `~=`. The `|=` operator checks
+equality or a prefix followed by a hyphen, so `[lang|=en]` matches both
+`en` and `en-US`. Prefix `^=`, suffix `$=` and substring `*=` comparisons
+all require a nonempty operand. Every operator requires a present attribute.
 
 ```sh
 omega build --build-dir build/tests/selectors --profile selector tests/omega/build.omg </dev/null
@@ -131,7 +137,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 76 | 0 | 117 | 5 |
+| Native | 193 | 116 | 0 | 77 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh

@@ -26,6 +26,9 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<div id=abc-def class="ABC&#12;xyz"></div><p id=abc><p id=Abcd>',
+             ['body > [class~=abc i][class~=xyz]', '[id|=abc]', '[id^=ab][id$=CD i]',
+              '[id*="c-"] + p', '[id^=ABC]', '[class~=ABC] ~ [id*=bc]']),
             ('<div id=X class=Y title="A] ,>~+/* B" data-name="café"></div><p title="">',
              ["body > div[title='A] ,>~+/* B']", "div[data-name='CAFé' i]", "[data-name='CAFÉ' i]",
               '[title=""]', '[class=y], [id=x], [missing=""]', 'div[id /**/ =x i]']),
@@ -90,6 +93,15 @@ class DocumentQueries(unittest.TestCase):
         queries = [f'[{name.upper()}=mixed{flag}]' for name in names for flag in ('', ' i')]
         self.compare([{"html": prefix + html, "selectors": queries}
                       for prefix in ('', '<!doctype html>')])
+
+    def test_attribute_operators(self):
+        values = ('', '-ab', 'ab', 'AB-cd', 'abc', 'xabab', 'ab cd', 'ab&#9;CD', 'éAb')
+        html = '<!doctype html><p>' + ''.join(f'<p data-key="{v}">' for v in values)
+        queries = [f'[data-key{op}"{word}"{flag}]'
+                   for op, word, flag in product(('=', '~=', '|=', '^=', '$=', '*='),
+                                                  ('', 'ab', 'ab-', 'B', 'AB', 'ab cd', ' ', 'é', 'É', 'abab'),
+                                                  ('', ' i'))]
+        self.compare([{"html": html, "selectors": queries}])
 
     def test_combinator_products(self):
         # All four relationships at each of three boundaries. Include

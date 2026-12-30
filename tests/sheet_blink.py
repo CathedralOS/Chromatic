@@ -12,6 +12,8 @@ from styles import styles
 from corpus import ROOT, UPSTREAM
 
 CASES = [
+    "<style>[id|=a][class~=Y i]{height:18px;background:teal}.x{background:red}</style><div id=a-b class='x y'>",
+    "<style>[id^=ab][id$=ef][id*=CD i]{height:9px;background:lime}</style><div id=abcdef></div><div id=abef>",
     "<style>div[DATA-x=one i]{height:11px;background:blue}.a{background:red}</style><div class=a data-x=ONE>",
     "<style>[type=FOO]{height:20px;background:lime}[id=x]{display:none}</style><div id=X type=foo>",
     "<style>[DATA-x]{height:12px;background:red}.a{background:teal}</style><div class=a data-x></div><div class=a>",
