@@ -48,6 +48,20 @@ for (const source of ['0B10_01', '0O7_7', '0Xf_F', '-0x00', '0b00001', '0o000012
   rows.push(['radix', source]);
 }
 
+// Exact binary64 coefficients and exact powers of ten. Vary the
+// exponent sign and test the final rounding at each supported scale.
+for (const coefficient of ['1', '1234567', '9007199254740991', '9007199254740992']) {
+  for (let scale = -22; scale <= 22; ++scale) {
+    rows.push(['decimal', coefficient + 'e' + scale]);
+  }
+}
+for (const source of [
+  '.1', '1.', '-.0', '.125e+1', '12.e-1', '1_2.3_4E+0_2', '0.1 + 0.2',
+  '0.1 + 0.2 === 0.3', '0.00000000000000000000001e23', '-0.00e+99999',
+  '0.05e-20', '.000_000_000_000_000_000_000_1', '1.000000000000001',
+  '1.5 / .25', '0.3 - 0.2 - 0.1', '1.23e-20', '10e+22', '.1E+23',
+]) rows.push(['decimal', source]);
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);

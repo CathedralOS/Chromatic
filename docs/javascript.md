@@ -508,11 +508,20 @@ because a syntax error in a skipped operand still invalidates the source.
 A skipped call remains unsupported during tree construction.
 
 [Literal conversion](../source/subsystems/javascript/runtime/literal.omg)
-supports booleans, null and decimal integers through `9_007_199_254_740_991`.
-Numeric separators are allowed. Negation is a separate operation, so
+supports booleans, null and selected Number literals. Numeric separators
+are allowed. Negation is a separate operation, so
 `1 / -0` gives negative infinity. Use `void 0` to produce Undefined.
-Identifiers including `undefined` need binding resolution. Strings, BigInt,
-fractions and exponents are deferred.
+Identifiers including `undefined` need binding resolution. Strings and
+BigInt are deferred.
+
+The [decimal fast path](../source/subsystems/javascript/runtime/decimal.omg)
+accumulates an integer coefficient up to 2⁵³, ignoring the decimal point
+and separators. Subtract the number of fractional digits from the
+explicit exponent. For example, `1.25e-1` gives `125 / 1000`.
+For a nonzero coefficient the net exponent must be between −22 and 22.
+The coefficient and scaling factor are then exactly representable in
+binary64. One multiplication or division rounds the final value.
+Other decimal conversions return `Unsupported` pending an exact fallback.
 
 [Binary, octal and hexadecimal integers](../source/subsystems/javascript/runtime/radix.omg)
 can exceed 64 bits. Ignore leading zeros and separators. Keep the 53
