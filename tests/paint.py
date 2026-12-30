@@ -29,6 +29,12 @@ class BackgroundTests(unittest.TestCase):
     def test_empty_document(self):
         self.assertEqual(paint(""), WHITE * WIDTH * HEIGHT)
 
+    def test_template_paint_isolation(self):
+        visible = '<div style="height:9px;background-color:blue"></div>'
+        inert = ('<template><style>body{background-color:red}</style>'
+                 '<div style="height:40px;background-color:red"></div></template>')
+        self.assertEqual(paint('<body>' + inert + visible), paint(visible))
+
     def test_body_propagates_once(self):
         pixels = paint("<body style='background-color:#00f8;height:10px'>")
         self.assertEqual(pixels, b"\x77\x77\xff" * WIDTH * HEIGHT)

@@ -185,6 +185,34 @@ class SessionTests(unittest.TestCase):
             result = run(COMMAND, input=source + b"J" + invalid, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))
 
+    def test_template_control_isolation(self):
+        source = (b'<body><input><template id=ignored><input><input type=checkbox>'
+                  b'</template><input type=checkbox>')
+        # IDs 7 and 8 belong to the detached fragment. Request them
+        # directly, including a framed edit, then act on visible ID 9.
+        hidden = (b"B" + pack(">I", 7) + b"T" + pack(">I", 7) + opening(b"SQ")
+                  + b"C" + pack(">I", 8) + b"K" + pack(">I", 8))
+        visible = b"B" + pack(">I", 9) + b"C" + pack(">I", 9)
+        request = opening(source) + b"S" + hidden + b"S" + visible + b"SQ"
+        result = run(COMMAND, input=request, stdout=PIPE, timeout=5, check=True)
+
+        def snapshot(flags):
+            records = pack(">IBII", 4, 0, 0, 0) + pack(">IBII", 9, flags, 0, 0)
+            return b"\0" + opening(records)
+
+        bounds = b"\0" + opening(pack(">IIII", 197, 11, 13, 13))
+        self.assertEqual(result.stdout, READY + snapshot(1) + UNSUPPORTED * 4
+                         + snapshot(1) + bounds + READY + snapshot(19))
+
+    def test_template_link_isolation(self):
+        source = (b'<body><template><template><a href="https://hidden/">Hidden</a>'
+                  b'</template></template><a href="https://shown/">Shown</a>')
+        result = run(COMMAND, input=opening(source) + b"J" + opening(b"") + b"Q",
+                     stdout=PIPE, timeout=5, check=True)
+        href = b"https://shown/"
+        record = pack(">III", 10, 5, len(href)) + b"Shown" + href
+        self.assertEqual(result.stdout, READY + b"\0" + opening(record))
+
     def test_checkbox_commands(self):
         source = b"<input type=checkbox><input type=checkbox disabled>"
         click = b"C" + pack(">I", 4)
