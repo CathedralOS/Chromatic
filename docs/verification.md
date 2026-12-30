@@ -250,7 +250,7 @@ source spelling intact. It never launches a browser or evaluates a script.
 
 | Pinned input | Total | Agreed | Disagreed | Unsupported | Skipped | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Parse and early error negatives | 8,965 | 1,174 | 0 | 7,586 | 0 | 205 |
+| Parse and early error negatives | 8,965 | 1,340 | 0 | 7,420 | 0 | 205 |
 | Script acceptance controls | 230 | 211 | 0 | 19 | 0 | 0 |
 
 The 205 unrun negatives require Module grammar. Unsupported means the

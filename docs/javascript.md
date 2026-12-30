@@ -85,10 +85,17 @@ Defer it until that mode distinction is available. See the
 [syntax comparison](verification.md#regular-expression-syntax-comparison)
 for large bounds where both reference browsers diverge.
 
-It counts open groups and tracks whether a quantifier can follow.
+The [modifier parser](../source/subsystems/javascript/parser/modifiers.omg)
+checks the [scoped modifier rules](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/spec.html#L37287-L37306)
+for noncapturing groups. Each of `i`, `m` and `s` may occur once across
+the enabled and disabled sets. Both `(?i-m:x)` and `(?-i:x)` are valid.
+The separator in `(?-:x)` requires a flag on at least one side.
+Nested groups have independent sets.
+
+The parser counts open groups and tracks whether a quantifier can follow.
 An unmatched closing parenthesis points to itself. An unclosed group
 points to the closing slash. Defer bracket classes, unmatched braces, named
-groups, lookarounds, backreferences, modifiers and mode-specific
+groups, lookarounds, backreferences and mode-specific
 escapes. No matcher runs during parsing.
 
 ## Numeric literals
@@ -351,6 +358,14 @@ Run the [statement cases](../tests/omega/javascript/statements.omg) with their o
 omega build --build-dir build/tests/statements --profile statements tests/omega/javascript/build.omg </dev/null
 build/tests/statements/statements_tests </dev/null
 omega run --profile statements tests/omega/javascript/build.omg </dev/null
+```
+
+Run the [regular expression cases](../tests/omega/javascript/patterns.omg) with the `patterns` profile.
+
+```sh
+omega build --build-dir build/tests/patterns --profile patterns tests/omega/javascript/build.omg </dev/null
+build/tests/patterns/patterns_tests </dev/null
+omega run --profile patterns tests/omega/javascript/build.omg </dev/null
 ```
 
 Run scanner integration checks with the `syntax` profile.
