@@ -6,6 +6,7 @@ use {chromatic_navigation}/pool.omg as pages;
 use {chromatic_navigation}/batch.omg as frames;
 use {network_http3_browser}/session.omg as h3;
 use {network_validated_navigation}/session.omg as secure;
+use {network_validated_navigation}/cached.omg;
 use {network_validated_navigation}/quic.omg;
 use origin.omg;
 use cors.omg;
@@ -22,7 +23,9 @@ machine main()
     mutable worker: |origin|::Worker;
     mutable resolver: |grants|::Resolver;
     mutable lease: |secure|::Lease;
+    mutable scope: |cached|::Scope;
     let status: i32 = |origin|::authorize(@mutable grant, 10);
+    worker.request.page_cache = grant.page_cache;
     let source_length: u64 = grant.origin_length;
     let result: i32 = match {
         status != 0 -> status,
@@ -31,7 +34,7 @@ machine main()
         grant.cors != |cross|::Delivery::None && !(blocks? |cross|::authorized_read::<|follow|::Routes, |follow|::add>(@mutable grant.cross, @mutable grant.redirects, @grant.origin[..source_length], grant.peer.family, grant.cors)) ->
             64,
         !|origin|::start(@mutable worker, grant.styles) -> 74,
-        _ -> blocks? run(@mutable worker, @grant, @resolver, @mutable lease, |secure|::Visit { .. }, 0)
+        _ -> blocks? run(@mutable worker, @grant, @resolver, @mutable scope, @mutable lease, |secure|::Visit { .. }, 0)
     };
     |refresh|::revoke(@mutable worker.validator);
     |h3|::revoke(@mutable worker.app);
@@ -42,6 +45,7 @@ machine run(
     worker: @mutable |origin|::Worker,
     grant: @|origin|::Grant,
     resolver: @|grants|::Resolver,
+    scope: @mutable |cached|::Scope,
     lease: @mutable |secure|::Lease,
     page: |secure|::Visit,
     status: u8
@@ -51,7 +55,7 @@ machine run(
 {
     let step: i32 = blocks? |origin|::advance(worker, grant, status);
     let count: u64 = |exchange|::count(@worker.request);
-    let pooled: bool8 = step == |exchange|::POOL && !grant.styles && grant.cors == |cross|::Delivery::None;
+    let pooled: bool8 = step == |exchange|::POOL && !grant.page_cache && !grant.styles && grant.cors == |cross|::Delivery::None;
     let sharing: bool8 = step == |exchange|::CORS && worker.request.loaded && (grant.cors == |cross|::Delivery::Stream || grant.cors == |cross|::Delivery::Revalidate);
     match step == |exchange|::FETCH {
         true -> {
@@ -66,19 +70,40 @@ machine run(
         _ -> 0
     };
     let visit: |secure|::Visit = match {
+        step == |exchange|::FETCH && grant.page_cache -> blocks? cached_visit(worker, grant, resolver, scope),
         step == |exchange|::FETCH -> blocks? submit(@mutable worker.app, grant, resolver, |secure|::Mode::Pages { }, @mutable worker.request.jobs[..]),
-        step == |exchange|::SHEETS && count > 0 && count <= 8 ->
+        step == |exchange|::SHEETS && grant.styles && count > 0 && count <= 8 ->
             blocks? submit(@mutable worker.app, grant, resolver, |secure|::Mode::Resources { }, @mutable worker.request.batch.jobs[..count]),
         _ -> |secure|::Visit { outcome: |nav|::REFUSED, .. }
     };
     transition {
         step >= 0 -> step,
         status_code != 0 -> status_code,
-        pooled -> blocks? run(worker, grant, resolver, lease, |secure|::Visit { .. }, 0),
-        sharing -> blocks? run(worker, grant, resolver, lease, page, 0),
+        pooled -> blocks? run(worker, grant, resolver, scope, lease, |secure|::Visit { .. }, 0),
+        sharing -> blocks? run(worker, grant, resolver, scope, lease, page, 0),
         step == |exchange|::FETCH || (step == |exchange|::SHEETS && count > 0 && count <= 8) ->
-            blocks? run(worker, grant, resolver, lease, visit, visit.outcome),
+            blocks? run(worker, grant, resolver, scope, lease, visit, visit.outcome),
         _ -> 74
+    }
+}
+
+machine cached_visit(
+    worker: @mutable |origin|::Worker,
+    grant: @|origin|::Grant,
+    resolver: @|grants|::Resolver,
+    scope: @mutable |cached|::Scope
+) -> |secure|::Visit
+    blocks?
+    terminates?
+{
+    let origin_length: u64 = grant.origin_length;
+    let identity_length: u64 = resolver.identity_length;
+    let width: u64 = grant.width;
+    mutable channel: |grants|::Channel;
+    transition origin_length < 268 && identity_length < 254 && width <= 16 {
+        true -> blocks? |quic|::cached_page::<|grants|::Channel,
+        |grants|::Monitor::active>(scope, @mutable worker.app, 1, @grant.origin[..origin_length], @resolver.settings, @resolver.identity[..identity_length], @grant.source[..width], grant.peer, 5000, worker.request.reload, @mutable worker.request.jobs[..], @mutable channel), false ->
+            |secure|::Visit { outcome: |nav|::REFUSED, .. }
     }
 }
 

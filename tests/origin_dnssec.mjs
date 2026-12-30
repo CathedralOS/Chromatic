@@ -25,6 +25,34 @@ if (mode === 'invalid') {
       await assert.rejects(browser.openURL(origin + '/start'), /refused/);
     });
   }
+} else if (mode === 'cache' || mode === 'cache-expired' || mode === 'cache-denied') {
+  for (const options of [{credentials: 'same-origin'}, {stylesheets: true}]) {
+    await assert.rejects(withOrigin({...grant, pageCache: true, ...options}, assert.fail), /Invalid page cache grant/);
+  }
+  await withOrigin({...grant, pageCache: true}, async browser => {
+    assert.equal(browser.navigatePages, undefined);
+    assert.equal(browser.withPagePool, undefined);
+    const item = origin + '/item';
+    if (mode === 'cache-denied') {
+      await assert.rejects(browser.openURL(item));
+      return;
+    }
+    const page = await browser.openURL(item);
+    const initial = await page.navigation();
+    assert.equal(initial.cacheStatus, 'network');
+    if (mode === 'cache-expired') {
+      await new Promise(resolve => setTimeout(resolve, 2200));
+      await page.navigateURL(item);
+      assert.equal((await page.navigation()).cacheStatus, 'network');
+    } else {
+      await page.navigateURL(item);
+      assert.equal((await page.navigation()).cacheStatus, 'fresh');
+      await page.reload();
+      assert.equal((await page.navigation()).cacheStatus, 'revalidated');
+    }
+    assert.equal((await page.navigation()).sha256, initial.sha256);
+    await page.close();
+  });
 } else if (mode === 'quic') {
   assert.equal(transport, 'quic');
   await withOrigin({...grant, credentials: 'same-origin', stylesheets: true}, async browser => {
@@ -89,6 +117,25 @@ if (mode === 'invalid') {
       const [entry] = await pool.navigatePages([origin + '/never']);
       assert.equal(entry.status, origin.includes('bogus.') ? 'failed' : 'refused');
     });
+  });
+} else if (mode === 'abort-cache') {
+  const controller = new AbortController();
+  await withOrigin({...grant, signal: controller.signal, pageCache: true}, async browser => {
+    const item = origin + '/item';
+    const page = await browser.openURL(item);
+    const previous = await page.navigation();
+    assert.equal(previous.cacheStatus, 'network');
+    const events = browser.networkEvents();
+    const hit = assert.rejects(page.navigateURL(item), /transport failed/);
+    assert.equal((await events.next()).value.kind, 'start');
+    const queued = assert.rejects(browser.openURL(origin + '/never'), /session ended/);
+    await once(process.stdin, 'data');
+    controller.abort();
+    await Promise.all([hit, queued]);
+    assert.equal((await events.next()).value.kind, 'abort');
+    assert.equal(await page.navigation(), previous);
+    await events.return();
+    await page.close();
   });
 } else if (mode === 'abort-pool') {
   const controller = new AbortController();

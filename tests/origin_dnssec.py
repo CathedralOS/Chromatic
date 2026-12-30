@@ -112,6 +112,17 @@ class SignedZone(SignedDashboard):
         self.assertEqual(result.returncode, 0, (result.stderr[-900:], self.log.read_text()[-900:]))
         return result.stdout
 
+    def check_cached_pages(self):
+        self.launch("cache")
+        self.launch("cache-expired", name="short")
+        for name in ("zero", "other", "bogus"):
+            self.launch("cache-denied", name=name)
+        questions = self.log.read_text()
+        # The middle app request is a hit, but still needs a fresh validation.
+        for name, expected in (("app", 3), ("short", 2), ("zero", 1), ("other", 1)):
+            self.assertEqual(questions.count(f" {name}.signed.example.net. A IN"), expected, questions)
+        self.assertIn(" bogus.signed.example.net. A IN", questions)
+
     def check_pools(self):
         self.launch("pool")
         self.launch("expired", name="short")
@@ -173,16 +184,53 @@ class SignedZone(SignedDashboard):
                             self.check_question(encrypted, 28 if family == socket.AF_INET6 else 1)
                             # Withhold the DNS answer. Trigger cancellation
                             # only after a complete authenticated question.
-                            _, error = child.communicate(b"cancel", timeout=4)
-                            self.assertEqual(child.returncode, 0, error[-1200:])
-                            try:
-                                self.assertEqual(encrypted.recv(1), b"")
-                            except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
-                                pass
+                            self.abort_waiting(child, encrypted)
                     self.assertEqual(select.select([destination, resolver], [], [], .1)[0], [])
                 finally:
                     if child.poll() is None:
                         child.kill()
+
+    def cancel_cached_lookup(self):
+        # Forward the initial encrypted session intact so the worker can fill
+        # its cache. The same address then withholds the next signed answer.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.resolver_ca, self.directory / "resolver.key")
+        with socket.socket() as resolver:
+            resolver.bind(("127.0.0.1", 0))
+            resolver.listen()
+            resolver.settimeout(7)
+            command = self.arguments("abort-cache", port=resolver.getsockname()[1])
+            with subprocess.Popen(command, cwd=origin.ROOT, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    with resolver.accept()[0] as client, socket.create_connection(("127.0.0.1", self.dns_port), 5) as peer:
+                        client.settimeout(5)
+                        while True:
+                            ready, _, _ = select.select([client, peer], [], [], 5)
+                            self.assertTrue(ready, "DNS relay stalled")
+                            source = ready[0]
+                            data = source.recv(16384)
+                            if not data:
+                                break
+                            destination = peer if source is client else client
+                            destination.sendall(data)
+                    with resolver.accept()[0] as connection:
+                        connection.settimeout(5)
+                        with context.wrap_socket(connection, server_side=True) as encrypted:
+                            self.check_question(encrypted, 1)
+                            self.abort_waiting(child, encrypted)
+                    self.assertEqual(select.select([resolver], [], [], .1)[0], [])
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        self.assertEqual(self.log.read_text().count(" app.signed.example.net. A IN"), 1)
+
+    def abort_waiting(self, child, encrypted):
+        _, error = child.communicate(b"cancel", timeout=4)
+        self.assertEqual(child.returncode, 0, error[-1200:])
+        try:
+            self.assertEqual(encrypted.recv(1), b"")
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+            pass
 
     def check_question(self, encrypted, query_type):
         with encrypted.makefile("rb", buffering=0) as wire:
@@ -205,14 +253,14 @@ class SignedZone(SignedDashboard):
 
 
 class Validated(SignedZone, unittest.TestCase):
-    def serve_https(self, peer="127.0.0.1"):
+    def serve_https(self, peer="127.0.0.1", handler=origin.Peer):
         self.peer = peer
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(self.app_ca, self.directory / "app.key")
         self.names = []
         context.set_servername_callback(lambda sock, name, context: self.names.append(name))
         server_type = origin.Six if self.peer == "::1" else origin.HTTPServer
-        server = server_type((self.peer, 0), origin.Peer)
+        server = server_type((self.peer, 0), handler)
         self.addCleanup(server.server_close)
         server.socket = context.wrap_socket(server.socket, server_side=True)
         self.requests = server.seen = []
@@ -238,6 +286,22 @@ class Validated(SignedZone, unittest.TestCase):
         self.assertNotIn("wrong.invalid", questions)
         self.assertNotIn(" AAAA IN", questions)
 
+    def test_cancel_cached_lookup(self):
+        from page_cache import CachePeer
+        self.serve_https(handler=CachePeer)
+        self.cancel_cached_lookup()
+        self.assertEqual(self.requests, [("/item", None, None, ["gzip, deflate, br"])])
+        self.assertEqual(self.names, ["app.signed.example.net"])
+
+    def test_cached_pages(self):
+        from page_cache import CachePeer
+        self.serve_https(handler=CachePeer)
+        self.check_cached_pages()
+        self.assertEqual(self.requests, [
+            ("/item", validator, None, ["gzip, deflate, br"]) for validator in (None, '"item"', None, None)
+        ])
+        self.assertEqual(self.names, ["app.signed.example.net"] * 2 + ["short.signed.example.net"] * 2)
+
     def test_page_pools(self):
         self.serve_https()
         self.check_pools()
@@ -260,7 +324,12 @@ class Validated(SignedZone, unittest.TestCase):
         worker = origin.ROOT / "build/targets/origin_dnssec/chromatic_origin_dnssec"
         grant = [f"https://app.signed.example.net:{self.port}", self.peer, self.app_ca, "omit", self.peer,
                  str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor]
-        for mode in ("cors-put", "cors-stream", "cors-follow", "signed-cors", "sites", "site-styles"):
+        cached = [worker, *grant]
+        for credentials, extra in [("same-origin", []), ("omit", ["styles"])]:
+            refused = subprocess.run([*cached[:4], credentials, *cached[5:], "signed-cache", *extra],
+                                     input=bytes(4), timeout=4, capture_output=True)
+            self.assertEqual((refused.returncode, refused.stdout), (64, b""))
+        for mode in ("cors-put", "cors-stream", "cors-follow", "signed-cors", "sites", "site-styles", "page-cache", "cached-styles"):
             result = subprocess.run([worker, *grant, mode], input=bytes(4), timeout=4, capture_output=True)
             self.assertEqual((result.returncode, result.stdout), (64, b""))
         for argument_index, value in [(3, "socket"), (4, "localhost"), (4, "127.1"), (4, "::"), (5, "0"), (5, "65536"),

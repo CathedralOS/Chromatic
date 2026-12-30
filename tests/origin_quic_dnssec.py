@@ -74,6 +74,19 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
     def test_ipv6(self):
         self.check_page("::1", "AAAA")
 
+    def test_cancel_cached_lookup(self):
+        self.serve()
+        self.cancel_cached_lookup()
+        self.assertEqual([line.split()[0] for line in self.observed.read_text().splitlines()], ["/item"])
+
+    def test_cached_pages(self):
+        self.serve()
+        self.check_cached_pages()
+        lines = [line.split() for line in self.observed.read_text().splitlines()]
+        self.assertEqual([line[:4] for line in lines], [
+            ["/item", "h3", name + ".signed.example.net", "-"] for name in ("app", "app", "short", "short")
+        ])
+
     def test_page_pools(self):
         self.serve()
         self.check_pools()
@@ -95,6 +108,11 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
         worker = ROOT / "build/targets/origin_quic_dnssec/chromatic_origin_quic_dnssec"
         args = [worker, f"https://app.signed.example.net:{self.port}", self.peer, self.app_ca, "omit", self.peer,
                 str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor, self.peer]
+        cached = args
+        for credentials, extra in [("same-origin", []), ("omit", ["styles"])]:
+            refused = subprocess.run([*cached[:4], credentials, *cached[5:], "signed-cache", *extra],
+                                     input=bytes(4), timeout=4, capture_output=True)
+            self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         for mode in ["transfer", "cors-put", "cors-stream", "cors-follow", "signed-cors", "sites", "site-styles", "page-cache", "site-cache", "cached-styles"]:
             refused = subprocess.run([*args, mode], input=bytes(4), timeout=4, capture_output=True)
             self.assertEqual((refused.returncode, refused.stdout), (64, b""))

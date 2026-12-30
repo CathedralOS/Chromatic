@@ -12,6 +12,7 @@ use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {network_navigation}/browser.omg;
 use {network_navigation}/session.omg as nav;
 use {network_validated_navigation}/session.omg as secure;
+use {network_validated_navigation}/cached.omg;
 use {chromatic_navigation}/grants.omg;
 use {network_racing}/race.omg;
 use {omega}/language/core/process/process_exit.omg as proc;
@@ -30,6 +31,7 @@ data Profile {
     page: |secure|::Visit;
     lease: |secure|::Lease;
     retained: |cors|::Retained;
+    scope: |cached|::Scope;
 }
 
 machine main()
@@ -66,6 +68,7 @@ Validated satisfies |worker|::Transport<Settings, Profile> {
         profile: @mutable Profile
     ) {
         forget(profile);
+        profile.scope = |cached|::Scope { .. };
         |browser|::revoke(@mutable profile.browser)
     }
 
@@ -124,12 +127,12 @@ Validated satisfies |worker|::Transport<Settings, Profile> {
         forget(profile);
         let sheets: u64 = |exchange|::count(request);
         let outcome: u8 = match operation {
-            |worker|::Operation::Page -> blocks? resolve(@settings.resolver, profile, grant, false, @mutable request.jobs[..]),
+            |worker|::Operation::Page -> blocks? resolve(@settings.resolver, profile, grant, false, request.reload, @mutable request.jobs[..]),
             |worker|::Operation::Pool { count, maximum } -> blocks? pool(@settings.resolver, @mutable profile.browser, grant, request, count, maximum),
             |worker|::Operation::Ordered -> |nav|::REFUSED,
             |worker|::Operation::Sheets ->
                 match sheets > 0 && sheets <= 8 {
-                    true -> blocks? resolve(@settings.resolver, profile, grant, true, @mutable request.batch.jobs[..sheets]),
+                    true -> blocks? resolve(@settings.resolver, profile, grant, true, false, @mutable request.batch.jobs[..sheets]),
                     false -> |nav|::REFUSED
                 }
         };
@@ -188,6 +191,7 @@ machine resolve(
     profile: @mutable Profile,
     grant: @|worker|::Grant,
     resources: bool8,
+    reload: bool8,
     jobs: @mutable [|nav|::Resource]
 ) -> u8
     blocks?
@@ -203,6 +207,23 @@ machine resolve(
     mutable channel: |grants|::Channel;
     let result: u8 = match {
         origin_length >= 268 || identity_length >= 254 -> |nav|::REFUSED,
+        grant.page_cache && resources -> |nav|::REFUSED,
+        grant.page_cache -> {
+            let cached_visit: |secure|::Visit = blocks? |cached|::page::<|grants|::Channel, |grants|::Monitor::active>(
+                @mutable profile.scope,
+                @mutable profile.browser,
+                1,
+                @grant.origin[..origin_length],
+                @resolver.settings,
+                @resolver.identity[..identity_length],
+                grant.endpoint,
+                5000,
+                reload,
+                jobs,
+                @mutable channel
+            );
+            cached_visit.outcome
+        },
         _ -> {
             let visit: |secure|::Visit = blocks? |secure|::watch::<|grants|::Channel, |grants|::Monitor::active>(
                 mode,
