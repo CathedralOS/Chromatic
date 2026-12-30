@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from rendering import DOCTYPE
-from encoder import decode
+from rendering.png import decode
 from corpus import ROOT
 
 WHITE = b"\xff" * 3

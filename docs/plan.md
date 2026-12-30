@@ -275,7 +275,7 @@ descendant contributes nothing to the body's height.
 
 The [line pass](../source/subsystems/layout/lines.omg) handles left-to-right
 words using the pinned [Ahem test font](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/fonts/Ahem.ttf)
-at 20px with a 20px line height. The [verifier](../tests/ahem_font.py)
+at 20px with a 20px line height. The [verifier](../tests/rendering/text/ahem_font.py)
 checks the file digest before reading its tables. Name ID 0 places the
 font in the public domain with a CC0 fallback. The font has a 1,000-unit
 em, ascent 800 and descent 200. At this size each advance is 1,280 layout
@@ -290,7 +290,7 @@ preceding space and advance would exceed the available width. At 100px
 word stays intact. Normal fonts still require shaping, fallback, bidi,
 language-sensitive line breaking and glyph rasterization.
 
-The [controlled text comparison](../tests/ahem.py) has 14 generated
+The [controlled text comparison](../tests/rendering/text/ahem.py) has 14 generated
 fixtures using the pinned font. Both the native path and pinned Chromium
 match 70 element boxes and all 6,720,000 RGB pixel positions per backend.
 Only Chromium also checks text range rectangles. These are local

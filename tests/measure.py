@@ -8,7 +8,7 @@ import os
 import platform
 from subprocess import PIPE, run
 
-from encoder import decode as native_rgb
+from rendering.png import decode as native_rgb
 from corpus import ROOT, UPSTREAM
 
 

@@ -4,7 +4,7 @@ from random import Random
 import struct
 from subprocess import check_output
 
-from shaping import CRYPTO, FONT, HB, ROOT, invoke, native, verified
+from .shaping import CRYPTO, FONT, HB, ROOT, invoke, native, verified
 
 
 def corpus():

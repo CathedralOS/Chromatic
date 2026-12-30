@@ -19,7 +19,7 @@ The complete comparison uses the Linux x86-64 toolchain and verified DejaVu Sans
 
 ```sh
 omega build --build-dir build/targets/coverage --profile coverage targets/text/build.omg </dev/null
-python3 tests/coverage.py
+python3 -m tests.rendering.text.coverage
 ```
 
 ## Independent comparisons

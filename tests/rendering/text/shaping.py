@@ -8,7 +8,7 @@ import struct
 from subprocess import PIPE, run
 from tempfile import TemporaryDirectory
 
-from corpus import ROOT
+from ...corpus import ROOT
 
 FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
 HB = Path("/lib/x86_64-linux-gnu/libharfbuzz.so.0")

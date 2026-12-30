@@ -5,7 +5,7 @@ only accepts the pinned file. It is not a parser for arbitrary fonts.
 """
 from struct import unpack_from
 
-from corpus import UPSTREAM, wpt_file
+from ...corpus import UPSTREAM, wpt_file
 
 
 def require(condition, field):

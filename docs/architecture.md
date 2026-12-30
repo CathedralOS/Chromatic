@@ -29,6 +29,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [tests/css](../tests/css) | Selector queries, color data, computed styles and embedded sheets. |
 | [tests/javascript](../tests/javascript) | Test262 archive integrity, execution inventory, syntax and primitive value comparisons. |
 | [tests/rendering](../tests/rendering) | Block geometry and pixel tests. The shared [capture helper](../tests/rendering/reference.py) verifies Chromium identity and batch size for queries, styles, boxes and screenshots. |
+| [tests/rendering/text](../tests/rendering/text) | Ahem and Latin layout, shaping, font outlines, glyph masks and session checks. Pixel comparisons share the [native PNG reader](../tests/rendering/png.py) with the encoder tests. |
 | [tests/reference](../tests/reference) | Chromium capture, session isolation, tree probes, [Firefox identity checks](../tests/reference/firefox.py) and native/Psi newline comparison. |
 | [tests/url](../tests/url) | URL constructor, file and IDNA comparisons. Shared transport validates native frames and reference results. |
 | [tools/automation](../tools/automation) | Agent-facing browser API with explicit backend selection and scoped handles. |

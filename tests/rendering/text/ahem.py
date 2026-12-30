@@ -5,9 +5,9 @@ import json
 from subprocess import PIPE, run
 from tempfile import TemporaryDirectory
 
-from ahem_font import verified_font
-from encoder import decode
-from corpus import INVENTORY, ROOT, UPSTREAM
+from .ahem_font import verified_font
+from ..png import decode
+from ...corpus import INVENTORY, ROOT, UPSTREAM
 
 # Width in CSS pixels, literal HTML, expected visible lines after collapse.
 CASES = {
@@ -81,7 +81,7 @@ def native(inputs):
 
 
 def chromium(inputs, font, platform):
-    from rendering.reference import decode as screenshot
+    from ..reference import decode as screenshot
     batch = {"font": b64encode(font).decode(), "inputs": inputs, "platformScrollbars": platform}
     result = run(["node", "tools/reference/ahem.mjs"], cwd=ROOT, input=json.dumps(batch).encode(),
                  stdout=PIPE, timeout=75, check=True)

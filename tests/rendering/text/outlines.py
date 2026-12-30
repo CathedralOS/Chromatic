@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 import fontTools
 from fontTools.ttLib import TTFont
 
-from shaping import CRYPTO, EXPECTED, FONT, verified
-from corpus import ROOT
+from .shaping import CRYPTO, EXPECTED, FONT, verified
+from ...corpus import ROOT
 
 
 def native(font, indices, code=0):

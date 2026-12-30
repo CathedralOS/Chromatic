@@ -6,11 +6,11 @@ import fontTools
 from fontTools.ttLib import TTFont
 import numpy as np
 
-import coverage
-from encoder import decode
-import latin
-import shaping
-from corpus import UPSTREAM
+from . import coverage
+from ..png import decode
+from . import latin
+from . import shaping
+from ...corpus import UPSTREAM
 
 WIDTH, HEIGHT = 800, 600
 INK = np.array([0x23, 0x50, 0x9A], dtype=np.int32)

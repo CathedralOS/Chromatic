@@ -4,11 +4,11 @@ from hashlib import sha256
 import json
 import numpy as np
 
-from encoder import decode
-import latin
-from latin_pixels import checked_font, WIDTH, HEIGHT
-from rendering.reference import decode as screenshot
-from corpus import ROOT, INVENTORY
+from ..png import decode
+from . import latin
+from .latin_pixels import checked_font, WIDTH, HEIGHT
+from ..reference import decode as screenshot
+from ...corpus import ROOT, INVENTORY
 
 
 def stem(font, source, capture):

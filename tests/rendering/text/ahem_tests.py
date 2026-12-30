@@ -2,8 +2,8 @@
 from subprocess import PIPE, run
 import unittest
 
-from encoder import decode
-from corpus import ROOT
+from ..png import decode
+from ...corpus import ROOT
 
 DOCUMENT = "<!doctype html>"
 FONT = "font:20px/20px Ahem"

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
-import {withBrowser} from '../tools/automation/agent.mjs';
+import {withBrowser} from '../../../tools/automation/agent.mjs';
 
 const options = {backend: 'native', textProfile: 'dejavu-sans-20'};
 const font = readFileSync('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf');

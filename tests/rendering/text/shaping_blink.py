@@ -2,7 +2,7 @@
 from subprocess import check_output
 import json
 
-from shaping import CRYPTO, FONT, HB, ROOT, corpus, measure, verified
+from .shaping import CRYPTO, FONT, HB, ROOT, corpus, measure, verified
 
 
 def check():
