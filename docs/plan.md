@@ -749,6 +749,15 @@ Use the inventory to assign independently testable units. Agree on shared contra
 
 Minimize Omega failures with native and Psi evidence. Fix general compiler defects with regression tests in Omega. File specification gaps for an owner decision and take an unblocked unit. Track the ratified language and supported bootstrap route as they evolve.
 
+## JavaScript conformance
+
+The [Test262 inventory](verification.md#test262-inventory) pins 103,972
+execution variants. Native has run zero. Track parse and early errors
+separately from execution, then add harness bindings, fresh realms
+and phase-specific negative checks. Keep script and module goals
+separate. Browser pages must stay script-disabled until execution,
+isolation and resource controls are available.
+
 ## Release gates
 
 A working reference backend or a small green suite covers only its declared scope. Expand the inventory before claiming subsystem coverage. Each release candidate needs all of the following evidence.
