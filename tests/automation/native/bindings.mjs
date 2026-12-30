@@ -123,8 +123,12 @@ test('query frames reject malformed records and recover after valid refusals', a
     await assert.rejects(page.queryAll('div || span'), /Unsupported native/);
     assert.deepEqual((await page.queryAll('span')).nodes.map(n => n.ordinal), [4]);
     await page.replaceContent('<p><svg/>');
-    await assert.rejects(page.queryAll('p'), /Unsupported native/);
-    await assert.rejects(page.query('p'), /Unsupported native/);
+    await assert.rejects(page.queryAll('p, ['), /Unsupported native/);
+    await assert.rejects(page.query('p, ['), /Unsupported native/);
+    const paragraph = await page.query('p');
+    assert.equal(paragraph.ordinal, 3);
+    assert.deepEqual((await page.queryAll('p')).nodes, [paragraph]);
+    assert.equal((await page.query('p > svg')).ordinal, 4);
     await page.close();
   });
 });
