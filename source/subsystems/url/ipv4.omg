@@ -1,0 +1,245 @@
+// https://url.spec.whatwg.org/#ends-in-a-number
+// https://url.spec.whatwg.org/#concept-ipv4-parser
+public data Result [copy] {
+    case Domain;
+    case Invalid;
+    case Address(value: u32);
+}
+
+machine digit(
+    byte: u8
+) -> u64
+    reaches none
+{
+    transition {
+        byte >= 48 && byte <= 57 -> (byte - 48) as u64,
+        byte >= 97 && byte <= 102 -> (byte - 87) as u64,
+        byte >= 65 && byte <= 70 -> (byte - 55) as u64,
+        _ -> 16
+    }
+}
+
+machine last_label(
+    input: @[u8],
+    end: u64
+) -> u64
+    requires end <= input.length
+    ensures result <= end
+    terminates by end
+    reaches none
+{
+    transition {
+        end == 0 || input[end - 1] == 46 -> end,
+        _ -> last_label(input, end - 1)
+    }
+}
+
+machine hexadecimal(
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    input.length >= 2 && input[0] == 48 && (input[1] == 120 || input[1] == 88)
+}
+
+// The last label selects the parser before any range checks. Every
+// all-digit label qualifies, even an invalid octal number such as 09.
+// A hex prefix alone is a valid zero. Check even overflow digits here.
+machine numeric(
+    input: @[u8],
+    i: u64,
+    radix: u64
+) -> bool8
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let result: bool8 = match {
+        i == input.length -> true,
+        digit(input[i]) >= radix -> false,
+        _ -> numeric(input, i + 1, radix)
+    };
+    result
+}
+
+machine ends_in_number(
+    label: @[u8]
+) -> bool8
+    reaches none
+{
+    let hex: bool8 = hexadecimal(label);
+    transition {
+        label.length == 0 -> false,
+        label.length >= 2 && hex -> numeric(label, 2, 16),
+        _ -> numeric(label, 0, 10)
+    }
+}
+
+const INVALID: u64 = 0x100000000;
+
+machine digits(
+    input: @[u8],
+    i: u64,
+    radix: u64,
+    value: u64
+) -> u64
+    requires i <= input.length, radix <= 16
+    terminates by input.length - i
+    reaches none
+{
+    let result: u64 = match {
+        value >= INVALID -> INVALID,
+        i == input.length -> value,
+        _ -> {
+            let next: u64 = digit(input[i]);
+            match next >= radix {
+                true -> INVALID,
+                false -> digits(input, i + 1, radix, value * radix + next)
+            }
+        }
+    };
+    result
+}
+
+machine number(
+    input: @[u8]
+) -> u64
+    reaches none
+{
+    let hex: bool8 = hexadecimal(input);
+    transition {
+        input.length == 0 -> INVALID,
+        input.length >= 2 && hex -> digits(input, 2, 16, 0),
+        input.length >= 2 && input[0] == 48 -> digits(input, 1, 8, 0),
+        _ -> digits(input, 0, 10, 0)
+    }
+}
+
+machine separator(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length || input[i] == 46 -> i,
+        _ -> separator(input, i + 1)
+    }
+}
+
+// Each nonfinal number occupies one octet at the current place. The
+// final number occupies every remaining octet, from one to four.
+machine address(
+    input: @[u8],
+    start: u64,
+    place: u64,
+    value: u64
+) -> Result
+    requires start <= input.length, place <= 0x1000000
+    terminates by input.length - start
+    reaches none
+{
+    let stop: u64 = separator(input, start);
+    let part: u64 = number(@input[start..stop]);
+    transition {
+        value >= INVALID || part >= place * 256 -> Result::Invalid,
+        value + part >= INVALID -> Result::Invalid,
+        stop == input.length -> Result::Address { value: (value + part) as u32 },
+        part > 255 || place <= 1 -> Result::Invalid,
+        _ -> address(input, stop + 1, place / 256, value + part * place)
+    }
+}
+
+// Supply the ASCII domain after host validation. Remove at most one
+// trailing dot. Domain means to preserve the original input verbatim.
+public machine parse(
+    input: @[u8]
+) -> Result
+    reaches none
+{
+    let end: u64 = match input.length > 0 && input[input.length - 1] == 46 {
+        true -> input.length - 1,
+        false -> input.length
+    };
+    let start: u64 = last_label(input, end);
+    let numeric: bool8 = ends_in_number(@input[start..end]);
+    transition numeric {
+        false -> Result::Domain,
+        true -> address(@input[..end], 0, 0x1000000, 0)
+    }
+}
+
+machine width(
+    octet: u32
+) -> u64
+    ensures result <= 3
+    reaches none
+{
+    transition {
+        octet >= 100 -> 3,
+        octet >= 10 -> 2,
+        _ -> 1
+    }
+}
+
+machine dotted(
+    value: u32,
+    output: @mutable [u8],
+    i: u64,
+    shift: u32
+) -> u64
+    requires shift <= 24, i <= output.length
+    ensures result <= output.length
+    terminates by shift
+    reaches none
+{
+    let byte: u32 = (value >> shift) & 255u32;
+    let count: u64 = width(byte);
+    let result: u64 = match count == 0 || count > output.length - i {
+        true -> 0,
+        false -> {
+            let stop: u64 = i + count;
+            match count >= 3 {
+                true -> {
+                    output[i] = (48u32 + byte / 100u32) as u8;
+                },
+                false -> {}
+            };
+            match count >= 2 {
+                true -> {
+                    output[stop - 2] = (48u32 + ((byte / 10u32) % 10u32)) as u8;
+                },
+                false -> {}
+            };
+            output[stop - 1] = (48u32 + (byte % 10u32)) as u8;
+            match {
+                shift == 0 -> stop,
+                shift < 8 || stop == output.length -> 0,
+                _ -> {
+                    output[stop] = 46;
+                    dotted(value, output, stop + 1, shift - 8)
+                }
+            }
+        }
+    };
+    result
+}
+
+// https://url.spec.whatwg.org/#concept-ipv4-serializer
+// Test exact capacity before writing, including the three separators.
+public machine write(
+    value: u32,
+    output: @mutable [u8]
+) -> u64
+    ensures result <= output.length
+    reaches none
+{
+    let required: u64 = 3 + width(value >> 24u32) + width((value >> 16u32) & 255u32) + width((value >> 8u32) & 255u32) + width(value & 255u32);
+    transition output.length < required {
+        true -> 0,
+        false -> dotted(value, output, 0, 24)
+    }
+}
