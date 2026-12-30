@@ -508,3 +508,22 @@ await withOrigin({backend: 'native', origin, peer, caFile, webSockets: true}, as
   });
 });
 ```
+
+### Share cookies with an approved socket
+
+Grant [one fixed WebSocket address](../../docs/origin.md#profile-websockets)
+independently of the page. The socket has exclusive use of the HTTPS
+profile until the callback finishes. Keep page operations outside it.
+
+```js
+const profileSocket = origin.replace('https:', 'wss:') + '/updates';
+await withOrigin({backend: 'native', origin, peer, caFile, credentials: 'same-origin', profileSocket}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  await browser.withProfileSocket(async socket => {
+    await socket.send('refresh');
+    await socket.receive();
+  });
+  await page.navigateURL(origin + '/dashboard');
+  await page.close();
+});
+```

@@ -1,4 +1,5 @@
-// Isolate each live WSS connection from the renderer and the cookie jar.
+// The default connection has a private worker. A profile connection holds
+// exclusive ownership of the navigation channel until a clean close.
 // Only the adapter writes to the child's local command stream.
 import {spawn} from 'node:child_process';
 import {reader} from './reader.mjs';
@@ -7,7 +8,16 @@ function runSocket(executable, origin, peer, caFile, address, run) {
   const child = spawn(executable, [origin, peer, caFile, 'socket'],
     {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const exited = new Promise(resolve => child.once('close', resolve));
-  const read = reader(child.stdout);
+  return exchangeSocket(child, reader(child.stdout), exited, run, address);
+}
+
+export function profileSession(child, read, exited, run, stop) {
+  return exchangeSocket(child, read, exited, run, undefined, stop).session();
+}
+
+function exchangeSocket(child, read, exited, run, address, stop) {
+  const shared = address === undefined;
+  const closed = Promise.withResolvers();
   const open = Promise.withResolvers();
   const failed = Promise.withResolvers();
   const inbox = [];
@@ -21,7 +31,8 @@ function runSocket(executable, origin, peer, caFile, address, run) {
     if (stopped) return;
     stopped = true;
     active = false;
-    child.kill('SIGKILL');
+    if (shared) stop();
+    else child.kill('SIGKILL');
     const error = new Error('WebSocket session failed or stopped');
     failed.reject(error);
     sender?.reject(error);
@@ -41,6 +52,10 @@ function runSocket(executable, origin, peer, caFile, address, run) {
     for (;;) {
       const header = await read(3);
       const n = header.readUInt16BE(1);
+      if (shared && closing && header[0] === 4 && !n) {
+        closed.resolve(0);
+        return;
+      }
       if (header[0] === 3 && !n && sender) {
         sender.resolve();
         sender = undefined;
@@ -89,11 +104,15 @@ function runSocket(executable, origin, peer, caFile, address, run) {
 
   async function session() {
     try {
-      const bytes = Buffer.from(address);
-      const header = Buffer.alloc(4);
-      header.writeUInt32BE(bytes.length);
-      child.stdin.write(Buffer.concat([header, bytes]));
-      observe().catch(() => { if (!closing) abort(); });
+      if (shared) {
+        child.stdin.write(Buffer.from([0, 0, 255, 255]));
+      } else {
+        const bytes = Buffer.from(address);
+        const header = Buffer.alloc(4);
+        header.writeUInt32BE(bytes.length);
+        child.stdin.write(Buffer.concat([header, bytes]));
+      }
+      observe().catch(() => { if (shared || !closing) abort(); });
       await Promise.race([open.promise, failed.promise]);
       const result = await Promise.race([run(socket), failed.promise]);
       if (sender || receiver) throw new Error('Pending WebSocket operation at callback return');
@@ -102,7 +121,7 @@ function runSocket(executable, origin, peer, caFile, address, run) {
       child.stdin.write(Buffer.from([4, 0, 0]));
       const grace = setTimeout(abort, 2500);
       try {
-        if (await Promise.race([exited, failed.promise]) !== 0) throw new Error('WebSocket close failed');
+        if (await Promise.race([shared ? closed.promise : exited, failed.promise]) !== 0) throw new Error('WebSocket close failed');
         stopped = true;
         return result;
       } finally {
@@ -111,7 +130,10 @@ function runSocket(executable, origin, peer, caFile, address, run) {
     } finally {
       if (!stopped) abort();
       clearTimeout(watchdog);
-      await exited;
+      child.off('error', abort);
+      child.stdin.off('error', abort);
+      child.stdout.off('error', abort);
+      if (!shared) await exited;
     }
   }
   return {abort, session, exited};

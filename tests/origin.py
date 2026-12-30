@@ -141,6 +141,61 @@ class Origin(unittest.TestCase):
         self.assertTrue(all(host == self.authority for _, host, _ in self.seen))
         self.assertTrue(all(name == "browser.invalid" for name in self.names))
 
+    def test_profile_socket(self):
+        self.peer = "127.0.0.1"
+        self.seen = []
+        origins = []
+        closed = Event()
+        close_codes = []
+
+        def on_request(connection, request):
+            self.seen.append((request.path, request.headers["Host"], request.headers.get("Cookie")))
+            if request.path == "/chat?id=1":
+                origins.append(request.headers["Origin"])
+                return None
+            response = connection.respond(HTTPStatus.OK, "<p>Account</p>")
+            del response.headers["Content-Type"]
+            response.headers["Content-Type"] = "text/html"
+            if request.path == "/seed":
+                response.headers["Set-Cookie"] = "session=first; Path=/; Secure; HttpOnly"
+            return response
+
+        def on_response(connection, request, response):
+            if response.status_code == 101:
+                response.headers["Set-Cookie"] = "session=second; Path=/; Secure; HttpOnly"
+
+        def echo(socket):
+            try:
+                for message in socket:
+                    socket.send(message)
+            except ConnectionClosed:
+                pass
+            finally:
+                close_codes.append(socket.close_code)
+                if len(close_codes) == 5:
+                    closed.set()
+
+        with websocket_server(echo, self.peer, 0, ssl=self.context, compression=None,
+                              process_request=on_request, process_response=on_response, close_timeout=3) as server:
+            self.authority = f"browser.invalid:{server.socket.getsockname()[1]}"
+            self.origin = "https://" + self.authority
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.run_agent("shared")
+                self.run_agent("anonymous")
+                self.run_agent("cancel-shared")
+                self.assertTrue(closed.wait(3))
+                self.assertCountEqual(close_codes, [1000] * 4 + [1006])
+            finally:
+                server.shutdown()
+                thread.join(5)
+        self.assertEqual(origins, [self.origin] * 5)
+        self.assertEqual([path for path, _, _ in self.seen],
+                         ["/seed", "/chat?id=1", "/check", "/chat?id=1", "/check"] * 2 + ["/seed", "/chat?id=1"])
+        self.assertEqual([cookie for _, _, cookie in self.seen],
+                         [None, "session=first"] + ["session=second"] * 3 + [None] * 7)
+
     def test_websocket(self):
         self.peer = "127.0.0.1"
         self.seen = []

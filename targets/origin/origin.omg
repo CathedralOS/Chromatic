@@ -17,6 +17,7 @@ use {omega}/language/core/process/process_exit.omg as proc;
 use worker.omg;
 use socket.omg as chat;
 use events.omg;
+use {chromatic_engine}/application/frame.omg;
 
 machine main()
     blocks?
@@ -26,25 +27,61 @@ machine main()
     let status: i32 = |worker|::authorize(@mutable grant, 5);
     let origin_length: u64 = grant.origin_length;
     let ca_length: u64 = grant.ca_length;
-    let route: Route = Route {
-        destination: |pinning|::Destination::Pinned { endpoint: grant.endpoint }
+    mutable route: Route = Route {
+        destination: |pinning|::Destination::Pinned { endpoint: grant.endpoint },
+        ..
     };
     let result: i32 = match {
         status != 0 -> status,
         origin_length >= 268 || ca_length >= 4096 -> 64,
+        grant.profile_socket && !(blocks? bind_socket(@mutable route)) -> 64,
         grant.events -> blocks? |events|::run(route.destination, @grant.origin[..origin_length], @grant.ca[..ca_length]),
         grant.socket -> blocks? |chat|::run(grant.endpoint, @grant.origin[..origin_length], @grant.ca[..ca_length]),
         _ -> blocks? |worker|::run::<Route,
-        Numeric::submit>(@route, @grant)
+        Numeric>(@route, @grant)
     };
     |proc|::ProcessExit::exit_process(result)
 }
 
 data Route {
     destination: |pinning|::Destination;
+    address: [u8; 4361];
+    length: u64;
+}
+
+// Intake happens once before the command loop. No command can change
+// the granted address or supply a second path.
+machine bind_socket(
+    route: @mutable Route
+) -> bool8
+    blocks?
+{
+    let length: u64 = match blocks? |frame|::read_field(@mutable route.address[..]) {
+        |frame|::Integer::Ready { size } -> size,
+        _ -> 0
+    };
+    route.length = length;
+    length > 6 && length <= 4361 && @route.address[..6] == "wss://"
 }
 
 Numeric satisfies |worker|::Transport<Route> {
+    machine upgrade(
+        route: @Route,
+        app: @mutable |browser|::Browser,
+        grant: @|worker|::Grant
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        let length: u64 = route.length;
+        let ca_length: u64 = grant.ca_length;
+        let status: i32 = match {
+            length == 0 || length > 4361 || ca_length >= 4096 -> 64,
+            _ -> blocks? |chat|::upgrade(app, grant.credentials, grant.endpoint, @route.address[..length], @grant.ca[..ca_length])
+        };
+        status
+    }
+
     machine submit(
         route: @Route,
         app: @mutable |browser|::Browser,
