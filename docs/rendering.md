@@ -253,6 +253,30 @@ without a closing parenthesis. Lists inside `:not()` remain valid, while
 `::slotted(p, b)` rejects the query. The outer function uses one of the
 16 parser frames. Shadow tree distribution and styling remain open.
 
+### Checkedness
+
+The [HTML form pass](../source/subsystems/html/forms/checked.omg)
+computes [`:checked`](https://drafts.csswg.org/selectors-4/#checked)
+once per query that requests it. An active-tree walk resolves later
+overrides before matching, including for `query`. Other selectors
+need no form table. The pass reads the complete session projection
+when available and otherwise uses markup. A query never enables input.
+
+* A checkbox follows live input. `[checked]` still tests attribute presence.
+* Checked radios with empty or absent names remain independent. For a
+  nonempty case-sensitive name and the same ancestor form (or no form),
+  the last marked radio wins. At most 256 distinct such groups with a
+  checked member are supported. An explicit `form` attribute on a named
+  checked radio rejects the query. Parser-only form associations in
+  malformed documents remain open.
+* A single-select uses the last explicitly selected option. Without
+  one, a display size of one selects the first option outside disabled
+  groups that is itself enabled. A disabled select can still have a
+  selected option. Multiple selects and standalone options retain
+  individual `selected` attributes.
+
+Radio and option interaction, script changes and form resets remain open.
+
 ### Typed sibling cost
 
 The original index sample below compared `5f89985` with `b662ee2`.
@@ -328,8 +352,8 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | `query` | 193 | 192 | 0 | 1 | 5 |
-| Native | `queryAll` | 193 | 192 | 0 | 1 | 5 |
+| Native | `query` | 193 | 193 | 0 | 0 | 5 |
+| Native | `queryAll` | 193 | 193 | 0 | 0 | 5 |
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
 
