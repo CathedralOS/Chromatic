@@ -23,14 +23,33 @@ function validateName(name) {
   if (Buffer.byteLength(name) > 1024) throw new RangeError('Attribute name exceeds 1024 bytes');
 }
 
+function namespaceValue(namespace) {
+  if (namespace === null) return '';
+  if (typeof namespace !== 'string' || !namespace.isWellFormed()) {
+    throw new TypeError('Expected a well-formed namespace URI or null');
+  }
+  if (Buffer.byteLength(namespace) > 1024) throw new RangeError('Namespace exceeds 1024 bytes');
+  return namespace;
+}
+
 export function attributeRequest(id, name) {
   validateName(name);
-  const size = Buffer.byteLength(name);
-  const request = Buffer.alloc(9 + size);
-  request[0] = 86; // V
-  request.writeUInt32BE(id, 1);
-  request.writeUInt32BE(size, 5);
-  request.write(name, 9);
+  return attributeFields(86, id, [name]); // V
+}
+
+export function attributeNSRequest(id, namespace, local) {
+  validateName(local);
+  return attributeFields(78, id, [namespaceValue(namespace), local]); // N
+}
+
+function attributeFields(command, id, fields) {
+  const request = Buffer.alloc(fields.reduce((size, value) => size + 4 + Buffer.byteLength(value), 5));
+  request[0] = command;
+  let offset = request.writeUInt32BE(id, 1);
+  for (const value of fields) {
+    offset = request.writeUInt32BE(Buffer.byteLength(value), offset);
+    offset += request.write(value, offset);
+  }
   return request;
 }
 
@@ -175,20 +194,25 @@ export function chromiumQueries(page) {
     const order = new Map(all.map((id, ordinal) => [id, ordinal]));
     return snapshots.project(nodeIds.map(id => ({id, ordinal: order.get(id)})));
   }
-  async function read(handle, attribute) {
+  async function read(handle, attribute, namespace = null) {
     const {object} = await page('DOM.resolveNode', {nodeId: snapshots.resolve(handle)});
     try {
       // Named controls can shadow both inherited properties on a form.
       // Invoke the built-ins directly and pass attribute names as data.
       const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
         objectId: object.objectId,
-        functionDeclaration: `function (limit, attribute) {
-          const text = attribute === null
-            ? Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get.call(this)
-            : Element.prototype.getAttribute.call(this, attribute);
+        functionDeclaration: `function (limit, attribute, namespace) {
+          let text;
+          if (attribute === null) {
+            text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get.call(this);
+          } else if (namespace === null) {
+            text = Element.prototype.getAttribute.call(this, attribute);
+          } else {
+            text = Element.prototype.getAttributeNS.call(this, namespace, attribute);
+          }
           return text !== null && text.length > limit ? false : text;
         }`,
-        arguments: [{value: textLimit}, {value: attribute}], returnByValue: true,
+        arguments: [{value: textLimit}, {value: attribute}, {value: namespace}], returnByValue: true,
       });
       if (exceptionDetails) throw new Error('Could not read element');
       if (result.value === null && attribute !== null) return null;
@@ -206,5 +230,12 @@ export function chromiumQueries(page) {
     validateName(name);
     return read(handle, name);
   }
-  return {title, getElementById, query, queryAll, textContent: handle => read(handle, null), getAttribute, clear: snapshots.clear};
+  function getAttributeNS(handle, namespace, local) {
+    validateName(local);
+    return read(handle, local, namespaceValue(namespace));
+  }
+  return {
+    title, getElementById, query, queryAll, textContent: handle => read(handle, null),
+    getAttribute, getAttributeNS, clear: snapshots.clear,
+  };
 }

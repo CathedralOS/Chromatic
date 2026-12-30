@@ -145,6 +145,22 @@ class SessionTests(unittest.TestCase):
             result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))
 
+    def test_namespace_frames(self):
+        source = opening(b'<svg xlink:href="x" href="y"></svg>')
+        def get(node, uri, name):
+            return b'N' + pack('>I', node) + opening(uri) + opening(name)
+        plain = get(4, b'', b'href')
+        linked = get(4, b'http://www.w3.org/1999/xlink', b'href')
+        commands = (get(0, b'Q', b'PQ') + get(4, b'\xff', b'Q') +
+                    get(4, b'', b'\xff') + linked + plain + b'Q')
+        reply = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(reply.stdout, READY + UNSUPPORTED * 3 +
+                         b'\0' + opening(b'\1x') + b'\0' + opening(b'\1y'))
+        for malformed in (linked[:7], linked[:-1], b'N' + pack('>II', 4, 1025),
+                          b'N' + pack('>III', 4, 0, 1025)):
+            result = run(COMMAND, input=source + malformed, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_find_does_not_activate_controls(self):
         source = opening(b"<input type=checkbox>")
         search = b"F" + opening(b"input")

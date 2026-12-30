@@ -1,3 +1,4 @@
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use application/frame.omg;
 use application/trace.omg;
 use subsystems/dom/attributes.omg;
@@ -45,15 +46,20 @@ public machine document_title(
     text(store, Source::Title)
 }
 
+public data Read [copy] {
+    case Text;
+    case Attribute;
+    case AttributeNS;
+}
+
 machine attribute(
     store: @|tree|::Store,
-    id: u64,
-    name: @[u8]
+    value: |attributes|::Lookup
 ) -> i32
     reaches |process|::StandardOutput
 {
     let bytes: @[u8] = |tree|::bytes(store);
-    let result: i32 = match |attributes|::get(store, id, name) {
+    let result: i32 = match value {
         |attributes|::Lookup::Unsupported -> 65,
         |attributes|::Lookup::InvalidTree -> 70,
         |attributes|::Lookup::Absent ->
@@ -76,7 +82,9 @@ machine attribute(
 
 machine read_attribute(
     store: @|tree|::Store,
-    id: u64
+    id: u64,
+    expanded: bool8,
+    uri: @[u8]
 ) -> i32
     blocks?
     reaches |process|::StandardInput + |process|::StandardOutput
@@ -88,7 +96,31 @@ machine read_attribute(
         |frame|::Integer::Ready { size } ->
             match {
                 size > name.length -> 70,
-                _ -> attribute(store, id, @name[..size])
+                expanded && (!|bytes|::valid_utf8(uri) || !|bytes|::valid_utf8(@name[..size])) -> 65,
+                expanded -> attribute(store, |attributes|::get_ns(store, id, uri, @name[..size])),
+                _ -> attribute(store, |attributes|::get(store, id, @name[..size]))
+            }
+    };
+    result
+}
+
+// Consume both fields before rejecting malformed text or a missing
+// element so that a subsequent command starts on a frame boundary.
+machine read_namespace(
+    store: @|tree|::Store,
+    id: u64
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput
+{
+    mutable uri: [u8; 1024];
+    let result: i32 = match blocks? |frame|::read_field(@mutable uri[..]) {
+        |frame|::Integer::Invalid -> 64,
+        |frame|::Integer::Failed -> 74,
+        |frame|::Integer::Ready { size } ->
+            match {
+                size > uri.length -> 70,
+                _ -> blocks? read_attribute(store, id, true, @uri[..size])
             }
     };
     result
@@ -96,7 +128,7 @@ machine read_attribute(
 
 public machine request(
     store: @|tree|::Store,
-    named: bool8
+    operation: Read
 ) -> i32
     blocks?
     reaches |process|::StandardInput + |process|::StandardOutput
@@ -106,9 +138,10 @@ public machine request(
         |frame|::Integer::Invalid -> 64,
         |frame|::Integer::Failed -> 74,
         |frame|::Integer::Ready { size as id } ->
-            match named {
-                true -> blocks? read_attribute(store, id),
-                false -> text(store, Source::Element { id: id })
+            match operation {
+                Read::Attribute -> blocks? read_attribute(store, id, false, ""),
+                Read::AttributeNS -> blocks? read_namespace(store, id),
+                Read::Text -> text(store, Source::Element { id: id })
             }
     };
     result

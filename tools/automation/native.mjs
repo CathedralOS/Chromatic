@@ -5,7 +5,8 @@ import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {
-  idRequest, queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, decodeAttribute, querySnapshots,
+  idRequest, queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
+  decodeAttribute, querySnapshots,
 } from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
 import {spawn} from 'node:child_process';
@@ -146,6 +147,10 @@ async function openSession(documents, assertActive, html, executable, profile, l
     getAttribute: (handle, name) => timed(async () => {
       const id = queries.resolve(handle);
       return decodeAttribute(await exchange(attributeRequest(id, name)));
+    }),
+    getAttributeNS: (handle, namespace, local) => timed(async () => {
+      const id = queries.resolve(handle);
+      return decodeAttribute(await exchange(attributeNSRequest(id, namespace, local)));
     }),
     linkDestination: links.resolve,
     links: base => timed(async () => {
