@@ -24,6 +24,10 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<a HREF data-a class=X></a><a href=""></a><a></a>'
+             '<div id=a class=x DATA-A><template><a href></a></template></div>',
+             ["a[ HREF ]", "[data-a].X[href]", "[missing]", "[href], [class]",
+              "div[/**/ID/**/].x", "A[data-A][HREF], #A"]),
             ('<div id=Ab class="one NEXT"><span class=Next></span><p id=Ab>',
              ["*", "DIV#ab.next, span.NEXT", "#Ab", ".next", ".one.NEXT", "p, div, #Ab"]),
             ('<body><body class=x><!--a--><table><div id=D class=x></div><td class=X>'

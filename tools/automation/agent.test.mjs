@@ -455,6 +455,7 @@ test('attribute reads preserve absent, empty and decoded values on both backends
       assert.equal(await page.getAttribute(form.handle, 'id\0Q'), null);
       assert.equal(await page.getAttribute(form.handle, "';throw 0;//"), null);
       assert.equal(await page.getAttribute(anchor.handle, 'HREF'), '../p?q=1&r');
+      assert.deepEqual((await page.queryAll('a[HREF]')).nodes, [anchor]);
       await assert.rejects(page.getAttribute(form.handle, null), /name/);
       await assert.rejects(page.getAttribute(form.handle, '\ud800'), /name/);
       await assert.rejects(page.getAttribute(form.handle, 'é'.repeat(513)), /1024/);

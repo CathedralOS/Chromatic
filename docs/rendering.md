@@ -49,12 +49,14 @@ The `style` command still prints only colors and declaration status.
 The [selector matcher](../source/subsystems/css/selectors.omg) takes a lowercase
 HTML element name and accepted DOM attributes. It checks every member of a
 comma-separated list, including nonmatching members. Each compound can
-combine a type or `*` with class and ID selectors. HTML type names ignore
-ASCII case. IDs and class tokens ignore ASCII case only in full quirks
+combine a type or `*` with class, ID and attribute presence selectors.
+For example, `a[href]` matches anchors with any `href`, including an empty
+string. The attribute contributes the same specificity as a class. HTML
+type and attribute names ignore ASCII case. IDs and class tokens ignore ASCII case only in full quirks
 mode. They use exact case in limited-quirks and no-quirks documents.
-Unescaped ASCII identifiers
-and comments between complete tokens are supported. Combinators, namespaces,
-escapes and pseudo-classes remain open.
+Unescaped ASCII identifiers and comments between complete tokens are
+supported. Attribute value comparisons, combinators, namespaces, escapes
+and pseudo-classes remain open.
 
 ```sh
 omega build --build-dir build/tests/selectors --profile selector tests/omega/build.omg </dev/null

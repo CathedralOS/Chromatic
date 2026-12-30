@@ -54,10 +54,17 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<p><frameset>', 'body, p, frameset'), [2])
         self.assertEqual(query('<div id=x><div id=x>', '#x'), [3, 4])
 
+    def test_attribute_presence(self):
+        source = '<a HREF data-a class=x>1</a><a href="">2</a><a>3</a>'
+        self.assertEqual(query(source, "a[ HreF ]"), [3, 4])
+        self.assertEqual(query(source, "[data-a].x[href]"), [3])
+        self.assertEqual(query(source, "[missing]"), [])
+        self.assertEqual(query("<p>", "*, [hidden]"), [0, 1, 2, 3])
+
     def test_query_rejection_is_atomic(self):
         for args, html, code in [
             ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
-            ([""], b"", 65), (["*, [hidden]"], b"<p>", 65),
+            ([""], b"", 65), (["*, [hidden=yes]"], b"<p>", 65),
             (["div span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
         ]:

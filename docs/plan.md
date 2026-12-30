@@ -160,17 +160,17 @@ background. It resolves foreground first for `currentColor` and flags any
 unsupported or invalid declarations. Full CSS tokenization, property grammars,
 general shorthand expansion, custom properties, cascade layers and external sheets remain open.
 
-The [selector tests](../tests/omega/css/selectors.omg) exercise 45 groups on native
+The [selector tests](../tests/omega/css/selectors.omg) exercise 54 groups on native
 and Psi. The matcher reserves zero for unsupported or malformed lists and
 one for valid lists with no match. Subtract two from a match to obtain the
-greatest matching specificity, packed as three bytes for ID, class and
-type counts. The matcher rejects counts that exceed a byte.
+greatest matching specificity, packed as three bytes for IDs, classes plus attributes, and
+types. The matcher rejects counts that exceed a byte.
 
 [Document queries](rendering.md#document-queries) use the parsed mode to
 match class and ID selectors. The native engine agrees with pinned Chromium
-on 54/54 selector lists over nine local documents. The comparison checks
-the ordered element positions, including duplicate IDs, foster parenting,
-inert templates and retired bodies. Active SVG and MathML remain open.
+on 72/72 selector lists over twelve local documents. The comparison checks
+the ordered element positions, including empty attributes, duplicate IDs,
+foster parenting, inert templates and retired bodies. Active SVG and MathML remain open.
 
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
@@ -179,9 +179,9 @@ Blink](../tests/style_blink.py) cover 22 controlled light-theme documents.
 
 The [embedded stylesheet pass](../source/subsystems/css/sheet.omg) stores
 selector spans in the document byte arena and parses each declaration list
-once. It scans every rule for every element. The [25 comparison documents](../tests/sheet_blink.py)
+once. It scans every rule for every element. The [28 comparison documents](../tests/sheet_blink.py)
 match pinned Chromium at three stages, covering computed colors, block
-bounds and 12,000,000 RGB pixel positions. These are local fixtures.
+bounds and 13,440,000 RGB pixel positions. These are local fixtures.
 The [agent probe](../tests/measure.py) exercises two and 64 active rules
 over the same 256 elements. Its first and repeated captures include the
 driver and PNG costs. Add independent per-stage timings and peak memory
