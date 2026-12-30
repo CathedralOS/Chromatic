@@ -91,14 +91,14 @@ list of at most 1,024 bytes. Incorrect arguments give exit 64.
 
 Queries also support child (`>`) and descendant (whitespace) combinators.
 For example, `main > div a[href]` matches anchors nested anywhere in a
-`div` that is a direct child of `main`. The [parser](../source/subsystems/css/complex.omg)
+`div` that is a direct child of `main`. The [parser](../source/subsystems/css/matching/complex.omg)
 stores up to 512 compound spans, enough for a 1,024-byte request.
-The [matcher](../source/subsystems/css/relationships.omg) starts at the
+The [matcher](../source/subsystems/css/matching/relationships.omg) starts at the
 candidate element and follows parent links. When searching for an
 ancestor, it tests the entire child chain at each possible starting
 point. A closer `div` with the wrong parent cannot mask a match above it.
 
-[Sibling matching](../source/subsystems/css/siblings.omg) uses the
+[Sibling matching](../source/subsystems/css/matching/siblings.omg) uses the
 preceding elements of the same parent. `h2 + p` matches the immediately
 following paragraph, skipping text and comments. `h2 ~ p` matches all
 later sibling paragraphs. A selector such as `b + i ~ em` checks the
