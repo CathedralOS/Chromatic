@@ -253,6 +253,20 @@ without a closing parenthesis. Lists inside `:not()` remain valid, while
 `::slotted(p, b)` rejects the query. The outer function uses one of the
 16 parser frames. Shadow tree distribution and styling remain open.
 
+### Fragment targets
+
+A [fragment request](../source/application/fragment_target.omg) sets
+the target for `:target` in the current offline document. The [HTML resolver](../source/subsystems/html/navigation/fragment.omg)
+uses caller-owned scratch space of up to three times the input length.
+The session keeps the DOM index, with zero for an absent target. A replacement starts
+without a target. The [agent API](../tools/automation/README.md#select-an-offline-fragment)
+accepts decoded text. Both backends first look for the component-encoded
+spelling and then the decoded text. For each spelling the first exact ID
+takes precedence over any `a[name]`. Anchor names fold ASCII case in
+quirks mode. The [tree lookup](../source/subsystems/dom/identifiers.omg)
+skips detached content. See the [HTML fragment algorithm](https://html.spec.whatwg.org/multipage/browsing-the-web.html#find-a-potential-indicated-element).
+This covers element selection. Scrolling and history remain open.
+
 ### Checkedness
 
 The [HTML form pass](../source/subsystems/html/forms/checked.omg)
@@ -363,17 +377,19 @@ across the two operations.
 
 Of 207 rows, 198 apply to HTML document queries. Five require setup that
 the static fixture omits. Rows 12 and 157–159 depend on namespace mutations
-made by the upstream harness. Row 113 needs a navigation to `#target`.
+made by the upstream harness and remain unrun. After the static checks
+the probe sets the fragment to `target` on the same document. Row 113
+passes for each operation on both backends and is reported separately.
 Numbers are one-based before filtering. The remaining 193 rows measure
 static ordered results. They do not exercise the JS bindings, element
 contexts, detached roots, error types or NodeList lifetime.
 
-| Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | `query` | 193 | 193 | 0 | 0 | 5 |
-| Native | `queryAll` | 193 | 193 | 0 | 0 | 5 |
-| Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
-| Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
+| Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Fragment passed | Unrun |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native | `query` | 193 | 193 | 0 | 0 | 1 | 4 |
+| Native | `queryAll` | 193 | 193 | 0 | 0 | 1 | 4 |
+| Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 1 | 4 |
+| Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 1 | 4 |
 
 Each operation also rejects 34 of 34 invalid selectors on both backends.
 This checks the agent API's refusal and recovery. The native protocol

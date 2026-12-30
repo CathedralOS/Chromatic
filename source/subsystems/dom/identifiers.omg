@@ -1,3 +1,4 @@
+use subsystems/infra/ascii.omg;
 use subsystems/dom/attributes.omg;
 use subsystems/dom/tree.omg;
 use subsystems/dom/traversal.omg;
@@ -6,6 +7,12 @@ public data Match [copy] {
     case Found(id: u64);
     case Missing;
     case Invalid;
+}
+
+data Field [copy] {
+    case Id;
+    case Name;
+    case QuirksName;
 }
 
 // The first matching element wins, even when it has the wrong kind
@@ -21,7 +28,32 @@ public machine first(
     let result: Match = match {
         key.length == 0 -> Match::Missing,
         nodes.length == 0 -> Match::Invalid,
-        _ -> search(nodes, |tree|::bytes(store), key, |traversal|::document(nodes), nodes.length - 1)
+        _ -> search(nodes, |tree|::bytes(store), key, Field::Id, |traversal|::document(nodes), nodes.length - 1)
+    };
+    result
+}
+
+// Named anchors are a fallback after all IDs, including later ones.
+// Only legacy anchor names fold ASCII case in full quirks mode.
+public machine anchor(
+    store: @|tree|::Store,
+    key: @[u8]
+) -> Match
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let field: Field = match store.mode in |tree|::Mode::Quirks {
+        true -> Field::QuirksName,
+        false -> Field::Name
+    };
+    let result: Match = match first(store, key) {
+        Match::Missing ->
+            match {
+                key.length == 0 || nodes.length == 0 -> Match::Missing,
+                _ -> search(nodes, |tree|::bytes(store), key, field, |traversal|::document(nodes), nodes.length - 1)
+            },
+        Match::Found { id } -> Match::Found { id: id },
+        Match::Invalid -> Match::Invalid
     };
     result
 }
@@ -30,6 +62,7 @@ machine search(
     nodes: @[|tree|::Node],
     bytes: @[u8],
     key: @[u8],
+    field: Field,
     pos: |traversal|::Position,
     remaining: u64
 ) -> Match
@@ -43,9 +76,9 @@ machine search(
         id >= nodes.length || remaining == 0 -> Match::Invalid,
         _ -> {
             let node: |tree|::Node = nodes[id];
-            let hit: Match = compare(node, bytes, key, id);
+            let hit: Match = compare(node, bytes, key, field, id);
             match hit in Match::Missing {
-                true -> search(nodes, bytes, key, |traversal|::next(nodes, pos, 0), remaining - 1),
+                true -> search(nodes, bytes, key, field, |traversal|::next(nodes, pos, 0), remaining - 1),
                 false -> hit
             }
         }
@@ -57,20 +90,27 @@ machine compare(
     node: |tree|::Node,
     bytes: @[u8],
     key: @[u8],
+    field: Field,
     id: u64
 ) -> Match
     reaches none
 {
+    let attr: @[u8] = match field in Field::Id {
+        true -> "id",
+        false -> "name"
+    };
     let hit: Match = match {
         !(node.kind in |tree|::Kind::Element) -> Match::Missing,
         !(node.space in |tree|::Space::Html) -> Match::Invalid,
         node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Match::Invalid,
+        !(field in Field::Id) && @bytes[node.start..node.name_end] != "a" -> Match::Missing,
         _ ->
-            match |attributes|::lookup(@bytes[..node.stop], "id", node.name_end + 1) {
+            match |attributes|::lookup(@bytes[..node.stop], attr, node.name_end + 1) {
                 |attributes|::Lookup::Absent -> Match::Missing,
                 |attributes|::Lookup::Value { start, stop } ->
                     match {
                         start > stop || stop > node.stop || stop > bytes.length -> Match::Invalid,
+                        (field in Field::QuirksName) && |ascii|::equal_ignoring_case(@bytes[start..stop], key, 0) -> Match::Found { id: id },
                         @bytes[start..stop] == key -> Match::Found { id: id },
                         _ -> Match::Missing
                     },

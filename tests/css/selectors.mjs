@@ -3,7 +3,7 @@
 import {readFileSync} from 'node:fs';
 import {withBrowser} from '../../tools/automation/agent.mjs';
 
-const {backend, html, selectors, invalid} = JSON.parse(readFileSync(0, 'utf8'));
+const {backend, html, selectors, targets = [], invalid} = JSON.parse(readFileSync(0, 'utf8'));
 
 async function observe(page, selector, first) {
   try {
@@ -33,8 +33,7 @@ async function ids(page, nodes) {
   return values;
 }
 
-await withBrowser({backend}, async browser => {
-  const page = await browser.open(html);
+async function observations(page, selectors) {
   const rows = [];
   for (const selector of selectors) {
     const first = await observe(page, selector, true);
@@ -45,6 +44,12 @@ await withBrowser({backend}, async browser => {
     }
     rows.push({first: await ids(page, first), all: await ids(page, all)});
   }
+  return rows;
+}
+
+await withBrowser({backend}, async browser => {
+  const page = await browser.open(html);
+  const rows = await observations(page, selectors);
   const refusals = [];
   for (const selector of invalid) {
     refusals.push({first: (await observe(page, selector, true)) === null,
@@ -54,7 +59,12 @@ await withBrowser({backend}, async browser => {
   if ((await page.query('html'))?.ordinal !== 0 || (await page.queryAll('html')).nodes.length !== 1) {
     throw new Error('Document lost after query refusals');
   }
+  const targetRows = [];
+  if (targets.length) {
+    await page.setFragment('target');
+    targetRows.push(...await observations(page, targets));
+  }
   await page.close();
   const {version, revision} = browser;
-  process.stdout.write(JSON.stringify({backend, version, revision, rows, refusals}));
+  process.stdout.write(JSON.stringify({backend, version, revision, rows, targetRows, refusals}));
 });

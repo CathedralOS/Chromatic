@@ -60,6 +60,19 @@ class SessionTests(unittest.TestCase):
                      timeout=5, check=True)
         self.assertEqual(result.stdout, READY + b"\0" + expected + READY + b"\0" + expected)
 
+    def test_fragment_target(self):
+        source = opening(b'<p id=anchor>Text')
+        target = b'Z' + opening(b'anchor')
+        query = b'M' + opening(b':target')
+        expected = b'\0' + opening(pack('>II', 4, 3))
+        commands = (query + target + query + b'Z' + opening(b'\xff') + query
+                    + b'Z' + opening(b'') + query + b'Q')
+        result = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY * 3 + expected + UNSUPPORTED + expected + READY * 2)
+        for invalid in (target[:-1], b'Z' + pack('>I', 1025)):
+            result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_first_match(self):
         source = opening(b'<table><div id=Q></div></table>' + b'<br>' * 257)
         def first(selector):

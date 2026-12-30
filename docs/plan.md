@@ -187,8 +187,9 @@ foster parenting, inert templates and retired bodies. Active SVG and MathML rema
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
 both first-match and ordered queries native and Chromium each match
-all 193. Each backend rejects all 34 invalid cases on
-both operations. Typed and untyped child positions agree on 378/378
+all 193. Row 113 passes on both after [fragment selection](rendering.md#fragment-targets).
+Four namespace mutation cases remain unrun. Each backend rejects all 34
+invalid cases on both operations. Typed and untyped child positions agree on 378/378
 additional queries, including negative strides and foster parenting.
 Language selection matches 228/228 local Blink comparisons over 12
 documents with explicit, inherited and default languages. Negation

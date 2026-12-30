@@ -123,6 +123,15 @@ async function openSession(documents, assertActive, html, executable, profile, l
 
   const page = {
     title: () => timed(async () => decodeText(await exchange('I'), 'Document title')),
+    setFragment: text => timed(async () => {
+      const size = Buffer.byteLength(text);
+      const request = Buffer.alloc(5 + size);
+      request[0] = 90; // Z
+      request.writeUInt32BE(size, 1);
+      request.write(text, 5);
+      const payload = await exchange(request);
+      if (!payload || payload.length) throw new Error('Unsupported native fragment target');
+    }),
     query: selector => find(selector, true),
     queryAll: selector => find(selector, false),
     textContent: handle => timed(async () => {

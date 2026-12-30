@@ -59,6 +59,15 @@ export async function openPage(create, assertActive, html, loader, navigation = 
 
   return {
     title: () => enqueue(doc => doc.title()),
+    ...(!loader && !live && {
+      setFragment: text => enqueue(doc => {
+        if (typeof text !== 'string' || !text.isWellFormed()) {
+          throw new TypeError('Expected well-formed fragment text');
+        }
+        if (Buffer.byteLength(text) > 1024) throw new RangeError('Fragment exceeds 1024 bytes');
+        return doc.setFragment(text);
+      }),
+    }),
     query: selector => enqueue(doc => doc.query(selector)),
     queryAll: selector => enqueue(doc => doc.queryAll(selector)),
     textContent: handle => enqueue(doc => doc.textContent(handle)),

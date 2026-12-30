@@ -398,6 +398,47 @@ test('document title limit counts UTF-8 bytes after whitespace collapse', async 
   }
 });
 
+test('offline fragment changes preserve query handles and obey document order', async () => {
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open('<!doctype html><base href="https://example.invalid/">' +
+        '<a name=x></a><template><p id=x></p></template><main id=x><i></i></main>' +
+        '<p id=x></p><a name=Legend></a><p id="A B"></p><p id="雪"></p><p id="%E9%9B%AA"></p>');
+      const main = await page.query('main');
+      assert.equal(await page.query(':target'), null);
+      const [, first, all] = await Promise.all([
+        page.setFragment('x'), page.query(':target'), page.queryAll(':TARGET'),
+      ]);
+      assert.deepEqual(first, main);
+      assert.deepEqual(all.nodes, [main]);
+      assert.deepEqual(await page.query(':target > i'), await page.query('i'));
+      assert.equal(await page.query('main:not(:target)'), null);
+      await assert.rejects(page.setFragment(null), /fragment/);
+      await assert.rejects(page.setFragment('\ud800'), /fragment/);
+      await assert.rejects(page.setFragment('é'.repeat(513)), /1024/);
+      assert.deepEqual(await page.query(':target'), main);
+      for (const [text, selector] of [
+        ['legend', null], ['Legend', 'a[name=Legend]'], ['A B', '[id="A B"]'],
+        ['雪', '[id="%E9%9B%AA"]'], ['%E9%9B%AA', '[id="%E9%9B%AA"]'],
+        ['https://example.invalid/#x', null], ['é'.repeat(512), null], ['x', 'main'], ['', null],
+      ]) {
+        await page.setFragment(text);
+        const expected = selector ? await page.query(selector) : null;
+        if (selector) assert.ok(expected);
+        assert.deepEqual(await page.query(':target'), expected, backend + ' ' + text);
+      }
+      assert.equal(await page.getAttribute(main.handle, 'id'), 'x');
+      await page.setFragment('x');
+      await page.replaceContent('<main id=x></main><a name=Legend></a>');
+      assert.equal(await page.query(':target'), null);
+      await page.setFragment('legend');
+      assert.deepEqual(await page.query(':target'), await page.query('a'));
+      await page.close();
+      await assert.rejects(page.setFragment('x'), /Closed/);
+    });
+  }
+});
+
 test('checked queries observe live input without rewriting HTML', async () => {
   for (const backend of ['native', 'chromium']) {
     await withBrowser({backend}, async browser => {
