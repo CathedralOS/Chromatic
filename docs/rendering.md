@@ -89,6 +89,37 @@ No matches produce empty output with exit 0. Unsupported lists or active
 foreign elements give exit 65 before output. The CLI takes one selector
 list of at most 1,024 bytes. Incorrect arguments give exit 64.
 
+### Static WPT selector cases
+
+The [runner](../tests/selector_corpus.py) reads WPT's
+[`validSelectors`](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/dom/nodes/selectors.js)
+as data. It loads the original HTML content fixture once and calls
+`queryAll` followed by `getAttribute(handle, "id")` on each hit. The
+[agent probe](../tests/selector_corpus.mjs) compares results through the
+same public API on both backends. Every expected ID must appear in order.
+
+Of 207 rows, 198 apply to HTML document queries. Five require setup that
+the static fixture omits. Rows 12 and 157–159 depend on namespace mutations
+made by the upstream harness. Row 113 needs a navigation to `#target`.
+Numbers are one-based before filtering. The remaining 193 rows measure
+static ordered results. They do not exercise the JS bindings, element
+contexts, detached roots, error types or NodeList lifetime.
+
+| Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 193 | 12 | 0 | 181 | 5 |
+| Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
+
+```sh
+python3 tests/selector_corpus.py --backend native --check-baseline
+python3 tests/selector_corpus.py --backend chromium
+```
+
+The strict command fails on any unsupported static query or wrong result.
+The baseline additionally checks exactly which rows native supports. A
+change in either direction calls for reviewing the [inventory](inventory.json).
+Unrelated driver, browser and attribute errors always fail the run.
+
 ### Embedded stylesheets
 
 ```sh

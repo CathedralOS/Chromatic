@@ -172,6 +172,11 @@ on 72/72 selector lists over twelve local documents. The comparison checks
 the ordered element positions, including empty attributes, duplicate IDs,
 foster parenting, inert templates and retired bodies. Active SVG and MathML remain open.
 
+The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
+193 static HTML document queries and five additional setup cases. Native
+matches 12 and rejects 181. Chromium matches all 193 static cases. Next
+expand coverage of combinators, attribute value matching and escapes.
+
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
 its computed colors and next node in document order. [Comparisons with
