@@ -146,8 +146,15 @@ and wrappers until general inline layout and font metrics replace these
 Linux defaults. The [checkbox state machine](../source/subsystems/input/checkbox.omg)
 checks eligibility on press and release, moves focus and toggles the live
 checked state only on matching release. A five-action replay across two
-checkboxes matches the pinned browser's control states and deltas. Next,
-add native text editing and exercise handle revocation across navigations. Grow the rendering
+checkboxes matches the pinned browser's control states and deltas.
+
+The supported line fits four default text fields. Each edited field
+retains its own value and byte caret. A prefilled input starts at offset
+zero and restores the last caret when focus returns. A 17-action replay
+matches Chromium's textbox and checkbox states and deltas after each
+step. Native editing still lacks selection, grapheme navigation, IME and
+event listeners. Next, exercise handle revocation across document changes.
+Grow the rendering
 suite with stylesheet cascade, more box types, shaped text and WPT
 reference pairs. Measure stage time and peak storage independently.
 

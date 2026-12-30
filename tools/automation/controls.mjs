@@ -44,19 +44,18 @@ export function controlSnapshots() {
         if (valueLength) node.value = utf8.decode(bytes.subarray(start + nameLength, end));
       }
       nodes.push(node);
-      current.set(id, {handle, role, disabled: Boolean(flags & 4)});
+      current.set(id, {handle, role, disabled: Boolean(flags & 4), readonly: Boolean(flags & 8)});
       start = end;
     }
     previous = current;
     live = new Map(Array.from(current, ([id, binding]) => [binding.handle, {id, ...binding}]));
     return {backend: 'native', projection: 'form-controls', scope, nodes};
   }
-  function checkbox(handle) {
+  function resolve(handle) {
     const target = live.get(handle);
     if (!target) throw new Error('Unknown or stale handle');
     if (target.disabled) throw new Error('Disabled target');
-    if (target.role !== 'checkbox') throw new Error('Expected a checkbox');
-    return target.id;
+    return target;
   }
-  return {decode, checkbox, clear() { previous.clear(); live.clear(); }};
+  return {decode, resolve, clear() { previous.clear(); live.clear(); }};
 }

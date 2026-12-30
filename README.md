@@ -262,6 +262,6 @@ omega run edit_tests.omg </dev/null
 
 The [offline agent examples](tools/automation/README.md) select a backend
 explicitly. Both take viewport screenshots, return scoped control handles,
-activate checkboxes and compare snapshots within the supported subsets.
-The Chromium example also edits a field. Build the native executable and
+edit text, activate checkboxes and compare snapshots within the supported
+subsets. Build the native executable and
 run `node --test tools/automation/*.test.mjs` to test both backends.

@@ -38,15 +38,23 @@ This transport has no sandbox for untrusted HTML.
 
 ## Native control snapshots
 
-```js
+```sh
+node --input-type=module <<'JS'
+import {withBrowser, delta} from './tools/automation/agent.mjs';
+
 await withBrowser({backend: 'native'}, async ({open}) => {
   const page = await open('<input aria-label="Task"><input type=checkbox checked>');
   const snapshot = await page.snapshot();
+  const field = snapshot.nodes.find(node => node.role === 'textbox');
   const box = snapshot.nodes.find(node => node.role === 'checkbox');
+  await page.insertText(field.handle, 'Review the document');
+  await page.press(field.handle, 'Home');
+  await page.insertText(field.handle, 'Today — ');
   await page.press(box.handle, 'Space');
-  console.log(snapshot.projection, (await page.snapshot()).nodes);
+  console.log(snapshot.projection, delta(snapshot, await page.snapshot()).changed);
   await page.close();
 });
+JS
 ```
 
 Native snapshots identify their limited projection as `form-controls`.
@@ -66,8 +74,16 @@ An unsupported command result leaves the session available.
 Only unstyled inputs in one line directly inside the body qualify. The full
 line must fit within 784 CSS pixels. All controls must have known positions.
 Activation updates focus and live checked state in Omega. There is no event
-listener dispatch, free pointer movement, scrolling or native text editing.
-Use the next snapshot to verify state changes.
+listener dispatch, free pointer movement or scrolling.
+
+On the same line, `insertText(handle, text)` edits an enabled, writable
+text input. Each field keeps its caret across focus changes. The initial
+caret is at the start of a prefilled value. Home, End and endpoint
+insertion support valid single-line UTF-8. Interior insertion, ArrowLeft,
+ArrowRight, Backspace and Delete require an existing printable ASCII
+value. Space inserts a space. The maximum edited value is 4096 bytes.
+CR, LF, NUL and malformed text are rejected. Use the next snapshot to
+verify changes.
 
 ## Chromium interactions
 
@@ -155,7 +171,12 @@ from the repository root. All multi-byte integers use big-endian byte order.
    Unsupported geometry or a missing control returns status 65.
 6. Send `C` for checkbox click or `K` for Space with a four-byte control
    ID. Success returns the empty ready frame. Status 65 rejects the target.
-7. Send ASCII `Q` or close stdin to release the document. No response follows.
+7. Text edits use the same four-byte ID after the command. `H`, `E`,
+   `L`, `R`, `A`, `D` and `K` select Home, End, ArrowLeft, ArrowRight,
+   Backspace, Delete and Space. `T` requires a further four-byte byte
+   count and exactly that many UTF-8 bytes. A length above 4096 or a
+   truncated request terminates the session.
+8. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

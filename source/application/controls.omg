@@ -1,3 +1,4 @@
+use source/subsystems/input/text_field.omg;
 use source/application/frame.omg;
 use source/application/trace.omg;
 use source/subsystems/accessibility/semantics.omg;
@@ -29,6 +30,7 @@ machine record(
     id: u64,
     row: |semantics|::Row,
     focused: bool8,
+    fields: @[|text_field|::Field],
     bytes: @[u8]
 ) -> i32
     reaches |virtual_memory|::OsPageMemory
@@ -39,47 +41,68 @@ machine record(
         row.value_start > row.value_end || row.value_end > bytes.length -> 70,
         _ -> {
             let name: @[u8] = @bytes[row.name_start..row.name_end];
-            let value: @[u8] = match row.checkbox {
-                true -> "",
-                false -> @bytes[row.value_start..row.value_end]
-            };
+            let index: u64 = |text_field|::slot(fields, id, 0);
             match {
-                payload.length > LIMIT || name.length > LIMIT || value.length > LIMIT -> 65,
-                payload.length + name.length + value.length + 13 > LIMIT -> 65,
-                _ -> {
-                    mutable header: [u8; 13];
-                    word(@mutable header[..4], id);
-                    header[4] = match {
-                        row.checked -> 3,
-                        row.checkbox -> 1,
-                        row.readonly && !row.disabled -> 8,
-                        _ -> 0
-                    };
-                    match row.disabled {
-                        true -> {
-                            header[4] = header[4] | 4u8;
-                        },
-                        false -> {}
-                    };
-                    match focused {
-                        true -> {
-                            header[4] = header[4] | 16u8;
-                        },
-                        false -> {}
-                    };
-                    word(@mutable header[5..9], name.length);
-                    word(@mutable header[9..13], value.length);
-                    match {
-                        !|buffer|::extend_bytes_in_place(payload, @header[..]) -> 71,
-                        !|buffer|::extend_bytes_in_place(payload, name) -> 71,
-                        !|buffer|::extend_bytes_in_place(payload, value) -> 71,
-                        _ -> 0
+                row.checkbox -> append_record(payload, id, row, focused, name, ""),
+                index < fields.length && fields[index].id == id -> {
+                    let size: u64 = fields[index].state.length;
+                    match size <= fields[index].bytes.length {
+                        true -> append_record(payload, id, row, focused, name, @fields[index].bytes[..size]),
+                        false -> 70
                     }
-                }
+                },
+                _ -> append_record(payload, id, row, focused, name, @bytes[row.value_start..row.value_end])
             }
         }
     };
     result
+}
+
+machine append_record(
+    payload: @mutable |buffer|::DynamicBuffer<u8>,
+    id: u64,
+    row: |semantics|::Row,
+    focused: bool8,
+    name: @[u8],
+    value: @[u8]
+) -> i32
+    reaches |virtual_memory|::OsPageMemory
+{
+    let status: i32 = match {
+        payload.length > LIMIT || name.length > LIMIT || value.length > LIMIT -> 65,
+        payload.length + name.length + value.length + 13 > LIMIT -> 65,
+        _ -> {
+            mutable header: [u8; 13];
+            word(@mutable header[..4], id);
+            header[4] = match {
+                row.checked -> 3,
+                row.checkbox -> 1,
+                row.readonly && !row.disabled -> 8,
+                _ -> 0
+            };
+            match row.disabled {
+                true -> {
+                    header[4] = header[4] | 4u8;
+                },
+                false -> {}
+            };
+            match focused {
+                true -> {
+                    header[4] = header[4] | 16u8;
+                },
+                false -> {}
+            };
+            word(@mutable header[5..9], name.length);
+            word(@mutable header[9..13], value.length);
+            match {
+                !|buffer|::extend_bytes_in_place(payload, @header[..]) -> 71,
+                !|buffer|::extend_bytes_in_place(payload, name) -> 71,
+                !|buffer|::extend_bytes_in_place(payload, value) -> 71,
+                _ -> 0
+            }
+        }
+    };
+    status
 }
 
 machine collect(
@@ -88,6 +111,7 @@ machine collect(
     bytes: @[u8],
     id: u64,
     focused: u64,
+    fields: @[|text_field|::Field],
     remaining: u64
 ) -> i32
     terminates by remaining
@@ -97,9 +121,9 @@ machine collect(
         id == 0 -> 0,
         id >= rows.length || remaining == 0 -> 70,
         _ -> {
-            let status: i32 = record(payload, id, rows[id], id == focused, bytes);
+            let status: i32 = record(payload, id, rows[id], id == focused, fields, bytes);
             match status == 0 {
-                true -> collect(payload, rows, bytes, rows[id].next, focused, remaining - 1),
+                true -> collect(payload, rows, bytes, rows[id].next, focused, fields, remaining - 1),
                 false -> status
             }
         }
@@ -110,7 +134,8 @@ machine collect(
 public machine snapshot(
     rows: @[|semantics|::Row],
     bytes: @[u8],
-    focused: u64
+    focused: u64,
+    fields: @[|text_field|::Field]
 ) -> i32
     requires rows.length > 0
     reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
@@ -119,7 +144,7 @@ public machine snapshot(
         |buffer|::CreateOutcome::Failed -> 71,
         |buffer|::CreateOutcome::Ok { buffer as owned } -> {
             mutable payload: |buffer|::DynamicBuffer<u8> = move owned;
-            let code: i32 = collect(@mutable payload, rows, bytes, rows[0].next, focused, rows.length - 1);
+            let code: i32 = collect(@mutable payload, rows, bytes, rows[0].next, focused, fields, rows.length - 1);
             let status: i32 = match {
                 code != 0 -> code,
                 |frame|::header(0, payload.length) != 0 -> 74,
