@@ -17,7 +17,9 @@ beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl,
 libbrotli1, libzstd1 and OpenSSL 3. Install the zstd CLI to generate
 checksummed test responses. The hosted tests also require Python h2 4.2 (Debian
 `python3-h2`) for an independent HTTP/2 peer and Python `websockets==16.0`
-for the secure messaging test.
+for the secure messaging test. The HTTP/2 peer verifies both anonymous
+and credentialed exchanges. It inspects the HPACK never-indexed flag on
+CONNECT and the cookie order on a later page.
 Run `python3 tools/verify.py hosted` for the recorded profile. It checks
 that both siblings are clean Git checkouts at the exact revisions before
 building and running the following commands. This check detects revision

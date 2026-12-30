@@ -78,6 +78,9 @@ assert.equal(address(privateSocket.setup), profile.profileSocket);
 const profileGrant = grant(socket, 'https', ['profile-h2']);
 assert(profileGrant.allowProfileSocket && !profileGrant.allowProfileEvents);
 assert.equal(address(profileGrant.setup), socket.profileSocket);
+const privateHttp2 = grant({...socket, credentials: 'same-origin'}, 'https', ['private-h2']);
+assert(privateHttp2.extendedSocket && privateHttp2.allowProfileSocket && !privateHttp2.allowProfileEvents);
+assert.equal(address(privateHttp2.setup), socket.profileSocket);
 const eventGrant = grant(events, 'https', ['profile-events']);
 assert(eventGrant.allowProfileEvents && !eventGrant.allowProfileSocket);
 assert.equal(address(eventGrant.setup), events.profileEventSource);
@@ -124,7 +127,7 @@ for (const invalid of [
   {...quicSocket, ...doq}, {...quicSocket, ...dnssec}, {...quicSocket, ...sites}, {...quicSocket, ...stream},
   {...quicSocket, ...transfer}, {...quicSocket, http3AlternativePort: 4433}, {...quicSocket, http3Source: undefined},
   {...quicSocket, profileSocketTransport: 'h2'}, {...quicSocket, profileSocketTransport: 'quic'},
-  {...http3, ...profile}, {...socket, ...events}, {...socket, ...styles}, {...socket, credentials: 'same-origin'},
+  {...http3, ...profile}, {...socket, ...events}, {...socket, ...styles}, {...socket, credentials: 'include'},
   {...transfer, ...stream}, {...transfer, ...pageCache}, {...transfer, ...proxy}, {...transfer, ...dnssec},
   {...events, ...stream}, {...stream, ...sites}, {...stream, ...styles}, {...stream, ...profile},
 ]) {

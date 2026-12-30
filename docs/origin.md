@@ -1438,9 +1438,10 @@ address. This mode counts against the 1,024-command budget.
 
 ### HTTP/2 profile sockets
 
-Select `profileSocketTransport: 'h2'` together with `profileSocket` and
-`credentials: 'omit'` for RFC 8441 extended CONNECT. On a direct numeric
-HTTPS grant, the worker option is `profile-h2`. Send the same fixed address
+Select `profileSocketTransport: 'h2'` together with `profileSocket` for
+RFC 8441 extended CONNECT on a direct numeric HTTPS grant. The worker
+requires `profile-h2` for the default `omit` credentials or `private-h2`
+for `credentials: 'same-origin'`. Send the same fixed address
 and command word described above. This choice excludes linked styles,
 other sockets, caching, proxies, DNSSEC, transfers, CORS and event streams.
 Without this option the original profile socket uses HTTP/1.1 Upgrade.
@@ -1448,8 +1449,14 @@ Without this option the original profile socket uses HTTP/1.1 Upgrade.
 A successful page navigation must come first. Each socket opens a separate
 TLS 1.3 connection to the same approved IP and port. It verifies the HTTPS
 identity, requires `h2` and waits for SETTINGS_ENABLE_CONNECT_PROTOCOL before
-sending CONNECT. It sends the active Origin and no cookies. Page and CONNECT
-responses cannot install cookies. Missing permission, another ALPN protocol,
+sending CONNECT. It sends the active Origin. By default it ignores cookies.
+Same-origin mode selects Secure and HttpOnly cookies for the socket path
+using the same jar as the page. The cookie uses never-indexed HPACK and
+must fit in 4,096 bytes and the full 5,120-byte encoded opening. A valid
+opening commits response metadata before application messages. Neither
+request cookies nor response headers reach the callback.
+
+Missing permission, another ALPN protocol,
 an unsuccessful response or an invalid certificate ends the session without
 a redirect, an HTTP/1.1 retry or a new destination.
 

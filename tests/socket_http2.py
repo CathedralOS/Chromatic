@@ -27,7 +27,8 @@ def alternate_identity(directory):
 
 
 class Peer:
-    def __init__(self, test, mode, authority):
+    def __init__(self, test, mode, authority, credentials):
+        self.credentials = credentials
         self.test = test
         self.mode = mode
         self.authority = authority
@@ -39,16 +40,25 @@ class Peer:
         headers = dict(event.headers)
         self.test.assertEqual(headers[":authority"], self.authority)
         self.test.assertEqual(headers[":scheme"], "https")
-        for field in ("cookie", "authorization", "proxy-authorization"):
+        for field in ("authorization", "proxy-authorization"):
             self.test.assertNotIn(field, headers)
         method = headers[":method"]
         path = headers[":path"]
+        cookies = [field for field in event.headers if field[0] == "cookie"]
+        if self.credentials == "same-origin" and upgrade:
+            self.test.assertEqual(cookies, [("cookie", "session=page")])
+            self.test.assertFalse(cookies[0].indexable)
+        elif self.credentials == "same-origin" and path == "/check":
+            self.test.assertEqual(headers["cookie"], "page=only; session=chat")
+        else:
+            self.test.assertEqual(cookies, [])
         self.seen.append((method, path))
         if not upgrade:
             self.test.assertEqual(method, "GET")
             connection.send_headers(event.stream_id, [
                 (":status", "200"), ("content-type", "text/html"),
-                ("set-cookie", "ignored=1; Path=/; Secure; HttpOnly"),
+                ("set-cookie", "session=page; Path=/; Secure; HttpOnly"),
+                ("set-cookie", "page=only; Path=/check; Secure"),
             ])
             connection.send_data(event.stream_id, b"<p>Active</p>", end_stream=True)
             return
@@ -63,7 +73,7 @@ class Peer:
             connection.send_headers(event.stream_id, [(":status", "307"), ("location", "/never")], end_stream=True)
         else:
             connection.send_headers(event.stream_id, [
-                (":status", "200"), ("set-cookie", "ignored=2; Path=/; Secure; HttpOnly"),
+                (":status", "200"), ("set-cookie", "session=chat; Path=/; Secure; HttpOnly"),
             ])
 
     def frames(self, websocket, connection, event):
@@ -98,7 +108,7 @@ class Peer:
     def serve(self, channel, upgrade):
         self.test.assertEqual(channel.selected_alpn_protocol(), "h2")
         self.test.assertEqual(channel.version(), "TLSv1.3")
-        connection = H2Connection(config=H2Configuration(client_side=False, header_encoding="utf-8"))
+        connection = H2Connection(config=H2Configuration(client_side=False, header_encoding="utf-8", normalize_inbound_headers=not upgrade))
         enabled = upgrade and self.mode != "disabled"
         connection.local_settings = Settings(client=False, initial_values={
             SettingCodes.ENABLE_CONNECT_PROTOCOL: int(enabled),
@@ -124,7 +134,7 @@ class Peer:
                 channel.sendall(pending)
 
 
-def check(test, mode, peer="127.0.0.1"):
+def check(test, mode, peer="127.0.0.1", credentials="omit"):
     test.context.set_alpn_protocols(["h2"])
     root = Path(__file__).resolve().parents[1]
     alternate = alternate_identity(test.ca.parent) if mode == "untrusted" else None
@@ -134,8 +144,8 @@ def check(test, mode, peer="127.0.0.1"):
         listener.settimeout(7)
         authority = "browser.invalid:" + str(listener.getsockname()[1])
         origin = "https://" + authority
-        lab = Peer(test, mode, authority)
-        command = ["node", "tests/extended_socket.mjs", origin, peer, test.ca, mode]
+        lab = Peer(test, mode, authority, credentials)
+        command = ["node", "tests/extended_socket.mjs", origin, peer, test.ca, mode, "h2", credentials]
         with subprocess.Popen(command, cwd=root, stderr=subprocess.PIPE) as child:
             try:
                 for contact in range(3 if mode == "echo" else 2):
