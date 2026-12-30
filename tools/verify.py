@@ -94,6 +94,8 @@ def checks():
     yield "encoding-reference", "python3 tests/encoding_blink.py"
     yield "hosted", "omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null"
     yield "hosted", "python3 tests/hosted.py -v"
+    yield "quic", "omega build --build-dir build/targets/quic targets/quic/build.omg </dev/null"
+    yield "quic", "python3 tests/quic.py -v"
     yield "reference", "python3 tests/ahem.py --backend chromium"
     yield "reference", "python3 tests/file_urls.py"
     yield "reference", "python3 tests/urls.py --backend node"
@@ -116,7 +118,7 @@ def validate(inventory):
     roots = sorted(path.name for path in ROOT.glob("*.omg"))
     if roots != ["build.omg"]:
         raise ValueError(f"expected only build.omg at project root, found {roots}")
-    for package in ("source", "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/encoding"):
+    for package in ("source", "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/fixture", "targets/quic", "targets/encoding"):
         if not (ROOT / package / "build.omg").is_file():
             raise ValueError(f"missing package entry for {package}")
     units = inventory["units"]
@@ -161,7 +163,7 @@ def digest(path):
 def check_dependencies(suite, upstream):
     # Fixed sibling paths match the optional build plans. Never fetch a dependency or
     # choose a path from metadata. Check before running either build plan.
-    siblings = {"hosted": ("Network", "Cryptography"), "encoding": ("Strings",),
+    siblings = {"quic": ("Network", "Cryptography"), "hosted": ("Network", "Cryptography"), "encoding": ("Strings",),
                 "encoding-reference": ("Strings",)}
     for name in siblings.get(suite, ()):
         path = ROOT.parent / name
@@ -176,7 +178,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
         "encoding", "encoding-reference",
-        "native", "icu", "reference", "all", "hosted", "shaping", "shaping-reference",
+        "native", "icu", "reference", "all", "hosted", "quic", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
     ))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
@@ -196,7 +198,7 @@ def main():
         selected.add("shaping")
     if args.suite == "all":
         selected = {"build", "native", "icu", "reference"}
-    if selected & {"native", "reference", "hosted", "encoding"}:
+    if selected & {"native", "reference", "hosted", "quic", "encoding"}:
         selected.add("build")
     steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
              for group, command in checks() if group in selected]
