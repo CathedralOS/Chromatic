@@ -200,6 +200,36 @@ and [grammar notation](https://tc39.es/ecma262/#sec-grammar-notation)
 guide the native implementation. Keep the original Test262 expectations.
 These parse observations do not change the execution baseline.
 
+### Native Script recognition
+
+Run `python3 tools/verify.py test262-native` with the [index prerequisites](#test262-inventory)
+and pinned Omega. The [native runner](../tests/javascript/native.py)
+uses the [same Script selection and strict-mode prefix](../tests/javascript/compile.py)
+as the browser comparison. It keeps comments, harness markers and
+source spelling intact. It never launches a browser or evaluates a script.
+
+| Pinned input | Total | Agreed | Disagreed | Unsupported | Skipped | Unrun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Parse and early error negatives | 8,965 | 603 | 0 | 8,157 | 0 | 205 |
+| Script acceptance controls | 230 | 13 | 0 | 217 | 0 | 0 |
+
+The 205 unrun negatives require Module grammar. Unsupported means the
+[native parser](javascript.md#script-recognition) reached a production
+it cannot yet decide. An expected rejection counts only when the parser
+reports a syntax error. The comparison checks the outcome class. It
+cannot establish that the parser detected the intended error in a file
+with several errors.
+
+The [probe](../tests/omega/javascript/script_probe.omg) accepts up to
+1,024 sources per batch, each at most 8,192 bytes of UTF-8. It starts
+fresh on every source. Oversized or malformed batches fail verification.
+The final command log records path, mode, expectation, outcome and byte
+offset for every Script input. The inventory pins a digest of those rows.
+Offsets include the strict prefix when present. Psi rechecks both outcome
+and offset on the two shortest inputs per observed expectation and
+outcome pair, breaking ties by path and mode. These eight checks are a
+separate sample. Execution coverage remains zero.
+
 ### Reduced syntax differences
 
 With the [Firefox setup](#independent-firefox-comparison) below and
