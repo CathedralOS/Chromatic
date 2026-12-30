@@ -1,0 +1,249 @@
+use subsystems/dom/tree.omg;
+use subsystems/dom/traversal.omg;
+
+// A temporary row per DOM slot. Slot zero is the list sentinel.
+// Only queries with typed sibling tests allocate these rows.
+public data Row [copy] {
+    next: u64;
+    seen: bool8;
+    first: bool8;
+    last: bool8;
+}
+
+public data Result [copy] {
+    case Ready;
+    case Invalid;
+    case Unsupported;
+}
+
+data Order [copy] {
+    case Before;
+    case Same;
+    case After;
+    case Invalid;
+}
+
+machine compare(
+    a: @[u8],
+    b: @[u8],
+    i: u64
+) -> Order
+    requires i <= a.length, i <= b.length
+    terminates by a.length - i
+    reaches none
+{
+    transition {
+        a.length < b.length -> Order::Before,
+        a.length > b.length -> Order::After,
+        i == a.length || i == b.length -> Order::Same,
+        a[i] < b[i] -> Order::Before,
+        a[i] > b[i] -> Order::After,
+        _ -> compare(a, b, i + 1)
+    }
+}
+
+// All indexed elements are HTML. Group by parent and exact local name.
+// A stable merge keeps tree order even for foster-parented elements.
+machine order(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    left: u64,
+    right: u64
+) -> Order
+    reaches none
+{
+    let result: Order = match {
+        left >= nodes.length || right >= nodes.length -> Order::Invalid,
+        _ -> {
+            let a: |tree|::Node = nodes[left];
+            let b: |tree|::Node = nodes[right];
+            match {
+                a.parent < b.parent -> Order::Before,
+                a.parent > b.parent -> Order::After,
+                a.start >= a.name_end || a.name_end > bytes.length -> Order::Invalid,
+                b.start >= b.name_end || b.name_end > bytes.length -> Order::Invalid,
+                _ -> compare(@bytes[a.start..a.name_end], @bytes[b.start..b.name_end], 0)
+            }
+        }
+    };
+    result
+}
+
+// Merge two nonempty runs, keeping the older run on the left.
+// Only the temporary links change. Zero signals an invalid run.
+machine merge(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [Row],
+    left: u64,
+    right: u64,
+    tail: u64,
+    remaining: u64
+) -> u64
+    terminates by remaining
+    reaches none
+{
+    let result: u64 = match {
+        tail >= rows.length || left >= rows.length || right >= rows.length || rows.length == 0 -> 0,
+        left == 0 || right == 0 -> {
+            rows[tail].next = match left == 0 {
+                true -> right,
+                false -> left
+            };
+            rows[0].next
+        },
+        remaining == 0 -> 0,
+        _ ->
+            match order(nodes, bytes, left, right) {
+                Order::Invalid -> 0,
+                Order::After -> {
+                    let next: u64 = rows[right].next;
+                    rows[tail].next = right;
+                    merge(nodes, bytes, rows, left, next, right, remaining - 1)
+                },
+                _ -> {
+                    let next: u64 = rows[left].next;
+                    rows[tail].next = left;
+                    merge(nodes, bytes, rows, next, right, left, remaining - 1)
+                }
+            }
+    };
+    result
+}
+
+// One pending run of 2^level elements at each occupied level.
+machine insert(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [Row],
+    runs: @mutable [u64],
+    level: u64,
+    head: u64
+) -> bool8
+    requires level <= runs.length
+    terminates by runs.length - level
+    reaches none
+{
+    let ok: bool8 = match {
+        head == 0 || level == runs.length -> false,
+        runs[level] == 0 -> {
+            runs[level] = head;
+            true
+        },
+        _ -> {
+            let joined: u64 = merge(nodes, bytes, rows, runs[level], head, 0, rows.length);
+            runs[level] = 0;
+            insert(nodes, bytes, rows, runs, level + 1, joined)
+        }
+    };
+    ok
+}
+
+machine mark(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [Row],
+    id: u64,
+    first: bool8,
+    remaining: u64
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let result: Result = match {
+        id == 0 -> Result::Ready,
+        remaining == 0 || id >= rows.length -> Result::Invalid,
+        _ -> {
+            let next: u64 = rows[id].next;
+            let relation: Order = match next == 0 {
+                true -> Order::Before,
+                false -> order(nodes, bytes, id, next)
+            };
+            match relation in Order::Same || relation in Order::Before {
+                false -> Result::Invalid,
+                true -> {
+                    let last: bool8 = relation in Order::Before;
+                    rows[id].first = first;
+                    rows[id].last = last;
+                    mark(nodes, bytes, rows, next, last, remaining - 1)
+                }
+            }
+        }
+    };
+    result
+}
+
+machine finish(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [Row],
+    runs: @[u64],
+    level: u64,
+    head: u64
+) -> Result
+    requires level <= runs.length
+    terminates by runs.length - level
+    reaches none
+{
+    let result: Result = match {
+        level == runs.length -> mark(nodes, bytes, rows, head, true, rows.length),
+        runs[level] == 0 -> finish(nodes, bytes, rows, runs, level + 1, head),
+        head == 0 -> finish(nodes, bytes, rows, runs, level + 1, runs[level]),
+        _ -> {
+            let joined: u64 = merge(nodes, bytes, rows, runs[level], head, 0, rows.length);
+            match joined == 0 {
+                true -> Result::Invalid,
+                false -> finish(nodes, bytes, rows, runs, level + 1, joined)
+            }
+        }
+    };
+    result
+}
+
+machine gather(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [Row],
+    runs: @mutable [u64],
+    pos: |traversal|::Position,
+    remaining: u64
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let id: u64 = pos.index;
+    let result: Result = match {
+        pos.failed -> Result::Invalid,
+        id == 0 -> finish(nodes, bytes, rows, runs, 0, 0),
+        remaining == 0 || id >= nodes.length || id >= rows.length || rows[id].seen -> Result::Invalid,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            rows[id].seen = true;
+            let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
+            match {
+                !(node.kind in |tree|::Kind::Element) -> gather(nodes, bytes, rows, runs, next, remaining - 1),
+                !(node.space in |tree|::Space::Html) -> Result::Unsupported,
+                node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Result::Invalid,
+                !insert(nodes, bytes, rows, runs, 0, id) -> Result::Invalid,
+                _ -> gather(nodes, bytes, rows, runs, next, remaining - 1)
+            }
+        }
+    };
+    result
+}
+
+// The query owns a fresh zeroed row for every DOM slot.
+public machine build(
+    store: @|tree|::Store,
+    rows: @mutable [Row]
+) -> Result
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    mutable runs: [u64; 64];
+    let result: Result = match {
+        nodes.length == 0 || nodes.length != rows.length -> Result::Invalid,
+        _ -> gather(nodes, |tree|::bytes(store), rows, @mutable runs[..], |traversal|::document(nodes), nodes.length - 1)
+    };
+    result
+}

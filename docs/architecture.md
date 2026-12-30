@@ -70,7 +70,9 @@ by stylesheets and [document queries](../source/subsystems/css/query.omg).
 Keep the token scanner and relationship walks in
 [CSS matching](../source/subsystems/css/matching/). They read DOM nodes
 without acquiring storage or process services. Queries own the temporary
-compound spans. Stylesheet rules retain their own selector offsets.
+compound spans and allocate a fresh, zeroed row per DOM slot only for
+queries that test sibling types. Stylesheet rules retain their own
+selector offsets.
 
 Shared web primitives belong in [Infra](../source/subsystems/infra/ascii.omg).
 For example, the HTML tokenizer receives normalized newlines, while a
