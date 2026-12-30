@@ -221,7 +221,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/a93b333644853df5e6d8e6e3b1ca8ebdee845895/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/d66cf9702d851507712eb61a470f0c628ca99427/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -254,10 +254,10 @@ and a passive origin socket for any TCP connection or QUIC datagram.
 ### Validated cache
 
 Combine `pageCache: true` and the `dnssec` settings above to retain up
-to four pages for one anonymous endpoint over TCP or HTTP/3. Omit
-credentials, linked stylesheets, multiple origins and service grants.
-Both workers accept `signed-cache` after the resolver and any QUIC
-source arguments. They use the same CHC1 framing as `page-cache`.
+to four responses for one anonymous endpoint over TCP or HTTP/3.
+Omit credentials, multiple origins and service grants. Both workers
+accept `signed-cache` after the resolver and any QUIC source arguments.
+They use the same CHC1 framing as `page-cache`.
 
 A fresh hit still costs a signed lookup. Every visit checks the URL and
 numeric peer against a new secure answer before reading any stored bytes
@@ -268,9 +268,24 @@ can authorize only an unconditional GET. Refusal, cancellation or timeout
 clears the cache. The cancellation tests relay the first signed lookup,
 then withhold the second answer. Aborting the session prevents both the
 fresh hit and the next queued URL from being delivered. A previously
-rendered page keeps its snapshot on failed
-navigation. For a change in trust material or grants, close the session
-and start a new one.
+rendered page keeps its snapshot on failed navigation. For a change
+in trust material or grants, close the session and start a new one.
+
+Add `stylesheets: true` to [cache linked sheets](#cache-linked-stylesheets).
+Both native workers use `signed-styles` with CHC2. The page and its
+sheets share the same four entries. Each sheet must match the final
+page origin. The worker checks the entire list before making one new
+signed lookup for the group, even if every sheet is fresh. An expired
+page cannot authorize a group.
+
+Each group is ordered. Its deadline cannot pass the page or the new
+answer expiry. A network or HTTP failure partway through clears all four
+entries, including the page, validators and successful earlier sheets.
+The next page needs a new signed answer and an unconditional load.
+Expiry between calls also discards old entries on the next attempt.
+The loader always checks MIME, text and integrity before applying the
+group. A local content refusal can leave HTTP representations in the
+cache. They must pass those checks again on any later read.
 
 ### Read a second signed origin
 
@@ -816,7 +831,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/a93b333644853df5e6d8e6e3b1ca8ebdee845895/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/d66cf9702d851507712eb61a470f0c628ca99427/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

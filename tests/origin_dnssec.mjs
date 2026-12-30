@@ -25,8 +25,38 @@ if (mode === 'invalid') {
       await assert.rejects(browser.openURL(origin + '/start'), /refused/);
     });
   }
+} else if (mode === 'cache-styles' || mode === 'cache-styles-expired') {
+  const path = origin + '/styles/page';
+  await withOrigin({...grant, pageCache: true, stylesheets: true}, async browser => {
+    const page = await browser.openURL(path);
+    const first = await page.navigation();
+    assert.equal(first.cacheStatus, 'network');
+    assert.equal(first.stylesheets, 2);
+    const pixels = await page.screenshot();
+    if (mode === 'cache-styles-expired') {
+      await new Promise(resolve => setTimeout(resolve, 2200));
+    } else {
+      const fresh = await page.navigateURL(path);
+      assert.equal(fresh.cacheStatus, 'fresh');
+      assert.equal(fresh.stylesheets, 2);
+      assert.deepEqual(await page.screenshot(), pixels);
+      const validated = await page.reload();
+      assert.equal(validated.cacheStatus, 'revalidated');
+      assert.equal(validated.stylesheets, 2);
+      for (const name of ['ungranted', 'partial']) {
+        await assert.rejects(page.navigateURL(origin + '/styles/' + name), /refused/);
+        assert.deepEqual(await page.navigation(), validated);
+        assert.deepEqual(await page.screenshot(), pixels);
+      }
+    }
+    const restored = await page.navigateURL(path);
+    assert.equal(restored.cacheStatus, 'network');
+    assert.equal(restored.stylesheets, 2);
+    assert.deepEqual(await page.screenshot(), pixels);
+    await page.close();
+  });
 } else if (mode === 'cache' || mode === 'cache-expired' || mode === 'cache-denied') {
-  for (const options of [{credentials: 'same-origin'}, {stylesheets: true}]) {
+  for (const options of [{credentials: 'same-origin'}, {credentials: 'same-origin', stylesheets: true}]) {
     await assert.rejects(withOrigin({...grant, pageCache: true, ...options}, assert.fail), /Invalid page cache grant/);
   }
   await withOrigin({...grant, pageCache: true}, async browser => {

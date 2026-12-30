@@ -791,8 +791,9 @@ await withOrigin({backend: 'native', origin, peer, caFile, pageCache: true}, asy
 ```
 
 For a single anonymous page origin, add a [DNSSEC grant](../../docs/origin.md#validated-cache)
-to validate even fresh cache hits on TCP or HTTP/3. A signed cache
-cannot share the worker with stylesheet discovery or a CORS grant.
+to validate even fresh cache hits on TCP or HTTP/3. Add
+`stylesheets: true` for an ordered group with its own signed lookup
+within the page grant lifetime. Keep CORS in a separate session.
 
 ### Follow links across approved origins
 

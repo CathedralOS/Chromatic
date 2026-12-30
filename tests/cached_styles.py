@@ -11,6 +11,9 @@ DOCUMENT = (b'<!doctype html><link rel="stylesheet" href="first.css">' +
             b'<link rel="stylesheet" integrity="sha256-' + DIGEST + b'" href="last.css"><body><div></div>')
 FILES = {
     "/styles/page": DOCUMENT,
+    "/styles/partial": DOCUMENT.replace(b"first.css", b"early.css").replace(b"last.css", b"missing.css").replace(
+        b"<body>", b'<link rel=stylesheet href="tail.css"><body>'),
+    "/styles/early.css": FIRST,
     "/styles/first.css": FIRST,
     "/styles/last.css": LAST,
     "/styles/tampered": DOCUMENT.replace(DIGEST, b64encode(sha256(FIRST).digest())),

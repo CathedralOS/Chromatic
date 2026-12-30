@@ -7,6 +7,7 @@ import time
 import unittest
 import zlib
 
+import cached_styles
 from origin_dnssec import SignedZone
 from quic import DOC, FIRST, INLINE, LAST, LINKS, ROOT, render, stop
 
@@ -32,6 +33,7 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
         self.peer = peer
         public = self.directory / "public"
         (public / "docs").mkdir(parents=True)
+        cached_styles.install(public)
         (public / "reject").mkdir()
         (public / "docs/page.html").write_bytes(gzip.compress(LINKS))
         (public / "first.css").write_bytes(zlib.compress(FIRST))
@@ -74,6 +76,15 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
     def test_ipv6(self):
         self.check_page("::1", "AAAA")
 
+    def test_cached_styles(self):
+        self.serve()
+        expected = self.check_cached_styles()
+        # nginx logs missing request headers as '-' and escapes quotes by default.
+        observed = (self.directory / "styles.log").read_text().replace(r"\x22", '"')
+        self.assertEqual(observed.splitlines(), [
+            f"{path} {status} [{tag or '-'}] [-] [-]" for path, status, tag in expected
+        ])
+
     def test_cancel_cached_lookup(self):
         self.serve()
         self.cancel_cached_lookup()
@@ -110,9 +121,10 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
                 str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor, self.peer]
         cached = args
         for credentials, extra in [("same-origin", []), ("omit", ["styles"])]:
-            refused = subprocess.run([*cached[:4], credentials, *cached[5:], "signed-cache", *extra],
-                                     input=bytes(4), timeout=4, capture_output=True)
-            self.assertEqual((refused.returncode, refused.stdout), (64, b""))
+            for policy in ("signed-cache", "signed-styles"):
+                refused = subprocess.run([*cached[:4], credentials, *cached[5:], policy, *extra],
+                                         input=bytes(4), timeout=4, capture_output=True)
+                self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         for mode in ["transfer", "cors-put", "cors-stream", "cors-follow", "signed-cors", "sites", "site-styles", "page-cache", "site-cache", "cached-styles"]:
             refused = subprocess.run([*args, mode], input=bytes(4), timeout=4, capture_output=True)
             self.assertEqual((refused.returncode, refused.stdout), (64, b""))

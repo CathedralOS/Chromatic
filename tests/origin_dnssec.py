@@ -11,6 +11,7 @@ import time
 import unittest
 
 import origin
+import cached_styles
 from signed_dashboard import SignedDashboard
 
 
@@ -111,6 +112,22 @@ class SignedZone(SignedDashboard):
         result = subprocess.run(self.arguments(*args, **options), cwd=origin.ROOT, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, (result.stderr[-900:], self.log.read_text()[-900:]))
         return result.stdout
+
+    def check_cached_styles(self):
+        self.launch("cache-styles")
+        self.launch("cache-styles-expired", name="short")
+        questions = self.log.read_text()
+        # Recheck both the HTML and the complete CSS group even when
+        # fresh. The rejected origin fails before any child lookup.
+        self.assertEqual(questions.count(" app.signed.example.net. A IN"), 11, questions)
+        self.assertEqual(questions.count(" short.signed.example.net. A IN"), 4, questions)
+        self.assertNotIn("other.invalid", questions)
+        cold = cached_styles.EXPECTED[:3]
+        return cached_styles.EXPECTED[:6] + [
+            ("/styles/ungranted", 200, None),
+            ("/styles/partial", 200, None), ("/styles/early.css", 200, None),
+            ("/styles/missing.css", 404, None),
+        ] + cold * 3
 
     def check_cached_pages(self):
         self.launch("cache")
@@ -286,6 +303,11 @@ class Validated(SignedZone, unittest.TestCase):
         self.assertNotIn("wrong.invalid", questions)
         self.assertNotIn(" AAAA IN", questions)
 
+    def test_cached_styles(self):
+        self.serve_https(handler=cached_styles.Peer)
+        expected = self.check_cached_styles()
+        self.assertEqual(self.requests, [(*entry, ["gzip, deflate, br"], None, None) for entry in expected])
+
     def test_cancel_cached_lookup(self):
         from page_cache import CachePeer
         self.serve_https(handler=CachePeer)
@@ -326,9 +348,10 @@ class Validated(SignedZone, unittest.TestCase):
                  str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor]
         cached = [worker, *grant]
         for credentials, extra in [("same-origin", []), ("omit", ["styles"])]:
-            refused = subprocess.run([*cached[:4], credentials, *cached[5:], "signed-cache", *extra],
-                                     input=bytes(4), timeout=4, capture_output=True)
-            self.assertEqual((refused.returncode, refused.stdout), (64, b""))
+            for policy in ("signed-cache", "signed-styles"):
+                refused = subprocess.run([*cached[:4], credentials, *cached[5:], policy, *extra],
+                                         input=bytes(4), timeout=4, capture_output=True)
+                self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         for mode in ("cors-put", "cors-stream", "cors-follow", "signed-cors", "sites", "site-styles", "page-cache", "cached-styles"):
             result = subprocess.run([worker, *grant, mode], input=bytes(4), timeout=4, capture_output=True)
             self.assertEqual((result.returncode, result.stdout), (64, b""))
