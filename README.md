@@ -417,6 +417,13 @@ outside the comparison scope.
 
 ## Controlled text layout and paint
 
+The CSS fixture shorthand recognizes `font:20px/20px Ahem` and
+`font:20px/20px DejaVuSans` as separate faces. The second name is a
+single controlled family identifier. Neither enables automatic font loading.
+The style computation follows importance, specificity and declaration
+order. A child specifying its own face overrides an inherited one.
+Ordinary and Ahem rendering reject visible blocks selecting DejaVuSans.
+
 For static font tests, select `boxes-ahem` or `png-ahem` and specify
 `font:20px/20px Ahem` in the document. The computed face inherits. These
 modes use metrics and rectangles verified against WPT Ahem 1.50. They
