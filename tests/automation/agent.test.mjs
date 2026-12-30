@@ -11,12 +11,13 @@ import './agent/collections.mjs';
 import {test} from 'node:test';
 import {checkControlNames} from './agent/names.mjs';
 import {checkTabIndex, checkTraversal} from './agent/traversal.mjs';
-import {checkRanges, checkSelection} from './agent/selection.mjs';
+import {checkExtension, checkRanges, checkSelection} from './agent/selection.mjs';
 import {checkFill} from './agent/fill.mjs';
 
 test('fill replaces and clears Chromium fields', () => checkFill({backend: 'chromium'}));
 test('chromium fallback names survive fill and activation', () => checkControlNames('chromium'));
 
+test('Shift keys extend Chromium selections', () => checkExtension({backend: 'chromium'}));
 test('selectText preserves and replaces Chromium fields', () => checkSelection({backend: 'chromium'}));
 test('selectText validates and replaces Chromium ranges', () => checkRanges({backend: 'chromium'}));
 

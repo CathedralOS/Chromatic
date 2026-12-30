@@ -147,3 +147,73 @@ export async function checkRanges(options) {
     await page.close();
   });
 }
+
+export async function checkExtension(options) {
+  await withBrowser(options, async browser => {
+    const html = '<!doctype html><input aria-label="Task" value="abcdef">' +
+      '<input type="checkbox" aria-label="Done"><input readonly aria-label="Locked">';
+    const page = await browser.open(html);
+    const snapshot = await page.snapshot();
+    const {handle} = find(snapshot, 'textbox', 'Task');
+    const box = find(snapshot, 'checkbox', 'Done').handle;
+    const locked = find(snapshot, 'textbox', 'Locked').handle;
+    const select = (start, end = start) => page.selectText(handle, {start, end});
+    const press = key => page.press(handle, key);
+    const range = async (start, end = start) =>
+      assert.deepEqual(await page.selection(handle), {start, end});
+    const value = async () => find(await page.snapshot(), 'textbox', 'Task').value;
+    await assert.rejects(page.press(box, 'Shift+End'), /text field/);
+    await assert.rejects(page.press(locked, 'Shift+Home'), /Read-only/);
+    await assert.rejects(press('Shift+Delete'), /Unsupported key/);
+    assert.deepEqual(await page.snapshot(), snapshot);
+
+    // Keep the anchor at 3 when crossing it in either direction.
+    await select(3);
+    for (const [key, start, end] of [
+      ['Shift+ArrowLeft', 2, 3], ['Shift+ArrowRight', 3, 3],
+      ['Shift+ArrowRight', 3, 4], ['Shift+Home', 0, 3], ['Shift+ArrowLeft', 0, 3],
+      ['Shift+End', 3, 6], ['Shift+ArrowRight', 3, 6], ['Shift+ArrowLeft', 3, 5],
+    ]) {
+      await press(key);
+      await range(start, end);
+    }
+    await select(1, 4);
+    await press('Shift+ArrowLeft');
+    await range(1, 3);
+    for (const [key, result, caret] of [
+      ['ArrowLeft', 'abcdef', 2], ['ArrowRight', 'abcdef', 4],
+      ['Home', 'abcdef', 0], ['End', 'abcdef', 6],
+      ['Backspace', 'abef', 2], ['Delete', 'abef', 2], ['Space', 'ab ef', 3],
+    ]) {
+      await page.fill(handle, 'abcdef');
+      await select(4);
+      await Promise.all([press('Shift+ArrowLeft'), press('Shift+ArrowLeft')]);
+      await range(2, 4);
+      await press(key);
+      assert.equal(await value(), result, key);
+      await range(caret);
+    }
+
+    await page.fill(handle, 'a😀e\u0301');
+    await press('Shift+Home');
+    await range(0, 5);
+    if (options.inputProfile === 'unicode' || options.backend === 'chromium') {
+      await press('Shift+ArrowRight');
+      await range(1, 5);
+      await press('Shift+ArrowRight');
+      await range(3, 5);
+      await page.insertText(handle, 'X');
+      assert.equal(await value(), 'a😀X');
+    } else {
+      await page.focus(box);
+      await assert.rejects(press('Shift+ArrowRight'), /Unsupported/);
+      assert.equal(find(await page.snapshot(), 'checkbox', 'Done').focused, true);
+      await range(0, 5);
+      await page.insertText(handle, 'X');
+      assert.equal(await value(), 'X');
+    }
+    await page.replaceContent(html);
+    await assert.rejects(press('Shift+Home'), /stale/);
+    await page.close();
+  });
+}

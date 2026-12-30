@@ -1,3 +1,4 @@
+from itertools import product
 from struct import pack
 from subprocess import PIPE, run
 import unittest
@@ -168,3 +169,24 @@ class EditingTests(unittest.TestCase):
                 with self.subTest(command=command, suffix=suffix):
                     result = run(COMMAND, input=opening(b"<input>") + command + suffix, stdout=PIPE, timeout=5)
                     self.assertEqual((result.returncode, result.stdout), (65, READY))
+
+    def test_keyboard_extension_keeps_anchor(self):
+        # Enumerate every three-key path at each caret in a short field.
+        # Query after each step so reads cannot silently reverse direction.
+        value = b'abcd'
+        size = len(value)
+        target = pack('>I', 4)
+        request = bytearray(opening(b'<input value=abcd>') + b'S')
+        expected = bytearray(READY + pack('>BIIBII', 0, 13 + size, 4, 0, 0, size) + value)
+        for anchor in range(size + 1):
+            for keys in product((b'1', b'2', b'3', b'4'), repeat=3):
+                cursor = anchor
+                request.extend(b'u' + target + pack('>II', anchor, anchor))
+                expected.extend(READY)
+                for key in keys:
+                    cursor = {b'1': max(0, cursor - 1), b'2': min(size, cursor + 1),
+                              b'3': 0, b'4': size}[key]
+                    request.extend(key + target + b'r' + target)
+                    expected.extend(READY + pack('>BIII', 0, 8, *sorted((anchor, cursor))))
+        result = run(COMMAND, input=bytes(request) + b'Q', stdout=PIPE, timeout=10, check=True)
+        self.assertEqual(result.stdout, bytes(expected))
