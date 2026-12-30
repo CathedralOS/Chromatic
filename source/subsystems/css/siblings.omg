@@ -1,0 +1,108 @@
+use subsystems/css/complex.omg;
+use subsystems/css/selectors.omg;
+use subsystems/dom/tree.omg;
+use subsystems/dom/traversal.omg;
+
+// Each run of adjacent siblings must match as a unit.
+public data Run [copy] {
+    case Hit(left: u64, remaining: u64);
+    case Miss;
+    case Invalid;
+}
+
+machine adjacent(
+    store: @|tree|::Store,
+    input: @[u8],
+    parts: @[|complex|::Part],
+    id: u64
+) -> Run
+    terminates by parts.length
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let result: Run = match {
+        id == 0 -> Run::Miss,
+        parts.length == 0 || id >= nodes.length -> Run::Invalid,
+        _ -> {
+            let last: u64 = parts.length - 1;
+            let part: |complex|::Part = parts[last];
+            let node: |tree|::Node = nodes[id];
+            match {
+                part.start >= part.stop || part.stop > input.length -> Run::Invalid,
+                !(node.kind in |tree|::Kind::Element) || !(node.space in |tree|::Space::Html) -> Run::Invalid,
+                node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Run::Invalid,
+                _ -> {
+                    let rank: u64 = |selectors|::match_in_mode(
+                        store.mode,
+                        @input[part.start..part.stop],
+                        @bytes[node.start..node.name_end],
+                        @bytes[node.name_end + 1..node.stop]
+                    );
+                    match {
+                        rank == 0 -> Run::Invalid,
+                        rank == 1 -> Run::Miss,
+                        part.link in |complex|::Link::Adjacent -> {
+                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, id);
+                            match prev.failed {
+                                true -> Run::Invalid,
+                                false -> adjacent(store, input, @parts[..last], prev.index)
+                            }
+                        },
+                        _ -> Run::Hit { left: id, remaining: last }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// A subsequent-sibling combinator can skip earlier elements. Try the
+// nearest matching run first. It leaves the most preceding siblings
+// available, and the parent is the same for every choice.
+public machine row(
+    store: @|tree|::Store,
+    input: @[u8],
+    parts: @[|complex|::Part],
+    id: u64,
+    anchored: bool8,
+    visits: u64
+) -> Run
+    terminates by visits
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let result: Run = match {
+        id == 0 -> Run::Miss,
+        visits == 0 || id >= nodes.length || parts.length == 0 -> Run::Invalid,
+        _ ->
+            match adjacent(store, input, parts, id) {
+                Run::Invalid -> Run::Invalid,
+                Run::Miss ->
+                    match anchored {
+                        true -> Run::Miss,
+                        false -> {
+                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, id);
+                            match prev.failed {
+                                true -> Run::Invalid,
+                                false -> row(store, input, parts, prev.index, false, visits - 1)
+                            }
+                        }
+                    },
+                Run::Hit { left, remaining } ->
+                    match {
+                        remaining >= parts.length -> Run::Invalid,
+                        !(parts[remaining].link in |complex|::Link::Subsequent) -> Run::Hit { left: left, remaining: remaining },
+                        _ -> {
+                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, left);
+                            match prev.failed {
+                                true -> Run::Invalid,
+                                false -> row(store, input, @parts[..remaining], prev.index, false, visits - 1)
+                            }
+                        }
+                    }
+            }
+    };
+    result
+}

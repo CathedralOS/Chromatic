@@ -63,11 +63,23 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<div><span>', 'div span'), [4])
         self.assertEqual(query('<p>', '* ' * 512), [])
         for selector in ('main >', 'main/**/div', 'main > > div', 'main > , div',
-                         'main div, > p', 'main div /*', 'main [ id /**/', 'main, div + i'):
+                         'main div, > p', 'main div /*', 'main [ id /**/', 'main, div ++ i', 'main ~ + div', 'i ~', 'i + /*'):
             with self.subTest(selector=selector):
                 result = run([ROOT / 'build/chromatic', 'query', selector], input=source.encode(),
                              cwd=ROOT, stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, b''))
+
+    def test_query_siblings(self):
+        source = ('<main><b></b>gap<!--c--><?pi x?><i></i><i></i><em></em>'
+                  '<template><i></i></template><em></em></main><em></em>')
+        self.assertEqual(query(source, 'b + i'), [5])
+        self.assertEqual(query(source, 'main > b + i ~ em'), [7, 9])
+        self.assertEqual(query(source, 'b + i + em'), [])
+        self.assertEqual(query(source, 'i + em, i ~ em'), [7, 9])
+        self.assertEqual(query(source, 'i+template+em'), [])
+        self.assertEqual(query(source, 'em/**/ + template + em'), [9])
+        self.assertEqual(query(source, 'main + em'), [10])
+        self.assertEqual(query('<div><span>', 'div + span'), [])
 
     def test_attribute_presence(self):
         source = '<a HREF data-a class=x>1</a><a href="">2</a><a>3</a>'
@@ -80,7 +92,7 @@ class SelectorQueries(unittest.TestCase):
         for args, html, code in [
             ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
             ([""], b"", 65), (["*, [hidden=yes]"], b"<p>", 65),
-            (["div + span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
+            (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
         ]:
             with self.subTest(args=args):
