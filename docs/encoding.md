@@ -1,10 +1,16 @@
-# Decoding labelled HTML fixtures
+# Decoding HTML fixtures
 
 The optional [encoding target](../targets/encoding/build.omg) reads up to
 65,536 bytes of trusted input through EOF. It outputs decoded UTF-8 or sends
-those same bytes to the offline PNG renderer. The label is an explicit
-caller choice. The target performs no network requests, content sniffing,
-meta prescan or document restart. The default browser still accepts UTF-8.
+those same bytes to the offline PNG renderer. It performs no network
+requests or document restarts. The default browser still accepts UTF-8.
+
+| Command | Meaning of the required label | Result |
+| --- | --- | --- |
+| `decode-raw` | Codec | UTF-8 without signature handling |
+| `decode`, `png` | Known transport charset | UTF-8 or PNG, with a leading signature taking precedence |
+| `sniff` | Fallback | Effective encoding name after signature detection and HTML prescan |
+| `html`, `html-png` | Fallback | UTF-8 or PNG using the same choice as `sniff` |
 
 Use a clean sibling checkout of [Strings](https://github.com/CathedralOS/Strings)
 at the [inventory revision](inventory.json). From the Chromatic root run
@@ -14,6 +20,7 @@ python3 tools/verify.py encoding
 printf '\200\201' | build/targets/encoding/encoded_document decode windows-1252
 printf '<!doctype html><body style="background-color:blue">' |
   build/targets/encoding/encoded_document png utf-8 >build/encoded.png
+printf '<meta charset=gbk>' | build/targets/encoding/encoded_document sniff utf-8
 ```
 
 The native profile for this target checks the sibling revision and working
@@ -26,7 +33,7 @@ printf '\200\201' | omega run targets/encoding/build.omg -- decode windows-1252
 ```
 
 The two input bytes decode to U+20AC and U+0081. The
-[document adapter](../targets/encoding/document.omg) uses the pinned
+[selection policy](../targets/encoding/selection.omg) uses the pinned
 Strings registry for [web encoding labels](https://encoding.spec.whatwg.org/#concept-encoding-get).
 It accepts 194 labels for 34 encodings. It ignores ASCII case and leading
 and trailing Infra ASCII whitespace. Vertical tab and nonbreaking space
@@ -56,7 +63,7 @@ decoding resumes at the digit, so `81 30 41` produces U+FFFD followed by
 `0A`.
 
 An unknown or unsupported explicit label fails before decoding, even for
-input with a byte order mark. The [adapter](../targets/encoding/document.omg)
+input with a byte order mark. For document commands the adapter
 consumes one leading UTF-8 or UTF-16 byte order mark, overriding a valid
 fallback. The [Encoding Standard](https://encoding.spec.whatwg.org/#decode)
 defines no UTF-32 signature. The bytes FF FE 00 00 decode to one U+0000.
@@ -72,6 +79,9 @@ produces U+FFFD. With a matching Unicode label the raw path preserves a
 leading U+FEFF.
 
 Bad arguments or excess input exit with 64. I/O errors exit with 74.
+When the scanner selects a recognized but unavailable decoder, `sniff`
+reports the name and both HTML decode commands exit with 65 before
+writing anything. They never silently decode with the fallback.
 Rendering inherits the offline browser's fixture limits and rejection codes.
 Successful decoding alone does not guarantee a renderable document.
 
@@ -97,8 +107,12 @@ takes precedence over content, even if empty or invalid. The content path
 requires `http-equiv=content-type` and uses the HTML
 [charset extraction algorithm](https://html.spec.whatwg.org/multipage/urls-and-fetching.html#algorithm-for-extracting-a-character-encoding-from-a-meta-element).
 This scan follows the [byte algorithm](https://html.spec.whatwg.org/multipage/parsing.html#prescan-a-byte-stream-to-determine-its-encoding)
-before tokenization. Decoder selection, transport precedence and parser
-restarts belong to the caller.
+before tokenization. The optional target retries unrecognized declarations,
+maps UTF-16 declarations to UTF-8, and maps a meta declaration of
+`x-user-defined` to windows-1252. The XML fallback preserves that last
+encoding. A UTF-16 XML byte signature selects its actual byte order.
+A transport label bypasses the scan. A byte order mark overrides either
+path.
 
 Run the [standalone tests](../tests/omega/html/prescan.omg) from the root.
 
@@ -110,6 +124,14 @@ omega run --profile prescan tests/omega/build.omg </dev/null
 
 ## Evidence
 
+* The two pinned html5lib encoding files contain 81 cases. With a
+  windows-1252 fallback, selection agrees with 74 final encoding names.
+  Cases 48–54 of `encoding/tests1.dat` expect ISO-8859-2. Their declarations
+  begin at offsets 2,020 through 8,317, beyond the prescan window. The
+  target retains windows-1252. Tests require this exact set of seven
+  differences. Full parsing and a possible encoding restart remain open.
+* All 228 web labels are checked as meta declarations, including the
+  unsupported codecs and the HTML-specific remappings.
 * [Native tests](../tests/encoding.py) check all 256 bytes for each of 29
   single-byte decoders. The runner reads JSON data from 27 checksum-verified
   WPT indexes without executing JavaScript. ISO-8859-8-I shares the
@@ -131,4 +153,4 @@ omega run --profile prescan tests/omega/build.omg </dev/null
   encoding by signature, then uses Chromium's `TextDecoder` to consume the
   signature for 308 document comparisons. The 632 raw cases use the
   requested label with `ignoreBOM` enabled. This comparison covers scalar
-  output. HTML encoding discovery remains open.
+  output. The Chromium fixtures do not test HTML encoding selection.

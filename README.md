@@ -75,7 +75,7 @@ previous results and explains how to reproduce screenshot measurements.
 | [URLs](docs/url.md) | Construction, resolution, origins and internationalized domain names |
 | [Style and rendering](docs/rendering.md) | CSS, block geometry, controlled text, screenshots and PNG encoding |
 | [Text](docs/latin.md) | Pinned fonts, shaping and Latin rendering limits |
-| [Document encoding](docs/encoding.md) | Optional Strings decoders for explicitly labelled HTML |
+| [Document encoding](docs/encoding.md) | HTML byte prescan and optional Strings decoders |
 | [Trusted HTTPS fixtures](docs/hosted.md) | Opt-in Network and Cryptography dependencies, navigation policy and stylesheet integrity |
 | [Chromium reference](tools/reference/README.md) | Differential tests on isolated static fixtures |
 
