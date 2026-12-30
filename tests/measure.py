@@ -51,7 +51,7 @@ def trial(backend, source, expected, revision):
         if backend == "native":
             pixels = native_rgb(png, 800, 600)
         else:
-            from paint_blink import decode
+            from rendering.reference import decode
             pixels = decode(png).tobytes()
         if pixels != expected:
             raise ValueError(f"{backend} frame {i} differs from expected stripes")

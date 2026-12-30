@@ -1,14 +1,12 @@
 """Compare each native viewport pixel with the pinned Chromium screenshot."""
-from base64 import b64decode
-from io import BytesIO
-import json
 from subprocess import PIPE, run
 import unittest
 
-from PIL import Image, ImageChops, __version__ as pillow_version
+from PIL import ImageChops, __version__ as pillow_version
 
-from boxes import DOCTYPE
-from corpus import ROOT, UPSTREAM
+from . import DOCTYPE
+from .reference import capture, decode
+from ..corpus import ROOT, UPSTREAM
 
 CASES = {
     "blank": "",
@@ -67,31 +65,12 @@ for source, backdrop in (("6293cb", "ffffff"), ("6293cb", "204680"),
     )
 
 
-def reference(inputs):
-    result = run(["node", "tools/reference/pixels.mjs"], cwd=ROOT,
-                 input=json.dumps(inputs).encode(), stdout=PIPE, timeout=75, check=True)
-    output = json.loads(result.stdout)
-    pin = UPSTREAM["chromium"]
-    if (output["backend"] != "chromium" or output["revision"] != "@" + pin["commit"]
-            or output["version"].split("/")[1] != pin["version"]):
-        raise ValueError("Chromium reference revision drift")
-    return [b64decode(png, validate=True) for png in output["pixels"]]
-
-
-def decode(png):
-    with Image.open(BytesIO(png), formats=["PNG"]) as image:
-        if image.size != (800, 600) or image.mode not in ("RGB", "RGBA"):
-            raise ValueError(f"Unexpected PNG size or format: {image.size} {image.mode}")
-        if image.mode == "RGBA" and image.getchannel("A").getextrema() != (255, 255):
-            raise ValueError("Viewport must be opaque")
-        return image.convert("RGB")
-
-
 class BackgroundComparison(unittest.TestCase):
     def test_backgrounds(self):
         inputs = [DOCTYPE + html for html in CASES.values()]
         print(f"Pillow {pillow_version}, {len(inputs)} documents at 800x600")
-        for name, source, png in zip(CASES, inputs, reference(inputs), strict=True):
+        captures = capture("pixels", inputs, root=ROOT, pin=UPSTREAM["chromium"])
+        for name, source, png in zip(CASES, inputs, captures, strict=True):
             with self.subTest(case=name):
                 expected = decode(png)
                 result = run([ROOT / "build/chromatic", "png"], cwd=ROOT,

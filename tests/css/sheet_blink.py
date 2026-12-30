@@ -1,15 +1,15 @@
 """Check each embedded stylesheet at style, layout and paint boundaries."""
-import json
 from subprocess import PIPE, run
 import unittest
 
 from PIL import ImageChops
 
-from boxes import DOCTYPE, boxes
-from paint_blink import decode, reference as screenshots
-from style_blink import reference as colors
-from styles import styles
-from corpus import ROOT, UPSTREAM
+from ..rendering import DOCTYPE
+from ..rendering.boxes import boxes
+from ..rendering.reference import capture, decode
+from .style_blink import reference as colors
+from .styles import styles
+from ..corpus import ROOT, UPSTREAM
 
 CASES = [
     r"""<style>[data\:key=\31 \ a]{height:13px;background:teal}</style><div data:key="1 a">""",
@@ -58,13 +58,9 @@ CASES = [
 class Sheets(unittest.TestCase):
     def test_all_stages(self):
         inputs = [DOCTYPE + case for case in CASES]
-        result = run(["node", "tools/reference/boxes.mjs"], cwd=ROOT, input=json.dumps(inputs).encode(),
-                     stdout=PIPE, timeout=75, check=True)
-        data = json.loads(result.stdout)
-        self.assertEqual(data["backend"], "chromium")
-        self.assertEqual(data["revision"], "@" + UPSTREAM["chromium"]["commit"])
-        self.assertEqual(data["version"].split("/")[1], UPSTREAM["chromium"]["version"])
-        for html, expected, bounds, png in zip(inputs, colors(inputs), data["boxes"], screenshots(inputs), strict=True):
+        geometry = capture("boxes", inputs, root=ROOT, pin=UPSTREAM["chromium"])
+        screenshots = capture("pixels", inputs, root=ROOT, pin=UPSTREAM["chromium"])
+        for html, expected, bounds, png in zip(inputs, colors(inputs), geometry, screenshots, strict=True):
             with self.subTest(html=html):
                 actual = styles(html)
                 self.assertEqual([list(row[:3]) for row in actual], expected)

@@ -7,7 +7,7 @@ import numpy as np
 from encoder import decode
 import latin
 from latin_pixels import checked_font, WIDTH, HEIGHT
-from paint_blink import decode as screenshot
+from rendering.reference import decode as screenshot
 from corpus import ROOT, INVENTORY
 
 

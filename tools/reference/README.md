@@ -59,7 +59,7 @@ HTML strings. It requests a light color scheme and captures foreground and
 background colors from `getComputedStyle` on each attached element in
 document order. Each result is a triple of local name, foreground and
 background. Colors use straight sRGB bytes in `#rrggbbaa` form. Unsupported
-serializations fail the batch. Run `python3 tests/style_blink.py -v` to
+serializations fail the batch. Run `python3 -m tests.css.style_blink -v` to
 compare the native `style` diagnostic to the pinned browser.
 
 With `--queries` the adapter reads an array of objects with an HTML string
@@ -71,9 +71,9 @@ Run `python3 -m tests.css.query_blink -v` for the local query comparisons.
 The [block adapter](boxes.mjs) takes the same JSON input and reads
 `getBoundingClientRect()` in document order, excluding subtrees with
 `display:none`. It fails on bounds outside the 1/64 CSS pixel grid.
-Run `python3 tests/box_blink.py -v` to compare against native layout.
+Run `python3 -m tests.rendering.box_blink -v` to compare against native layout.
 
 The [pixel adapter](pixels.mjs) accepts the same batch input and returns
 base64 PNGs for the viewport at device scale one. It uses a fresh offline
-context per fixture. Run `python3 tests/paint_blink.py -v` with Pillow
+context per fixture. Run `python3 -m tests.rendering.paint_blink -v` with Pillow
 13.0.0 to compare every decoded RGB sample with the Omega output.

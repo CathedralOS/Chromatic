@@ -210,11 +210,11 @@ pseudo-classes and measure mixed queries on small documents.
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
 its computed colors and next node in document order. [Comparisons with
-Blink](../tests/style_blink.py) cover 22 controlled light-theme documents.
+Blink](../tests/css/style_blink.py) cover 22 controlled light-theme documents.
 
 The [embedded stylesheet pass](../source/subsystems/css/sheet.omg) stores
 selector spans in the document byte arena and parses each declaration list
-once. It scans every rule for every element. The [40 comparison documents](../tests/sheet_blink.py)
+once. It scans every rule for every element. The [40 comparison documents](../tests/css/sheet_blink.py)
 match pinned Chromium at three stages, covering computed colors, block
 bounds and 19,200,000 RGB pixel positions. These are local fixtures.
 The [agent probe](../tests/measure.py) exercises two and 64 active rules
@@ -231,7 +231,7 @@ values close to a boundary.
 
 The [block pass](../source/subsystems/layout/blocks.omg) computes widths
 in preorder, auto heights in reverse and origins in preorder. Its table
-uses DOM node IDs. All 23 [geometry fixtures](../tests/box_blink.py)
+uses DOM node IDs. All 23 [geometry fixtures](../tests/rendering/box_blink.py)
 match the pinned browser at 800×600. A zero-height ancestor with a
 positive-height descendant keeps the body margins apart, even when that
 descendant contributes nothing to the body's height.
@@ -277,7 +277,7 @@ a width of 785px. Track scrollbar allocation and paint separately.
 The [CPU rasterizer](../source/subsystems/graphics/raster.omg) paints
 solid block backgrounds to a packed RGB surface. The [PNG encoder](../source/subsystems/graphics/png.omg)
 requires no file or process authority. These are separate from the CLI.
-The [pixel comparison](../tests/paint_blink.py) matches the pinned browser
+The [pixel comparison](../tests/rendering/paint_blink.py) matches the pinned browser
 on 29 light-theme fixtures at 800×600. This evidence covers 13,920,000
 pixel positions with no tolerance. It excludes text and scrollbars.
 

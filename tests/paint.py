@@ -3,7 +3,7 @@ from subprocess import PIPE, run
 from tempfile import TemporaryDirectory
 import unittest
 
-from boxes import DOCTYPE
+from rendering import DOCTYPE
 from encoder import decode
 from corpus import ROOT
 

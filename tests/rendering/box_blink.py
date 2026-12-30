@@ -1,10 +1,10 @@
 """Compare native block geometry with pinned Chromium CSS pixel bounds."""
-import json
-from subprocess import PIPE, run
 import unittest
 
-from boxes import DOCTYPE, boxes
-from corpus import ROOT, UPSTREAM
+from . import DOCTYPE
+from .boxes import boxes
+from .reference import capture
+from ..corpus import ROOT, UPSTREAM
 
 
 class BlockComparison(unittest.TestCase):
@@ -33,14 +33,8 @@ class BlockComparison(unittest.TestCase):
             "".join(f"<div style='width:{n}px;height:{n}px'></div>"
                     for n in ("0", ".015624", ".015625", ".1", ".3", "1.999", "10.125", "25.875")),
         ]]
-        result = run(["node", "tools/reference/boxes.mjs"], cwd=ROOT,
-                     input=json.dumps(inputs).encode(), stdout=PIPE, timeout=75, check=True)
-        output = json.loads(result.stdout)
-        pin = UPSTREAM["chromium"]
-        self.assertEqual(output["backend"], "chromium")
-        self.assertEqual(output["version"].split("/")[1], pin["version"])
-        self.assertEqual(output["revision"], "@" + pin["commit"])
-        for source, expected in zip(inputs, output["boxes"], strict=True):
+        bounds = capture("boxes", inputs, root=ROOT, pin=UPSTREAM["chromium"])
+        for source, expected in zip(inputs, bounds, strict=True):
             with self.subTest(source=source):
                 self.assertEqual(boxes(source), expected)
 

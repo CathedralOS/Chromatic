@@ -65,11 +65,14 @@ def checks():
     for backend in ("native", "psi"):
         yield "native", f"python3 -m tests.url.constructors --backend {backend} --check-baseline"
         yield "native", f"python3 -m tests.url.idna --backend {backend} --check-baseline"
-    for directory, profile, test in (("colors", "color", "colors.py"),
-                                     ("png", "png", "encoder.py -v")):
+    for directory, profile, test in (("colors", "color", "-m tests.css.colors"),
+                                     ("png", "png", "tests/encoder.py -v")):
         yield "native", f"omega build --build-dir build/tests/{directory} --profile {profile} tests/omega/build.omg </dev/null"
-        yield "native", f"python3 tests/{test}"
-    for test in ("boxes", "styles", "sheets", "dom", "tags", "input", "tokens"):
+        yield "native", f"python3 {test}"
+    yield "native", "python3 -m tests.rendering.boxes -v"
+    yield "native", "python3 -m tests.css.styles -v"
+    yield "native", "python3 -m tests.css.sheets -v"
+    for test in ("dom", "tags", "input", "tokens"):
         yield "native", f"python3 tests/{test}.py -v"
     yield "native", "python3 -m tests.css.queries -v"
     yield "native", "python3 -m tests.css.selectors --backend native --check-baseline"
@@ -125,8 +128,12 @@ def checks():
     yield "reference", "python3 tests/measure.py --repeats 1"
     yield "reference", "python3 tests/reftests.py --compare-chromium -v"
     yield "reference", "python3 tests/trees.py --backend chromium --check-baseline"
-    for test in ("blink", "style_blink", "box_blink", "control_bounds", "paint_blink", "sheet_blink"):
-        yield "reference", f"python3 tests/{test}.py -v"
+    yield "reference", "python3 tests/blink.py -v"
+    yield "reference", "python3 -m tests.css.style_blink -v"
+    yield "reference", "python3 -m tests.rendering.box_blink -v"
+    yield "reference", "python3 tests/control_bounds.py -v"
+    yield "reference", "python3 -m tests.rendering.paint_blink -v"
+    yield "reference", "python3 -m tests.css.sheet_blink -v"
 
 
 def require_file(root, value, owner):

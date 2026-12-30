@@ -23,7 +23,8 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [tests/omega](../tests/omega) | Standalone subsystem checks against the engine package. Each profile chooses one test program and its required services. |
 | [tests](../tests) | Integration tests, pinned corpus runners and differential checks. |
 | [tests/automation](../tests/automation) | Native session and binding tests, plus agent comparisons against pinned Chromium. |
-| [tests/css](../tests/css) | Pinned selector fixtures and agent probes for first and ordered matches. |
+| [tests/css](../tests/css) | Selector queries, color data, computed styles and embedded sheets. |
+| [tests/rendering](../tests/rendering) | Block geometry and pixel tests. The shared [capture helper](../tests/rendering/reference.py) verifies Chromium identity and batch size for queries, styles, boxes and screenshots. |
 | [tests/reference](../tests/reference) | Chromium capture, session isolation, tree probes and native/Psi newline comparison. |
 | [tests/url](../tests/url) | URL constructor, file and IDNA comparisons. Shared transport validates native frames and reference results. |
 | [tools/automation](../tools/automation) | Agent-facing browser API with explicit backend selection and scoped handles. |

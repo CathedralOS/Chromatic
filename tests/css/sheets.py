@@ -2,9 +2,10 @@
 from subprocess import run, PIPE
 import unittest
 
-from boxes import DOCTYPE, boxes
-from styles import styles, row
-from corpus import ROOT
+from ..rendering import DOCTYPE
+from ..rendering.boxes import boxes
+from .styles import styles, row
+from ..corpus import ROOT
 
 
 class EmbeddedRules(unittest.TestCase):
