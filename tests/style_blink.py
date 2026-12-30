@@ -26,6 +26,11 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<!--c--><main>before<i></i>text<b>gap<!--c--><i></i></b>'
+             '<!--c--><template><i></i></template>after</main>',
+             [':ROOT:scope:only-child', ':root > :last-child > main:only-child',
+              'main > i:first-child + b i:only-child', 'main > :first-child, main > :last-child',
+              'i:only-child', 'template > :first-child']),
             ('<div id=Ω class="Éco -猫" DATA-中文=中文></div>'
              '<p class="éco 🚀"></p><span class="e&#769;co">',
              ['body > #Ω.Éco.-猫[DATA-中文=中文]', '#ω', '.éco', '.🚀 + .e\u0301co',

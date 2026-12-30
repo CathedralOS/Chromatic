@@ -89,6 +89,7 @@ class EmbeddedRules(unittest.TestCase):
         invalid = [
             "div{", "div", "}div{color:red}", "div{width:25%}", "div{color:prose}",
             "div{.red{color:red}}", "@media all{div{height:2px}}", "@import 'x';",
+            ":root{color:blue}", "p:first-child{color:blue}",
             "div,span:hover{color:red}", "body div{color:teal}", "#x>{color:blue}",
             "div{color:red}" * 1025,
         ]

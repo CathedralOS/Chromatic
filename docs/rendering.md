@@ -58,7 +58,7 @@ Unescaped UTF-8 identifiers and comments between complete tokens are
 supported. Names keep their Unicode spelling. For example, `.é` differs
 from a class spelled with `e` followed by U+0301. Case-insensitive matching
 folds only ASCII. Malformed UTF-8 rejects the entire selector list.
-Namespaces, escapes and pseudo-classes remain open.
+Namespaces and escapes remain open.
 
 [Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
@@ -120,7 +120,15 @@ preceding elements of the same parent. `h2 + p` matches the immediately
 following paragraph, skipping text and comments. `h2 ~ p` matches all
 later sibling paragraphs. A selector such as `b + i ~ em` checks the
 adjacent pair together, even when other `i` elements intervene.
-Embedded stylesheets still accept only compound selector lists.
+
+For document queries, `:root` and `:scope` both select the document
+element. The [structural matcher](../source/subsystems/css/matching/structural.omg)
+checks `:first-child`, `:last-child` and `:only-child` against element
+siblings in the parsed tree. For example, `main > i:only-child` still
+matches the `i` in `<main>before<i></i>after</main>`. The parser records
+which compounds need sibling checks, so ordinary class and attribute
+matches can skip them. Embedded stylesheets still accept only compound
+selector lists without pseudo-classes.
 
 ### Static WPT selector cases
 
@@ -140,7 +148,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 125 | 0 | 68 | 5 |
+| Native | 193 | 134 | 0 | 59 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh
