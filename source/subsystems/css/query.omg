@@ -1,3 +1,4 @@
+use subsystems/css/matching/relative.omg;
 use subsystems/css/matching/structural.omg;
 use subsystems/dom/elements.omg;
 use subsystems/html/forms/checked.omg;
@@ -50,6 +51,7 @@ machine visit(
     positions: @[|ranks|::ChildRow],
     types: @[|ranks|::TypeRow],
     choices: @[|forms|::Entry],
+    flags: @[u64],
     parts: @[|complex|::Part],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
     options: Search,
@@ -80,17 +82,30 @@ machine visit(
             let next: |traversal|::Position = |traversal|::next(nodes, pos, root);
             match {
                 !(node.kind in |tree|::Kind::Element) ->
-                    visit(store, selector, positions, types, choices, parts, results, options, next, ordinal, remaining - 1),
+                    visit(store, selector, positions, types, choices, flags, parts, results, options, next, ordinal, remaining - 1),
                 node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Status::InvalidTree,
                 // Keep validating the search tree after a first hit.
                 (!collecting && options.anchors.scope != id) || (options.first_only && results.length != 0) ->
-                    visit(store, selector, positions, types, choices, parts, results, options, next, ordinal + 1, remaining - 1),
+                    visit(store, selector, positions, types, choices, flags, parts, results, options, next, ordinal + 1, remaining - 1),
                 options.phase in Phase::SeekParent -> {
                     // Limit candidates to descendants without clipping the
                     // ancestor chain used to match the selector itself.
                     mutable inside: Search = options;
                     inside.phase = Phase::Collect;
-                    visit(store, selector, positions, types, choices, parts, results, inside, |traversal|::children(nodes, id), ordinal + 1, remaining - 1)
+                    visit(
+                        store,
+                        selector,
+                        positions,
+                        types,
+                        choices,
+                        flags,
+                        parts,
+                        results,
+                        inside,
+                        |traversal|::children(nodes, id),
+                        ordinal + 1,
+                        remaining - 1
+                    )
                 },
                 _ -> {
                     let climb: bool8 = options.phase in Phase::SeekClosest;
@@ -100,6 +115,7 @@ machine visit(
                         positions,
                         types,
                         choices,
+                        flags,
                         options.anchors,
                         parts,
                         id,
@@ -120,7 +136,7 @@ machine visit(
                     };
                     match collecting && (saved in Status::Ready) {
                         false -> saved,
-                        true -> visit(store, selector, positions, types, choices, parts, results, options, next, ordinal + 1, remaining - 1)
+                        true -> visit(store, selector, positions, types, choices, flags, parts, results, options, next, ordinal + 1, remaining - 1)
                     }
                 }
             }
@@ -133,6 +149,7 @@ data Plan [copy] {
     children: u64;
     types: u64;
     choices: u64;
+    relative: u64;
 }
 
 machine plan(
@@ -148,19 +165,26 @@ machine plan(
         parts.length == 0 -> needed,
         _ -> {
             let facts: |structural|::Needs = parts[0].needs;
-            match facts.position {
+            let witness: |structural|::Needs = parts[0].witness;
+            match parts[0].mask != 0 {
+                true -> {
+                    next.relative = count;
+                },
+                false -> {}
+            };
+            match facts.position || witness.position {
                 true -> {
                     next.children = count;
                 },
                 false -> {}
             };
-            match facts.earlier_type || facts.later_type {
+            match facts.earlier_type || facts.later_type || witness.earlier_type || witness.later_type {
                 true -> {
                     next.types = count;
                 },
                 false -> {}
             };
-            match facts.checked {
+            match facts.checked || witness.checked {
                 true -> {
                     next.choices = count;
                 },
@@ -170,6 +194,54 @@ machine plan(
         }
     };
     result
+}
+
+// The relative selector index belongs to one query. Queries without
+// :has() take the ordinary path without allocating a table.
+machine prepared(
+    store: @|tree|::Store,
+    selector: @[u8],
+    positions: @[|ranks|::ChildRow],
+    types: @[|ranks|::TypeRow],
+    choices: @[|forms|::Entry],
+    parts: @[|complex|::Part],
+    results: @mutable |buffer|::DynamicBuffer<Hit>,
+    options: Search,
+    first: |traversal|::Position,
+    count: u64,
+    needed: Plan
+) -> Status
+    requires count > 0
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable empty: [u64; 1];
+    let status: Status = match needed.relative == 0 {
+        true -> visit(store, selector, positions, types, choices, @empty[..0], parts, results, options, first, 0, count - 1),
+        false ->
+            match |buffer|::allocate_zeroed::<u64>(needed.relative) {
+                |buffer|::CreateOutcome::Failed -> Status::Exhausted,
+                |buffer|::CreateOutcome::Ok { buffer as owned } -> {
+                    mutable flags: |buffer|::DynamicBuffer<u64> = move owned;
+                    let result: Status = match |relative|::build(
+                            store,
+                            selector,
+                            positions,
+                            types,
+                            choices,
+                            options.anchors,
+                            parts,
+                            |buffer|::as_mut_slice::<u64>(@mutable flags)
+                        ) {
+                        false -> Status::InvalidTree,
+                        true ->
+                            visit(store, selector, positions, types, choices, |buffer|::as_slice::<u64>(@flags), parts, results, options, first, 0, count - 1)
+                    };
+                    |buffer|::release::<u64>(move flags);
+                    result
+                }
+            }
+    };
+    status
 }
 
 // Zero length creates an empty owner without mapping any pages.
@@ -202,7 +274,7 @@ machine indexed(
                         ) {
                         |ranks|::Result::Invalid -> Status::InvalidTree,
                         |ranks|::Result::Ready ->
-                            visit(
+                            prepared(
                                 store,
                                 selector,
                                 |buffer|::as_slice::<|ranks|::ChildRow>(@children),
@@ -212,8 +284,8 @@ machine indexed(
                                 results,
                                 options,
                                 first,
-                                0,
-                                count - 1
+                                count,
+                                needed
                             )
                     };
                     |buffer|::release::<|ranks|::TypeRow>(move types);
@@ -260,7 +332,7 @@ machine prepare(
                     mutable no_types: [|ranks|::TypeRow; 1];
                     match needed.children != 0 || needed.types != 0 {
                         true -> indexed(store, selector, choices, parts, results, options, first, count, needed),
-                        false -> visit(store, selector, @empty[..0], @no_types[..0], choices, parts, results, options, first, 0, count - 1)
+                        false -> prepared(store, selector, @empty[..0], @no_types[..0], choices, parts, results, options, first, count, needed)
                     }
                 }
             };
@@ -287,6 +359,7 @@ machine search(
     // The 1024-byte session and CLI limit admits at most 512 compounds.
     mutable empty: [|ranks|::ChildRow; 1];
     mutable no_types: [|ranks|::TypeRow; 1];
+    mutable no_flags: [u64; 1];
     mutable none_checked: [|forms|::Entry; 1];
     mutable parts: [|complex|::Part; 512];
     let first: |traversal|::Position = |traversal|::document(nodes);
@@ -294,7 +367,7 @@ machine search(
         nodes.length == 0 || first.failed -> Status::InvalidTree,
         !(options.phase in Phase::Collect) && options.anchors.scope == 0 -> Status::Unsupported,
         |selectors|::match_in_mode(store.mode, selector, "html", "") != 0 ->
-            visit(store, selector, @empty[..0], @no_types[..0], @none_checked[..0], @parts[..0], results, options, first, 0, nodes.length - 1),
+            visit(store, selector, @empty[..0], @no_types[..0], @none_checked[..0], @no_flags[..0], @parts[..0], results, options, first, 0, nodes.length - 1),
         _ ->
             match |complex|::parse(selector, @mutable parts[..]) {
                 |complex|::Parse::Unsupported -> Status::Unsupported,
@@ -303,7 +376,7 @@ machine search(
                     match {
                         count == 0 || count > parts.length -> Status::Unsupported,
                         _ -> {
-                            let needed: Plan = plan(@parts[..count], nodes.length, Plan { children: 0, types: 0, choices: 0 });
+                            let needed: Plan = plan(@parts[..count], nodes.length, Plan { children: 0, types: 0, choices: 0, relative: 0 });
                             prepare(store, live, selector, @parts[..count], results, options, first, nodes.length, needed)
                         }
                     }

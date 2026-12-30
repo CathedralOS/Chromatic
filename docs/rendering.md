@@ -239,6 +239,26 @@ separate checks. An empty alternative contributes no matches, so
 query rejects unsupported nonempty arguments, including combinators
 inside these functions. Full forgiving parsing remains open.
 
+Queries accept [`:has()`](https://drafts.csswg.org/selectors-4/#relational)
+with a single relative compound. For example, `label:has(> :checked)`
+looks for a checked child and `dt:has(+ dd)` looks for an immediately
+following description. The relative anchor moves with the element under
+test. The query scope stays fixed. Calling `closest` with `:has(> :scope)`
+on a nested element therefore returns its parent.
+
+The [relative index](../source/subsystems/css/matching/relative.omg)
+uses one 64-bit word per DOM slot for the duration of a query that
+uses `:has()`. Each relative compound gets a bit. Matching elements
+mark their parents, ancestors or preceding siblings in the active tree.
+Marking stops at an existing bit because earlier nodes on that path
+were already covered. Both sides share the same [compound evaluation](../source/subsystems/css/matching/subject.omg),
+live state and structural indexes. Template contents stay separate.
+
+Native rejects the entire query for nested `:has()`, pseudo-elements
+in the argument, relative lists or chains, repeated `:has()` within
+one compound and more than 64 relative predicates. Each argument
+must close with a parenthesis. Stylesheets do not yet support `:has()`.
+
 Document queries support [namespace prefixes](https://drafts.csswg.org/selectors-4/#type-ns)
 on type and universal selectors. In an HTML-only tree, `*|div` matches
 HTML divs and `*|*` matches all elements. The selectors `|div` and `|*`
@@ -557,9 +577,9 @@ The same probe opens
 in a fresh page with scripts disabled. It reads the 29 literal
 `do_test` triples as data. A successful lookup must return the same
 handle as a direct ID lookup. An empty expected ID requires a null
-result. Pinned Chromium passes all 29. Native passes 27 and refuses
-row 25 (`:invalid`) and row 29 (`:has(> :scope)`). The baseline records
-the exact refused rows for each backend.
+result. Pinned Chromium passes all 29. Native passes 28 including
+row 29 (`:has(> :scope)`). It refuses row 25 (`:invalid`). The baseline
+records the exact refused rows for each backend.
 
 Three separate WPT documents check selectors on SVG. Both backends
 pass all three cases. The probe loads each pinned HTML document with
