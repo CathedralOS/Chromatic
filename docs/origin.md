@@ -74,7 +74,9 @@ process. It does not forward that variable to the offline renderer.
 
 Each HTTP/3 page hop uses a new connection. Up to eight stylesheets share
 another connection. Both use a five-second limit per exchange. This
-profile accepts identity coding through 64 KiB per response. The
+profile accepts identity, gzip, deflate and Brotli responses. Both encoded
+and decoded size are capped at 64 KiB. A malformed or oversized coded
+response cannot update the browser's credential or HSTS state. The
 [shared exchange](../targets/navigation/exchange.omg) checks redirects,
 MIME, styles and output framing for both transports.
 
@@ -84,6 +86,12 @@ checks both loopback families, wrong trust, source validation, navigation
 after a refused page, an integrity mismatch and parallel styles. The
 independent peer records request paths and stream IDs. The final PNG
 must match the inline stylesheet rendering.
+
+The [nginx fixture](../tests/origin_coding.conf) checks an HSTS upgrade
+during a redirect, cookie propagation, gzip documents and deflate and
+gzip styles. It sends truncated and over-limit gzip responses with new
+cookie and HSTS headers. The next successful request must still be
+upgraded and carry the previous cookie.
 
 ## Linked stylesheets
 
