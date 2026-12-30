@@ -76,6 +76,9 @@ def checks():
     yield "coverage", "python3 tests/coverage.py"
     yield "outlines", "omega build --build-dir build/outlines outlines.omg </dev/null"
     yield "outlines", "python3 tests/outlines.py"
+    yield "latin", "omega build --build-dir build/latin latin_document.omg </dev/null"
+    yield "latin", "python3 tests/latin.py --backend native"
+    yield "latin-reference", "python3 tests/latin.py --backend chromium"
     yield "shaping", "omega build --build-dir build/shaping shaping.omg </dev/null"
     yield "shaping", "python3 tests/shaping.py"
     yield "shaping-reference", "python3 tests/shaping_blink.py"
@@ -152,7 +155,7 @@ def check_hosted_dependencies(upstream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("native", "icu", "reference", "all", "hosted", "shaping", "shaping-reference", "outlines", "coverage"))
+    parser.add_argument("suite", choices=("native", "icu", "reference", "all", "hosted", "shaping", "shaping-reference", "outlines", "coverage", "latin", "latin-reference"))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
     args = parser.parse_args()
     data = json.loads(INVENTORY.read_bytes())
@@ -160,6 +163,8 @@ def main():
     # The hosted executable gets separate network and filesystem
     # permissions. No general verification profile may launch it.
     selected = {args.suite}
+    if args.suite == "latin-reference":
+        selected.add("latin")
     if args.suite == "shaping-reference":
         selected.add("shaping")
     if args.suite == "all":
@@ -191,7 +196,7 @@ def main():
         "omega_sha256": digest(compiler), "steps": steps,
     }
 
-    if "shaping" in selected:
+    if selected & {"shaping", "latin"}:
         report["shaping_inputs"] = data["upstream"]["latin_shaping"]["sha256"]
 
     if selected & {"outlines", "coverage"}:
@@ -226,6 +231,8 @@ def main():
                     exit_code=code, status="passed" if code == 0 else "failed")
         if step["group"] == "build" and code == 0:
             report["binary_sha256"] = digest(ROOT / "build/chromatic")
+        if step["group"] == "latin" and step["argv"][:2] == ["omega", "build"] and code == 0:
+            report["latin_sha256"] = digest(ROOT / "build/latin/latin_document")
         if step["group"] == "shaping" and step["argv"][:2] == ["omega", "build"] and code == 0:
             report["shaping_sha256"] = digest(ROOT / "build/shaping/shape")
         if step["group"] == "outlines" and step["argv"][:2] == ["omega", "build"] and code == 0:

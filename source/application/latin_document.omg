@@ -1,0 +1,125 @@
+// Controlled offline documents only. The face arrives through stdin,
+// independent of any CSS or page-specified resource.
+use source/application/main.omg as renderer;
+use source/application/frame.omg;
+use source/application/boxes.omg;
+use source/application/screenshot.omg;
+use source/subsystems/html/parser/storage.omg;
+use source/subsystems/dom/tree.omg;
+use source/subsystems/css/computed.omg;
+use source/subsystems/css/sheet.omg;
+use source/subsystems/layout/blocks.omg;
+use source/subsystems/layout/latin.omg;
+use source/subsystems/text/pinned_font.omg;
+use source/subsystems/text/harfbuzz.omg;
+use {system}/arguments/arguments.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg;
+
+machine present(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rules: @[|sheet|::Rule],
+    font: @[u8; 759720]
+) -> i32
+    blocks?
+    reaches |process|::StandardOutput + |harfbuzz|::Shaping + |pinned_font|::FontIntegrity
+{
+    mutable rows: [|computed|::Row; 256];
+    mutable boxes: [|blocks|::Box; 256];
+    mutable page: |latin|::Page;
+    let n: u64 = nodes.length;
+    let status: i32 = match {
+        n == 0 || n > 256 -> 65,
+        !|computed|::resolve(nodes, bytes, @mutable rows[..n], rules, 0x000000ff) -> 70,
+        !(blocks? |latin|::layout(nodes, bytes, @rows[..n], @mutable boxes[..n], @mutable page, font, |screenshot|::WIDTH * 64)) -> 65,
+        _ -> |boxes|::print_rows(nodes, bytes, @rows[..n], @boxes[..n], rows[0].next, n)
+    };
+    status
+}
+
+machine style(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    font: @[u8; 759720]
+) -> i32
+    blocks?
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory + |harfbuzz|::Shaping + |pinned_font|::FontIntegrity
+{
+    let status: i32 = match |buffer|::allocate::<|sheet|::Rule>(0) {
+        |buffer|::CreateOutcome::Failed -> 71,
+        |buffer|::CreateOutcome::Ok { buffer as owned } -> {
+            mutable rules: |buffer|::DynamicBuffer<|sheet|::Rule> = move owned;
+            mutable empty: [|sheet|::Attachment; 1];
+            let collected: i32 = |sheet|::collect(@empty[..0], nodes, bytes, @mutable rules);
+            let code: i32 = match collected == 0 {
+                true -> blocks? present(nodes, bytes, |buffer|::as_slice::<|sheet|::Rule>(@rules), font),
+                false -> collected
+            };
+            |buffer|::release::<|sheet|::Rule>(move rules);
+            code
+        }
+    };
+    status
+}
+
+machine run(
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory + |harfbuzz|::Shaping + |pinned_font|::FontIntegrity
+{
+    mutable font: [u8; 759720];
+    mutable body: [u8; 65537];
+    let size: u64 = blocks? |frame|::read_bounded(@mutable font[..], 0);
+    let length: u64 = blocks? |frame|::read_bounded(@mutable body[..], 0);
+    let code: i32 = match {
+        size != 759720 || length == 0 || length > 65536 -> 64,
+        !(blocks? |pinned_font|::verified(@font)) -> 66,
+        _ ->
+            match |storage|::allocate() {
+                |storage|::Allocation::Failed -> 71,
+                |storage|::Allocation::Ready { storage as owned } -> {
+                    mutable document: |storage|::Storage = move owned;
+                    let parsed: i32 = |renderer|::parse_fixture(@mutable body[..length], @mutable document);
+                    let status: i32 = match parsed == 0 {
+                        false -> parsed,
+                        true -> blocks? style(|tree|::nodes(@document.tree), |tree|::bytes(@document.tree), @font)
+                    };
+                    |storage|::release(move document);
+                    status
+                }
+            }
+    };
+    code
+}
+
+machine selected(
+) -> bool8
+    reaches |process|::ProcessArguments
+{
+    mutable arg: [u8; 6];
+    let valid: bool8 = match |arguments|::ProcessArgumentReader::read_argument(1, @mutable arg[..]) {
+        |arguments|::ArgumentRead::Ok { length } -> {
+            let boxes: bool8 = length == 5 && @arg[..5] == "boxes";
+            match |arguments|::ProcessArgumentReader::read_argument(2, @mutable arg[..]) {
+                |arguments|::ArgumentRead::End -> boxes,
+                _ -> false
+            }
+        },
+        _ -> false
+    };
+    valid
+}
+
+machine entry_start()
+    blocks?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |harfbuzz|::Shaping + |pinned_font|::FontIntegrity
+{
+    let code: i32 = match selected() {
+        false -> 64,
+        true -> blocks? run()
+    };
+    |process_exit|::ProcessExit::exit_process(code);
+}

@@ -51,6 +51,8 @@ and use `python3 tools/verify.py shaping-reference` to compare text widths
 and glyph counts. The [outline profile](docs/outlines.md) compares
 every unhinted glyph in the pinned font with fontTools 4.61.1.
 Run `python3 tools/verify.py outlines` for that optional comparison.
+Run `python3 tools/verify.py latin-reference` for [document layout](docs/latin.md)
+with the same verified face, or `python3 tools/verify.py latin` without Chromium.
 The [coverage profile](docs/coverage.md) tests individual glyph masks
 against polygon and quadratic references with `python3 tools/verify.py coverage`.
 The pure decoders run under `native` and `all`. The catalogue checks all declared test commands, implementation paths and dependency edges

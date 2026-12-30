@@ -197,8 +197,10 @@ counts against pinned Chromium. The [placement pass](../source/subsystems/layout
 computes signed glyph origins relative to a common baseline. Preserve 1/512px precision through the
 run and round the total up once to the 1/64px layout grid. The [Latin line breaker](../source/subsystems/layout/wrap.omg)
 matches all 466 line widths in 180 pinned comparisons on single-spaced
-words. Its output indexes the shaped glyphs. Integration with DOM text,
-font fallback, bidi and document text painting remain open.
+words. Its output indexes the shaped glyphs. The [offline Latin target](latin.md)
+now connects DOM text and the cascade to shaping and line breaking.
+Native and Chromium match all 112 expected boxes across 19 fixtures.
+Font fallback, bidi and document text painting remain open.
 
 The [whitespace collector](../source/subsystems/layout/collapse.omg)
 retains a DOM node and byte offset for each normalized byte. A collapsed
@@ -215,7 +217,8 @@ comparison. The [Omega scan converter](coverage.md) retains exact
 implied midpoints. All 6,308 masks match an independent polygon
 reference. Direct quadratic sampling differs on 483 of 8,074,240
 pixels with a peak alpha error of 8/255. Check these differences with
-`python3 tools/verify.py coverage`. Next, composite glyph masks in
+`python3 tools/verify.py coverage`. The [tile compositor](../source/subsystems/graphics/ink.omg)
+clips signed origins to an RGB8 surface. Next, apply those masks in
 document paint order and measure the effects of subpixel positioning.
 
 The [agent API](../tools/automation/README.md) exposes screenshots on
