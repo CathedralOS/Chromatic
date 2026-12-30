@@ -45,6 +45,15 @@ class EmbeddedRules(unittest.TestCase):
                          cwd=ROOT, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, b""))
 
+    def test_class_whitespace_after_character_references(self):
+        # A CR decoded from an attribute reference survives HTML preprocessing.
+        sheet = DOCTYPE + '<style>DiV.x.y{color:ReD}</style>'
+        for byte in (9, 10, 12, 13, 32, 11, 160):
+            with self.subTest(byte=byte):
+                source = sheet + f'<div class="x&#{byte};y">'
+                expected = row("div") if byte in (11, 160) else row("div", "#ff0000ff")
+                self.assertEqual(styles(source)[-1], expected)
+
     def test_boundaries(self):
         declaration = "div{height:2px}"
         source = DOCTYPE + "<style>" + declaration * 1024 + "</style><div>"
