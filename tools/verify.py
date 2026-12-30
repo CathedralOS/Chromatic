@@ -29,6 +29,7 @@ def checks():
     yield "test262-reference", "python3 -m tests.javascript.compile_tests -v"
     yield "test262-reference", "python3 -m tests.javascript.compile"
     yield "parse-reductions", "python3 -m tests.javascript.reductions"
+    yield "parse-reductions", "python3 -m tests.javascript.identifier_reference"
     yield "numeric-reference", "omega build --build-dir build/tests/numeric --profile numeric_probe tests/omega/build.omg </dev/null"
     yield "numeric-reference", "python3 -m tests.javascript.numeric"
     yield "native", "python3 tests/verification/packages.py -v"
