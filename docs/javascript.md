@@ -475,6 +475,14 @@ and strict and loose equality operations cover these four types. Unary
 `+` and `-` apply numeric conversion. Logical negation and `void` return
 a Boolean and Undefined respectively.
 
+The [bitwise operations](../source/subsystems/javascript/runtime/bitwise.omg)
+cover `~`, `&`, `|`, `^`, `<<`, `>>` and `>>>`. Truncate toward zero and keep
+the low 32 bits before applying the sign modulo 2³². Nonfinite values
+and magnitudes below one produce zero. At 2⁸⁴ and above the spacing of
+finite Numbers is at least 2³², so the low word is also zero. Only the
+low five bits of a shift count matter. The unsigned right shift returns
+an unsigned magnitude. For example, `-1 >>> 0` yields 4,294,967,295.
+
 Check `keep_left` before evaluating the right operand of `&&`, `||`
 or `??`. A true result preserves the left value, including its type
 and zero sign. For example, `0 ?? 1` yields zero while `0 || 1` yields

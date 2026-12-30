@@ -224,9 +224,11 @@ in a syntax tree, runtime semantics or Test262 execution.
 
 Run `python3 tools/verify.py value-reference` with the same pinned tools.
 The [offline generator](../tests/javascript/value_reference.mjs) builds
-4,117 distinct expressions. There are 14 single operands, 56 prefix cases,
-2,940 binary pairs, 221 ungrouped chains, 450 grouped chains, 186 radix
-cases, 198 decimal fast path cases and 52 wider decimal cases. The radix cases cover exact values, ties
+6,263 distinct expressions. There are 14 single operands, 70 prefix cases,
+4,116 binary pairs, 437 ungrouped chains, 882 grouped chains, 186 radix
+cases, 198 decimal fast path cases, 52 wider decimal cases and 308
+additional bitwise cases. The latter check truncation toward zero, sign
+extension, large operands and the low five bits of shift counts. The radix cases cover exact values, ties
 in each rounding direction, distant nonzero bits and the midpoint for
 overflow to infinity. Decimal cases include each net exponent from −22
 to 22 and integer coefficients at the exact conversion boundary.
