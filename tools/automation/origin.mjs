@@ -153,6 +153,11 @@ export async function withOrigin(options, run) {
     throw new TypeError('Invalid profile event grant');
   }
   const shared = profileSocket !== undefined;
+  const http2Socket = options.profileSocketTransport === 'h2';
+  if ('profileSocketTransport' in options && (!http2Socket || !shared || credentials !== 'omit' ||
+      webSockets || serverEvents || stylesheets)) {
+    throw new TypeError('Invalid HTTP/2 profile socket grant');
+  }
   if (shared && (http3 || resolver || !text(profileSocket, 4361) ||
       !profileSocket.startsWith('wss://' + origin.slice(8) + '/') ||
       /[\0-\x20#]/.test(profileSocket) || URL.parse(profileSocket)?.href !== profileSocket)) {
@@ -215,7 +220,8 @@ export async function withOrigin(options, run) {
   }
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
-  if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
+  if (http2Socket) args.push('profile-h2');
+  else if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
   else if (stylesheets && !tunnel && !sites && !pageCache) args.push('styles');
   const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
   const streams = serverEvents && eventSources(executable, origin, peer, caFile);
@@ -476,7 +482,7 @@ export async function withOrigin(options, run) {
     try {
       await queue;
       if (!active || failed) throw new Error('Origin session ended');
-      return await profileSession(child, read, exited, callback, stop);
+      return await profileSession(child, read, exited, callback, stop, http2Socket);
     } finally {
       exclusive = false;
     }

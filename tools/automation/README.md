@@ -1296,3 +1296,27 @@ await withOrigin({backend: 'native', origin, peer, caFile, credentials: 'same-or
   await page.close();
 });
 ```
+
+### Open an anonymous HTTP/2 profile socket
+
+Use a direct numeric peer with an origin that advertises
+[extended CONNECT](../../docs/origin.md#http2-profile-sockets). A
+separate TLS connection verifies the same origin and never retries
+through HTTP/1.1. This mode ignores cookies and accepts messages up
+to 4,096 bytes. The page resumes after a clean WebSocket close.
+
+```js
+const profileSocket = origin.replace('https:', 'wss:') + '/updates';
+await withOrigin({
+  backend: 'native', origin, peer, caFile, credentials: 'omit',
+  profileSocket, profileSocketTransport: 'h2',
+}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  const update = await browser.withProfileSocket(async socket => {
+    await socket.send('latest');
+    return socket.receive();
+  });
+  await page.close();
+  return update;
+});
+```

@@ -221,7 +221,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/d59b15ef751856ed0fa6c028560abde0ea00fe22/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/f6f7c7fb84a6fbb5bd94e106b5c3ea4f5e2e8946/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -838,7 +838,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/d59b15ef751856ed0fa6c028560abde0ea00fe22/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/f6f7c7fb84a6fbb5bd94e106b5c3ea4f5e2e8946/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -1223,6 +1223,30 @@ word of 65,535, outside the URL length range, selects that fixed grant.
 The socket protocol below applies until the worker confirms a clean
 close with tag 4 and an empty payload. A command cannot choose a new
 address. This mode counts against the 1,024-command budget.
+
+### HTTP/2 profile sockets
+
+Select `profileSocketTransport: 'h2'` together with `profileSocket` and
+`credentials: 'omit'` for RFC 8441 extended CONNECT. On a direct numeric
+HTTPS grant, the worker option is `profile-h2`. Send the same fixed address
+and command word described above. This choice excludes linked styles,
+other sockets, caching, proxies, DNSSEC, transfers, CORS and event streams.
+Without this option the original profile socket uses HTTP/1.1 Upgrade.
+
+A successful page navigation must come first. Each socket opens a separate
+TLS 1.3 connection to the same approved IP and port. It verifies the HTTPS
+identity, requires `h2` and waits for SETTINGS_ENABLE_CONNECT_PROTOCOL before
+sending CONNECT. It sends the active Origin and no cookies. Page and CONNECT
+responses cannot install cookies. Missing permission, another ALPN protocol,
+an unsuccessful response or an invalid certificate ends the session without
+a redirect, an HTTP/1.1 retry or a new destination.
+
+Each text or binary message can contain up to 4,096 bytes including all
+fragments. The session permits up to 65,535 DATA bytes in each direction
+and 256 outbound masks including control frames. There is no compression
+or subprotocol. The provider has a five-minute deadline. Blocking callbacks
+or local I/O can delay releasing it. Only a clean close with code 1000
+returns the channel to the page. Abort the origin to stop a waiting receive.
 
 ## Secure WebSockets
 

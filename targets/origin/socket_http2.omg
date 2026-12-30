@@ -1,0 +1,85 @@
+// One extended CONNECT stream owns the existing local channel until
+// the peer confirms a clean close. Never retry through HTTP/1.1.
+use {chromatic_navigation}/channel.omg;
+use {network_hosted_wss2}/application.omg as app;
+use {network_wss2_browser}/session.omg as secure;
+use {network_navigation}/browser.omg;
+use {network_racing}/race.omg;
+use {network_wss}/session.omg as messages;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/process_authority.omg as io;
+use socket.omg;
+
+data Session {
+    bridge: |socket|::State;
+    closed: bool8;
+}
+
+machine run(
+    app_profile: @mutable |browser|::Browser,
+    peer: |race|::Candidate,
+    address: @[u8],
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable session: Session;
+    let result: |app|::Result = blocks? |secure|::interactive_to::<Session, Bridge::react>(app_profile, 1, peer, address, address, ca, 300000, @mutable session);
+    let clean: bool8 = result.outcome in |app|::Outcome::Completed && session.closed && result.opened == 1 && result.closed == 1 && |channel|::emit(4, "");
+    transition clean {
+        true -> 0,
+        false -> 74
+    }
+}
+
+Bridge satisfies |app|::Interactive<Session> {
+    machine react(
+        state: @mutable Session,
+        stream: u64,
+        notice: |app|::Notice,
+        message: @[u8],
+        reply: @mutable [u8]
+    ) -> |app|::Command
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput + |io|::StandardOutput
+    {
+        // Only acknowledge a send on the next provider turn.
+        let sent: bool8 = !state.bridge.confirm || |channel|::emit(3, "");
+        state.bridge.confirm = false;
+        let allowed: bool8 = stream == 1 && sent && !state.closed && message.length <= 4096;
+        let accepted: bool8 = allowed && match notice {
+            |app|::Notice::Opened -> |channel|::emit(|messages|::OPEN, ""),
+            |app|::Notice::Text -> |channel|::emit(|messages|::TEXT, message),
+            |app|::Notice::Binary -> |channel|::emit(|messages|::BINARY, message),
+            |app|::Notice::Poll -> true,
+            |app|::Notice::Closed { code } -> {
+                state.closed = code == 1000 && state.bridge.used == 3 && state.bridge.input[0] == |messages|::CLOSE;
+                state.closed
+            }
+        };
+        transition {
+            !accepted -> |app|::Command::Cancel,
+            state.closed -> |app|::Command::Wait,
+            _ -> command(@mutable state.bridge, reply)
+        }
+    }
+}
+
+machine command(
+    state: @mutable |socket|::State,
+    reply: @mutable [u8]
+) -> |app|::Command {
+    mutable action: |messages|::Action;
+    let kind: u8 = |socket|::poll_input(state, @mutable action, 4096);
+    let length: u64 = action.length;
+    let result: |app|::Command = match {
+        kind == |messages|::WAIT -> |app|::Command::Wait,
+        kind == |messages|::CLOSE -> |app|::Command::Close,
+        length > 4096 || !|slice|::copy_bytes_range(@action.bytes[..], reply, 0, 0, length) -> |app|::Command::Cancel,
+        kind == |messages|::TEXT -> |app|::Command::Text { length: length },
+        kind == |messages|::BINARY -> |app|::Command::Binary { length: length },
+        _ -> |app|::Command::Cancel
+    };
+    result
+}

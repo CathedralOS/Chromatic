@@ -8,14 +8,14 @@ function runSocket(executable, origin, peer, caFile, address, run, protocol, def
   const child = spawn(executable, [origin, peer, caFile, 'socket'],
     {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const exited = new Promise(resolve => child.once('close', resolve));
-  return exchangeSocket(child, reader(child.stdout), exited, run, address, undefined, protocol, deflate);
+  return exchangeSocket(child, reader(child.stdout), exited, run, address, {protocol, deflate});
 }
 
-export function profileSession(child, read, exited, run, stop) {
-  return exchangeSocket(child, read, exited, run, undefined, stop).session();
+export function profileSession(child, read, exited, run, stop, http2 = false) {
+  return exchangeSocket(child, read, exited, run, undefined, {stop, limit: http2 ? 4096 : 16384}).session();
 }
 
-function exchangeSocket(child, read, exited, run, address, stop, protocol = '', deflate = false) {
+function exchangeSocket(child, read, exited, run, address, {stop, protocol = '', deflate = false, limit = 16384}) {
   const shared = address === undefined;
   const closed = Promise.withResolvers();
   const open = Promise.withResolvers();
@@ -61,7 +61,7 @@ function exchangeSocket(child, read, exited, run, address, stop, protocol = '', 
         sender = undefined;
         continue;
       }
-      if (![1, 2].includes(header[0]) || payloadLength > 16384 || inbox.length >= 16) throw new Error();
+      if (![1, 2].includes(header[0]) || payloadLength > limit || inbox.length >= 16) throw new Error();
       const bytes = await read(payloadLength);
       const value = header[0] === 1 ?
         new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes) : bytes;
@@ -86,7 +86,7 @@ function exchangeSocket(child, read, exited, run, address, stop, protocol = '', 
       if (text ? !value.isWellFormed() : !(value instanceof Uint8Array)) {
         throw new TypeError('Expected text or bytes');
       }
-      if (Buffer.byteLength(value) > 16384) throw new RangeError('Message exceeds 16 KiB');
+      if (Buffer.byteLength(value) > limit) throw new RangeError(`Message exceeds ${limit / 1024} KiB`);
       const bytes = Buffer.from(value);
       const header = Buffer.alloc(3);
       header[0] = text ? 1 : 2;
