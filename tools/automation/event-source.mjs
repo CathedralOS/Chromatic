@@ -62,9 +62,12 @@ export async function profileEvents(read, origin, callback, stop, waitForSharing
   }
 }
 
-function subscribe(executable, origin, peer, caFile, url, signal, remove) {
-  const child = spawn(executable, [origin, peer, caFile, 'events'],
-    {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
+function subscribe(executable, origin, peer, caFile, source, url, signal, remove) {
+  const env = {PATH: ''};
+  if (source && process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
+  const profile = source ? ['omit', source, 'events'] : ['events'];
+  const child = spawn(executable, [origin, peer, caFile, ...profile],
+    {env, stdio: ['pipe', 'pipe', 'ignore']});
   const exited = new Promise(resolve => child.once('close', resolve));
   const read = reader(child.stdout);
   let stopped = false;
@@ -131,7 +134,7 @@ function subscribe(executable, origin, peer, caFile, url, signal, remove) {
   return handle;
 }
 
-export function eventSources(executable, origin, peer, caFile) {
+export function eventSources(executable, origin, peer, caFile, source) {
   const active = new Set();
   let closed = false;
   function abort() {
@@ -145,8 +148,9 @@ export function eventSources(executable, origin, peer, caFile) {
       if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
       signal?.throwIfAborted();
       if (typeof url !== 'string' || !url.isWellFormed() || !url.startsWith(origin + '/') ||
-          /[\0-\x20#]/.test(url) || Buffer.byteLength(url) > 4363) throw new TypeError('Invalid event URL');
-      const child = subscribe(executable, origin, peer, caFile, url, signal, handle => active.delete(handle));
+          /[\0-\x20#]/.test(url) || Buffer.byteLength(url) > 4363 ||
+          (source && URL.parse(url)?.href !== url)) throw new TypeError('Invalid event URL');
+      const child = subscribe(executable, origin, peer, caFile, source, url, signal, handle => active.delete(handle));
       active.add(child);
       return child.iterator;
     },

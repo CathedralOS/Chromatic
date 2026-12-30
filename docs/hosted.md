@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/d714bff8dec5c5a6df55491a0b512d432c6fb1d6)
+Check out [Network](https://github.com/CathedralOS/Network/commit/401e7e14dd0dbfdbcee52f0bfe4c6dd0c07c9061)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl,
 libbrotli1, libzstd1 and OpenSSL 3. Install the zstd CLI to generate
@@ -215,7 +215,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/d714bff8dec5c5a6df55491a0b512d432c6fb1d6/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/401e7e14dd0dbfdbcee52f0bfe4c6dd0c07c9061/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.
@@ -250,7 +250,13 @@ OpenSSL and aioquic 1.2 on isolated IPv4 and IPv6 loopbacks. The
 as the TCP test. It verifies cookie changes across a compressed stream,
 reconnect and 204, omitted credentials, an unfinished event ID, a refused
 redirect and an abort while a Unicode event stream is still live.
-The client rejects raw subscription commands before navigation.
+The client rejects raw profile subscription commands before navigation.
+
+The [independent feed test](../tests/event_source.mjs) blocks a response
+until a credentialed page visit releases it. It checks that the feed omits
+cookies on every retry, then holds four feeds open, refuses a fifth and
+verifies release by rebinding the four client ports. Pending reads and
+an abandoned subscription are cancelled separately.
 
 ### HTTP/3 profile socket tests
 
