@@ -8,7 +8,7 @@ export function nativeControls(timed, exchange) {
 
   async function act(handle, command, value) {
     const target = snapshots.resolve(handle);
-    const focusAction = command === 'O' || command === 'o';
+    const focusAction = command === 'O' || command === 'o' || command === 'j' || command === 'k';
     const checkbox = command === 'C' || command === '+' || command === '-';
     if (checkbox && target.role !== 'checkbox') throw new Error('Expected a checkbox');
     if (target.role === 'checkbox' && !checkbox && command !== 'K' && !focusAction) {

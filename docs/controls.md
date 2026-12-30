@@ -93,6 +93,26 @@ build/tests/edit/edit_tests </dev/null
 omega run --profile edit tests/omega/build.omg </dev/null
 ```
 
+## Keyboard focus order
+
+[Traversal](../source/subsystems/input/focus_order.omg) starts at the
+requested control and walks the projected input chain in document order.
+Only default tab order in one unstyled row is supported. The projection
+rejects `tabindex`. Layout must validate the entire line. Disabled controls
+are skipped. Read-only fields participate and remain protected from edits.
+Entering a checkbox gives it keyboard focus without toggling it.
+
+Entering a text input selects the full live value, including on a return
+visit after editing. The same 4,096-byte limit applies. An unsupported
+destination leaves the previous focus and selection intact. At either
+edge the native session clears focus. It has no browser UI focus cycle.
+
+The [shared test](../tests/automation/agent/traversal.mjs) checks both
+directions, the first exit at each edge, focus selectors, accessibility
+records and replacement text on both backends. On the pinned Linux build,
+repeated targeted key presses at an edge can eventually return from
+browser UI to the document. Re-entry is outside this comparison.
+
 ## Reading the selection
 
 The [agent query](../tools/automation/README.md#read-selection-offsets)

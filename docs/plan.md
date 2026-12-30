@@ -449,9 +449,13 @@ checks eligibility on press and release, moves focus and toggles the live
 checked state only on matching release. A five-action replay across two
 checkboxes matches the pinned browser's control states and deltas.
 
+[Tab and Shift+Tab](controls.md#keyboard-focus-order) now traverse this
+line in default order and select the live value on entry. Custom tab
+order, mixed links and controls, and browser UI traversal remain open.
+
 The supported line fits four default text fields. Each edited field
-retains its own value, byte caret and whole-value selection across focus
-changes. [Whole-field selection](../tools/automation/README.md#select-all-text-in-a-field)
+retains its own value, byte caret and forward selection across explicit
+focus changes. [Whole-field selection](../tools/automation/README.md#select-all-text-in-a-field)
 can be replaced or collapsed without grapheme segmentation.
 [Selection reads](../tools/automation/README.md#read-selection-offsets)
 return UTF-16 offsets on both backends without moving focus.
