@@ -51,6 +51,23 @@ baseline can include known failures, such as the five Chromium tree cases.
 See the [first full inventory run](docs/verification-e05713d.md) for
 revision-specific results and exclusions.
 
+## URL constructor comparison
+
+```sh
+python3 tests/urls.py --backend node
+python3 tests/urls.py --backend chromium --check-baseline
+```
+
+Both runs compare URL constructor results independently with the pinned
+WPT data. These are reference backends. Only input and optional base
+strings reach the constructor. The harness never requests the URLs.
+The Node run records its Ada, Unicode and ICU versions. The Chromium run
+checks the installed browser revision and uses the offline CDP session.
+
+Omit `--check-baseline` to fail on any disagreement. Case numbers start
+at one and exclude comment strings. The [plan](docs/plan.md#url-parsing)
+records differences and the scope of the comparison.
+
 ## Agent screenshot measurements
 
 Build Chromatic first, then run the [probe](tests/measure.py) on Linux
