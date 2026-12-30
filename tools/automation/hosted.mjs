@@ -61,9 +61,14 @@ export async function withHostedFixtures({backend, origin, caFile, fixtures}, ru
   const jobs = new Map();
   let active = true;
 
-  async function load(name) {
+  async function load(name, destination) {
     const fixture = selected.get(name);
     if (!fixture) throw new Error('Unknown fixture');
+    // Compare before any transport work. Only the independently registered
+    // URL and pin ever reach the child, even when a document supplies a link.
+    if (destination !== undefined && destination !== fixture.url) {
+      throw new Error('Link does not match the named fixture');
+    }
     if ('sha256:' + hash(await readFile(executable)) !== revision) {
       throw new Error('Hosted executable changed');
     }

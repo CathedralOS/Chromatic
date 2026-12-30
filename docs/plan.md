@@ -218,7 +218,13 @@ event listeners.
 The [shared page queue](../tools/automation/page.mjs) replaces a static
 fixture with a fresh isolated context. Both backends revoke prior handles
 and reject cross-document deltas, including when reloading identical
-HTML. URL navigation, history and origin-scoped persistence remain open.
+HTML. The [optional native fixture loader](../tools/automation/hosted.mjs)
+accepts independently named and pinned HTTPS documents for one granted
+origin. The [loopback test](../tests/follow.mjs) exercises a redirect,
+relative link resolution, matching a link with an approved destination,
+a fresh form snapshot and a checkbox action. The server asserts the exact
+request sequence, including the rejected digest. General URL navigation,
+history and origin-scoped persistence remain open.
 The [WPT image runner](../tests/reftests.py) starts with three infrastructure
 pairs. The first differs by exactly 100 pixels with maximum channel delta
 255. The other two match exactly, exercising both zero-range rules.

@@ -126,6 +126,7 @@ async function openSession(documents, assertActive, html) {
   }
 
   const page = {
+    linkDestination: links.resolve,
     links: base => timed(async () => {
       const payload = await exchange(linkRequest(base));
       if (!payload) throw new Error('Unsupported native link projection');
