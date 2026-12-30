@@ -156,7 +156,8 @@ prevents every stylesheet request.
 Combine `pageCache: true` with `stylesheets: true` to keep up to
 four responses at the active origin. Each successful final HTML hop
 must match the selected grant before discovery. Child lookups run
-in order under a separate five-second budget. Reload requests
+in order under a separate five-second budget. All child requests in
+the group share one pool at the active origin. Reload requests
 validation for the final document and the sheets it still references.
 These permissions cannot be combined with `stylesheetAsset`.
 The [paired check](../tests/site_sheets.mjs) visits the same page and
@@ -257,7 +258,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/0d00087d61931a0a615702097e04b84de020b55b/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/c002225cb8265e2e8d6bf8360863888ce9a08b7c/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -678,12 +679,21 @@ of the document and every sheet it still references. Failure preserves
 the last displayed document. Earlier reads can already have updated
 the cache. A session abort also stops pending and queued work.
 
-Misses and conditional reads open one connection per resource. Keep
-the default concurrent option for a cold page, especially if its working
-set exceeds four entries. Cached sheets get a separate five-second
-group budget with checks around each read. A TCP provider call can
-overrun this budget before returning. The launcher keeps its 40-second
-watchdog over the whole navigation.
+The first miss or conditional read opens a separate pool for this
+stylesheet list. Later reads can reuse its connection. Local hits
+between network reads consume no stream IDs. A TCP server close can
+require a new connection to the same pinned peer. A QUIC GOAWAY
+that prevents the next GET ends the group. There is no TCP fallback
+for QUIC. An all-fresh list opens no connection.
+
+The pool closes before the next navigation. The default uncached
+path still lets the page and its children share a connection and
+overlaps independent requests. Prefer that path on cold visits,
+especially if the working set exceeds four entries. The cache path
+has a separate five-second group budget. Native setup can outlast
+the budget. The launcher keeps its 40-second watchdog over the
+whole navigation. Signed DNS grants retain their separate
+[lease checks](#validated-cache).
 
 The [measurement](../tests/cached_styles.mjs) opens a document with two
 Zstandard-compressed sheets, revisits it and reloads it. Both transports
@@ -694,15 +704,17 @@ Two consecutive attempts must each fetch that sheet and leave the
 previous page and screenshot intact. The peer logs for the valid page require
 three 200 responses, zero requests for the fresh visit, and three 304
 responses. The timings below are medians in ms from five runs per transport
-on isolated loopback with this Zstandard fixture. Compiler jobs were active.
-The Python peer invokes the zstd CLI per 200 response. The nginx peer
-serves precompressed files. Use the numbers to compare visits within a row.
+on isolated loopback with this Zstandard fixture. Other builds ran during some trials.
+The Python peer invokes the zstd CLI per 200 response and requests
+a connection close after every reply. The nginx peer serves
+precompressed files and keeps the connection open. Use the numbers
+to compare visits within a row.
 
 | Peer | Cold | Fresh | Conditional reload |
 | --- | ---: | ---: | ---: |
-| Python HTTP/1.1 on IPv4 | 304.5 | 4.8 | 51.8 |
-| nginx HTTP/3 on IPv4 | 37.5 | 4.8 | 41.7 |
-| nginx HTTP/3 on IPv6 | 38.7 | 1.4 | 28.7 |
+| Python HTTP/1.1 on IPv4 | 36.6 | 0.8 | 6.2 |
+| nginx HTTP/3 on IPv4 | 27.7 | 4.3 | 15.5 |
+| nginx HTTP/3 on IPv6 | 17.3 | 3.5 | 9.8 |
 
 These timings depend on host load, TLS initialization and peer software.
 Tests enforce contacts and rendered results. To repeat after building
@@ -732,11 +744,25 @@ screenshot with an inline rendering and checks URL history.
 | Chromatic with pending entries protected | 5 | 3 | 2 | 3 | 6 | 12 | 7 |
 | Chromium 156.0.8078.79 over HTTP/2 | 5 | 3 | 2 | 2 | — | 9 | 3 |
 
+The five visits used 19 connections with a separate connection per
+network read. Pooling the same 19 requests used 10 connections on
+each transport. Each visit opened one connection for the document
+and one for its child reads. The five groups sent 4, 2, 1, 2 and 5
+sheet requests. Their URLs, validators, response counts and rendered
+pixels stayed the same. The fixture checks TCP connection IDs and QUIC
+client ports. An nginx build with `--with-debug` also checks the QUIC
+connection and stream numbers. The last reload uses request streams
+0, 4, 8, 12 and 16.
+
 [Chromium](../tests/cache_reference.py) loads the four URLs in order
 in one same-origin frame, avoiding a back/forward snapshot. It has room
 for the fifth sheet and repeats no explicit reload. Its totals exclude
 the local test harness. The comparison checks the chart height on each
-visit. Neither consumer sends credentials or contacts a public service.
+visit. In five runs Chromium kept one HTTP/2 connection for all 12
+requests. Chromatic used eight connections for its 13 requests over
+those same four visits. Its document and stylesheet pools each end
+within one navigation. Neither consumer sends credentials or contacts
+a public service.
 
 After building both direct workers and the engine, run
 `python3 tests/cache_journey.py -v` with OpenSSL and an nginx build
@@ -1038,7 +1064,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/0d00087d61931a0a615702097e04b84de020b55b/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/c002225cb8265e2e8d6bf8360863888ce9a08b7c/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

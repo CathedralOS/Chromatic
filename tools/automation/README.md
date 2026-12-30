@@ -843,10 +843,12 @@ The [page cache](../../docs/origin.md#private-page-cache) is opt-in on
 a direct numeric HTTPS grant. The server controls freshness. Reload
 always contacts the peer and can use a conditional GET. Add
 `http3Source` for HTTP/3. The cache keeps only the active origin.
-For one numeric origin, add `stylesheets: true` to
+Add `stylesheets: true` to
 [cache linked sheets](../../docs/origin.md#cache-linked-stylesheets)
 in the same four slots. Reload then validates every linked sheet.
-Each miss opens a separate connection and runs in document order.
+The first miss opens a pool for this list. Later misses and
+conditional GETs reuse it in document order. It closes before the
+next navigation. A fully fresh list opens no connection.
 The default uncached group retains concurrent transfers.
 
 With `credentials: 'same-origin'`, a sheet outside a login cookie's
