@@ -4,6 +4,8 @@ The optional `coverage.omg` target turns one [pinned TrueType outline](outlines.
 
 ## Reproduce
 
+Run `python3 tools/verify.py coverage` for the optional full-face comparison and a machine-readable command report. The synthetic tests also run in the standard native profile.
+
 The synthetic cases exercise nonzero winding, reversed contours, clipping, exact edge contacts, implied midpoints, strip boundaries and rejection of malformed inputs. They need no font, Python or native library.
 
 ```sh
