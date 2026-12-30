@@ -182,7 +182,7 @@ export async function withOrigin(options, run) {
   }
   if (sites) args.push(...sites.args);
   else if (pageCache) args.push('page-cache');
-  if (cors) args.push(cors.events ? 'cors-events' : cors.stream ? 'cors-stream' : 'cors');
+  if (cors) args.push(cors.mode);
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');

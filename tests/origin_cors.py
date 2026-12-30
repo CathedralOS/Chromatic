@@ -42,7 +42,8 @@ class Site(BaseHTTPRequestHandler):
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
-            if self.path not in ("/stream-stop-data?exact", "/stream-error?exact", "/stream-abort?exact", "/stream-denied?exact"):
+            if self.path not in ("/stream-stop-data?exact", "/stream-error?exact", "/stream-abort?exact",
+                                 "/stream-denied?exact", "/stream-permit-break?exact"):
                 raise
             self.close_connection = True
 
@@ -66,6 +67,7 @@ class Site(BaseHTTPRequestHandler):
         headers = [("Access-Control-Allow-Origin", self.server.source), ("Access-Control-Allow-Methods", methods)]
         if self.path not in ("/preflight?exact", "/stream-preflight?exact"):
             headers.append(("Access-Control-Allow-Headers", fields))
+        headers.append(("Access-Control-Max-Age", "0" if self.path == "/stream-permit-zero?exact" else "120"))
         self.reply(204, b"", headers)
 
     def events(self):
@@ -107,6 +109,9 @@ class Site(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/events-"):
             self.events()
+            return
+        if self.path == "/stream-permit-lost?exact" and sum(method == "GET" for method, _, _ in self.server.requests) == 2:
+            self.reply(200, b"secret", [("Access-Control-Allow-Origin", "https://wrong.invalid")])
             return
         if self.path == "/cancel?exact":
             self.watch_close(5)
@@ -270,6 +275,13 @@ class Cors(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.check("stream-" + mode, ["OPTIONS", "GET"] * (2 if mode == "stop-data" else 1))
 
+    def test_preflight_cache(self):
+        self.check("stream-permit", ["OPTIONS", "GET", "GET"])
+        self.check("stream-permit-zero", ["OPTIONS", "GET"] * 2)
+        self.check("stream-permit-lost", ["OPTIONS", "GET", "GET", "OPTIONS", "GET"])
+        self.check("stream-permit-break", ["OPTIONS", "GET", "GET", "OPTIONS", "GET"])
+        self.check("stream-fresh", ["OPTIONS", "GET"] * 2)
+
     def test_event_streams(self):
         for mode in ("live", "resume", "empty", "revoked", "denied", "redirect", "mime", "break", "error", "abort"):
             with self.subTest(mode=mode):
@@ -327,9 +339,10 @@ class Cors(unittest.TestCase):
                                      input=data, capture_output=True, timeout=5)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertEqual(run.stdout, expected)
-        for allowed, requested in [(1, b""), (0, b"NotAllowed")]:
+        for profile, allowed, requested in [("cors-events", 1, b""), ("cors-events", 0, b"NotAllowed"),
+                                            ("cors-permit", 0, b"Chromatic"), ("cors-permit", 1, b"")]:
             data = field(address) + field(b"127.0.0.2") + field(bytes([allowed])) + field(requested)
-            run = subprocess.run([self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, "cors-events"],
+            run = subprocess.run([self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, profile],
                                  input=data, capture_output=True, timeout=5)
             self.assertEqual((run.returncode, run.stdout), (64, b""))
         self.assertEqual(self.page.names + self.api.names, [])
