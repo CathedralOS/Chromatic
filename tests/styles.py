@@ -104,10 +104,23 @@ class SelectorQueries(unittest.TestCase):
                              cwd=ROOT, stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, b''))
 
+    def test_attribute_operators(self):
+        source = ('<div class="ABC&#12;xyz" data-key="ab-cd"></div>'
+                  '<p data-key="ab"></p><p data-key="-ab"></p><p data-key=""><p>')
+        self.assertEqual(query(source, 'body > [class~=abc i][class~=xyz]'), [3])
+        self.assertEqual(query(source, '[data-key|=ab]'), [3, 4])
+        self.assertEqual(query(source, '[data-key|=""]'), [5, 6])
+        self.assertEqual(query(source, '[data-key^=ab][data-key$=CD i]'), [3])
+        self.assertEqual(query(source, '[data-key*="b-"]'), [3])
+        self.assertEqual(query(source, '[data-key*="ab"]'), [3, 4, 5])
+        for op in ('~=', '^=', '$=', '*='):
+            self.assertEqual(query(source, f'[data-key{op}""]'), [])
+
     def test_query_rejection_is_atomic(self):
         for args, html, code in [
             ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
             ([""], b"", 65), (["*, [hidden==yes]"], b"<p>", 65),
+            (["*, [x~ =y]"], b"<p>", 65), (["[x^=]"], b"<p>", 65),
             (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
         ]:
