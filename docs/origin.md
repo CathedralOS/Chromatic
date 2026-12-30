@@ -258,7 +258,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/601d09279c0657d4e039f839102e2a760ca2ffb1/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/d714bff8dec5c5a6df55491a0b512d432c6fb1d6/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -315,8 +315,23 @@ page origin. The worker checks the entire list before making one new
 signed lookup for the group, even if every sheet is fresh. An expired
 page cannot authorize a group.
 
-Each group is ordered. Its deadline cannot pass the page or the new
-answer expiry. A network or HTTP failure partway through clears all four
+The first miss or conditional GET opens a pool for that group only.
+Later GETs in source order can share a connection. A fresh sheet takes
+no stream. The pool closes before another signed lookup. Its deadline
+cannot pass the page or the new answer expiry.
+
+The [HTTP/1.1 peer](../tests/origin_dnssec.py) serves 19 requests in a
+sequence covering a repeat visit, reload, rejected target, missing
+sheet, recovery and a two-second alias. With keep-alive and the selected
+representation length on each 304 it receives 13 TLS handshakes.
+Without Content-Length on a 304, libsoup can retire that connection.
+The same journey took 14 handshakes here. Forcing a close after every
+response requires 19. The
+[HTTP/3 peer](../tests/origin_quic_dnssec.py) checks that each of the
+six pairs of CSS requests arrives from one UDP port. Both profiles
+require the same 15 signed address lookups, including the fresh visit.
+
+A network or HTTP failure partway through clears all four
 entries, including the page, validators and successful earlier sheets.
 The next page needs a new signed answer and an unconditional load.
 Expiry between calls also discards old entries on the next attempt.
@@ -1162,7 +1177,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/601d09279c0657d4e039f839102e2a760ca2ffb1/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/d714bff8dec5c5a6df55491a0b512d432c6fb1d6/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

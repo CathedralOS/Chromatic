@@ -81,9 +81,11 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
         expected = self.check_cached_styles()
         # nginx logs missing request headers as '-' and escapes quotes by default.
         observed = (self.directory / "styles.log").read_text().replace(r"\x22", '"')
-        self.assertEqual(observed.splitlines(), [
+        rows = [line.split(" ", 1) for line in observed.splitlines()]
+        self.assertEqual([request for port, request in rows], [
             f"{path} {status} [{tag or '-'}] [-] [-]" for path, status, tag in expected
         ])
+        self.check_sheet_connections(expected, [int(port) for port, request in rows])
 
     def test_cancel_cached_lookup(self):
         self.serve()

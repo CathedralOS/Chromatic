@@ -129,6 +129,23 @@ class SignedZone(SignedDashboard):
             ("/styles/missing.css", 404, None),
         ] + cold * 3
 
+    def check_sheet_connections(self, expected, ports, allow_conditional_close=False):
+        # The two CSS reads must share a socket within each signed group.
+        # A released UDP port can be assigned again to a later connection.
+        self.assertEqual(len(ports), len(expected))
+        groups = 0
+        reconnected = False
+        for request_index, (path, status, validator) in enumerate(expected):
+            if path in ("/styles/first.css", "/styles/early.css"):
+                same_port = ports[request_index] == ports[request_index + 1]
+                if allow_conditional_close and status == 304:
+                    reconnected = not same_port
+                else:
+                    self.assertTrue(same_port, (path, status, validator))
+                groups += 1
+        self.assertEqual(groups, 6)
+        return reconnected
+
     def check_cached_pages(self):
         self.launch("cache")
         self.launch("cache-expired", name="short")
@@ -279,8 +296,18 @@ class SignedZone(SignedDashboard):
         self.assertEqual(question[12:12 + len(expected)].lower(), expected)
 
 
+class SignedSheets(cached_styles.Peer):
+    def do_GET(self):
+        self.server.ports.append(self.client_address[1])
+        super().do_GET()
+
+
+class SizedSheets(SignedSheets):
+    describe_revalidation = True
+
+
 class Validated(SignedZone, unittest.TestCase):
-    def serve_https(self, peer="127.0.0.1", handler=origin.Peer):
+    def serve_https(self, peer="127.0.0.1", handler=origin.Peer, keep_styles=False):
         self.peer = peer
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(self.app_ca, self.directory / "app.key")
@@ -291,7 +318,8 @@ class Validated(SignedZone, unittest.TestCase):
         self.addCleanup(server.server_close)
         server.socket = context.wrap_socket(server.socket, server_side=True)
         self.requests = server.seen = []
-        server.keep_styles = False
+        self.ports = server.ports = []
+        server.keep_styles = keep_styles
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 3)
@@ -313,10 +341,29 @@ class Validated(SignedZone, unittest.TestCase):
         self.assertNotIn("wrong.invalid", questions)
         self.assertNotIn(" AAAA IN", questions)
 
-    def test_cached_styles(self):
-        self.serve_https(handler=cached_styles.Peer)
+    def check_sheet_peer(self, handler, keep_styles):
+        self.serve_https(handler=handler, keep_styles=keep_styles)
         expected = self.check_cached_styles()
         self.assertEqual(self.requests, [(*entry, ["gzip, deflate, br, zstd"], None, None) for entry in expected])
+        # Count handshakes independently, including the two-second alias
+        # before and after expiry. The document never lends its connection.
+        app_connections = 13
+        if keep_styles:
+            reconnected = self.check_sheet_connections(expected, self.ports, not handler.describe_revalidation)
+            app_connections = 10 if reconnected else 9
+        self.assertEqual(self.names, ["app.signed.example.net"] * app_connections +
+                         ["short.signed.example.net"] * (4 if keep_styles else 6))
+
+    def test_cached_styles(self):
+        self.check_sheet_peer(SignedSheets, False)
+
+    def test_cached_styles_keep_alive(self):
+        self.check_sheet_peer(SizedSheets, True)
+
+    def test_cached_styles_unsized_304(self):
+        # Some HTTP/1.1 providers retire a connection on a 304 without
+        # Content-Length. Only this one response may split a CSS pair.
+        self.check_sheet_peer(SignedSheets, True)
 
     def test_cancel_cached_lookup(self):
         from page_cache import CachePeer

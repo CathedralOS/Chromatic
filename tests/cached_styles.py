@@ -52,6 +52,7 @@ def install(public):
 
 class Peer(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    describe_revalidation = False
 
     def do_GET(self):
         validator = self.headers.get("If-None-Match")
@@ -65,7 +66,8 @@ class Peer(BaseHTTPRequestHandler):
         self.server.seen.append((self.path, status, validator, self.headers.get_all("Accept-Encoding"),
                                  self.headers.get("Cookie"), self.headers.get("Authorization")))
         self.send_response(status)
-        self.send_header("Connection", "close")
+        if not self.server.keep_styles:
+            self.send_header("Connection", "close")
         if status == 307:
             self.send_header("Location", "/styles/never")
         if status in (200, 304):
@@ -80,6 +82,10 @@ class Peer(BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", "zstd")
         if status != 304:
             self.send_header("Content-Length", str(len(body)))
+        elif self.describe_revalidation:
+            # A 304 can advertise the encoded 200 length without a body.
+            selected = encode(self.path, FILES[self.path])
+            self.send_header("Content-Length", str(len(selected)))
         self.end_headers()
         if body:
             self.wfile.write(body)
