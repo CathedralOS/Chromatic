@@ -14,6 +14,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [targets/encoding](../targets/encoding) | Labelled document input and byte order mark policy. Strings receives no process services. |
 | [targets/fixture](../targets/fixture) | Shared fixture policy, integrity checks and stylesheet discovery. No network services. |
 | [targets/hosted](../targets/hosted) | HTTPS over TCP through Network, including HTTP/2 stylesheet requests. |
+| [targets/origin](../targets/origin) | [Live HTTPS pages](origin.md) scoped to one origin, a numeric peer and a trust bundle. Owns navigation, history and same-origin stylesheet requests. |
 | [targets/quic](../targets/quic) | Loopback HTTP/3 over UDP through Network with an explicit native provider. |
 | [targets/text](../targets/text) | Pinned face, HarfBuzz and integrity bindings, Latin layout and painting, font probes. Pure layout, outline decoding, scan conversion and compositing live in the engine. |
 | [targets/url](../targets/url) | URL corpus protocol, optional ICU provider and internationalized URL applications. Pure URL algorithms live in the engine. |
@@ -36,8 +37,18 @@ The [HTML stream](../source/subsystems/html/parser/stream.omg) requires
 page memory alone. Callers with complete decoded input can parse directly
 into fresh document storage. Chunked input uses the same begin, feed and
 finish operations. Keep stdin, stdout, network policy and exit codes with
-the caller. The CLI, hosted navigation, HTTP/3 and Latin document targets
-all use this parser. See [embedding HTML](html.md#embedding-html).
+the caller. The CLI, hosted navigation, live origin sessions, HTTP/3 and Latin
+document targets all use this parser. See [embedding HTML](html.md#embedding-html).
+
+The [DOM](../source/subsystems/dom/tree.omg) owns node identity, byte
+spans and structural links. The [HTML builder](../source/subsystems/html/parser/builder.omg)
+chooses insertion sites and keeps parsing state in the parser package.
+For example, the DOM stores a template's detached fragment. The HTML
+parser redirects insertions into that fragment and restores the previous
+mode when the template closes. Rendering and accessibility use ordinary
+[traversal](../source/subsystems/dom/traversal.omg). Only the
+[tree diagnostic](../source/application/dump.omg) explicitly walks
+detached contents.
 
 Shared web primitives belong in [Infra](../source/subsystems/infra/ascii.omg).
 For example, the HTML tokenizer receives normalized newlines, while a
@@ -58,8 +69,8 @@ README covers the quick start, agent entry point and navigation.
 Keep reusable code in the engine. The engine has no dependency on a
 consumer, reference browser or optional native provider. Keep provider
 bindings with the target that admits their services. Delegate only the
-services needed by that dependency. Only the hosted and QUIC targets
-grant network services. Both delegate transport to Network. The renderer
+services needed by that dependency. The hosted, origin and QUIC targets
+grant network services and delegate transport to Network. The renderer
 and shared fixture policy receive no network services.
 
 For another standalone test, add its source under the appropriate
