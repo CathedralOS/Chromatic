@@ -109,8 +109,10 @@ Compare decoded endpoints. In Unicode mode a pair of adjacent fixed-width
 surrogate escapes names a single code point. Braced escapes stay separate.
 In legacy mode each surrogate is a separate UTF-16 unit. Annex B allows
 a shorthand set such as `\d` at either end of a range in legacy mode and
-treats the dash as literal. Unicode mode rejects that range. Defer property
-escapes inside classes, raw non-ASCII class atoms and UnicodeSets classes.
+treats the dash as literal. Unicode mode rejects that range. Under the `u` flag, property escapes
+use the same resolver inside and outside classes. A property can occur
+as a class member but cannot start or end a range. Defer raw non-ASCII
+class atoms and UnicodeSets classes.
 
 The [counted repetition parser](../source/subsystems/javascript/parser/regexp/repetitions.omg)
 compares decimal bounds after stripping leading zeros. It compares
@@ -138,7 +140,8 @@ Only the six [nonbinary property names and aliases](https://github.com/tc39/ecma
 can precede `=`. Values require ASCII letters, digits or underscores.
 For example, `\p{ASCII=Y}` is invalid. In legacy mode, escaped `p`
 and `P` are ordinary characters and the following braces retain their
-usual quantifier rules.
+usual quantifier rules outside classes. Inside a legacy class the braces
+are literal characters.
 
 Both parsers check [binary properties](../source/subsystems/javascript/parser/regexp/binary.omg)
 against the pinned ECMAScript tables. The 98 [code point spellings](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/table-binary-unicode-properties.html)

@@ -118,6 +118,13 @@ def cases():
         invalid = name in strings and (flag != 'v' or escape == 'P')
         yield 'property', f'/\\{escape}{{{name}}}/{flag}', invalid
 
+    # Unicode properties may occur in ordinary Unicode classes as
+    # members. They cannot be either endpoint of a character range.
+    for escape, name in product(('p', 'P'), points + strings):
+        atom = f'\\{escape}{{{name}}}'
+        for body in (atom, f'{atom}-z', f'A-{atom}'):
+            yield 'class_property', f'/[{body}]/u', name in strings or body != atom
+
 
 if __name__ == '__main__':
     raise SystemExit(verify("compare.javascript_patterns", cases()))
