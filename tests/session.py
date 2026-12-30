@@ -533,7 +533,7 @@ class SessionTests(unittest.TestCase):
                          + UNSUPPORTED * 4 + READY + snapshot(True) + READY * 2 + snapshot(False))
 
     def test_truncated_control_target(self):
-        for command in (b'O', b'o', b'+', b'-', b's'):
+        for command in (b'O', b'o', b'+', b'-', b's', b'r'):
             for size in range(4):
                 result = run(COMMAND, input=opening(b'<input>') + command + bytes(size), stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, READY))
@@ -635,6 +635,35 @@ class SessionTests(unittest.TestCase):
                      stdout=PIPE, timeout=5, check=True)
         self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0, b'abc') + READY
                          + UNSUPPORTED * 2 + snapshot(16, b'abc') + READY * 3 + snapshot(16, b'new'))
+
+    def test_selection_reads_utf16_offsets_without_focus_or_mutation(self):
+        source = opening(b'<input value=abc><input readonly><input disabled><input type=checkbox>')
+
+        def read(index):
+            return b'r' + pack('>I', index)
+
+        def selection(start, end):
+            return pack('>BIII', 0, 8, start, end)
+
+        records = (pack('>IBII', 4, 0, 0, 3) + b'abc' + pack('>IBII', 5, 8, 0, 0)
+                   + pack('>IBII', 6, 4, 0, 0) + pack('>IBII', 7, 1, 0, 0))
+        snapshot = bytes(1) + opening(records)
+        rejected = b''.join(read(i) for i in [0, 5, 6, 7, 0x100000])
+        # IDs above the framing limit terminate the session before dispatch.
+        for invalid in [0x100001, 0xffffffff]:
+            bad = run(COMMAND, input=source + b'S' + read(invalid) + b'Q', stdout=PIPE, timeout=5)
+            self.assertEqual((bad.returncode, bad.stdout), (65, READY + snapshot))
+        target = pack('>I', 4)
+        value = 'a😀e\u0301雪'.encode()
+        actions = (read(4) + b'S' + read(4) + rejected + b'S'
+                   + b't' + target + opening(value) + read(4) + b's' + target + read(4)
+                   + b'T' + target + opening(b'bad\n') + read(4) + b'L' + target + read(4)
+                   + b't' + target + opening(b'x' * 4096) + read(4) + b'Q')
+        result = run(COMMAND, input=source + actions, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot + selection(0, 0)
+                         + UNSUPPORTED * 5 + snapshot + READY + selection(6, 6) + READY
+                         + selection(0, 6) + UNSUPPORTED + selection(0, 6)
+                         + READY + selection(0, 0) + READY + selection(4096, 4096))
 
     def test_replace_field(self):
         def replace(value, index=4):

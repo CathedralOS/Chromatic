@@ -453,13 +453,15 @@ The supported line fits four default text fields. Each edited field
 retains its own value, byte caret and whole-value selection across focus
 changes. [Whole-field selection](../tools/automation/README.md#select-all-text-in-a-field)
 can be replaced or collapsed without grapheme segmentation.
+[Selection reads](../tools/automation/README.md#read-selection-offsets)
+return UTF-16 offsets on both backends without moving focus.
 A prefilled input starts at offset
 zero and restores the last caret when focus returns. A 17-action replay
 matches Chromium's textbox and checkbox states and deltas after each
 step. For [required text and checkbox controls](controls.md), both
 backends recheck validity after typing, clearing or toggling. A rejected
-native edit preserves the previous validity. Native editing still lacks
-selection, grapheme navigation, IME and event listeners.
+native edit preserves the previous validity. Partial selection writes, IME and event listeners remain open.
+Grapheme navigation uses the [optional Strings profile](controls.md#unicode-caret-boundaries).
 
 The [shared page queue](../tools/automation/page.mjs) replaces a static
 fixture with a fresh isolated context. Both backends revoke prior handles

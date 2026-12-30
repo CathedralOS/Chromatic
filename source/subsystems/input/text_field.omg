@@ -132,6 +132,75 @@ machine update<const Locate: |caret|::Locate, const Back: |caret|::Locate>(
     accepted
 }
 
+machine editable(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @[|input_state|::Row],
+    id: u64
+) -> bool8
+    reaches none
+{
+    id < rows.length && !rows[id].readonly && !rows[id].checkbox &&
+        |actionability|::actionable(nodes, bytes, rows, id)
+}
+
+public data Selection [copy] {
+    case Unsupported;
+    case Ready(start: u64, end: u64);
+}
+
+// Count UTF-16 code units in a validated UTF-8 prefix. Each scalar
+// contributes one unit, except a four-byte scalar contributes two.
+machine units(
+    text: @[u8],
+    i: u64,
+    count: u64
+) -> u64
+    requires text.length <= 4096, i <= text.length, count <= i
+    ensures result <= text.length
+    terminates by text.length - i
+    reaches none
+{
+    transition {
+        i == text.length -> count,
+        text[i] >= 0xf0 && text.length - i >= 4 -> units(text, i + 4, count + 2),
+        (text[i] & 0xc0u8) == 0x80u8 -> units(text, i + 1, count),
+        _ -> units(text, i + 1, count + 1)
+    }
+}
+
+// Reading never allocates an edit slot. Before the first edit or
+// selection, even a prefilled input has a collapsed caret at zero.
+public machine selection(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @[|input_state|::Row],
+    fields: @[Field],
+    id: u64
+) -> Selection
+    reaches none
+{
+    let index: u64 = slot(fields, id, 0);
+    let result: Selection = match {
+        !editable(nodes, bytes, rows, id) -> Selection::Unsupported,
+        index >= fields.length || fields[index].id != id -> Selection::Ready { start: 0, end: 0 },
+        _ -> {
+            let cursor: u64 = fields[index].state.caret;
+            let length: u64 = fields[index].state.length;
+            match {
+                cursor > length || length > fields[index].bytes.length -> Selection::Unsupported,
+                !|bytes|::valid_utf8(@fields[index].bytes[..cursor]) -> Selection::Unsupported,
+                _ -> {
+                    let stop: u64 = units(@fields[index].bytes[..cursor], 0, 0);
+                    let start: u64 = match fields[index].all_selected { true -> 0, false -> stop };
+                    Selection::Ready { start: start, end: stop }
+                }
+            }
+        }
+    };
+    result
+}
+
 public machine apply(
     nodes: @[|tree|::Node],
     bytes: @[u8],
@@ -158,8 +227,7 @@ public machine apply_with<const Locate: |caret|::Locate, const Back: |caret|::Lo
     reaches none
 {
     let accepted: bool8 = match {
-        id >= rows.length || rows[id].readonly || rows[id].checkbox -> false,
-        !|actionability|::actionable(nodes, bytes, rows, id) -> false,
+        id >= rows.length || !editable(nodes, bytes, @rows[..], id) -> false,
         _ -> {
             let start: u64 = rows[id].value_start;
             let stop: u64 = rows[id].value_end;

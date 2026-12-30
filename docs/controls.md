@@ -93,6 +93,17 @@ build/tests/edit/edit_tests </dev/null
 omega run --profile edit tests/omega/build.omg </dev/null
 ```
 
+## Reading the selection
+
+The [agent query](../tools/automation/README.md#read-selection-offsets)
+reports UTF-16 offsets for a writable text input. The editor retains
+UTF-8 byte positions. A read validates the prefix up to the caret,
+counts two units for each supplementary scalar and one for every
+other scalar, including combining marks. This count is independent
+of grapheme segmentation. An untouched input returns `{start: 0, end: 0}`
+without allocating a field slot. A whole selection starts at zero.
+A collapsed selection starts and ends at the caret.
+
 ## Replacing the live value
 
 The [fill action](../tools/automation/README.md#replace-a-text-field)
