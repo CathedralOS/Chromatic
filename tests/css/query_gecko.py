@@ -7,7 +7,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 from ..corpus import INVENTORY, UPSTREAM
-from .foreign import mixed_attributes, mixed_elements, mixed_language
+from .foreign import mixed_attributes, mixed_elements, mixed_language, mixed_links
 from .queries import query
 
 
@@ -38,8 +38,8 @@ def main():
     pin = UPSTREAM["gecko"]
     if version("playwright") != pin["playwright"]:
         raise ValueError("Playwright version drift")
-    baseline = next(unit["baseline"] for unit in INVENTORY["units"] if unit["id"] == "compare.gecko_selectors")
-    cases = mixed_elements() + mixed_attributes() + mixed_language()
+    unit = next(unit for unit in INVENTORY["units"] if unit["id"] == "compare.gecko_selectors")
+    cases = mixed_elements() + mixed_attributes() + mixed_language() + mixed_links()
     failures = []
     total = 0
     with sync_playwright() as manager:
@@ -61,7 +61,8 @@ def main():
     counts = {"documents": len(cases), "queries": total, "passed": total - len(failures),
               "failed": len(failures), "unrun": 0}
     print(json.dumps({"reference": "firefox", "version": pin["version"], **counts, "differences": failures}))
-    return int(bool(failures) or counts != baseline)
+    # A change on either side of a known difference requires review.
+    return int(failures != unit["differences"] or counts != unit["baseline"])
 
 
 if __name__ == "__main__":

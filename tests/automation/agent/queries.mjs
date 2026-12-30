@@ -139,13 +139,16 @@ test('document query handles are read-only, stable and scoped on both backends',
 
 test('mixed document queries share identity with DOM lookups and fragment targets', async () => {
   const svg = 'http://www.w3.org/2000/svg';
-  const source = '<!doctype html><a>HTML</a><svg><a id=mark class=blue>SVG</a>' +
+  const source = '<!doctype html><a>HTML</a><svg><a id=mark class=blue xlink:href="#here">SVG</a>' +
     '<lineargradient/></svg><math><mi>x</mi></math>';
   for (const backend of ['native', 'chromium']) {
     await withBrowser({backend}, async browser => {
       const page = await browser.open(source);
       const anchor = await page.query('svg > a.blue');
       assert.deepEqual(anchor, await page.getElementById('mark'));
+      assert.deepEqual(await page.query(':link'), anchor);
+      assert.deepEqual((await page.queryAll('svg a:any-link:not([href])')).nodes, [anchor]);
+      assert.equal(await page.query(':visited'), null);
       assert.deepEqual((await page.getElementsByTagNameNS(svg, 'a')).nodes, [anchor]);
       assert.deepEqual(await page.queryAll('linearGradient'), await page.getElementsByTagName('linearGradient'));
       assert.equal(await page.textContent(anchor.handle), 'SVG');

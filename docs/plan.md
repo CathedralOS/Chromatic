@@ -190,7 +190,10 @@ A further 37 mixed attribute queries agree with Firefox on 37/37 and
 Chromium on 32/37. Each difference has pinned expected results.
 Language inheritance matches both browsers on 32/32 mixed queries,
 including an empty XML language and an HTML child inside SVG.
-Hyperlink and form-state tests still require HTML-only trees.
+Mixed link queries match Chromium on 22/22 lists and Firefox on 17/22.
+The [five differences](rendering.md#document-queries) concern MathML
+links. Revisit the MathML anchor when the next Core snapshot appears.
+Form-state tests still require HTML-only trees.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
