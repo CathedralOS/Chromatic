@@ -504,6 +504,20 @@ contexts, detached roots, error types or NodeList lifetime.
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 1 | 4 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 1 | 4 |
 
+The [element probe](../tests/css/matches.mjs) loads a fresh copy of
+the fixture, sets the fragment to `target` and reuses handles obtained
+by literal ID. It follows the in-document `validSelectors` checks in
+[Element-matches.js](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/dom/nodes/Element-matches.js).
+Each ID under `expect` must match and each ID under `unexpected` must
+miss. Of 153 rows flagged `TEST_MATCH`, 152 apply to this HTML document.
+Row 12 needs a namespace mutation. Row 109 supplies no IDs to check.
+On the remaining 150 rows, each backend passed 316 positive and 12
+negative assertions. Each refused all 34 invalid selectors on the
+element with ID `root` and matched `#root` again after those refusals.
+These totals exclude the separate `scopedSelectors` array, detached
+trees and fragments. The two probes measure different APIs and their
+row counts overlap.
+
 Three separate WPT documents check selectors on SVG. Both backends
 pass all three cases. The probe loads each pinned HTML document with
 scripts disabled and performs its checks through the agent API.

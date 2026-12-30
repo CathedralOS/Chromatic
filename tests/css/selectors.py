@@ -1,4 +1,4 @@
-"""HTML Document.querySelector and querySelectorAll cases from WPT dom/nodes.
+"""HTML document queries and Element.matches cases from WPT dom/nodes.
 
 WPT contributors, BSD-3-Clause. See LICENSE.md in the pinned revision.
 Read data fields only. Never evaluate upstream JavaScript.
@@ -16,17 +16,16 @@ SUITE = UPSTREAM["wpt"]["document_selectors"]
 BASELINE = next(unit["baseline"] for unit in INVENTORY["units"] if unit["id"] == "compare.selector_corpus")
 
 
-def cases(source):
+def valid_rows(source, api):
     """Use one-based validSelectors row numbers, before filtering by API or context."""
     body = source.split("var validSelectors = [\n", 1)[1].split("\n];", 1)[0]
     rows = re.findall(r"^  \{name: .*?\},?\s*$", body, re.M | re.S)
     if len(rows) != SUITE["rows"]:
         raise ValueError("unexpected validSelectors framing")
 
-    selected = {}
     for case, row in enumerate(rows, 1):
         flags = re.search(r"testType:\s*([A-Z_ |]+)\}", row)[1].split("|")
-        if "TEST_QSA" not in map(str.strip, flags):
+        if api not in map(str.strip, flags):
             continue
         exclude = re.search(r"exclude:\s*(\[.*?\])", row)
         if exclude and {"html", "document"}.intersection(json.loads(exclude[1])):
@@ -37,7 +36,12 @@ def cases(source):
         expected, _ = json.JSONDecoder().raw_decode(row.split("expect:", 1)[1].lstrip())
         if not isinstance(expected, list) or not all(isinstance(item, str) for item in expected):
             raise ValueError(f"invalid expected IDs at row {case}")
-        selected[case] = (selector, expected)
+        yield case, row, selector, expected
+
+
+def cases(source):
+    selected = {case: (selector, expected)
+                for case, _, selector, expected in valid_rows(source, "TEST_QSA")}
     if len(selected) != SUITE["document_cases"]:
         raise ValueError("unexpected HTML document denominator")
     setup = SUITE["setup_required"]
@@ -60,7 +64,12 @@ def observe(backend, selected, targets, invalid):
                "svg": {key: wpt_file(entry).decode() for key, entry in SVG.items()},
                "targets": [selector for selector, _ in targets.values()],
                "selectors": [selector for selector, _ in selected.values()], "invalid": invalid}
-    result = run(["node", "tests/css/selectors.mjs"], cwd=ROOT, timeout=90,
+    data = run_backend(backend, "selectors", request)
+    return data["rows"], data["targetRows"], data["refusals"], data["svgRows"]
+
+
+def run_backend(backend, script, request):
+    result = run(["node", f"tests/css/{script}.mjs"], cwd=ROOT, timeout=90,
                  input=json.dumps(request).encode(), stdout=PIPE, check=True)
     data = json.loads(result.stdout)
     if data["backend"] != backend:
@@ -69,7 +78,46 @@ def observe(backend, selected, targets, invalid):
         pin = UPSTREAM["chromium"]
         if data["revision"] != "@" + pin["commit"] or data["version"].split("/")[1] != pin["version"]:
             raise ValueError("unexpected Chromium build")
-    return data["rows"], data["targetRows"], data["refusals"], data["svgRows"]
+    return data
+
+
+def element_cases(source):
+    """Use the explicit expect and unexpected IDs in WPT Element-matches.js."""
+    rows = list(valid_rows(source, "TEST_MATCH"))
+    checks, mutations, empty = [], [], []
+    for case, raw, selector, expected in rows:
+        if case in SUITE["setup_required"]["namespace_mutations"]:
+            mutations.append(case)
+            continue
+        if re.search(r"\b(ctx|ref):", raw):
+            raise ValueError("unexpected reference nodes in validSelectors")
+        field = re.search(r"\bunexpected:\s*(\[.*?\])", raw)
+        unexpected = json.loads(field[1]) if field else []
+        if not expected and not unexpected:
+            empty.append(case)
+        for value, ids in ((True, expected), (False, unexpected)):
+            for key in ids:
+                if not isinstance(key, str) or not key:
+                    raise ValueError(f"invalid element ID at row {case}")
+                checks.append({"row": case, "selector": selector, "id": key, "expected": value})
+    return checks, {"html_rows": len(rows), "unrun_mutations": mutations, "no_assertions": empty}
+
+
+def compare_elements(backend, source, invalid):
+    checks, counts = element_cases(source)
+    data = run_backend(backend, "matches", {
+        "backend": backend, "html": wpt_file(SUITE["document"]).decode(), "invalid": invalid,
+        "cases": [{"id": c["id"], "selector": c["selector"]} for c in checks],
+    })
+    failures = [{**c, "actual": actual} for c, actual in zip(checks, data["observations"], strict=True)
+                if actual is not c["expected"]]
+    accepted = [i for i, (_, refused) in enumerate(zip(invalid, data["refusals"], strict=True), 1)
+                if refused is not True]
+    counts.update(tested_rows=len({c["row"] for c in checks}), positive=sum(c["expected"] for c in checks),
+                  negative=sum(not c["expected"] for c in checks), passed=len(checks) - len(failures),
+                  failed=len(failures), invalid=len(invalid), rejected=len(invalid) - len(accepted))
+    return {**counts, "failures": failures, "accepted_rows": accepted}, (
+        counts == BASELINE["matches"] and not failures and not accepted)
 
 
 def svg_results(rows):
@@ -115,7 +163,8 @@ def main():
               "target_fragment": {},
               "unrun_setup": {"namespace_mutations": SUITE["setup_required"]["namespace_mutations"]}}
     report["svg"], svg_ok = svg_results(svg_rows)
-    failed = not svg_ok
+    report["matches"], elements_ok = compare_elements(args.backend, source, invalid)
+    failed = not svg_ok or not elements_ok
     for method in ("first", "all"):
         result, matches = compare(selected, rows, method, BASELINE[args.backend])
         target, target_matches = compare(targets, target_rows, method, BASELINE["target_fragment"])
