@@ -1,3 +1,4 @@
+use subsystems/css/matching/relative_plan.omg as relative;
 use subsystems/css/matching/structural.omg;
 use subsystems/dom/tree.omg;
 use subsystems/css/matching/tokens.omg as lex;
@@ -18,7 +19,6 @@ public data Part [copy] {
     stop: u64;
     link: Link;
     needs: |structural|::Needs;
-    witness: |structural|::Needs;
     mask: u64;
 }
 
@@ -30,53 +30,34 @@ public data Parse [copy] {
 
 public machine parse(
     input: @[u8],
-    parts: @mutable [Part]
+    parts: @mutable [Part],
+    steps: @mutable |relative|::Buffer
 ) -> Parse
     reaches none
 {
-    append(input, parts, 0, 0, 1, Link::Start)
+    append(input, parts, steps, 0, 0, Link::Start)
 }
 
 // Collect traversal requirements while checking each compound. The
 // syntax pass never relies on the truth value of a selector.
-data Requirement [copy] {
-    case Invalid;
-    case Valid(needs: |structural|::Needs, witness: |structural|::Needs);
-}
-
 machine requirement(
-    input: @[u8]
-) -> Requirement
+    input: @[u8],
+    needs: @mutable |structural|::Needs
+) -> bool8
     reaches none
 {
     mutable probe: |structural|::Context;
     probe.space = |tree|::Space::Html;
     probe.available = true;
-    mutable needs: |structural|::Needs;
-    let rank: u64 = |selectors|::match_at(@mutable needs, probe, "", |tree|::Mode::NoQuirks, input, "html", "");
-    mutable witness: |structural|::Needs;
-    let span: |structural|::Relative = needs.relative;
-    let kind: Requirement = match {
-        rank == 0 -> Requirement::Invalid,
-        span.stop == 0 -> Requirement::Valid { needs: needs, witness: witness },
-        span.start >= span.stop || span.stop > input.length -> Requirement::Invalid,
-        _ -> {
-            let inner: u64 = |selectors|::match_at(@mutable witness, probe, "", |tree|::Mode::NoQuirks, @input[span.start..span.stop], "html", "");
-            match inner == 0 || witness.relative.stop != 0 || witness.pseudo_element {
-                true -> Requirement::Invalid,
-                false -> Requirement::Valid { needs: needs, witness: witness }
-            }
-        }
-    };
-    kind
+    |selectors|::match_at(needs, probe, "", |tree|::Mode::NoQuirks, input, "html", "") != 0
 }
 
 machine append(
     input: @[u8],
     parts: @mutable [Part],
+    steps: @mutable |relative|::Buffer,
     cursor: u64,
     count: u64,
-    free: u64,
     link: Link
 ) -> Parse
     requires cursor <= input.length
@@ -88,43 +69,34 @@ machine append(
         start < cursor || start >= input.length -> Parse::Unsupported,
         count >= parts.length -> Parse::Limit,
         _ -> {
-            let stop: u64 = |lex|::compound_end(input, start, false, 0);
+            let stop: u64 = |lex|::compound_end(input, start);
+            mutable needs: |structural|::Needs;
             match {
                 stop <= start || stop > input.length -> Parse::Unsupported,
+                !requirement(@input[start..stop], @mutable needs) -> Parse::Unsupported,
                 _ ->
-                    match requirement(@input[start..stop]) {
-                        Requirement::Invalid -> Parse::Unsupported,
-                        Requirement::Valid { needs, witness } -> {
-                            let relative: bool8 = needs.relative.stop != 0;
-                            let mask: u64 = match relative {
-                                true -> free,
-                                false -> 0
-                            };
-                            let unused: u64 = match {
-                                !relative -> free,
-                                free <= 0x7fffffffffffffff -> free << 1,
-                                _ -> 0
-                            };
+                    match |relative|::include(steps, input, start, stop, needs.relative) {
+                        |relative|::Result::Invalid -> Parse::Unsupported,
+                        |relative|::Result::Limit -> Parse::Limit,
+                        |relative|::Result::Ready { mask } -> {
                             parts[count] = Part {
                                 start: start,
                                 stop: stop,
                                 link: link,
                                 needs: needs,
-                                witness: witness,
                                 mask: mask
                             };
                             let next: u64 = |lex|::trivia(input, stop);
                             match {
-                                relative && mask == 0 -> Parse::Limit,
                                 next < stop || next > input.length -> Parse::Unsupported,
                                 next == input.length -> Parse::Ready { count: count + 1 },
-                                input[next] == 44 -> append(input, parts, next + 1, count + 1, unused, Link::Start),
+                                input[next] == 44 -> append(input, parts, steps, next + 1, count + 1, Link::Start),
                                 // A pseudo-element must end the entire selector, not just this compound.
                                 needs.pseudo_element -> Parse::Unsupported,
-                                input[next] == 62 -> append(input, parts, next + 1, count + 1, unused, Link::Child),
-                                input[next] == 43 -> append(input, parts, next + 1, count + 1, unused, Link::Adjacent),
-                                input[next] == 126 -> append(input, parts, next + 1, count + 1, unused, Link::Subsequent),
-                                next > stop -> append(input, parts, next, count + 1, unused, Link::Descendant),
+                                input[next] == 62 -> append(input, parts, steps, next + 1, count + 1, Link::Child),
+                                input[next] == 43 -> append(input, parts, steps, next + 1, count + 1, Link::Adjacent),
+                                input[next] == 126 -> append(input, parts, steps, next + 1, count + 1, Link::Subsequent),
+                                next > stop -> append(input, parts, steps, next, count + 1, Link::Descendant),
                                 _ -> Parse::Unsupported
                             }
                         }
