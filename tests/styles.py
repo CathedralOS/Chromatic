@@ -81,6 +81,19 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'main + em'), [10])
         self.assertEqual(query('<div><span>', 'div + span'), [])
 
+    def test_utf8_identifiers(self):
+        source = ('<div id=Ω class="Éco -猫" DATA-中文=中文></div>'
+                  '<p class="éco 🚀"></p><span class="e&#769;co">')
+        self.assertEqual(query(source, 'body > #Ω.Éco.-猫[DATA-中文=中文]'), [3])
+        self.assertEqual(query(source, '#ω'), [])
+        self.assertEqual(query(source, '.éco'), [4])
+        self.assertEqual(query(source, '.🚀 + .e\u0301co'), [5])
+        self.assertEqual(query(source, '[class~=ÉCO i]'), [3])
+        for selector in (b'*, #\x80', b'.\xc3', b'[x=\xed\xa0\x80]'):
+            result = run([ROOT / "build/chromatic", "query", selector], input=source.encode(),
+                         cwd=ROOT, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+
     def test_attribute_presence(self):
         source = '<a HREF data-a class=x>1</a><a href="">2</a><a>3</a>'
         self.assertEqual(query(source, "a[ HreF ]"), [3, 4])
