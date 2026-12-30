@@ -117,8 +117,8 @@ on demand for parsed elements. The next independent steps are
 
 1. Keep template owners and cloning explicit when introducing multiple
    documents. Check adoption across document boundaries.
-2. Add quirks-specific selector matching before extending the renderer to
-   legacy documents.
+2. Apply the mode-aware selector matcher to embedded styles after checking
+   quirks-specific declaration parsing and layout against Chromium.
 3. Preserve explicit namespace, prefix and local name on future DOM
    attribute mutations. The parser's spelling rules apply only to static
    HTML parsing.
@@ -152,7 +152,7 @@ background. It resolves foreground first for `currentColor` and flags any
 unsupported or invalid declarations. Full CSS tokenization, property grammars,
 general shorthand expansion, custom properties, cascade layers and external sheets remain open.
 
-The [selector tests](../tests/omega/css/selectors.omg) exercise 38 groups on native
+The [selector tests](../tests/omega/css/selectors.omg) exercise 45 groups on native
 and Psi. The matcher reserves zero for unsupported or malformed lists and
 one for valid lists with no match. Subtract two from a match to obtain the
 greatest matching specificity, packed as three bytes for ID, class and

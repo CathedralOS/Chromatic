@@ -50,7 +50,9 @@ The [selector matcher](../source/subsystems/css/selectors.omg) takes a lowercase
 HTML element name and accepted DOM attributes. It checks every member of a
 comma-separated list, including nonmatching members. Each compound can
 combine a type or `*` with class and ID selectors. HTML type names ignore
-ASCII case. IDs and class tokens use exact case. Unescaped ASCII identifiers
+ASCII case. IDs and class tokens ignore ASCII case only in full quirks
+mode. They use exact case in limited-quirks and no-quirks documents.
+Unescaped ASCII identifiers
 and comments between complete tokens are supported. Combinators, namespaces,
 escapes and pseudo-classes remain open.
 
