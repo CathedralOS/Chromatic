@@ -81,6 +81,17 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'main + em'), [10])
         self.assertEqual(query('<div><span>', 'div + span'), [])
 
+    def test_structural_queries(self):
+        source = ('<!--c--><main>before<i></i>text<b>gap<!--c--><i></i></b>'
+                  '<!--c--><template><i></i></template>after</main>')
+        self.assertEqual(query(source, ':ROOT:scope:only-child'), [0])
+        self.assertEqual(query(source, ':root > :last-child > main:only-child'), [3])
+        self.assertEqual(query(source, 'main > i:first-child + b i:only-child'), [6])
+        self.assertEqual(query(source, 'main > :first-child, main > :last-child'), [4, 7])
+        self.assertEqual(query(source, 'i:only-child'), [6])
+        self.assertEqual(query(source, 'template > :first-child'), [])
+        self.assertEqual(query(source, ':scope/**/ > head:first-child'), [1])
+
     def test_utf8_identifiers(self):
         source = ('<div id=Ω class="Éco -猫" DATA-中文=中文></div>'
                   '<p class="éco 🚀"></p><span class="e&#769;co">')
@@ -134,6 +145,8 @@ class SelectorQueries(unittest.TestCase):
             ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
             ([""], b"", 65), (["*, [hidden==yes]"], b"<p>", 65),
             (["*, [x~ =y]"], b"<p>", 65), (["[x^=]"], b"<p>", 65),
+            ([":scope, :only-child()"], b"<p>", 65), ([":first-child-x"], b"<p>", 65),
+            ([": :last-child"], b"<p>", 65), ([":root, ::root"], b"<p>", 65),
             (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
         ]:

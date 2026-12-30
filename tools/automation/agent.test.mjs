@@ -372,6 +372,9 @@ test('document query handles are read-only, stable and scoped on both backends',
         removed: [first.nodes[1].handle], order: [first.nodes[0].handle]});
       assert.deepEqual((await page.queryAll('#absent')).nodes, []);
       assert.deepEqual(await page.queryAll('div, td'), first);
+      assert.deepEqual(await page.queryAll(':scope > body > div:first-child'), one);
+      assert.deepEqual(await page.queryAll('div:first-child, :root tr > td:only-child'), first);
+      await assert.rejects(page.queryAll('div, :first-child()'));
       await assert.rejects(page.queryAll(null), /selector/);
       await assert.rejects(page.queryAll('\ud800'), /selector/);
       await assert.rejects(page.queryAll('雪'.repeat(342)), /1024/);
