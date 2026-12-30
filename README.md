@@ -1,6 +1,6 @@
 # Chromatic
 
-Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The native pipeline parses trusted HTML fixtures, resolves a subset of inline CSS, lays out blocks and renders solid backgrounds to PNG. Interactive browsing remains in development.
+Chromatic is a browser engine in Omega with headless automation and desktop browsing as its target workflows. The native pipeline parses trusted HTML fixtures, resolves a subset of inline and embedded CSS, lays out blocks and renders solid backgrounds to PNG. Interactive browsing remains in development.
 
 ## Linux x86-64 quick start
 
@@ -172,7 +172,23 @@ build/selectors/selector_tests </dev/null
 omega run selector_tests.omg </dev/null
 ```
 
-### Inline document colors
+### Embedded stylesheets
+
+```sh
+printf '<!doctype html><style>.sky{height:40px;background-color:teal}</style><div class=sky>' | build/chromatic png >build/sky.png
+python3 tests/sheets.py -v
+python3 tests/sheet_blink.py -v
+```
+
+Use trusted, modern HTML documents with attribute-free `<style>` elements
+and up to 1,024 flat rules in total. The four properties are `color`,
+`background-color`, `width` and `height`. Each property is selected by
+importance, inline priority, selector specificity and document order.
+Later sheets can style earlier elements. Unsupported selectors, at-rules,
+nesting, unsupported declarations in a sheet and mixing rules with foreign
+elements give exit 65 before `style`, `boxes` or `png` writes any output.
+
+### Document colors
 
 ```sh
 printf '<div style="color:teal"><p style="background-color:currentColor">Hi' | build/chromatic style
@@ -188,7 +204,7 @@ declaration. An `ok` row can have no inline style. The status covers only
 that element's style attribute.
 
 The initial foreground is black and the initial background is transparent.
-The diagnostic ignores style elements, external sheets, user agent rules and
+The diagnostic ignores external sheets, user agent rules and
 presentation attributes. CSSOM serialization remains pending.
 The Blink comparisons use a separate script-disabled Chromium process under
 a light color scheme. They check computed values on selected fixtures,
@@ -209,7 +225,7 @@ Children can overflow fixed heights. The diagnostic handles `html`, `body`,
 `div`, `main`, `section`, `header`, `footer`, `nav`, `article` and `aside`.
 
 Use trusted fixtures with a modern HTML doctype. Missing or non-HTML
-doctypes, visible text, unsupported inline declarations, stylesheets,
+doctypes, visible text, unsupported inline declarations, link elements,
 `hidden` and `dir` on rendered blocks give exit 65. Legacy doctype IDs,
 other browser defaults, presentational attributes and quirks mode are
 outside the comparison scope.

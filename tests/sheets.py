@@ -1,0 +1,62 @@
+"""Trusted embedded CSS fixtures, independent of a browser installation."""
+from subprocess import run, PIPE
+import unittest
+
+from boxes import DOCTYPE, boxes
+from styles import styles, row
+from wpt import ROOT
+
+
+class EmbeddedRules(unittest.TestCase):
+    def test_cascade(self):
+        source = DOCTYPE + """
+            <style>
+              #pane { width:100px; height:4px; color:green }
+              .notice { color:purple !important; height:8px }
+              div { color:tomato!important; background-color:currentcolor }
+            </style>
+            <div id=pane class=notice style="color:gold; width:70px"></div>
+            <style>.notice { color:navy!important }</style>"""
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(styles(source, psi=psi)[-2], row("div", "#000080ff", "#000080ff"))
+        self.assertEqual(boxes(source)[-1], ["div", 512, 512, 4480, 256])
+
+    def test_inherited_and_independent_values(self):
+        source = DOCTYPE + ("<style>body{color:red}#x{color:teal}.y{background-color:currentcolor}"
+                            "div{color:blue!important}</style><main class=y>"
+                            "<div class=y id=x></div><aside id=x class=y>")
+        self.assertEqual(styles(source)[-3:], [
+            row("main", "#ff0000ff", "#ff0000ff"),
+            row("div", "#0000ffff", "#0000ffff"),
+            row("aside", "#008080ff", "#008080ff"),
+        ])
+
+    def test_boundaries(self):
+        declaration = "div{height:2px}"
+        source = DOCTYPE + "<style>" + declaration * 1024 + "</style><div>"
+        self.assertEqual(boxes(source)[-1][-1], 128)
+        source = DOCTYPE + "<style>/*" + "x" * 8200 + "}*/div{height:3px}</style><div>"
+        self.assertEqual(boxes(source)[-1][-1], 192)
+
+    def test_unsupported_sheets_emit_nothing(self):
+        invalid = [
+            "div{", "div", "}div{color:red}", "div{width:25%}", "div{color:prose}",
+            "div{.red{color:red}}", "@media all{div{height:2px}}", "@import 'x';",
+            "div,span:hover{color:red}", "body div{color:teal}", "#x>{color:blue}",
+            "div{color:red}" * 1025,
+        ]
+        documents = [DOCTYPE + "<style>" + css + "</style><div>" for css in invalid]
+        documents += ["<style>div{color:red}</style>", DOCTYPE + "<style media=print></style>"]
+        documents += [DOCTYPE + "<svg></svg><style>div{color:red}</style>",
+                      DOCTYPE + "<style>*{color:red}</style><math></math>"]
+        for source in documents:
+            for command in ("style", "boxes", "png"):
+                with self.subTest(source=source[:60], command=command):
+                    result = run([ROOT / "build/chromatic", command], input=source.encode(),
+                                 cwd=ROOT, stdout=PIPE, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (65, b""))
+
+
+if __name__ == "__main__":
+    unittest.main()
