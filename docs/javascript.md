@@ -217,12 +217,18 @@ prologue. It has no access to a page, realm or external services.
   Only the call permits a trailing comma.
 - An expression or initializer may be a number, quoted string, boolean,
   `null`, `this` or an identifier reference. The [grammar](../source/subsystems/javascript/parser/grammar.omg)
-  also handles repeated dot access and calls on those expressions.
-  Properties accept IdentifierName, including reserved words. Calls
-  can nest and take a trailing comma after the last argument. Defer
-  computed properties, spread arguments and private names.
+  also handles repeated [property access](https://tc39.es/ecma262/#sec-property-accessors)
+  and calls on those expressions. Dot properties accept IdentifierName,
+  including reserved words. Calls can nest and take a trailing comma
+  after the last argument. Defer spread arguments and private names.
+- A computed key takes an expression. Its commas stay inside the
+  brackets, even in `var x = f(o[a, b], c), y`. Each open bracket
+  stores its enclosing call depth. The 129th simultaneous computed
+  access returns `Unsupported`. Calls alone use no bracket slots.
+  An unescaped `let` at the start of a statement followed by `[`
+  may introduce a declaration, so defer it even across a line break.
 - Each [assignment operator](https://tc39.es/ecma262/#sec-assignment-operators)
-  must follow a valid target. Accept identifiers and dot properties.
+  must follow a valid target. Accept identifiers, dot properties and computed properties.
   In strict code reject an assignment to `eval` or `arguments`, including
   escaped spellings. Properties with those names are valid targets.
   An assignment can start another assignment on the right. Defer
@@ -235,8 +241,9 @@ prologue. It has no access to a page, realm or external services.
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
   breaks inside comments count. Never insert inside a call argument
-  list. Defer ambiguous continuations such
-  as a computed property or an operator.
+  list or a computed key. Bracket access can continue a quoted
+  expression across a line break, preventing it from acting as a
+  directive. Defer ambiguous operator continuations.
 - A standalone quoted expression can enable strict mode only after its
   statement terminator is known. The next token sees the new strictness.
   A previous legacy escape can instead cause a retrospective error.
