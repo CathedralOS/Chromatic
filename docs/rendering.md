@@ -200,6 +200,16 @@ It checks every argument even after a match. Empty arguments, invalid
 list members, pseudo-elements and deeper nesting reject the whole query.
 Combinators inside negation remain unsupported.
 
+The [matches-any](https://drafts.csswg.org/selectors-4/#matches) selectors
+`:is()` and `:where()` share the same stack. For example,
+`main > :is(a, button):not([hidden])` selects anchors and buttons
+without a hidden attribute. CSS visibility and actionability require
+separate checks. An empty alternative contributes no matches, so
+`:where(,a,)` selects anchors and `:is()` selects nothing. The native
+query rejects unsupported nonempty arguments, including combinators
+inside these functions. Full forgiving parsing remains open. Stylesheets
+still reject both functions. They will need different specificity rules.
+
 Document queries support [namespace prefixes](https://drafts.csswg.org/selectors-4/#type-ns)
 on type and universal selectors. In an HTML-only tree, `*|div` matches
 HTML divs and `*|*` matches all elements. The selectors `|div` and `|*`
