@@ -379,6 +379,13 @@ This is an explicit navigation request with no simulated click or events.
 
 ## Live pages from a trusted origin
 
+For [live HTTP/3](../../docs/origin.md#live-http3) add
+`http3Source: '127.0.0.1'` to a grant for an IPv4 loopback fixture.
+Use `'::1'` with an IPv6 loopback peer. The separate QUIC process
+uses the original DNS authority and extends its native trust roots
+with the supplied CA file. This setting requires the QUIC build and
+cannot be combined with `webSockets`.
+
 Pass `stylesheets: true` to `withOrigin` for [linked CSS](../../docs/origin.md#linked-stylesheets).
 In that mode, `(await page.navigation()).stylesheets` reports the count
 and a failed stylesheet load rejects the whole navigation. Omit the option

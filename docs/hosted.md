@@ -187,6 +187,11 @@ propagate to the caller.
 
 ## HTTP/3 loopback fixtures
 
+<a id="http3"></a>
+
+The QUIC profile builds both the [live browser target](origin.md#live-http3)
+and the pinned target below. Live tests use Node 24, GLib and libidn2.
+
 The separate [QUIC target](../targets/quic/build.omg) renders an HTTPS
 document and up to eight same-origin stylesheets on Linux x86-64.
 It contacts only the selected loopback address. The trusted caller

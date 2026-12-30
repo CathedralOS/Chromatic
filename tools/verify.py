@@ -98,6 +98,7 @@ def checks():
     yield "hosted", "omega build --build-dir build/targets/origin targets/origin/build.omg </dev/null"
     yield "hosted", "python3 tests/origin.py -v"
     yield "quic", "omega build --build-dir build/targets/quic targets/quic/build.omg </dev/null"
+    yield "quic", "omega build --build-dir build/targets/origin_quic targets/origin_quic/build.omg </dev/null"
     yield "quic", "python3 tests/quic.py -v"
     yield "reference", "python3 tests/ahem.py --backend chromium"
     yield "reference", "python3 tests/file_urls.py"
@@ -147,7 +148,7 @@ def validate(inventory):
     roots = sorted(path.name for path in ROOT.glob("*.omg"))
     if roots != ["build.omg"]:
         raise ValueError(f"expected only build.omg at project root, found {roots}")
-    for package in ("source", "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/origin", "targets/fixture", "targets/quic", "targets/encoding"):
+    for package in ("source", "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/origin", "targets/navigation", "targets/origin_quic", "targets/fixture", "targets/quic", "targets/encoding"):
         if not (ROOT / package / "build.omg").is_file():
             raise ValueError(f"missing package entry for {package}")
     check_subsystems(ROOT / "source/subsystems")
