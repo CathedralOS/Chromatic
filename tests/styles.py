@@ -179,6 +179,17 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<div><template><p></p></template><p>', 'p:only-of-type'), [5])
         self.assertEqual(query('<p></p>' + '<b></b>' * 512 + '<P>', 'p:last-of-type'), [516])
 
+    def test_type_positions(self):
+        html = '<main><i></i><b></b><i class=x></i><i></i>text<b></b><i></i></main>'
+        self.assertEqual(query(html, 'main > :nth-of-type(2)'), [6, 8])
+        self.assertEqual(query(html, 'main > :nth-last-of-type(2)'), [5, 7])
+        self.assertEqual(query(html, 'i.x:nth-of-type(2):nth-child(3)'), [6])
+        self.assertEqual(query(html, 'i.x:nth-of-type(1)'), [])
+        self.assertEqual(query(html, 'i:nth-of-type(-n+3):nth-last-of-type(odd)'), [6])
+        self.assertEqual(query(html, 'i:nth-of-type(2n) + i:nth-last-of-type(2)'), [7])
+        self.assertEqual(query(html, ':root:nth-of-type(1):nth-last-of-type(1)'), [0])
+        self.assertEqual(query('<main>' + '<b></b>' * 4097, 'b:nth-last-of-type(4097)'), [4])
+
     def test_type_groups_in_tree_order(self):
         # Cross binary merge boundaries, with shared prefixes and interleaved
         # children. The DOM can allocate siblings out of tree order.
@@ -194,6 +205,10 @@ class SelectorQueries(unittest.TestCase):
                 self.assertEqual(query(html, 'main > :last-of-type'), sorted(last.values()))
                 self.assertEqual(query(html, 'main > :only-of-type'),
                                  sorted(pos for tag, pos in first.items() if last[tag] == pos))
+                self.assertEqual(query(html, 'main > :nth-of-type(3)'),
+                                 [4 + 2 * n for n in range(526, min(count, 789))])
+                self.assertEqual(query(html, 'main > :nth-last-of-type(2)'),
+                                 [4 + 2 * n for n in range(max(0, count - 526), count - 263)])
                 self.assertEqual(query(html, 'main > :last-of-type > i:only-of-type'),
                                  sorted(pos + 1 for pos in last.values()))
         fostered = '<table><div></div><tr><td><div></div></table><div>'

@@ -26,7 +26,7 @@ def main():
             data = fixture(n, distinct)
             selectors = [":first-child[hidden]", ":only-of-type[hidden]"]
             if args.positions:
-                selectors.append(f":nth-last-child({n + 1})")
+                selectors.extend([f":nth-last-child({n + 1})", ":nth-last-of-type(1)[hidden]"])
             for selector in selectors:
                 for binary in args.binaries:
                     command = [binary.resolve(), "query", selector]

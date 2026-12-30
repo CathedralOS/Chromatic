@@ -186,13 +186,13 @@ foster parenting, inert templates and retired bodies. Active SVG and MathML rema
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
-both first-match and ordered queries native matches 174 and rejects 19.
+both first-match and ordered queries native matches 180 and rejects 13.
 Chromium matches all 193. Each backend rejects all 34 invalid cases on
-both operations. Forward and reverse child positions agree on 190/190
+both operations. Typed and untyped child positions agree on 378/378
 additional queries, including negative strides and foster parenting.
 The [sibling index](rendering.md#typed-sibling-cost) skips sorting for
-untyped positions. Next reuse the sorted groups for `:nth-of-type()` and
-`:nth-last-of-type()` and expand coverage of functional pseudo-classes.
+untyped positions. Next separate the scratch storage used by untyped
+queries and expand coverage of functional pseudo-classes.
 
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
