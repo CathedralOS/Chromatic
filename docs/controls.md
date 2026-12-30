@@ -6,8 +6,12 @@ Run these commands from the [project root](../README.md).
 
 The [control projection](../source/subsystems/accessibility/semantics.omg)
 walks a parsed tree in document order. It retains DOM IDs and spans into
-the document for flat `aria-label` names and literal values. The initial
-subset is limited to text and checkbox inputs with simple wrappers.
+the document for flat `aria-label` names and literal values. The session
+owns the [input state table](../source/subsystems/dom/input_state.omg).
+A successful projection initializes its rows. Input updates checkedness
+there without modifying the parsed attributes. Layout and snapshots
+read the same rows. The initial subset is limited to text and checkbox
+inputs with simple wrappers.
 Unsupported markup, other name sources and labels requiring ASCII
 whitespace normalization reject the projection. Passing this check says
 nothing about visibility, focus or actionability.
