@@ -62,6 +62,31 @@ build/tests/selectors/selector_tests </dev/null
 omega run --profile selector tests/omega/build.omg </dev/null
 ```
 
+### Document queries
+
+The [query API](../source/subsystems/css/query.omg) reads the parsed
+document mode and returns one hit per matching element in tree order.
+Each hit pairs a document-local node ID with the element's zero-based
+position among all attached elements. The caller owns the result buffer.
+A new query replaces its contents and a failed query leaves it empty.
+Results are static. Discard IDs when the document is replaced.
+
+```sh
+omega build --build-dir build/tests/query --profile query tests/omega/build.omg </dev/null
+build/tests/query/query_tests </dev/null
+omega run --profile query tests/omega/build.omg </dev/null
+printf '<div id=Start><p class=note>' | build/chromatic query '.note, #start'
+python3 tests/styles.py -v
+python3 tests/style_blink.py -v
+```
+
+The example prints 3 and 4 on separate lines. The implied `html`, `head`
+and `body` elements occupy positions 0 through 2. A query can match the
+template element itself. Its detached contents are outside the document.
+No matches produce empty output with exit 0. Unsupported lists or active
+foreign elements give exit 65 before output. The CLI takes one selector
+list of at most 1,024 bytes. Incorrect arguments give exit 64.
+
 ### Embedded stylesheets
 
 ```sh

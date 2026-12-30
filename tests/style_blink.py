@@ -1,21 +1,43 @@
-"""Compare style diagnostics to getComputedStyle on the pinned Chromium backend."""
+"""Compare style diagnostics to getComputedStyle and querySelectorAll on the pinned Chromium backend."""
 import json
 from subprocess import PIPE, run
 import unittest
 
-from styles import ROOT, styles
+from styles import ROOT, query, styles
 from corpus import UPSTREAM
 
 
-def reference(inputs):
-    result = run(["node", "tools/reference/styles.mjs"], cwd=ROOT,
+def reference(inputs, *, queries=False):
+    flags = ["--queries"] if queries else []
+    result = run(["node", "tools/reference/styles.mjs", *flags], cwd=ROOT,
                  input=json.dumps(inputs).encode(), stdout=PIPE, timeout=75, check=True)
     output = json.loads(result.stdout)
     pin = UPSTREAM["chromium"]
     if (output["backend"] != "chromium" or output["revision"] != "@" + pin["commit"]
             or output["version"].split("/")[1] != pin["version"]):
         raise ValueError("Chromium reference revision drift")
-    return output["styles"]
+    return output["queries" if queries else "styles"]
+
+
+class DocumentQueries(unittest.TestCase):
+    def test_documents(self):
+        doctypes = ("", "<!doctype html>",
+                    '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
+        fixtures = [
+            ('<div id=Ab class="one NEXT"><span class=Next></span><p id=Ab>',
+             ["*", "DIV#ab.next, span.NEXT", "#Ab", ".next", ".one.NEXT", "p, div, #Ab"]),
+            ('<body><body class=x><!--a--><table><div id=D class=x></div><td class=X>'
+             '<template><span class=x></template></table><p class=x>',
+             ["*", "td, #d, .x, div", "template", ".X", "body.x", "span, tr"]),
+            ('<div class=x></div><frameset><frame id=F>',
+             ["*", ".x", "frame#f", "FRAME#F", "body, frameset", "#F, html"]),
+        ]
+        inputs = [{"html": prefix + html, "selectors": selectors}
+                  for prefix in doctypes for html, selectors in fixtures]
+        for item, rows in zip(inputs, reference(inputs, queries=True), strict=True):
+            for selector, expected in zip(item["selectors"], rows, strict=True):
+                with self.subTest(source=item["html"], selector=selector):
+                    self.assertEqual(query(item["html"], selector), expected)
 
 
 class ComputedColors(unittest.TestCase):

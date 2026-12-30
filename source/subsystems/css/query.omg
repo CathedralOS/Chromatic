@@ -1,0 +1,94 @@
+use subsystems/css/selectors.omg;
+use subsystems/dom/traversal.omg;
+use subsystems/dom/tree.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// IDs address this store only. The zero-based element ordinal is a
+// portable observation for comparing independently constructed trees.
+public data Hit [copy] {
+    id: u64;
+    ordinal: u64;
+}
+
+public data Status [copy] {
+    case Ready;
+    case Unsupported;
+    case InvalidTree;
+    case Exhausted;
+}
+
+machine visit(
+    store: @|tree|::Store,
+    selector: @[u8],
+    results: @mutable |buffer|::DynamicBuffer<Hit>,
+    pos: |traversal|::Position,
+    ordinal: u64,
+    remaining: u64
+) -> Status
+    terminates by remaining
+    reaches |virtual_memory|::OsPageMemory
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let id: u64 = pos.index;
+    let status: Status = match {
+        pos.failed -> Status::InvalidTree,
+        id == 0 -> Status::Ready,
+        remaining == 0 || id >= nodes.length || ordinal >= nodes.length -> Status::InvalidTree,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
+            match {
+                !(node.kind in |tree|::Kind::Element) -> visit(store, selector, results, next, ordinal, remaining - 1),
+                !(node.space in |tree|::Space::Html) -> Status::Unsupported,
+                node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Status::InvalidTree,
+                _ -> {
+                    let rank: u64 = |selectors|::match_in_mode(store.mode, selector, @bytes[node.start..node.name_end], @bytes[node.name_end + 1..node.stop]);
+                    match {
+                        rank == 0 -> Status::Unsupported,
+                        rank > 1 && !|buffer|::push_in_place::<Hit>(results, Hit { id: id, ordinal: ordinal }) -> Status::Exhausted,
+                        _ -> visit(store, selector, results, next, ordinal + 1, remaining - 1)
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+// Return one static result per matching element in active document
+// order. On any failure the caller receives an empty result buffer.
+public machine select_all(
+    store: @|tree|::Store,
+    selector: @[u8],
+    results: @mutable |buffer|::DynamicBuffer<Hit>
+) -> Status
+    reaches |virtual_memory|::OsPageMemory
+{
+    |buffer|::clear::<Hit>(results);
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let status: Status = match {
+        nodes.length == 0 -> Status::InvalidTree,
+        _ -> {
+            let root: |tree|::Node = nodes[0];
+            match {
+                !(root.kind in |tree|::Kind::Document) || root.parent != 0 || root.next != 0 || root.previous != 0 -> Status::InvalidTree,
+                (root.first == 0) != (root.last == 0) || root.first >= nodes.length -> Status::InvalidTree,
+                nodes[root.first].parent != 0 || nodes[root.first].previous != 0 -> Status::InvalidTree,
+                |selectors|::match_in_mode(store.mode, selector, "html", "") == 0 -> Status::Unsupported,
+                _ -> {
+                    let first: |traversal|::Position = |traversal|::Position { index: root.first, depth: 0, failed: false };
+                    visit(store, selector, results, first, 0, nodes.length - 1)
+                }
+            }
+        }
+    };
+    match status in Status::Ready {
+        true -> {},
+        false -> {
+            |buffer|::clear::<Hit>(results);
+        }
+    };
+    status
+}

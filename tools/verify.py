@@ -51,6 +51,7 @@ def checks():
         ("components", "component", "build/tests/components/component_tests"),
         ("rgb", "rgb", "build/tests/rgb/rgb_tests"),
         ("selectors", "selector", "build/tests/selectors/selector_tests"),
+        ("query", "query", "build/tests/query/query_tests"),
         ("edit", "edit", "build/tests/edit/edit_tests"),
         ("raster", "raster", "build/tests/raster/raster_tests"),
     ):

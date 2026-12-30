@@ -158,6 +158,12 @@ one for valid lists with no match. Subtract two from a match to obtain the
 greatest matching specificity, packed as three bytes for ID, class and
 type counts. The matcher rejects counts that exceed a byte.
 
+[Document queries](rendering.md#document-queries) use the parsed mode to
+match class and ID selectors. The native engine agrees with pinned Chromium
+on 54/54 selector lists over nine local documents. The comparison checks
+the ordered element positions, including duplicate IDs, foster parenting,
+inert templates and retired bodies. Active SVG and MathML remain open.
+
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
 its computed colors and next node in document order. [Comparisons with
