@@ -1,0 +1,451 @@
+// Unhinted quadratic outlines for the exact hash-verified DejaVu Sans 2.37 file.
+// https://learn.microsoft.com/en-us/typography/opentype/spec/glyf
+// The fixed-size scratch bounds are specific to the pinned face. Its largest
+// simple glyph has 852 points and its maximum contour count is 43.
+// Preserve original design units. End indices are inclusive. Flag bit 0 means
+// on-curve. Consumers form implied midpoints between neighboring off-curve points.
+public data Outline {
+    count: u64;
+    contours: u64;
+    flags: [u8; 1024];
+    x: [i32; 1024];
+    y: [i32; 1024];
+    ends: [u64; 64];
+}
+
+machine word(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length, input.length - i >= 2
+    ensures result <= 65535
+    reaches none
+{
+    (input[i] as u64) * 256 + (input[i + 1] as u64)
+}
+
+machine long_word(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length, input.length - i >= 4
+    ensures result <= 4294967295
+    reaches none
+{
+    word(input, i) * 65536 + word(input, i + 2)
+}
+
+machine signed(
+    value: u64
+) -> i32
+    requires value <= 65535
+    ensures result >= -32768, result <= 32767
+    reaches none
+{
+    transition value < 32768 {
+        true -> value as i32,
+        false -> (value as i32) - 65536
+    }
+}
+
+machine signed_byte(
+    value: u8
+) -> i32
+    ensures result >= -128, result <= 127
+    reaches none
+{
+    transition value < 128 {
+        true -> value as i32,
+        false -> (value as i32) - 256
+    }
+}
+
+// Fixed table indices are part of this face's pin. Still check tag, size
+// and extent in the sfnt directory before constructing any table view.
+machine table(
+    font: @[u8],
+    slot: u64,
+    tag: u64,
+    length: u64
+) -> u64
+    requires font.length == 759720, slot < 20
+    reaches none
+{
+    let pos: u64 = 12 + 16 * slot;
+    let offset: u64 = long_word(font, pos + 8);
+    let actual: u64 = long_word(font, pos + 12);
+    let key: u64 = long_word(font, pos);
+    transition {
+        key != tag || actual != length || offset > font.length || length > font.length - offset -> 0,
+        _ -> offset
+    }
+}
+
+machine endpoints(
+    raw: @[u8],
+    ends: @mutable [u64],
+    base: u64,
+    i: u64,
+    prev: u64
+) -> u64
+    requires i <= ends.length, ends.length <= 64, base <= 1024
+    terminates by ends.length - i
+    reaches none
+{
+    let cursor: u64 = 10 + i * 2;
+    let result: u64 = match {
+        i == ends.length -> prev,
+        cursor > raw.length || raw.length - cursor < 2 -> 0,
+        _ -> {
+            let next: u64 = word(raw, cursor) + 1;
+            match {
+                next <= prev || next > 1024 - base -> 0,
+                _ -> {
+                    ends[i] = base + next - 1;
+                    endpoints(raw, ends, base, i + 1, next)
+                }
+            }
+        }
+    };
+    result
+}
+
+// Expand each repeated flag once. Higher bits describe the X/Y streams.
+// A TrueType flag repeat count is the number of additional occurrences.
+machine flags(
+    raw: @[u8],
+    pos: u64,
+    output: @mutable [u8],
+    i: u64,
+    left: u64,
+    flag: u8
+) -> u64
+    requires i <= output.length
+    terminates by output.length - i
+    reaches none
+{
+    let result: u64 = match {
+        i == output.length -> pos,
+        left > 0 -> {
+            output[i] = flag;
+            flags(raw, pos, output, i + 1, left - 1, flag)
+        },
+        pos >= raw.length -> 0,
+        _ -> {
+            let byte: u8 = raw[pos];
+            let repeated: bool8 = (byte & 8u8) != 0;
+            match {
+                byte >= 128 || (repeated && raw.length - pos < 2) -> 0,
+                repeated && raw.length - pos >= 2 -> {
+                    let count: u64 = raw[pos + 1] as u64;
+                    match count < output.length - i {
+                        false -> 0,
+                        true -> {
+                            output[i] = byte;
+                            flags(raw, pos + 2, output, i + 1, count, byte)
+                        }
+                    }
+                },
+                _ -> {
+                    output[i] = byte;
+                    flags(raw, pos + 1, output, i + 1, 0, byte)
+                }
+            }
+        }
+    };
+    result
+}
+
+// Deltas are independent streams across all contours of the simple glyph.
+machine axis(
+    raw: @[u8],
+    pos: u64,
+    flags: @[u8],
+    values: @mutable [i32],
+    i: u64,
+    previous: i32,
+    short_bit: u8,
+    same_bit: u8
+) -> u64
+    requires i <= flags.length, flags.length == values.length
+    terminates by flags.length - i
+    reaches none
+{
+    let result: u64 = match {
+        pos > raw.length || previous < -32768 || previous > 32767 -> 0,
+        i == flags.length -> pos,
+        _ -> {
+            let small: bool8 = (flags[i] & short_bit) != 0;
+            let same: bool8 = (flags[i] & same_bit) != 0;
+            let delta: i32 = match {
+                small && pos < raw.length && same -> raw[pos] as i32,
+                small && pos < raw.length -> 0i32 - (raw[pos] as i32),
+                !small && !same && raw.length - pos >= 2 -> signed(word(raw, pos)),
+                _ -> 0
+            };
+            let step: u64 = match {
+                small -> 1,
+                same -> 0,
+                _ -> 2
+            };
+            match {
+                step > raw.length - pos || delta < -32768 || delta > 32767 -> 0,
+                _ -> {
+                    let next: i32 = previous + delta;
+                    values[i] = next;
+                    axis(raw, pos + step, flags, values, i + 1, next, short_bit, same_bit)
+                }
+            }
+        }
+    };
+    result
+}
+
+// Instruction bytes are bounded and skipped. No hint program executes.
+machine skip_instructions(
+    raw: @[u8],
+    pos: u64
+) -> u64
+    reaches none
+{
+    let end: u64 = match {
+        pos > raw.length || raw.length - pos < 2 -> 0,
+        _ -> {
+            let size: u64 = word(raw, pos);
+            match size <= raw.length - pos - 2 {
+                true -> pos + 2 + size,
+                false -> 0
+            }
+        }
+    };
+    end
+}
+
+machine simple(
+    raw: @[u8],
+    n: u64,
+    dx: i32,
+    dy: i32,
+    outline: @mutable Outline
+) -> bool8
+    requires n > 0, n <= 64
+    reaches none
+{
+    let begin: u64 = outline.count;
+    let contour: u64 = outline.contours;
+    let ok: bool8 = match {
+        begin >= 1024 || contour > 64 - n -> false,
+        _ -> {
+            let points: u64 = endpoints(raw, @mutable outline.ends[contour..contour + n], begin, 0, 0);
+            let start: u64 = skip_instructions(raw, 10 + n * 2);
+            match {
+                start == 0 || points == 0 || points > 1024 - begin -> false,
+                _ -> {
+                    let end: u64 = begin + points;
+                    let xs: u64 = flags(raw, start, @mutable outline.flags[begin..end], 0, 0, 0);
+                    let ys: u64 = axis(raw, xs, @outline.flags[begin..end], @mutable outline.x[begin..end], 0, dx, 2, 16);
+                    let stop: u64 = axis(raw, ys, @outline.flags[begin..end], @mutable outline.y[begin..end], 0, dy, 4, 32);
+                    match {
+                        xs == 0 || ys == 0 || stop == 0 || stop > raw.length || raw.length - stop > 3 -> false,
+                        _ -> {
+                            outline.count = end;
+                            outline.contours = contour + n;
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+data Task [copy] {
+    glyph: u64;
+    pos: u64;
+    dx: i32;
+    dy: i32;
+    parts: u64;
+}
+
+data Stack {
+    tasks: [Task; 5];
+    size: u64;
+}
+
+// Every composite in this pin uses unscaled XY translations. Reject
+// transforms, point attachments and unknown bits rather than guessing.
+machine components(
+    raw: @[u8],
+    task: Task,
+    stack: @mutable Stack
+) -> bool8
+    reaches none
+{
+    let p: u64 = task.pos;
+    let ok: bool8 = match {
+        p < 10 || p > raw.length || raw.length - p < 6 || task.parts >= 8 -> false,
+        task.dx < -32768 || task.dx > 32767 || task.dy < -32768 || task.dy > 32767 -> false,
+        _ -> {
+            let bits: u64 = word(raw, p);
+            let child: u64 = word(raw, p + 2);
+            let wide: bool8 = (bits & 1u64) != 0;
+            let more: bool8 = (bits & 32u64) != 0;
+            let program: bool8 = (bits & 256u64) != 0;
+            let depth: u64 = stack.size;
+            // Require ARGS_ARE_XY_VALUES and UNSCALED_COMPONENT_OFFSET.
+            // Other accepted bits select wide arguments, grid rounding,
+            // more components, hint instructions and USE_MY_METRICS.
+            // Hinting and advances have no effect on design coordinates.
+            match {
+                (bits & 0x1002u64) != 0x1002u64 || (bits & 0xecd8u64) != 0 || child >= 6253 -> false,
+                (wide && raw.length - p < 8) || depth >= 5 || (more && depth >= 4) || (more && program) -> false,
+                _ -> {
+                    let size: u64 = match wide {
+                        true -> 8,
+                        false -> 6
+                    };
+                    let x: i32 = match wide && raw.length - p >= 8 {
+                        true -> signed(word(raw, p + 4)),
+                        false -> signed_byte(raw[p + 4])
+                    };
+                    let y: i32 = match wide && raw.length - p >= 8 {
+                        true -> signed(word(raw, p + 6)),
+                        false -> signed_byte(raw[p + 5])
+                    };
+                    match {
+                        size > raw.length - p || x < -32768 || x > 32767 || y < -32768 || y > 32767 -> false,
+                        _ -> {
+                            let next: u64 = p + size;
+                            let stop: u64 = match program {
+                                true -> skip_instructions(raw, next),
+                                false -> next
+                            };
+                            let index: u64 = match more {
+                                true -> {
+                                    stack.tasks[depth] = Task {
+                                        glyph: task.glyph,
+                                        pos: next,
+                                        dx: task.dx,
+                                        dy: task.dy,
+                                        parts: task.parts + 1
+                                    };
+                                    depth + 1
+                                },
+                                false -> depth
+                            };
+                            match {
+                                index >= 5 || (!more && (stop == 0 || stop > raw.length || raw.length - stop > 3)) -> false,
+                                _ -> {
+                                    stack.tasks[index] = Task {
+                                        glyph: child,
+                                        pos: 10,
+                                        dx: task.dx + x,
+                                        dy: task.dy + y,
+                                        parts: 0
+                                    };
+                                    stack.size = index + 1;
+                                    true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Process each component in order. A finite work budget also bounds
+// malformed reference cycles without assuming glyph-ID monotonicity.
+machine drain(
+    loca: @[u8],
+    glyf: @[u8],
+    stack: @mutable Stack,
+    outline: @mutable Outline,
+    budget: u64
+) -> bool8
+    requires loca.length == 25016
+    terminates by budget
+    reaches none
+{
+    let depth: u64 = stack.size;
+    let ok: bool8 = match {
+        depth == 0 -> true,
+        depth > 5 || budget == 0 -> false,
+        _ -> {
+            let task: Task = stack.tasks[depth - 1];
+            stack.size = depth - 1;
+            match task.glyph < 6253 {
+                false -> false,
+                true -> {
+                    let lo: u64 = long_word(loca, task.glyph * 4);
+                    let hi: u64 = long_word(loca, task.glyph * 4 + 4);
+                    let done: bool8 = match {
+                        lo > hi || hi > glyf.length -> false,
+                        lo == hi -> true,
+                        hi - lo < 10 -> false,
+                        _ -> {
+                            let raw: @[u8] = @glyf[lo..hi];
+                            let count: u64 = word(raw, 0);
+                            match {
+                                count == 65535 -> components(raw, task, stack),
+                                count > 0 && count <= 64 -> simple(raw, count, task.dx, task.dy, outline),
+                                _ -> false
+                            }
+                        }
+                    };
+                    match done {
+                        true -> drain(loca, glyf, stack, outline, budget - 1),
+                        false -> false
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Only for the immutable slice previously accepted by pinned_font::verified.
+// On failure the live ranges are empty. Never read outside count/contours.
+public machine decode(
+    font: @[u8],
+    glyph: u64,
+    outline: @mutable Outline
+) -> bool8
+    reaches none
+{
+    outline.count = 0;
+    outline.contours = 0;
+    let ok: bool8 = match {
+        font.length != 759720 || glyph >= 6253 -> false,
+        long_word(font, 0) != 65536 || word(font, 4) != 20 -> false,
+        _ -> {
+            let head: u64 = table(font, 11, 0x68656164, 54);
+            let maxp: u64 = table(font, 16, 0x6d617870, 32);
+            let loca: u64 = table(font, 15, 0x6c6f6361, 25016);
+            let glyf: u64 = table(font, 10, 0x676c7966, 557508);
+            match {
+                head == 0 || head > font.length - 54 || maxp == 0 || maxp > font.length - 32 -> false,
+                loca == 0 || loca > font.length - 25016 || glyf == 0 || glyf > font.length - 557508 -> false,
+                word(font, head + 18) != 2048 || word(font, head + 50) != 1 || word(font, maxp + 4) != 6253 -> false,
+                _ -> {
+                    mutable stack: Stack;
+                    stack.size = 1;
+                    stack.tasks[0] = Task { glyph: glyph, pos: 10, dx: 0, dy: 0, parts: 0 };
+                    drain(@font[loca..loca + 25016], @font[glyf..glyf + 557508], @mutable stack, outline, 32)
+                }
+            }
+        }
+    };
+    let ready: bool8 = match ok {
+        true -> true,
+        false -> {
+            outline.count = 0;
+            outline.contours = 0;
+            false
+        }
+    };
+    ready
+}
