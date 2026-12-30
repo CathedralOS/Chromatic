@@ -1,3 +1,4 @@
+use subsystems/input/caret.omg as positions;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
 // Both offsets are byte counts. The active text occupies storage[..length].
@@ -39,21 +40,6 @@ machine valid(
     reaches none
 {
     caret <= text.length && (caret == text.length || (text[caret] & 0xc0u8) != 0x80u8) && |bytes|::valid_utf8(text) && single_line(text, 0)
-}
-
-machine printable(
-    text: @[u8],
-    i: u64
-) -> bool8
-    requires i <= text.length
-    terminates by text.length - i
-    reaches none
-{
-    transition {
-        i == text.length -> true,
-        text[i] < 32 || text[i] > 126 -> false,
-        _ -> printable(text, i + 1)
-    }
 }
 
 // Shift from the right so the unread suffix survives overlapping writes.
@@ -101,10 +87,9 @@ machine write(
     }
 }
 
-// Inserting into printable ASCII or at either end accepts single-line
-// UTF-8. Interior edits of other text require grapheme segmentation.
-// Validate every fallible condition before shifting a single byte.
-public machine insert(
+// Endpoints are always boundaries. Check interior positions before
+// shifting a single byte, even for a one-byte insertion.
+public machine insert_with<const Locate: |positions|::Locate>(
     storage: @mutable [u8],
     state: @mutable State,
     text: @[u8]
@@ -117,7 +102,7 @@ public machine insert(
         length > storage.length || caret > length || text.length > storage.length - length -> false,
         !valid(@storage[..length], caret) || !valid(text, 0) -> false,
         text.length == 0 -> true,
-        caret != 0 && caret != length && !printable(@storage[..length], 0) -> false,
+        caret != 0 && caret != length && (|positions|::neighbors::<Locate>(@storage[..length], caret) in |positions|::Neighbors::Unsupported) -> false,
         _ -> {
             make_room(storage, caret, length, text.length);
             write(@mutable storage[caret..caret + text.length], text, 0);
@@ -129,34 +114,81 @@ public machine insert(
     ok
 }
 
-// Shift one byte to the left and clear the vacated final slot.
+public machine insert(
+    storage: @mutable [u8],
+    state: @mutable State,
+    text: @[u8]
+) -> bool8
+    reaches none
+{
+    insert_with::<|positions|::ascii>(storage, state, text)
+}
+
+// Shift the suffix left in one pass and clear every vacated byte.
 machine erase(
     active: @mutable [u8],
-    index: u64
+    index: u64,
+    width: u64
 )
-    requires index < active.length
+    requires index <= active.length
     terminates by active.length - index
     reaches none
 {
-    match index + 1 < active.length {
+    match index < active.length && width > 0 {
         true -> {
-            let byte: u8 = active[index + 1];
+            let byte: u8 = match width < active.length - index {
+                true -> active[index + width],
+                false -> 0
+            };
             active[index] = byte;
         },
-        false -> {
-            active[index] = 0;
-        }
+        false -> {}
     };
-    transition index + 1 < active.length {
-        true -> erase(active, index + 1),
+    transition index < active.length && width > 0 {
+        true -> erase(active, index + 1, width),
         false -> {}
     }
 }
 
-// Home and End apply to all valid text. Only printable ASCII has the
-// single-byte movement and deletion semantics implemented here. A key
-// that reaches an edge of supported text succeeds without changing it.
-public machine press(
+machine move_or_erase(
+    active: @mutable [u8],
+    state: @mutable State,
+    key: Key,
+    offset: u64,
+    left: u64,
+    right: u64
+) -> bool8
+    requires left <= offset, offset <= right, right <= active.length
+    reaches none
+{
+    let ok: bool8 = match key {
+        Key::Left -> {
+            state.caret = left;
+            true
+        },
+        Key::Right -> {
+            state.caret = right;
+            true
+        },
+        Key::Backspace -> {
+            let width: u64 = offset - left;
+            erase(active, left, width);
+            state.length = active.length - width;
+            state.caret = left;
+            true
+        },
+        Key::Delete -> {
+            let width: u64 = right - offset;
+            erase(active, offset, width);
+            state.length = active.length - width;
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+public machine press_with<const Locate: |positions|::Locate>(
     storage: @mutable [u8],
     state: @mutable State,
     key: Key
@@ -166,7 +198,7 @@ public machine press(
     let length: u64 = state.length;
     let caret: u64 = state.caret;
     let ok: bool8 = match {
-        key in Key::Space -> insert(storage, state, " "),
+        key in Key::Space -> insert_with::<Locate>(storage, state, " "),
         length > storage.length || caret > length || !valid(@storage[..length], caret) -> false,
         key in Key::Home -> {
             state.caret = 0;
@@ -176,27 +208,25 @@ public machine press(
             state.caret = length;
             true
         },
-        !printable(@storage[..length], 0) -> false,
-        (key in Key::Left) && caret > 0 -> {
-            state.caret = caret - 1;
-            true
-        },
-        (key in Key::Right) && caret < length -> {
-            state.caret = caret + 1;
-            true
-        },
-        (key in Key::Backspace) && caret > 0 -> {
-            erase(@mutable storage[..length], caret - 1);
-            state.length = length - 1;
-            state.caret = caret - 1;
-            true
-        },
-        (key in Key::Delete) && caret < length -> {
-            erase(@mutable storage[..length], caret);
-            state.length = length - 1;
-            true
-        },
-        _ -> true
+        _ ->
+            match |positions|::neighbors::<Locate>(@storage[..length], caret) {
+                |positions|::Neighbors::Unsupported -> false,
+                |positions|::Neighbors::Ready { left, right } ->
+                    match left <= caret && caret <= right && right <= length {
+                        true -> move_or_erase(@mutable storage[..length], state, key, caret, left, right),
+                        false -> false
+                    }
+            }
     };
     ok
+}
+
+public machine press(
+    storage: @mutable [u8],
+    state: @mutable State,
+    key: Key
+) -> bool8
+    reaches none
+{
+    press_with::<|positions|::ascii>(storage, state, key)
 }
