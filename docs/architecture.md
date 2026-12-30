@@ -107,7 +107,17 @@ leaves the input to another production. The parser chooses whether a
 slash can start division and whether a closing brace continues a
 template. The scanner never infers those choices from prior tokens.
 With `a?.5:b` it recognizes only `?` and leaves `.5` for a number.
-The `lexical` profile runs both sets of checks in one process.
+The [numeric scanner](../source/subsystems/javascript/numbers.omg)
+returns a byte end, a classification and a BigInt suffix flag. The
+caller supplies strictness. Legacy octal and non-octal leading zeros
+stay distinct. In a non-strict script `07.x` starts with `07` and a
+property dot, while `08.1` is one decimal token. Signs belong to
+operators except inside an exponent. Preserve the original span for
+conversion. Do not use the suffix flag or advance past an error.
+A backslash or unclassified non-ASCII byte after the literal requires
+identifier handling. The scanner reports that boundary as unsupported.
+
+The `lexical` profile runs all three sets of checks in one process.
 
 ```sh
 omega build --build-dir build/tests/lexical --profile lexical tests/omega/build.omg </dev/null

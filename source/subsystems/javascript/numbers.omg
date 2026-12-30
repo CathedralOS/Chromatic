@@ -1,0 +1,179 @@
+use subsystems/javascript/trivia.omg;
+
+// ECMA-262 NumericLiteral and Annex B. Preserve the source spelling
+// for a later value conversion. A failed scan never supplies a value.
+public data Kind [copy] {
+    case Absent;
+    case Invalid;
+    case Unsupported;
+    case Decimal;
+    case Binary;
+    case Octal;
+    case Hex;
+    case LegacyOctal;
+    case LegacyDecimal;
+}
+
+public data Literal [copy] {
+    kind: Kind;
+    next: u64;
+    bigint: bool8;
+}
+
+machine digit(
+    byte: u8,
+    radix: u8
+) -> bool8
+    reaches none
+{
+    (byte >= 48 && byte <= 57 && byte - 48 < radix) || (radix == 16 && ((byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)))
+}
+
+// Only step over a separator with a digit on each side. An exposed
+// underscore is an invalid identifier start immediately after a number.
+machine digits(
+    input: @[u8],
+    i: u64,
+    radix: u8,
+    separators: bool8
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let valid: bool8 = i < input.length && digit(input[i], radix);
+    let paired: bool8 = separators && input.length - i >= 3 && input[i + 1] == 95 && digit(input[i + 2], radix);
+    transition {
+        !valid -> i,
+        paired -> digits(input, i + 2, radix, separators),
+        _ -> digits(input, i + 1, radix, separators)
+    }
+}
+
+machine finish(
+    input: @[u8],
+    i: u64,
+    kind: Kind,
+    allow_bigint: bool8
+) -> Literal
+    requires i <= input.length
+    ensures i <= result.next, result.next <= input.length
+    reaches none
+{
+    let big: bool8 = allow_bigint && i < input.length && input[i] == 110;
+    let stop: u64 = match big {
+        true -> i + 1,
+        false -> i
+    };
+    let byte: u8 = match stop < input.length {
+        true -> input[stop],
+        false -> 0
+    };
+    let form: Kind = match {
+        byte == 36 || byte == 95 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || digit(byte, 10) -> Kind::Invalid,
+        byte == 92 -> Kind::Unsupported,
+        byte >= 128 && !|trivia|::line_at(input, stop) && |trivia|::unicode_space(input, stop) == 0 -> Kind::Unsupported,
+        _ -> kind
+    };
+    let literal: Literal = Literal { kind: form, next: stop, bigint: big };
+    literal
+}
+
+machine based(
+    input: @[u8],
+    i: u64,
+    radix: u8,
+    kind: Kind
+) -> Literal
+    requires i <= input.length
+    ensures i <= result.next, result.next <= input.length
+    reaches none
+{
+    let stop: u64 = digits(input, i, radix, true);
+    transition {
+        stop == i -> Literal { kind: Kind::Invalid, next: i, bigint: false },
+        _ -> finish(input, stop, kind, true)
+    }
+}
+
+// The integer part is already consumed, or i points to the dot
+// of a leading-dot literal with a known decimal digit after it.
+machine decimal(
+    input: @[u8],
+    i: u64,
+    kind: Kind
+) -> Literal
+    requires i <= input.length
+    ensures i <= result.next, result.next <= input.length
+    reaches none
+{
+    let fraction: bool8 = i < input.length && input[i] == 46;
+    let end: u64 = match fraction {
+        true -> digits(input, i + 1, 10, true),
+        false -> i
+    };
+    let power: bool8 = end < input.length && (input[end] == 69 || input[end] == 101);
+    let result: Literal = match power {
+        true -> {
+            let first: u64 = match end + 1 < input.length && (input[end + 1] == 43 || input[end + 1] == 45) {
+                true -> end + 2,
+                false -> end + 1
+            };
+            let stop: u64 = digits(input, first, 10, true);
+            match stop == first {
+                true -> Literal { kind: Kind::Invalid, next: first, bigint: false },
+                false -> finish(input, stop, kind, false)
+            }
+        },
+        false -> finish(input, end, kind, !fraction && (kind in Kind::Decimal))
+    };
+    result
+}
+
+// A leading-zero integer containing 8 or 9 can take a fraction
+// and exponent. A legacy octal integer ends before a following dot.
+machine legacy(
+    input: @[u8],
+    i: u64
+) -> Literal
+    requires i <= input.length
+    ensures i <= result.next, result.next <= input.length
+    reaches none
+{
+    let octal: u64 = digits(input, i, 8, false);
+    let whole: u64 = digits(input, octal, 10, false);
+    transition {
+        octal < input.length && (input[octal] == 56 || input[octal] == 57) -> decimal(input, whole, Kind::LegacyDecimal),
+        _ -> finish(input, octal, Kind::LegacyOctal, false)
+    }
+}
+
+public machine scan(
+    input: @[u8],
+    start: u64,
+    strict: bool8
+) -> Literal
+    requires start <= input.length
+    ensures start <= result.next, result.next <= input.length
+    reaches none
+{
+    let result: Literal = match {
+        start < input.length && input[start] == 46 && start + 1 < input.length && digit(input[start + 1], 10) -> decimal(input, start, Kind::Decimal),
+        start == input.length || !digit(input[start], 10) -> Literal { kind: Kind::Absent, next: start, bigint: false },
+        input[start] != 48 -> decimal(input, digits(input, start, 10, true), Kind::Decimal),
+        start + 1 == input.length -> decimal(input, start + 1, Kind::Decimal),
+        _ -> {
+            let byte: u8 = input[start + 1];
+            match {
+                byte == 98 || byte == 66 -> based(input, start + 2, 2, Kind::Binary),
+                byte == 111 || byte == 79 -> based(input, start + 2, 8, Kind::Octal),
+                byte == 120 || byte == 88 -> based(input, start + 2, 16, Kind::Hex),
+                !digit(byte, 10) -> decimal(input, start + 1, Kind::Decimal),
+                strict -> Literal { kind: Kind::Invalid, next: start + 1, bigint: false },
+                _ -> legacy(input, start + 1)
+            }
+        }
+    };
+    result
+}
