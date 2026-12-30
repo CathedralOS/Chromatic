@@ -171,7 +171,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/9669050a33fe2d7c7766209dbb2a59a15a4d6832/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/3e29b7c4fbd382ae8b1d970314e2b79079bd10a8/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -425,16 +425,23 @@ marks a skipped tail. Status 3 includes redirects in this command. The
 hops on success. A malformed count, oversized URL or truncated tail ends
 the worker.
 
-For `cors`, `cors-stream`, `cors-permit` or `cors-events` startup, send four length-prefixed fields before the CHO1
+For `cors`, `cors-stream`, `cors-permit`, `cors-events` or `cors-put` startup,
+send four length-prefixed fields before the CHO1
 greeting. They contain the URL, numeric peer, one raw byte granting
 OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
-word 65,533 has no arguments. A buffered reply begins with four-byte
+word 65,533 has no arguments for reads. A buffered reply begins with four-byte
 status and header length values, followed by at most 8,192 bytes of
 exposed CRLF header lines and up to 65,536 body bytes. A refused read
 has envelope status 1 and zero payload. Invalid command scope or framing
 ends the session.
 
-For `cors-stream` and `cors-permit`, each frame has a one-byte tag and a two-byte
+For `cors-put`, use OPTIONS permission 1 and an empty X-Requested-With
+field. Append a four-byte big-endian maximum body size from 1 to 65,536
+at startup. At runtime follow word 65,533 with one length-prefixed
+nonempty body within the maximum. A second command, truncated body
+or invalid size ends the worker before another preflight can begin.
+
+For `cors-stream`, `cors-permit` and `cors-put`, each frame has a one-byte tag and a two-byte
 big-endian payload length. Tag 1 carries the four-byte status and up to
 8,192 filtered CRLF bytes. Tag 2 carries 1 to 2,048 decoded bytes. Reply
 to each of these frames with one raw byte, 1 to continue or 0 to stop.
@@ -501,7 +508,7 @@ drops unread events and completes a pending read.
 ## Anonymous CORS reads
 
 The [TCP worker](../targets/origin/cors.omg) and [HTTP/3 worker](../targets/origin_quic/cors.omg)
-allow a trusted application to read one exact resource on a second
+allow a trusted application to read or [write once](#write-once) to one exact resource on a second
 HTTPS origin. Configure it on a direct numeric profile with ordinary,
 unstyled navigation. The workers share the [startup grant and response
 framing](../targets/navigation/cors.omg).
@@ -515,6 +522,7 @@ grant at startup. Never derive this grant from page content.
 | `allowOptions` | Explicit boolean permission for an OPTIONS preflight when required |
 | `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
 | `stream` | Optional literal `true` selects acknowledged streaming in place of the buffered call. |
+| `putLimit` | Optional integer from 1 to 65,536 grants [one PUT](#write-once). Requires `allowOptions: true` and excludes all read options. |
 | `events` | Optional literal `true` selects [anonymous EventSource](#receive-cross-origin-events). Omit `stream` and `requestedWith`. Set `allowOptions` to false. |
 
 To use HTTP/3, add the same `http3Source` used for page navigation.
@@ -535,7 +543,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/9669050a33fe2d7c7766209dbb2a59a15a4d6832/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/3e29b7c4fbd382ae8b1d970314e2b79079bd10a8/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -597,6 +605,28 @@ before the callback. A failure, cancellation or end of the worker
 clears the entry. The monotonic lifetime starts before OPTIONS and
 follows Access-Control-Max-Age, capped at two hours. An absent field
 allows five seconds and zero disables reuse. No response is cached.
+
+### Write once
+
+Use `cors.putLimit` to authorize one anonymous PUT after visiting the
+source page. Call `browser.withCorsPut(url, bytes, callback)` with a
+nonempty `Uint8Array` no larger than the startup limit. The launcher
+copies the bytes before queuing the operation. Omit `stream`, `events`,
+`requestedWith` and `preflightCache`. As for reads, select direct numeric
+peers for both origins. DNSSEC and Alt-Svc are separate profiles.
+
+Both transports require fresh permission for PUT and Content-Type via
+OPTIONS. The upload uses `application/octet-stream` and carries the
+source Origin without cookies or other credentials. Sharing checks,
+response coding, budgets, acknowledgement and cancellation follow
+[streamed reads](#stream-a-shared-response). Only the filtered response
+enters the callback. A refusal before sharing skips the callback.
+
+The worker spends the grant before OPTIONS, even if the preflight fails.
+Navigating again never renews it. The worker never follows redirects or
+replays a PUT after 307, 308 or 421. Cancellation and failure can occur
+after the server has already applied a write. Verify the outcome before
+authorizing another worker to submit it.
 
 ### Receive cross-origin events
 

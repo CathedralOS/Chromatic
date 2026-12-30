@@ -1,3 +1,4 @@
+use {network_hosted_cors}/put.omg as upload;
 use {network_hosted_cors}/permit.omg;
 use {chromatic_navigation}/channel.omg;
 use {network_sse}/stream.omg as sse;
@@ -12,7 +13,7 @@ use {network_hosted_http}/pinning.omg;
 use {network_hosted_cors}/browser.omg as sharing;
 use worker.omg;
 
-machine get(
+machine run(
     permission: @|frame|::Permission,
     app: @mutable |browser|::Browser,
     preflight: @mutable |permit|::Cache,
@@ -38,9 +39,33 @@ machine get(
                 allow_options: permission.options,
                 trust_file: @grant.ca[..ca_length]
             };
-            match grant.cors == |frame|::Delivery::Events {
-                true -> blocks? subscribe(app, @route, @permission.address[..length]),
-                false -> {
+            match grant.cors {
+                |frame|::Delivery::Events -> blocks? subscribe(app, @route, @permission.address[..length]),
+                |frame|::Delivery::Put -> {
+                    mutable body: [u8; 65536];
+                    let size: u64 = blocks? |frame|::body_length(permission.put_limit, @mutable body);
+                    match size > 0 && size <= 65536 {
+                        false -> 64,
+                        true -> {
+                            let put_grant: |upload|::Grant = |upload|::Grant {
+                                target: route,
+                                allow_put: true,
+                                max_upload: permission.put_limit
+                            };
+                            mutable output: |binary|::Channel;
+                            let result: |sharing|::Result = blocks? |upload|::put_to::<|binary|::Channel, |frame|::publish>(
+                                app,
+                                @put_grant,
+                                @permission.address[..length],
+                                @body[..size],
+                                limits(),
+                                @mutable output
+                            );
+                            |binary|::finish_response(@output, result.outcome == |sharing|::OK)
+                        }
+                    }
+                },
+                _ -> {
                     let request: |stream|::Request = |stream|::Request {
                         address: @permission.address[..length],
                         accept: "",
@@ -48,13 +73,7 @@ machine get(
                         requested_with: @permission.requested_with[..header_length]
                     };
                     mutable output: |binary|::Channel;
-                    let limits: |stream|::Limits = |stream|::Limits {
-                        max_encoded: |frame|::MAX_ENCODED,
-                        max_decoded: |frame|::MAX_DECODED,
-                        header_ms: |frame|::HEADER_MS,
-                        idle_ms: |frame|::IDLE_MS,
-                        total_ms: |frame|::TOTAL_MS
-                    };
+                    let limits: |stream|::Limits = limits();
                     let response: |sharing|::Result = match grant.cors == |frame|::Delivery::CachedStream {
                         true -> {
                             blocks? |stream|::get_with_permit::<|binary|::Channel, |frame|::publish>(app, @route, @request, limits, preflight, @mutable output)
@@ -89,6 +108,17 @@ machine get(
         }
     };
     code
+}
+
+machine limits(
+) -> |stream|::Limits {
+    |stream|::Limits {
+        max_encoded: |frame|::MAX_ENCODED,
+        max_decoded: |frame|::MAX_DECODED,
+        header_ms: |frame|::HEADER_MS,
+        idle_ms: |frame|::IDLE_MS,
+        total_ms: |frame|::TOTAL_MS
+    }
 }
 
 // The profile and its exact grant stay exclusively borrowed until a

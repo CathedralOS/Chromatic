@@ -76,7 +76,7 @@ class QuicCors(origin_cors.Cors):
         for line in (self.ca.parent / "seen.log").read_text().splitlines():
             version, name, authority, method, path, cookie = line.split()
             self.assertEqual(version, "h3")
-            self.assertIn(method, ("OPTIONS", "GET"))
+            self.assertIn(method, ("OPTIONS", "GET", "PUT"))
             self.assertNotIn("/leak", path)
             self.assertEqual(name, authority.split(":")[0])
             self.assertIn("https://" + authority, (self.source, self.destination))

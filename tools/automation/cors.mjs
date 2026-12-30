@@ -1,9 +1,10 @@
+import {types} from 'node:util';
 import {consumeBody} from './transfer.mjs';
 
 // The destination is a trusted setup input. Copy the complete grant ahead
 // of any asynchronous operation. Runtime reads only send a control word.
 export function authorizeCors(source, grant, numeric) {
-  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events', 'preflightCache'];
+  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events', 'preflightCache', 'putLimit'];
   if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
       Reflect.ownKeys(grant).some(key => !fields.includes(key)) ||
       !fields.slice(0, 3).every(key => Object.hasOwn(grant, key))) throw new TypeError('Invalid CORS grant');
@@ -19,6 +20,12 @@ export function authorizeCors(source, grant, numeric) {
   if (cached && (grant.preflightCache !== true || !stream || !allowOptions || !requestedWith)) {
     throw new TypeError('Invalid CORS preflight cache grant');
   }
+  const put = Object.hasOwn(grant, 'putLimit');
+  const putLimit = put ? grant.putLimit : 0;
+  if (put && (!Number.isInteger(putLimit) || putLimit < 1 || putLimit > 65536 ||
+      !allowOptions || stream || cached || events || Object.hasOwn(grant, 'requestedWith'))) {
+    throw new TypeError('Invalid CORS PUT grant');
+  }
   const target = typeof url === 'string' && url.length <= 4363 && URL.parse(url);
   if (!target || target.protocol !== 'https:' || target.origin === source || target.href !== url ||
       !url.startsWith(target.origin + '/') || url.includes('#') || !numeric(peer) ||
@@ -27,16 +34,21 @@ export function authorizeCors(source, grant, numeric) {
     throw new TypeError('Invalid CORS grant');
   }
   const fieldsToSend = [Buffer.from(url), Buffer.from(peer), Buffer.of(Number(allowOptions)), Buffer.from(requestedWith)];
-  const setup = Buffer.concat(fieldsToSend.flatMap(bytes => {
+  const frames = fieldsToSend.flatMap(bytes => {
     const length = Buffer.alloc(4);
     length.writeUInt32BE(bytes.length);
     return [length, bytes];
-  }));
+  });
   let mode = 'cors';
-  if (events) mode = 'cors-events';
+  if (put) {
+    mode = 'cors-put';
+    const maximum = Buffer.alloc(4);
+    maximum.writeUInt32BE(putLimit);
+    frames.push(maximum);
+  } else if (events) mode = 'cors-events';
   else if (cached) mode = 'cors-permit';
   else if (stream) mode = 'cors-stream';
-  return Object.freeze({url, peer, setup, stream, events, mode, destination: target.origin});
+  return Object.freeze({url, peer, setup: Buffer.concat(frames), stream, events, mode, putLimit, destination: target.origin});
 }
 
 export async function readCors(read) {
@@ -66,10 +78,24 @@ function filteredHeaders(fields) {
   return Object.freeze(headers);
 }
 
+// Copy before joining the navigation queue. A mutable caller view
+// cannot replace the granted body while the page operation is pending.
+export function putCommand(bytes, maximum) {
+  if (!types.isUint8Array(bytes)) throw new TypeError('Expected a Uint8Array body');
+  // Read the actual view size even if a subclass shadows byteLength.
+  const length = Reflect.get(Uint8Array.prototype, 'byteLength', bytes);
+  if (!Number.isInteger(length) || length < 1 || length > maximum) throw new RangeError('PUT body outside grant');
+  const packet = Buffer.alloc(8 + length);
+  packet.writeUInt32BE(65533);
+  packet.writeUInt32BE(length, 4);
+  packet.set(bytes, 8);
+  return packet;
+}
+
 // A refusal has no status or fields. Only a valid head enters the
 // callback scope. After that, a failure may follow a decoded prefix.
-export async function corsSession(read, send, run) {
-  send(Buffer.of(0, 0, 255, 253));
+export async function corsSession(read, send, run, command = Buffer.of(0, 0, 255, 253)) {
+  send(command);
   const header = await read(3);
   const length = header.readUInt16BE(1);
   if (header[0] === 5 && !length) return null;
