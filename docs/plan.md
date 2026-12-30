@@ -206,12 +206,14 @@ as `%20`. WPT and Node reject that host. Follow the
 when handling forbidden domain code points.
 
 The [native record](../source/subsystems/url/absolute.omg) handles
-absolute and relative HTTP(S) URLs with ASCII domains, IPv4 and IPv6. The
+absolute and relative HTTP(S), WS(S) and FTP URLs with ASCII domains,
+IPv4 and IPv6. Scheme identity controls default port elision and whether
+a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 216 valid and 197 invalid cases, with zero failures and
-574 unrun. Of those, 566 use unsupported syntax or bases and eight require query
+Native and Psi match 243 valid and 200 invalid cases, with zero failures and
+544 unrun. Of those, 536 use unsupported syntax or bases and eight require query
 parameter serialization. The runner checks the digest of unrun indices
 so changes in coverage are visible. Invalid syntax, unsupported behavior
 and exhausted storage have separate outcomes.
@@ -230,7 +232,7 @@ four decimal octets without leading zeros. The parser keeps a separate
 zero can expand during serialization. The authority parser recognizes
 a port only after the closing bracket.
 
-Next extend scheme support, IDNA, query serialization, credentials,
+Next implement IDNA, query serialization, credentials,
 non-special schemes and file paths. Separate opaque origin identity
 from the string `null`. Parsing alone grants no network authority.
 

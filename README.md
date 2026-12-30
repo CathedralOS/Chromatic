@@ -69,8 +69,8 @@ omega run component_tests.omg </dev/null
 ```
 
 The [authority parser](source/subsystems/url/authority.omg) uses a caller
-buffer at least as large as the UTF-8 input. It handles absolute HTTP(S)
-with ASCII domains, IPv4, bracketed IPv6 and decimal ports. A numeric final label
+buffer at least as large as the UTF-8 input. It parses absolute HTTP(S), WS(S)
+and FTP URLs with ASCII domains, IPv4, bracketed IPv6 and decimal ports. A numeric final label
 selects the IPv4 parser, including short forms and hexadecimal or octal
 numbers. The URL serializer writes four decimal octets. The parser decodes
 host escapes after finding the port and path. The [IPv6 parser](source/subsystems/url/ipv6.omg)
@@ -86,7 +86,7 @@ Both machines run without network authority.
 The [absolute URL record](source/subsystems/url/absolute.omg) indexes
 the canonical URL in an output buffer. The diagnostic accepts length-prefixed
 UTF-8 inputs. A null base selects absolute parsing. An explicit empty
-base fails even with an absolute input. A supported HTTP(S) base enables
+base fails even with an absolute input. A supported base enables
 relative resolution, including scheme-relative URLs and query or fragment
 replacement. The diagnostic limits each input, base and intermediate
 resolved URL to 4,096 bytes and reads batches smaller than 32 KiB.

@@ -99,6 +99,26 @@ class URLBatch(unittest.TestCase):
         self.assertEqual(rows[3:5], [{"failure": True}, {"failure": True}])
         self.assertEqual(rows[5]["hostname"], "abc.123site")
 
+    def test_network_schemes(self):
+        cases = [
+            ("Ws://EXAMPLE.org:080", None, "ws://example.org/"),
+            ("WSS://[::1]:0443?q", None, "wss://[::1]/?q"),
+            ("WsS://A:80/x", None, "wss://a:80/x"),
+            ("FTP:0x7f.1:0021/x", None, "ftp://127.0.0.1/x"),
+            ("//EXAMPLE:443", "ws://base/", "ws://example:443/"),
+            ("wSS:next", "wss://base/x/y", "wss://base/x/next"),
+            ("ftp:other", "wss://base/x/y", "ftp://other/"),
+            ("WSS:other", "ftp://base/x/y", "wss://other/"),
+            ("WS:next", "http://example.org/", "ws://next/"),
+            ("//B:80", "ftp://a", "ftp://b:80/"),
+        ]
+        rows = native("native", [(url, base) for url, base, _ in cases])
+        for (_, _, href), row in zip(cases, rows, strict=True):
+            with self.subTest(href=href):
+                self.assertEqual(row["href"], href)
+                self.assertEqual(row["origin"], "/".join(href.split("/")[:3]))
+                self.assertEqual(row["protocol"], href.split("//")[0])
+
     def test_relative(self):
         base = "HTTPS://EXAMPLE.org:0443/x/y?q#f"
         cases = [
