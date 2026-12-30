@@ -228,15 +228,16 @@ and quantifiers in legacy, Unicode and UnicodeSets modes. It also checks
 970 ranges with escapes, repeated quantifiers,
 225 ordered pairs of decimal bounds, 66 cases
 with stray delimiters, 600 combinations of scoped flags and 420 binary
-property escapes. The
+property escapes outside classes. Another 630 cases use binary properties
+as class members or range endpoints. The
 [shared runner](../tests/javascript/syntax_reference.py) never evaluates
 the generated code or matches input against a pattern.
 
 | Grammar | Total | Agreed | Disagreed | Unsupported | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native Script | 4,150 | 4,150 | 0 | 0 | 0 |
-| Chromium Script | 4,150 | 4,135 | 15 | 0 | 0 |
-| Firefox FunctionBody | 4,150 | 4,135 | 15 | 0 | 0 |
+| Native Script | 4,780 | 4,780 | 0 | 0 | 0 |
+| Chromium Script | 4,780 | 4,765 | 15 | 0 | 0 |
+| Firefox FunctionBody | 4,780 | 4,765 | 15 | 0 | 0 |
 
 Both browsers accepted the same 15 reversed ranges. The smallest
 example here is `/a{2147483648,2147483647}/`. Both rejected
@@ -256,7 +257,7 @@ source spelling intact. It never launches a browser or evaluates a script.
 
 | Pinned input | Total | Agreed | Disagreed | Unsupported | Skipped | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Parse and early error negatives | 8,965 | 1,624 | 0 | 7,136 | 0 | 205 |
+| Parse and early error negatives | 8,965 | 1,636 | 0 | 7,124 | 0 | 205 |
 | Script acceptance controls | 230 | 213 | 0 | 17 | 0 | 0 |
 
 The 205 unrun negatives require Module grammar. Unsupported means the
