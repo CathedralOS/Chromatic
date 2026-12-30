@@ -95,12 +95,13 @@ async function openSession(documents, assertActive, html, executable, profile, l
 
   async function act(handle, command, text) {
     const target = snapshots.resolve(handle);
+    const focusAction = command === 'O' || command === 'o';
     const checkbox = command === 'C' || command === '+' || command === '-';
     if (checkbox && target.role !== 'checkbox') throw new Error('Expected a checkbox');
-    if (target.role === 'checkbox' && !checkbox && command !== 'K' && command !== 'O') {
+    if (target.role === 'checkbox' && !checkbox && command !== 'K' && !focusAction) {
       throw new Error('Expected a text field');
     }
-    if (target.readonly && command !== 'O') throw new Error('Read-only target');
+    if (target.readonly && !focusAction) throw new Error('Read-only target');
     const payload = command === 'T' || command === 't';
     const size = payload ? Buffer.byteLength(text) : 0;
     if (size > 4096) throw new RangeError('Text exceeds 4096 bytes');
@@ -194,6 +195,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
       return snapshots.decode(payload);
     }),
     focus: handle => timed(() => act(handle, 'O')),
+    blur: handle => timed(() => act(handle, 'o')),
     click: handle => timed(() => act(handle, 'C')),
     setChecked: (handle, checked) => timed(() => act(handle, checked ? '+' : '-')),
     press: (handle, code) => timed(() => {

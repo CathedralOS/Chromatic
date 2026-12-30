@@ -119,6 +119,13 @@ function documentSession({page, close}) {
       if (exceptionDetails) throw new Error('Could not inspect target');
       const {error, x, y, checked} = result.value;
       if (error) throw new Error(error);
+      if (operation === 'blur') {
+        const blurred = await page('Runtime.callFunctionOn', {
+          objectId: object.objectId, functionDeclaration: blurControl.toString(), returnByValue: true,
+        });
+        if (blurred.result.value !== true) throw new Error('Target did not release focus');
+        return;
+      }
       if (operation === 'setChecked' && checked === value) return;
       if (operation !== 'click' && operation !== 'setChecked') {
         await page('DOM.focus', {backendNodeId});
@@ -186,6 +193,7 @@ function documentSession({page, close}) {
     links: async () => links.project(accessibilityLinks(await tree())),
     snapshot,
     focus: handle => act(handle, 'focus'),
+    blur: handle => act(handle, 'blur'),
     click: handle => act(handle, 'click'),
     setChecked: (handle, checked) => act(handle, 'setChecked', checked),
     press(handle, code) {
@@ -218,6 +226,12 @@ function selectField() {
   return document.activeElement === this && this.selectionStart === 0 && this.selectionEnd === this.value.length;
 }
 
+function blurControl() {
+  const previous = document.activeElement;
+  this.blur();
+  return previous === this ? document.activeElement !== this : document.activeElement === previous;
+}
+
 function inspectTarget(operation, space) {
   if (!(this instanceof HTMLElement) || !this.isConnected || this.ownerDocument !== document) {
     return {error: 'Invalid target'};
@@ -226,9 +240,10 @@ function inspectTarget(operation, space) {
     return {error: 'Disabled target'};
   }
   const checkbox = this instanceof HTMLInputElement && this.type === 'checkbox';
+  const focusAction = operation === 'focus' || operation === 'blur';
   const pointer = operation === 'click' || operation === 'setChecked';
   if (pointer && !checkbox) return {error: 'Expected a checkbox'};
-  if (!pointer && !(checkbox && (space || operation === 'focus'))) {
+  if (!pointer && !(checkbox && (space || focusAction))) {
     if (!(this instanceof HTMLTextAreaElement ||
           (this instanceof HTMLInputElement && this.type === 'text'))) {
       return {error: 'Expected a text field'};
@@ -236,7 +251,7 @@ function inspectTarget(operation, space) {
     if (operation === 'fill' && (!(this instanceof HTMLInputElement) || this.maxLength >= 0)) {
       return {error: 'Expected a single-line text field without maxlength'};
     }
-    if (operation !== 'focus' && (this.readOnly || this.matches('[aria-readonly="true" i]'))) {
+    if (!focusAction && (this.readOnly || this.matches('[aria-readonly="true" i]'))) {
       return {error: 'Read-only target'};
     }
   }

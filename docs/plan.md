@@ -442,7 +442,9 @@ one, unstyled checkboxes occupy 13×13 pixels with 20px horizontal advance.
 Text fields occupy 185×21 and start one pixel lower when the same line
 contains a checkbox. The observed collapsed gap is 4px. Reject wrapping
 and wrappers until general inline layout and font metrics replace these
-Linux defaults. The [checkbox state machine](../source/subsystems/input/checkbox.omg)
+Linux defaults. The [document interaction state](../source/subsystems/input/interaction.omg)
+tracks focus and an outstanding press. A blur request only releases
+focus from the selected control. The [checkbox state machine](../source/subsystems/input/checkbox.omg)
 checks eligibility on press and release, moves focus and toggles the live
 checked state only on matching release. A five-action replay across two
 checkboxes matches the pinned browser's control states and deltas.

@@ -202,6 +202,7 @@ test('activation rejects out-of-scope, disabled, wrapped and unsupported control
       await assert.rejects(unsupported.setChecked(handle, false), /Unsupported native control geometry/);
       await assert.rejects(unsupported.setChecked(handle, true), /Unsupported native control geometry/);
       await assert.rejects(unsupported.focus(handle), /Unsupported native control geometry/);
+      await assert.rejects(unsupported.blur(handle), /Unsupported native control geometry/);
       assert.equal(await unsupported.query(':focus'), null);
       await assert.rejects(unsupported.click(handle), /Unsupported native control geometry/);
       await assert.rejects(unsupported.press(handle, 'Space'), /Unsupported native control geometry/);
