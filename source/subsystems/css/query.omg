@@ -1,3 +1,6 @@
+use subsystems/html/forms/checked.omg;
+use subsystems/dom/input_state.omg;
+use subsystems/html/forms/state.omg as forms;
 use subsystems/css/matching/sibling_index.omg as ranks;
 use subsystems/css/matching/complex.omg;
 use subsystems/css/matching/relationships.omg;
@@ -27,6 +30,7 @@ machine visit(
     selector: @[u8],
     positions: @[|ranks|::ChildRow],
     types: @[|ranks|::TypeRow],
+    choices: @[|forms|::Entry],
     parts: @[|complex|::Part],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
     limit: u64,
@@ -50,23 +54,23 @@ machine visit(
             let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
             match {
                 !(node.kind in |tree|::Kind::Element) ->
-                    visit(store, selector, positions, types, parts, results, limit, first_only, next, ordinal, remaining - 1),
+                    visit(store, selector, positions, types, choices, parts, results, limit, first_only, next, ordinal, remaining - 1),
                 !(node.space in |tree|::Space::Html) -> Status::Unsupported,
                 node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Status::InvalidTree,
                 // Keep validating the active document after a first hit.
                 // A later foreign element still invalidates the response.
                 first_only && results.length != 0 ->
-                    visit(store, selector, positions, types, parts, results, limit, first_only, next, ordinal + 1, remaining - 1),
+                    visit(store, selector, positions, types, choices, parts, results, limit, first_only, next, ordinal + 1, remaining - 1),
                 _ -> {
                     let rank: u64 = match parts.length == 0 {
                         true -> |selectors|::match_in_mode(store.mode, selector, @bytes[node.start..node.name_end], @bytes[node.name_end + 1..node.stop]),
-                        false -> |relationships|::matches(store, selector, positions, types, parts, id)
+                        false -> |relationships|::matches(store, selector, positions, types, choices, parts, id)
                     };
                     match {
                         rank == 0 -> Status::Unsupported,
                         rank > 1 && results.length >= limit -> Status::Limit,
                         rank > 1 && !|buffer|::push_in_place::<Hit>(results, Hit { id: id, ordinal: ordinal }) -> Status::Exhausted,
-                        _ -> visit(store, selector, positions, types, parts, results, limit, first_only, next, ordinal + 1, remaining - 1)
+                        _ -> visit(store, selector, positions, types, choices, parts, results, limit, first_only, next, ordinal + 1, remaining - 1)
                     }
                 }
             }
@@ -78,6 +82,7 @@ machine visit(
 data Sizes [copy] {
     children: u64;
     types: u64;
+    choices: u64;
 }
 
 machine sizes(
@@ -90,7 +95,7 @@ machine sizes(
 {
     mutable next: Sizes = needed;
     let result: Sizes = match {
-        parts.length == 0 || (needed.children != 0 && needed.types != 0) -> needed,
+        parts.length == 0 || (needed.children != 0 && needed.types != 0 && needed.choices != 0) -> needed,
         _ -> {
             match parts[0].needs.position {
                 true -> {
@@ -104,6 +109,12 @@ machine sizes(
                 },
                 false -> {}
             };
+            match parts[0].needs.checked {
+                true -> {
+                    next.choices = count;
+                },
+                false -> {}
+            };
             sizes(@parts[1..], count, next)
         }
     };
@@ -114,6 +125,7 @@ machine sizes(
 machine indexed(
     store: @|tree|::Store,
     selector: @[u8],
+    choices: @[|forms|::Entry],
     parts: @[|complex|::Part],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
     limit: u64,
@@ -146,6 +158,7 @@ machine indexed(
                                 selector,
                                 |buffer|::as_slice::<|ranks|::ChildRow>(@children),
                                 |buffer|::as_slice::<|ranks|::TypeRow>(@types),
+                                choices,
                                 parts,
                                 results,
                                 limit,
@@ -166,9 +179,55 @@ machine indexed(
     status
 }
 
+// Build form state only for queries that use :checked. Like sibling
+// ranks this scratch storage belongs to one query, including failures.
+machine prepare(
+    store: @|tree|::Store,
+    live: @[|input_state|::Row],
+    selector: @[u8],
+    parts: @[|complex|::Part],
+    results: @mutable |buffer|::DynamicBuffer<Hit>,
+    limit: u64,
+    first_only: bool8,
+    first: |traversal|::Position,
+    count: u64,
+    needed: Sizes
+) -> Status
+    requires count > 0
+    reaches |virtual_memory|::OsPageMemory
+{
+    let result: Status = match |buffer|::allocate_zeroed::<|forms|::Entry>(needed.choices) {
+        |buffer|::CreateOutcome::Failed -> Status::Exhausted,
+        |buffer|::CreateOutcome::Ok { buffer as owned } -> {
+            mutable table: |buffer|::DynamicBuffer<|forms|::Entry> = move owned;
+            let state_result: |checked|::Result = match needed.choices == 0 {
+                true -> |checked|::Result::Ready,
+                false -> |checked|::build(store, live, |buffer|::as_mut_slice::<|forms|::Entry>(@mutable table))
+            };
+            let status: Status = match state_result {
+                |checked|::Result::Invalid -> Status::InvalidTree,
+                |checked|::Result::Unsupported -> Status::Unsupported,
+                |checked|::Result::Ready -> {
+                    let choices: @[|forms|::Entry] = |buffer|::as_slice::<|forms|::Entry>(@table);
+                    mutable empty: [|ranks|::ChildRow; 1];
+                    mutable no_types: [|ranks|::TypeRow; 1];
+                    match needed.children != 0 || needed.types != 0 {
+                        true -> indexed(store, selector, choices, parts, results, limit, first_only, first, count, needed),
+                        false -> visit(store, selector, @empty[..0], @no_types[..0], choices, parts, results, limit, first_only, first, 0, count - 1)
+                    }
+                }
+            };
+            |buffer|::release::<|forms|::Entry>(move table);
+            status
+        }
+    };
+    result
+}
+
 // Return one static result per matching element in active document
 // order. On any failure the caller receives an empty result buffer.
-machine collect(
+public machine collect(
+    live: @[|input_state|::Row],
     store: @|tree|::Store,
     selector: @[u8],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
@@ -182,12 +241,13 @@ machine collect(
     // The 1024-byte session and CLI limit admits at most 512 compounds.
     mutable empty: [|ranks|::ChildRow; 1];
     mutable no_types: [|ranks|::TypeRow; 1];
+    mutable none_checked: [|forms|::Entry; 1];
     mutable parts: [|complex|::Part; 512];
     let first: |traversal|::Position = |traversal|::document(nodes);
     let status: Status = match {
         nodes.length == 0 || first.failed -> Status::InvalidTree,
         |selectors|::match_in_mode(store.mode, selector, "html", "") != 0 ->
-            visit(store, selector, @empty[..0], @no_types[..0], @parts[..0], results, limit, first_only, first, 0, nodes.length - 1),
+            visit(store, selector, @empty[..0], @no_types[..0], @none_checked[..0], @parts[..0], results, limit, first_only, first, 0, nodes.length - 1),
         _ ->
             match |complex|::parse(selector, @mutable parts[..]) {
                 |complex|::Parse::Unsupported -> Status::Unsupported,
@@ -196,12 +256,8 @@ machine collect(
                     match {
                         count == 0 || count > parts.length -> Status::Unsupported,
                         _ -> {
-                            let needed: Sizes = sizes(@parts[..count], nodes.length, Sizes { children: 0, types: 0 });
-                            match needed.children != 0 || needed.types != 0 {
-                                true -> indexed(store, selector, @parts[..count], results, limit, first_only, first, nodes.length, needed),
-                                false ->
-                                    visit(store, selector, @empty[..0], @no_types[..0], @parts[..count], results, limit, first_only, first, 0, nodes.length - 1)
-                            }
+                            let needed: Sizes = sizes(@parts[..count], nodes.length, Sizes { children: 0, types: 0, choices: 0 });
+                            prepare(store, live, selector, @parts[..count], results, limit, first_only, first, nodes.length, needed)
                         }
                     }
             }
@@ -222,7 +278,8 @@ public machine select_first(
 ) -> Status
     reaches |virtual_memory|::OsPageMemory
 {
-    collect(store, selector, results, 1, true)
+    mutable empty: [|input_state|::Row; 1];
+    collect(@empty[..0], store, selector, results, 1, true)
 }
 
 public machine select_bounded(
@@ -233,7 +290,8 @@ public machine select_bounded(
 ) -> Status
     reaches |virtual_memory|::OsPageMemory
 {
-    collect(store, selector, results, limit, false)
+    mutable empty: [|input_state|::Row; 1];
+    collect(@empty[..0], store, selector, results, limit, false)
 }
 
 public machine select_all(

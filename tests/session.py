@@ -318,6 +318,26 @@ class SessionTests(unittest.TestCase):
         record = pack(">III", 10, 5, len(href)) + b"Shown" + href
         self.assertEqual(result.stdout, READY + b"\0" + opening(record))
 
+    def test_checked_query_state(self):
+        source = opening(b'<input type=checkbox checked>')
+        first = b'M' + opening(b':checked')
+        all_checked = b'F' + opening(b':checked')
+        original = b'F' + opening(b'[checked]')
+        node = pack('>I', 4)
+        hit = b'\0' + opening(pack('>II', 4, 3))
+        snapshot = b'\0' + opening(pack('>IBII', 4, 3, 0, 0))
+        commands = (first + b'C' + node + b'SC' + node + first + all_checked + original
+                    + b'K' + node + all_checked + first + b'Q')
+        result = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + hit + UNSUPPORTED + snapshot + READY
+                         + READY * 2 + hit + READY + hit * 2)
+
+        # A failed projection can leave partial rows. Selectors still read markup.
+        source = opening(b'<input type=checkbox><div hidden></div><input type=checkbox checked>')
+        result = run(COMMAND, input=source + b'S' + first + b'Q', stdout=PIPE, timeout=5,
+                     check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + b'\0' + opening(pack('>II', 6, 5)))
+
     def test_checkbox_commands(self):
         source = b"<input type=checkbox><input type=checkbox disabled>"
         click = b"C" + pack(">I", 4)

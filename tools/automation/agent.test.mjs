@@ -398,6 +398,27 @@ test('document title limit counts UTF-8 bytes after whitespace collapse', async 
   }
 });
 
+test('checked queries observe live input without rewriting HTML', async () => {
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open('<input type=checkbox aria-label="Done">');
+      assert.equal(await page.query(':checked'), null);
+      const input = await page.query('input');
+      const box = find(await page.snapshot(), 'checkbox', 'Done');
+      await page.click(box.handle);
+      assert.deepEqual(await page.query(':checked'), input);
+      assert.deepEqual((await page.queryAll('input:checked')).nodes, [input]);
+      assert.equal(await page.getAttribute(input.handle, 'checked'), null);
+      assert.equal(find(await page.snapshot(), 'checkbox', 'Done').checked, 'true');
+      await page.press(box.handle, 'Space');
+      assert.equal(await page.query(':checked'), null);
+      assert.deepEqual(await page.query('input:not(:checked)'), input);
+      assert.equal(find(await page.snapshot(), 'checkbox', 'Done').checked, 'false');
+      await page.close();
+    });
+  }
+});
+
 test('first match shares query identity above the snapshot limit', async () => {
   for (const backend of ['native', 'chromium']) {
     await withBrowser({backend}, async browser => {

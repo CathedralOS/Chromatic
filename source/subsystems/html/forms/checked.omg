@@ -1,0 +1,168 @@
+use subsystems/html/forms/state.omg as forms;
+use subsystems/html/forms/options.omg;
+use subsystems/html/forms/radios.omg;
+use subsystems/dom/input_state.omg;
+use subsystems/dom/attributes.omg;
+use subsystems/dom/traversal.omg;
+use subsystems/dom/tree.omg;
+use subsystems/infra/ascii.omg;
+
+public data Result [copy] {
+    case Ready;
+    case Invalid;
+    case Unsupported;
+}
+
+machine radio(
+    entries: @mutable [|forms|::Entry],
+    groups: @mutable [|radios|::Group],
+    bytes: @[u8],
+    id: u64,
+    offset: u64
+) -> Result
+    requires id < entries.length, offset <= bytes.length
+    reaches none
+{
+    let result: Result = match |attributes|::lookup(bytes, "name", offset) {
+        |attributes|::Lookup::Value { start, stop } -> {
+            match {
+                start > stop || stop > bytes.length -> Result::Invalid,
+                start == stop -> {
+                    entries[id].checked = true;
+                    Result::Ready
+                },
+                // Explicit form reassociation requires a document ID index.
+                |forms|::present(@bytes[offset..], "form") -> Result::Unsupported,
+                !|radios|::mark(entries, groups, bytes, id, start, stop) -> Result::Unsupported,
+                _ -> Result::Ready
+            }
+        },
+        |attributes|::Lookup::Absent -> {
+            entries[id].checked = true;
+            Result::Ready
+        },
+        _ -> Result::Invalid
+    };
+    result
+}
+
+machine control(
+    entries: @mutable [|forms|::Entry],
+    groups: @mutable [|radios|::Group],
+    live: @[|input_state|::Row],
+    bytes: @[u8],
+    id: u64,
+    offset: u64
+) -> Result
+    requires id < entries.length, offset <= bytes.length
+    reaches none
+{
+    let result: Result = match |attributes|::lookup(bytes, "type", offset) {
+        |attributes|::Lookup::Value { start, stop } -> {
+            match {
+                start > stop || stop > bytes.length -> Result::Invalid,
+                |ascii|::matches_lower(@bytes[start..stop], "checkbox", 0) -> {
+                    entries[id].checked = match {
+                        id < live.length && live[id].checkbox -> live[id].checked,
+                        _ -> |forms|::present(@bytes[offset..], "checked")
+                    };
+                    Result::Ready
+                },
+                |ascii|::matches_lower(@bytes[start..stop], "radio", 0) && |forms|::present(@bytes[offset..], "checked") ->
+                    radio(entries, groups, bytes, id, offset),
+                _ -> Result::Ready
+            }
+        },
+        |attributes|::Lookup::Absent -> Result::Ready,
+        _ -> Result::Invalid
+    };
+    result
+}
+
+machine element(
+    entries: @mutable [|forms|::Entry],
+    groups: @mutable [|radios|::Group],
+    live: @[|input_state|::Row],
+    bytes: @[u8],
+    id: u64,
+    node: |tree|::Node
+) -> Result
+    requires id < entries.length
+    reaches none
+{
+    let result: Result = match {
+        !(node.space in |tree|::Space::Html) -> Result::Unsupported,
+        node.parent >= entries.length || node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 ->
+            Result::Invalid,
+        _ -> {
+            let tag: @[u8] = @bytes[node.start..node.name_end];
+            let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
+            let parent: u64 = node.parent;
+            let owner: u64 = entries[parent].form;
+            entries[id].form = match tag == "form" {
+                true -> id,
+                false -> owner
+            };
+            match |attributes|::lookup(attrs, "", 0) {
+                |attributes|::Lookup::Absent ->
+                    match {
+                        tag == "input" -> control(entries, groups, live, @bytes[..node.stop], id, node.name_end + 1),
+                        !|options|::visit(entries, id, parent, tag, attrs) -> Result::Invalid,
+                        _ -> Result::Ready
+                    },
+                _ -> Result::Invalid
+            }
+        }
+    };
+    result
+}
+
+machine walk(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    entries: @mutable [|forms|::Entry],
+    groups: @mutable [|radios|::Group],
+    live: @[|input_state|::Row],
+    pos: |traversal|::Position,
+    remaining: u64
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let id: u64 = pos.index;
+    let result: Result = match {
+        pos.failed -> Result::Invalid,
+        id == 0 -> Result::Ready,
+        id >= nodes.length || id >= entries.length || remaining == 0 -> Result::Invalid,
+        _ -> {
+            let step: Result = match nodes[id].kind in |tree|::Kind::Element {
+                true -> element(entries, groups, live, bytes, id, nodes[id]),
+                false -> Result::Ready
+            };
+            match step in Result::Ready {
+                true -> walk(nodes, bytes, entries, groups, live, |traversal|::next(nodes, pos, 0), remaining - 1),
+                false -> step
+            }
+        }
+    };
+    result
+}
+
+// Build before exposing any hits. A later checked radio or selected
+// option can supersede an earlier one, even for a first-match lookup.
+// Only an initialized session table may override markup.
+public machine build(
+    store: @|tree|::Store,
+    live: @[|input_state|::Row],
+    entries: @mutable [|forms|::Entry]
+) -> Result
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    mutable groups: [|radios|::Group; 256];
+    let result: Result = match {
+        nodes.length == 0 || entries.length != nodes.length || (live.length != 0 && live.length != nodes.length) -> Result::Invalid,
+        _ -> walk(nodes, |tree|::bytes(store), entries, @mutable groups[..], live, |traversal|::document(nodes), nodes.length - 1)
+    };
+    result
+}

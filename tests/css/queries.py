@@ -160,6 +160,34 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'template > :first-child'), [])
         self.assertEqual(query(source, ':scope/**/ > head:first-child'), [1])
 
+    def test_checked(self):
+        html = ('<input type=CHECKBOX checked=false><input type=text checked>'
+                '<input type=radio name=x checked><input type=radio name=x checked disabled>'
+                '<input type=radio name=X checked><input type=radio checked>'
+                '<input type=radio checked><input type=checkbox>')
+        self.assertEqual(query(html, ':CHECKED'), [3, 6, 7, 8, 9])
+        self.assertEqual(query(html, '[checked]:not(:checked)'), [4, 5])
+        self.assertEqual(query(html, ':checked:disabled + :checked:nth-child(5)'), [7])
+        self.assertEqual(query(html, ':not(:checked) ~ input:checked:nth-of-type(4)'), [6])
+        html = ('<select disabled><optgroup disabled><option>A</optgroup><option>B</select>'
+                '<select><option selected>C<option disabled selected>D</select>'
+                '<select multiple><option selected>E<option selected>F</select>')
+        self.assertEqual(query(html, ':checked'), [6, 9, 11, 12])
+        self.assertEqual(query(html, '[selected]:not(:checked)'), [8])
+        self.assertEqual(query(html, 'select:disabled > option:checked'), [6])
+
+    def test_checked_limits(self):
+        groups = ''.join(f'<input type=radio name=g{i} checked>' for i in range(256))
+        self.assertEqual(query(groups, ':checked'), list(range(3, 259)))
+        self.assertEqual(query(groups + '<input type=radio name=g255 checked>', ':checked'),
+                         [*range(3, 258), 259])
+        for html in (groups + '<input type=radio name=overflow checked>',
+                     '<form id=f></form><input form=f type=radio name=a checked>'):
+            self.assertEqual(query(html, 'html'), [0])
+            result = run([ROOT / 'build/chromatic', 'query', 'html, :checked'],
+                         input=html.encode(), stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_slotted(self):
         html = '<main><slot></slot><p class=x></p></main>'
         for selector in ('::slotted(p)', 'slot::SLOTTED(p.x)', 'main > ::slotted( * )',
