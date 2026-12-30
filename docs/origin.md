@@ -119,7 +119,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/5028bf5a6f2f5e3abf537738cd7c84844fb5511f/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/36c55430c73c566a193432d5e8f5a5f50b00d4f8/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -417,10 +417,14 @@ grant at startup. Never derive this grant from page content.
 To use HTTP/3, add the same `http3Source` used for page navigation.
 Both peers must match its address family. The destination uses that
 interface with a fresh authenticated connection per method. Preflight
-and GET share a five-second budget. The profile requests identity
-coding and refuses other encodings. It never switches to TCP, DNS, a
-proxy or an alternate service. A cancelled UDP worker may leave the
-peer waiting until its own timeout.
+and GET share a five-second budget. OPTIONS requires identity coding.
+A shared GET can use gzip, zlib-wrapped deflate or Brotli. The HTTP/3
+worker limits both encoded and decoded bodies to 65,536 bytes. It
+returns decoded bytes with the original exposed response fields, so
+use `body.byteLength` for the decoded length. Truncated, trailing,
+stacked or oversized encodings fail without returning any bytes. The
+worker never switches to TCP, DNS, a proxy or an alternate service.
+A cancelled UDP worker may leave the peer waiting until its own timeout.
 
 After a successful source visit, call `await browser.fetchCors(url)`.
 The URL must equal the startup string. The native command carries no
@@ -428,7 +432,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/5028bf5a6f2f5e3abf537738cd7c84844fb5511f/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/36c55430c73c566a193432d5e8f5a5f50b00d4f8/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

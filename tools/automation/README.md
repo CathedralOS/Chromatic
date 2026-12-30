@@ -599,8 +599,11 @@ await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser 
 ```
 
 The second origin never receives the page's cookies. The result contains
-only the permitted status, header pairs and body bytes. Read failures and
-redirects reject the promise. Only the startup URL can be requested.
+only the permitted status, header pairs and decoded body bytes. Both
+transports support gzip, zlib-wrapped deflate and Brotli. Use
+`body.byteLength` for the decoded size. An exposed `Content-Length`
+describes the encoded representation. Read failures and redirects
+reject the promise. Only the startup URL can be requested.
 
 ### Stream a binary resource
 
