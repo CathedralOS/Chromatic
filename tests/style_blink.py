@@ -26,6 +26,10 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<main><p></p><p> </p><p>\t\n</p><p><!--x--><?pi abc?></p>'
+             '<p><i></i></p><template><i></i></template></main>',
+             [':empty', 'p:EMPTY', 'p:empty + p > :only-child:empty', 'template:empty',
+              'main > :first-child:empty', 'main:empty, :empty > *']),
             ('<!--c--><main>before<i></i>text<b>gap<!--c--><i></i></b>'
              '<!--c--><template><i></i></template>after</main>',
              [':ROOT:scope:only-child', ':root > :last-child > main:only-child',
