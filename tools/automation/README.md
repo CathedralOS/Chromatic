@@ -62,7 +62,7 @@ JS
 node --test tools/automation/native.test.mjs
 ```
 
-Each native `open(html)` accepts up to 1 MiB of UTF-8 and starts one
+Each default native `open(html)` accepts up to 1 MiB of UTF-8 and starts one
 `build/chromatic session` process with empty PATH. The revision identifies
 the executable by SHA-256. The process retains one parsed DOM. Requests
 run in order with a ten-second deadline per operation. Unexpected exits
@@ -72,6 +72,37 @@ Use the [native block subset](../../docs/rendering.md#native-block-geometry).
 Unsupported layout fails at capture. Closing a document releases the process.
 Ending the callback cancels remaining sessions and waits for process exit.
 This transport has no sandbox for untrusted HTML.
+
+## Latin screenshots
+
+To capture the [controlled Latin subset](../../docs/latin.md), install the
+pinned dependencies and run `python3 tools/verify.py latin` from the project
+root. Select this profile explicitly. It loads a local, verified face.
+Page markup must request that face at the supported size.
+
+```sh
+node --input-type=module <<'JS'
+import {withBrowser} from './tools/automation/agent.mjs';
+import {writeFile} from 'node:fs/promises';
+
+const options = {backend: 'native', textProfile: 'dejavu-sans-20'};
+await withBrowser(options, async browser => {
+  const page = await browser.open(
+    '<!doctype html><div style="font:20px/20px DejaVuSans;width:80px">Hello world</div>'
+  );
+  await writeFile('build/latin.png', await page.screenshot());
+  await page.close();
+});
+JS
+```
+
+This profile accepts 1–65,536 UTF-8 bytes per document. The native target
+allows up to 256 DOM rows including internal rows. Check `browser.revision`
+and `browser.fontSha256` when recording results. The same profile name on
+the Chromium backend installs the same face in each fresh document.
+Chromium can render content outside the native subset and differs in glyph
+rasterization. Unsupported native captures reject while leaving the page
+open for other actions. Hosted fixtures use the default renderer.
 
 ## Native control snapshots
 

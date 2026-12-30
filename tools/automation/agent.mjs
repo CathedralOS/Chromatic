@@ -4,11 +4,13 @@ import {accessibilityLinks, linkSnapshots} from './links.mjs';
 import {openPage} from './page.mjs';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
+import {checkDocument, installChromiumFace, loadTextProfile} from './text.mjs';
 import {withNative} from './native.mjs';
 import {withChromium} from '../reference/session.mjs';
 
-export async function withBrowser({backend}, run) {
-  if (backend === 'native') return withNative(run);
+export async function withBrowser({backend, textProfile}, run) {
+  const profile = textProfile === undefined ? undefined : await loadTextProfile(textProfile);
+  if (backend === 'native') return withNative(run, undefined, profile);
   if (backend !== 'chromium') throw new Error('Select native or chromium explicitly');
   return withChromium(async ({version, revision, createPage}) => {
     let active = true;
@@ -18,10 +20,19 @@ export async function withBrowser({backend}, run) {
     async function create(html) {
       assertActive();
       if (typeof html !== 'string') throw new TypeError('Expected a static HTML string');
-      return documentSession(await createPage(html));
+      if (profile) checkDocument(html);
+      const session = await createPage(html);
+      try {
+        if (profile) await installChromiumFace(session, profile);
+        return documentSession(session);
+      } catch (error) {
+        await session.close();
+        throw error;
+      }
     }
     try {
       return await run({
+        ...(profile && {textProfile: profile.name, fontSha256: profile.digest}),
         backend, version, revision, open: html => openPage(create, assertActive, html),
       });
     } finally {

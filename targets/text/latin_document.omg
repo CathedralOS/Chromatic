@@ -2,6 +2,8 @@
 // independent of any CSS or page-specified resource.
 use {chromatic_engine}/application/main.omg as renderer;
 use {chromatic_engine}/application/frame.omg;
+use {chromatic_engine}/application/session.omg;
+use {chromatic_engine}/subsystems/accessibility/semantics.omg;
 use {chromatic_engine}/application/boxes.omg;
 use {chromatic_engine}/subsystems/graphics/raster.omg;
 use latin_paint.omg;
@@ -24,13 +26,15 @@ data Mode [copy] {
     case Invalid;
     case Boxes;
     case Png;
+    case Session;
 }
 
 machine screenshot(
     styles: @[|computed|::Row],
     boxes: @[|blocks|::Box],
     page: @|latin|::Page,
-    font: @[u8; 759720]
+    font: @[u8; 759720],
+    framed: bool8
 ) -> i32
     reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
@@ -44,7 +48,7 @@ machine screenshot(
             let code: i32 = match {
                 !|raster|::paint(styles, boxes, pixels, width, height) -> 70,
                 !|latin_paint|::paint(styles, boxes, page, font, pixels, width, height) -> 70,
-                _ -> |screenshot|::write(pixels, false)
+                _ -> |screenshot|::write(pixels, framed)
             };
             |buffer|::release::<u8>(move surface);
             code
@@ -71,7 +75,7 @@ machine present(
         n == 0 || n > 256 -> 65,
         !|computed|::resolve(nodes, bytes, @mutable rows[..n], rules, 0x000000ff) -> 70,
         !(blocks? |latin|::layout(nodes, bytes, @rows[..n], @mutable boxes[..n], @mutable page, font, |screenshot|::WIDTH * 64)) -> 65,
-        mode in Mode::Png -> screenshot(@rows[..n], @boxes[..n], @page, font),
+        !(mode in Mode::Boxes) -> screenshot(@rows[..n], @boxes[..n], @page, font, mode in Mode::Session),
         _ -> |boxes|::print_rows(nodes, bytes, @rows[..n], @boxes[..n], rows[0].next, n)
     };
     status
@@ -103,16 +107,88 @@ machine style(
     status
 }
 
+// Reuse the ordinary document protocol. Only a requested capture invokes
+// the font provider. Invalid layout leaves the interaction state intact.
+machine listen(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [|semantics|::Row],
+    state: @mutable |session|::State,
+    font: @[u8; 759720]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory + |harfbuzz|::Shaping + |pinned_font|::FontIntegrity
+{
+    let turn: |session|::Turn = blocks? |session|::next_capture(nodes, bytes, rows, state);
+    let result: i32 = match turn {
+        |session|::Turn::Close { code } -> code,
+        |session|::Turn::Capture -> {
+            let status: i32 = blocks? style(Mode::Session, nodes, bytes, font);
+            let code: i32 = |session|::complete(status);
+            match code == 0 {
+                true -> blocks? listen(nodes, bytes, rows, state, font),
+                false -> code
+            }
+        }
+    };
+    result
+}
+
+machine serve(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    font: @[u8; 759720]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory + |harfbuzz|::Shaping + |pinned_font|::FontIntegrity
+{
+    mutable rows: [|semantics|::Row; 256];
+    mutable state: |session|::State;
+    let status: i32 = match {
+        nodes.length == 0 || nodes.length > rows.length -> 65,
+        |frame|::header(0, 0) != 0 -> 74,
+        _ -> blocks? listen(nodes, bytes, @mutable rows[..nodes.length], @mutable state, font)
+    };
+    status
+}
+
+// Session input is followed by commands. Read exactly one document and
+// never rely on a short pipe read as the end of the message.
+machine read_document(
+    body: @mutable [u8]
+) -> u64
+    blocks?
+    reaches |process|::StandardInput
+{
+    mutable header: [u8; 4];
+    let length: u64 = match blocks? |frame|::read_word(@mutable header[..], 0) {
+        |frame|::Integer::Ready { size } ->
+            match {
+                size >= body.length -> 0,
+                blocks? |frame|::read_exact(@mutable body[..size], 0) != 0 -> 0,
+                _ -> size
+            },
+        _ -> 0
+    };
+    length
+}
+
 machine run(
     mode: Mode
 ) -> i32
     blocks?
+    terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory + |harfbuzz|::Shaping + |pinned_font|::FontIntegrity
 {
     mutable font: [u8; 759720];
     mutable body: [u8; 65537];
     let size: u64 = blocks? |frame|::read_bounded(@mutable font[..], 0);
-    let length: u64 = blocks? |frame|::read_bounded(@mutable body[..], 0);
+    let length: u64 = match mode {
+        Mode::Session -> blocks? read_document(@mutable body[..]),
+        _ -> blocks? |frame|::read_bounded(@mutable body[..], 0)
+    };
     let code: i32 = match {
         size != 759720 || length == 0 || length > 65536 -> 64,
         !(blocks? |pinned_font|::verified(@font)) -> 66,
@@ -122,9 +198,10 @@ machine run(
                 |storage|::Allocation::Ready { storage as owned } -> {
                     mutable document: |storage|::Storage = move owned;
                     let parsed: i32 = |renderer|::parse_fixture(@mutable body[..length], @mutable document);
-                    let status: i32 = match parsed == 0 {
-                        false -> parsed,
-                        true -> blocks? style(mode, |tree|::nodes(@document.tree), |tree|::bytes(@document.tree), @font)
+                    let status: i32 = match {
+                        parsed != 0 -> parsed,
+                        mode in Mode::Session -> blocks? serve(|tree|::nodes(@document.tree), |tree|::bytes(@document.tree), @font),
+                        _ -> blocks? style(mode, |tree|::nodes(@document.tree), |tree|::bytes(@document.tree), @font)
                     };
                     |storage|::release(move document);
                     status
@@ -138,12 +215,13 @@ machine selected(
 ) -> Mode
     reaches |process|::ProcessArguments
 {
-    mutable arg: [u8; 6];
+    mutable arg: [u8; 8];
     let valid: Mode = match |arguments|::ProcessArgumentReader::read_argument(1, @mutable arg[..]) {
         |arguments|::ArgumentRead::Ok { length } -> {
             let choice: Mode = match {
                 length == 5 && @arg[..5] == "boxes" -> Mode::Boxes,
                 length == 3 && @arg[..3] == "png" -> Mode::Png,
+                length == 7 && @arg[..7] == "session" -> Mode::Session,
                 _ -> Mode::Invalid
             };
             match |arguments|::ProcessArgumentReader::read_argument(2, @mutable arg[..]) {
@@ -158,6 +236,7 @@ machine selected(
 
 machine entry_start()
     blocks?
+    terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |harfbuzz|::Shaping + |pinned_font|::FontIntegrity
 {
     let mode: Mode = selected();

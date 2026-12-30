@@ -1,5 +1,6 @@
 // Trusted offline fixtures on Linux. The native process owns its DOM for
 // the entire page lifetime. Page bytes never become arguments or commands.
+import {checkDocument} from './text.mjs';
 import {openPage} from './page.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {controlSnapshots} from './controls.mjs';
@@ -8,7 +9,8 @@ import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 
-const executable = fileURLToPath(new URL('../../build/chromatic', import.meta.url));
+const browser = fileURLToPath(new URL('../../build/chromatic', import.meta.url));
+const latin = fileURLToPath(new URL('../../build/targets/latin/latin_document', import.meta.url));
 const maxInput = 1024 * 1024;
 const maxPayload = 2 * 1024 * 1024;
 const keys = new Map([
@@ -17,7 +19,7 @@ const keys = new Map([
 ]);
 const signature = Buffer.from('89504e470d0a1a0a', 'hex');
 
-async function fingerprint() {
+async function fingerprint(executable) {
   const bytes = await readFile(executable);
   return 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 }
@@ -44,7 +46,7 @@ function reader(stream) {
   };
 }
 
-async function openSession(documents, assertActive, html) {
+async function openSession(documents, assertActive, html, executable, profile) {
   const child = spawn(executable, ['session'], {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const read = reader(child.stdout);
   const links = linkSnapshots('native');
@@ -166,9 +168,11 @@ async function openSession(documents, assertActive, html) {
 
   try {
     const length = Buffer.byteLength(html);
-    const request = Buffer.allocUnsafe(4 + length);
-    request.writeUInt32BE(length);
-    request.write(html, 4);
+    const prefix = profile?.bytes.length ?? 0;
+    const request = Buffer.allocUnsafe(prefix + 4 + length);
+    if (profile) profile.bytes.copy(request);
+    request.writeUInt32BE(length, prefix);
+    request.write(html, prefix + 4);
     const ready = await timed(() => exchange(request));
     if (ready?.length !== 0) throw new Error('Native document did not open');
     return page;
@@ -178,8 +182,9 @@ async function openSession(documents, assertActive, html) {
   }
 }
 
-export async function withNative(run, fixtures) {
-  const revision = await fingerprint();
+export async function withNative(run, fixtures, profile) {
+  const executable = profile ? latin : browser;
+  const revision = await fingerprint(executable);
   const documents = new Set();
   let active = true;
   function assertActive() {
@@ -188,13 +193,15 @@ export async function withNative(run, fixtures) {
   async function create(html) {
     assertActive();
     if (typeof html !== 'string') throw new TypeError('Expected a static HTML string');
+    if (profile) checkDocument(html);
     if (Buffer.byteLength(html) > maxInput) throw new RangeError('Native fixture exceeds 1 MiB');
-    if (await fingerprint() !== revision) throw new Error('Native executable changed');
+    if (await fingerprint(executable) !== revision) throw new Error('Native executable changed');
     assertActive();
-    return openSession(documents, assertActive, html);
+    return openSession(documents, assertActive, html, executable, profile);
   }
   try {
     return await run({
+      ...(profile && {textProfile: profile.name, fontSha256: profile.digest}),
       backend: 'native', version: 'Chromatic/experimental', revision,
       open: html => openPage(create, assertActive, html),
       ...(fixtures && {
