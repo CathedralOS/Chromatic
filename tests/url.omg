@@ -1,0 +1,119 @@
+use source/subsystems/url/absolute.omg;
+use source/subsystems/url/authority.omg;
+use source/application/trace.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/process/process_exit.omg;
+
+// Offsets are network-order u16. A record carries one copy of the
+// serialized href, including any empty query and fragment delimiters.
+machine offset(
+    value: u64
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let bytes: [u8; 2] = [((value >> 8u64) & 255u64) as u8, (value & 255u64) as u8];
+    transition value <= 65535 {
+        true -> |trace|::write(@bytes[..]),
+        false -> 70
+    }
+}
+
+machine emit(
+    input: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    mutable work: [u8; 4096];
+    mutable output: [u8; 12296];
+    let row: |absolute|::Record = |absolute|::parse(input, @mutable work[..], @mutable output[..]);
+    let status: i32 = match {
+        row.status in |authority|::Status::Invalid -> |trace|::write("I"),
+        row.status in |authority|::Status::Unsupported -> |trace|::write("U"),
+        row.status in |authority|::Status::Capacity -> |trace|::write("C"),
+        row.end > output.length -> 70,
+        |trace|::write("R") != 0 || offset(row.host) != 0 || offset(row.host_end) != 0 || offset(row.path) != 0 -> 74,
+        offset(row.path_end) != 0 || offset(row.query_end) != 0 || offset(row.end) != 0 -> 74,
+        _ -> |trace|::write(@output[..row.end])
+    };
+    status
+}
+
+// Each record starts with lengths of the original input and optional
+// base. A base length of 65535 means absent. Never treat an empty base
+// as absent. Base resolution is still unsupported.
+machine consume(
+    input: @[u8],
+    cursor: u64
+) -> i32
+    requires cursor <= input.length, input.length <= 32768
+    terminates by input.length - cursor
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match {
+        cursor == input.length -> 0,
+        input.length - cursor < 4 -> 65,
+        _ -> {
+            let size: u64 = (input[cursor] as u64) * 256 + (input[cursor + 1] as u64);
+            let tag: u64 = (input[cursor + 2] as u64) * 256 + (input[cursor + 3] as u64);
+            let base: u64 = match tag == 65535 {
+                true -> 0,
+                false -> tag
+            };
+            let start: u64 = cursor + 4;
+            let end: u64 = start + size;
+            let next: u64 = end + base;
+            match end > input.length || next > input.length || next <= cursor {
+                true -> 65,
+                false -> {
+                    let code: i32 = match tag == 65535 {
+                        true -> emit(@input[start..end]),
+                        false -> |trace|::write("U")
+                    };
+                    match code == 0 {
+                        true -> consume(input, next),
+                        false -> code
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+machine read_batch(
+    input: @mutable [u8],
+    filled: u64
+) -> i32
+    requires filled <= input.length, input.length <= 32768
+    terminates by input.length - filled
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput
+{
+    let status: i32 = match filled == input.length {
+        true -> 65,
+        false -> {
+            match blocks? |console|::Console::read_stdin_bytes(@mutable input[filled..]) {
+                |fs|::IoResult::Ok { count } -> {
+                    match {
+                        count == 0 -> consume(@input[..filled], 0),
+                        count > input.length - filled -> 74,
+                        _ -> blocks? read_batch(input, filled + count)
+                    }
+                },
+                _ -> 74
+            }
+        }
+    };
+    status
+}
+
+machine entry_start()
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit
+{
+    mutable input: [u8; 32768];
+    let code: i32 = blocks? read_batch(@mutable input[..], 0);
+    |process_exit|::ProcessExit::exit_process(code);
+}

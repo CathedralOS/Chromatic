@@ -5,6 +5,8 @@ a fixture URL. Case numbers are one-based, excluding comment strings.
 """
 import argparse
 from hashlib import sha256
+from io import BytesIO
+from struct import pack, unpack
 import json
 from subprocess import PIPE, run
 
@@ -60,13 +62,75 @@ def reference(backend, inputs):
     return rows
 
 
+def frame(inputs):
+    payload = bytearray()
+    for value, base in inputs:
+        source = value.encode()
+        context = b"" if base is None else base.encode()
+        if len(context) >= 65535:
+            raise ValueError("Base too long")
+        payload.extend(pack(">HH", len(source), 65535 if base is None else len(context)))
+        payload.extend(source)
+        payload.extend(context)
+    if not payload or len(payload) >= 32768:
+        raise ValueError("Invalid URL batch size")
+    return payload
+
+
+def decode(payload, count):
+    stream = BytesIO(payload)
+    for _ in range(count):
+        kind = stream.read(1)
+        if kind == b"U":
+            yield None
+            continue
+        if kind == b"I":
+            yield {"failure": True}
+            continue
+        if kind == b"C":
+            raise ValueError("URL harness capacity exceeded")
+        if kind != b"R":
+            raise ValueError("Bad URL record")
+        host, name_end, path, path_end, query_end, end = unpack(">6H", stream.read(12))
+        href = stream.read(end).decode("ascii")
+        if (len(href) != end or not host < name_end <= path < path_end <= query_end <= end
+                or href[:host] not in ("http://", "https://") or href[path] != "/"
+                or (path != name_end and href[name_end] != ":")
+                or (query_end != path_end and href[path_end] != "?")
+                or (end != query_end and href[query_end] != "#")):
+            raise ValueError("Malformed URL spans")
+        query = href[path_end:query_end]
+        fragment = href[query_end:end]
+        yield dict(href=href, origin=href[:path], protocol=href[:host-2],
+                   username="", password="", host=href[host:path], hostname=href[host:name_end],
+                   port=href[name_end+1:path], pathname=href[path:path_end],
+                   search="" if query == "?" else query, hash="" if fragment == "#" else fragment)
+    if stream.read(1):
+        raise ValueError("Unexpected trailing URL record")
+
+
+def native(backend, inputs):
+    command = ["omega", "run", "url_tests.omg"] if backend == "psi" else [ROOT / "build/url/url_tests"]
+    result = run(command, cwd=ROOT, input=frame(inputs), stdout=PIPE, check=True,
+                 timeout=180 if backend == "psi" else 15)
+    return list(decode(result.stdout, len(inputs)))
+
+
 def compare(cases, rows):
     failures = []
+    unsupported = []
     for number, ((pair, expected), actual) in enumerate(zip(cases, rows, strict=True), 1):
+        if actual is None or ("searchParams" in expected and "searchParams" not in actual and "failure" not in actual):
+            unsupported.append(number)
+            continue
         if any(actual.get(key) != value for key, value in expected.items()):
             print(f"FAIL #{number} {pair!r} expected {expected!r}, got {actual!r}")
             failures.append((number, actual))
-    counts = dict(total=len(cases), passed=len(cases) - len(failures), failed=len(failures), unrun=0)
+    counts = dict(total=len(cases), passed=len(cases) - len(failures) - len(unsupported),
+                  failed=len(failures), unrun=len(unsupported))
+    if unsupported:
+        print("Unsupported case numbers", unsupported)
+        counts["unrun_sha256"] = sha256(json.dumps(unsupported).encode()).hexdigest()
     if failures:
         counts["failures"] = [number for number, _ in failures]
         counts["observed_sha256"] = sha256(json.dumps(failures, sort_keys=True).encode()).hexdigest()
@@ -75,15 +139,17 @@ def compare(cases, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", required=True, choices=("node", "chromium"))
+    parser.add_argument("--backend", required=True, choices=("node", "chromium", "native", "psi"))
     parser.add_argument("--check-baseline", action="store_true")
     args = parser.parse_args()
     cases = fixtures()
-    rows = reference(args.backend, [pair for pair, _ in cases])
+    runner = native if args.backend in ("native", "psi") else reference
+    rows = runner(args.backend, [pair for pair, _ in cases])
     observed = compare(cases, rows)
     print(json.dumps(observed))
     if args.check_baseline:
-        unit = next(u for u in INVENTORY["units"] if u["id"] == "compare.url")
+        name = "url.absolute" if args.backend in ("native", "psi") else "compare.url"
+        unit = next(u for u in INVENTORY["units"] if u["id"] == name)
         if observed != unit["baseline"][args.backend]:
             print("URL results changed")
             return 1

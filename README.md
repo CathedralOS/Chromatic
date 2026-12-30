@@ -73,6 +73,19 @@ preprocessed suffix after the authority. Its three offsets separate path,
 query and fragment, preserving empty delimiters. Discard output on failure.
 Both machines run without network authority.
 
+The [absolute URL record](source/subsystems/url/absolute.omg) indexes
+the canonical URL in an output buffer. The diagnostic accepts length-prefixed
+UTF-8 inputs, keeping a null base distinct from the empty string. It has
+4,096 bytes of scratch space per URL and reads batches smaller than 32 KiB.
+Exceeding capacity fails the test. Unsupported rows count as unrun.
+
+```sh
+omega build --build-dir build/url url_tests.omg </dev/null
+python3 tests/url_runner.py -v
+python3 tests/urls.py --backend native --check-baseline
+python3 tests/urls.py --backend psi --check-baseline
+```
+
 ## URL constructor comparison
 
 ```sh

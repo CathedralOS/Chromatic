@@ -205,9 +205,16 @@ as `%20`. WPT and Node reject that host. Follow the
 [URL Standard](https://url.spec.whatwg.org/#forbidden-domain-code-point)
 when handling forbidden domain code points.
 
-Build an independent Omega URL record starting with absolute HTTP(S).
-Keep invalid syntax separate from unsupported behavior and resource
-limits. Then extend host parsing, relative resolution, credentials,
+The [native record](../source/subsystems/url/absolute.omg) handles
+absolute HTTP(S) URLs with a subset of ASCII domains. It preserves empty
+query and fragment markers in the serialized URL. Native and Psi match
+93 valid and 47 invalid cases, with zero failures and 847 unrun. Of
+those, 842 use unsupported syntax or bases and five require query
+parameter serialization. The runner checks the digest of unrun indices
+so changes in coverage are visible. Invalid syntax, unsupported behavior
+and exhausted storage have separate outcomes.
+
+Next extend host parsing, relative resolution, credentials,
 non-special schemes and file paths. Separate opaque origin identity
 from the string `null`. Parsing alone grants no network authority.
 
