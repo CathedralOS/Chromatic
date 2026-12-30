@@ -224,6 +224,20 @@ class DocumentQueries(unittest.TestCase):
                      for end in ('', ')')]
         self.compare([{"html": html, "selectors": selectors}])
 
+    def test_pseudo_identifiers(self):
+        html = ('<!doctype html><main lang=en><p>one</p><p></p><input type=checkbox checked>'
+                '<input disabled><a href=x></a><slot></slot></main>')
+        names = [r':\72 oot', r':\73 cope', r':\6c ink', r':\61 ny-link', r':\76 isited',
+                 r':\74 arget', r':\63 hecked', r':\65 nabled', r':\64 isabled', r':e\6d pty',
+                 r':\66 irst-child', r':l\61 st-child', r':on\6c y-child', r':nth\2d child(2n)',
+                 r':n\74 h-last-child(-n+2)', r':nth\2d of-type(2)', r':nth-\6c ast-of-type(1)',
+                 r':first\2d of-type', r':last-of-\74 ype', r':\6f nly-of-type',
+                 r':\4c ANG(en)', r':n\6f t(p)', r':\6e ot(:n\6f t(:\65 mpty))',
+                 r':\62 efore', r'::\61 fter', r':first\2d line', r'::first\2d letter',
+                 r'::\73 lotted(p)']
+        selectors = [prefix + name for name in names for prefix in ('', 'a, main > ')]
+        self.compare([{"html": html, "selectors": selectors}])
+
     def test_pseudo_elements(self):
         queries = [f'main > p{prefix}{name}/**/{tail}'
                    for prefix in (':', '::')

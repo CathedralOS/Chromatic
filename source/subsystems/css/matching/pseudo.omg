@@ -1,3 +1,4 @@
+use subsystems/css/matching/escapes.omg;
 use subsystems/css/matching/lang.omg;
 use subsystems/css/matching/nth.omg;
 use subsystems/css/matching/controls.omg;
@@ -43,8 +44,14 @@ machine legacy_element(
     )
 }
 
-// For a document query the scoping root is the document element.
-// Compare the complete identifier, including any hyphens.
+// Nested selector functions resume in the compound scanner. A completed
+// predicate has already recorded the document facts it needs.
+public data Step [copy] {
+    case Predicate(test: |lex|::Test);
+    case Negation(next: u64);
+    case Slotted(next: u64);
+}
+
 public machine evaluate(
     needs: @mutable |structural|::Needs,
     input: @[u8],
@@ -53,103 +60,164 @@ public machine evaluate(
     tag: @[u8],
     attrs: @[u8],
     i: u64
-) -> |lex|::Test
+) -> Step
     requires i < input.length
     reaches none
 {
-    let invalid: |lex|::Test = |lex|::Test { next: 0, matched: false };
-    let start: u64 = match i + 1 < input.length && input[i + 1] == 58 {
+    let invalid: Step = Step::Predicate { test: |lex|::Test { next: 0, matched: false } };
+    let element: bool8 = i + 1 < input.length && input[i + 1] == 58;
+    let start: u64 = match element {
         true -> i + 2,
         false -> i + 1
     };
-    let result: |lex|::Test = match {
-        !context.available || input[i] != 58 || start >= input.length || !|lex|::identifier(input, start) -> invalid,
+    let result: Step = match {
+        !context.available || input[i] != 58 || start >= input.length -> invalid,
         _ -> {
-            let end: u64 = |lex|::ident_end(input, start);
-            let name: @[u8] = @input[start..end];
+            let end: u64 = |lex|::name_end(input, start);
             match {
-                legacy_element(name) && |lex|::trivia(input, end) == input.length -> {
-                    needs.pseudo_element = true;
-                    |lex|::Test { next: input.length, matched: false }
-                },
-                start != i + 1 -> invalid,
-                |ascii|::matches_lower(name, "root", 0) || |ascii|::matches_lower(name, "scope", 0) -> |lex|::Test { next: end, matched: context.root },
-                |ascii|::matches_lower(name, "target", 0) -> |lex|::Test { next: end, matched: context.target },
-                |ascii|::matches_lower(name, "visited", 0) -> |lex|::Test { next: end, matched: false },
-                |ascii|::matches_lower(name, "link", 0) || |ascii|::matches_lower(name, "any-link", 0) -> hyperlink(tag, attrs, end),
-                |ascii|::matches_lower(name, "lang", 0) -> {
-                    needs.language = true;
-                    |lang|::evaluate(input, end, language)
-                },
-                |ascii|::matches_lower(name, "checked", 0) -> {
-                    needs.checked = true;
-                    |lex|::Test { next: end, matched: context.checked }
-                },
-                |ascii|::matches_lower(name, "enabled", 0) -> {
-                    needs.forms = true;
-                    |lex|::Test {
-                        next: end,
-                        matched: context.control in |controls|::State::Enabled
+                end <= start || end > input.length -> invalid,
+                !|escapes|::present(@input[start..end], 0) -> dispatch(needs, input, context, language, tag, attrs, element, @input[start..end], end),
+                _ -> {
+                    mutable output: |escapes|::Buffer;
+                    match |escapes|::decode(@input[start..end], @mutable output, false) {
+                        |escapes|::Result::Invalid -> invalid,
+                        |escapes|::Result::Ready { size } ->
+                            match size <= output.bytes.length {
+                                true -> dispatch(needs, input, context, language, tag, attrs, element, @output.bytes[..size], end),
+                                false -> invalid
+                            }
                     }
-                },
-                |ascii|::matches_lower(name, "disabled", 0) -> {
-                    needs.forms = true;
-                    |lex|::Test {
-                        next: end,
-                        matched: context.control in |controls|::State::Disabled
-                    }
-                },
-                |ascii|::matches_lower(name, "empty", 0) -> {
-                    needs.children = true;
-                    |lex|::Test { next: end, matched: context.empty }
-                },
-                |ascii|::matches_lower(name, "nth-of-type", 0) -> {
-                    needs.earlier_type = true;
-                    |nth|::evaluate(input, end, context.type_rank)
-                },
-                |ascii|::matches_lower(name, "nth-last-of-type", 0) -> {
-                    needs.later_type = true;
-                    |nth|::evaluate(input, end, context.type_from_end)
-                },
-                |ascii|::matches_lower(name, "first-of-type", 0) -> {
-                    needs.earlier_type = true;
-                    |lex|::Test { next: end, matched: context.type_rank == 1 }
-                },
-                |ascii|::matches_lower(name, "last-of-type", 0) -> {
-                    needs.later_type = true;
-                    |lex|::Test { next: end, matched: context.type_from_end == 1 }
-                },
-                |ascii|::matches_lower(name, "only-of-type", 0) -> {
-                    needs.earlier_type = true;
-                    needs.later_type = true;
-                    |lex|::Test {
-                        next: end,
-                        matched: context.type_rank == 1 && context.type_from_end == 1
-                    }
-                },
-                |ascii|::matches_lower(name, "nth-child", 0) -> {
-                    needs.position = true;
-                    |nth|::evaluate(input, end, context.child)
-                },
-                |ascii|::matches_lower(name, "nth-last-child", 0) -> {
-                    needs.position = true;
-                    |nth|::evaluate(input, end, context.from_end)
-                },
-                |ascii|::matches_lower(name, "first-child", 0) -> {
-                    needs.siblings = true;
-                    |lex|::Test { next: end, matched: context.first }
-                },
-                |ascii|::matches_lower(name, "last-child", 0) -> {
-                    needs.siblings = true;
-                    |lex|::Test { next: end, matched: context.last }
-                },
-                |ascii|::matches_lower(name, "only-child", 0) -> {
-                    needs.siblings = true;
-                    |lex|::Test { next: end, matched: context.first && context.last }
-                },
-                _ -> invalid
+                }
             }
         }
+    };
+    result
+}
+
+// Only a literal opening parenthesis immediately after the identifier
+// begins a function. The decoded name never determines the input cursor.
+machine dispatch(
+    needs: @mutable |structural|::Needs,
+    input: @[u8],
+    context: |structural|::Context,
+    language: @[u8],
+    tag: @[u8],
+    attrs: @[u8],
+    element: bool8,
+    name: @[u8],
+    end: u64
+) -> Step
+    requires end <= input.length
+    reaches none
+{
+    let function: bool8 = end < input.length && input[end] == 40;
+    let result: Step = match {
+        function && element && |ascii|::matches_lower(name, "slotted", 0) -> Step::Slotted { next: end + 1 },
+        function && !element && |ascii|::matches_lower(name, "not", 0) -> Step::Negation { next: end + 1 },
+        _ -> Step::Predicate {
+                test: predicate(needs, input, context, language, tag, attrs, element, name, end)
+            }
+    };
+    result
+}
+
+// For a document query the scoping root is the document element.
+machine predicate(
+    needs: @mutable |structural|::Needs,
+    input: @[u8],
+    context: |structural|::Context,
+    language: @[u8],
+    tag: @[u8],
+    attrs: @[u8],
+    element: bool8,
+    name: @[u8],
+    end: u64
+) -> |lex|::Test
+    requires end <= input.length
+    reaches none
+{
+    let invalid: |lex|::Test = |lex|::Test { next: 0, matched: false };
+    let result: |lex|::Test = match {
+        legacy_element(name) && |lex|::trivia(input, end) == input.length -> {
+            needs.pseudo_element = true;
+            |lex|::Test { next: input.length, matched: false }
+        },
+        element -> invalid,
+        |ascii|::matches_lower(name, "root", 0) || |ascii|::matches_lower(name, "scope", 0) -> |lex|::Test { next: end, matched: context.root },
+        |ascii|::matches_lower(name, "target", 0) -> |lex|::Test { next: end, matched: context.target },
+        |ascii|::matches_lower(name, "visited", 0) -> |lex|::Test { next: end, matched: false },
+        |ascii|::matches_lower(name, "link", 0) || |ascii|::matches_lower(name, "any-link", 0) -> hyperlink(tag, attrs, end),
+        |ascii|::matches_lower(name, "lang", 0) -> {
+            needs.language = true;
+            |lang|::evaluate(input, end, language)
+        },
+        |ascii|::matches_lower(name, "checked", 0) -> {
+            needs.checked = true;
+            |lex|::Test { next: end, matched: context.checked }
+        },
+        |ascii|::matches_lower(name, "enabled", 0) -> {
+            needs.forms = true;
+            |lex|::Test {
+                next: end,
+                matched: context.control in |controls|::State::Enabled
+            }
+        },
+        |ascii|::matches_lower(name, "disabled", 0) -> {
+            needs.forms = true;
+            |lex|::Test {
+                next: end,
+                matched: context.control in |controls|::State::Disabled
+            }
+        },
+        |ascii|::matches_lower(name, "empty", 0) -> {
+            needs.children = true;
+            |lex|::Test { next: end, matched: context.empty }
+        },
+        |ascii|::matches_lower(name, "nth-of-type", 0) -> {
+            needs.earlier_type = true;
+            |nth|::evaluate(input, end, context.type_rank)
+        },
+        |ascii|::matches_lower(name, "nth-last-of-type", 0) -> {
+            needs.later_type = true;
+            |nth|::evaluate(input, end, context.type_from_end)
+        },
+        |ascii|::matches_lower(name, "first-of-type", 0) -> {
+            needs.earlier_type = true;
+            |lex|::Test { next: end, matched: context.type_rank == 1 }
+        },
+        |ascii|::matches_lower(name, "last-of-type", 0) -> {
+            needs.later_type = true;
+            |lex|::Test { next: end, matched: context.type_from_end == 1 }
+        },
+        |ascii|::matches_lower(name, "only-of-type", 0) -> {
+            needs.earlier_type = true;
+            needs.later_type = true;
+            |lex|::Test {
+                next: end,
+                matched: context.type_rank == 1 && context.type_from_end == 1
+            }
+        },
+        |ascii|::matches_lower(name, "nth-child", 0) -> {
+            needs.position = true;
+            |nth|::evaluate(input, end, context.child)
+        },
+        |ascii|::matches_lower(name, "nth-last-child", 0) -> {
+            needs.position = true;
+            |nth|::evaluate(input, end, context.from_end)
+        },
+        |ascii|::matches_lower(name, "first-child", 0) -> {
+            needs.siblings = true;
+            |lex|::Test { next: end, matched: context.first }
+        },
+        |ascii|::matches_lower(name, "last-child", 0) -> {
+            needs.siblings = true;
+            |lex|::Test { next: end, matched: context.last }
+        },
+        |ascii|::matches_lower(name, "only-child", 0) -> {
+            needs.siblings = true;
+            |lex|::Test { next: end, matched: context.first && context.last }
+        },
+        _ -> invalid
     };
     result
 }
