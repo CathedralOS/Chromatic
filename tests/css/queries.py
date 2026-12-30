@@ -40,10 +40,12 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'main > div > i'), [])
         self.assertEqual(query(source, 'main i, main > i, #one'), [6, 7])
         self.assertEqual(query(source, 'main/**/ > /**/div [ id ]'), [6])
+        self.assertEqual(query(source, 'main [ id /**/]'), [6, 7])
+        self.assertEqual(query(source, 'main [ id /**/'), [6, 7])
         self.assertEqual(query('<div><span>', 'div span'), [4])
         self.assertEqual(query('<p>', '* ' * 512), [])
         for selector in ('main >', 'main/**/div', 'main > > div', 'main > , div',
-                         'main div, > p', 'main div /*', 'main [ id /**/', 'main, div ++ i', 'main ~ + div', 'i ~', 'i + /*'):
+                         'main div, > p', 'main div /*', 'main [ id /**/=', 'main, div ++ i', 'main ~ + div', 'i ~', 'i + /*'):
             with self.subTest(selector=selector):
                 result = run([ROOT / 'build/chromatic', 'query', selector], input=source.encode(),
                              cwd=ROOT, stdout=PIPE, timeout=5)
