@@ -547,6 +547,37 @@ build/tests/primitives/primitives_tests </dev/null
 omega run --profile primitives tests/omega/javascript/build.omg </dev/null
 ```
 
+## Script completion
+
+The [Script evaluator](../source/subsystems/javascript/runtime/script.omg)
+runs a declaration-free subset using the same caller-owned nodes,
+frames and UTF-16 buffer as the expression evaluator. Recognition checks
+the entire Script before the first statement runs. For example,
+`missing; -2 ** 3` reports a syntax error at `**` before evaluating
+the unsupported name.
+
+The [statement walker](../source/subsystems/javascript/parser/statement_list.omg)
+distinguishes token boundaries from punctuation inside comments and
+quoted strings. Separate expressions with semicolons. A closing block
+brace or the end of the Script can terminate the final expression.
+Other automatic semicolon insertion boundaries can remain unsupported
+even when recognition succeeds.
+
+In this subset a block cannot create a binding. Evaluate its statements
+in source order. Empty statements and empty blocks preserve the previous
+completion. The initial result is Undefined. For example, `1; {2;} {};`
+returns two, while `1; void 0;` returns Undefined. An expression may
+reuse the previous value's storage because failure publishes no value.
+Each expression sees the same immutable [initial values](../source/subsystems/javascript/runtime/bindings.omg).
+Each new Script starts with fresh scratch state. No declarations, calls,
+exception handling, event dispatch or page access are available.
+
+The [Script probe](../tests/omega/javascript/probes/value.omg) has a
+separate build profile and uses the expression probe's wire format.
+Run [the raw Script checks](verification.md#raw-script-execution)
+for native and Psi results. These checks include synthetic control cases
+for evaluation order, resource limits and string storage reuse.
+
 ## Standalone evaluation
 
 Call [evaluate](../source/subsystems/javascript/runtime/expression.omg)

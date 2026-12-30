@@ -32,11 +32,11 @@ def script_source(source, mode):
     return source
 
 
-def sources(pin, directory):
+def sources(pin, directory, selector=select):
     index = (directory / "index.jsonl").read_bytes()
     if sha256(index).hexdigest() != pin["inventory"]["index_sha256"]:
         raise ValueError("Test262 index drift")
-    chosen = list(select(map(json.loads, index.splitlines())))
+    chosen = list(selector(map(json.loads, index.splitlines())))
     wanted = {row["path"]: row["sha256"] for row, _, _ in chosen}
     files = {}
     prefix = f"test262-{pin['commit']}/"

@@ -149,7 +149,7 @@ and digest in the [inventory](inventory.json). Each row retains the
 source path and SHA-256, flags, features, harness includes, execution
 modes and any expected exception type and phase.
 
-The 54,112 test files yield **103,972 variants**, all unrun by native.
+The 54,112 test files yield **103,972 variants**. Indexing assigns no execution credit.
 A test normally runs twice. Module, raw and explicit strictness flags
 select a single run. Two modules also carry the raw flag. Each counts
 once as a module and retains its raw flag for harness setup.
@@ -170,6 +170,34 @@ the test count. The 119 tests under `test/harness/` are ordinary tests.
 One [using declaration test](https://github.com/tc39/test262/blob/3bdf15a6e251c469fea90cc613486b84272785a7/test/language/statements/using/initializer-disposed-at-end-of-each-iteration-of-forofstatementjs)
 lacks the dot before `js`. Its metadata specifies both script modes.
 Indexing all non-fixture files under `test/` keeps both variants visible.
+
+## Raw Script execution
+
+Run `python3 tools/verify.py test262-execution` with the index prerequisites
+and pinned Omega toolchain. The [runner](../tests/javascript/execution.py)
+selects every positive raw Script from the hash-checked index. It checks
+each file digest and preserves the UTF-8 input, including line endings.
+No harness, strict directive or host callback is injected. Modules and
+negative expectations require separate handling. Each native and Psi
+probe gets identical inputs and has no browser connection.
+
+| Outcome | Variants |
+| --- | ---: |
+| Normal completion | 4 |
+| Unsupported | 1 |
+| Failed or skipped | 0 |
+| Unrun | 103,967 |
+| Total | 103,972 |
+
+The four passes are hashbang tests. One contains no statements and
+three contain an empty block following a line terminator (CR, U+2028
+or U+2029). All four yield Undefined. The [fifth Script](https://github.com/tc39/test262/blob/3bdf15a6e251c469fea90cc613486b84272785a7/test/language/comments/hashbang/use-strict.js)
+needs a `with` statement at byte 378. Record that outcome as unsupported
+and retain the filename and offset. A positive Script that reports
+a syntax error or exhausts its budget fails. Separately, 34 synthetic
+controls check primitive results, empty completions, unsupported forms,
+diagnostics and isolation. The runner requires native and Psi to agree
+on all 39 responses. Page script execution remains disabled.
 
 ## Test262 Script parsing
 
