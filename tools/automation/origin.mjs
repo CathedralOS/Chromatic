@@ -66,6 +66,14 @@ function numeric(address) {
   return text(address, 63) && !address.includes('%') && isIP(address) !== 0;
 }
 
+function numericProxy(address) {
+  if (!text(address, 63)) return false;
+  const parsed = URL.parse(address);
+  if (!parsed || parsed.protocol !== 'http:' || parsed.origin !== address) return false;
+  const host = parsed.hostname;
+  return numeric(host.startsWith('[') ? host.slice(1, -1) : host);
+}
+
 function trustFile(path) {
   return text(path, 4095) && isAbsolute(path);
 }
@@ -86,11 +94,14 @@ function resolverArguments(config) {
 }
 
 export async function withOrigin(options, run) {
-  const {backend, origin, peer, caFile, credentials = 'omit', stylesheets = false,
+  const {backend, origin, peer, connectProxy, caFile, credentials = 'omit', stylesheets = false,
     webSockets = false, serverEvents = false, profileSocket, http3Source, signal} = options;
+  const tunnel = connectProxy !== undefined;
+  if (tunnel && (peer !== undefined || 'dnssec' in options || http3Source !== undefined || profileSocket !== undefined ||
+      serverEvents || webSockets || stylesheets || !numericProxy(connectProxy))) throw new TypeError('Invalid proxy grant');
   const resolver = 'dnssec' in options ? resolverArguments(options.dnssec) : undefined;
   if (typeof serverEvents !== 'boolean' || typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
-      !numeric(peer) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
+      (!tunnel && !numeric(peer)) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
     throw new TypeError('Invalid origin grant');
   }
   const http3 = http3Source !== undefined;
@@ -110,7 +121,8 @@ export async function withOrigin(options, run) {
   if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');
   const revision = 'sha256:' + digest(await readFile(executable));
   signal?.throwIfAborted();
-  const args = [origin, peer, caFile, credentials];
+  const args = [origin, tunnel ? connectProxy : peer, caFile, credentials];
+  if (tunnel) args.push('proxy');
   if (resolver) args.push(...resolver);
   const env = {PATH: ''};
   if (http3) {
