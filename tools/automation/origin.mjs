@@ -353,7 +353,7 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      withPagePool: !tunnel && !transfer && !cors && !shared && !resolver && !stylesheets && withPagePool,
+      withPagePool: !tunnel && !transfer && !cors && !shared && !stylesheets && withPagePool,
       loadPages: !transfer && !cors && !shared && !resolver && !stylesheets && loadPages,
       fetchCors: cors && fetchCors,
       withTransfer: transfer && withTransfer,

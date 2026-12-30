@@ -2,6 +2,8 @@
 use {omega}/language/core/process/process_exit.omg as proc;
 use {chromatic_navigation}/grants.omg;
 use {chromatic_navigation}/exchange.omg;
+use {chromatic_navigation}/pool.omg as pages;
+use {chromatic_navigation}/batch.omg as frames;
 use {network_http3_browser}/session.omg as h3;
 use {network_validated_navigation}/session.omg as secure;
 use {network_validated_navigation}/quic.omg;
@@ -37,6 +39,11 @@ machine run(
 {
     let step: i32 = blocks? |origin|::advance(worker, grant, status);
     let count: u64 = |exchange|::count(@worker.request);
+    let pooled: bool8 = step == |exchange|::POOL && !grant.styles;
+    let status_code: i32 = match pooled {
+        true -> blocks? pool(worker, grant, resolver),
+        false -> 0
+    };
     let outcome: u8 = match {
         step == |exchange|::FETCH -> blocks? submit(@mutable worker.app, grant, resolver, |secure|::Mode::Pages { }, @mutable worker.request.jobs[..]),
         step == |exchange|::SHEETS && count > 0 && count <= 8 ->
@@ -45,6 +52,8 @@ machine run(
     };
     transition {
         step >= 0 -> step,
+        status_code != 0 -> status_code,
+        pooled -> blocks? run(worker, grant, resolver, 0),
         step == |exchange|::FETCH || (step == |exchange|::SHEETS && count > 0 && count <= 8) -> blocks? run(worker, grant, resolver, outcome),
         _ -> 74
     }
@@ -85,4 +94,52 @@ machine submit(
         }
     };
     outcome
+}
+
+machine pool(
+    worker: @mutable |origin|::Worker,
+    grant: @|origin|::Grant,
+    resolver: @|grants|::Resolver
+) -> i32
+    blocks?
+    terminates?
+{
+    let count: u64 = blocks? |frames|::read(@mutable worker.request, worker.remaining);
+    let origin_length: u64 = grant.origin_length;
+    let identity_length: u64 = resolver.identity_length;
+    let width: u64 = grant.width;
+    mutable channel: |grants|::Channel;
+    mutable state: |pages|::State = |pages|::State {
+        origin: grant.origin,
+        origin_length: origin_length,
+        pending: count,
+        charged: count,
+        ..
+    };
+    let result: i32 = match {
+        count == 0 || count > 8 || origin_length >= 268 || identity_length >= 254 || width > 16 -> 64,
+        _ -> {
+            worker.step = 0;
+            let lease: |secure|::Lease = blocks? |quic|::serve::<|grants|::Channel, |pages|::State, |grants|::Monitor::active, |pages|::refill>(
+                @mutable worker.app,
+                grant.credentials,
+                1,
+                @grant.origin[..origin_length],
+                @resolver.settings,
+                @resolver.identity[..identity_length],
+                @grant.source[..width],
+                grant.peer,
+                30000,
+                worker.remaining,
+                @mutable channel,
+                @mutable state,
+                @mutable worker.request.batch.jobs[..],
+                count
+            );
+            let status: u8 = |pages|::finish(@state, @mutable worker.request, lease.visit.outcome, lease.goaway);
+            worker.remaining = worker.remaining -| worker.request.pool_charge;
+            status as i32
+        }
+    };
+    result
 }

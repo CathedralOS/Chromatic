@@ -2,6 +2,7 @@
 // an address or provide a fallback when the granted peer is absent.
 use {system}/virtual_memory/virtual_memory.omg as memory;
 use {chromatic_navigation}/exchange.omg;
+use {chromatic_navigation}/pool.omg as pages;
 use {omega}/language/core/authority/time_authority.omg as clock;
 use {system}/time/time_host.omg as timer;
 use {omega}/language/core/authority/process_authority.omg as io;
@@ -57,18 +58,69 @@ Validated satisfies |worker|::Transport<|grants|::Resolver, |browser|::Browser> 
         operation: |worker|::Operation,
         request: @mutable |exchange|::Request
     ) -> u8
-        reaches |memory|::OsPageMemory + |clock|::ClockObservation + |timer|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput
+        reaches |memory|::OsPageMemory + |clock|::ClockObservation + |timer|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput + |io|::StandardOutput
         blocks?
         terminates?
     {
-        let count: u64 = |exchange|::count(request);
-        let outcome: u8 = match {
-            operation in |worker|::Operation::Page -> blocks? resolve(resolver, app, grant, false, @mutable request.jobs[..]),
-            !(operation in |worker|::Operation::Sheets) || count == 0 || count > 8 -> |nav|::REFUSED,
-            _ -> blocks? resolve(resolver, app, grant, true, @mutable request.batch.jobs[..count])
+        let sheets: u64 = |exchange|::count(request);
+        let outcome: u8 = match operation {
+            |worker|::Operation::Page -> blocks? resolve(resolver, app, grant, false, @mutable request.jobs[..]),
+            |worker|::Operation::Pool { count, maximum } -> blocks? pool(resolver, app, grant, request, count, maximum),
+            |worker|::Operation::Ordered -> |nav|::REFUSED,
+            |worker|::Operation::Sheets ->
+                match sheets > 0 && sheets <= 8 {
+                    true -> blocks? resolve(resolver, app, grant, true, @mutable request.batch.jobs[..sheets]),
+                    false -> |nav|::REFUSED
+                }
         };
         outcome
     }
+}
+
+machine pool(
+    resolver: @|grants|::Resolver,
+    app: @mutable |browser|::Browser,
+    grant: @|worker|::Grant,
+    request: @mutable |exchange|::Request,
+    count: u64,
+    maximum: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let origin_length: u64 = grant.origin_length;
+    let identity_length: u64 = resolver.identity_length;
+    let peers: [|race|::Candidate; 1] = [grant.endpoint];
+    mutable channel: |grants|::Channel;
+    mutable state: |pages|::State = |pages|::State {
+        origin: grant.origin,
+        origin_length: origin_length,
+        pending: count,
+        charged: count,
+        ..
+    };
+    let status: u8 = match {
+        origin_length >= 268 || identity_length >= 254 -> 64,
+        _ -> {
+            let lease: |secure|::Lease = blocks? |secure|::serve::<|grants|::Channel, |pages|::State, |grants|::Monitor::active, |pages|::refill>(
+                app,
+                grant.credentials,
+                1,
+                @grant.origin[..origin_length],
+                @resolver.settings,
+                @resolver.identity[..identity_length],
+                @peers[..],
+                30000,
+                maximum,
+                @mutable channel,
+                @mutable state,
+                @mutable request.batch.jobs[..],
+                count
+            );
+            |pages|::finish(@state, request, lease.visit.outcome, false)
+        }
+    };
+    status
 }
 
 machine resolve(

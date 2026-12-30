@@ -119,10 +119,11 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/080e1938fb5bbcb386a6e982462d03dc5dedc4af/hosted/validated_navigation)
-checks the origin before lookup and again before HTTPS. Each navigation
+[Network](https://github.com/CathedralOS/Network/tree/2b1fcff8f46a8f827f11d47c802b8a6c2cf58258/hosted/validated_navigation)
+checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
-for IPv6. Only a secure answer containing the original granted peer
+for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
+checks one signed answer for its entire scope. Only a secure answer containing the original granted peer
 permits HTTPS. Aliases never change the origin TLS identity or authority.
 There is no fallback to system DNS, another answer or direct HTTPS.
 You can add `http3Source` to select [validated QUIC](#validated-quic).
@@ -266,7 +267,20 @@ group can include a page unsuitable for rendering. The host has a
 30-second deadline starting at the first group and including time
 spent waiting for the next one. Each URL consumes profile budget.
 This method is unavailable with linked styles, a transfer or CORS grant,
-a shared socket, CONNECT or DNSSEC.
+a shared socket or CONNECT.
+
+For either transport, add a [DNSSEC grant](#dnssec) to require fresh
+validation of the numeric peer before opening each pool. The worker
+rejects zero TTL and caps reuse at the earlier of the 30-second deadline
+and the signed answer expiry measured from the start of lookup. An
+alias with a shorter TTL shortens the scope too. The worker checks
+elapsed time when the callback submits more pages. If authorization
+expired, no request is sent. The pending group reports a failed entry
+and a skipped tail. Start a fresh pool to revalidate. There is no
+automatic retry. Only the callback exposes ordered page submissions in
+this profile. See the [signed TCP](../tests/origin_dnssec.py) and
+[QUIC tests](../tests/origin_quic_dnssec.py) for the same expiry and
+credential cases on independent peers.
 
 The [shared channel](../targets/navigation/pool.omg) uses word 65531 followed by the batch count and
 ordinary URL frames. After each group of response frames, byte 1
@@ -404,7 +418,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/080e1938fb5bbcb386a6e982462d03dc5dedc4af/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/2b1fcff8f46a8f827f11d47c802b8a6c2cf58258/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

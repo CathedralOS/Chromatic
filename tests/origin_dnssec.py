@@ -18,6 +18,8 @@ $TTL 300
 @ IN NS ns
 ns IN A 192.0.2.1
 app IN CNAME edge
+short 2 IN CNAME edge
+zero 0 IN A 127.0.0.1
 edge IN A 127.0.0.1
 edge IN AAAA ::1
 other IN A 127.0.0.2
@@ -106,6 +108,17 @@ class SignedZone:
         self.assertEqual(result.returncode, 0, (result.stderr[-900:], self.log.read_text()[-900:]))
         return result.stdout
 
+    def check_pools(self):
+        self.launch("pool")
+        self.launch("expired", name="short")
+        for name in ("zero", "other", "bogus"):
+            self.launch("denied", name=name)
+        questions = self.log.read_text()
+        for name, queries in (("app", 1), ("short", 2), ("zero", 1), ("other", 1)):
+            self.assertEqual(questions.count(f" {name}.signed.example.net. A IN"), queries, questions)
+        self.assertIn(" bogus.signed.example.net. A IN", questions)
+        self.assertNotIn("wrong.invalid", questions)
+
     def cancel_during_lookup(self):
         with socket.socket() as silent:
             silent.bind(("127.0.0.1", 0))
@@ -157,6 +170,16 @@ class Validated(SignedZone, unittest.TestCase):
         self.assertNotIn("wrong.invalid", questions)
         self.assertNotIn(" AAAA IN", questions)
 
+    def test_page_pools(self):
+        self.serve_https()
+        self.check_pools()
+        app = f"app.signed.example.net:{self.port}"
+        short = f"short.signed.example.net:{self.port}"
+        self.assertEqual(self.requests, [
+            ("/docs/seed", app, None), ("/docs/index", app, "session=ordered"),
+            ("/docs/seed", short, None), ("/docs/seed", short, None)])
+        self.assertEqual(self.names, ["app.signed.example.net", "short.signed.example.net", "short.signed.example.net"])
+
     def test_ipv6(self):
         self.serve_https("::1")
         self.launch("ipv6")
@@ -169,10 +192,10 @@ class Validated(SignedZone, unittest.TestCase):
         worker = origin.ROOT / "build/targets/origin_dnssec/chromatic_origin_dnssec"
         grant = [f"https://app.signed.example.net:{self.port}", self.peer, self.app_ca, "omit", self.peer,
                  str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor]
-        for index, value in [(3, "socket"), (4, "localhost"), (4, "127.1"), (4, "::"), (5, "0"), (5, "65536"),
+        for argument_index, value in [(3, "socket"), (4, "localhost"), (4, "127.1"), (4, "::"), (5, "0"), (5, "65536"),
                              (6, "resolver.fixture.test."), (7, "./trust"), (8, "relative")]:
-            with self.subTest(index=index, value=value):
-                command = [worker, *grant[:index], value, *grant[index+1:]]
+            with self.subTest(argument_index=argument_index, value=value):
+                command = [worker, *grant[:argument_index], value, *grant[argument_index+1:]]
                 result = subprocess.run(command, input=bytes(4), timeout=4, capture_output=True)
                 self.assertEqual((result.returncode, result.stdout), (64, b""))
         self.assertNotIn(" A IN", self.log.read_text())

@@ -5,7 +5,7 @@ import {withOrigin} from '../tools/automation/origin.mjs';
 const [origin, peer, caFile, port, identity, resolverCA, anchorFile, mode, transport] = process.argv.slice(2);
 const dnssec = {peer: '127.0.0.1', port: Number(port), identity, caFile: resolverCA, anchorFile};
 const grant = {backend: 'native', origin, peer, caFile, dnssec};
-assert.match(origin, /^https:\/\/(app|bogus|other)\.signed\.example\.net:\d+$/);
+assert.match(origin, /^https:\/\/(app|bogus|other|short|zero)\.signed\.example\.net:\d+$/);
 assert.ok(peer === '::1' || peer === '127.0.0.1');
 if (transport === 'quic') grant.http3Source = peer;
 
@@ -28,6 +28,7 @@ if (mode === 'invalid') {
 } else if (mode === 'quic') {
   assert.equal(transport, 'quic');
   await withOrigin({...grant, credentials: 'same-origin', stylesheets: true}, async browser => {
+    assert.equal(browser.withPagePool, undefined);
     const page = await browser.openURL(origin + '/start');
     const document = await page.navigation();
     assert.equal(document.version, 3);
@@ -40,6 +41,54 @@ if (mode === 'invalid') {
     }
     process.stdout.write(await page.screenshot());
     await page.close();
+  });
+} else if (mode === 'pool') {
+  const firstURL = origin + (transport === 'quic' ? '/begin' : '/docs/seed');
+  const secondURL = origin + (transport === 'quic' ? '/docs/page.html' : '/docs/index');
+  await withOrigin({...grant, credentials: 'same-origin'}, async browser => {
+    assert.equal(browser.navigatePages, undefined);
+    await browser.withPagePool(async pool => {
+      const mixed = await pool.navigatePages([firstURL, 'https://wrong.invalid/never']);
+      assert.deepEqual(mixed, [{status: 'refused'}, {status: 'refused'}]);
+    });
+    await browser.withPagePool(async pool => {
+      const [first] = await pool.navigatePages([firstURL]);
+      assert.equal(first.status, 'ok');
+      await first.page.close();
+      const [second] = await pool.navigatePages([secondURL]);
+      assert.equal(second.status, 'ok');
+      assert.equal((await second.page.navigation()).requestURL, secondURL);
+      await second.page.close();
+      const rejected = await pool.navigatePages(['https://wrong.invalid/never']);
+      assert.deepEqual(rejected, [{status: 'refused'}]);
+      await assert.rejects(pool.navigatePages([firstURL]), /ended/);
+    });
+  });
+} else if (mode === 'expired') {
+  const seed = origin + (transport === 'quic' ? '/begin' : '/docs/seed');
+  await withOrigin(grant, async browser => {
+    await browser.withPagePool(async pool => {
+      const [entry] = await pool.navigatePages([seed]);
+      assert.equal(entry.status, 'ok');
+      await entry.page.close();
+      await new Promise(resolve => setTimeout(resolve, 2200));
+      const late = await pool.navigatePages([origin + '/never', origin + '/late']);
+      assert.deepEqual(late, [{status: 'failed'}, {status: 'skipped'}]);
+      await assert.rejects(pool.navigatePages([seed]), /ended/);
+    });
+    // A new call must validate a new answer, even in the same browser.
+    await browser.withPagePool(async pool => {
+      const [entry] = await pool.navigatePages([seed]);
+      assert.equal(entry.status, 'ok');
+      await entry.page.close();
+    });
+  });
+} else if (mode === 'denied') {
+  await withOrigin(grant, async browser => {
+    await browser.withPagePool(async pool => {
+      const [entry] = await pool.navigatePages([origin + '/never']);
+      assert.equal(entry.status, origin.includes('bogus.') ? 'failed' : 'refused');
+    });
   });
 } else if (mode === 'abort') {
   const controller = new AbortController();
@@ -75,6 +124,7 @@ if (mode === 'invalid') {
     await page.close();
   });
   const styled = withOrigin({...grant, credentials: 'same-origin', stylesheets: true}, async browser => {
+    assert.equal(browser.withPagePool, undefined);
     const page = await browser.openURL(origin + '/layout');
     const layout = await page.navigation();
     assert.equal(layout.stylesheets, 2);

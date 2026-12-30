@@ -60,6 +60,17 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
     def test_ipv6(self):
         self.check_page("::1", "AAAA")
 
+    def test_page_pools(self):
+        self.serve()
+        self.check_pools()
+        lines = [line.split() for line in self.observed.read_text().splitlines()]
+        self.assertEqual([line[:4] for line in lines], [
+            ["/begin", "h3", "app.signed.example.net", "-"],
+            ["/docs/page.html", "h3", "app.signed.example.net", "session=known"],
+            ["/begin", "h3", "short.signed.example.net", "-"],
+            ["/begin", "h3", "short.signed.example.net", "-"]])
+        self.assertEqual(lines[0][-1], lines[1][-1])
+
     def test_cancel(self):
         self.serve()
         self.cancel_during_lookup()

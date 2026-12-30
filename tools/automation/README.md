@@ -555,6 +555,10 @@ first result. Submit one group at a time and await it before the callback
 returns. Add an explicit `http3Source` address for HTTP/3. Each approved
 group continues on the same QUIC connection. A server may close the
 connection between groups. A GOAWAY ends reuse and no request is replayed.
+An optional [DNSSEC grant](../../docs/origin.md#dnssec) validates the
+peer before the first group on either transport. Zero TTL refuses reuse.
+Expiry during a callback ends the pool before another request is sent.
+A new pool must repeat validation.
 
 ```js
 await withOrigin({backend: 'native', origin, peer, caFile}, async browser => {
