@@ -758,7 +758,9 @@ distinguishing division from regular expressions and template tails.
 Keep malformed input distinct from unsupported grammar.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
-execution variants. Native has run zero. Track parse and early errors
+execution variants. Native has run zero. The
+[Chromium parse comparison](verification.md#test262-script-parsing)
+tracks 18 discrepancies and leaves Module inputs unrun. Track parse and early errors
 separately from execution, then add harness bindings, fresh realms
 and phase-specific negative checks. Keep script and module goals
 separate. Browser pages must stay script-disabled until execution,
