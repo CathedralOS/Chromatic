@@ -11,6 +11,7 @@ for (const change of [
   {doq: {...doq, source: '0'}}, {doq: {...doq, anchorFile: caFile}},
   {doq: {...doq, caFile: 'root.pem'}}, {doq: {...doq, identity: '127.0.0.1'}},
   {dnssec: {peer, port: 853, identity: 'resolver.test', caFile, anchorFile: caFile}},
+  {cors: {url: 'https://api.example.test/series', peer, allowOptions: true, stream: true, revalidate: true}},
   {http3Source: undefined}, {http3AlternativePort: 8080}, {stylesheets: true}, {pageCache: true},
 ]) {
   await assert.rejects(withOrigin({...grant, ...change}, assert.fail), /grant/);

@@ -77,7 +77,7 @@ export function authorizeCors(source, grant, numeric, http3Source, signed) {
     throw new TypeError('Invalid CORS preflight cache grant');
   }
   const revalidate = Object.hasOwn(grant, 'revalidate');
-  if (revalidate && (signed || grant.revalidate !== true || !stream || !allowOptions || cached ||
+  if (revalidate && (grant.revalidate !== true || !stream || !allowOptions || cached ||
       Object.hasOwn(grant, 'requestedWith') || Object.hasOwn(grant, 'redirects'))) {
     throw new TypeError('Invalid CORS revalidation grant');
   }

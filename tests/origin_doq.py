@@ -108,6 +108,9 @@ http {{
                 refused = subprocess.run([WORKER, *malformed], input=b"", capture_output=True, timeout=5)
                 self.assertIn(refused.returncode, (64, 77))
                 self.assertEqual(refused.stdout, b"")
+            for mode in ("signed-cors", "signed-refresh", "cors-refresh"):
+                refused = subprocess.run([WORKER, *args, mode], input=b"", capture_output=True, timeout=5)
+                self.assertEqual((refused.returncode, refused.stdout), (64, b""))
             with (folder / "peer.log").open("wb") as log:
                 peers = []
                 try:

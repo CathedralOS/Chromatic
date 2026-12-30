@@ -251,6 +251,15 @@ signed graph API, filters headers and verifies the page cookie stays
 private. It also pauses its local resolver during the second lookup
 and holds a preflight past the API expiry.
 
+A [conditional read](#revalidate-a-shared-result) can retain one strong
+ETag while both signed answers remain valid. The previous operation's
+30-second deadline also bounds retention. The worker checks this limit
+after the new DNSSEC lookup. On expiry it forgets the tag and sends
+an unconditional GET only if the new lookup succeeded and the page
+grant is still live. A failed lookup cannot fall back to a cached tag,
+an unchecked address or another transport. Clearing the validator skips
+DNS and HTTP entirely. See the [sensor example](../tests/signed_refresh.mjs).
+
 ### Validated QUIC
 
 Combining `dnssec` with `http3Source` selects the dedicated
@@ -535,9 +544,10 @@ has envelope status 1 and zero payload. Invalid command scope or framing
 ends the session.
 
 For a [signed API read](#read-a-second-signed-origin), use startup
-argument `signed-cors` on the DNSSEC worker. Append it after the resolver
-arguments and any HTTP/3 interface. Use the same four fields and
-runtime word as `cors-stream`. The worker rejects ungranted preflight
+argument `signed-cors` or `signed-refresh` on the DNSSEC worker. Append
+it after the resolver arguments and any HTTP/3 interface. Use the same
+four fields and runtime commands as `cors-stream` or `cors-refresh`,
+respectively. The worker rejects ungranted preflight
 and invalid header bytes before DNS contact.
 
 For `cors-follow`, append a four-byte big-endian count from 1 to 5.
@@ -637,7 +647,7 @@ drops unread events and completes a pending read.
 The [TCP worker](../targets/origin/cors.omg) and [HTTP/3 worker](../targets/origin_quic/cors.omg)
 allow a trusted application to read or [write once](#write-once) to one exact resource on a second
 HTTPS origin. Configure it on a direct numeric profile with ordinary,
-unstyled navigation. Plain streamed GET can also use a
+unstyled navigation. Plain or conditional streamed GET can also use a
 [signed profile](#read-a-second-signed-origin). The workers share the [startup grant and response
 framing](../targets/navigation/cors.omg).
 The [launcher](../tools/automation/cors.mjs) snapshots the fixed `cors`
@@ -767,7 +777,7 @@ allows five seconds and zero disables reuse. No response is cached.
 ### Revalidate a shared result
 
 For a dashboard that refreshes one API result, start a direct numeric
-profile with `stream: true`, `allowOptions: true` and `revalidate: true`.
+or [signed](#read-a-second-signed-origin) profile with `stream: true`, `allowOptions: true` and `revalidate: true`.
 Use [withCorsStream](../tools/automation/README.md#refresh-a-dashboard)
 with the exact startup URL every time. The initial anonymous GET sends
 no condition. After a successful, completely consumed 200, Network can

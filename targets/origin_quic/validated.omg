@@ -11,6 +11,7 @@ use origin.omg;
 use cors.omg;
 use {chromatic_navigation}/cors.omg as cross;
 use {network_hosted_cors}/follow.omg;
+use {network_hosted_cors}/refresh.omg;
 use {network_navigation}/session.omg as nav;
 
 machine main()
@@ -20,17 +21,19 @@ machine main()
     mutable grant: |origin|::Grant;
     mutable worker: |origin|::Worker;
     mutable resolver: |grants|::Resolver;
+    mutable lease: |secure|::Lease;
     let status: i32 = |origin|::authorize(@mutable grant, 10);
     let source_length: u64 = grant.origin_length;
     let result: i32 = match {
         status != 0 -> status,
         !|grants|::configure(@mutable resolver, @grant.ca, grant.ca_length) -> 64,
         source_length >= 268 -> 64,
-        grant.cors != |cross|::Delivery::None && (grant.cors != |cross|::Delivery::Stream || !(blocks? |cross|::authorized_read::<|follow|::Routes, |follow|::add>(@mutable grant.cross, @mutable grant.redirects, @grant.origin[..source_length], grant.peer.family))) ->
+        grant.cors != |cross|::Delivery::None && !(blocks? |cross|::authorized_read::<|follow|::Routes, |follow|::add>(@mutable grant.cross, @mutable grant.redirects, @grant.origin[..source_length], grant.peer.family, grant.cors)) ->
             64,
         !|origin|::start(@mutable worker, grant.styles) -> 74,
-        _ -> blocks? run(@mutable worker, @grant, @resolver, |secure|::Visit { .. }, 0)
+        _ -> blocks? run(@mutable worker, @grant, @resolver, @mutable lease, |secure|::Visit { .. }, 0)
     };
+    |refresh|::revoke(@mutable worker.validator);
     |h3|::revoke(@mutable worker.app);
     |proc|::ProcessExit::exit_process(result)
 }
@@ -39,6 +42,7 @@ machine run(
     worker: @mutable |origin|::Worker,
     grant: @|origin|::Grant,
     resolver: @|grants|::Resolver,
+    lease: @mutable |secure|::Lease,
     page: |secure|::Visit,
     status: u8
 ) -> i32
@@ -48,10 +52,17 @@ machine run(
     let step: i32 = blocks? |origin|::advance(worker, grant, status);
     let count: u64 = |exchange|::count(@worker.request);
     let pooled: bool8 = step == |exchange|::POOL && !grant.styles && grant.cors == |cross|::Delivery::None;
-    let sharing: bool8 = step == |exchange|::CORS && worker.request.loaded && grant.cors == |cross|::Delivery::Stream;
+    let sharing: bool8 = step == |exchange|::CORS && worker.request.loaded && (grant.cors == |cross|::Delivery::Stream || grant.cors == |cross|::Delivery::Revalidate);
+    match step == |exchange|::FETCH {
+        true -> {
+            $lease = |secure|::Lease { .. };
+            |refresh|::revoke(@mutable worker.validator);
+        },
+        false -> {}
+    };
     let status_code: i32 = match {
         pooled -> blocks? pool(worker, grant, resolver),
-        sharing -> blocks? read(worker, grant, resolver, @page),
+        sharing -> blocks? read(worker, grant, resolver, lease, @page),
         _ -> 0
     };
     let visit: |secure|::Visit = match {
@@ -63,9 +74,10 @@ machine run(
     transition {
         step >= 0 -> step,
         status_code != 0 -> status_code,
-        pooled -> blocks? run(worker, grant, resolver, |secure|::Visit { .. }, 0),
-        sharing -> blocks? run(worker, grant, resolver, page, 0),
-        step == |exchange|::FETCH || (step == |exchange|::SHEETS && count > 0 && count <= 8) -> blocks? run(worker, grant, resolver, visit, visit.outcome),
+        pooled -> blocks? run(worker, grant, resolver, lease, |secure|::Visit { .. }, 0),
+        sharing -> blocks? run(worker, grant, resolver, lease, page, 0),
+        step == |exchange|::FETCH || (step == |exchange|::SHEETS && count > 0 && count <= 8) ->
+            blocks? run(worker, grant, resolver, lease, visit, visit.outcome),
         _ -> 74
     }
 }
@@ -74,29 +86,44 @@ machine read(
     worker: @mutable |origin|::Worker,
     grant: @|origin|::Grant,
     resolver: @|grants|::Resolver,
+    lease: @mutable |secure|::Lease,
     page: @|secure|::Visit
 ) -> i32
     blocks?
     terminates?
 {
-    let origin_length: u64 = grant.cross.origin_length;
-    let identity_length: u64 = resolver.identity_length;
-    mutable channel: |grants|::Channel;
+    let command: |cross|::Action = blocks? |cross|::action(grant.cors);
     let result: i32 = match {
-        worker.remaining == 0 || origin_length >= 268 || identity_length >= 254 -> 64,
+        worker.remaining == 0 || command == |cross|::Action::Invalid -> 64,
         _ -> {
             worker.step = 0;
             worker.remaining = worker.remaining - 1;
-            let lease: |secure|::Lease = blocks? |secure|::check_peer::<|grants|::Channel, |grants|::Monitor::active>(
-                page,
-                @grant.cross.address[..origin_length],
-                grant.cross.peer,
-                @resolver.settings,
-                @resolver.identity[..identity_length],
-                |cross|::TOTAL_MS,
-                @mutable channel
-            );
-            blocks? |cors|::read(worker, grant, |secure|::remaining_ms(@lease))
+            match command == |cross|::Action::Discard {
+                true -> {
+                    $lease = |secure|::Lease { .. };
+                    |refresh|::revoke(@mutable worker.validator);
+                    |cross|::discarded()
+                },
+                false -> {
+                    // A cached lease may invalidate a tag. Only a fresh answer can authorize this read.
+                    let origin_length: u64 = grant.cross.origin_length;
+                    let identity_length: u64 = resolver.identity_length;
+                    mutable channel: |grants|::Channel;
+                    let decision: |secure|::Lease = match origin_length < 268 && identity_length < 254 {
+                        true -> blocks? |secure|::check_peer::<|grants|::Channel,
+                        |grants|::Monitor::active>(page, @grant.cross.address[..origin_length], grant.cross.peer, @resolver.settings, @resolver.identity[..identity_length], |cross|::TOTAL_MS, @mutable channel), false ->
+                            |secure|::Lease { .. }
+                    };
+                    let current: bool8 = |secure|::remaining_ms(lease) != 0;
+                    $lease = decision;
+                    let budget_ms: u32 = |secure|::remaining_ms(@decision);
+                    match !current || budget_ms == 0 {
+                        true -> |refresh|::revoke(@mutable worker.validator),
+                        false -> {}
+                    };
+                    blocks? |cors|::read(worker, grant, budget_ms)
+                }
+            }
         }
     };
     result
