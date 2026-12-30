@@ -42,7 +42,8 @@ await withOrigin(grant, async browser => {
   const current = await check('revalidated');
   assert.equal(current.sha256, first.sha256);
   assert.deepEqual(await page.screenshot(), expected);
-  for (const refused of ['/styles/tampered', '/styles/ungranted', '/styles/redirect']) {
+  for (const refused of ['/styles/tampered', '/styles/ungranted', '/styles/redirect',
+    '/styles/damaged', '/styles/damaged']) {
     await assert.rejects(page.navigateURL(origin + refused), /refused/);
     assert.deepEqual(await page.navigation(), current);
     assert.deepEqual(await page.screenshot(), expected);

@@ -306,13 +306,13 @@ class Validated(SignedZone, unittest.TestCase):
     def test_cached_styles(self):
         self.serve_https(handler=cached_styles.Peer)
         expected = self.check_cached_styles()
-        self.assertEqual(self.requests, [(*entry, ["gzip, deflate, br"], None, None) for entry in expected])
+        self.assertEqual(self.requests, [(*entry, ["gzip, deflate, br, zstd"], None, None) for entry in expected])
 
     def test_cancel_cached_lookup(self):
         from page_cache import CachePeer
         self.serve_https(handler=CachePeer)
         self.cancel_cached_lookup()
-        self.assertEqual(self.requests, [("/item", None, None, ["gzip, deflate, br"])])
+        self.assertEqual(self.requests, [("/item", None, None, ["gzip, deflate, br, zstd"])])
         self.assertEqual(self.names, ["app.signed.example.net"])
 
     def test_cached_pages(self):
@@ -320,7 +320,7 @@ class Validated(SignedZone, unittest.TestCase):
         self.serve_https(handler=CachePeer)
         self.check_cached_pages()
         self.assertEqual(self.requests, [
-            ("/item", validator, None, ["gzip, deflate, br"]) for validator in (None, '"item"', None, None)
+            ("/item", validator, None, ["gzip, deflate, br, zstd"]) for validator in (None, '"item"', None, None)
         ])
         self.assertEqual(self.names, ["app.signed.example.net"] * 2 + ["short.signed.example.net"] * 2)
 

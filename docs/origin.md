@@ -221,7 +221,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/d66cf9702d851507712eb61a470f0c628ca99427/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/d59b15ef751856ed0fa6c028560abde0ea00fe22/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -438,7 +438,7 @@ one five-second deadline. A closed connection ends the operation without
 retrying. [Validated QUIC](#validated-quic) instead opens a new connection
 for the group after rechecking DNS.
 
-HTTP/3 page navigation accepts identity, gzip, deflate and Brotli responses. Both encoded
+HTTP/3 page navigation accepts identity, gzip, deflate, Brotli and Zstandard responses. Both encoded
 and decoded size are capped at 64 KiB. A malformed or oversized coded
 response cannot update the browser's credential or HSTS state. The
 [shared exchange](../targets/navigation/exchange.omg) checks redirects,
@@ -620,16 +620,23 @@ overrun this budget before returning. The launcher keeps its 40-second
 watchdog over the whole navigation.
 
 The [measurement](../tests/cached_styles.mjs) opens a document with two
-gzip-compressed sheets, revisits it and reloads it. The peer logs require
+Zstandard-compressed sheets, revisits it and reloads it. Both transports
+advertise `gzip, deflate, br, zstd`. Accept just one standard Zstandard
+frame with at most 8 MiB of history. Integrity pins cover decoded bytes.
+The damaged sheet has the correct digest but fails its frame checksum.
+Two consecutive attempts must each fetch that sheet and leave the
+previous page and screenshot intact. The peer logs for the valid page require
 three 200 responses, zero requests for the fresh visit, and three 304
-responses. These are sample median navigation event durations in ms
-from five loopback runs per transport while compiler jobs were active.
+responses. The timings below are medians in ms from five runs per transport
+on isolated loopback with this Zstandard fixture. Compiler jobs were active.
+The Python peer invokes the zstd CLI per 200 response. The nginx peer
+serves precompressed files. Use the numbers to compare visits within a row.
 
 | Peer | Cold | Fresh | Conditional reload |
 | --- | ---: | ---: | ---: |
-| Python HTTP/1.1 on IPv4 | 169.5 | 1.8 | 35.9 |
-| nginx HTTP/3 on IPv4 | 29.8 | 4.8 | 34.3 |
-| nginx HTTP/3 on IPv6 | 34.2 | 5.4 | 11.6 |
+| Python HTTP/1.1 on IPv4 | 304.5 | 4.8 | 51.8 |
+| nginx HTTP/3 on IPv4 | 37.5 | 4.8 | 41.7 |
+| nginx HTTP/3 on IPv6 | 38.7 | 1.4 | 28.7 |
 
 These timings depend on host load, TLS initialization and peer software.
 Tests enforce contacts and rendered results. To repeat after building
@@ -817,7 +824,7 @@ To use HTTP/3, add the same `http3Source` used for page navigation.
 Both peers must match its address family. The destination uses that
 interface with a fresh authenticated connection per method. Buffered preflight
 and GET share a five-second budget. OPTIONS requires identity coding.
-A buffered GET can use gzip, zlib-wrapped deflate or Brotli. The HTTP/3
+A buffered GET can use gzip, zlib-wrapped deflate, Brotli or Zstandard. The HTTP/3
 worker limits both encoded and decoded bodies to 65,536 bytes. It
 returns decoded bytes with the original exposed response fields, so
 use `body.byteLength` for the decoded length. Truncated, trailing,
@@ -831,7 +838,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/d66cf9702d851507712eb61a470f0c628ca99427/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/d59b15ef751856ed0fa6c028560abde0ea00fe22/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -861,7 +868,7 @@ an async iterator of decoded `Uint8Array` spans. This mode reserves the
 profile until the callback settles. Finish reading before reusing the
 profile. The iterator expires on return.
 
-Both transports accept identity, gzip, zlib-wrapped deflate and Brotli.
+Both transports accept identity, gzip, zlib-wrapped deflate, Brotli and Zstandard.
 The encoded and decoded GET bodies each have a 16 MiB limit. OPTIONS
 must finish first with identity coding and a 16 KiB limit. Header and
 idle waits each have a five-second budget. One 30-second total covers
@@ -1099,7 +1106,7 @@ acknowledgment or upload reply is bounded to 5 seconds. The launcher's
 An HTTP/3 transfer uses a fresh connection to the exact origin port. It
 requests identity coding by default and rejects any Content-Encoding
 before invoking the response callback. A decoded GET accepts an
-unencoded response, gzip, zlib-wrapped deflate or Brotli. The same
+unencoded response, gzip, zlib-wrapped deflate, Brotli or Zstandard. The same
 deadline applies while decoding. Truncated streams, invalid checksums,
 stacked encodings and trailing bytes fail the transfer. Treat spans as
 provisional until the iterator finishes successfully. No alternate

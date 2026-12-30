@@ -397,7 +397,7 @@ class Cors(unittest.TestCase):
             elif mode.startswith("events-"):
                 self.assertEqual(headers["Accept"], "text/event-stream")
                 self.assertEqual(headers["Cache-Control"], "no-cache")
-                self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br")
+                self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br, zstd")
                 self.assertIsNone(headers["X-Requested-With"])
                 if request_index:
                     self.assertEqual(headers["Last-Event-ID"].encode("latin1").decode("utf-8"), "海")
@@ -412,7 +412,7 @@ class Cors(unittest.TestCase):
                     self.assertIn(headers["Content-Length"], (None, "0"))
                 else:
                     self.assertEqual(headers["Content-Type"], "application/octet-stream")
-                    self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br")
+                    self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br, zstd")
             elif method == "OPTIONS":
                 self.assertEqual(headers["Access-Control-Request-Method"], "GET")
                 self.assertEqual(headers["Access-Control-Request-Headers"].lower(), "x-requested-with")
@@ -420,7 +420,7 @@ class Cors(unittest.TestCase):
             else:
                 self.assertEqual(headers["X-Requested-With"], None if mode in ("simple", "stream-simple") else "Chromatic")
                 if mode in ("gzip", "deflate", "truncated", "trailing", "expansion", "stream-gzip", "stream-trailing"):
-                    self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br")
+                    self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br, zstd")
         if mode in ("identity", "stream-identity"):
             self.assertEqual(self.api.names, [] if self.interface else ["wrong.cors.test"])
         else:

@@ -256,7 +256,7 @@ class Origin(unittest.TestCase):
         run = subprocess.run(["node", "tests/page_cache.mjs", self.origin, self.peer, self.ca],
                              cwd=ROOT, timeout=35, capture_output=True)
         self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
-        self.assertEqual(self.seen, [(*request, ["gzip, deflate, br"]) for request in EXPECTED])
+        self.assertEqual(self.seen, [(*request, ["gzip, deflate, br, zstd"]) for request in EXPECTED])
         self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
 
     def test_cached_styles(self):
@@ -269,7 +269,7 @@ class Origin(unittest.TestCase):
         run = subprocess.run(["node", "tests/cached_styles.mjs", self.origin, self.peer, self.ca],
                              cwd=ROOT, timeout=40, capture_output=True)
         self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
-        self.assertEqual(self.seen, [(*entry, ["gzip, deflate, br"], None, None) for entry in cached_styles.EXPECTED])
+        self.assertEqual(self.seen, [(*entry, ["gzip, deflate, br, zstd"], None, None) for entry in cached_styles.EXPECTED])
         self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
         print("HTTP/1.1 page and sheets (ms)", run.stdout.decode().strip())
 

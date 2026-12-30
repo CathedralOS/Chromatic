@@ -404,7 +404,7 @@ class Quic(unittest.TestCase):
                 seen = (base / "seen.log").read_text().splitlines()
                 self.assertEqual(result.returncode, 0, (result.stderr[-1500:], seen))
                 self.assertEqual(seen, [
-                    f"h3 fixture.test {authority} GET {path} {status} [{tag or ''}] [{cookie or ''}] [] [] [gzip, deflate, br]"
+                    f"h3 fixture.test {authority} GET {path} {status} [{tag or ''}] [{cookie or ''}] [] [] [gzip, deflate, br, zstd]"
                     for path, status, tag, cookie in expected
                 ])
                 if script == "cached_styles":
@@ -508,7 +508,7 @@ class Quic(unittest.TestCase):
 
             def row(path, coding):
                 cookie = "-" if path in ("/start", "/begin", "/retire", "/begin?pool", "/retire?pool", "/index.html?interrupt") else "session=known"
-                return f"{path} h3 fixture.test {cookie} [gzip, deflate, br] [{coding}]"
+                return f"{path} h3 fixture.test {cookie} [gzip, deflate, br, zstd] [{coding}]"
             rows = [line.rsplit(" ", 1) for line in observed]
             self.assertCountEqual([request for request, port in rows], [row(*case) for case in expected])
             pooled = {"/docs/page.html", "/first.css?q", "/last.css"}

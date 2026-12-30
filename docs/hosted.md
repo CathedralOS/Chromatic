@@ -11,10 +11,11 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/d66cf9702d851507712eb61a470f0c628ca99427)
+Check out [Network](https://github.com/CathedralOS/Network/commit/d59b15ef751856ed0fa6c028560abde0ea00fe22)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
-beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
-and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
+beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl,
+libbrotli1, libzstd1 and OpenSSL 3. Install the zstd CLI to generate
+checksummed test responses. The hosted tests also require Python h2 4.2 (Debian
 `python3-h2`) for an independent HTTP/2 peer and Python `websockets==16.0`
 for the secure messaging test.
 Run `python3 tools/verify.py hosted` for the recorded profile. It checks
@@ -196,7 +197,7 @@ propagate to the caller.
 
 The QUIC profile builds both the [live browser target](origin.md#live-http3)
 and the pinned target below. Live tests use Node 24, GLib,
-libidn2, libbrotlidec and nginx with HTTP/3 and the HTTPS proxy module.
+libidn2, libbrotlidec, libzstd and nginx with HTTP/3 and the HTTPS proxy module.
 The [binary transfer tests](origin.md#single-use-binary-transfers)
 use an isolated nginx QUIC listener and a local TLS service that checks
 the uploaded bytes and controls response timing.
@@ -212,7 +213,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/d66cf9702d851507712eb61a470f0c628ca99427/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/d59b15ef751856ed0fa6c028560abde0ea00fe22/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.

@@ -1,5 +1,5 @@
 """The same anonymous HTML and stylesheet sequence on TLS and HTTP/3."""
-import gzip
+import subprocess
 from base64 import b64encode
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler
@@ -16,6 +16,8 @@ FILES = {
     "/styles/early.css": FIRST,
     "/styles/first.css": FIRST,
     "/styles/last.css": LAST,
+    "/styles/damaged": DOCUMENT.replace(b'<link rel="stylesheet" href="first.css">', b"").replace(b"last.css", b"broken.css"),
+    "/styles/broken.css": LAST,
     "/styles/tampered": DOCUMENT.replace(DIGEST, b64encode(sha256(FIRST).digest())),
     "/styles/ungranted": DOCUMENT.replace(b"first.css", b"never").replace(b"last.css", b"https://other.invalid/css"),
     "/styles/redirect": DOCUMENT.replace(b"first.css", b"away").replace(b"last.css", b"never"),
@@ -29,13 +31,23 @@ EXPECTED = [
     ("/styles/last.css", 304, '"/styles/last.css"'),
     ("/styles/tampered", 200, None), ("/styles/ungranted", 200, None),
     ("/styles/redirect", 200, None), ("/styles/away", 307, None),
+    ("/styles/damaged", 200, None), ("/styles/broken.css", 200, None),
+    ("/styles/broken.css", 200, None),
 ]
+
+
+def encode(path, content):
+    frame = subprocess.check_output(["zstd", "-q", "--check", "-c"], input=content)
+    if path == "/styles/broken.css":
+        # Correct decoded CSS and SRI digest, wrong frame checksum.
+        return frame[:-1] + bytes([frame[-1] ^ 1])
+    return frame
 
 
 def install(public):
     (public / "styles").mkdir()
     for path, content in FILES.items():
-        (public / path[1:]).write_bytes(gzip.compress(content))
+        (public / path[1:]).write_bytes(encode(path, content))
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -63,9 +75,9 @@ class Peer(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/css" if self.path.endswith(".css") else "text/html")
         if self.path == "/styles/ungranted":
             self.send_header("Set-Cookie", "blocked=1; Secure; HttpOnly; Path=/")
-        body = gzip.compress(FILES[self.path]) if status == 200 else b""
+        body = encode(self.path, FILES[self.path]) if status == 200 else b""
         if body:
-            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Encoding", "zstd")
         if status != 304:
             self.send_header("Content-Length", str(len(body)))
         self.end_headers()
