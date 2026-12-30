@@ -34,3 +34,23 @@ def mixed_attributes():
         'svg > [*|href*=ai] + [*|type]', 'math > [*|lang|=en i]',
     ]
     return [{"html": html, "selectors": selectors}]
+
+
+def mixed_language():
+    documents = [
+        ('<!doctype html><html lang=en><body xml:lang=it><svg lang="fr">'
+         '<g xml:lang="es" lang="de"><a/><text lang="">x</text>'
+         '<foreignObject><p xml:lang="it">hi</p></foreignObject></g></svg>'
+         '<math lang=ja><mi>y</mi><mi xml:lang=zh>z</mi><mi lang=de xml:lang=fr>a</mi></math>'),
+        ('<!doctype html><meta http-equiv=content-language content="EN-us">'
+         '<svg><g lang="de" xml:lang=""><text>x</text></g><g lang=es><a/></g>'
+         '<foreignObject lang=it><p lang=fr>hi</p></foreignObject></svg>'
+         '<math lang=ja><mi>y</mi><mi lang=en xml:lang="">z</mi><mi xml:lang=fr lang=de>a</mi></math>'),
+    ]
+    selectors = [
+        ':lang(en)', ':lang(EN-us)', ':lang(it)', ':lang(fr)', ':lang(es)', ':lang(de)',
+        ':lang(ja)', ':lang(zh)', 'svg :lang(es)', 'math:lang(en) > mi:lang(en)',
+        'foreignObject:lang(es) p:lang(es)', ':is(:lang(it),:lang(fr))', 'mi:lang(fr)[lang]',
+        '[*|lang]:not(:lang(en))', 'g:lang(es) > a:lang(es)', 'mi:lang(zh) + mi:lang(fr)',
+    ]
+    return [{"html": html, "selectors": selectors} for html in documents]

@@ -194,6 +194,21 @@ class SelectorQueries(unittest.TestCase):
                              cwd=ROOT, input=b'<p>', stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, b''))
 
+    def test_foreign_language(self):
+        source = ('<!doctype html><html lang=en><body xml:lang=it><svg lang=fr>'
+                  '<g xml:lang=es lang=de><a/><text lang="">x</text>'
+                  '<foreignObject><p xml:lang=it>hi</p></foreignObject></g></svg>'
+                  '<math lang=ja><mi>y</mi><mi xml:lang=zh>z</mi><mi lang=de xml:lang=fr>a</mi></math>')
+        for selector, expected in [
+            (':lang(en)', [0, 1, 2, 9, 10]), (':lang(it)', []), (':lang(fr)', [3, 12]),
+            (':lang(es)', [4, 5, 7, 8]), (':lang(ja)', []), (':lang(de)', []), (':lang(zh)', [11]),
+            ('foreignObject:lang(es) > p:lang(es)', [8]), ('mi:lang(zh) + mi:lang(fr)', [12]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(source, selector), expected)
+        self.assertEqual(query('<svg/>', 'body > svg:lang(en)'), [])
+        self.assertEqual(query('<html lang=en><svg lang=de xml:lang=""><a/></svg>', ':lang(de), a:lang(en)'), [])
+
     def test_language(self):
         html = ('<!doctype html><html lang="en-US"><body><main><p></p>'
                 '<p lang="FR-ca"><i></i></p><p lang=""><i></i></p>'
@@ -595,7 +610,7 @@ class SelectorQueries(unittest.TestCase):
             (["html, :is(:link)"], b"<body><math></math>", 65),
             ([":only-of-type, :enabled"], b"<div></div><svg/>", 65),
             (["html, svg:any-link"], b"<svg/>", 65),
-            (["body > svg:lang(en)"], b"<svg/>", 65),
+            (["body > svg:checked"], b"<svg/>", 65),
             (["input:disabled"], b"<input disabled><svg/>", 65),
             (["p, :not(:checked)"], b"<p><math></math>", 65),
         ]:
