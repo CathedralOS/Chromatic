@@ -11,38 +11,36 @@ use subsystems/javascript/source_text.omg as text;
 // immediately. Failure never publishes the previous span.
 machine statements(
     source: @[u8],
-    cursor: u64,
+    pending: @[|list|::Span],
     previous: |primitive|::Value,
     nodes: @mutable [|tree|::Node],
     frames: @mutable [|expression|::Frame],
     units: @mutable [u16]
 ) -> |expression|::Result
-    requires cursor <= source.length
-    terminates by source.length - cursor
+    terminates by pending.length
     reaches none
 {
     let limit: |expression|::Result = |expression|::Result::Limit;
-    let result: |expression|::Result = match |list|::next(source, cursor) {
-        |list|::Item::End -> |expression|::Result::Ready { value: previous },
-        |list|::Item::Unsupported { offset } -> |expression|::Result::Unsupported { offset: offset },
-        |list|::Item::Empty { next } -> match {
-            next <= cursor || next > source.length -> limit,
-            _ -> statements(source, next, previous, nodes, frames, units)
-        },
-        |list|::Item::Expression { start, stop } -> match {
-            start < cursor || stop <= start || stop > source.length -> limit,
-            _ -> {
-                let value: |expression|::Result = |expression|::evaluate_in::<|text|::defer>(
-                    |bindings|::Scope::InitialValues, @source[start..stop], nodes, frames, units);
-                match value {
-                    |expression|::Result::Ready { value as current } -> statements(source, stop, current, nodes, frames, units),
-                    |expression|::Result::Limit -> limit,
-                    // Only whole-Script recognition owns syntax errors.
-                    // A statement boundary we cannot lower is a gap.
-                    |expression|::Result::Invalid { offset as _ } -> |expression|::Result::Unsupported { offset: start },
-                    |expression|::Result::Unsupported { offset } -> match offset <= stop - start {
-                        true -> |expression|::Result::Unsupported { offset: start + offset },
-                        false -> limit
+    let result: |expression|::Result = match {
+        pending.length == 0 -> |expression|::Result::Ready { value: previous },
+        _ -> {
+            let start: u64 = pending[0].start;
+            let stop: u64 = pending[0].stop;
+            match {
+                stop <= start || stop > source.length -> limit,
+                _ -> {
+                    let value: |expression|::Result = |expression|::evaluate_in::<|text|::defer>(
+                        |bindings|::Scope::InitialValues, @source[start..stop], nodes, frames, units);
+                    match value {
+                        |expression|::Result::Ready { value as current } -> statements(source, @pending[1..], current, nodes, frames, units),
+                        |expression|::Result::Limit -> limit,
+                        // Only whole-Script recognition owns syntax errors.
+                        // A statement boundary we cannot lower is a gap.
+                        |expression|::Result::Invalid { offset as _ } -> |expression|::Result::Unsupported { offset: start },
+                        |expression|::Result::Unsupported { offset } -> match offset <= stop - start {
+                            true -> |expression|::Result::Unsupported { offset: start + offset },
+                            false -> limit
+                        }
                     }
                 }
             }
@@ -55,17 +53,21 @@ machine statements(
 // Each call starts with a fresh initial scope and an empty completion.
 public machine evaluate(
     source: @[u8],
+    spans: @mutable [|list|::Span],
     nodes: @mutable [|tree|::Node],
     frames: @mutable [|expression|::Frame],
     units: @mutable [u16]
 ) -> |expression|::Result
     reaches none
 {
-    let checked: |syntax|::Result = |syntax|::parse(source);
-    let result: |expression|::Result = match checked.status {
-        |syntax|::Status::Invalid -> |expression|::Result::Invalid { offset: checked.next },
-        |syntax|::Status::Unsupported -> |expression|::Result::Unsupported { offset: checked.next },
-        |syntax|::Status::Accepted -> statements(source, 0, |primitive|::Value::Undefined, nodes, frames, units)
+    let result: |expression|::Result = match |syntax|::statements(source, spans) {
+        |list|::Result::Invalid { offset } -> |expression|::Result::Invalid { offset: offset },
+        |list|::Result::Unsupported { offset } -> |expression|::Result::Unsupported { offset: offset },
+        |list|::Result::Limit -> |expression|::Result::Limit,
+        |list|::Result::Ready { count } -> match count <= spans.length {
+            true -> statements(source, @spans[..count], |primitive|::Value::Undefined, nodes, frames, units),
+            false -> |expression|::Result::Limit
+        }
     };
     result
 }
