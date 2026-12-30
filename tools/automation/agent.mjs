@@ -136,11 +136,12 @@ function documentSession({page, close}) {
         });
         if (focused.result.value !== true) throw new Error('Target did not receive focus');
         if (operation === 'focus') return;
-        if (operation === 'fill') {
+        if (operation === 'fill' || operation === 'selectText') {
           const selection = await page('Runtime.callFunctionOn', {
             objectId: object.objectId, functionDeclaration: selectField.toString(), returnByValue: true,
           });
           if (selection.result.value !== true) throw new Error('Target did not select the full value');
+          if (operation === 'selectText') return;
           if (value.length === 0) await pressKey(page, 'Backspace');
           else await page('Input.insertText', {text: value});
         } else if (operation === 'insertText') await page('Input.insertText', {text: value});
@@ -192,6 +193,7 @@ function documentSession({page, close}) {
     getAttributeNS: queries.getAttributeNS,
     links: async () => links.project(accessibilityLinks(await tree())),
     snapshot,
+    selectText: handle => act(handle, 'selectText'),
     focus: handle => act(handle, 'focus'),
     blur: handle => act(handle, 'blur'),
     click: handle => act(handle, 'click'),
@@ -248,7 +250,7 @@ function inspectTarget(operation, space) {
           (this instanceof HTMLInputElement && this.type === 'text'))) {
       return {error: 'Expected a text field'};
     }
-    if (operation === 'fill' && (!(this instanceof HTMLInputElement) || this.maxLength >= 0)) {
+    if ((operation === 'fill' || operation === 'selectText') && (!(this instanceof HTMLInputElement) || this.maxLength >= 0)) {
       return {error: 'Expected a single-line text field without maxlength'};
     }
     if (!focusAction && (this.readOnly || this.matches('[aria-readonly="true" i]'))) {

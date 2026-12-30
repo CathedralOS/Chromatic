@@ -522,7 +522,7 @@ class SessionTests(unittest.TestCase):
                          + UNSUPPORTED * 4 + READY + snapshot(True) + READY * 2 + snapshot(False))
 
     def test_truncated_control_target(self):
-        for command in (b'O', b'o', b'+', b'-'):
+        for command in (b'O', b'o', b'+', b'-', b's'):
             for size in range(4):
                 result = run(COMMAND, input=opening(b'<input>') + command + bytes(size), stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, READY))
@@ -581,6 +581,23 @@ class SessionTests(unittest.TestCase):
         result = run(COMMAND, input=request, stdout=PIPE, timeout=10, check=True)
         self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0, b"abc") +
                          UNSUPPORTED * 5 + READY * 5 + snapshot(16, "abc雪".encode()))
+
+    def test_select_text_preserves_selection_on_invalid_edits(self):
+        source = opening(b'<input value=abc><input readonly>')
+        select = b's' + pack('>I', 4)
+        insert = b'T' + pack('>I', 4)
+
+        def snapshot(flags, value):
+            text = pack('>IBII', 4, flags, 0, len(value)) + value
+            locked = pack('>IBII', 5, 8, 0, 0)
+            return bytes(1) + opening(text + locked)
+
+        rejected = b's' + pack('>I', 5) + insert + opening(b'bad\nedit')
+        edits = insert + opening(b'x' * 4096) + select + insert + opening(b'new')
+        result = run(COMMAND, input=source + select + b'S' + select + rejected + b'S' + edits + b'SQ',
+                     stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0, b'abc') + READY
+                         + UNSUPPORTED * 2 + snapshot(16, b'abc') + READY * 3 + snapshot(16, b'new'))
 
     def test_replace_field(self):
         def replace(value, index=4):
