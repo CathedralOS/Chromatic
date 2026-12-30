@@ -5,7 +5,7 @@ only accepts the pinned file. It is not a parser for arbitrary fonts.
 """
 from struct import unpack_from
 
-from wpt import UPSTREAM, data_file
+from corpus import UPSTREAM, wpt_file
 
 
 def require(condition, field):
@@ -16,7 +16,7 @@ def require(condition, field):
 def verified_font():
     pin = UPSTREAM["wpt"]["ahem"]
     require(pin["path"] == "fonts/Ahem.ttf" and pin["bytes"] == 21768, "inventory")
-    font = data_file(pin)  # checks SHA-256 before reading any font tables
+    font = wpt_file(pin)  # checks SHA-256 before reading any font tables
     require(len(font) == pin["bytes"], "byte count")
     count, = unpack_from(">H", font, 4)
     tables = {}

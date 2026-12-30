@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from paint import invoke as paint
-from wpt import ROOT, UPSTREAM, data_file
+from corpus import ROOT, UPSTREAM, wpt_file
 
 EXE = ROOT / "build/targets/encoding/encoded_document"
 BAD = "\ufffd"
@@ -49,7 +49,7 @@ def decoded(label, data):
 
 def windows_table():
     # Extract one data array. Never evaluate the upstream JavaScript.
-    source = data_file(UPSTREAM["wpt"]["single_byte"]).decode()
+    source = wpt_file(UPSTREAM["wpt"]["single_byte"]).decode()
     row, = re.findall(r'^  "windows-1252":(\[.*\]),$', source, re.M)
     points = json.loads(row)
     if len(points) != 128 or not all(type(p) is int for p in points):

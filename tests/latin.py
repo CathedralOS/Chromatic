@@ -5,7 +5,7 @@ from subprocess import PIPE, run
 from tempfile import TemporaryDirectory
 
 from shaping import CRYPTO, FONT, HB, verified
-from wpt import INVENTORY, ROOT, UPSTREAM
+from corpus import INVENTORY, ROOT, UPSTREAM
 
 STYLE = 'font:20px/20px DejaVuSans'
 PREFIX = '<!doctype html><main style="color:#23509a;' + STYLE + '">'

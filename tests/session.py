@@ -7,7 +7,7 @@ import time
 import unittest
 
 from encoder import decode
-from wpt import ROOT
+from corpus import ROOT
 
 COMMAND = [ROOT / "build/chromatic", "session"]
 READY = bytes(5)

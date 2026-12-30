@@ -5,7 +5,7 @@ from subprocess import run, PIPE, Popen
 import unittest
 
 from session import exact, COMMAND, READY, UNSUPPORTED, opening
-from wpt import ROOT, UPSTREAM
+from corpus import ROOT, UPSTREAM
 
 CHECK = "<input type=checkbox>"
 TEXT = "<input>"

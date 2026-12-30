@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from ahem_font import verified_font
 from encoder import decode
-from wpt import INVENTORY, ROOT, UPSTREAM
+from corpus import INVENTORY, ROOT, UPSTREAM
 
 # Width in CSS pixels, literal HTML, expected visible lines after collapse.
 CASES = {

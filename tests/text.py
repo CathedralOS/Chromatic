@@ -3,7 +3,7 @@ from subprocess import PIPE, run
 import unittest
 
 from encoder import decode
-from wpt import ROOT
+from corpus import ROOT
 
 DOCUMENT = "<!doctype html>"
 FONT = "font:20px/20px Ahem"

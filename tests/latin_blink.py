@@ -8,7 +8,7 @@ from encoder import decode
 import latin
 from latin_pixels import checked_font, WIDTH, HEIGHT
 from paint_blink import decode as screenshot
-from wpt import ROOT, INVENTORY
+from corpus import ROOT, INVENTORY
 
 
 def stem(font, source, capture):

@@ -1,22 +1,19 @@
 """Compare native tokenizer events with pinned html5lib tokenizer suites.
 
 Upstream MIT, copyright 2006–2013 James Graham, Geoffrey Sneddon and
-other contributors. License at BASE + "LICENSE". No corpus is vendored.
+other contributors. See LICENSE in the pinned html5lib-tests revision.
+No corpus is vendored.
 Run "omega build build.omg" before this test.
 """
 from collections import Counter
-from hashlib import sha256
 import json
-from pathlib import Path
 import re
 from subprocess import PIPE, TimeoutExpired, run
-from urllib.request import urlopen
 
-ROOT = Path(__file__).resolve().parents[1]
+from corpus import ROOT, UPSTREAM, pinned_file
+
 BINARY = ROOT / "build/chromatic"
-PIN = json.loads((ROOT / "docs/inventory.json").read_bytes())["upstream"]["html5lib"]
-REV = PIN["commit"]
-BASE = f"https://raw.githubusercontent.com/html5lib/html5lib-tests/{REV}/"
+PIN = UPSTREAM["html5lib"]
 ERRORS = {
     "0": "eof-in-doctype",
     "1": "missing-whitespace-before-doctype-name",
@@ -84,17 +81,7 @@ def unescape(value):
 
 
 def corpus(pin):
-    cache = ROOT / "build" / f"html5lib-{REV}-{Path(pin['path']).name}"
-    if cache.exists():
-        data = cache.read_bytes()
-    else:
-        with urlopen(BASE + pin["path"], timeout=30) as response:
-            data = response.read()
-    if sha256(data).hexdigest() != pin["sha256"]:
-        raise ValueError(f"html5lib checksum mismatch, inspect {cache}")
-    if not cache.exists():
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_bytes(data)
+    data = pinned_file("html5lib", pin)
     tests = json.loads(data)["tests"]
     for case in tests:
         if case.get("doubleEscaped"):

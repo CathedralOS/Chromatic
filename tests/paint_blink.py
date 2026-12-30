@@ -8,7 +8,7 @@ import unittest
 from PIL import Image, ImageChops, __version__ as pillow_version
 
 from boxes import DOCTYPE
-from wpt import ROOT, UPSTREAM
+from corpus import ROOT, UPSTREAM
 
 CASES = {
     "blank": "",

@@ -8,12 +8,12 @@ from pathlib import Path
 import re
 from subprocess import PIPE, run
 
-from wpt import ROOT, UPSTREAM, data_file
+from corpus import ROOT, UPSTREAM, wpt_file
 
 
 def rows(suite):
     name = Path(suite["path"]).name
-    data = data_file(suite)
+    data = wpt_file(suite)
     blocks = re.findall(r"^tests = \[\n(.*?)^\];$", data.decode(), re.M | re.S)
     if len(blocks) != 1:
         raise ValueError(f"unexpected WPT script framing in {name}")
