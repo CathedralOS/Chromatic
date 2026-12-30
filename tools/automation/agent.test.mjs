@@ -357,3 +357,43 @@ test('link names and canonical destinations match AX in tree order', async () =>
     });
   });
 });
+
+test('document query handles are read-only, stable and scoped on both backends', async () => {
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const html = '<table><div id=A></div><td><template><div></div></template></table><p>';
+      const page = await browser.open(html);
+      const first = await page.queryAll('td, #a, div');
+      assert.equal(first.backend, backend);
+      assert.equal(first.projection, 'document-elements');
+      assert.deepEqual(first.nodes.map(n => n.ordinal), [3, 7]);
+      const one = await page.queryAll('div');
+      assert.deepEqual(delta(first, one), {added: [], changed: [],
+        removed: [first.nodes[1].handle], order: [first.nodes[0].handle]});
+      assert.deepEqual((await page.queryAll('#absent')).nodes, []);
+      assert.deepEqual(await page.queryAll('div, td'), first);
+      await assert.rejects(page.queryAll(null), /selector/);
+      await assert.rejects(page.queryAll('\ud800'), /selector/);
+      await assert.rejects(page.queryAll('雪'.repeat(342)), /1024/);
+      await assert.rejects(page.queryAll('['));
+      const [before, , after] = await Promise.all([
+        page.queryAll('div'), page.replaceContent(html), page.queryAll('div'),
+      ]);
+      assert.deepEqual(before, one);
+      assert.notEqual(before.nodes[0].handle, after.nodes[0].handle);
+      assert.throws(() => delta(before, after), /scope/);
+      await page.replaceContent('<!doctype html><input type=checkbox id=A>');
+      assert.deepEqual((await page.queryAll('#a')).nodes, []);
+      const checkbox = await page.queryAll('input');
+      const controls = await page.snapshot();
+      assert.throws(() => delta(checkbox, controls), /scope/);
+      await assert.rejects(page.click(checkbox.nodes[0].handle), /stale|Unknown/);
+      assert.deepEqual(await page.queryAll('#A'), checkbox);
+      await page.replaceContent('<br>'.repeat(256));
+      await assert.rejects(page.queryAll('*'));
+      assert.equal((await page.queryAll('br')).nodes.length, 256);
+      await page.close();
+      await assert.rejects(page.queryAll('br'), /Closed document/);
+    });
+  }
+});

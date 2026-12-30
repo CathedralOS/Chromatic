@@ -1,3 +1,4 @@
+use application/frame.omg;
 use subsystems/css/query.omg as selectors;
 use subsystems/dom/tree.omg;
 use application/trace.omg;
@@ -21,9 +22,54 @@ machine print_hits(
     code
 }
 
-public machine document(
+// Prepare the whole frame before publishing its length. This keeps
+// rejection atomic even when the last match exceeds the wire format.
+machine pack(
+    hits: @[|selectors|::Hit],
+    bytes: @mutable [u8],
+    i: u64
+) -> bool8
+    requires i <= hits.length
+    terminates by hits.length - i
+    reaches none
+{
+    let ok: bool8 = match {
+        i == hits.length -> bytes.length == 0,
+        bytes.length < 8 || hits[i].id > 0xffffffff || hits[i].ordinal > 0xffffffff -> false,
+        _ -> {
+            |frame|::word(@mutable bytes[..4], hits[i].id);
+            |frame|::word(@mutable bytes[4..8], hits[i].ordinal);
+            pack(hits, @mutable bytes[8..], i + 1)
+        }
+    };
+    ok
+}
+
+machine respond(
+    hits: @[|selectors|::Hit]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    mutable payload: [u8; 2048];
+    let code: i32 = match {
+        hits.length > 256 -> 70,
+        _ -> {
+            let size: u64 = hits.length * 8;
+            match {
+                size > payload.length || !pack(hits, @mutable payload[..size], 0) -> 70,
+                |frame|::header(0, size) != 0 -> 74,
+                size == 0 -> 0,
+                _ -> |trace|::write(@payload[..size])
+            }
+        }
+    };
+    code
+}
+
+machine execute(
     store: @|tree|::Store,
-    selector: @[u8]
+    selector: @[u8],
+    framed: bool8
 ) -> i32
     reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
@@ -31,15 +77,59 @@ public machine document(
         |buffer|::CreateOutcome::Failed -> 71,
         |buffer|::CreateOutcome::Ok { buffer as owned } -> {
             mutable hits: |buffer|::DynamicBuffer<|selectors|::Hit> = move owned;
-            let status: i32 = match |selectors|::select_all(store, selector, @mutable hits) {
+            let result: |selectors|::Status = match framed {
+                true -> |selectors|::select_bounded(store, selector, @mutable hits, 256),
+                false -> |selectors|::select_all(store, selector, @mutable hits)
+            };
+            let status: i32 = match result {
+                |selectors|::Status::Limit -> 65,
                 |selectors|::Status::Unsupported -> 65,
                 |selectors|::Status::InvalidTree -> 70,
                 |selectors|::Status::Exhausted -> 71,
-                |selectors|::Status::Ready -> print_hits(|buffer|::as_slice::<|selectors|::Hit>(@hits), 0)
+                |selectors|::Status::Ready ->
+                    match framed {
+                        true -> respond(|buffer|::as_slice::<|selectors|::Hit>(@hits)),
+                        false -> print_hits(|buffer|::as_slice::<|selectors|::Hit>(@hits), 0)
+                    }
             };
             |buffer|::release::<|selectors|::Hit>(move hits);
             status
         }
     };
     code
+}
+
+public machine document(
+    store: @|tree|::Store,
+    selector: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    execute(store, selector, false)
+}
+
+public machine request(
+    store: @|tree|::Store
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    mutable header: [u8; 4];
+    mutable selector: [u8; 1024];
+    let result: i32 = match blocks? |frame|::read_word(@mutable header[..], 0) {
+        |frame|::Integer::Invalid -> 64,
+        |frame|::Integer::Failed -> 74,
+        |frame|::Integer::Ready { size } ->
+            match size > selector.length {
+                true -> 64,
+                false -> {
+                    let code: i32 = blocks? |frame|::read_exact(@mutable selector[..size], 0);
+                    match code == 0 {
+                        true -> execute(store, @selector[..size], true),
+                        false -> code
+                    }
+                }
+            }
+    };
+    result
 }

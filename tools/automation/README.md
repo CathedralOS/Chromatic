@@ -16,6 +16,30 @@ while closing the old document invalidates the page.
 This operation takes HTML directly. It does not fetch a URL, preserve
 storage or create a navigation history entry.
 
+## Query document elements
+
+```js
+const page = await browser.open('<p class="note">First<p>Second');
+const before = await page.queryAll('p');
+const after = await page.queryAll('.note');
+console.log(after.nodes[0].ordinal, delta(before, after).removed.length); // 3 1
+await page.close();
+```
+
+Both backends return a `document-elements` snapshot. Each record has a
+read-only handle and a zero-based ordinal among all document elements.
+The implied `html`, `head` and `body` elements occupy the first three
+positions in this example. A handle survives other queries on the same
+static document. A replacement creates a fresh scope. Use these handles
+only to compare query results. Control actions require a control snapshot
+and following links requires a link snapshot.
+
+Queries accept at most 1,024 UTF-8 bytes and 256 matches. An excess
+rejects the whole query. The native backend supports
+[compound selector lists on HTML](../../docs/rendering.md#document-queries).
+Chromium uses CDP's `DOM.querySelectorAll` and its full selector grammar.
+Neither backend visits detached template contents in a document query.
+
 ## Discover static links
 
 ```js
@@ -260,7 +284,14 @@ from the repository root. All multi-byte integers use big-endian byte order.
    are supported. Unsupported documents, names, URLs or limits (8192
    bytes of URL scratch space per buffer and a 2 MiB response) return
    status 65 with no records. Link IDs cannot activate controls.
-9. Send ASCII `Q` or close stdin to release the document. No response follows.
+9. Send ASCII `F` with a four-byte length and up to 1,024 selector bytes.
+   [Document queries](../../docs/rendering.md#document-queries) return up
+   to 256 records. Each contains a four-byte DOM index and a four-byte
+   zero-based element position. A query grants no control permissions.
+   An unsupported list, active foreign content or excess matches gives
+   status 65 without records. Zero matches give an empty success frame.
+   A truncated or oversized request ends the session.
+10. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

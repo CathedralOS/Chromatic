@@ -1,5 +1,6 @@
 // Bounded automation of trusted, offline fixtures. The callback never gets
 // a debugger connection or an interface for executing page-provided code.
+import {chromiumQueries} from './queries.mjs';
 import {accessibilityLinks, linkSnapshots} from './links.mjs';
 import {openPage} from './page.mjs';
 import {randomUUID} from 'node:crypto';
@@ -57,6 +58,7 @@ async function pressKey(page, code) {
 }
 
 function documentSession({page, close}) {
+  const queries = chromiumQueries(page);
   const links = linkSnapshots('chromium');
   const scope = randomUUID();
   let previous;
@@ -132,6 +134,7 @@ function documentSession({page, close}) {
   }
 
   return {
+    queryAll: queries.queryAll,
     links: async () => links.project(accessibilityLinks(await tree())),
     snapshot,
     click: handle => act(handle, 'click'),
@@ -150,6 +153,7 @@ function documentSession({page, close}) {
     async close() {
       live.clear();
       links.clear();
+      queries.clear();
       previous = undefined;
       await close();
     },

@@ -4,6 +4,7 @@ import {checkDocument} from './text.mjs';
 import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
+import {queryRequest, decodeMatches, querySnapshots} from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -29,11 +30,13 @@ async function fingerprint(executable) {
 async function openSession(documents, assertActive, html, executable, profile, linked) {
   const child = spawn(executable, [linked ? 'linked' : 'session'], {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const read = reader(child.stdout);
+  const queries = querySnapshots('native');
   const links = linkSnapshots('native');
   const snapshots = controlSnapshots();
   const exited = new Promise(resolve => child.once('close', status => {
     snapshots.clear();
     links.clear();
+    queries.clear();
     resolve(status);
   }));
   let failure;
@@ -108,6 +111,11 @@ async function openSession(documents, assertActive, html, executable, profile, l
   }
 
   const page = {
+    queryAll: selector => timed(async () => {
+      const payload = await exchange(queryRequest(selector));
+      if (!payload) throw new Error('Unsupported native selector, document or query limit');
+      return queries.project(decodeMatches(payload));
+    }),
     linkDestination: links.resolve,
     links: base => timed(async () => {
       const payload = await exchange(linkRequest(base));

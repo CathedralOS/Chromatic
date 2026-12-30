@@ -33,6 +33,38 @@ def exact(stream, length):
 
 
 class SessionTests(unittest.TestCase):
+    def test_document_queries(self):
+        source = b"<table><div id=Q></div></table><template><div id=Q></div></template>"
+        command = b"F" + opening(b"table, #q, div")
+        # Foster parenting puts the later div before the earlier table.
+        expected = opening(pack(">IIII", 5, 3, 4, 4))
+        requests = command + b"F" + opening(b"#absent") + command + b"Q"
+        result = run(COMMAND, input=opening(source) + requests, stdout=PIPE,
+                     timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + b"\0" + expected + READY + b"\0" + expected)
+
+    def test_find_does_not_activate_controls(self):
+        source = opening(b"<input type=checkbox>")
+        search = b"F" + opening(b"input")
+        hit = b"\0" + opening(pack(">II", 4, 3))
+        click = b"C" + pack(">I", 4)
+        snapshot = b"\0" + opening(pack(">IBII", 4, 1, 0, 0))
+        reply = run(COMMAND, input=source + search + click + b"S" + search + click + b"Q",
+                    stdout=PIPE, check=True, timeout=5)
+        self.assertEqual(reply.stdout, READY + hit + UNSUPPORTED + snapshot + hit + READY)
+
+    def test_find_limits_and_recovery(self):
+        source = opening(b"<br>" * 256)
+        full = b"F" + opening(b" " * 1022 + b"br")
+        expected = b"\0" + opening(b"".join(pack(">II", i + 4, i + 3) for i in range(256)))
+        commands = full + b"F" + opening(b"*") + b"F" + opening(b"") + b"F" + opening(b"[Q]PS") + full
+        result = run(COMMAND, input=source + commands + b"Q", stdout=PIPE,
+                     timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + expected + UNSUPPORTED * 3 + expected)
+        for invalid in (b"", pack(">I", 3) + b"PQ", pack(">I", 1025)):
+            result = run(COMMAND, input=source + b"F" + invalid, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_linked_offline_session(self):
         # Tree slots here are document, doctype, html, head and link.
         source = b'<!doctype html><link rel=stylesheet href="style"><body><div></div>'
