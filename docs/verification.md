@@ -129,6 +129,7 @@ When qualifying a new reference binary, recheck the following changes.
 
 The optional `gecko-reference` profile compares native document queries
 with Firefox on the same [mixed namespace fixtures](../tests/css/foreign.py)
+and [control fixtures](../tests/css/form_cases.py)
 used for the [Chromium comparison](rendering.md#document-queries).
 Use Debian 13 x86-64 and the usual Omega toolchain. The following
 commands install Playwright into an isolated environment and fetch

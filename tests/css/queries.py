@@ -248,8 +248,39 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<select required><option value=x disabled><option value="">b', ':valid'), [3])
         self.assertEqual(query('<input type=unknown required>', ':invalid'), [3])
 
+    def test_radio_validation(self):
+        prefix = '<form><fieldset><input type=radio name=x></fieldset>'
+        required = '<input type=radio name=x required disabled>'
+        self.assertEqual(query(prefix + required, ':invalid'), [3, 4, 5])
+        self.assertEqual(query(prefix + required, ':optional:invalid'), [5])
+        self.assertEqual(query(prefix + required + '<input type=radio name=x checked disabled>', ':invalid'), [])
+        self.assertEqual(query(prefix + required + '<input type=radio name=X checked>', ':invalid'), [3, 4, 5])
+        for name in ('', ' name=""'):
+            standalone = f'<input type=radio{name} required>'
+            self.assertEqual(query(standalone, ':required:valid'), [3])
+            self.assertEqual(query(standalone, ':invalid'), [])
+        # Reassigning a previously cleared radio to a future form cannot
+        # restore its checked state. That form still requires a choice.
+        html = ('<input type=radio name=x required form=f checked>'
+                '<input type=radio name=x checked><form id=f></form>')
+        self.assertEqual(query(html, ':invalid'), [3, 5])
+        self.assertEqual(query(html, ':checked:valid'), [4])
+
+    def test_radio_validation_limits(self):
+        groups = ''.join(f'<input name=g{i} type=radio>' for i in range(256))
+        self.assertEqual(query(groups + '<input name=g255 type=radio required>', ':invalid'), [258, 259])
+        refs = ''.join(f'<input form=f{i} name=x type=radio>' for i in range(64))
+        self.assertEqual(query(refs + '<input form=f0 name=x type=radio required>', ':invalid'),
+                         list(range(3, 68)))
+        for source in (groups + '<input type=radio name=overflow>',
+                       refs + '<input form=overflow type=radio name=x>'):
+            self.assertEqual(query(source, ':checked'), [])
+            result = run([ROOT / 'build/chromatic', 'query', '*, :invalid'],
+                         input=source.encode(), stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_unsupported_validation(self):
-        for attrs in ('type=email', 'type=radio', 'type=date', 'pattern=x', 'type=number'):
+        for attrs in ('type=email', 'type=url', 'type=date', 'pattern=x', 'type=number'):
             source = '<input required><input ' + attrs + '>'
             for selector in ('*, :valid', 'input:invalid', 'body:has(:invalid)'):
                 with self.subTest(attrs=attrs, selector=selector):

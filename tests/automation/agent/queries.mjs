@@ -348,3 +348,21 @@ test('validity follows the form owner and fieldset ancestors independently', asy
     });
   }
 });
+
+test('a required radio outside the query scope affects the whole group', async () => {
+  const html = '<!doctype html><form id=f><fieldset><input name=x type=radio></fieldset></form>' +
+    '<input name=x type=radio required form=f><input name=x type=radio checked>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const form = await page.query('form');
+      const input = await page.query('fieldset > input');
+      const fieldset = await page.query('fieldset');
+      assert.deepEqual((await page.queryAllWithin(form.handle, ':invalid')).nodes, [fieldset, input]);
+      assert.deepEqual(await page.closest(input.handle, 'form:invalid'), form);
+      assert.equal(await page.matches(input.handle, ':optional:invalid'), true);
+      assert.deepEqual(await page.query('input:checked:valid'), await page.query('input:checked'));
+      await page.close();
+    });
+  }
+});

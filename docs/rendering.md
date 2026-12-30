@@ -408,8 +408,8 @@ checkboxes, empty file inputs, textareas and selects in offline HTML.
 A required single-row dropdown rejects an empty first placeholder
 option that is a direct child. Other selected empty options can satisfy
 the requirement. Disabled controls, read-only inputs and textareas
-and descendants of a datalist are barred from validation. Enabled
-radio groups, typed numeric and temporal values, color, URL, email,
+and descendants of a datalist are barred from validation.
+Typed numeric and temporal values, color, URL, email,
 pattern constraints and complex option content can still refuse the
 whole query. This scope excludes scripted custom errors, form submission
 and the `:user-valid` and `:user-invalid` states.
@@ -420,7 +420,7 @@ Across 168 queries, native agrees with Chromium on 166 and Firefox on
 HTML and Firefox include it in validation. The four Firefox differences
 involve a disabled fieldset with an invalid, enabled input inside its
 first legend. HTML and Chromium treat the fieldset as invalid.
-The [fixtures](../tests/css/foreign.py) exercise each difference with
+The [fixtures](../tests/css/form_cases.py) exercise each difference with
 the same document on both reference engines.
 
 The [form state matcher](../source/subsystems/html/forms/disabled.omg)
@@ -521,6 +521,31 @@ and without an ancestor. Associations established only by the parser in
 malformed trees remain open.
 
 Radio and option interaction, script changes and form resets remain open.
+
+### Radio group validity
+
+The [group pass](../source/subsystems/html/forms/radio_constraints.omg)
+reads the final checkedness of connected radios. Equal nonempty names
+are case-sensitive and must share a form owner, including no owner.
+If any member requires a choice, an unchecked group makes every eligible
+member invalid. A disabled radio can require a choice or satisfy the
+group. It never propagates its own invalidity. The pass supports 256
+named groups and shares the 64-target lookup cache with validation.
+Exceeding either limit refuses the query before it returns any result.
+
+The [HTML radio rules](https://html.spec.whatwg.org/multipage/input.html#radio-button-state-(type=radio))
+require a nonempty name to group two radios. For a missing or empty name,
+native follows both reference engines and the
+[pinned empty-name expectation](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/html/semantics/forms/constraints/form-validation-validity-valueMissing.html#L110).
+The control can match `:required` without suffering from a missing value.
+
+The 16 [radio fixtures](../tests/css/form_cases.py) cover 192 queries.
+Native matches Chromium on all 192 and Firefox on 187. The five Firefox
+differences share a single document. A required checked radio names a
+future form. A second unowned radio with the same name clears the first
+before its form arrives. All three engines leave only the second radio
+checked. Native and Chromium then mark the first radio and its newly
+associated form invalid. Firefox reports both as valid.
 
 ### Typed sibling cost
 
