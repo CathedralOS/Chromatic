@@ -21,6 +21,27 @@ python3 tests/shaping.py
 
 The 69 successful runs include six fixed regression vectors, thirteen other edge and coverage cases and fifty seeded Latin strings. Fourteen rejection cases exercise malformed or unsupported text, input bounds, truncation and a changed font. The harness compares every field to direct C array reads from the **same HarfBuzz build**. This checks the Omega bindings, serialization and decoding. It does not establish agreement with a separate shaping engine, Chromium or browser layout. Psi coverage ends at the pure decoder.
 
+## Compare against pinned Chromium
+
+Run `python3 tools/verify.py shaping-reference` with the same packages,
+Node 24 and the [pinned browser](inventory.json). This runs the native
+profile first. The [offline reference](../tools/reference/shaping.mjs)
+installs the verified font from memory into a fresh document. It checks
+the actual face and glyph count on each span. No remote font or network
+access is required.
+
+The [comparison](../tests/shaping_blink.py) sums native horizontal advances
+for each of the 69 unbroken runs. All 69 match canvas widths exactly
+at 1/512px precision. Rounding the total up once to the next 1/64px
+layout unit matches all 69 text ranges and all 69 max-content blocks
+with whitespace preserved. The per-run glyph counts also match, for
+3,579 glyphs total. This checks advances. Ink, per-glyph positions,
+line breaks, fallback and arbitrary fonts require additional tests.
+
+For example, `a` advances 6,275/512px. Rounding each advance to the
+nearest 1/64px gives 3,136px for 256 copies. The reference width is
+3,137.5px. Keeping the exact advance until the run ends avoids this drift.
+
 ## Local assets and notices
 
 The optional test profile pins the following Debian amd64 package files by SHA-256 in the [inventory](inventory.json). This repository contains no font or library binaries. Preserve applicable upstream notices when packaging them.
