@@ -60,12 +60,17 @@ and a 35-second transport watchdog per navigation once dequeued.
 
 ## Private page cache
 
-Add `pageCache: true` to a numeric HTTPS grant to share up to four
-responses across pages in one origin session. Each visit still checks
-the active profile, peer, partition, HSTS and exact URL including its
-query. No entry survives the session. The optional navigation grants below extend this mode.
-Proxies, DNSSEC, QUIC, linked sheets, page groups and other optional
-origin services are unavailable together with the cache.
+Add `pageCache: true` to a direct numeric HTTPS grant to share up to
+four decoded responses across pages in one origin session. Include
+`http3Source` to use the same cache policy over HTTP/3. Each visit
+checks the active profile, peer, partition, HSTS and normalized URL.
+The key includes the path and query after IDNA and URL processing.
+Fragments do not distinguish entries. Nothing survives the session.
+
+Both transports accept the optional anonymous navigation grants below.
+Only the active origin keeps stored responses. The QUIC cache uses
+one source interface, with no Alt-Svc, DNS or TCP fallback. Neither form combines with a proxy, DNSSEC, DoQ,
+linked sheets, page groups or optional origin services.
 
 `page.navigation()` and each successful journal response include
 `cacheStatus` for the final hop. A fresh hit reports the HTTP version
@@ -78,7 +83,8 @@ that supplied the stored representation.
 | `revalidated` | The peer confirmed the stored representation with HTTP 304 |
 
 Reload requests validation even when the entry is fresh. Responses
-with `no-store` stay out of the cache. A selected cookie bypasses reuse.
+with `no-store` or `Vary` stay out of the cache. A selected cookie
+bypasses reuse. Neither worker accepts an Authorization field.
 An accepted cookie change invalidates stored bodies. A failed validation
 cannot authorize stale data. Each network hop has a five-second provider
 I/O timeout. The launcher still limits the whole navigation to 35 seconds.
@@ -97,9 +103,15 @@ all destinations reached by following links.
   and discover the sheets on the final document's connection pool.
   Discovery and transfer share the final hop's five-second deadline.
 * For [QUIC](../targets/origin_quic/destinations.omg) supply `http3Source`
-  and leave the cache off. Every peer must match the source address
-  family. Each hop uses a new connection. Alt-Svc, DNS resolution and
-  TCP fallback are disabled.
+  and choose `pageCache: true`, `stylesheets: true` or neither.
+  Every peer must match the source address family. Each network hop
+  uses a new connection. Alt-Svc, DNS resolution and TCP fallback are
+  disabled.
+
+Switching to a granted origin drops previous bodies and validators
+before contact. A subsequent TLS failure cannot restore them. An
+ungranted target never becomes active. No validator is sent to
+another origin, even when the two URLs share a path and query.
 
 On either transport, `stylesheets: true` permits up to eight sheets
 on the final document's own origin. A top-level grant for another
@@ -115,9 +127,10 @@ remain unavailable. See the [examples](../tools/automation/README.md#follow-link
 
 On the private command line, append `sites` and the extra origin and peer
 pairs after the usual credentials (TCP) or source address (QUIC).
-For stylesheet discovery, use `site-styles`. The workers share
-the [pair parser](../targets/navigation/grants.omg). Only the cached
-TCP form accepts cache reload flags. Both reject commands for other services.
+The `sites` mode includes caching on TCP. On QUIC use `site-cache`
+instead to opt in. For stylesheet discovery use `site-styles`. The workers
+share the [pair parser](../targets/navigation/grants.omg). Only the
+cached forms accept reload flags. Both reject commands for other services.
 The [QUIC peer](../tests/destinations_quic.conf) serves two names on
 distinct IPs and ports. The [navigation check](../tests/quic.py) compares
 the rendering with inline CSS and confirms the absence of credentials.
@@ -195,7 +208,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/51a326d7ef51a88394107f4251bc880bfa368a67/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/a29c08bc5ced69f4a19ae6e9fbaafb9bcd1efdc6/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -516,12 +529,14 @@ one byte each for HTTP version and redirect count, four bytes of URL
 length, the final ASCII request URL and the remaining HTML bytes.
 Malformed or truncated framing terminates the channel.
 
-The numeric `page-cache` worker announces CHC1. A reload sets bit 16
+The numeric TCP and QUIC `page-cache` workers announce CHC1. A reload sets bit 16
 in the request length word. The remaining length is still 1–4,363.
 The four bytes for the final URL length now contain one status byte
 (0 network, 1 fresh, 2 revalidated), one reserved zero byte and a
 two-byte big-endian URL length. Other workers keep their original
-framing. See [the local cache peer](../tests/page_cache.py).
+framing. The [same navigation sequence](../tests/page_cache.mjs)
+runs against [HTTP/1.1](../tests/page_cache.py) and [HTTP/3](../tests/origin_quic_cache.conf).
+Both peers record each network request, validator and cookie.
 
 The numeric QUIC worker in CHO1 accepts command word 65,534 followed
 by a four-byte count and that many ordinary URL frames. The [shared
@@ -688,7 +703,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/51a326d7ef51a88394107f4251bc880bfa368a67/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/a29c08bc5ced69f4a19ae6e9fbaafb9bcd1efdc6/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

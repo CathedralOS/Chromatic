@@ -230,6 +230,10 @@ class Quic(unittest.TestCase):
         address = "127.0.0.1"
         second = "https://other.test"
         for mode, tail, expected in [
+            ("same-origin", ["site-cache", second, address], 64),
+            ("omit", ["site-cache", second, "::1"], 77),
+            ("omit", ["site-cache", second, address, "styles"], 77),
+            ("omit", ["site-cache"], 77),
             ("omit", ["sites"], 77), ("omit", ["site-styles", second], 77),
             ("same-origin", ["sites", second, address], 64),
             ("same-origin", ["site-styles", second, address], 64),
@@ -281,6 +285,7 @@ class Quic(unittest.TestCase):
                 self.assertEqual(result.stdout, render(b'<!doctype html><style>' + FIRST + b'</style><body><div></div>'))
             finally:
                 stop(peer)
+            self.verify_cache_switches(base / "paired.log", first, second)
             paths = ["/docs/page", "/home", "/depart", "/middle", "/docs/page", "/docs/sheet.css",
                      "/blocked", "/cross", "/broken", "/home", "/home", "/docs/page", "/docs/sheet.css",
                      "/return", "/home"]
@@ -296,6 +301,24 @@ class Quic(unittest.TestCase):
                 self.assertEqual(records[request_index][1], records[request_index - 1][1])
             if debug:
                 self.verify_navigation_streams(base / "debug.log", records, children)
+
+    def verify_cache_switches(self, path, first, second):
+        primary = f"127.0.0.1 h3 fixture.test fixture.test:{first} GET /paired"
+        secondary = f"127.0.0.2 h3 other.test other.test:{second} GET /paired"
+        # Cookie, Authorization, Alt-Used and Referer must remain absent.
+        # Only local reloads carry a validator, always from the same origin.
+        self.assertEqual(path.read_text().splitlines(), [
+            f"{primary}/item?q=1 200 [] [] [] [] [] []",
+            f'{primary}/item?q=1 304 ["alpha"] [] [] [] [] []',
+            f"{primary}/to-b 302 [] [] [] [] [] []",
+            f"{secondary}/item?q=1 200 [] [] [] [] [] []",
+            f'{secondary}/item?q=1 304 ["beta"] [] [] [] [] []',
+            f"{secondary}/to-a 307 [] [] [] [] [] []",
+            f"{primary}/item?q=1 200 [] [] [] [] [] []",
+            f"{primary}/denied 302 [] [] [] [] [] []",
+            f"{secondary}/broken 302 [] [] [] [] [] []",
+            f"{primary}/item?q=1 200 [] [] [] [] [] []",
+        ])
 
     def verify_navigation_streams(self, path, records, children):
         # nginx assigns each HTTP/3 request its own log ID. Correlate
@@ -323,6 +346,51 @@ class Quic(unittest.TestCase):
                 self.assertEqual(stream, "id:0x0")
                 self.assertNotIn(connection, documents)
                 documents.add(connection)
+
+    def test_page_cache_commands(self):
+        worker = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
+        address = "127.0.0.1"
+        args = [worker, self.origins["ipv4"], address, self.ca, "omit", address, "page-cache"]
+        for option in ("styles", "sites", "alt=443", "transfer", "cors-stream"):
+            with self.subTest(option=option):
+                result = subprocess.run([*args, option], input=b"", capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (64, b""))
+        for command in [65530, 65531, 65532, 65533, 65534, 65535, 65536, 69900]:
+            with self.subTest(command=command):
+                result = subprocess.run(args, input=command.to_bytes(4, "big"), capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (64, b"CHC1"))
+
+    def test_pinned_cache(self):
+        from page_cache import EXPECTED
+        config = (ROOT / "tests/origin_quic_cache.conf").read_text()
+        for family, address in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]:
+            with self.subTest(address=address), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                for name in ("cert.pem", "key.pem"):
+                    (base / name).write_bytes((self.ca.parent / name).read_bytes())
+                (base / "public").mkdir()
+                (base / "public/item").write_bytes(gzip.compress(b"<p>visitor</p>"))
+                with socket.socket(family, socket.SOCK_DGRAM) as listener:
+                    listener.bind((address, 0))
+                    port = listener.getsockname()[1]
+                authority = f"fixture.test:{port}"
+                host = address if family == socket.AF_INET else f"[{address}]"
+                (base / "nginx.conf").write_text(config.replace("ADDRESS", host).replace("PORT", str(port)))
+                peer = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", folder + "/",
+                                         "-c", "nginx.conf", "-e", "stderr"])
+                try:
+                    time.sleep(0.3)
+                    self.assertIsNone(peer.poll())
+                    result = subprocess.run(["node", "tests/page_cache.mjs", "https://" + authority, address,
+                                             self.ca, address], cwd=ROOT, timeout=35, capture_output=True)
+                finally:
+                    stop(peer)
+                seen = (base / "seen.log").read_text().splitlines()
+                self.assertEqual(result.returncode, 0, (result.stderr[-1500:], seen))
+                self.assertEqual(seen, [
+                    f"h3 fixture.test {authority} GET {path} {304 if tag else 200} [{tag or ''}] [{cookie or ''}] [] []"
+                    for path, tag, cookie in EXPECTED
+                ])
 
     def test_alternative_grant(self):
         worker = ROOT / "build/targets/origin_quic/chromatic_origin_quic"

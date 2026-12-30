@@ -221,18 +221,12 @@ class Origin(unittest.TestCase):
             self.assertFalse(refused.stdout)
 
     def test_pinned_cache(self):
-        from page_cache import CachePeer
+        from page_cache import CachePeer, EXPECTED
         self.serve("127.0.0.1", handler=CachePeer)
         run = subprocess.run(["node", "tests/page_cache.mjs", self.origin, self.peer, self.ca],
                              cwd=ROOT, timeout=35, capture_output=True)
         self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
-        self.assertEqual(self.seen, [
-            ("/item", None, None), ("/item", '"item"', None),
-            ("/item?q=1", None, None), ("/item?q=1", '"item"', None),
-            ("/private", None, None), ("/private", None, None),
-            ("/sign-in", None, None), ("/item", None, "login=yes"),
-            ("/item", None, "login=yes"), ("/item", None, None),
-        ])
+        self.assertEqual(self.seen, EXPECTED)
         self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
 
     def test_pool_protocol(self):
