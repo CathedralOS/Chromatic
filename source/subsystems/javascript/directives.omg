@@ -1,0 +1,98 @@
+use subsystems/javascript/strings.omg as quoted;
+
+// ECMA-262 Directive Prologues and the Use Strict Directive.
+// The parser establishes statement boundaries, including ASI.
+// An explicit directive matters even inside already strict code when
+// checking a function with a non-simple parameter list.
+public data Phase [copy] {
+    case Open;
+    case Pending(offset: u64);
+    case Closed;
+    case Invalid(offset: u64);
+}
+
+public data Prologue [copy] {
+    phase: Phase;
+    strict: bool8;
+    explicit: bool8;
+}
+
+public machine begin(
+    inherited: bool8
+) -> Prologue
+    reaches none
+{
+    Prologue { phase: Phase::Open, strict: inherited, explicit: false }
+}
+
+// A non-directive statement ends the prologue permanently. A pending
+// legacy escape is legal if the prologue ended without a strict directive.
+public machine finish(
+    state: Prologue
+) -> Prologue
+    reaches none
+{
+    transition state.phase {
+        Phase::Invalid { offset as _ } -> state,
+        _ -> Prologue {
+                phase: Phase::Closed,
+                strict: state.strict,
+                explicit: state.explicit
+            }
+    }
+}
+
+machine enable(
+    state: Prologue
+) -> Prologue
+    reaches none
+{
+    let phase: Phase = match state.phase {
+        Phase::Pending { offset } -> Phase::Invalid { offset: offset },
+        _ -> Phase::Open
+    };
+    Prologue { phase: phase, strict: true, explicit: true }
+}
+
+// Pass the complete expression span without leading or trailing
+// trivia or a semicolon. Include parentheses, operators, and any
+// continuation after a line break. Never infer a directive from a
+// single lookahead token. Start a fresh state for each body.
+public machine expression(
+    state: Prologue,
+    input: @[u8],
+    start: u64,
+    end: u64
+) -> Prologue
+    requires start <= end, end <= input.length
+    reaches none
+{
+    let next: Prologue = match {
+        (state.phase in Phase::Closed) || (state.phase in Phase::Invalid) -> state,
+        _ -> {
+            let text: |quoted|::Literal = |quoted|::scan(@input[..end], start, state.strict);
+            match {
+                text.status in |quoted|::Status::Invalid ->
+                    Prologue {
+                        phase: Phase::Invalid { offset: text.next },
+                        strict: state.strict,
+                        explicit: state.explicit
+                    },
+                !(text.status in |quoted|::Status::Ready) || text.next != end -> finish(state),
+                @input[start..end] == "'use strict'" || @input[start..end] == "\"use strict\"" -> enable(state),
+                text.legacy && (state.phase in Phase::Open) -> {
+                    // Scan the first legacy directive in strict mode once
+                    // to save the precise diagnostic, without retaining text.
+                    let bad: |quoted|::Literal = |quoted|::scan(@input[..end], start, true);
+                    Prologue {
+                        phase: Phase::Pending { offset: bad.next },
+                        strict: state.strict,
+                        explicit: state.explicit
+                    }
+                },
+                _ -> state
+            }
+        }
+    };
+    next
+}
