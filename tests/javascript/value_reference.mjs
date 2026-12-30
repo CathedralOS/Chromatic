@@ -241,6 +241,23 @@ for (const value of [...atoms, ...strings]) {
   rows.push(['comma', "typeof (" + value + ", 'text')"]);
 }
 
+// The probe selects a fresh scope with only these global values.
+// Exercise each UTF-16 position with both IdentifierName escape forms.
+for (const name of ['undefined', 'NaN', 'Infinity']) {
+  const names = [name];
+  for (let i = 0; i < name.length; i++) {
+    const hex = name.charCodeAt(i).toString(16);
+    for (const escape of ['\\u00' + hex, '\\u{00000000' + hex + '}']) {
+      names.push(name.slice(0, i) + escape + name.slice(i + 1));
+    }
+  }
+  for (const spelling of names) {
+    rows.push(['global', spelling], ['global', 'typeof ' + spelling]);
+    rows.push(['global', spelling + ' === ' + name], ['global', spelling + ' ?? 7']);
+    rows.push(['global', "'' + " + spelling], ['global', '1 / ' + spelling]);
+  }
+}
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);

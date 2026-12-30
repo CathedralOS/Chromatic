@@ -576,15 +576,28 @@ Numbers (including NaN), strings, booleans and undefined yield
 `"number"`, `"string"`, `"boolean"` and `"undefined"` respectively.
 The result for null is `"object"`. A nested `typeof typeof null` yields
 `"string"`. The primitive `prefix` API has no output buffer and
-continues to report this operation as unsupported. The evaluator
-has no environment for resolving names, so `typeof missing` remains
-unsupported at the identifier.
+continues to report this operation as unsupported. An unknown name
+may still have a binding in a full realm. For this reason `typeof missing`
+remains unsupported at the identifier in either scope.
 
 [Literal conversion](../source/subsystems/javascript/runtime/literal.omg)
 supports booleans, null and selected Number literals. Numeric separators
 are allowed. Negation is a separate operation, so
 `1 / -0` gives negative infinity. Use `void 0` to produce Undefined.
-Identifiers including `undefined` need binding resolution. BigInt is deferred.
+BigInt is deferred.
+
+The default `evaluate` and `evaluate_with` entry points use an empty scope.
+For a fresh environment without shadowing, pass `Scope::InitialValues`
+to `evaluate_in` as the [comparison probe](../tests/omega/javascript/probes/value.omg)
+does. The [binding lookup](../source/subsystems/javascript/runtime/bindings.omg)
+resolves three [global values](https://tc39.es/ecma262/#sec-value-properties-of-the-global-object).
+The names `undefined`, `NaN` and `Infinity` refer to Undefined, a Number
+NaN and positive infinity. These are ordinary identifiers. An escaped
+spelling such as `N\u0061N` resolves to the same value. The shared
+identifier decoder preserves case and rejects a longer name even when
+its first nine characters spell `undefined`. The scope grants no access to
+objects or host capabilities. Declarations, shadowing and assignment
+remain unsupported.
 
 The evaluator uses the [quoted literal decoder](#utf-16-string-values)
 for ASCII source and escapes. For raw non-ASCII string content,

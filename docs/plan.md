@@ -826,7 +826,8 @@ The [value comparison](verification.md#expression-value-comparison)
 checks native, Psi, Chromium and Firefox together. The optional Strings decoder
 also supports raw UTF-8 in quoted operands. The evaluator concatenates
 adjacent string spans and converts Numbers, booleans, null and undefined
-when adding them to strings. Continue with identifier resolution, remaining
+when adding them to strings. An explicit scope resolves `undefined`, `NaN`
+and `Infinity` in the absence of shadowing. Continue with lexical bindings, remaining
 semicolon insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
