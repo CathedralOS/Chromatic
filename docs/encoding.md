@@ -28,23 +28,32 @@ printf '\200\201' | omega run targets/encoding/build.omg -- decode windows-1252
 The two input bytes decode to U+20AC and U+0081. The
 [document adapter](../targets/encoding/document.omg) uses the pinned
 Strings registry for [web encoding labels](https://encoding.spec.whatwg.org/#concept-encoding-get).
-It accepts 184 labels for 32 decoders. It ignores ASCII case and leading
+It accepts 194 labels for 34 encodings. It ignores ASCII case and leading
 and trailing Infra ASCII whitespace. Vertical tab and nonbreaking space
 are significant. A label can contain up to 1,024 bytes including whitespace.
 The core browser and its accessibility checks continue to work without
 Strings. Their [label checks](../source/subsystems/encoding/labels.omg)
 remain independent of this optional target.
 
-| Family | Decoders | Labels |
+| Family | Encodings | Labels |
 | --- | ---: | ---: |
 | UTF-8, UTF-16LE and UTF-16BE | 3 | 15 |
 | Windows-1252 including `ascii`, `iso-8859-1` and `latin1` | 1 | 17 |
 | Other indexed single-byte encodings, including both Hebrew variants | 27 | 151 |
 | `x-user-defined` | 1 | 1 |
+| GBK and gb18030 | 2 | 10 |
 
-The 44 remaining web labels name seven multibyte encodings and the
+The 34 remaining web labels name five multibyte encodings and the
 replacement encoding. The adapter also rejects the library's ten extended
 labels for CP437, UTF-32 and strict Latin-1.
+
+HTML and TextDecoder use [the same decoder for GBK and gb18030](https://encoding.spec.whatwg.org/#gbk-decoder).
+The target routes both to Strings' gb18030 decoder. This includes four-byte
+sequences such as `94 39 FC 36` for U+1F600. The separate GBK encoder and
+strict code-page APIs retain their own restrictions. A truncated prefix
+such as `81 30` produces one U+FFFD. When the third byte is invalid,
+decoding resumes at the digit, so `81 30 41` produces U+FFFD followed by
+`0A`.
 
 An unknown or unsupported explicit label fails before decoding, even for
 input with a byte order mark. The [adapter](../targets/encoding/document.omg)
@@ -55,6 +64,12 @@ Malformed sequences produce U+FFFD, with a single replacement for a final
 UTF-16 high surrogate followed by an odd byte. The web Windows-1252 index
 maps all bytes, including five C1 controls. Strings retains separate strict
 and lossy conversion APIs for other consumers.
+
+Use `decode-raw` to test a codec without document signature detection.
+For example, `FE FF` alone selects UTF-16BE and yields empty output with
+`decode gbk`. The same bytes are an invalid GBK pair, so `decode-raw gbk`
+produces U+FFFD. With a matching Unicode label the raw path preserves a
+leading U+FEFF.
 
 Bad arguments or excess input exit with 64. I/O errors exit with 74.
 Rendering inherits the offline browser's fixture limits and rejection codes.
@@ -67,14 +82,20 @@ Successful decoding alone does not guarantee a renderable document.
   WPT indexes without executing JavaScript. ISO-8859-8-I shares the
   ISO-8859-8 index. `x-user-defined` maps its high bytes to U+F780 through
   U+F7FF. Undefined index entries produce one U+FFFD per byte.
-* The WPT label table covers 228 labels for 40 encodings. Each of 184
+* The WPT label table covers 228 labels for 40 encodings. Each of 194
   supported labels has 17 spelling and whitespace variants. The remaining
-  44 must fail explicitly. Tests cover empty input, size boundaries, invalid
+  34 must fail explicitly. Tests cover empty input, size boundaries, invalid
   labels, BOM precedence and PNG equivalence with the UTF-8 path.
+* The GB tests read 68 direct vectors and 207 range starts from the pinned
+  gb18030 resources. Each runs under both labels. Another 82 GBK pointers
+  check two-byte mappings. These 632 byte streams run individually to
+  preserve EOF behavior. The runner extracts numbers and strings without
+  evaluating the upstream JavaScript.
 * [Differential tests](../tests/encoding_blink.py) run 21 directed cases,
-  64 deterministic byte sequences, 184 mixed-whitespace uppercase labels
-  and 29 full byte ranges for 298 comparisons. The
+  64 deterministic byte sequences, 194 mixed-whitespace uppercase labels,
+  29 full byte ranges and the 632 GB fixtures for 940 comparisons. The
   [offline page](../tools/reference/encoding.mjs) selects the effective
   encoding by signature, then uses Chromium's `TextDecoder` to consume the
-  signature and decode the original bytes. This comparison covers scalar
+  signature for 308 document comparisons. The 632 raw cases use the
+  requested label with `ignoreBOM` enabled. This comparison covers scalar
   output. HTML encoding discovery remains open.

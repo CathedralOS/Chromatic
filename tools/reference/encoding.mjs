@@ -3,6 +3,8 @@ import {readFileSync} from 'node:fs';
 import {withChromium} from './session.mjs';
 
 const {upstream} = JSON.parse(readFileSync(new URL('../../docs/inventory.json', import.meta.url)));
+const raw = process.argv[2] === '--raw';
+if (process.argv.length !== (raw ? 3 : 2)) throw new Error('Usage: encoding.mjs [--raw]');
 const inputs = JSON.parse(await new Response(process.stdin).text());
 if (!Array.isArray(inputs) || !inputs.length || inputs.length > 128 ||
     !inputs.every(row => Array.isArray(row) && row.length === 2 &&
@@ -12,9 +14,9 @@ if (!Array.isArray(inputs) || !inputs.length || inputs.length > 128 ||
   throw new Error('Invalid byte fixtures');
 }
 
-function decode(batch) {
+function decode(batch, raw) {
   const allowed = new Set([
-    'utf-8', 'utf-16be', 'utf-16le', 'ibm866', 'koi8-r', 'koi8-u', 'macintosh',
+    'gbk', 'gb18030', 'utf-8', 'utf-16be', 'utf-16le', 'ibm866', 'koi8-r', 'koi8-u', 'macintosh',
     'iso-8859-2', 'iso-8859-3', 'iso-8859-4', 'iso-8859-5', 'iso-8859-6',
     'iso-8859-7', 'iso-8859-8', 'iso-8859-8-i', 'iso-8859-10', 'iso-8859-13',
     'iso-8859-14', 'iso-8859-15', 'iso-8859-16', 'windows-874', 'windows-1250',
@@ -23,9 +25,10 @@ function decode(batch) {
   ]);
   return batch.map(([label, data]) => {
     // Validate even when the BOM will override the supplied label.
-    const decoder = new TextDecoder(label);
+    const decoder = new TextDecoder(label, {ignoreBOM: raw});
     if (!allowed.has(decoder.encoding)) throw new Error('Unsupported fixture encoding');
     const bytes = Uint8Array.fromBase64(data);
+    if (raw) return decoder.decode(bytes);
     // TextDecoder consumes a matching signature. Choose the effective
     // encoding up front since it does not override a conflicting label.
     if (bytes[0] === 0xff && bytes[1] === 0xfe) label = 'utf-16le';
@@ -44,7 +47,7 @@ const result = await withChromium(async ({version, revision, createPage}) => {
   try {
     const {result: {objectId}} = await page('Runtime.evaluate', {expression: 'document'});
     const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
-      objectId, functionDeclaration: decode.toString(), arguments: [{value: inputs}], returnByValue: true,
+      objectId, functionDeclaration: decode.toString(), arguments: [{value: inputs}, {value: raw}], returnByValue: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? 'Decoder failed');
     return result.value;
