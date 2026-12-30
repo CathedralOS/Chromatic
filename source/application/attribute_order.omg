@@ -1,0 +1,126 @@
+use subsystems/dom/fields.omg;
+use subsystems/dom/tree.omg;
+use subsystems/dom/qualified.omg;
+
+// WPT orders attributes by name. The storage retains source order.
+// A zero-length key means no candidate. A real pair includes both NULs.
+public data Pair [copy] {
+    start: u64;
+    mid: u64;
+    stop: u64;
+}
+
+// UTF-8 preserves scalar order, but in UTF-16 a surrogate pair precedes
+// U+E000..U+FFFF. Only those two lead bytes need to move past the pairs.
+machine rank(
+    byte: u8
+) -> u32
+    reaches none
+{
+    transition byte == 238 || byte == 239 {
+        true -> (byte as u32) + 256,
+        false -> byte as u32
+    }
+}
+
+machine before(
+    a: @[u8],
+    b: @[u8],
+    i: u64
+) -> bool8
+    requires i <= a.length, i <= b.length
+    terminates by a.length - i
+    reaches none
+{
+    let less: bool8 = match {
+        i == b.length -> false,
+        i == a.length -> true,
+        a[i] != b[i] -> rank(a[i]) < rank(b[i]),
+        _ -> before(a, b, i + 1)
+    };
+    less
+}
+
+// WPT prints the namespace label before the local name, including
+// "xmlns xmlns" for the unprefixed declaration.
+public machine label(
+    space: |qualified|::Namespace
+) -> @[u8]
+    reaches none
+{
+    transition space {
+        |qualified|::Namespace::None -> "",
+        |qualified|::Namespace::Xml -> "xml ",
+        |qualified|::Namespace::Xmlns -> "xmlns ",
+        |qualified|::Namespace::XLink -> "xlink "
+    }
+}
+
+// Labels end in a space, which cannot occur in a parsed attribute key.
+// Equal labels compare by local name. Otherwise the first components
+// alone determine order, including proper prefixes such as "xml".
+machine foreign_order(
+    owner: |tree|::Space,
+    left: @[u8],
+    right: @[u8]
+) -> bool8
+    reaches none
+{
+    let a: |qualified|::Name = |qualified|::resolve(owner, left);
+    let b: |qualified|::Name = |qualified|::resolve(owner, right);
+    let first: @[u8] = label(a.space);
+    let second: @[u8] = label(b.space);
+    let less: bool8 = match {
+        first == second -> before(@left[a.local..], @right[b.local..], 0),
+        first.length == 0 -> before(left, second, 0),
+        second.length == 0 -> before(first, right, 0),
+        _ -> before(first, second, 0)
+    };
+    less
+}
+
+machine ordered(
+    owner: |tree|::Space,
+    left: @[u8],
+    right: @[u8]
+) -> bool8
+    reaches none
+{
+    transition owner in |tree|::Space::Html {
+        true -> before(left, right, 0),
+        false -> foreign_order(owner, left, right)
+    }
+}
+
+public machine choose(
+    owner: |tree|::Space,
+    attrs: @[u8],
+    cursor: u64,
+    lower: @[u8],
+    best: Pair
+) -> Pair
+    requires cursor <= attrs.length
+    terminates by attrs.length - cursor
+    reaches none
+{
+    let empty: Pair = Pair { start: 0, mid: 0, stop: 0 };
+    let mid: u64 = |fields|::separator(attrs, cursor);
+    let chosen: Pair = match {
+        cursor == attrs.length -> best,
+        cursor == mid || mid == attrs.length -> empty,
+        best.start > best.mid || best.mid > attrs.length -> empty,
+        _ -> {
+            let stop: u64 = |fields|::separator(attrs, mid + 1);
+            let key: @[u8] = @attrs[cursor..mid];
+            match {
+                stop == attrs.length -> empty,
+                ordered(owner, lower, key) && (best.mid == 0 || ordered(owner, key, @attrs[best.start..best.mid])) -> {
+                    let pair: Pair = Pair { start: cursor, mid: mid, stop: stop };
+                    choose(owner, attrs, stop + 1, lower, pair)
+                },
+                _ -> choose(owner, attrs, stop + 1, lower, best)
+            }
+        }
+    };
+    chosen
+}

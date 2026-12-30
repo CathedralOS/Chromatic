@@ -52,8 +52,8 @@ only the synthetic root is on the stack.
 
 ### NUL handling
 
-Native passes all 532 selected WPT cases with scripts disabled. Pinned
-Chromium passes 526. Five failures are in `plain-text-unsafe.dat`.
+Native passes all 613 selected WPT cases with scripts disabled. Pinned
+Chromium passes 607. Five failures are in `plain-text-unsafe.dat`.
 The [runner](../tests/trees.py) checks both the indices and the digest of
 the failing trees. The [Blink tests](../tests/blink.py) also check minimized
 CDATA and RCDATA examples.
@@ -81,15 +81,19 @@ an open select and insert the input outside it.
 
 ### Next work
 
-1. Extend [document mode](html.md#document-compatibility-mode) coverage
-   beyond the initial declaration and paragraph/table interaction.
-   Carry the selected mode through style and layout before supporting
-   legacy pages. The native dump follows WPT conventions and internal
-   storage distinguishes an absent identifier from an empty one.
-2. Resolve qualified attribute namespaces.
-3. Complete template handling, including template-specific foster insertion.
-4. Before exposing node handles, verify that a discarded document's handles
-   cannot address a new tree.
+The parser now selects [document mode](html.md#document-compatibility-mode)
+once for style and layout. The DOM resolves [foreign attributes](html.md#foreign-attributes)
+on demand for parsed elements. The next independent steps are
+
+1. Complete template handling, including template-specific foster insertion
+   and separate, inert document fragments for template contents.
+2. Add quirks-specific selector matching before extending the renderer to
+   legacy documents.
+3. Preserve explicit namespace, prefix and local name on future DOM
+   attribute mutations. The parser's spelling rules apply only to static
+   HTML parsing.
+4. Before exposing DOM node handles, verify that a discarded document's
+   handles cannot address a new tree.
 
 Before exposing this path to untrusted pages, bound duplicate attribute lookup
 cost on wide tags and measure allocations on adversarial input sizes.

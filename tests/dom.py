@@ -184,6 +184,37 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(tree(source, psi=psi), expected)
 
+    def test_qualified_attributes(self):
+        source = ('<svg xmlns="urn:not-svg" xmlns:xlink="wrong" XML:LANG=en XLink:href="#a" '
+                  'href="plain" xlink:href="duplicate" xlink! xlink xml:base="raw" xmlns:other>')
+        expected = SHELL + '''
+|     <svg svg>
+|       href="plain"
+|       xlink=""
+|       xlink href="#a"
+|       xlink!=""
+|       xml lang="en"
+|       xml:base="raw"
+|       xmlns xlink="wrong"
+|       xmlns xmlns="urn:not-svg"
+|       xmlns:other=""'''
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(tree(source, psi=psi), expected)
+
+    def test_qualified_attribute_owners(self):
+        attrs = 'xml:space="preserve" xlink:title="xml:space"'
+        self.assertEqual(tree(f'<div {attrs}>'), SHELL + '''
+|     <div>
+|       xlink:title="xml:space"
+|       xml:space="preserve"''')
+        self.assertEqual(tree({'context': 'math math', 'html': f'<mi {attrs}><span {attrs}>'}), '''| <math mi>
+|   xlink title="xml:space"
+|   xml space="preserve"
+|   <span>
+|     xlink:title="xml:space"
+|     xml:space="preserve"''')
+
     def test_foreign_cdata(self):
         source = "<svg>x\0y<desc>x\0y<![CDATA[<x>\0y&]]></desc><![CDATA[a]b]]"
         expected = SHELL + """
