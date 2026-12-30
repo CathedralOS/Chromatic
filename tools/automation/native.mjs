@@ -15,6 +15,7 @@ import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 
 const browser = fileURLToPath(new URL('../../build/chromatic', import.meta.url));
+const unicode = fileURLToPath(new URL('../../build/targets/input-session/unicode_session', import.meta.url));
 const latin = fileURLToPath(new URL('../../build/targets/latin/latin_document', import.meta.url));
 const maxInput = 1024 * 1024;
 const maxPayload = 2 * 1024 * 1024;
@@ -234,7 +235,14 @@ async function openSession(documents, assertActive, html, executable, profile, l
 }
 
 export async function withNative(run, fixtures, profile, origin) {
-  const executable = profile ? latin : browser;
+  return runNative(run, {executable: profile ? latin : browser, fixtures, profile, origin});
+}
+
+export async function withUnicodeInput(run) {
+  return runNative(run, {executable: unicode, inputProfile: 'unicode'});
+}
+
+async function runNative(run, {executable, fixtures, profile, origin, inputProfile}) {
   const revision = await fingerprint(executable);
   const documents = new Set();
   let active = true;
@@ -274,6 +282,7 @@ export async function withNative(run, fixtures, profile, origin) {
   }
   try {
     return await run({
+      ...(inputProfile && {inputProfile}),
       ...(profile && {textProfile: profile.name, fontSha256: profile.digest}),
       backend: 'native', version: 'Chromatic/experimental', revision,
       open: html => openPage(create, assertActive, html),
