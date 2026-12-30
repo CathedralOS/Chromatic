@@ -261,12 +261,6 @@ folds four foreign attribute names where native and Firefox require
 exact spelling. On `<a type="ABC">`, only Chromium misses `[|type=abc]`.
 All three match `[type=abc]` and miss `[*|type=abc]`.
 
-Checkedness and enabled or disabled state still require an HTML-only
-tree. A single such
-test anywhere in a selector list, including a nested argument, makes the
-native query ineligible on a mixed tree. A first-match request still
-checks later elements before returning the handle.
-
 The [language matcher](../source/subsystems/css/matching/lang.omg)
 accepts one unescaped basic range. For example, `:lang(en)` matches
 `EN-us` and excludes `english`. Pinned Chromium requires a complete
@@ -327,6 +321,16 @@ groups take the disabled state of an owning select into account.
 Without a select they do not inherit from a fieldset directly.
 An arbitrary element with a `disabled` attribute matches neither
 pseudo-class. These static queries confer no input permissions.
+
+Form-state queries work across HTML, SVG and MathML boundaries. A
+foreign element named `input` never matches `:checked`, `:enabled` or
+`:disabled`. An HTML input inside `foreignObject` still belongs to its
+ancestor form. The [checkedness walk](../source/subsystems/html/forms/checked.omg)
+carries the form and select ancestry through foreign elements. A foreign
+element named `form` cannot own a radio button via an explicit ID.
+The [mixed fixtures](../tests/css/foreign.py) match Chromium and Firefox
+on all 64 queries. First-match requests continue validating the rest of
+the tree before publishing a handle.
 
 The parser records which compounds need sibling, child or form traversal in
 the same pass that checks their syntax. For example, in `a:link + p:empty`,

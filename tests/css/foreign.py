@@ -70,3 +70,26 @@ def mixed_links():
         'foreignObject > a:link', 'svg :not(:link)', 'math > [*|href]:not([href]):any-link',
     ]
     return [{"html": html, "selectors": selectors}]
+
+
+def mixed_controls():
+    documents = [
+        ('<input type=checkbox checked><svg><input type="checkbox" checked=""/>'
+         '<select><option selected=""/></select><foreignObject>'
+         '<input disabled checked type=checkbox><select><option></select></foreignObject></svg>'
+         '<math><mtext><input type=checkbox checked></mtext></math>'),
+        ('<fieldset disabled><legend><svg><foreignObject><input type=checkbox checked></foreignObject>'
+         '</svg></legend><svg><foreignObject><input type=checkbox checked></foreignObject>'
+         '<fieldset disabled=""><input type="checkbox" checked=""/></fieldset></svg></fieldset>'),
+        ('<form><input type=radio name=x checked><svg><foreignObject>'
+         '<input type=radio name=x checked></foreignObject></svg></form><input type=radio name=x checked>'),
+        ('<svg><form id=f><input type="radio" name="a" checked=""/></form></svg>'
+         '<input type=radio name=x checked form=f><input type=radio name=x checked>'),
+    ]
+    selectors = [
+        '*', ':checked', ':disabled', ':enabled', 'input:checked', 'option:checked', 'svg :checked',
+        'math :checked', ':disabled:checked', 'input:enabled:checked', ':not(:disabled):checked',
+        'svg :is(:disabled,:enabled)', 'fieldset :checked', 'foreignObject > input:checked',
+        'input:checked + svg', 'mtext input:enabled',
+    ]
+    return [{"html": "<!doctype html>" + html, "selectors": selectors} for html in documents]

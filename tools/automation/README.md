@@ -62,8 +62,9 @@ Use the exact foreign name, for example
 a case-sensitive attribute or `svg a[*|href]` to include XLink targets.
 Language queries follow inherited declarations across namespace boundaries.
 Use `svg a:any-link` for SVG anchors with either link attribute. A
-query handle grants no permission to follow a link. Form-state
-selectors still require an HTML-only native document.
+query handle grants no permission to follow a link.
+`foreignObject > input:checked` finds checked HTML inputs inside SVG.
+An SVG element named `input` has no HTML control state.
 See [document queries](../../docs/rendering.md#document-queries).
 
 Use `page.getElementById(id)` to find a literal ID without CSS escaping.

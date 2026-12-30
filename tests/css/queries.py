@@ -232,6 +232,27 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<html lang="">' + en + '<p>', 'p:lang(en)'), [])
         self.assertEqual(query(fr + '<meta http-equiv=content-language><p>', 'p:lang(fr)'), [5])
 
+    def test_foreign_controls(self):
+        source = ('<!doctype html><form><input type=radio name=x checked>'
+                  '<svg><input type="checkbox" checked="" disabled=""/><foreignObject>'
+                  '<input type=radio name=x checked></foreignObject></svg></form>'
+                  '<input type=radio name=x checked>')
+        self.assertEqual(query(source, ':checked'), [8, 9])
+        self.assertEqual(query(source, ':enabled'), [4, 8, 9])
+        self.assertEqual(query(source, ':disabled'), [])
+        self.assertEqual(query(source, 'svg input[disabled]:not(:checked)'), [6])
+        for markup, selector, expected in [
+            ('<div><svg/>', ':checked', []),
+            ('<body><math></math>', 'html, :is(:enabled)', [0]),
+            ('<div></div><svg/>', ':only-of-type, :enabled', [0, 1, 2, 3, 4]),
+            ('<svg/>', 'html, svg:disabled', [0]),
+            ('<svg/>', 'body > svg:checked', []),
+            ('<input disabled><svg/>', 'input:disabled', [3]),
+            ('<p><math></math>', 'p, :not(:checked)', [0, 1, 2, 3, 4]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(markup, selector), expected)
+
     def test_foreign_links(self):
         source = ('<!doctype html><a href></a><a xlink:href></a><svg><a xlink:href=""/>'
                   '<a href="#dest"/><a/><image href="#dest"/><a foo:href=""/>'
@@ -622,13 +643,13 @@ class SelectorQueries(unittest.TestCase):
             (["*, ::after-x"], b"<p>", 65), (["*, ::first-child"], b"<p>", 65),
             (["*, :lang()"], b"<p>", 65), (["*, :lang(en,fr)"], b"<p>", 65),
             (["*, :lang(en-)"], b"<p>", 65), (["*, :lang(*)"], b"<p>", 65),
-            (["div || span"], b"<div><span>", 65), ([":checked"], b"<div><svg/>", 65),
-            (["html, :is(:enabled)"], b"<body><math></math>", 65),
-            ([":only-of-type, :enabled"], b"<div></div><svg/>", 65),
-            (["html, svg:disabled"], b"<svg/>", 65),
-            (["body > svg:checked"], b"<svg/>", 65),
-            (["input:disabled"], b"<input disabled><svg/>", 65),
-            (["p, :not(:checked)"], b"<p><math></math>", 65),
+            (["div || span"], b"<div><span>", 65), ([":checked()"], b"<div><svg/>", 65),
+            (["html, :is(:enabled())"], b"<body><math></math>", 65),
+            ([":only-of-type, :enabled()"], b"<div></div><svg/>", 65),
+            (["html, svg:disabled()"], b"<svg/>", 65),
+            (["body > svg:checked()"], b"<svg/>", 65),
+            (["input:disabled()"], b"<input disabled><svg/>", 65),
+            (["p, :not(:checked())"], b"<p><math></math>", 65),
         ]:
             with self.subTest(args=args):
                 result = run([ROOT / "build/chromatic", "query", *args], input=html,
