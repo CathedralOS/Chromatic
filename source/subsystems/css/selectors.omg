@@ -1,0 +1,256 @@
+use source/subsystems/dom/fields.omg;
+use source/subsystems/html/tokenizer/ascii.omg;
+
+// Standards-mode HTML subset of Selectors 4, sections 5, 6 and 17.
+// Each comma member is one compound with an optional type or universal
+// and any number of class and ID selectors. No escapes or namespaces.
+data Compound [copy] {
+    present: bool8;
+    gap: bool8;
+    mismatch: bool8;
+    typed: bool8;
+    ids: u64;
+    classes: u64;
+}
+
+machine space(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    byte == 9 || byte == 10 || byte == 12 || byte == 13 || byte == 32
+}
+
+machine initial(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    byte == 95 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+// CSS Syntax 3, would start an ident sequence, restricted to ASCII.
+machine identifier(
+    input: @[u8],
+    start: u64
+) -> bool8
+    reaches none
+{
+    start < input.length && (initial(input[start]) || (input[start] == 45 && start + 1 < input.length && (input[start + 1] == 45 || initial(input[start + 1]))))
+}
+
+machine ident_end(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let end: u64 = match {
+        i == input.length -> i,
+        initial(input[i]) || input[i] == 45 || (input[i] >= 48 && input[i] <= 57) -> ident_end(input, i + 1),
+        _ -> i
+    };
+    end
+}
+
+machine html_name(
+    token: @[u8],
+    name: @[u8],
+    i: u64
+) -> bool8
+    requires i <= token.length
+    terminates by token.length - i
+    reaches none
+{
+    let same: bool8 = match {
+        token.length != name.length -> false,
+        i == token.length -> true,
+        |ascii|::lower(token[i]) != name[i] -> false,
+        _ -> html_name(token, name, i + 1)
+    };
+    same
+}
+
+machine contains(
+    classes: @[u8],
+    token: @[u8],
+    start: u64,
+    i: u64
+) -> bool8
+    requires start <= i, i <= classes.length
+    terminates by classes.length - i
+    reaches none
+{
+    let found: bool8 = match {
+        i == classes.length -> @classes[start..i] == token,
+        !space(classes[i]) -> contains (classes, token, start, i + 1),
+        @classes[start..i] == token -> true,
+        _ -> contains (classes, token, i + 1, i + 1)
+    };
+    found
+}
+
+// Return the cursor after one component, or zero for unsupported syntax.
+// Even a nonmatching member must be parsed and checked in full.
+machine component(
+    part: @mutable Compound,
+    input: @[u8],
+    name: @[u8],
+    id: @[u8],
+    classes: @[u8],
+    i: u64
+) -> u64
+    requires i < input.length
+    reaches none
+{
+    let prefix: u8 = input[i];
+    let start: u64 = match prefix == 35 || prefix == 46 {
+        true -> i + 1,
+        false -> i
+    };
+    let next: u64 = match {
+        part.gap || (start == i && part.present) -> 0,
+        prefix == 42 -> {
+            part.present = true;
+            i + 1
+        },
+        start >= input.length || !identifier(input, start) -> 0,
+        prefix == 35 && part.ids >= 255 -> 0,
+        prefix == 46 && part.classes >= 255 -> 0,
+        _ -> {
+            let end: u64 = ident_end(input, start + 1);
+            let token: @[u8] = @input[start..end];
+            part.present = true;
+            match {
+                prefix == 35 -> {
+                    part.ids = part.ids + 1;
+                    part.mismatch = part.mismatch || token != id;
+                },
+                prefix == 46 -> {
+                    part.classes = part.classes + 1;
+                    part.mismatch = part.mismatch || !contains (classes, token, 0, 0);
+                },
+                _ -> {
+                    part.typed = true;
+                    part.mismatch = part.mismatch || !html_name(token, name, 0);
+                }
+            };
+            end
+        }
+    };
+    next
+}
+
+machine winner(
+    part: Compound,
+    best: u64
+) -> u64
+    reaches none
+{
+    let result: u64 = match {
+        !part.present || part.ids > 255 || part.classes > 255 -> 0,
+        part.mismatch -> best,
+        _ -> {
+            let base: u64 = match part.typed {
+                true -> 3,
+                false -> 2
+            };
+            let score: u64 = base + part.ids * 65536 + part.classes * 256;
+            match score > best {
+                true -> score,
+                false -> best
+            }
+        }
+    };
+    result
+}
+
+// Comments may separate complete tokens. They do not erase a real
+// whitespace combinator or join two fragments of an identifier.
+machine comment_end(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        input.length - i < 2 -> 0,
+        input[i] == 42 && input[i + 1] == 47 -> i + 2,
+        _ -> comment_end(input, i + 1)
+    }
+}
+
+machine scan(
+    input: @[u8],
+    name: @[u8],
+    id: @[u8],
+    classes: @[u8],
+    i: u64,
+    part: Compound,
+    best: u64
+) -> u64
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    mutable current: Compound = part;
+    let result: u64 = match {
+        i == input.length -> winner(part, best),
+        input[i] == 44 -> {
+            let score: u64 = winner(part, best);
+            mutable fresh: Compound;
+            match score == 0 {
+                true -> 0,
+                false -> scan(input, name, id, classes, i + 1, fresh, score)
+            }
+        },
+        space(input[i]) -> {
+            current.gap = part.present;
+            scan(input, name, id, classes, i + 1, current, best)
+        },
+        input.length - i >= 2 && input[i] == 47 && input[i + 1] == 42 -> {
+            let end: u64 = comment_end(input, i + 2);
+            match end > i && end <= input.length {
+                true -> scan(input, name, id, classes, end, part, best),
+                false -> 0
+            }
+        },
+        _ -> {
+            let next: u64 = component(@mutable current, input, name, id, classes, i);
+            match next > i && next <= input.length {
+                true -> scan(input, name, id, classes, next, current, best),
+                false -> 0
+            }
+        }
+    };
+    result
+}
+
+// name is the lowercase HTML local name, attrs the DOM's accepted NUL
+// key/value pairs. Zero rejects the whole list. One means no match.
+// Otherwise subtract two for the greatest matching specificity (A,B,C)
+// packed into three bytes, with at most 255 IDs and 255 classes.
+public machine match_list(
+    input: @[u8],
+    name: @[u8],
+    attrs: @[u8]
+) -> u64
+    reaches none
+{
+    let id: u64 = |fields|::value(attrs, "id", 0);
+    let id_end: u64 = |fields|::separator(attrs, id);
+    let classes: u64 = |fields|::value(attrs, "class", 0);
+    let class_end: u64 = |fields|::separator(attrs, classes);
+    mutable first: Compound;
+    let result: u64 = match {
+        id < attrs.length && id_end == attrs.length -> 0,
+        classes < attrs.length && class_end == attrs.length -> 0,
+        _ -> scan(input, name, @attrs[id..id_end], @attrs[classes..class_end], 0, first, 1)
+    };
+    result
+}

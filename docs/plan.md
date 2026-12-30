@@ -90,6 +90,12 @@ background. It resolves foreground first for `currentColor` and flags any
 unsupported or invalid declarations. Full CSS tokenization, property grammars,
 shorthands, custom properties and stylesheet cascade remain open.
 
+The [selector tests](../tests/selectors.omg) exercise 38 groups on native
+and Psi. The matcher reserves zero for unsupported or malformed lists and
+one for valid lists with no match. Subtract two from a match to obtain the
+greatest matching specificity, packed as three bytes for ID, class and
+type counts. The matcher rejects counts that exceed a byte.
+
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
 its computed colors and next node in document order. [Comparisons with
