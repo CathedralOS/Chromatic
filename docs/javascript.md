@@ -394,8 +394,8 @@ prologue. It has no access to a page, realm or external services.
 - The parser stores up to 128 simultaneous operator chains, keyed by the
   enclosing call and delimiter depths. The next nested chain reports
   `Unsupported`. More operators at the same level reuse the entry.
-  Recognition checks operand placement and early errors. Constructing
-  a tree in precedence order and evaluating operators remain open.
+  Recognition checks operand placement and early errors. The
+  [expression tree](#expression-trees) covers a subset of accepted Scripts.
   The [expression comparison](verification.md#expression-syntax-comparison)
   checks syntax across Omega, Chromium and Firefox.
 - Each [assignment operator](https://tc39.es/ecma262/#sec-assignment-operators)
@@ -429,6 +429,41 @@ Use `parse_with_properties` to supply an additional property resolver.
 Use `parse_with_unicode` to supply all three callbacks and the source
 decoder for raw class members.
 No result implies that the script was executed.
+
+## Expression trees
+
+Use [expression](../source/subsystems/javascript/parser/expression/lower.omg)
+for one expression with an optional trailing semicolon. It validates the
+entire Script first, then reads tokens again to build a tree. It supports
+identifier references, `this`, numeric and quoted literals, booleans,
+`null`, parentheses, unary prefixes and binary operators. It leaves calls,
+property access, assignments, conditionals and multiple statements to
+future work. The standalone scanner determines identifier coverage.
+
+Provide decoded source bytes and a mutable slice of
+[nodes](../source/subsystems/javascript/parser/expression/tree.omg).
+Only `Ready` publishes a usable prefix. Keep the source alive for every
+token span. `Invalid` and `Unsupported` carry source offsets. `Limit`
+reports insufficient output space or more than 128 simultaneous
+parentheses and pending operators in the tree builder. The Script
+recognizer can reach its own limits before tree construction.
+
+For `a + b * c`, the nodes in postorder are `a b c * +` with subtree
+starts `0 1 2 1 0`. The final node is the root. At operator index `i`,
+the final child ends at `i - 1`. For a binary operator the left child
+ends at `nodes[i - 1].first - 1`. A whole subtree is contiguous, which
+lets consumers skip a short-circuited operand. Exponentiation associates
+to the right. Parentheses control grouping without adding nodes.
+
+Run the [tree checks](../tests/omega/javascript/expressions/tree.omg)
+for precedence, equal-level associativity, exact byte spans, syntax
+errors, deferred forms and capacity boundaries.
+
+```sh
+omega build --build-dir build/tests/expression_tree --profile expression_tree tests/omega/javascript/build.omg </dev/null
+build/tests/expression_tree/expression_tree_tests </dev/null
+omega run --profile expression_tree tests/omega/javascript/build.omg </dev/null
+```
 
 ## Verification
 

@@ -1,0 +1,146 @@
+use {chromatic_engine}/subsystems/javascript/parser/expression/tree.omg as syntax;
+use {chromatic_engine}/subsystems/javascript/parser/expression/lower.omg;
+use {omega}/language/core/process/process_exit.omg;
+
+// Compare exact token spellings in postorder. Each digit gives the
+// first node of the subtree ending at that position.
+machine check(
+    source: @[u8],
+    nodes: @[|syntax|::Node],
+    tokens: @[u8],
+    first: @[u8],
+    i: u64
+) -> bool8
+    requires nodes.length == first.length, i <= nodes.length
+    terminates by nodes.length - i
+    reaches none
+{
+    let ok: bool8 = match {
+        i == nodes.length -> tokens.length == 0,
+        _ -> {
+            let start: u64 = nodes[i].start;
+            let stop: u64 = nodes[i].stop;
+            match {
+                start >= stop || stop > source.length || stop - start > tokens.length -> false,
+                nodes[i].first > i || first[i] < 48 || nodes[i].first != (first[i] as u64) - 48 -> false,
+                @source[start..stop] != @tokens[..stop - start] -> false,
+                _ -> check(source, nodes, @tokens[stop - start..], first, i + 1)
+            }
+        }
+    };
+    ok
+}
+
+machine tree(
+    source: @[u8],
+    tokens: @[u8],
+    first: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable nodes: [|syntax|::Node; 16];
+    let ok: bool8 = match |lower|::expression(source, @mutable nodes[..]) {
+        |lower|::Result::Ready { count } ->
+            count == first.length && count <= nodes.length && check(source, @nodes[..count], tokens, first, 0),
+        _ -> false
+    };
+    ok
+}
+
+machine forms() -> bool8
+    reaches none
+{
+    mutable nodes: [|syntax|::Node; 4];
+    let ok: bool8 = match |lower|::expression("  x - -x;", @mutable nodes[..]) {
+        |lower|::Result::Ready { count } ->
+            count == 4 && (nodes[0].form in |syntax|::Form::Atom) && nodes[0].start == 2 &&
+            (nodes[1].form in |syntax|::Form::Atom) && nodes[1].start == 7 &&
+            (nodes[2].form in |syntax|::Form::Prefix) && nodes[2].start == 6 &&
+            (nodes[3].form in |syntax|::Form::Binary) && nodes[3].start == 4,
+        _ -> false
+    };
+    ok
+}
+
+machine deep(
+    source: @mutable [u8],
+    i: u64
+) -> bool8
+    requires i <= source.length
+    terminates by source.length - i
+    reaches none
+{
+    let done: bool8 = match i < source.length {
+        true -> {
+            source[i] = 33;
+            deep(source, i + 1)
+        },
+        false -> true
+    };
+    done
+}
+
+machine boundary() -> bool8
+    reaches none
+{
+    mutable source: [u8; 130];
+    mutable nodes: [|syntax|::Node; 130];
+    let initialized: bool8 = deep(@mutable source[..129], 0);
+    source[129] = 120;
+    let full: |lower|::Result = |lower|::expression(@source[1..], @mutable nodes[..]);
+    let ok: bool8 = match full {
+        |lower|::Result::Ready { count } -> count == 129 && nodes[128].first == 0 && nodes[128].start == 0,
+        _ -> false
+    };
+    initialized && ok && (|lower|::expression(@source[..], @mutable nodes[..]) in |lower|::Result::Limit)
+}
+
+machine entry_start()
+    reaches |process_exit|::ProcessExit
+{
+    mutable nodes: [|syntax|::Node; 8];
+    let status: u8 = match {
+        !forms() -> 1,
+        !tree("a+b*c", "abc*+", "01210") -> 2,
+        !tree("(a+b)*c", "ab+c*", "01030") -> 3,
+        !tree("a-b-c", "ab-c-", "01030") -> 4,
+        !tree("a-(b-c)", "abc--", "01210") -> 5,
+        !tree("a**b**c", "abc****", "01210") -> 6,
+        !tree("(a**b)**c", "ab**c**", "01030") -> 7,
+        !tree("(-a)**-b", "a-b-**", "00220") -> 8,
+        !tree("typeof !~+x", "x+~!typeof", "00000") -> 9,
+        !tree("a*b**c/d", "abc***d/", "0121050") -> 10,
+        !tree("a / b % c", "ab/c%", "01030") -> 11,
+        !tree("a || b && c | d", "abcd|&&||", "0123210") -> 12,
+        !tree("a ^ b & c === d", "abcd===&^", "0123210") -> 13,
+        !tree("a != b <= c >>> d", "abcd>>><=!=", "0123210") -> 14,
+        !tree("a << b + c * d", "abcd*+<<", "0123210") -> 15,
+        !tree("a in b instanceof c", "abincinstanceof", "01030") -> 16,
+        !tree("a ?? b ?? c", "ab??c??", "01030") -> 17,
+        !tree("a ?? (b || c)", "abc||??", "01210") -> 18,
+        !tree(" /*1*/ 0xffn\n + 'a'; //ok", "0xffn'a'+", "010") -> 19,
+        !tree("!false && void 1", "false!1void&&", "00220") -> 20,
+        !tree("((this))", "this", "0") -> 21,
+        !(|lower|::expression("x", @mutable nodes[..0]) in |lower|::Result::Limit) -> 22,
+        !(|lower|::expression("x+y", @mutable nodes[..2]) in |lower|::Result::Limit) -> 23,
+        !(|lower|::expression("x+y", @mutable nodes[..3]) in |lower|::Result::Ready) -> 24,
+        !(|lower|::expression("x ?? y && z", @mutable nodes[..]) in |lower|::Result::Invalid) -> 25,
+        !(|lower|::expression("-2 ** 2", @mutable nodes[..]) in |lower|::Result::Invalid) -> 26,
+        !(|lower|::expression("x;y", @mutable nodes[..]) in |lower|::Result::Unsupported) -> 27,
+        !(|lower|::expression("x\ny", @mutable nodes[..]) in |lower|::Result::Unsupported) -> 28,
+        !(|lower|::expression("x(y)", @mutable nodes[..]) in |lower|::Result::Unsupported) -> 29,
+        !(|lower|::expression("x.y", @mutable nodes[..]) in |lower|::Result::Unsupported) -> 30,
+        !(|lower|::expression("x = y", @mutable nodes[..]) in |lower|::Result::Unsupported) -> 31,
+        !(|lower|::expression("new C", @mutable nodes[..]) in |lower|::Result::Unsupported) -> 32,
+        !(|lower|::expression("x?y:z", @mutable nodes[..]) in |lower|::Result::Unsupported) -> 33,
+        !(|lower|::expression("", @mutable nodes[..]) in |lower|::Result::Unsupported) -> 34,
+        !boundary() -> 35,
+        !tree("8 / 2 / 2", "82/2/", "01030") -> 36,
+        !tree("a & b == c < d", "abcd<==&", "0123210") -> 37,
+        !tree("a || b || c", "ab||c||", "01030") -> 38,
+        !tree("a < b == c", "ab<c==", "01030") -> 39,
+        !tree("a ** -b * c", "ab-**c*", "011040") -> 40,
+        _ -> 0
+    };
+    |process_exit|::ProcessExit::exit_process(status as i32);
+}

@@ -1,0 +1,141 @@
+use subsystems/javascript/parser/operators.omg;
+
+// Postorder, with one contiguous slice per subtree. For an operator
+// at i the last child ends at i - 1. Its first index also locates the
+// preceding child. Spans refer to the token, excluding parentheses.
+public data Form [copy] {
+    case Atom;
+    case Prefix;
+    case Binary;
+}
+
+public data Node [copy] {
+    form: Form;
+    start: u64;
+    stop: u64;
+    first: u64;
+}
+
+data Pending [copy] {
+    level: u8;
+    start: u64;
+    stop: u64;
+}
+
+public data Builder {
+    pending: [Pending; 128];
+    depth: u64;
+    count: u64;
+}
+
+public machine atom(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = state.count;
+    let ok: bool8 = match n < nodes.length {
+        true -> {
+            nodes[n] = Node { form: Form::Atom, start: start, stop: stop, first: n };
+            state.count = n + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+// Level zero marks an open parenthesis.
+public machine push(
+    state: @mutable Builder,
+    level: u8,
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let ok: bool8 = match depth < state.pending.length {
+        true -> {
+            state.pending[depth] = Pending { level: level, start: start, stop: stop };
+            state.depth = depth + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+machine emit(
+    nodes: @mutable [Node],
+    n: u64,
+    op: Pending
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        n == 0 || n >= nodes.length -> false,
+        _ -> {
+            let right: u64 = nodes[n - 1].first;
+            match {
+                right >= n -> false,
+                op.level == |operators|::UNARY -> {
+                    nodes[n] = Node { form: Form::Prefix, start: op.start, stop: op.stop, first: right };
+                    true
+                },
+                right == 0 -> false,
+                _ -> {
+                    let first: u64 = nodes[right - 1].first;
+                    nodes[n] = Node { form: Form::Binary, start: op.start, stop: op.stop, first: first };
+                    true
+                }
+            }
+        }
+    };
+    ok
+}
+
+// A closing parenthesis consumes its marker. End of input drains the
+// entire stack. Each successful reduction appends one node.
+public machine reduce(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    incoming: u8,
+    closing: bool8,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let n: u64 = state.count;
+    let ok: bool8 = match {
+        depth == 0 -> !closing,
+        remaining == 0 || depth > state.pending.length -> false,
+        _ -> {
+            let top: Pending = state.pending[depth - 1];
+            match {
+                top.level == 0 -> {
+                    match closing {
+                        true -> {
+                            state.depth = depth - 1;
+                        },
+                        false -> {}
+                    };
+                    closing || incoming > 0
+                },
+                top.level < incoming || (top.level == incoming && incoming == |operators|::POWER) -> true,
+                n >= nodes.length || !emit(nodes, n, top) -> false,
+                _ -> {
+                    state.count = n + 1;
+                    state.depth = depth - 1;
+                    reduce(state, nodes, incoming, closing, remaining - 1)
+                }
+            }
+        }
+    };
+    ok
+}

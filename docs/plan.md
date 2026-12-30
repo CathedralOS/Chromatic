@@ -805,9 +805,10 @@ directive prologues. It checks simple regular expression patterns before
 accepting literals, including groups with lookahead and lookbehind.
 Conditional expressions track each assignment arm independently.
 Dynamic import syntax checks specifiers and options without loading modules.
-Continue with expression precedence, remaining
-semicolon insertion rules, single-statement branches and
-UnicodeSets operations.
+The [expression tree](javascript.md#expression-trees) records token spans
+and precedence for one expression with prefix and binary operators.
+Continue with primitive evaluation in isolation, remaining semicolon
+insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has executed zero. In the
