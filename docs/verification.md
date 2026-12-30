@@ -259,12 +259,13 @@ conversion, rounding, BigInt arithmetic or Test262 execution.
 
 Use the [pinned Strings checkout](encoding.md) alongside Chromatic.
 Run `python3 tools/verify.py javascript-unicode` to compare six
-[name and token checks](../targets/javascript/tests/names.omg) and two
+[name and token checks](../targets/javascript/tests/names.omg) and three
 [string value checks](../targets/javascript/tests/values.omg) in native
 Omega and Psi. The older `unicode-identifiers` command selects the same suite.
 The value tests cover raw and escaped non-ASCII characters, surrogate
 pairs, isolated surrogate escapes, line separators, invalid UTF-8 and
-a one-unit output buffer.
+a one-unit output buffer. A template tail checks raw and cooked values
+across a supplementary character and both Unicode line separators.
 
 For identifier scanning, the optional package tests 11 raw inputs, nine escaped
 names, four malformed UTF-8 sequences and 12 numeric boundaries.

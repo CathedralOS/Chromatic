@@ -135,12 +135,21 @@ before its closing brace with the `TemplateTail` or
 `RegExpOrTemplateTail` goal. The brace then starts a middle or a tail.
 Nested expressions and the choice of goal belong to the parser.
 Each returned span includes its delimiters. Keep the original source
-for later raw and cooked value construction.
+for raw and cooked value construction.
 
 The parser decides whether a template is tagged. An invalid escape
 records `Cooking::Undefined` with the first offending backslash. Reject
 that part in an untagged template. In a tagged template the part has
 an undefined cooked value. Unterminated parts fail in either context.
+
+Pass an exact part span with delimiters to `string_value::template`
+with `Mode::Raw` or `Mode::Cooked`. Both normalize literal CR and CRLF
+to LF. [Raw values](https://tc39.es/ecma262/#sec-static-semantics-trv)
+retain escape spellings and line continuations. Cooked values interpret
+escapes and omit line continuations. A cooked result of `Undefined`
+writes no units and reports the first malformed escape. The original
+part is still available for a raw read. The quoted decoder’s capacity
+and prefix rules also apply here.
 Escaped backticks and dollar signs never open a new part.
 
 ## Directive prologues
