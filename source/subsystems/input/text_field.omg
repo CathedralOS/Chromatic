@@ -1,6 +1,7 @@
 use subsystems/html/forms/single_line.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use subsystems/input/caret.omg;
+use subsystems/input/text_offset.omg as offsets;
 use subsystems/dom/input_state.omg;
 use subsystems/dom/tree.omg;
 use subsystems/input/edit.omg;
@@ -11,12 +12,13 @@ use subsystems/input/actionability.omg;
 public data Field {
     id: u64;
     state: |edit|::State;
-    all_selected: bool8;
+    anchor: u64;
     bytes: [u8; 4096];
 }
 
 public data Operation [copy] {
     case SelectAll;
+    case Select(start: u64, end: u64);
     case Insert;
     case Replace;
     case Press(key: |edit|::Key);
@@ -40,28 +42,63 @@ public machine slot(
     }
 }
 
-// Only whole-field selection is supported. Resolve it before asking
-// for a grapheme boundary. Either horizontal arrow collapses to an
-// endpoint without taking an extra step into the value.
-machine selected_key(
+// A forward selection runs from anchor to caret. Either horizontal
+// arrow collapses it without taking an extra step into the value.
+machine selected_key<const Locate: |caret|::Locate>(
     storage: @mutable [u8],
     cursor: @mutable |edit|::State,
+    anchor: u64,
     key: |edit|::Key
 ) -> bool8
     reaches none
 {
-    let accepted: bool8 = match {
-        (key in |edit|::Key::Left) || (key in |edit|::Key::Home) -> {
+    let stop: u64 = cursor.caret;
+    let accepted: bool8 = match key {
+        |edit|::Key::Left -> {
+            cursor.caret = anchor;
+            true
+        },
+        |edit|::Key::Right -> true,
+        |edit|::Key::Home -> {
             cursor.caret = 0;
             true
         },
-        (key in |edit|::Key::Right) || (key in |edit|::Key::End) -> {
+        |edit|::Key::End -> {
             cursor.caret = cursor.length;
             true
         },
-        key in |edit|::Key::Space -> |edit|::replace(storage, cursor, " "),
-        (key in |edit|::Key::Backspace) || (key in |edit|::Key::Delete) -> |edit|::replace(storage, cursor, ""),
-        _ -> false
+        |edit|::Key::Space -> |edit|::replace_range_with::<Locate>(storage, cursor, anchor, stop, " "),
+        |edit|::Key::Backspace -> |edit|::replace_range_with::<Locate>(storage, cursor, anchor, stop, ""),
+        |edit|::Key::Delete -> |edit|::replace_range_with::<Locate>(storage, cursor, anchor, stop, "")
+    };
+    accepted
+}
+
+machine select_with<const Locate: |caret|::Locate>(
+    text: @[u8],
+    start: u64,
+    end: u64,
+    anchor: @mutable u64,
+    cursor: @mutable |edit|::State
+) -> bool8
+    requires text.length <= 4096
+    reaches none
+{
+    let accepted: bool8 = match |offsets|::convert(text, |offsets|::Unit::Utf16, start) {
+        |offsets|::Result::Invalid -> false,
+        |offsets|::Result::Ready { offset as a } ->
+            match |offsets|::convert(text, |offsets|::Unit::Utf16, end) {
+                |offsets|::Result::Invalid -> false,
+                |offsets|::Result::Ready { offset as b } -> match {
+                    a > b || b > text.length -> false,
+                    !|edit|::boundary::<Locate>(text, a) || !|edit|::boundary::<Locate>(text, b) -> false,
+                    _ -> {
+                        $anchor = a;
+                        cursor.caret = b;
+                        true
+                    }
+                }
+            }
     };
     accepted
 }
@@ -98,23 +135,29 @@ machine update<const Locate: |caret|::Locate, const Back: |caret|::Locate>(
     reaches none
 {
     mutable cursor: |edit|::State = field.state;
+    mutable anchor: u64 = field.anchor;
     let accepted: bool8 = match {
         field.id != 0 && field.id != id -> false,
         field.id == 0 && !initialize(@mutable field.bytes[..], @mutable cursor, initial) -> false,
         _ -> {
             match operation {
+                Operation::Select { start, end } -> match cursor.length <= field.bytes.length {
+                    true -> select_with::<Locate>(@field.bytes[..cursor.length], start, end, @mutable anchor, @mutable cursor),
+                    false -> false
+                },
                 Operation::SelectAll -> {
+                    anchor = 0;
                     cursor.caret = cursor.length;
                     true
                 },
                 Operation::Replace -> |edit|::replace(@mutable field.bytes[..], @mutable cursor, input),
-                Operation::Insert -> match field.all_selected {
-                    true -> |edit|::replace(@mutable field.bytes[..], @mutable cursor, input),
-                    false -> |edit|::insert_with::<Locate>(@mutable field.bytes[..], @mutable cursor, input)
+                Operation::Insert -> {
+                    let stop: u64 = cursor.caret;
+                    |edit|::replace_range_with::<Locate>(@mutable field.bytes[..], @mutable cursor, anchor, stop, input)
                 },
                 Operation::Press { key } ->
                     match {
-                        field.all_selected -> selected_key(@mutable field.bytes[..], @mutable cursor, key),
+                        anchor != cursor.caret -> selected_key::<Locate>(@mutable field.bytes[..], @mutable cursor, anchor, key),
                         key in |edit|::Key::Backspace -> |edit|::press_with::<Back>(@mutable field.bytes[..], @mutable cursor, key),
                         _ -> |edit|::press_with::<Locate>(@mutable field.bytes[..], @mutable cursor, key)
                     }
@@ -125,7 +168,10 @@ machine update<const Locate: |caret|::Locate, const Back: |caret|::Locate>(
         true -> {
             field.id = id;
             field.state = cursor;
-            field.all_selected = (operation in Operation::SelectAll) && cursor.length != 0;
+            field.anchor = match (operation in Operation::SelectAll) || (operation in Operation::Select) {
+                true -> anchor,
+                false -> cursor.caret
+            };
         },
         false -> {}
     };
@@ -149,24 +195,26 @@ public data Selection [copy] {
     case Ready(start: u64, end: u64);
 }
 
-// Count UTF-16 code units in a validated UTF-8 prefix. Each scalar
-// contributes one unit, except a four-byte scalar contributes two.
-machine units(
+machine measure(
     text: @[u8],
-    i: u64,
-    count: u64
-) -> u64
-    requires text.length <= 4096, i <= text.length, count <= i
-    ensures result <= text.length
-    terminates by text.length - i
+    anchor: u64,
+    cursor: u64
+) -> Selection
+    requires text.length <= 4096
     reaches none
 {
-    transition {
-        i == text.length -> count,
-        text[i] >= 0xf0 && text.length - i >= 4 -> units(text, i + 4, count + 2),
-        (text[i] & 0xc0u8) == 0x80u8 -> units(text, i + 1, count),
-        _ -> units(text, i + 1, count + 1)
-    }
+    let result: Selection = match |offsets|::convert(text, |offsets|::Unit::Bytes, cursor) {
+        |offsets|::Result::Invalid -> Selection::Unsupported,
+        |offsets|::Result::Ready { offset as end } -> match {
+            anchor == cursor -> Selection::Ready { start: end, end: end },
+            anchor > cursor -> Selection::Unsupported,
+            _ -> match |offsets|::convert(text, |offsets|::Unit::Bytes, anchor) {
+                |offsets|::Result::Invalid -> Selection::Unsupported,
+                |offsets|::Result::Ready { offset as start } -> Selection::Ready { start: start, end: end }
+            }
+        }
+    };
+    result
 }
 
 // Reading never allocates an edit slot. Before the first edit or
@@ -189,12 +237,7 @@ public machine selection(
             let length: u64 = fields[index].state.length;
             match {
                 cursor > length || length > fields[index].bytes.length -> Selection::Unsupported,
-                !|bytes|::valid_utf8(@fields[index].bytes[..cursor]) -> Selection::Unsupported,
-                _ -> {
-                    let stop: u64 = units(@fields[index].bytes[..cursor], 0, 0);
-                    let start: u64 = match fields[index].all_selected { true -> 0, false -> stop };
-                    Selection::Ready { start: start, end: stop }
-                }
+                _ -> measure(@fields[index].bytes[..length], fields[index].anchor, cursor)
             }
         }
     };

@@ -111,11 +111,13 @@ function documentSession({page, close}) {
     const backendNodeId = live.get(handle);
     if (!live.has(handle)) throw new Error('Unknown or stale handle');
     if (!backendNodeId) throw new Error('No DOM binding');
+    const range = operation === 'selectText' && value ? value : null;
     const {object} = await page('DOM.resolveNode', {backendNodeId});
     try {
       const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
         objectId: object.objectId, functionDeclaration: inspectTarget.toString(),
-        arguments: [{value: operation}, {value: operation === 'press' && value === 'Space'}], returnByValue: true,
+        arguments: [{value: operation}, {value: operation === 'press' && value === 'Space'}, {value: range}],
+        returnByValue: true,
       });
       if (exceptionDetails) throw new Error('Could not inspect target');
       const {error, x, y, checked} = result.value;
@@ -140,9 +142,10 @@ function documentSession({page, close}) {
         if (operation === 'focus') return;
         if (operation === 'fill' || operation === 'selectText') {
           const selection = await page('Runtime.callFunctionOn', {
-            objectId: object.objectId, functionDeclaration: selectField.toString(), returnByValue: true,
+            objectId: object.objectId, functionDeclaration: selectField.toString(),
+            arguments: [{value: range}], returnByValue: true,
           });
-          if (selection.result.value !== true) throw new Error('Target did not select the full value');
+          if (selection.result.value !== true) throw new Error('Target did not select the requested range');
           if (operation === 'selectText') return;
           if (value.length === 0) await pressKey(page, 'Backspace');
           else await page('Input.insertText', {text: value});
@@ -196,7 +199,7 @@ function documentSession({page, close}) {
     links: async () => links.project(accessibilityLinks(await tree())),
     snapshot,
     selection: handle => act(handle, 'selection'),
-    selectText: handle => act(handle, 'selectText'),
+    selectText: (handle, range) => act(handle, 'selectText', range),
     focus: handle => act(handle, 'focus'),
     blur: handle => act(handle, 'blur'),
     click: handle => act(handle, 'click'),
@@ -225,10 +228,12 @@ function documentSession({page, close}) {
 }
 
 // Fixed function sent to CDP. Page strings never become JavaScript source.
-function selectField() {
+function selectField(range) {
   if (document.activeElement !== this) return false;
-  this.select();
-  return document.activeElement === this && this.selectionStart === 0 && this.selectionEnd === this.value.length;
+  if (range) this.setSelectionRange(range.start, range.end);
+  else this.select();
+  return document.activeElement === this && this.selectionStart === (range?.start ?? 0) &&
+    this.selectionEnd === (range?.end ?? this.value.length);
 }
 
 function blurControl() {
@@ -237,7 +242,7 @@ function blurControl() {
   return previous === this ? document.activeElement !== this : document.activeElement === previous;
 }
 
-function inspectTarget(operation, space) {
+function inspectTarget(operation, space, range) {
   if (!(this instanceof HTMLElement) || !this.isConnected || this.ownerDocument !== document) {
     return {error: 'Invalid target'};
   }
@@ -260,6 +265,14 @@ function inspectTarget(operation, space) {
     if (!focusAction && (this.readOnly || this.matches('[aria-readonly="true" i]'))) {
       return {error: 'Read-only target'};
     }
+  }
+  if (range) {
+    // Check both endpoints before moving focus. A browser would clamp
+    // an out-of-bounds request or allow a cut inside a grapheme.
+    const value = this.value;
+    const parts = new Intl.Segmenter(undefined, {granularity: 'grapheme'}).segment(value);
+    const boundary = n => n === value.length || parts.containing(n)?.index === n;
+    if (!boundary(range.start) || !boundary(range.end)) return {error: 'Unsupported selection range'};
   }
   const rect = this.getBoundingClientRect();
   const x = rect.left + rect.width / 2;

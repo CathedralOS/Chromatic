@@ -104,6 +104,14 @@ of grapheme segmentation. An untouched input returns `{start: 0, end: 0}`
 without allocating a field slot. A whole selection starts at zero.
 A collapsed selection starts and ends at the caret.
 
+The [offset converter](../source/subsystems/input/text_offset.omg)
+maps in both directions. A selected range starts at its anchor and
+ends at its caret. Before the field accepts a new range, both offsets
+must map to scalar boundaries and each interior endpoint must pass
+the editor's segmentation policy. An invalid endpoint leaves the
+previous range, focus and field contents intact. The API supports
+forward ranges and collapsed carets.
+
 ## Replacing a byte range
 
 The [editor](../source/subsystems/input/edit.omg) accepts a half-open

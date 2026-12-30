@@ -105,10 +105,13 @@ async function openSession(documents, assertActive, html, executable, profile, l
     const payload = command === 'T' || command === 't';
     const size = payload ? Buffer.byteLength(text) : 0;
     if (size > 4096) throw new RangeError('Text exceeds 4096 bytes');
-    const request = Buffer.alloc(payload ? 9 + size : 5);
+    const request = Buffer.alloc(payload ? 9 + size : command === 'u' ? 13 : 5);
     request[0] = command.charCodeAt(0);
     request.writeUInt32BE(target.id, 1);
-    if (payload) {
+    if (command === 'u') {
+      request.writeUInt32BE(text.start, 5);
+      request.writeUInt32BE(text.end, 9);
+    } else if (payload) {
       request.writeUInt32BE(size, 5);
       request.write(text, 9);
     }
@@ -202,7 +205,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
       return snapshots.decode(payload);
     }),
     selection: handle => timed(() => act(handle, 'r')),
-    selectText: handle => timed(() => act(handle, 's')),
+    selectText: (handle, range) => timed(() => act(handle, range ? 'u' : 's', range)),
     focus: handle => timed(() => act(handle, 'O')),
     blur: handle => timed(() => act(handle, 'o')),
     click: handle => timed(() => act(handle, 'C')),
