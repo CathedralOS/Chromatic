@@ -12,7 +12,7 @@ import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 import {transferSession} from './transfer.mjs';
 import {corsSession, putCommand, readCors} from './cors.mjs';
-import {encodePages, readPages, pagePool} from './batch.mjs';
+import {encodePages, readPages, pagePool, linkedPool} from './batch.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
 const validated = fileURLToPath(new URL('../../build/targets/origin_dnssec/chromatic_origin_dnssec', import.meta.url));
@@ -209,9 +209,11 @@ export async function withOrigin(options, run) {
     try {
       await queue;
       return await guarded(() => Promise.race([
-        pagePool(boundedText, submitPages, read, bytes => child.stdin.write(bytes), render, callback),
+        grant.allowLinkedPool
+          ? linkedPool(boundedText, observe, read, bytes => child.stdin.write(bytes), render, callback)
+          : pagePool(boundedText, submitPages, read, bytes => child.stdin.write(bytes), render, callback),
         exited.then(() => { throw new Error('Origin session ended'); }),
-      ]));
+      ]), grant.allowLinkedPool ? 30000 : 35000);
     } finally {
       exclusive = false;
     }
@@ -354,7 +356,8 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      withPagePool: grant.allowPagePool && withPagePool,
+      withPagePool: (grant.allowPagePool || grant.allowLinkedPool) && withPagePool,
+      linkedPool: grant.allowLinkedPool,
       loadPages: grant.allowOrderedPages && loadPages,
       fetchCors: cors?.mode === 'cors' && fetchCors,
       withCorsRange: cors?.mode === 'cors-range' && withCorsReader,

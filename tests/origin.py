@@ -301,6 +301,49 @@ class Origin(unittest.TestCase):
         self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
         print("HTTP/1.1 page and sheets (ms)", run.stdout.decode().strip())
 
+    def test_linked_pool(self):
+        self.serve("127.0.0.1", keep_styles=True)
+        run = subprocess.run(["node", "tests/linked_pool.mjs", self.origin, self.peer, self.ca, "session"],
+                             cwd=ROOT, timeout=40, capture_output=True)
+        self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
+        self.assertEqual([row[0] for row in self.seen], [
+            "/bare", "/layout", "/assets/first", "/assets/last", "/bare", "/layout", "/assets/first", "/assets/last",
+            "/cross", "/tampered", "/assets/first", "/assets/last",
+            "/css-type", "/assets/first", "/assets/plain",
+            "/sheet-away", "/assets/first", "/assets/away", "/away", "/large", "/bare",
+        ])
+        self.assertEqual([row[0] for row in self.seen if row[2]], ["/assets/first", "/assets/last"] * 2)
+        self.assertEqual({row[2] for row in self.seen if row[2]}, {"sheet=yes"})
+        self.assertEqual(self.names, ["browser.invalid"] * 10)
+
+    def test_linked_markers(self):
+        self.serve("127.0.0.1")
+        marker = (65529).to_bytes(4, "big")
+        for suffix, payload, protocol, exit_code in (
+                ([], marker, b"CHO1", 64),
+                (["styles"], marker, b"CHO2", 64),
+                (["page-cache"], marker, b"CHC1", 64),
+                (["cached-styles"], marker * 2, b"CHC2", 74),
+                (["cached-styles"], marker + bytes(4), b"CHC2", 74),
+                (["cached-styles"], (65531).to_bytes(4, "big"), b"CHC2", 64)):
+            result = subprocess.run([ORIGIN, self.origin, self.peer, self.ca, "omit", *suffix],
+                                    input=payload, timeout=5, capture_output=True)
+            self.assertEqual((result.returncode, result.stdout), (exit_code, protocol))
+        self.assertFalse(self.names)
+        self.assertFalse(self.seen)
+
+    def test_linked_cancel(self):
+        self.check_cancellation("cancel", ["/bare", "/waiting-style", "/waiting"], linked=True)
+
+    def test_linked_timeout(self):
+        self.serve("127.0.0.1", keep_styles=True)
+        run = subprocess.run(["node", "tests/linked_pool.mjs", self.origin, self.peer, self.ca, "timeout"],
+                             cwd=ROOT, timeout=12, capture_output=True)
+        self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
+        self.assertTrue(self.closed.wait(2))
+        self.assertEqual([row[0] for row in self.seen], ["/bare", "/waiting-style", "/waiting"])
+        self.assertEqual(self.names, ["browser.invalid"])
+
     def test_pool_protocol(self):
         self.serve("127.0.0.1")
 
@@ -707,9 +750,10 @@ class Origin(unittest.TestCase):
     def test_cancel_cached_styles(self):
         self.check_cancellation("cancel-styles", ["/bare", "/waiting-style", "/waiting"])
 
-    def check_cancellation(self, mode, expected):
-        self.serve("127.0.0.1")
-        with subprocess.Popen(["node", "tests/origin.mjs", self.origin, self.peer, self.ca, mode],
+    def check_cancellation(self, mode, expected, linked=False):
+        self.serve("127.0.0.1", keep_styles=linked)
+        script = "tests/linked_pool.mjs" if linked else "tests/origin.mjs"
+        with subprocess.Popen(["node", script, self.origin, self.peer, self.ca, mode],
                               cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             try:
                 self.assertTrue(self.waiting.wait(8))

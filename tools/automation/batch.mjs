@@ -81,3 +81,49 @@ export async function pagePool(validText, submit, read, write, render, callback)
     closed = true;
   }
 }
+
+// CHC2 scopes accept one document at a time. The worker chooses and
+// validates every child before replying with the complete linked frame.
+export async function linkedPool(validText, observe, read, write, render, callback) {
+  const expires = performance.now() + 30000;
+  let started = false;
+  let pending = false;
+  let closed = false;
+
+  async function visit(url, _destination, reload = false, initial = false) {
+    if (closed || performance.now() >= expires) throw new Error('Page pool ended');
+    if (pending) throw new Error('Page submission is active');
+    if (!validText(url, 4363)) throw new TypeError('Invalid navigation URL');
+    pending = true;
+    try {
+      if (!started) {
+        const marker = Buffer.alloc(4);
+        marker.writeUInt32BE(65529);
+        write(marker);
+        started = true;
+      }
+      const result = await observe(url, reload);
+      if (closed || performance.now() >= expires) throw new Error('Page pool ended');
+      return initial ? await render(result, visit) : result;
+    } catch (error) {
+      closed = true;
+      throw error;
+    } finally {
+      pending = false;
+    }
+  }
+
+  try {
+    const openURL = url => visit(url, undefined, false, true);
+    const result = await callback(Object.freeze({openURL}));
+    if (pending || closed || performance.now() >= expires) throw new Error('Incomplete page pool');
+    closed = true;
+    if (started) {
+      write(Buffer.alloc(4));
+      if ((await read(1))[0] !== 0) throw new Error('Invalid page pool release');
+    }
+    return result;
+  } finally {
+    closed = true;
+  }
+}

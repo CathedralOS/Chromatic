@@ -390,9 +390,14 @@ class Quic(unittest.TestCase):
         from private_styles import EXPECTED
         self.check_cache("private_styles", EXPECTED)
 
+    def test_cache_scope(self):
+        from cache_journey import limits
+        limits(self, 3)
+
     def test_cache_journey(self):
         from cache_journey import journey, expected
         self.assertEqual(journey(self, 3), expected())
+        self.assertEqual(journey(self, 3, pooled=True), expected())
 
     def test_cached_styles(self):
         from cached_styles import EXPECTED

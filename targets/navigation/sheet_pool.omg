@@ -1,0 +1,156 @@
+// A CHC2 pool accepts document URLs only. The worker discovers, admits and
+// verifies linked CSS before sending any document bytes. Children consume
+// the same connection and their parent's reload policy.
+use {chromatic_engine}/application/trace.omg;
+use {network_navigation}/cache_scope.omg as scope;
+use {network_navigation}/session.omg as nav;
+use exchange.omg;
+
+public data State {
+    origin: [u8; 268];
+    origin_length: u64;
+    request: |exchange|::Request;
+    children: bool8;
+    charged: u64;
+    releasing: bool8;
+}
+
+public machine begin(
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    maximum: u64
+) -> bool8
+    blocks?
+    terminates?
+{
+    state.request.page_cache = true;
+    state.request.styles = true;
+    let decision: |scope|::Decision = blocks? read(state, slots, maximum);
+    decision in |scope|::Decision::Document
+}
+
+machine read(
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    remaining: u64
+) -> |scope|::Decision
+    blocks?
+    terminates?
+{
+    let step: i32 = blocks? |exchange|::read(@mutable state.request, remaining);
+    let decision: |scope|::Decision = match {
+        step == 0 && state.charged > 0 -> {
+            state.releasing = true;
+            |scope|::Decision::Finish
+        },
+        step == |exchange|::FETCH && slots.length > 0 -> {
+            prepare(@state.request.jobs[0], @mutable slots[0]);
+            state.children = false;
+            state.charged = state.charged +| 1;
+            |scope|::Decision::Document { reload: state.request.reload }
+        },
+        _ -> |scope|::Decision::Cancel
+    };
+    decision
+}
+
+// The transport retains its own slots for the entire invocation. Never
+// share storage between the application callback and the provider.
+machine prepare(
+    source: @|nav|::Resource,
+    slot: @mutable |nav|::Resource
+) {
+    slot.address = source.address;
+    slot.size = source.size;
+    slot.max_encoded = source.max_encoded;
+    slot.max_decoded = source.max_decoded;
+}
+
+machine retain(
+    slot: @|nav|::Resource,
+    target: @mutable |nav|::Resource
+) {
+    target.version = slot.version;
+    target.bytes = slot.bytes;
+    target.page = |nav|::Page {
+        outcome: slot.page.outcome,
+        status: slot.page.status,
+        target: slot.page.target,
+        length: slot.page.length,
+        hit: slot.page.hit,
+        validated: slot.page.validated,
+        media: slot.page.media,
+        ..
+    };
+}
+
+machine sheets(
+    jobs: @mutable [|nav|::Resource],
+    slots: @mutable [|nav|::Resource],
+    count: u64,
+    completed: bool8,
+    sheet_index: u64
+) -> bool8
+    terminates by 8u64 -| sheet_index
+{
+    match sheet_index < count && sheet_index < jobs.length && sheet_index < slots.length {
+        true ->
+            match completed {
+                true -> retain(@slots[sheet_index], @mutable jobs[sheet_index]),
+                false -> prepare(@jobs[sheet_index], @mutable slots[sheet_index])
+            },
+        false -> {}
+    };
+    transition {
+        sheet_index == count -> true,
+        sheet_index >= 8 || sheet_index >= slots.length || sheet_index >= jobs.length -> false,
+        _ -> sheets(jobs, slots, count, completed, sheet_index + 1)
+    }
+}
+
+public machine refill(
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    completed: u64,
+    remaining_pages: u64
+) -> |scope|::Decision
+    blocks?
+    terminates?
+{
+    let origin_length: u64 = state.origin_length;
+    let step: i32 = match {
+        origin_length >= 268 || completed == 0 || completed > slots.length -> 74,
+        state.children && completed == |exchange|::count(@state.request) && sheets(@mutable state.request.batch.jobs[..], slots, completed, true, 0) ->
+            |exchange|::complete(@mutable state.request, |nav|::OK),
+        !state.children && completed == 1 && slots.length > 0 -> {
+            retain(@slots[0], @mutable state.request.jobs[0]);
+            blocks? |exchange|::page(@mutable state.request, @state.origin[..origin_length], |nav|::OK)
+        },
+        _ -> 74
+    };
+    let count: u64 = |exchange|::count(@state.request);
+    let decision: |scope|::Decision = match {
+        step == |exchange|::SHEETS && count > 0 && count <= 8 && sheets(@mutable state.request.batch.jobs[..], slots, count, false, 0) -> {
+            state.children = true;
+            |scope|::Decision::Children { count: count }
+        },
+        step == 0 && state.request.emitted -> blocks? read(state, slots, remaining_pages),
+        _ -> |scope|::Decision::Cancel
+    };
+    decision
+}
+
+public machine finish(
+    state: @State,
+    request: @mutable |exchange|::Request,
+    status: u8
+) -> u8 {
+    request.pool_charge = state.charged;
+    let terminal: [u8; 1] = [0];
+    let outcome: u8 = match {
+        !state.releasing || status != |nav|::OK || state.charged == 0 -> 74,
+        |trace|::write(@terminal[..]) != 0 -> 74,
+        _ -> 0
+    };
+    outcome
+}

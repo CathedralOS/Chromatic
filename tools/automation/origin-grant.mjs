@@ -231,6 +231,7 @@ export function authorizeOrigin(options) {
     origin, peer, caFile, http3, tcpFallback, sites, pageCache, stylesheets, cors, transfer,
     serverEvents, webSockets, webSocketProtocol, webSocketDeflate, extendedSocket,
     allowProfileSocket: shared, allowProfileEvents: subscription,
+    allowLinkedPool: pageCache && stylesheets && !resolver && !sites && !sheet,
     allowPagePool: independentPages && !tunnel, allowOrderedPages: independentPages && !resolver,
   });
 }

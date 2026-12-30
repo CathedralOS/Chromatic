@@ -258,7 +258,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/c002225cb8265e2e8d6bf8360863888ce9a08b7c/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/601d09279c0657d4e039f839102e2a760ca2ffb1/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -574,8 +574,9 @@ group can include a page unsuitable for rendering. The host has a
 35-second watchdog over the callback. The worker checks a shared
 30-second deadline starting at the first group and including time
 spent waiting for the next one. Each URL consumes profile budget.
-This method is unavailable with linked styles, a transfer or CORS grant,
-a shared socket or CONNECT.
+The ordered batch form is unavailable with linked styles, a transfer
+or CORS grant, a shared socket or CONNECT. For a cached linked page,
+see [the separate callback contract](#share-a-connection-with-stylesheets).
 
 For either transport, add a [DNSSEC grant](#dnssec) to require fresh
 validation of the numeric peer before opening each pool. The worker
@@ -754,15 +755,41 @@ client ports. An nginx build with `--with-debug` also checks the QUIC
 connection and stream numbers. The last reload uses request streams
 0, 4, 8, 12 and 16.
 
+Opting into the [linked page scope](#share-a-connection-with-stylesheets)
+kept all 19 requests on **one connection** on each transport. nginx
+observed HTTP/3 stream IDs 0 through 72 in steps of four. The same
+19 ordered targets, seven validators and screenshots were required for
+both modes. This result measures opportunities for reuse on a cooperative
+loopback peer. It provides no latency guarantee for a remote site.
+
+For five paired trials, the median summed time spent in the five
+navigation requests was as follows. Each trial starts a fresh browser
+profile. `networkEvents()` includes the worker and verified sheet reads,
+excluding renderer setup, screenshots and application waits. Runs on
+the shared host varied with load. Whole-process timings also include key
+generation and peer setup, and did not consistently improve.
+
+| Transport | Independent groups | Linked scope |
+| --- | ---: | ---: |
+| HTTP/1.1 | 46.9 ms | 33.7 ms |
+| HTTP/2 | 44.3 ms | 28.4 ms |
+| HTTP/3 | 47.3 ms | 23.7 ms |
+
+Run `python3 tests/cache_journey.py Journey.test_reuse` five times to
+compare these totals. Alternate the order of the two modes for paired
+measurements. The tests assert request and rendering evidence only,
+with no timing threshold.
+
 [Chromium](../tests/cache_reference.py) loads the four URLs in order
 in one same-origin frame, avoiding a back/forward snapshot. It has room
 for the fifth sheet and repeats no explicit reload. Its totals exclude
 the local test harness. The comparison checks the chart height on each
 visit. In five runs Chromium kept one HTTP/2 connection for all 12
-requests. Chromatic used eight connections for its 13 requests over
-those same four visits. Its document and stylesheet pools each end
-within one navigation. Neither consumer sends credentials or contacts
-a public service.
+requests. Over those same four visits Chromatic used 13 requests
+and eight connections with independent document and child groups.
+The linked scope reduced that to one connection. The four-entry cache
+still misses the fifth sheet. Neither dashboard run sends credentials
+or contacts a public service.
 
 After building both direct workers and the engine, run
 `python3 tests/cache_journey.py -v` with OpenSSL and an nginx build
@@ -771,6 +798,43 @@ For the optional live reference, run `python3 tests/cache_reference.py -v`
 with Chromium and Node. It uses a temporary profile, numeric loopback,
 a freshly generated TLS key pin and a CDP pipe. The regular static
 reference runner stays offline.
+
+### Share a connection with stylesheets
+
+With both `pageCache: true` and `stylesheets: true`, the direct numeric
+[page pool](../tools/automation/README.md#keep-a-page-and-its-styles-on-the-same-connection)
+provides `pool.openURL`. It accepts one same-origin URL at a time and
+supports history navigation and reload inside the callback. The
+[worker](../targets/navigation/sheet_pool.omg) discovers and validates
+the entire group of up to eight children from each document. No child
+URL comes from the pipe. A redirect or failed child ends the profile
+without delivering the new page or trying another route. The existing
+page remains readable. Successful responses may already have updated
+the private cache and cookie jar. Closing the profile discards both.
+
+This scope is limited to one numeric grant, one trust file and one
+credentials mode. Anonymous and same-origin cookie profiles are
+supported. A second navigation origin, an asset exception, DNSSEC, DoQ,
+a proxy, transport fallback or an alternate service disallows it.
+The worker rechecks policy and cache eligibility at every stage and
+uses one pinned transport pool. Reuse on TCP depends on the server
+keeping the connection open. HTTP/3 does not reconnect on GOAWAY.
+The profile budget counts documents, with a maximum of 1024 including
+history visits. Each page and each group of stylesheets has up to five
+seconds. A monotonic 30-second deadline includes callback waits. The
+launcher closes a blocked worker on timeout or abort. Synchronous
+application code cannot be interrupted while it blocks Node's event loop.
+A late refill is rejected before another send.
+
+On the wire the direct CHC2 worker accepts control word 65529 followed
+by its usual URL and reload frames. Zero after a completed visit ends
+the scope. A zero byte acknowledges release. An invalid command or
+transport failure ends the worker. The [peer checks](../tests/cache_scope.mjs)
+exercise session changes during stylesheet selection, expired reads,
+wrong media types and denial of redirects and origin changes. To verify
+the 30-second watchdog with a caller paused after a complete page,
+run `python3 tests/cache_journey.py Journey.test_callback_deadline`.
+Each independent server should see only the five initial requests.
 
 ### Private stylesheets
 
@@ -1064,7 +1128,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/c002225cb8265e2e8d6bf8360863888ce9a08b7c/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/601d09279c0657d4e039f839102e2a760ca2ffb1/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
