@@ -1,0 +1,135 @@
+use subsystems/css/matching/complex.omg;
+use subsystems/css/matching/sibling_index.omg as ranks;
+use subsystems/css/matching/structural.omg;
+use subsystems/css/matching/subject.omg;
+use subsystems/dom/traversal.omg;
+use subsystems/dom/tree.omg;
+use subsystems/html/forms/state.omg as forms;
+
+// A witness marks its possible anchors. For unbounded axes, the first
+// previously marked anchor already covered all earlier ones. Each edge
+// needs at most one new mark per relative selector.
+machine mark(
+    nodes: @[|tree|::Node],
+    flags: @mutable [u64],
+    axis: |structural|::Axis,
+    mask: u64,
+    id: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let marked: bool8 = match {
+        remaining == 0 || id == 0 || id >= nodes.length -> false,
+        _ -> {
+            let anchor: |traversal|::Position = match axis {
+                |structural|::Axis::Adjacent -> |traversal|::previous_element(nodes, id),
+                |structural|::Axis::Subsequent -> |traversal|::previous_element(nodes, id),
+                _ -> |traversal|::Position { index: nodes[id].parent, depth: 0, failed: false }
+            };
+            let next: u64 = anchor.index;
+            match {
+                anchor.failed || next >= flags.length || next >= nodes.length -> false,
+                next == 0 -> true,
+                !(nodes[next].kind in |tree|::Kind::Element) -> false,
+                (flags[next] & mask) != 0 -> true,
+                _ -> {
+                    flags[next] = flags[next] | mask;
+                    match axis {
+                        |structural|::Axis::Child -> true,
+                        |structural|::Axis::Adjacent -> true,
+                        _ -> mark(nodes, flags, axis, mask, next, remaining - 1)
+                    }
+                }
+            }
+        }
+    };
+    marked
+}
+
+machine scan(
+    store: @|tree|::Store,
+    input: @[u8],
+    positions: @[|ranks|::ChildRow],
+    types: @[|ranks|::TypeRow],
+    choices: @[|forms|::Entry],
+    anchors: |structural|::Anchors,
+    part: |complex|::Part,
+    flags: @mutable [u64],
+    pos: |traversal|::Position,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let id: u64 = pos.index;
+    let valid: bool8 = match {
+        pos.failed || id >= nodes.length -> false,
+        id == 0 -> true,
+        remaining == 0 -> false,
+        _ -> {
+            let rank: u64 = match nodes[id].kind {
+                |tree|::Kind::Element -> |subject|::evaluate(store, input, positions, types, choices, anchors, part.witness, id, false),
+                _ -> 1
+            };
+            match {
+                rank == 0 -> false,
+                rank > 1 && !mark(nodes, flags, part.needs.relative.axis, part.mask, id, nodes.length) -> false,
+                _ -> scan(store, input, positions, types, choices, anchors, part, flags, |traversal|::next(nodes, pos, 0), remaining - 1)
+            }
+        }
+    };
+    valid
+}
+
+// Use the whole active document even when candidates are limited to
+// descendants. A combinator may test an ancestor outside that subtree.
+public machine build(
+    store: @|tree|::Store,
+    input: @[u8],
+    positions: @[|ranks|::ChildRow],
+    types: @[|ranks|::TypeRow],
+    choices: @[|forms|::Entry],
+    anchors: |structural|::Anchors,
+    parts: @[|complex|::Part],
+    flags: @mutable [u64]
+) -> bool8
+    terminates by parts.length
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let ready: bool8 = match {
+        parts.length == 0 -> true,
+        _ -> {
+            let part: |complex|::Part = parts[0];
+            let span: |structural|::Relative = part.needs.relative;
+            let valid: bool8 = match {
+                part.mask == 0 -> true,
+                flags.length != nodes.length || part.start >= part.stop || part.stop > input.length -> false,
+                _ -> {
+                    let compound: @[u8] = @input[part.start..part.stop];
+                    match {
+                        span.start >= span.stop || span.stop > compound.length -> false,
+                        _ ->
+                            scan(
+                                store,
+                                @compound[span.start..span.stop],
+                                positions,
+                                types,
+                                choices,
+                                anchors,
+                                part,
+                                flags,
+                                |traversal|::document(nodes),
+                                nodes.length
+                            )
+                    }
+                }
+            };
+            valid && build(store, input, positions, types, choices, anchors, @parts[1..], flags)
+        }
+    };
+    ready
+}
