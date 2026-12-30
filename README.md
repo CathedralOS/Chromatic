@@ -90,8 +90,9 @@ nor a port separator is present. Only use spans returned with `Ready`.
 
 The [serializer](source/subsystems/url/components.omg) accepts a
 preprocessed suffix after the authority or a hostless slash-led path.
-Use `serialize` for special network URLs and `hierarchy` for non-special
-hierarchical paths. The three returned offsets separate path,
+Use `serialize` for special network URLs, `hierarchy` for non-special
+hierarchical paths and `file` for absolute file paths. Drive-letter parsing
+works on Linux too. Constructing a file URL never opens a file. The three returned offsets separate path,
 query and fragment, preserving empty delimiters. Discard output on failure.
 
 The [form serializer](source/subsystems/url/params.omg) consumes the query

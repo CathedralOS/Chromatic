@@ -1,16 +1,23 @@
 use source/subsystems/url/components.omg;
 use {omega}/language/core/process/process_exit.omg;
 
+data Mode [copy] {
+    case Network;
+    case File;
+    case Other;
+}
+
 machine render(
     input: @[u8],
     output: @mutable [u8],
-    special: bool8
+    mode: Mode
 ) -> |components|::Parts
     reaches none
 {
-    transition special {
-        true -> |components|::serialize(input, output),
-        false -> |components|::hierarchy(input, output)
+    transition mode {
+        Mode::Network -> |components|::serialize(input, output),
+        Mode::File -> |components|::file(input, output),
+        Mode::Other -> |components|::hierarchy(input, output)
     }
 }
 
@@ -20,7 +27,7 @@ machine verify(
     path: @[u8],
     query: @[u8],
     fragment: @[u8],
-    special: bool8
+    mode: Mode
 ) -> bool8
     reaches none
 {
@@ -32,12 +39,12 @@ machine verify(
             let size: u64 = split + fragment.length;
             let short: bool8 = match size > 0 {
                 true -> {
-                    let small: |components|::Parts = render(input, @mutable output[..size - 1], special);
+                    let small: |components|::Parts = render(input, @mutable output[..size - 1], mode);
                     !small.ok && small.path_end == 0 && small.query_end == 0 && small.end == 0
                 },
                 false -> true
             };
-            let parts: |components|::Parts = render(input, @mutable output[..size], special);
+            let parts: |components|::Parts = render(input, @mutable output[..size], mode);
             short && parts.ok && parts.path_end == path.length && parts.query_end == split && parts.end == size && @output[..path.length] == path
                 && @output[path.length..split] == query && @output[split..size] == fragment
         }
@@ -53,7 +60,7 @@ machine check(
 ) -> bool8
     reaches none
 {
-    verify(input, path, query, fragment, true)
+    verify(input, path, query, fragment, Mode::Network)
 }
 
 machine ordinary(
@@ -64,7 +71,7 @@ machine ordinary(
 ) -> bool8
     reaches none
 {
-    verify(input, path, query, fragment, false)
+    verify(input, path, query, fragment, Mode::Other)
 }
 
 machine paths(
@@ -146,15 +153,56 @@ machine hierarchy(
     status
 }
 
+machine local(
+    input: @[u8],
+    path: @[u8],
+    query: @[u8],
+    fragment: @[u8]
+) -> bool8
+    reaches none
+{
+    verify(input, path, query, fragment, Mode::File)
+}
+
+machine files(
+) -> i32
+    reaches none
+{
+    mutable output: [u8; 80];
+    let invalid: |components|::Parts = |components|::file("bare/../c|", @mutable output[..]);
+    let status: i32 = match {
+        !local("", "/", "", "") || !local("?#", "/", "?", "#") -> 46,
+        !local("/C:", "/C:", "", "") || !local("/c|", "/c:", "", "") -> 47,
+        !local("/C|?#", "/C:", "?", "#") || !local("\x5ca|\x5cb c", "/a:/b%20c", "", "") -> 48,
+        !local("/Z|/a/b/../../../../..", "/Z:/", "", "") -> 49,
+        !local("/a/../c|/.%2E/%2e%2e/ok", "/c:/ok", "", "") -> 50,
+        !local("/./../A|\x5c..\x5cd|?x'y#z", "/A:/d|", "?x%27y", "#z") -> 51,
+        !local("/c:/d|/..", "/c:/", "", "") || !local("/c:/..//d|/", "/c://d|/", "", "") -> 52,
+        !local("//c|/..", "//", "", "") || !local("/a/..//../d|/../../e|", "/d:/e|", "", "") -> 53,
+        !local("/foo/c|/..", "/foo/", "", "") || !local("/foo/c|", "/foo/c|", "", "") -> 54,
+        !local("/%43|/..", "/", "", "") || !local("/c%3a/..", "/", "", "") -> 55,
+        !local("/d%7C/..", "/", "", "") || !local("/1|/..", "/", "", "") -> 56,
+        !local("/D|file/..", "/", "", "") || !local("/D|file", "/D|file", "", "") -> 57,
+        !local("/discarded long segment/../b|/..?", "/b:/", "?", "") -> 58,
+        !local("/x\x5c..\x5cD|\x5c..\x5cfoo", "/D:/foo", "", "") -> 59,
+        !ordinary("/c|/..", "/", "", "") || !check("/c|/..", "/", "", "") -> 60,
+        invalid.ok || invalid.path_end != 0 || invalid.query_end != 0 || invalid.end != 0 -> 61,
+        _ -> 0
+    };
+    status
+}
+
 machine entry_start()
     reaches |process_exit|::ProcessExit
 {
     let first: i32 = paths();
     let second: i32 = encoding();
+    let third: i32 = hierarchy();
     let status: i32 = match {
         first != 0 -> first,
         second != 0 -> second,
-        _ -> hierarchy()
+        third != 0 -> third,
+        _ -> files()
     };
     |process_exit|::ProcessExit::exit_process(status);
 }

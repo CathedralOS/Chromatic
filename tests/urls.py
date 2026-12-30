@@ -104,7 +104,7 @@ def decode(payload, count):
             continue
         if kind == b"C":
             raise ValueError("URL harness capacity exceeded")
-        if kind not in (b"R", b"O", b"H", b"A"):
+        if kind not in (b"R", b"O", b"H", b"A", b"F"):
             raise ValueError("Bad URL record")
         user, split, host, name_end, path, path_end, query_end, end = lengths(stream, 8)
         href = ascii_field(stream, end)
@@ -134,6 +134,11 @@ def decode(payload, count):
                         or host == name_end or path == path_end):
                     raise ValueError("Malformed network URL spans")
                 expected_origin = href[:user] + href[host:path]
+            elif kind == b"F":
+                if (href[:user] != "file://" or user != host or path != name_end
+                        or path == path_end):
+                    raise ValueError("Malformed file authority")
+                expected_origin = "null"
             else:
                 if (not re.fullmatch(r"[a-z][a-z0-9+.-]*://", href[:user])
                         or protocol in ("http:", "https:", "ws:", "wss:", "ftp:", "file:")
@@ -154,8 +159,8 @@ def decode(payload, count):
         fragment = href[query_end:end]
         yield dict(href=href, searchParams=form, origin=origin, protocol=protocol,
                    username=href[user:split], password=href[split+1:host-1],
-                   host=href[host:path] if kind in (b"R", b"A") else "", hostname=href[host:name_end],
-                   port=href[name_end+1:path] if kind in (b"R", b"A") else "", pathname=href[path:path_end],
+                   host=href[host:path] if kind in (b"R", b"A", b"F") else "", hostname=href[host:name_end],
+                   port=href[name_end+1:path] if kind in (b"R", b"A", b"F") else "", pathname=href[path:path_end],
                    search="" if query == "?" else query, hash="" if fragment == "#" else fragment)
     if stream.read(1):
         raise ValueError("Unexpected trailing URL record")
