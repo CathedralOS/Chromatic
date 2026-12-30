@@ -141,6 +141,11 @@ class Six(HTTPServer):
     address_family = socket.AF_INET6
 
 
+class GrantPolicy(unittest.TestCase):
+    def test_worker_selection(self):
+        subprocess.run(["node", "tests/origin_grant.mjs"], cwd=ROOT, check=True, timeout=10)
+
+
 class Origin(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
