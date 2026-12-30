@@ -90,10 +90,22 @@ by stylesheets and [document queries](../source/subsystems/css/query.omg).
 Keep the token scanner and relationship walks in
 [CSS matching](../source/subsystems/css/matching/). They read DOM nodes
 without acquiring storage or process services. Queries own the temporary
-compound spans and two optional scratch tables. Numeric child positions
-need one child row per DOM slot. Typed positions need a separate type
-row per slot. When both are requested, a single traversal populates both
-tables. Stylesheet rules retain their own selector offsets.
+compound spans and allocate scratch space according to selector features.
+Numeric child positions need one child row per DOM slot. Typed positions
+need a separate type row per slot. When both are requested, a single
+traversal populates both tables. Relative selectors use a separate
+[plan](../source/subsystems/css/matching/relative_plan.omg) and flags.
+Stylesheet rules retain their own selector offsets.
+
+[HTML forms](../source/subsystems/html/forms) owns disabledness, group
+membership, selectedness and constraint validation. A query builds the
+form table before matching if it needs checkedness or validity. The
+[session](../source/application/session.omg) passes read-only
+[input rows](../source/subsystems/dom/input_state.omg) after a successful
+projection. With no live rows, HTML derives state from markup. The
+[editor](../source/subsystems/input/text_field.omg) publishes only the
+empty or nonempty state of the edited value to validation. CSS needs
+no access to the editor or its buffers.
 
 Shared web primitives belong in [Infra](../source/subsystems/infra/ascii.omg).
 For example, the HTML tokenizer receives normalized newlines, while a

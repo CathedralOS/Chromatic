@@ -8,9 +8,10 @@ The [control projection](../source/subsystems/accessibility/semantics.omg)
 walks a parsed tree in document order. It retains DOM IDs and spans into
 the document for flat `aria-label` names and literal values. The session
 owns the [input state table](../source/subsystems/dom/input_state.omg).
-A successful projection initializes its rows. Input updates checkedness
-there without modifying the parsed attributes. Layout and snapshots
-read the same rows. The initial subset is limited to text and checkbox
+A successful projection initializes its rows. Checkbox activation updates
+checkedness in place. The editor owns the text and publishes whether the
+last successful edit left an empty or nonempty value. A rejected edit
+leaves that state intact. Layout and snapshots read the same rows. The initial subset is limited to text and checkbox
 inputs with simple wrappers.
 Unsupported markup, other name sources and labels requiring ASCII
 whitespace normalization reject the projection. Passing this check says
@@ -21,6 +22,14 @@ omega build --build-dir build/tests/accessibility --profile semantics tests/omeg
 build/tests/accessibility/semantics </dev/null
 omega run --profile semantics tests/omega/build.omg </dev/null
 ```
+
+The projection accepts `required` on text and checkbox inputs. Use
+`:required` to query the attribute and `:invalid` to find missing
+values. These are independent checks. A disabled required control can
+match the first selector and never the second. The DOM retains the
+original `value` and `checked` attributes for attribute queries.
+The [session tests](../tests/session.py) cover prefilled values,
+deletion, a rejected newline and an accepted space.
 
 The [single-line editor](../source/subsystems/input/edit.omg) validates UTF-8,
 capacity and caret boundaries before writes. Home, End and insertion at

@@ -272,3 +272,35 @@ test('native and Chromium text edits preserve each caret and transfer focus', as
   assert.equal(expected.at(-1).nodes[1].value, '雪 🌍 cXtwoé');
   assert.deepEqual(await replay('native'), expected);
 });
+
+test('required inputs reflect typing, clearing and checkbox actions on the same handles', async () => {
+  const html = '<!doctype html><input aria-label="Task" required>' +
+    '<input aria-label="Done" type=checkbox required>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async ({open}) => {
+      const page = await open(html);
+      const input = await page.query('input');
+      const box = await page.query('input[type=checkbox]');
+      assert.deepEqual((await page.queryAll(':invalid')).nodes, [input, box]);
+      const before = await page.snapshot();
+      const text = find(before, 'textbox', 'Task').handle;
+      const toggle = find(before, 'checkbox', 'Done').handle;
+      await page.insertText(text, 'A');
+      assert.equal(await page.matches(input.handle, ':valid:required'), true);
+      assert.deepEqual(await page.query(':invalid'), box);
+      await page.click(toggle);
+      assert.equal(await page.query(':invalid'), null);
+      assert.deepEqual(await page.query(':valid:checked'), box);
+      const filled = await page.snapshot();
+      assert.equal(find(filled, 'textbox', 'Task').value, 'A');
+      assert.equal(find(filled, 'checkbox', 'Done').checked, 'true');
+      await page.press(text, 'End');
+      await page.press(text, 'Backspace');
+      assert.deepEqual(await page.closest(input.handle, ':invalid'), input);
+      await page.press(toggle, 'Space');
+      assert.deepEqual((await page.queryAll(':invalid')).nodes, [input, box]);
+      assert.equal(await page.query('[value], [checked]'), null);
+      await page.close();
+    });
+  }
+});

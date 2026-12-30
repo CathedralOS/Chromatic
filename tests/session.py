@@ -449,6 +449,21 @@ class SessionTests(unittest.TestCase):
         record = pack(">III", 10, 5, len(href)) + b"Shown" + href
         self.assertEqual(result.stdout, READY + b"\0" + opening(record))
 
+    def test_required_value(self):
+        node = pack('>I', 4)
+        missing = b'M' + opening(b'input:required:invalid')
+        original = b'M' + opening(b'input[value=x]')
+        hit = b'\0' + opening(pack('>II', 4, 3))
+        # Accepted edits publish only the committed result. A refused insert
+        # leaves both the value and its validity unchanged.
+        source = opening(b'<input required value=x>')
+        snapshot = b'\0' + opening(pack('>IBII', 4, 0, 0, 1) + b'x')
+        commands = (missing + b'SD' + node + missing + original + b'T' + node + opening(b'\n')
+                    + missing + b'T' + node + opening(b' ') + missing + b'A' + node + missing + b'Q')
+        result = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY * 2 + snapshot + READY + hit * 2 + UNSUPPORTED
+                         + hit + READY * 3 + hit)
+
     def test_checked_query_state(self):
         source = opening(b'<input type=checkbox checked>')
         first = b'M' + opening(b':checked')
