@@ -202,7 +202,11 @@ both first-match and ordered queries native and Chromium each match
 all 193. Row 113 passes on both after [fragment selection](rendering.md#fragment-targets).
 Four namespace mutation cases remain unrun. Three independent SVG
 selector fixtures pass on both backends. Each backend rejects all 34
-invalid cases on both operations. Typed and untyped child positions agree on 378/378
+invalid cases on both operations. The element matching probe passes
+328/328 assertions on each backend across 150 HTML rows. Row 12 awaits
+namespace mutation and row 109 has no element assertions. Both backends
+refuse 34/34 invalid selectors on element handles.
+Typed and untyped child positions agree on 378/378
 additional queries, including negative strides and foster parenting.
 Language selection matches 228/228 local Blink comparisons over 12
 documents with explicit, inherited and default languages. Negation
