@@ -46,3 +46,20 @@ Edges contribute signed crossings to the first sample on or to their right. Uppe
 ## Native transport
 
 Write the exact 759,720-byte font followed by 1–6,253 six-byte records through EOF. Each record holds one unsigned 16-bit glyph ID below 6,253 and signed 16-bit x and y origins, all big-endian. A successful process writes one 40×32 A8 tile per record with no padding. Consume output only on exit 0. Exit 64 indicates malformed framing or IDs, 66 a failed font check, 70 a decoding or rendering failure and 74 an output error.
+
+## Compositing one mask
+
+The [compositor](../source/subsystems/graphics/ink.omg) places a tile at
+a signed integer pixel offset on a packed RGB8 surface. It clips each
+edge before writing. Valid surfaces are 1 to 4096 pixels per dimension.
+The foreground is an opaque RRGGBBAA color. For each sRGB channel it
+rounds `(dst * (255 - coverage) + src * coverage) / 255` to nearest.
+Invalid input leaves the surface untouched.
+
+Run the clipping and overlap checks independently of font decoding.
+
+```sh
+omega build --build-dir build/ink ink_tests.omg </dev/null
+build/ink/ink_tests </dev/null
+omega run ink_tests.omg </dev/null
+```
