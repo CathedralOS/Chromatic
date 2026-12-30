@@ -55,7 +55,7 @@ string. The attribute contributes the same specificity as a class. HTML
 type and attribute names ignore ASCII case. IDs and class tokens ignore ASCII case only in full quirks
 mode. They use exact case in limited-quirks and no-quirks documents.
 Unescaped ASCII identifiers and comments between complete tokens are
-supported. Attribute value comparisons, sibling combinators, namespaces,
+supported. Attribute value comparisons, namespaces,
 escapes and pseudo-classes remain open.
 
 ```sh
@@ -97,6 +97,12 @@ The [matcher](../source/subsystems/css/relationships.omg) starts at the
 candidate element and follows parent links. When searching for an
 ancestor, it tests the entire child chain at each possible starting
 point. A closer `div` with the wrong parent cannot mask a match above it.
+
+[Sibling matching](../source/subsystems/css/siblings.omg) uses the
+preceding elements of the same parent. `h2 + p` matches the immediately
+following paragraph, skipping text and comments. `h2 ~ p` matches all
+later sibling paragraphs. A selector such as `b + i ~ em` checks the
+adjacent pair together, even when other `i` elements intervene.
 Embedded stylesheets still accept only compound selector lists.
 
 ### Static WPT selector cases
@@ -117,7 +123,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 47 | 0 | 146 | 5 |
+| Native | 193 | 69 | 0 | 124 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh

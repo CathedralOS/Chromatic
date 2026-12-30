@@ -26,6 +26,10 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<main><b></b>gap<!--c--><?pi x?><i class=X></i><i></i><em></em>'
+             '<template><i></i></template><em></em></main><em></em>',
+             ["b + i.x", "main > b + i ~ em", "b + i + em", "i + em, i ~ em",
+              "em/**/ + template + em", "main + em"]),
             ('<main><div id=A><div><i id=one class=X></i></div></div><i id=two></i>'
              '<template><i class=x></i></template></main>',
              ["main > div i", "main > div > i", "main i, main>i, #one", "main * > i.X",
@@ -70,6 +74,19 @@ class DocumentQueries(unittest.TestCase):
             selectors = [', '.join(group() for _ in range(rng.randint(1, 3))) for _ in range(100)]
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
+
+    def test_combinator_products(self):
+        # All four relationships at each of three boundaries. Include
+        # repeated candidates where the nearest partial match fails.
+        html = ('<!doctype html><main><b></b>gap<i></i><i></i><em><b></b><i></i>'
+                '<em><div><b></b><i></i><i></i><em></em></div></em></em>'
+                '<div><div><b></b><i></i></div><!--c--><em><i></i></em></div></main>')
+        patterns = [('main', 'div', 'b', 'i'), ('b', 'i', 'em', 'i'),
+                    ('*', 'i', '*', 'em'), ('div', '*', '*', '*')]
+        queries = [a + x + b + y + c + z + d
+                   for a, b, c, d in patterns
+                   for x, y, z in product((' ', '>', '+', '~'), repeat=3)]
+        self.compare([{"html": html, "selectors": queries}])
 
     def compare(self, inputs):
         for item, rows in zip(inputs, reference(inputs, queries=True), strict=True):
