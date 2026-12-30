@@ -224,11 +224,13 @@ in a syntax tree, runtime semantics or Test262 execution.
 
 Run `python3 tools/verify.py value-reference` with the same pinned tools.
 The [offline generator](../tests/javascript/value_reference.mjs) builds
-6,263 distinct expressions. There are 14 single operands, 70 prefix cases,
-4,116 binary pairs, 437 ungrouped chains, 882 grouped chains, 186 radix
-cases, 198 decimal fast path cases, 52 wider decimal cases and 308
-additional bitwise cases. The latter check truncation toward zero, sign
-extension, large operands and the low five bits of shift counts. The radix cases cover exact values, ties
+6,732 distinct expressions. There are 14 single operands, 70 prefix cases,
+4,312 binary pairs, 480 ungrouped chains, 968 grouped chains, 186 radix
+cases, 198 decimal fast path cases, 52 wider decimal cases, 308 bitwise
+cases and 144 remainder cases. The remainder pairs span subnormals to
+the largest finite dividend and include negative exact multiples.
+Bitwise cases check truncation toward zero, sign extension, large operands
+and the low five bits of shift counts. The radix cases cover exact values, ties
 in each rounding direction, distant nonzero bits and the midpoint for
 overflow to infinity. Decimal cases include each net exponent from −22
 to 22 and integer coefficients at the exact conversion boundary.
@@ -262,6 +264,13 @@ For the largest finite value the upper result is infinity. The resulting
 12,282 cases use neither a browser nor a host decimal-to-float parser
 to derive expectations. Report these counts separately from the four-way
 comparison.
+
+A second [native check](../tests/javascript/remainders.py) covers 12,282
+remainders. For each finite exponent field, take one positive and one
+negative dividend and three divisors. Express both magnitudes as integer
+multiples of the smallest positive subnormal. Compute their integer
+remainder and restore the dividend sign, including on zero. Check the
+full returned bit pattern.
 
 ### Regular expression syntax comparison
 

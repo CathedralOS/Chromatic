@@ -475,6 +475,17 @@ and strict and loose equality operations cover these four types. Unary
 `+` and `-` apply numeric conversion. Logical negation and `void` return
 a Boolean and Undefined respectively.
 
+[Number remainder](../source/subsystems/javascript/runtime/remainder.omg)
+implements [ECMAScript %](https://tc39.es/ecma262/#sec-numeric-types-number-remainder).
+Truncating a rounded floating quotient can pick the wrong multiple.
+For example, `1 % 0.1` is just below 0.1. The runtime doubles the
+divisor magnitude until the next doubling would exceed the dividend
+magnitude. It works back down one bit at a time, subtracting each
+scaled divisor that fits. Every subtraction has operands within a
+factor of two and is exact. The dividend supplies the sign, including
+for a zero result. An infinite dividend, zero divisor or NaN operand
+produces NaN. A finite dividend modulo infinity survives unchanged.
+
 The [bitwise operations](../source/subsystems/javascript/runtime/bitwise.omg)
 cover `~`, `&`, `|`, `^`, `<<`, `>>` and `>>>`. Truncate toward zero and keep
 the low 32 bits before applying the sign modulo 2³². Nonfinite values

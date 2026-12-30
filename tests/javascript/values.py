@@ -39,6 +39,26 @@ def evaluate(command, sources):
     return values
 
 
+def check_native(unit_id, cases, expected_count):
+    unit = next(u for u in INVENTORY["units"] if u["id"] == unit_id)
+    rows = list(cases)
+    actual_digest = digest(rows)
+    if len(rows) != expected_count or actual_digest != unit["inputs_sha256"]:
+        raise ValueError(f"{unit_id} fixtures changed {actual_digest}")
+
+    failures = []
+    for start in range(0, len(rows), BATCH):
+        batch = rows[start:start + BATCH]
+        results = evaluate(NATIVE, [source.encode() for source, _ in batch])
+        for (source, expected), actual in zip(batch, results, strict=True):
+            if actual != expected:
+                failures.append(dict(source=source, expected=expected, actual=actual))
+    counts = dict(total=len(rows), passed=len(rows) - len(failures),
+                  failed=len(failures), skipped=0, unrun=0)
+    print(json.dumps(dict(native=counts, differences=failures)))
+    return int(bool(failures) or counts != unit["baseline"])
+
+
 def check_frames():
     cases = [b"1", b"2 ** 3", b"-1 ** 2", b"!" * 129 + b"0", b"null"]
     expected = ["3ff0000000000000", ["unsupported", 2], ["invalid", 3], ["limit", 0], "null"]
