@@ -78,7 +78,7 @@ profile accepts identity coding through 64 KiB per response. The
 [shared exchange](../targets/navigation/exchange.omg) checks redirects,
 MIME, styles and output framing for both transports.
 
-Follow the [provider setup](hosted.md#http3) and run
+Follow the [provider setup](hosted.md#http3-loopback-fixtures) and run
 `python3 tools/verify.py quic`. The [test](../tests/origin_quic.mjs)
 checks both loopback families, wrong trust, source validation, navigation
 after a refused page, an integrity mismatch and parallel styles. The

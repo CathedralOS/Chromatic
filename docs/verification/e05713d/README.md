@@ -17,7 +17,7 @@ python3 tools/verify.py all --list
 python3 tools/verify.py all
 ```
 
-All 43 commands passed, with zero failed or unrun. The [run report](verification-e05713d.json)
+All 43 commands passed, with zero failed or unrun. The [run report](verification.json)
 includes the compiler and binary digests. Times reflect a shared cloud host
 with concurrent work. Use the timings only to estimate test duration.
 
@@ -38,7 +38,7 @@ with concurrent work. Use the timings only to estimate test duration.
 The four unpaired-surrogate inputs occur in both html5lib rows. The five
 Chromium failures are the recorded NUL divergences in `plain-text-unsafe.dat`
 cases 24, 25, 26, 47 and 48. The reference command checks their identities
-and output digest. See [NUL handling](plan.md#nul-handling).
+and output digest. See [NUL handling](../../plan.md#nul-handling).
 
 The rows overlap. Repeated native runs count once per case. The selected
 tree cases use disabled scripting. The color rows check extracted values.
