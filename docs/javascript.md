@@ -518,6 +518,8 @@ The traversal uses at most two transitions per node. `Limit` covers
 insufficient node or frame capacity and tree builder limits. The
 [evaluator tests](../tests/omega/javascript/runtime/evaluation.omg)
 check the storage boundaries and short circuits as well as results.
+Run the [value comparison](verification.md#expression-value-comparison)
+to check the same generated expressions across four runtimes.
 
 ```sh
 omega build --build-dir build/tests/evaluation --profile evaluation tests/omega/javascript/build.omg </dev/null

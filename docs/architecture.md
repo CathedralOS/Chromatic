@@ -27,7 +27,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [tests](../tests) | Integration tests, pinned corpus runners and differential checks. |
 | [tests/automation](../tests/automation) | Native session and binding tests, plus agent comparisons against pinned Chromium. |
 | [tests/css](../tests/css) | Selector queries, color data, computed styles and embedded sheets. |
-| [tests/javascript](../tests/javascript) | Test262 archive integrity, execution inventory and parse comparisons. |
+| [tests/javascript](../tests/javascript) | Test262 archive integrity, execution inventory, syntax and primitive value comparisons. |
 | [tests/rendering](../tests/rendering) | Block geometry and pixel tests. The shared [capture helper](../tests/rendering/reference.py) verifies Chromium identity and batch size for queries, styles, boxes and screenshots. |
 | [tests/reference](../tests/reference) | Chromium capture, session isolation, tree probes, [Firefox identity checks](../tests/reference/firefox.py) and native/Psi newline comparison. |
 | [tests/url](../tests/url) | URL constructor, file and IDNA comparisons. Shared transport validates native frames and reference results. |

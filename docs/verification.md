@@ -220,6 +220,32 @@ function bodies without calling them. The corpus avoids productions that
 depend on this distinction. These syntax checks do not measure precedence
 in a syntax tree, runtime semantics or Test262 execution.
 
+### Expression value comparison
+
+Run `python3 tools/verify.py value-reference` with the same pinned tools.
+The [offline generator](../tests/javascript/value_reference.mjs) builds
+3,681 distinct expressions from 14 fixed operands and 15 binary operators.
+There are 14 single operands, 56 prefix cases, 2,940 binary pairs, 221
+ungrouped chains and 450 grouped chains. The four invalid mixtures of
+coalescing and logical operators are left to the syntax comparison.
+
+The [driver](../tests/javascript/values.py) checks the source and batch
+hashes and runs the same fixtures in Chromium, Firefox, native Omega and
+Psi. The browser probes use offline blank pages with page scripts
+disabled. Only generated expressions enter the reference evaluations.
+The [value probe](../tests/omega/javascript/probes/value.omg) uses the
+same [batch reader](../tests/omega/javascript/probes/batch.omg) as the
+Script syntax probe. Each expression gets 256 nodes and 128 frames.
+
+Compare types before comparing values. Preserve binary64 bits including
+negative zero and both infinities. Count all NaN payloads as the same
+JavaScript value. A case passes only if all four results agree. Check
+the Chromium result digest separately so that a change shared by all
+engines also triggers review. The report records failed sources and all
+four outcomes. An unexpected syntax error, unsupported operand or
+capacity limit fails the case. This measures a closed expression subset
+and contributes zero Test262 execution cases.
+
 ### Regular expression syntax comparison
 
 Run `python3 tools/verify.py pattern-reference` with the same pinned tools
@@ -269,7 +295,7 @@ reports a syntax error. The comparison checks the outcome class. It
 cannot establish that the parser detected the intended error in a file
 with several errors.
 
-The [probe](../tests/omega/javascript/script_probe.omg) accepts up to
+The [probe](../tests/omega/javascript/probes/script.omg) accepts up to
 1,024 sources per batch, each at most 8,192 bytes of UTF-8. It starts
 fresh on every source. Oversized or malformed batches fail verification.
 The final command log records path, mode, expectation, outcome and byte
