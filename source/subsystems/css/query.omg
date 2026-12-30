@@ -3,6 +3,7 @@ use subsystems/css/matching/relative.omg;
 use subsystems/css/matching/structural.omg;
 use subsystems/dom/elements.omg;
 use subsystems/html/forms/checked.omg;
+use subsystems/html/forms/placeholder.omg;
 use subsystems/html/forms/validity.omg;
 use subsystems/dom/input_state.omg;
 use subsystems/html/forms/state.omg as forms;
@@ -150,7 +151,8 @@ machine visit(
 data Plan [copy] {
     children: u64;
     types: u64;
-    choices: u64;
+    checked: bool8;
+    placeholder: bool8;
     validation: bool8;
     relative: u64;
 }
@@ -187,12 +189,8 @@ machine plan(
                 false -> {}
             };
             next.validation = needed.validation || facts.validity;
-            match facts.checked || facts.validity {
-                true -> {
-                    next.choices = count;
-                },
-                false -> {}
-            };
+            next.checked = needed.checked || facts.checked;
+            next.placeholder = needed.placeholder || facts.placeholder;
             plan(@parts[1..], count, next)
         }
     };
@@ -306,7 +304,7 @@ machine indexed(
     status
 }
 
-// Build form state only for checkedness or validity queries. Like sibling
+// Build only the requested form state in one shared table. Like sibling
 // ranks this scratch storage belongs to one query, including failures.
 machine prepare(
     store: @|tree|::Store,
@@ -323,13 +321,21 @@ machine prepare(
     requires count > 0
     reaches |virtual_memory|::OsPageMemory
 {
-    let result: Status = match |buffer|::allocate_zeroed::<|forms|::Entry>(needed.choices) {
+    let rows: u64 = match needed.checked || needed.validation || needed.placeholder {
+        true -> count,
+        false -> 0
+    };
+    let result: Status = match |buffer|::allocate_zeroed::<|forms|::Entry>(rows) {
         |buffer|::CreateOutcome::Failed -> Status::Exhausted,
         |buffer|::CreateOutcome::Ok { buffer as owned } -> {
             mutable table: |buffer|::DynamicBuffer<|forms|::Entry> = move owned;
-            let state_result: |checked|::Result = match needed.choices == 0 {
-                true -> |checked|::Result::Ready,
-                false -> |checked|::build(store, live, |buffer|::as_mut_slice::<|forms|::Entry>(@mutable table))
+            let controls: |checked|::Result = match needed.checked || needed.validation {
+                false -> |checked|::Result::Ready,
+                true -> |checked|::build(store, live, |buffer|::as_mut_slice::<|forms|::Entry>(@mutable table))
+            };
+            let state_result: |checked|::Result = match needed.placeholder && (controls in |checked|::Result::Ready) {
+                false -> controls,
+                true -> |placeholder|::build(store, live, |buffer|::as_mut_slice::<|forms|::Entry>(@mutable table))
             };
             let validation: |checked|::Result = match needed.validation && (state_result in |checked|::Result::Ready) {
                 false -> state_result,
@@ -398,17 +404,14 @@ machine search(
                                 true -> nodes.length,
                                 false -> 0
                             };
-                            let choices: u64 = match chains_buffer.checked || chains_buffer.validity {
-                                true -> nodes.length,
-                                false -> 0
-                            };
                             let needed: Plan = plan(
                                 @parts[..count],
                                 nodes.length,
                                 Plan {
                                     children: children,
                                     types: types,
-                                    choices: choices,
+                                    checked: chains_buffer.checked,
+                                    placeholder: chains_buffer.placeholder,
                                     validation: chains_buffer.validity,
                                     relative: 0
                                 }

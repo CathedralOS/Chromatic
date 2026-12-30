@@ -4,7 +4,7 @@ import json
 from ..reference.firefox import firefox
 from ..corpus import INVENTORY, UPSTREAM
 from .foreign import mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links
-from .form_cases import constraint_validation, radio_validation, required_controls
+from .form_cases import constraint_validation, placeholder_controls, radio_validation, required_controls
 from .queries import query
 
 
@@ -27,6 +27,7 @@ def main():
     cases = mixed_elements() + mixed_attributes() + mixed_language() + mixed_links() + mixed_controls() + required_controls()
     cases.extend(constraint_validation())
     cases.extend(radio_validation())
+    cases.extend(placeholder_controls())
     failures = []
     total = 0
     with firefox() as browser:

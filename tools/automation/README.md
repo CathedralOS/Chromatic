@@ -351,6 +351,11 @@ Activation updates focus and live checked state in Omega. Subsequent
 attribute. There is no event listener dispatch, free pointer movement
 or scrolling.
 
+Use [`:placeholder-shown`](../../docs/rendering.md#placeholder-display)
+to query empty text fields with a placeholder. Clearing the field with
+`fill(handle, '')` can make it match again. Attribute reads still return
+the original markup.
+
 On the same line, `insertText(handle, text)` edits an enabled, writable
 text input. Each field keeps its caret across focus changes. The initial
 caret is at the start of a prefilled value. Home, End and endpoint

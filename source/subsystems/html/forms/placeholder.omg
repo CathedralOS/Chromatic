@@ -1,0 +1,146 @@
+use subsystems/html/forms/value.omg;
+use subsystems/html/forms/checked.omg;
+use subsystems/html/forms/state.omg as forms;
+use subsystems/dom/attributes.omg;
+use subsystems/dom/input_state.omg;
+use subsystems/dom/tree.omg;
+use subsystems/dom/traversal.omg;
+use subsystems/infra/ascii.omg;
+
+data State [copy] {
+    case Shown;
+    case Hidden;
+    case Unsupported;
+    case Invalid;
+}
+
+machine display(
+    presence: |value|::Presence
+) -> State
+    reaches none
+{
+    transition presence {
+        |value|::Presence::Empty -> State::Shown,
+        |value|::Presence::Nonempty -> State::Hidden,
+        |value|::Presence::Unsupported -> State::Unsupported,
+        |value|::Presence::Invalid -> State::Invalid
+    }
+}
+
+// Unknown keywords default to Text. Numeric sanitization of nonempty
+// attributes needs a finite floating-point parser. Refuse those queries.
+machine input(
+    kind: @[u8],
+    attrs: @[u8],
+    current: |input_state|::Text
+) -> State
+    reaches none
+{
+    let result: State = match {
+        |ascii|::matches_lower(kind, "hidden", 0) || |ascii|::matches_lower(kind, "range", 0) || |ascii|::matches_lower(kind, "color", 0) ||
+        |ascii|::matches_lower(kind, "checkbox", 0) || |ascii|::matches_lower(kind, "radio", 0) || |ascii|::matches_lower(kind, "file", 0) ||
+        |ascii|::matches_lower(kind, "date", 0) || |ascii|::matches_lower(kind, "month", 0) || |ascii|::matches_lower(kind, "week", 0) ||
+        |ascii|::matches_lower(kind, "time", 0) || |ascii|::matches_lower(kind, "datetime-local", 0) || |ascii|::matches_lower(kind, "button", 0) ||
+        |ascii|::matches_lower(kind, "submit", 0) || |ascii|::matches_lower(kind, "image", 0) || |ascii|::matches_lower(kind, "reset", 0) ->
+            State::Hidden,
+        |ascii|::matches_lower(kind, "number", 0) ->
+            match |value|::single(attrs, current, false) {
+                |value|::Presence::Nonempty -> State::Unsupported,
+                |value|::Presence::Empty -> State::Shown,
+                _ -> State::Invalid
+            },
+        _ -> display(|value|::single(attrs, current, |ascii|::matches_lower(kind, "url", 0) || |ascii|::matches_lower(kind, "email", 0)))
+    };
+    result
+}
+
+machine element(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    current: |input_state|::Text
+) -> State
+    requires id < nodes.length
+    reaches none
+{
+    let node: |tree|::Node = nodes[id];
+    let result: State = match {
+        node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> State::Invalid,
+        _ -> {
+            let tag: @[u8] = @bytes[node.start..node.name_end];
+            let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
+            match {
+                tag != "input" && tag != "textarea" -> State::Hidden,
+                !(|attributes|::lookup(attrs, "", 0) in |attributes|::Lookup::Absent) -> State::Invalid,
+                !|forms|::present(attrs, "placeholder") -> State::Hidden,
+                tag == "textarea" -> display(|value|::content(nodes, bytes, id, |traversal|::children(nodes, id), false, nodes.length)),
+                _ ->
+                    match |attributes|::lookup(attrs, "type", 0) {
+                        |attributes|::Lookup::Absent -> display(|value|::single(attrs, current, false)),
+                        |attributes|::Lookup::Value { start, stop } ->
+                            match {
+                                start > stop || stop > attrs.length -> State::Invalid,
+                                _ -> input(@attrs[start..stop], attrs, current)
+                            },
+                        _ -> State::Invalid
+                    }
+            }
+        }
+    };
+    result
+}
+
+// Preflight the active tree so an unsupported value cannot publish a
+// partial result, even for a first match or an indexed relative selector.
+machine walk(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    live: @[|input_state|::Row],
+    entries: @mutable [|forms|::Entry],
+    pos: |traversal|::Position,
+    remaining: u64
+) -> |checked|::Result
+    terminates by remaining
+    reaches none
+{
+    let id: u64 = pos.index;
+    let result: |checked|::Result = match {
+        pos.failed -> |checked|::Result::Invalid,
+        id == 0 -> |checked|::Result::Ready,
+        remaining == 0 || id >= nodes.length || id >= entries.length -> |checked|::Result::Invalid,
+        _ -> {
+            let current: |input_state|::Text = match id < live.length {
+                true -> live[id].text,
+                false -> |input_state|::Text::Markup
+            };
+            let visibility: State = match nodes[id].kind in |tree|::Kind::Element && nodes[id].space in |tree|::Space::Html {
+                true -> element(nodes, bytes, id, current),
+                false -> State::Hidden
+            };
+            match visibility {
+                State::Invalid -> |checked|::Result::Invalid,
+                State::Unsupported -> |checked|::Result::Unsupported,
+                _ -> {
+                    entries[id].placeholder = visibility in State::Shown;
+                    walk(nodes, bytes, live, entries, |traversal|::next(nodes, pos, 0), remaining - 1)
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine build(
+    store: @|tree|::Store,
+    live: @[|input_state|::Row],
+    entries: @mutable [|forms|::Entry]
+) -> |checked|::Result
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let result: |checked|::Result = match {
+        nodes.length == 0 || entries.length != nodes.length || (live.length != 0 && live.length != nodes.length) -> |checked|::Result::Invalid,
+        _ -> walk(nodes, |tree|::bytes(store), live, entries, |traversal|::document(nodes), nodes.length)
+    };
+    result
+}

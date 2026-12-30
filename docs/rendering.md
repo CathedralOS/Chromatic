@@ -495,6 +495,37 @@ skips detached content. See the [HTML fragment algorithm](https://html.spec.what
 The resolver and `:target` accept mixed namespaces. Scrolling and
 history remain open.
 
+### Placeholder display
+
+The [placeholder pass](../source/subsystems/html/forms/placeholder.omg)
+evaluates [`:placeholder-shown`](https://drafts.csswg.org/selectors-4/#placeholder)
+for HTML inputs and textareas in the active tree. An empty `placeholder`
+attribute counts. A title or ARIA hint alone never matches. Read-only
+and disabled controls can match. Checkbox, radio and date controls cannot.
+Unrecognized input types default to text.
+
+The [value checks](../source/subsystems/html/forms/value.omg) are shared
+with constraint validation. For single-line fields they ignore CR and LF,
+and for URL and email types they also ignore outer ASCII whitespace.
+Textarea content retains spaces. After editing, the live empty or nonempty
+state takes precedence over the original input attribute. This works
+inside relative and logical selectors, including after clearing a field.
+The pass does not depend on checking validity or resolving radio groups.
+
+A number input with a placeholder and a populated value attribute
+requires numeric sanitization. Until then the query reports unsupported
+before publishing any matches. The selector does not measure placeholder
+painting or implement a `::placeholder` style.
+
+[Six documents](../tests/css/form_cases.py) cover 72 queries. All agree
+with pinned Chromium. Firefox agrees on 66. For example, with
+`<input type=month placeholder=x>`, Firefox matches `:placeholder-shown`.
+Pinned Chromium excludes it.
+The same difference occurs for `week`. The [Firefox comparison](../tests/css/query_gecko.py)
+checks both ordered results for all six differences. HTML excludes
+`placeholder` from the [Month state](https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month))
+and [Week state](https://html.spec.whatwg.org/multipage/input.html#week-state-(type=week)).
+
 ### Checkedness
 
 The [HTML form pass](../source/subsystems/html/forms/checked.omg)

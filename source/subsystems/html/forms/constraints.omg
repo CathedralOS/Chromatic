@@ -1,7 +1,7 @@
 use subsystems/html/forms/requirements.omg;
 use subsystems/html/forms/disabled.omg;
 use subsystems/dom/attributes.omg;
-use subsystems/dom/input_state.omg;
+use subsystems/html/forms/value.omg;
 use subsystems/dom/tree.omg;
 use subsystems/dom/traversal.omg;
 use subsystems/html/forms/state.omg as forms;
@@ -18,45 +18,17 @@ public data Result [copy] {
     case Invalid;
 }
 
-machine required_text(
-    bytes: @[u8]
+machine required_value(
+    presence: |value|::Presence
 ) -> Result
-    terminates by bytes.length
     reaches none
 {
-    transition {
-        bytes.length == 0 -> Result::Missing,
-        bytes[0] != 10 && bytes[0] != 13 -> Result::Satisfied,
-        _ -> required_text(@bytes[1..])
+    transition presence {
+        |value|::Presence::Empty -> Result::Missing,
+        |value|::Presence::Nonempty -> Result::Satisfied,
+        |value|::Presence::Unsupported -> Result::Unsupported,
+        |value|::Presence::Invalid -> Result::Invalid
     }
-}
-
-// Input value sanitization removes CR and LF from single-line text.
-// Newline removal is unnecessary for controls with no constraints.
-machine text(
-    attrs: @[u8],
-    required: bool8,
-    current: |input_state|::Text
-) -> Result
-    reaches none
-{
-    let result: Result = match {
-        |forms|::present(attrs, "pattern") -> Result::Unsupported,
-        !required -> Result::Satisfied,
-        current in |input_state|::Text::Empty -> Result::Missing,
-        current in |input_state|::Text::Nonempty -> Result::Satisfied,
-        _ ->
-            match |attributes|::lookup(attrs, "value", 0) {
-                |attributes|::Lookup::Absent -> Result::Missing,
-                |attributes|::Lookup::Value { start, stop } ->
-                    match {
-                        start > stop || stop > attrs.length -> Result::Invalid,
-                        _ -> required_text(@attrs[start..stop])
-                    },
-                _ -> Result::Invalid
-            }
-    };
-    result
 }
 
 machine input(
@@ -82,44 +54,9 @@ machine input(
             },
         |ascii|::matches_lower(kind, "email", 0) || |ascii|::matches_lower(kind, "url", 0) || |ascii|::matches_lower(kind, "number", 0) || |ascii|::matches_lower(kind, "date", 0) || |ascii|::matches_lower(kind, "month", 0) || |ascii|::matches_lower(kind, "week", 0) || |ascii|::matches_lower(kind, "time", 0) || |ascii|::matches_lower(kind, "datetime-local", 0) || |ascii|::matches_lower(kind, "range", 0) || |ascii|::matches_lower(kind, "color", 0) ->
             Result::Unsupported,
-        _ -> text(attrs, required, row.text)
-    };
-    result
-}
-
-// Option text collapses ASCII whitespace. A textarea containing only
-// whitespace has a value. Neither operation consults the layout tree.
-machine content(
-    nodes: @[|tree|::Node],
-    bytes: @[u8],
-    parent: u64,
-    pos: |traversal|::Position,
-    trim: bool8,
-    remaining: u64
-) -> Result
-    terminates by remaining
-    reaches none
-{
-    let id: u64 = pos.index;
-    let result: Result = match {
-        pos.failed || id >= nodes.length -> Result::Invalid,
-        id == 0 -> Result::Missing,
-        remaining == 0 -> Result::Invalid,
-        _ -> {
-            let node: |tree|::Node = nodes[id];
-            let part: Result = match {
-                node.kind in |tree|::Kind::Element -> Result::Unsupported,
-                !(node.kind in |tree|::Kind::Text) -> Result::Missing,
-                node.start > node.stop || node.stop > bytes.length -> Result::Invalid,
-                node.start == node.stop -> Result::Missing,
-                trim && |ascii|::all_space(@bytes[node.start..node.stop], 0) -> Result::Missing,
-                _ -> Result::Satisfied
-            };
-            match part in Result::Missing {
-                false -> part,
-                true -> content(nodes, bytes, parent, |traversal|::next(nodes, pos, parent), trim, remaining - 1)
-            }
-        }
+        |forms|::present(attrs, "pattern") -> Result::Unsupported,
+        !required -> Result::Satisfied,
+        _ -> required_value(|value|::single(attrs, row.text, false))
     };
     result
 }
@@ -152,7 +89,7 @@ machine selection(
                                 true -> Result::Missing,
                                 false -> Result::Satisfied
                             },
-                        |attributes|::Lookup::Absent -> content(nodes, bytes, option, |traversal|::children(nodes, option), true, nodes.length),
+                        |attributes|::Lookup::Absent -> required_value(|value|::content(nodes, bytes, option, |traversal|::children(nodes, option), true, nodes.length)),
                         _ -> Result::Invalid
                     }
             }
@@ -208,7 +145,7 @@ public machine candidate(
                 _ -> Result::Satisfied
             }
         },
-        tag == "textarea" && required -> content(nodes, bytes, id, |traversal|::children(nodes, id), false, nodes.length),
+        tag == "textarea" && required -> required_value(|value|::content(nodes, bytes, id, |traversal|::children(nodes, id), false, nodes.length)),
         tag == "textarea" -> Result::Satisfied,
         tag != "input" && tag != "button" -> Result::Barred,
         _ ->

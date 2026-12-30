@@ -382,3 +382,31 @@ test('complex logical arguments keep query scope and inspect earlier siblings', 
     });
   }
 });
+
+test('placeholder queries follow live edits and preserve the markup value', async () => {
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open('<!doctype html><input placeholder="Task" value="old" required>');
+      const input = await page.query('input');
+      const body = await page.query('body');
+      const field = find(await page.snapshot(), 'textbox', 'Task');
+      async function check(shown) {
+        assert.equal(await page.matches(input.handle, ':scope:placeholder-shown'), shown);
+        assert.deepEqual(await page.query('body:has(> :placeholder-shown)'), shown ? body : null);
+        assert.deepEqual(await page.query(':is(body > :placeholder-shown)'), shown ? input : null);
+        assert.deepEqual((await page.queryAll('input:placeholder-shown:invalid')).nodes, shown ? [input] : []);
+        assert.equal(await page.getAttribute(input.handle, 'value'), 'old');
+      }
+      await check(false);
+      await page.fill(field.handle, '');
+      await check(true);
+      await page.insertText(field.handle, ' ');
+      await check(false);
+      await page.press(field.handle, 'Backspace');
+      await check(true);
+      await page.fill(field.handle, '雪');
+      await check(false);
+      await page.close();
+    });
+  }
+});
