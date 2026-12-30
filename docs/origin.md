@@ -119,7 +119,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/2b1fcff8f46a8f827f11d47c802b8a6c2cf58258/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/5028bf5a6f2f5e3abf537738cd7c84844fb5511f/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -399,9 +399,11 @@ drops unread events and completes a pending read.
 
 ## Anonymous CORS reads
 
-The [CORS worker](../targets/origin/cors.omg) allows a trusted application
-to read one exact resource on a second HTTPS origin. Configure it only
-on the direct numeric TCP profile with ordinary, unstyled navigation.
+The [TCP worker](../targets/origin/cors.omg) and [HTTP/3 worker](../targets/origin_quic/cors.omg)
+allow a trusted application to read one exact resource on a second
+HTTPS origin. Configure it on a direct numeric profile with ordinary,
+unstyled navigation. The workers share the [startup grant and response
+framing](../targets/navigation/cors.omg).
 The [launcher](../tools/automation/cors.mjs) snapshots the fixed `cors`
 grant at startup. Never derive this grant from page content.
 
@@ -412,13 +414,21 @@ grant at startup. Never derive this grant from page content.
 | `allowOptions` | Explicit boolean permission for an OPTIONS preflight when required |
 | `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
 
+To use HTTP/3, add the same `http3Source` used for page navigation.
+Both peers must match its address family. The destination uses that
+interface with a fresh authenticated connection per method. Preflight
+and GET share a five-second budget. The profile requests identity
+coding and refuses other encodings. It never switches to TCP, DNS, a
+proxy or an alternate service. A cancelled UDP worker may leave the
+peer waiting until its own timeout.
+
 After a successful source visit, call `await browser.fetchCors(url)`.
 The URL must equal the startup string. The native command carries no
 new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/2b1fcff8f46a8f827f11d47c802b8a6c2cf58258/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/5028bf5a6f2f5e3abf537738cd7c84844fb5511f/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -432,7 +442,8 @@ such as 403 can be read. Transport, sharing and preflight failures return
 a generic rejection with no response bytes. The adapter records no
 cross-origin response in page history or the navigation event journal.
 See the [automation example](../tools/automation/README.md#read-a-cross-origin-resource)
-and [two-peer isolation tests](../tests/origin_cors.py).
+and [two-peer isolation tests](../tests/origin_cors.py). The [QUIC suite](../tests/quic.py)
+repeats these cases through two independent nginx UDP listeners.
 
 ## Single-use binary transfers
 

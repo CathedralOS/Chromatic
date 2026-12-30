@@ -20,7 +20,7 @@ export function authorizeCors(source, grant, numeric) {
     length.writeUInt32BE(bytes.length);
     return [length, bytes];
   }));
-  return {url, setup};
+  return {url, peer, setup};
 }
 
 export async function readCors(read) {
