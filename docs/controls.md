@@ -6,16 +6,26 @@ Run these commands from the [project root](../README.md).
 
 The [control projection](../source/subsystems/accessibility/semantics.omg)
 walks a parsed tree in document order. It retains DOM IDs and spans into
-the document for flat `aria-label` names and literal values. The session
+the document for accessible names and literal values. The session
 owns the [input state table](../source/subsystems/dom/input_state.omg).
 A successful projection initializes its rows. Checkbox activation updates
 checkedness in place. The editor owns the text and publishes whether the
 last successful edit left an empty or nonempty value. A rejected edit
 leaves that state intact. Layout and snapshots read the same rows. The initial subset is limited to text and checkbox
 inputs with simple wrappers.
-Unsupported markup, other name sources and labels requiring ASCII
-whitespace normalization reject the projection. Passing this check says
-nothing about visibility, focus or actionability.
+The projection resolves names after reading the entire input tag, so
+attribute order cannot change the role or its name. Within this subset
+the first nonblank `aria-label` or `title` wins. Textboxes then try
+`placeholder` followed by `aria-placeholder`, skipping empty strings.
+Checkboxes ignore both. The HTML `name` attribute never supplies this
+name. Editing the live value leaves the name and handle intact.
+
+The [pinned AX comparison](../tests/automation/agent/controls.mjs)
+checks 28 records across 11 documents. A separate [action test](../tests/automation/agent/names.mjs)
+checks names after filling a field and activating a checkbox.
+Unsupported markup, associated labels and selected names requiring
+ASCII whitespace normalization reject the projection. Passing this
+check says nothing about visibility, focus or actionability.
 
 ```sh
 omega build --build-dir build/tests/accessibility --profile semantics tests/omega/build.omg </dev/null

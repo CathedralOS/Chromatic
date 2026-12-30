@@ -176,6 +176,12 @@ test('native control records match the textbox and checkbox subset of pinned AX'
     '<!doctype html><meta charset="utf-8"><title>Title</title><main><div><input></div></main>',
     '<meta charset=" uTF8 "><input aria-label="雪" value="茶">',
     '<input aria-label=first aria-label=second value=one value=two>',
+    '<input aria-label=A placeholder=P title=T><input title=T aria-label=A type=checkbox>' +
+      '<input title=T placeholder=P aria-label=" "><input aria-label="" title="" placeholder=P>' +
+      '<input aria-placeholder=H placeholder=P value=filled><input aria-placeholder=H placeholder="">' +
+      '<input aria-placeholder=H type=checkbox><input placeholder=P type=checkbox title=T>' +
+      '<input type=checkbox placeholder=P><input title="A &amp; B" title=other>' +
+      '<input title=T placeholder="two  words"><input placeholder=雪>',
     '<input aria-label="Duplicated"><input aria-label="Duplicated">',
     '<input aria-label="Shown"><template><input aria-label="Hidden"></template>' +
       '<input type=checkbox aria-label="After">',
@@ -196,7 +202,9 @@ test('native control records match the textbox and checkbox subset of pinned AX'
     });
   }
   const expected = await project('chromium');
-  assert.equal(expected.flat().length, 16);
+  assert.equal(expected.flat().length, 28);
+  assert.deepEqual(expected.find(records => records.length === 12).map(record => record.name),
+    ['A', 'A', 'T', 'P', 'P', 'H', '', 'T', '', 'A & B', 'T', '雪']);
   assert.deepEqual(await project('native'), expected);
 });
 

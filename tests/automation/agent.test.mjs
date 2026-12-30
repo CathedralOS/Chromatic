@@ -7,6 +7,8 @@ import './agent/elements.mjs';
 import './agent/collections.mjs';
 
 import {test} from 'node:test';
+import {checkControlNames} from './agent/names.mjs';
 import {checkFill} from './agent/fill.mjs';
 
 test('fill replaces and clears Chromium fields', () => checkFill({backend: 'chromium'}));
+test('chromium fallback names survive fill and activation', () => checkControlNames('chromium'));
