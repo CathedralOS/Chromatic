@@ -104,6 +104,21 @@ of grapheme segmentation. An untouched input returns `{start: 0, end: 0}`
 without allocating a field slot. A whole selection starts at zero.
 A collapsed selection starts and ends at the caret.
 
+## Replacing a byte range
+
+The [editor](../source/subsystems/input/edit.omg) accepts a half-open
+byte range in `replace_range_with`. Insertion passes the caret twice.
+Whole-value replacement passes zero and the active length. Partial
+replacement checks each interior endpoint against both UTF-8 alignment
+and the caller's boundary provider.
+
+The editor checks capacity after accounting for removed bytes.
+A longer replacement moves the suffix from right to left. A shorter
+one moves it left and clears the vacated bytes. The caret ends
+immediately after the inserted text. A failed request leaves the entire
+buffer, length and caret unchanged. The editor stores no selection
+direction or focus state.
+
 ## Replacing the live value
 
 The [fill action](../tools/automation/README.md#replace-a-text-field)
