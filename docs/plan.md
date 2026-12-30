@@ -805,7 +805,7 @@ character classes.
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has executed zero. In the
 [native syntax comparison](verification.md#native-script-recognition),
-1,532 negative cases and 211 acceptance controls match. Another 7,247
+1,616 negative cases and 213 acceptance controls match. Another 7,161
 Scripts are unsupported and 205 Module cases remain unrun. The
 [Chromium parse comparison](verification.md#test262-script-parsing)
 tracks 18 discrepancies and leaves Module inputs unrun. Track parse and early errors

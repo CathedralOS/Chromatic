@@ -332,7 +332,7 @@ prologue. It has no access to a page, realm or external services.
   may introduce a declaration, so defer it even across a line break.
 - [Parentheses](https://tc39.es/ecma262/#sec-grouping-operator)
   preserve a single reference. For instance, `(obj[k]) = y` is valid.
-  A comma, assignment or binary operator at the same level produces
+  A comma, assignment, unary prefix or binary operator at that level produces
   a value, so `(x, y) = z` is invalid. Empty parentheses and a final
   comma before a closing parenthesis in a group may signal arrow
   parameters. Defer those cases.
@@ -347,7 +347,12 @@ prologue. It has no access to a page, realm or external services.
   expression, so its assignment is legal. Mixing `??` with `||` or `&&`
   in one chain is a syntax error. A call, computed key or parenthesized
   expression can contain an independent chain.
-- The parser stores up to 128 simultaneous binary chains, keyed by the
+- Recognize `+`, `-`, `!`, `~`, `typeof` and `void` before operands. The
+  [exponentiation grammar](https://tc39.es/ecma262/#sec-exp-operator)
+  rejects `-x ** y` but accepts `(-x) ** y` and `x ** -y`. A prefix
+  applies through calls and property accesses. The resulting unary
+  expression cannot be assigned to. Defer `delete` and update expressions.
+- The parser stores up to 128 simultaneous operator chains, keyed by the
   enclosing call and delimiter depths. The next nested chain reports
   `Unsupported`. More operators at the same level reuse the entry.
   Recognition checks operand placement and early errors. Constructing
