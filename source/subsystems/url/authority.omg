@@ -1,0 +1,278 @@
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+// WHATWG URL basic parser, absolute HTTP(S) without a base. A validation
+// error such as missing slashes need not be fatal. Unsupported inputs
+// must never be treated as successfully parsed or as syntax failures.
+public data Status [copy] {
+    case Unsupported;
+    case Invalid;
+    case Capacity;
+    case Ready;
+}
+
+// Half-open spans in the caller's scratch storage, meaningful on Ready.
+// Port is [port..path], omitting any leading zeros and default port.
+// The path, query and fragment still need component-specific parsing.
+public data Authority [copy] {
+    status: Status;
+    secure: bool8;
+    host: u64;
+    host_end: u64;
+    port: u64;
+    path: u64;
+    end: u64;
+}
+
+machine trim(
+    input: @[u8],
+    end: u64
+) -> u64
+    requires end <= input.length
+    ensures result <= input.length
+    terminates by end
+    reaches none
+{
+    transition {
+        end == 0 || input[end - 1] > 32 -> end,
+        _ -> trim(input, end - 1)
+    }
+}
+
+machine clean(
+    input: @[u8],
+    work: @mutable [u8],
+    i: u64,
+    count: u64
+) -> u64
+    requires count <= i, i <= input.length, input.length <= work.length
+    ensures result <= work.length
+    terminates by input.length - i
+    reaches none
+{
+    let size: u64 = match {
+        i == input.length -> count,
+        count == 0 && input[i] <= 32 -> clean(input, work, i + 1, count),
+        input[i] == 9 || input[i] == 10 || input[i] == 13 -> clean(input, work, i + 1, count),
+        _ -> {
+            work[count] = input[i];
+            clean(input, work, i + 1, count + 1)
+        }
+    };
+    size
+}
+
+machine lower(
+    value: u8
+) -> u8
+    reaches none
+{
+    transition value >= 65 && value <= 90 {
+        true -> value + 32,
+        false -> value
+    }
+}
+
+machine scheme(
+    input: @[u8]
+) -> u64
+    reaches none
+{
+    let prefix: u64 = match {
+        input.length < 5 -> 0,
+        lower(input[0]) != 104 || lower(input[1]) != 116 || lower(input[2]) != 116 || lower(input[3]) != 112 -> 0,
+        input[4] == 58 -> 5,
+        lower(input[4]) == 115 && input.length >= 6 && input[5] == 58 -> 6,
+        _ -> 0
+    };
+    prefix
+}
+
+machine slashes(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length -> i,
+        input[i] == 47 || input[i] == 92 -> slashes(input, i + 1),
+        _ -> i
+    }
+}
+
+machine boundary(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length -> i,
+        input[i] == 47 || input[i] == 92 || input[i] == 63 || input[i] == 35 -> i,
+        _ -> boundary(input, i + 1)
+    }
+}
+
+// Credentials and bracketed hosts require separate branches before
+// splitting on a port colon. Reject neither as a malformed domain here.
+machine simple(
+    input: @[u8],
+    i: u64
+) -> bool8
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length -> true,
+        input[i] == 64 || input[i] == 91 || input[i] == 93 -> false,
+        _ -> simple(input, i + 1)
+    }
+}
+
+machine port_start(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length || input[i] == 58 -> i,
+        _ -> port_start(input, i + 1)
+    }
+}
+
+// Conservative ASCII domain subset. Defer IDNA, percent-decoded hosts
+// and a final label beginning with a digit (potential IPv4 syntax).
+machine domain(
+    input: @mutable [u8],
+    i: u64,
+    label: u64
+) -> Status
+    requires label <= i, i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let status: Status = match {
+        input.length == 0 -> Status::Invalid,
+        i == input.length -> Status::Ready,
+        _ -> {
+            let byte: u8 = lower(input[i]);
+            input[i] = byte;
+            match {
+                byte <= 32 || byte == 60 || byte == 62 || byte == 94 || byte == 124 || byte == 127 -> Status::Invalid,
+                byte == 37 || byte >= 128 -> Status::Unsupported,
+                i == label && input.length - i >= 4 && byte == 120 && lower(input[i + 1]) == 110 && input[i + 2] == 45 && input[i + 3] == 45 ->
+                    Status::Unsupported,
+                i + 1 == input.length && input[label] >= 48 && input[label] <= 57 -> Status::Unsupported,
+                byte == 46 && input.length - i > 1 -> domain(input, i + 1, i + 1),
+                _ -> domain(input, i + 1, label)
+            }
+        }
+    };
+    status
+}
+
+machine number(
+    input: @[u8],
+    i: u64,
+    value: u64
+) -> u64
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        value > 65535 -> 65536,
+        i == input.length -> value,
+        input[i] < 48 || input[i] > 57 -> 65536,
+        _ -> number(input, i + 1, value * 10 + ((input[i] - 48) as u64))
+    }
+}
+
+machine zeros(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        input.length - i <= 1 || input[i] != 48 -> i,
+        _ -> zeros(input, i + 1)
+    }
+}
+
+machine authority(
+    input: @mutable [u8],
+    record: @mutable Authority
+) -> Status
+    reaches none
+{
+    let start: u64 = scheme(input);
+    let status: Status = match {
+        start == 0 || start > input.length -> Status::Unsupported,
+        _ -> {
+            let host: u64 = slashes(input, start);
+            let path: u64 = boundary(input, host);
+            let colon: u64 = port_start(@input[..path], host);
+            record.secure = start == 6;
+            record.host = host;
+            record.host_end = colon;
+            record.path = path;
+            record.port = path;
+            match {
+                !simple(@input[host..path], 0) -> Status::Unsupported,
+                _ -> {
+                    let valid: Status = domain(@mutable input[host..colon], 0, 0);
+                    match {
+                        !(valid in Status::Ready) || colon >= path || path - colon == 1 -> valid,
+                        _ -> {
+                            let port: u64 = number(@input[..path], colon + 1, 0);
+                            match {
+                                port > 65535 -> Status::Invalid,
+                                (start == 6 && port == 443) || (start == 5 && port == 80) -> Status::Ready,
+                                _ -> {
+                                    record.port = zeros(@input[..path], colon + 1);
+                                    Status::Ready
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+public machine parse(
+    input: @[u8],
+    work: @mutable [u8]
+) -> Authority
+    reaches none
+{
+    mutable record: Authority;
+    let status: Status = match {
+        input.length > work.length -> Status::Capacity,
+        !|bytes|::valid_utf8(input) -> Status::Unsupported,
+        _ -> {
+            let size: u64 = clean(@input[..trim(input, input.length)], work, 0, 0);
+            record.end = size;
+            authority(@mutable work[..size], @mutable record)
+        }
+    };
+    record.status = status;
+    record
+}

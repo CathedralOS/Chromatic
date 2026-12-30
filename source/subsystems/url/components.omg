@@ -1,0 +1,231 @@
+// https://url.spec.whatwg.org/#path-state and #percent-encoded-bytes
+public data Parts [copy] {
+    ok: bool8;
+    path_end: u64;
+    query_end: u64;
+    end: u64;
+}
+
+data Component [copy] {
+    case Path;
+    case SpecialQuery;
+    case Fragment;
+}
+
+machine escape(
+    byte: u8,
+    part: Component
+) -> bool8
+    reaches none
+{
+    transition {
+        byte <= 32 || byte > 126 || byte == 34 || byte == 60 || byte == 62 -> true,
+        part in Component::Fragment -> byte == 96,
+        part in Component::SpecialQuery -> byte == 35 || byte == 39,
+        _ -> byte == 35 || byte == 63 || byte == 94 || byte == 96 || byte == 123 || byte == 125
+    }
+}
+
+machine hex(
+    digit: u8
+) -> u8
+    reaches none
+{
+    transition {
+        digit < 10 -> digit + 48,
+        digit < 16 -> digit + 55,
+        _ -> 0
+    }
+}
+
+// Reverse paths while encoding, including each leading slash. The query
+// and fragment are encoded forwards, including their original delimiters.
+// Zero is reserved for capacity failure. No valid path has length zero.
+machine encode(
+    input: @[u8],
+    i: u64,
+    part: Component,
+    output: @mutable [u8],
+    used: u64
+) -> u64
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let path: bool8 = part in Component::Path;
+    let result: u64 = match {
+        i == input.length && !path -> used,
+        used >= output.length -> 0,
+        i == input.length -> {
+            output[used] = 47;
+            used + 1
+        },
+        _ -> {
+            let byte: u8 = match path {
+                true -> input[input.length - i - 1],
+                false -> input[i]
+            };
+            match {
+                !escape(byte, part) -> {
+                    output[used] = byte;
+                    encode(input, i + 1, part, output, used + 1)
+                },
+                output.length - used < 3 -> 0,
+                _ -> {
+                    let low: u8 = hex(byte & 15u8);
+                    output[used] = match path {
+                        true -> low,
+                        false -> 37
+                    };
+                    output[used + 1] = hex(byte >> 4u8);
+                    output[used + 2] = match path {
+                        true -> 37,
+                        false -> low
+                    };
+                    encode(input, i + 1, part, output, used + 3)
+                }
+            }
+        }
+    };
+    result
+}
+
+machine segment_start(
+    input: @[u8],
+    stop: u64
+) -> u64
+    requires stop <= input.length
+    ensures result <= stop
+    terminates by stop
+    reaches none
+{
+    transition {
+        stop == 0 || input[stop - 1] == 47 || input[stop - 1] == 92 -> stop,
+        _ -> segment_start(input, stop - 1)
+    }
+}
+
+machine dots(
+    segment: @[u8]
+) -> u64
+    reaches none
+{
+    transition {
+        segment == "." || segment == "%2e" || segment == "%2E" -> 1,
+        segment == ".." || segment == ".%2e" || segment == ".%2E" || segment == "%2e." || segment == "%2E." -> 2,
+        segment == "%2e%2e" || segment == "%2e%2E" || segment == "%2E%2e" || segment == "%2E%2E" -> 2,
+        _ -> 0
+    }
+}
+
+// Consume the path right to left. Each pending double-dot discards the
+// next ordinary segment, including an empty segment. This needs only
+// final output capacity, even for very long discarded segments.
+machine path(
+    input: @[u8],
+    stop: u64,
+    pending: u64,
+    output: @mutable [u8],
+    used: u64
+) -> u64
+    requires stop <= input.length, pending <= input.length - stop
+    terminates by stop
+    reaches none
+{
+    let start: u64 = segment_start(input, stop);
+    let result: u64 = match {
+        stop == 0 -> used,
+        start == 0 -> 0,
+        _ -> {
+            let segment: @[u8] = @input[start..stop];
+            let count: u64 = dots(segment);
+            let next: u64 = match {
+                count > 0 && stop == input.length -> encode("", 0, Component::Path, output, used),
+                count != 0 || pending != 0 -> used,
+                _ -> encode(segment, 0, Component::Path, output, used)
+            };
+            match {
+                next == 0 -> 0,
+                count == 2 -> path(input, start - 1, pending + 1, output, next),
+                count == 0 && pending > 0 -> path(input, start - 1, pending - 1, output, next),
+                _ -> path(input, start - 1, pending, output, next)
+            }
+        }
+    };
+    result
+}
+
+machine reverse(
+    output: @mutable [u8],
+    left: u64,
+    right: u64
+)
+    requires right <= output.length
+    terminates by right
+    reaches none
+{
+    match left < right {
+        true -> {
+            let byte: u8 = output[left];
+            output[left] = output[right - 1];
+            output[right - 1] = byte;
+        },
+        false -> {}
+    };
+    transition left < right {
+        true -> reverse(output, left + 1, right - 1),
+        false -> {}
+    }
+}
+
+machine boundary(
+    input: @[u8],
+    i: u64,
+    query: bool8
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length || input[i] == 35 || (!query && input[i] == 63) -> i,
+        _ -> boundary(input, i + 1, query)
+    }
+}
+
+// Supply the preprocessed, validated UTF-8 suffix after a special network
+// authority. Each component includes its delimiter if present. Discard the
+// output on failure. File URL drive letters require separate handling.
+public machine serialize(
+    input: @[u8],
+    output: @mutable [u8]
+) -> Parts
+    reaches none
+{
+    mutable failed: Parts;
+    let split: u64 = boundary(input, 0, false);
+    let fragment: u64 = boundary(input, split, true);
+    let length: u64 = match split == 0 {
+        true -> encode("", 0, Component::Path, output, 0),
+        false -> path(@input[..split], split, 0, output, 0)
+    };
+    let result: Parts = match {
+        length == 0 || length > output.length -> failed,
+        _ -> {
+            reverse(output, 0, length);
+            let query: u64 = encode(@input[split..fragment], 0, Component::SpecialQuery, output, length);
+            match query < length || query > output.length {
+                true -> failed,
+                false -> {
+                    let end: u64 = encode(@input[fragment..], 0, Component::Fragment, output, query);
+                    match end < query || end > output.length {
+                        true -> failed,
+                        false -> Parts { ok: true, path_end: length, query_end: query, end: end }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
