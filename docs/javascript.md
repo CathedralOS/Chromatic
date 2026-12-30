@@ -601,12 +601,33 @@ returns true, while `'2' > 10` returns false. Strict equality preserves
 types.
 
 When one operand of `+` is a string, the evaluator can convert the other
-operand to `"true"`, `"false"`, `"null"` or `"undefined"`. It checks the
+operand to decimal text, `"true"`, `"false"`, `"null"` or `"undefined"`. It checks the
 combined length before writing. A suffix goes directly at the cursor.
 For a prefix, the evaluator moves the live string backward from its end
 to open a gap at the frame base. Nested results keep adjacent spans
-and preserve individual surrogates. String addition with a Number
-still reports `Unsupported`.
+and preserve individual surrogates.
+
+The [Number formatter](../source/subsystems/javascript/runtime/number_text.omg)
+writes both signs of zero as `0`. The string writer handles `NaN`,
+`Infinity` and `-Infinity` directly. For each finite nonzero magnitude,
+find the shortest decimal that rounds to that binary64 value. Use
+fixed notation for decimal powers −6 through 20. For example, `1e-6`
+becomes `0.000001`, while `1e21` becomes `1e+21`. A 25-byte scratch
+buffer fits a minus sign, `0.`, five leading zeros and 17 digits.
+
+To find the digits, [expand](../source/subsystems/infra/decimal/dyadic.omg)
+the value and both adjacent rounding midpoints using integer arithmetic.
+A negative power of two becomes a power of five and a shift of the
+decimal point. Keep the leading 18 digits and whether any remaining
+digit is nonzero. This resolves a tie even at the 17th significant digit.
+
+The [selection step](../source/subsystems/infra/decimal/shortest.omg)
+tests one to 17 digits in order. A midpoint belongs to the interval
+when the binary significand is even. The lower spacing at a normal
+power of two is half the upper spacing, except at the smallest normal.
+If two candidates fit, take the one closer to the exact value. An
+exact tie selects the even decimal coefficient. A carry can change
+the decimal power before formatting.
 
 [StringToNumber](../source/subsystems/javascript/runtime/string_number.omg)
 trims ECMAScript whitespace and line terminators at both ends. An empty
@@ -664,6 +685,9 @@ omega run --profile evaluation tests/omega/javascript/build.omg </dev/null
 omega build --build-dir build/tests/coercion --profile coercion tests/omega/javascript/build.omg </dev/null
 build/tests/coercion/coercion_tests </dev/null
 omega run --profile coercion tests/omega/javascript/build.omg </dev/null
+omega build --build-dir build/tests/format --profile format tests/omega/javascript/build.omg </dev/null
+build/tests/format/format_tests </dev/null
+omega run --profile format tests/omega/javascript/build.omg </dev/null
 ```
 
 ## Verification

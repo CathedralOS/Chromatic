@@ -1,0 +1,137 @@
+// Exact decimal expansion of a positive integer times a power of two.
+// A binary64 round-trip needs at most 17 significant decimal digits.
+// Retain one more digit for rounding and a sticky bit for exact ties.
+public data Head [copy] {
+    digits: u64;
+    power: i32;
+    sticky: bool8;
+}
+
+const BASE: u64 = 1000000000;
+
+// Little-endian groups in base 10^9. A factor below the base adds
+// at most one group. A zero count signals impossible scratch overflow.
+machine multiply(
+    words: @mutable [u32],
+    count: u64,
+    i: u64,
+    factor: u64,
+    carry: u32
+) -> u64
+    requires i <= count, count <= words.length, factor <= 536870912
+    terminates by count - i
+    reaches none
+{
+    let result: u64 = match {
+        i < count -> {
+            let next: u64 = (words[i] as u64) * factor + (carry as u64);
+            words[i] = (next % BASE) as u32;
+            multiply(words, count, i + 1, factor, (next / BASE) as u32)
+        },
+        carry == 0 -> count,
+        count == words.length -> 0,
+        _ -> {
+            words[count] = carry;
+            count + 1
+        }
+    };
+    result
+}
+
+// Use chunks of 2^29 or 5^12 followed by individual factors.
+machine scale(
+    words: @mutable [u32],
+    count: u64,
+    negative: bool8,
+    remaining: u64
+) -> u64
+    terminates by remaining
+    reaches none
+{
+    let result: u64 = match {
+        count == 0 || count > words.length -> 0,
+        remaining == 0 -> count,
+        negative && remaining >= 12 -> {
+            let n: u64 = multiply(words, count, 0, 244140625, 0);
+            scale(words, n, negative, remaining - 12)
+        },
+        !negative && remaining >= 29 -> {
+            let n: u64 = multiply(words, count, 0, 536870912, 0);
+            scale(words, n, negative, remaining - 29)
+        },
+        _ -> {
+            let factor: u64 = match negative { true -> 5, false -> 2 };
+            let n: u64 = multiply(words, count, 0, factor, 0);
+            scale(words, n, negative, remaining - 1)
+        }
+    };
+    result
+}
+
+machine nonzero(
+    words: @[u32]
+) -> bool8
+    terminates by words.length
+    reaches none
+{
+    transition {
+        words.length == 0 -> false,
+        words[0] != 0 -> true,
+        _ -> nonzero(@words[1..])
+    }
+}
+
+// The highest two groups provide 10 to 18 digits after zero padding
+// a missing second group. Bring in at most eight from the third.
+machine normalize(
+    high: u64,
+    next: u64,
+    divisor: u64,
+    power: i32,
+    tail: bool8
+) -> Head
+    requires divisor > 0, high <= 4300000000000000000, next <= 0xffffffff
+    terminates by divisor
+    reaches none
+{
+    transition {
+        power < -1075 -> Head { digits: 0, power: 0, sticky: false },
+        high < 100000000000000000 && divisor >= 10 -> normalize(high * 10, next, divisor / 10, power - 1, tail),
+        _ -> Head {
+            digits: high + next / divisor,
+            power: power,
+            sticky: tail || next % divisor != 0
+        }
+    }
+}
+
+// For a negative exponent -k, multiply by 5^k and move the decimal
+// point k places left. (2^55 + 2) * 5^1076 fits in 86 groups.
+public machine expand(
+    seed: u64,
+    biased: u64
+) -> Head
+    requires seed > 0, seed <= 0x80000000000002
+    requires biased > 0, biased < 2047
+    reaches none
+{
+    mutable words: [u32; 86];
+    words[0] = (seed % BASE) as u32;
+    words[1] = (seed / BASE) as u32;
+    let count: u64 = match seed < BASE { true -> 1, false -> 2 };
+    let places: u64 = match biased < 1077 { true -> 1077 - biased, false -> 0 };
+    let steps: u64 = match biased < 1077 { true -> places, false -> biased - 1077 };
+    let n: u64 = scale(@mutable words[..], count, places > 0, steps);
+    let result: Head = match {
+        n == 0 || n > words.length || places > 1076 -> Head { digits: 0, power: 0, sticky: false },
+        _ -> {
+            let second: u64 = match n >= 2 { true -> words[n - 2] as u64, false -> 0 };
+            let third: u64 = match n >= 3 { true -> words[n - 3] as u64, false -> 0 };
+            let tail: bool8 = n > 3 && nonzero(@words[..n - 3]);
+            let high: u64 = (words[n - 1] as u64) * BASE + second;
+            let power: i32 = ((n * 9 - 1) as i32) - (places as i32);
+            normalize(high, third, BASE, power, tail)
+        }
+    };
+    result
+}

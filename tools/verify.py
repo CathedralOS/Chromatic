@@ -35,6 +35,7 @@ def checks():
     yield "value-reference", "omega build --build-dir build/tests/values --profile value_probe tests/omega/javascript/build.omg </dev/null"
     yield "value-reference", "python3 -m tests.javascript.rounding"
     yield "value-reference", "python3 -m tests.javascript.remainders"
+    yield "value-reference", "python3 -m tests.javascript.formatting"
     yield "value-reference", "python3 -m tests.javascript.values"
     yield "pattern-reference", "python3 -m tests.javascript.patterns"
     yield "parse-reductions", "python3 -m tests.javascript.reductions"
@@ -85,7 +86,7 @@ def checks():
         yield "native", f"omega build --build-dir build/tests/{directory} --profile {profile} tests/omega/build.omg </dev/null"
         yield "native", f"{binary} </dev/null"
         yield "native", f"omega run --profile {profile} tests/omega/build.omg </dev/null"
-    for profile in ("lexical", "syntax", "parser", "expressions", "calls", "expression_tree", "primitives", "evaluation", "coercion", "statements", "patterns", "pattern_escapes"):
+    for profile in ("lexical", "syntax", "parser", "expressions", "calls", "expression_tree", "primitives", "evaluation", "coercion", "format", "statements", "patterns", "pattern_escapes"):
         plan = "tests/omega/javascript/build.omg"
         yield "native", f"omega build --build-dir build/tests/{profile} --profile {profile} {plan} </dev/null"
         yield "native", f"build/tests/{profile}/{profile}_tests </dev/null"

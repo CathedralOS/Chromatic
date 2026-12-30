@@ -210,6 +210,26 @@ for (const scalar of ['null', '(void 0)', 'true', 'false']) {
   }
 }
 
+// The result is a string, so compare every digit and the notation.
+// Include both carry directions around powers of ten and the two
+// fixed/scientific thresholds, plus asymmetric rounding intervals.
+for (const number of [
+  '0', '-0', '1', '-1', '0 / 0', '1 / 0', '-1 / 0', '1 / 3', '0.1 + 0.2',
+  '1e-7', '9.999999999999997e-7', '1e-6', '1.0000000000000002e-6',
+  '-1.2345678901234567e-6', '1e-5', '-0.125', '0.1', '0.5', '0.9999999999999999',
+  '1.0000000000000002', '123.456', '1e15', '1e16', '1e17', '1e18', '1e19',
+  '1e20', '999999999999999900000', '1e21', '1.0000000000000001e21',
+  '1e22', '1e23', '1e24', '9007199254740991', '9007199254740992',
+  '9007199254740994', '1000000000000000128', '-0xffffffffffffffff',
+  '0x200000000000000', '0x8000000000000000', '5e-324', '-1e-323',
+  '1.5e-323', '2.225073858507201e-308', '2.2250738585072014e-308',
+  '2.225073858507202e-308', '1e-100', '1e100', '1e308', '-1.7976931348623157e308',
+  '1e309', '-1e-325',
+]) {
+  rows.push(['numberText', "'' + (" + number + ")"]);
+  rows.push(['numberText', "(" + number + ") + 'abcdefghij'"]);
+}
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);
