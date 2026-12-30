@@ -81,6 +81,17 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'main + em'), [10])
         self.assertEqual(query('<div><span>', 'div + span'), [])
 
+    def test_link_state(self):
+        source = ('<link href="#frag"><main><a name="target"></a><a href></a>'
+                  '<area href="#test" nohref><a href="http://["></a>'
+                  '<div href></div><area><a href="#frag"></a></main>')
+        self.assertEqual(query(source, '[href]'), [2, 6, 7, 8, 9, 11])
+        self.assertEqual(query(source, ':link'), [6, 7, 8, 11])
+        self.assertEqual(query(source, ':any-link'), [6, 7, 8, 11])
+        self.assertEqual(query(source, ':visited'), [])
+        self.assertEqual(query(source, 'a:link + area:any-link'), [7])
+        self.assertEqual(query(source, 'main > :LINK, :visited'), [6, 7, 8, 11])
+
     def test_empty(self):
         source = ('<main><p></p><p> </p><p>\t\n</p><p><!--x--><?pi abc?></p>'
                   '<p><i></i></p><template><i></i></template></main>')

@@ -134,8 +134,14 @@ processing instructions and detached template contents do not. The
 allows document whitespace. Track this difference separately from WPT
 rows 106 and 107, which both match their expected ID lists.
 
-The parser records
-which compounds need sibling checks, so ordinary class and attribute
+The [link pseudo-classes](../source/subsystems/css/matching/pseudo.omg)
+never read browsing history. In a document query `:link` and `:any-link`
+match HTML `a` and `area` elements with an `href` attribute. An empty or
+malformed URL still qualifies. A `link` element in the head does not.
+`:visited` always yields no matches. Querying does not grant navigation
+or network access.
+
+The parser records which compounds need sibling checks, so ordinary class and attribute
 matches can skip them. Embedded stylesheets still accept only compound
 selector lists without pseudo-classes.
 
@@ -157,7 +163,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 136 | 0 | 57 | 5 |
+| Native | 193 | 138 | 0 | 55 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh

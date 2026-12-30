@@ -26,6 +26,11 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<link href="#frag"><main><a name="target"></a><a href></a>'
+             '<area href="#test" nohref><a href="http://["></a>'
+             '<div href></div><area><a href="#frag"></a></main>',
+             ['[href]', ':link', ':any-link', ':visited', 'a:link + area:any-link',
+              'main > :LINK, :visited']),
             ('<main><p></p><p> </p><p>\t\n</p><p><!--x--><?pi abc?></p>'
              '<p><i></i></p><template><i></i></template></main>',
              [':empty', 'p:EMPTY', 'p:empty + p > :only-child:empty', 'template:empty',
