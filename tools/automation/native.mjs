@@ -197,6 +197,25 @@ export async function withNative(run, fixtures, profile, origin) {
     assertActive();
     return openSession(documents, assertActive, html, executable, profile, linked);
   }
+  async function navigatePages(urls) {
+    assertActive();
+    const entries = await origin.loadPages(urls);
+    const opened = [];
+    try {
+      for (const {status, result} of entries) {
+        if (!result) {
+          opened.push(Object.freeze({status}));
+          continue;
+        }
+        const page = await openPage(create, assertActive, result.html, origin.load, result.navigation, true);
+        opened.push(Object.freeze({status, page}));
+      }
+      return Object.freeze(opened);
+    } catch (error) {
+      await Promise.allSettled(opened.map(entry => entry.page?.close()));
+      throw error;
+    }
+  }
   try {
     return await run({
       ...(profile && {textProfile: profile.name, fontSha256: profile.digest}),
@@ -205,6 +224,7 @@ export async function withNative(run, fixtures, profile, origin) {
       ...(origin && {
         transportRevision: origin.revision,
         networkEvents: origin.events,
+        ...(origin.loadPages && {navigatePages}),
         ...(origin.eventSource && {eventSource: (url, options) => {
           assertActive();
           return origin.eventSource(url, options);

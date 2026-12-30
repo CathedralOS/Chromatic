@@ -122,18 +122,23 @@ class Quic(unittest.TestCase):
             (public / "reject/oversize").write_bytes(gzip.compress(b"x" * 65537))
             (public / "reject/truncated").write_bytes(gzip.compress(DOC)[:-1])
             (public / "index.html").write_bytes(DOC)
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock,
+                  socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other):
                 sock.bind(("127.0.0.1", 0))
+                other.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
+                retiring = other.getsockname()[1]
             config = (ROOT / "tests/origin_coding.conf").read_text()
             (base / "nginx.conf").write_text(config.replace("PORT", str(port)))
+            retirement = (ROOT / "tests/origin_retire.conf").read_text()
+            (base / "retire-peer.conf").write_text(retirement.replace("RETIRE", str(retiring)))
             peer = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", folder + "/",
                                      "-c", "nginx.conf", "-e", "stderr"])
             try:
                 time.sleep(0.3)
                 self.assertIsNone(peer.poll())
                 result = subprocess.run(
-                    ["node", "tests/origin_coding.mjs", f"https://fixture.test:{port}", self.ca],
+                    ["node", "tests/origin_coding.mjs", f"https://fixture.test:{port}", self.ca, f"https://fixture.test:{retiring}"],
                     cwd=ROOT, input=b"", timeout=45, capture_output=True)
             finally:
                 stop(peer)
@@ -143,13 +148,41 @@ class Quic(unittest.TestCase):
             expected = [("/start", "-"), ("/docs/page.html", "gzip"), ("/first.css?q", "deflate"),
                         ("/last.css", "gzip"), ("/reject/oversize", "gzip"),
                         ("/reject/truncated", "gzip"), ("/index.html", "-")]
+            ordered = [f"/index.html?ordered={page_index}" for page_index in range(8)]
+            expected += [("/begin", "-"), ("/halt", "-"), ("/retire", "-")]
+            expected += [(url, "-") for url in ordered]
+
             def row(path, coding):
-                cookie = "-" if path == "/start" else "session=known"
+                cookie = "-" if path in ("/start", "/begin", "/retire") else "session=known"
                 return f"{path} h3 fixture.test {cookie} [gzip, deflate, br] [{coding}]"
             rows = [line.rsplit(" ", 1) for line in observed]
             self.assertCountEqual([request for request, port in rows], [row(*case) for case in expected])
             pooled = {"/docs/page.html", "/first.css?q", "/last.css"}
-            self.assertEqual(len({port for request, port in rows if request.split()[0] in pooled}), 1)
+            for group in (pooled, ordered, {"/begin", "/halt"}):
+                self.assertEqual(len({port for request, port in rows if request.split()[0] in group}), 1)
+
+    def test_ordered_pipe(self):
+        origin = self.origins["ipv4"]
+        executable = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
+        command = [executable, origin, "127.0.0.1", self.ca, "omit", "127.0.0.1"]
+        log = self.logs["ipv4"]
+        start = log.stat().st_size
+
+        def word(value):
+            return value.to_bytes(4, "big")
+
+        target = (origin + "/index.html").encode()
+        first = word(len(target)) + target
+        for body in (word(0), word(9), word(1) + word(0), word(2) + first,
+                     word(2) + first + word(10) + b"short", word(2) + first + word(4364)):
+            result = subprocess.run(command, input=word(65534) + body, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertEqual(result.stdout, b"CHO1")
+        disabled = subprocess.run([*command, "styles"], input=word(65534) + word(1) + first,
+                                  capture_output=True, timeout=10)
+        self.assertEqual(disabled.returncode, 64)
+        self.assertEqual(disabled.stdout, b"CHO2")
+        self.assertNotIn(b"[:method:", log.read_bytes()[start:])
 
     def test_live_origins(self):
         for family, peer in [("ipv4", "127.0.0.1"), ("ipv6", "::1")]:
@@ -162,10 +195,12 @@ class Quic(unittest.TestCase):
             self.assertEqual(result.stdout, render(INLINE))
             requests = re.findall(rb"http: stream (0x[0-9a-f]+) \[:path: ([^\]]+)\]", log.read_bytes()[start:])
             self.assertEqual([(int(stream, 16), path.decode()) for stream, path in requests],
-                             [(0, "/index.html"), (0, "/docs/page.html"), (4, "/first.css?q"), (8, "/last.css"),
+                             [(0, "/index.html"), (4, "/wrong.css"), (8, "/invalid.html"), (12, "/index.html?last"),
+                              (0, "/index.html"), (0, "/index.html"), (4, "/oversize.html"),
+                              (0, "/index.html"), (0, "/docs/page.html"), (4, "/first.css?q"), (8, "/last.css"),
                               (0, "/away.html"), (0, "/bad.html"), (4, "/first.css?q"),
                               (8, "/last.css"), (0, "/index.html"), (0, "/eight.html")]
-                             + [(4*i, "/first.css") for i in range(1, 8)] + [(32, "/last.css")])
+                             + [(4 * stream_index, "/first.css") for stream_index in range(1, 8)] + [(32, "/last.css")])
 
     def test_document(self):
         for family in self.origins:
@@ -179,7 +214,7 @@ class Quic(unittest.TestCase):
 
     def test_eight(self):
         image = self.navigate("/eight.html", 0, [pin(FIRST)] * 7 + [pin(LAST)],
-                              contacts=[(0, "/eight.html")] + [(4*i, "/first.css") for i in range(7)]
+                              contacts=[(0, "/eight.html")] + [(4 * stream_index, "/first.css") for stream_index in range(7)]
                               + [(28, "/last.css")])
         self.assertEqual(image, render(INLINE))
 

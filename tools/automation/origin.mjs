@@ -11,6 +11,7 @@ import {networkJournal} from './events.mjs';
 import {eventSources} from './event-source.mjs';
 import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
+import {encodePages, readPages} from './batch.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
 const validated = fileURLToPath(new URL('../../build/targets/origin_dnssec/chromatic_origin_dnssec', import.meta.url));
@@ -28,31 +29,31 @@ function attachments(bytes) {
   const count = bytes.readUInt32BE();
   if (count > 8) throw new Error('Too many stylesheets');
   const seen = new Set();
-  let at = 4;
-  for (let i = 0; i < count; i++) {
-    if (at + 8 > bytes.length) throw new Error('Truncated stylesheet');
-    const node = bytes.readUInt32BE(at);
-    const n = bytes.readUInt32BE(at + 4);
-    if (!node || node > 1048576 || seen.has(node) || n > 65536) throw new Error('Invalid stylesheet');
+  let offset = 4;
+  for (let sheetIndex = 0; sheetIndex < count; sheetIndex++) {
+    if (offset + 8 > bytes.length) throw new Error('Truncated stylesheet');
+    const node = bytes.readUInt32BE(offset);
+    const sheetLength = bytes.readUInt32BE(offset + 4);
+    if (!node || node > 1048576 || seen.has(node) || sheetLength > 65536) throw new Error('Invalid stylesheet');
     seen.add(node);
-    at += 8 + n;
+    offset += 8 + sheetLength;
   }
-  if (at !== bytes.length) throw new Error('Invalid stylesheet lengths');
+  if (offset !== bytes.length) throw new Error('Invalid stylesheet lengths');
   return count ? bytes : undefined;
 }
 
 function decode(origin, bytes, id, styled, http3) {
   const version = bytes[0];
   const redirects = bytes[1];
-  const n = bytes.readUInt32BE(2);
-  if ((http3 ? version !== 3 : ![1, 2].includes(version)) || redirects > 5 || !n || n > 4363 || n + 6 > bytes.length ||
-      (styled && bytes.length < n + 14)) throw new Error('Invalid origin response');
-  const requestURL = bytes.toString('latin1', 6, 6 + n);
+  const urlLength = bytes.readUInt32BE(2);
+  if ((http3 ? version !== 3 : ![1, 2].includes(version)) || redirects > 5 || !urlLength || urlLength > 4363 || urlLength + 6 > bytes.length ||
+      (styled && bytes.length < urlLength + 14)) throw new Error('Invalid origin response');
+  const requestURL = bytes.toString('latin1', 6, 6 + urlLength);
   if (!requestURL.startsWith(origin + '/') || /[^!-~]|#/.test(requestURL)) {
     throw new Error('Invalid response URL');
   }
-  const start = n + (styled ? 10 : 6);
-  const size = styled ? bytes.readUInt32BE(n + 6) : bytes.length - start;
+  const start = urlLength + (styled ? 10 : 6);
+  const size = styled ? bytes.readUInt32BE(urlLength + 6) : bytes.length - start;
   if (size > 65536 || start + size > bytes.length) throw new Error('Invalid document length');
   const body = bytes.subarray(start, start + size);
   const linked = styled ? attachments(bytes.subarray(start + size)) : undefined;
@@ -210,11 +211,42 @@ export async function withOrigin(options, run) {
   // All pages share one cookie and HSTS profile. Preserve submission order
   // across page queues and keep a rejected request from poisoning the queue.
   let queue = Promise.resolve();
-  function load(url) {
+  function enqueue(task) {
     if (exclusive) return Promise.reject(new Error('Profile socket is active'));
-    const pending = queue.then(() => observe(url));
+    const pending = queue.then(task);
     queue = pending.catch(() => {});
     return pending;
+  }
+  const load = url => enqueue(() => observe(url));
+
+  function loadPages(urls) {
+    const {count, bytes} = encodePages(urls, text);
+    return enqueue(async () => {
+      if (!active || failed) throw new Error('Origin session ended');
+      const start = performance.now();
+      const ids = Array.from({length: count}, () => ++serial);
+      for (const id of ids) journal.emit({kind: 'start', id});
+      let entries;
+      try {
+        entries = await guarded(() => {
+          child.stdin.write(bytes);
+          return readPages(read, ids, (body, id) => decode(origin, body, id, false, http3));
+        });
+      } finally {
+        const durationMs = performance.now() - start;
+        for (const [pageIndex, id] of ids.entries()) {
+          const result = entries?.[pageIndex].result;
+          if (result) {
+            visited = true;
+            const {version, redirects} = result.navigation;
+            journal.emit({kind: 'response', id, version, redirects, bytes: Buffer.byteLength(result.html), durationMs});
+          } else {
+            journal.emit({kind: signal?.aborted ? 'abort' : 'failure', id, durationMs});
+          }
+        }
+      }
+      return entries;
+    });
   }
 
   async function withProfileSocket(callback) {
@@ -244,6 +276,7 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
+      loadPages: http3 && !resolver && !stylesheets && loadPages,
       withProfileSocket: shared && withProfileSocket,
       withSocket: sockets && sockets.withSocket, eventSource: streams && streams.open,
     });
