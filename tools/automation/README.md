@@ -964,10 +964,25 @@ Use this grant with direct numeric peers over TCP or HTTP/3. Add
 `dnssec` to `withOrigin` to validate both names. A signed read always
 requires a fresh lookup for the API, including on a 304. Clearing the
 validator triggers neither a DNS lookup nor an HTTP request. Leave
-`requestedWith`, redirects and preflight caching off. No condition
+`requestedWith` and preflight caching off. Signed reads also exclude redirects. No condition
 is sent until the server has exposed an eligible validator. When you
 drop your local result, call `clearCorsValidator` to discard the worker's
 validator too. The next read starts unconditionally.
+
+If the API redirects to a versioned location, the direct numeric profile
+can [validate just the last resource](../../docs/origin.md#revalidate-the-final-resource).
+Use the same dashboard loop with this grant. Every URL must have the
+same API origin. Continue passing `apiURL` to both methods.
+
+```js
+const cors = {
+  url: apiURL, peer: apiPeer, allowOptions: false, stream: true, revalidate: true,
+  redirects: [
+    {url: versionURL, peer: apiPeer, allowOptions: false},
+    {url: seriesURL, peer: apiPeer, allowOptions: true},
+  ],
+};
+```
 
 ### Read sequential byte ranges
 

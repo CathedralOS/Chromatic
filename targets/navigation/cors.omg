@@ -24,6 +24,7 @@ public data Delivery [copy] {
     # 7 case Range;
     # 8 case Follow;
     # 9 case Revalidate;
+    # 10 case RevalidateRedirects;
 }
 
 public machine delivery(
@@ -38,14 +39,21 @@ public machine delivery(
         option == "cors-range" -> Delivery::Range,
         option == "cors-follow" -> Delivery::Follow,
         option == "cors-refresh" -> Delivery::Revalidate,
+        option == "cors-follow-tag" -> Delivery::RevalidateRedirects,
         _ -> Delivery::None
     }
+}
+
+public machine revalidating(
+    mode: Delivery
+) -> bool8 {
+    mode == Delivery::Revalidate || mode == Delivery::RevalidateRedirects
 }
 
 public machine get_stream(
     mode: Delivery
 ) -> bool8 {
-    mode == Delivery::Stream || mode == Delivery::CachedStream || mode == Delivery::Follow || mode == Delivery::Revalidate
+    mode == Delivery::Stream || mode == Delivery::CachedStream || mode == Delivery::Follow || revalidating(mode)
 }
 
 public machine streaming(
@@ -84,7 +92,7 @@ public machine action(
     blocks?
 {
     mutable bytes: [u8; 4];
-    let result: Action = match mode == Delivery::Revalidate {
+    let result: Action = match revalidating(mode) {
         false -> Action::Read,
         true ->
             match blocks? |frame|::read_word(@mutable bytes[..], 0) {
@@ -142,6 +150,7 @@ machine redirects<State, const Add: Append<State>>(
     routes: @mutable State,
     source: @[u8],
     family: u8,
+    conditional: bool8,
     remaining: u64
 ) -> bool8
     requires remaining <= 5
@@ -173,15 +182,19 @@ machine redirects<State, const Add: Append<State>>(
             let target: |url|::Target = |url|::prepare(@address[..size]);
             let origin_length: u64 = target.origin_length;
             let endpoint: |race|::Candidate = |grants|::endpoint(@peer[..peer_length], target.port, 8 - remaining);
-            (family == 0 || endpoint.family == family) && origin_length <= 267 && !|slice|::bytes_equal(source, @target.origin[..origin_length])
-                && Add(routes, @address[..size], endpoint, option[0] == 1)
+            let same_api: bool8 = origin_length > 0 && origin_length <= 267 && origin_length == permission.origin_length && |slice|::bytes_equal(
+                @permission.address[..origin_length],
+                @target.origin[..origin_length]
+            );
+            (!conditional || (same_api && (remaining > 1 || option[0] == 1))) && (family == 0 || endpoint.family == family) && origin_length <= 267
+                && !|slice|::bytes_equal(source, @target.origin[..origin_length]) && Add(routes, @address[..size], endpoint, option[0] == 1)
         }
     };
     transition {
         remaining == 0 -> true,
         !stored -> false,
         _ -> blocks? redirects::<State,
-        Add>(permission, routes, source, family, remaining - 1)
+        Add>(permission, routes, source, family, conditional, remaining - 1)
     }
 }
 
@@ -225,7 +238,8 @@ public machine authorize<State, const Add: Append<State>>(
         mode == Delivery::Range && (header_length != 0 || !(blocks? |ranges|::read(@mutable permission.window, permission.options))) -> false,
         mode == Delivery::Put && (permission.put_limit == 0 || permission.put_limit > 65536) -> false,
         mode == Delivery::None || (mode == Delivery::Events && (permission.options || header_length != 0)) -> false,
-        mode == Delivery::Revalidate && (!permission.options || header_length != 0) -> false,
+        revalidating(mode) && header_length != 0 -> false,
+        mode == Delivery::Revalidate && !permission.options -> false,
         mode == Delivery::CachedStream && (!permission.options || header_length == 0) -> false,
         length == 0 || length > 4363 || peer_length == 0 || peer_length > 63 || option_length != 1 || option[0] > 1 || header_length > 256 -> false,
         _ -> {
@@ -243,14 +257,21 @@ public machine authorize<State, const Add: Append<State>>(
         }
     };
     let ready: bool8 = allowed && (family == 0 || family == permission.peer.family);
-    let result: bool8 = match ready && mode == Delivery::Follow {
+    let result: bool8 = match ready && (mode == Delivery::Follow || mode == Delivery::RevalidateRedirects) {
         false -> ready,
         true -> {
             let count: u64 = match blocks? |frame|::read_word(@mutable bytes[..], 0) {
                 |frame|::Integer::Ready { size } -> size,
                 _ -> 0
             };
-            count > 0 && count <= 5 && (header_length == 0 || permission.options) && blocks? redirects::<State, Add>(permission, routes, source, family, count)
+            count > 0 && count <= 5 && (header_length == 0 || permission.options) && blocks? redirects::<State, Add>(
+                permission,
+                routes,
+                source,
+                family,
+                revalidating(mode),
+                count
+            )
         }
     };
     result

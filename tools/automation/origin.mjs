@@ -384,7 +384,7 @@ export async function withOrigin(options, run) {
       }, 305000);
     }
     let command;
-    if (cors.mode === 'cors-refresh') command = Buffer.of(0, 0, 255, 253, 0, 0, 0, 1);
+    if (cors.revalidate) command = Buffer.of(0, 0, 255, 253, 0, 0, 0, 1);
     if (cors.putLimit) {
       if (transferred) throw new Error('CORS PUT grant already used');
       command = putCommand(bytes, cors.putLimit);
@@ -498,7 +498,7 @@ export async function withOrigin(options, run) {
       withCorsRange: cors?.mode === 'cors-range' && withCorsReader,
       withCorsPut: cors?.putLimit && ((url, bytes, callback) => withCorsReader(url, callback, bytes)),
       withCorsStream: cors?.stream && withCorsReader,
-      clearCorsValidator: cors?.mode === 'cors-refresh' && clearCorsValidator,
+      clearCorsValidator: cors?.revalidate && clearCorsValidator,
       withCorsEvents: cors?.events && withCorsReader,
       withTransfer: transfer && withTransfer,
       withProfileEvents: subscription && withProfileEvents,
