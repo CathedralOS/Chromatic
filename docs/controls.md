@@ -30,7 +30,8 @@ vertical tab for both, and some Unicode spaces for titles only. For
 example, an em space alone suppresses a title but survives in an ARIA
 label. These are observations from the pinned Chromium AX tree.
 Snapshots format the selected name directly into the response. Attribute
-reads and text field values retain their own whitespace.
+reads retain the decoded attribute bytes. Text field values keep tabs
+and spaces.
 
 The [pinned AX comparison](../tests/automation/agent/controls.mjs)
 checks 52 records across 13 documents. A separate [action test](../tests/automation/agent/names.mjs)
@@ -51,6 +52,13 @@ match the first selector and never the second. The DOM retains the
 original `value` and `checked` attributes for attribute queries.
 The [session tests](../tests/session.py) cover prefilled values,
 deletion, a rejected newline and an accepted space.
+
+The [HTML value sanitizer](../source/subsystems/html/forms/single_line.omg)
+removes CR and LF from an input’s initial text. Snapshots and the first
+edit read the same sanitized value. A value containing only line breaks
+is empty for validation and placeholder matching. The [editing comparison](../tests/automation/agent/text.mjs)
+also checks the original attribute after an edit. The 4,096-byte editing
+limit applies after removing line breaks. Larger values remain readable.
 
 The [single-line editor](../source/subsystems/input/edit.omg) validates UTF-8,
 capacity and caret boundaries before writes. Home, End and insertion at

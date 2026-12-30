@@ -397,8 +397,10 @@ caret is at the start of a prefilled value. Home, End and endpoint
 insertion support valid single-line UTF-8. With a collapsed caret,
 interior insertion, ArrowLeft, ArrowRight, Backspace and Delete
 require an existing printable ASCII value in the default native profile. Space inserts a space. The maximum edited value is 4096 bytes.
-CR, LF, NUL and malformed text are rejected. Use the next snapshot to
-verify changes.
+Markup values drop CR and LF before editing and snapshot reads.
+The original attribute remains available through `getAttribute`.
+Edit commands reject CR, LF, NUL and malformed text. Use the next
+snapshot to verify changes.
 
 Both backends support `required` on these controls. Use
 `page.queryAll('input:invalid')` to find controls that still need a

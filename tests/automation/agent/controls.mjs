@@ -265,43 +265,6 @@ test('native and Chromium checkbox focus, checked state and deltas agree', async
   assert.deepEqual(await replay('native'), expected);
 });
 
-test('native and Chromium text edits preserve each caret and transfer focus', async () => {
-  const actions = [
-    ['x', 'insert', 'a'], ['x', 'ArrowRight'], ['y', 'insert', 'c'], ['b', 'Space'],
-    ['x', 'insert', 'd'], ['x', 'Home'], ['x', 'Delete'], ['x', 'End'],
-    ['x', 'Backspace'], ['x', 'ArrowLeft'], ['x', 'Space'], ['y', 'insert', 'X'],
-    ['y', 'Home'], ['y', 'insert', '雪 🌍 '], ['y', 'End'], ['y', 'insert', 'é'], ['b', 'click'],
-  ];
-  async function replay(backend) {
-    return withBrowser({backend}, async ({open}) => {
-      const page = await open('<input value=hello aria-label=x><input value=two aria-label=y>' +
-        '<input type=checkbox aria-label=b>');
-      let before = await page.snapshot();
-      const roles = new Set(['textbox', 'checkbox']);
-      const controls = snap => snap.nodes.filter(n => roles.has(n.role));
-      const handles = Object.fromEntries(controls(before).map(n => [n.name, n.handle]));
-      const records = [];
-      for (const [name, key, text] of actions) {
-        if (key === 'insert') await page.insertText(handles[name], text);
-        else if (key === 'click') await page.click(handles[name]);
-        else await page.press(handles[name], key);
-        const after = await page.snapshot();
-        for (const node of controls(after)) assert.equal(node.handle, handles[node.name]);
-        records.push({
-          nodes: controls(after).map(({handle, ...node}) => node),
-          changed: delta(before, after).changed.filter(n => roles.has(n.role)).map(n => n.name),
-        });
-        before = after;
-      }
-      return records;
-    });
-  }
-  const expected = await replay('chromium');
-  assert.equal(expected[4].nodes[0].value, 'ahdello');
-  assert.equal(expected.at(-1).nodes[1].value, '雪 🌍 cXtwoé');
-  assert.deepEqual(await replay('native'), expected);
-});
-
 test('required inputs reflect typing, clearing and checkbox actions on the same handles', async () => {
   const html = '<!doctype html><input aria-label="Task" required>' +
     '<input aria-label="Done" type=checkbox required>';
