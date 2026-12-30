@@ -1,0 +1,111 @@
+use subsystems/javascript/runtime/primitive.omg;
+use {omega}/language/core/float/float_operations.omg;
+
+// Fast path for a validated DecimalLiteral. Integers through 2^53
+// and the powers 10^0 through 10^22 are exactly representable in
+// binary64. Multiplying or dividing once rounds only the final value.
+const EXACT: u64 = 9007199254740992;
+
+machine power(
+    n: u64,
+    value: f64
+) -> f64
+    requires n <= 22
+    terminates by n
+    reaches none
+{
+    transition {
+        n == 0 -> value,
+        _ -> power(n - 1, value * 10.0f64)
+    }
+}
+
+// Cancel fractional positions against the exponent before applying
+// the power bound. Never approximate the result by repeated division.
+machine scale(
+    coefficient: u64,
+    places: u64,
+    negative: bool8,
+    exponent: u64
+) -> |primitive|::Value
+    requires coefficient <= EXACT
+    reaches none
+{
+    let value: f64 = |float_operations|::F64::from_u64(coefficient);
+    let unsupported: |primitive|::Value = |primitive|::Value::Unsupported;
+    let result: |primitive|::Value = match {
+        coefficient == 0 -> |primitive|::Value::Number { number: 0.0f64 },
+        negative && (places > 22 || exponent > 22 - places) -> unsupported,
+        negative -> |primitive|::Value::Number { number: value / power(places + exponent, 1.0f64) },
+        places == exponent -> |primitive|::Value::Number { number: value },
+        places < exponent ->
+            match exponent - places <= 22 {
+                true -> |primitive|::Value::Number { number: value * power(exponent - places, 1.0f64) },
+                false -> unsupported
+            },
+        places - exponent <= 22 -> |primitive|::Value::Number { number: value / power(places - exponent, 1.0f64) },
+        _ -> unsupported
+    };
+    result
+}
+
+machine suffix(
+    raw: @[u8],
+    i: u64,
+    coefficient: u64,
+    places: u64,
+    negative: bool8,
+    exponent: u64
+) -> |primitive|::Value
+    requires i <= raw.length, coefficient <= EXACT
+    terminates by raw.length - i
+    reaches none
+{
+    transition {
+        i == raw.length || coefficient == 0 -> scale(coefficient, places, negative, exponent),
+        raw[i] == 95 -> suffix(raw, i + 1, coefficient, places, negative, exponent),
+        raw[i] < 48 || raw[i] > 57 || exponent > EXACT -> |primitive|::Value::Unsupported,
+        _ -> suffix(raw, i + 1, coefficient, places, negative, exponent * 10 + ((raw[i] - 48) as u64))
+    }
+}
+
+machine digits(
+    raw: @[u8],
+    i: u64,
+    value: u64,
+    fraction: bool8,
+    places: u64
+) -> |primitive|::Value
+    requires i <= raw.length, value <= EXACT, places <= i
+    terminates by raw.length - i
+    reaches none
+{
+    let result: |primitive|::Value = match {
+        i == raw.length -> scale(value, places, false, 0),
+        raw[i] == 95 -> digits(raw, i + 1, value, fraction, places),
+        raw[i] == 46 -> digits(raw, i + 1, value, true, places),
+        raw[i] == 101 || raw[i] == 69 ->
+            match i + 1 < raw.length && (raw[i + 1] == 45 || raw[i + 1] == 43) {
+                true -> suffix(raw, i + 2, value, places, raw[i + 1] == 45, 0),
+                false -> suffix(raw, i + 1, value, places, false, 0)
+            },
+        raw[i] < 48 || raw[i] > 57 -> |primitive|::Value::Unsupported,
+        _ -> {
+            let next: u64 = value * 10 + ((raw[i] - 48) as u64);
+            match {
+                next > EXACT -> |primitive|::Value::Unsupported,
+                fraction -> digits(raw, i + 1, next, true, places + 1),
+                _ -> digits(raw, i + 1, next, false, places)
+            }
+        }
+    };
+    result
+}
+
+public machine convert(
+    raw: @[u8]
+) -> |primitive|::Value
+    reaches none
+{
+    digits(raw, 0, 0, false, 0)
+}
