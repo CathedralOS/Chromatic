@@ -1,0 +1,115 @@
+use subsystems/javascript/parser/expression/tree.omg;
+use subsystems/javascript/parser/operators.omg;
+use subsystems/javascript/parser/script.omg;
+use subsystems/javascript/tokens.omg as lex;
+use subsystems/javascript/punctuation.omg as punct;
+use subsystems/javascript/trivia.omg;
+
+public data Result [copy] {
+    case Ready(count: u64);
+    case Invalid(offset: u64);
+    case Unsupported(offset: u64);
+    case Limit;
+}
+
+machine leaf(
+    kind: |lex|::Kind,
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    transition kind {
+        |lex|::Kind::Numeric { form as _, bigint as _ } -> true,
+        |lex|::Kind::Quoted { escaped as _, legacy as _ } -> true,
+        |lex|::Kind::Identifier { escaped as _ } ->
+            raw != "if" && raw != "throw" && raw != "var" && raw != "new" && raw != "import",
+        _ -> false
+    }
+}
+
+machine read(
+    source: @[u8],
+    cursor: u64,
+    operand: bool8,
+    ended: bool8,
+    state: @mutable |tree|::Builder,
+    nodes: @mutable [|tree|::Node]
+) -> Result
+    requires cursor <= source.length
+    terminates by source.length - cursor
+    reaches none
+{
+    let goal: |punct|::Goal = match operand {
+        true -> |punct|::Goal::RegExp,
+        false -> |punct|::Goal::Div
+    };
+    let token: |lex|::Token = |lex|::scan(source, cursor, |trivia|::Goal::Script, goal, false);
+    let start: u64 = token.start;
+    let stop: u64 = token.next;
+    let raw: @[u8] = @source[start..stop];
+    let level: u8 = |operators|::precedence(raw);
+    let skip: Result = Result::Unsupported { offset: start };
+    let budget: u64 = state.depth;
+    let result: Result = match {
+        token.kind in |lex|::Kind::End -> {
+            match {
+                operand -> skip,
+                !|tree|::reduce(state, nodes, 0, false, budget) -> Result::Limit,
+                _ -> {
+                    let count: u64 = state.count;
+                    match count > 0 && count <= nodes.length && nodes[count - 1].first == 0 {
+                        true -> Result::Ready { count: count },
+                        false -> skip
+                    }
+                }
+            }
+        },
+        ended || stop <= cursor -> skip,
+        operand && raw == "(" ->
+            match |tree|::push(state, 0, start, stop) {
+                true -> read(source, stop, true, false, state, nodes),
+                false -> Result::Limit
+            },
+        operand && |operators|::prefix(raw) ->
+            match |tree|::push(state, |operators|::UNARY, start, stop) {
+                true -> read(source, stop, true, false, state, nodes),
+                false -> Result::Limit
+            },
+        operand && leaf(token.kind, raw) ->
+            match |tree|::atom(state, nodes, start, stop) {
+                true -> read(source, stop, false, false, state, nodes),
+                false -> Result::Limit
+            },
+        operand -> skip,
+        raw == ")" ->
+            match |tree|::reduce(state, nodes, 0, true, budget) {
+                true -> read(source, stop, false, false, state, nodes),
+                false -> Result::Limit
+            },
+        raw == ";" -> read(source, stop, false, true, state, nodes),
+        level == 0 -> skip,
+        !|tree|::reduce(state, nodes, level, false, budget) -> Result::Limit,
+        !|tree|::push(state, level, start, stop) -> Result::Limit,
+        _ -> read(source, stop, true, false, state, nodes)
+    };
+    result
+}
+
+// Validate first so the complete Script owns diagnostics, including
+// directive prologues, restricted productions and operator exclusions.
+// Only publish nodes on Ready. The caller retains both source and nodes.
+public machine expression(
+    source: @[u8],
+    nodes: @mutable [|tree|::Node]
+) -> Result
+    reaches none
+{
+    let checked: |script|::Result = |script|::parse(source);
+    mutable state: |tree|::Builder;
+    let result: Result = match checked.status {
+        |script|::Status::Invalid -> Result::Invalid { offset: checked.next },
+        |script|::Status::Unsupported -> Result::Unsupported { offset: checked.next },
+        |script|::Status::Accepted -> read(source, 0, true, false, @mutable state, nodes)
+    };
+    result
+}
