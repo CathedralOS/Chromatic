@@ -1,9 +1,11 @@
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
 use subsystems/dom/fields.omg;
 use subsystems/dom/tree.omg;
 use subsystems/dom/qualified.omg;
 
 // WPT orders attributes by name. The storage retains source order.
-// A zero-length key means no candidate. A real pair includes both NULs.
+// Each pair names the first byte and the two NUL separators.
 public data Pair [copy] {
     start: u64;
     mid: u64;
@@ -92,35 +94,153 @@ machine ordered(
     }
 }
 
-public machine choose(
-    owner: |tree|::Space,
+// Scan each key and value once. Keep only offsets in the sort buffer.
+machine collect(
     attrs: @[u8],
     cursor: u64,
-    lower: @[u8],
-    best: Pair
-) -> Pair
+    pairs: @mutable |buffer|::DynamicBuffer<Pair>
+) -> i32
     requires cursor <= attrs.length
     terminates by attrs.length - cursor
-    reaches none
+    reaches |virtual_memory|::OsPageMemory
 {
-    let empty: Pair = Pair { start: 0, mid: 0, stop: 0 };
     let mid: u64 = |fields|::separator(attrs, cursor);
-    let chosen: Pair = match {
-        cursor == attrs.length -> best,
-        cursor == mid || mid == attrs.length -> empty,
-        best.start > best.mid || best.mid > attrs.length -> empty,
+    let status: i32 = match {
+        cursor == attrs.length -> 0,
+        cursor == mid || mid == attrs.length -> 70,
         _ -> {
             let stop: u64 = |fields|::separator(attrs, mid + 1);
-            let key: @[u8] = @attrs[cursor..mid];
+            let pair: Pair = Pair { start: cursor, mid: mid, stop: stop };
             match {
-                stop == attrs.length -> empty,
-                ordered(owner, lower, key) && (best.mid == 0 || ordered(owner, key, @attrs[best.start..best.mid])) -> {
-                    let pair: Pair = Pair { start: cursor, mid: mid, stop: stop };
-                    choose(owner, attrs, stop + 1, lower, pair)
-                },
-                _ -> choose(owner, attrs, stop + 1, lower, best)
+                stop == attrs.length -> 70,
+                !|buffer|::push_in_place::<Pair>(pairs, pair) -> 71,
+                _ -> collect(attrs, stop + 1, pairs)
             }
         }
     };
-    chosen
+    status
+}
+
+public machine less(
+    owner: |tree|::Space,
+    attrs: @[u8],
+    a: Pair,
+    b: Pair
+) -> bool8
+    reaches none
+{
+    transition {
+        a.start >= a.mid || a.mid >= attrs.length || b.start >= b.mid || b.mid >= attrs.length -> false,
+        _ -> ordered(owner, @attrs[a.start..a.mid], @attrs[b.start..b.mid])
+    }
+}
+
+machine swap(
+    pairs: @mutable [Pair],
+    a: u64,
+    b: u64
+)
+    requires a < pairs.length, b < pairs.length
+    reaches none
+{
+    let old: Pair = pairs[a];
+    pairs[a] = pairs[b];
+    pairs[b] = old;
+}
+
+// Restore a max heap after replacing one root. Only internal nodes have
+// children, so the left child index is always within the active slice.
+machine sift(
+    owner: |tree|::Space,
+    attrs: @[u8],
+    pairs: @mutable [Pair],
+    root: u64
+) -> bool8
+    requires root < pairs.length
+    terminates by pairs.length - root
+    reaches none
+{
+    let ok: bool8 = match {
+        root >= pairs.length / 2 -> true,
+        root > 9223372036854775806 -> false,
+        _ -> {
+            let left: u64 = root * 2 + 1;
+            let child: u64 = match {
+                left + 1 < pairs.length && less(owner, attrs, pairs[left], pairs[left + 1]) -> left + 1,
+                _ -> left
+            };
+            match {
+                child <= root || child >= pairs.length -> false,
+                !less(owner, attrs, pairs[root], pairs[child]) -> true,
+                _ -> {
+                    swap(pairs, root, child);
+                    sift(owner, attrs, pairs, child)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine heapify(
+    owner: |tree|::Space,
+    attrs: @[u8],
+    pairs: @mutable [Pair],
+    count: u64
+) -> bool8
+    requires count <= pairs.length
+    terminates by count
+    reaches none
+{
+    let ok: bool8 = match {
+        count == 0 -> true,
+        !sift(owner, attrs, pairs, count - 1) -> false,
+        _ -> heapify(owner, attrs, pairs, count - 1)
+    };
+    ok
+}
+
+// Move the maximum to the sorted suffix and shrink the heap by one.
+machine drain(
+    owner: |tree|::Space,
+    attrs: @[u8],
+    pairs: @mutable [Pair],
+    count: u64
+) -> bool8
+    requires count <= pairs.length
+    terminates by count
+    reaches none
+{
+    let ok: bool8 = match {
+        count < 2 -> true,
+        _ -> {
+            swap(pairs, 0, count - 1);
+            match sift(owner, attrs, @mutable pairs[..count - 1], 0) {
+                false -> false,
+                true -> drain(owner, attrs, pairs, count - 1)
+            }
+        }
+    };
+    ok
+}
+
+public machine prepare(
+    owner: |tree|::Space,
+    attrs: @[u8],
+    scratch: @mutable |buffer|::DynamicBuffer<Pair>
+) -> i32
+    reaches |virtual_memory|::OsPageMemory
+{
+    |buffer|::clear::<Pair>(scratch);
+    let status: i32 = collect(attrs, 0, scratch);
+    let pairs: @mutable [Pair] = |buffer|::as_mut_slice::<Pair>(scratch);
+    let count: u64 = pairs.length;
+    let code: i32 = match {
+        status != 0 -> status,
+        count < 2 -> 0,
+        !heapify(owner, attrs, pairs, count / 2) -> 70,
+        !drain(owner, attrs, pairs, count) -> 70,
+        _ -> 0
+    };
+    code
 }
