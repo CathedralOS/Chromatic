@@ -269,6 +269,42 @@ reader loses the oldest events and sees the loss count as `missed` on
 the next event. Call `await events.return()` to unsubscribe. Session exit
 drops unread events and completes a pending read.
 
+## Server-sent events
+
+Set `serverEvents: true` on a numeric HTTPS grant to enable
+[`browser.eventSource(url, {signal})`](../tools/automation/README.md#subscribe-to-server-sent-events).
+The returned async iterator yields complete UTF-8 records with
+`origin`, `type`, `lastEventId` and `data`. Its default type is
+`message`. Use `networkEvents()` separately for navigation history.
+
+The [worker](../targets/origin/events.omg) pins the same IP, CA and TLS
+name and has no cookie jar. It sends no page credentials, ignores
+Set-Cookie and refuses redirects. Each retry stays on the original path.
+A partial event at EOF cannot advance Last-Event-ID. HTTP 204 ends the
+iterator normally. TLS, header, decoding, framing and limit failures
+reject a read. An event already delivered remains visible if the response
+later fails. The DNSSEC and HTTP/3 profiles reject this option.
+
+Each subscription has its own child, independent of navigation. Allow
+up to four at a time, one pending read each. Break from the loop, call
+`return()` or abort the signal to close a subscription. Ending the
+origin session also stops its children. Read promptly. The launcher
+pulls one record at a time and the child stops on a short or blocked
+local write. No unbounded application queue accumulates.
+
+The total lifetime is five minutes with up to 16 attempts and 1,024
+events. Each attempt limits encoded input to 4 MiB, decoded input to
+16 MiB, headers to five seconds and idle time to 30 seconds. A retry
+starts at three seconds with server hints clamped to 100–30,000 ms.
+ID, type and payload limits are 1,024, 256 and 8,192 bytes.
+
+The worker reads a length-prefixed URL. Each output field uses one tag
+and a two-byte big-endian length. Tags 1, 2 and 3 carry ID, type and
+payload in order. Only a complete triple reaches the iterator. Tag 0
+with length zero marks HTTP 204. The [live peer](../tests/event_source.py)
+waits for another page request before finishing its first response and
+checks both resume IDs, cookie isolation, cancellation and early exit.
+
 ## Secure WebSockets
 
 Only `webSockets: true` adds `browser.withSocket(url, callback)`. Use

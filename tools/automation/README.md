@@ -471,6 +471,26 @@ try {
 }
 ```
 
+### Subscribe to server-sent events
+
+Use a [pinned event stream](../../docs/origin.md#server-sent-events)
+while pages remain available for navigation. Supply the granted HTTPS
+origin, its numeric peer and the absolute CA bundle path. Each feed is
+credential-free. Breaking from the loop releases the worker.
+
+```js
+import {withOrigin} from './tools/automation/origin.mjs';
+
+await withOrigin({backend: 'native', origin, peer, caFile, serverEvents: true}, async browser => {
+  const feed = browser.eventSource(origin + '/changes', {signal: AbortSignal.timeout(30000)});
+  for await (const event of feed) {
+    if (event.type !== 'change') continue;
+    await applyUpdate(event.data);
+    break;
+  }
+});
+```
+
 ### Secure messaging from automation
 
 Enable [secure WebSockets](../../docs/origin.md#secure-websockets) on a

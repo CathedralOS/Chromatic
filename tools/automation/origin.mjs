@@ -8,6 +8,7 @@ import {isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {withNative} from './native.mjs';
 import {networkJournal} from './events.mjs';
+import {eventSources} from './event-source.mjs';
 import {socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 
@@ -86,9 +87,9 @@ function resolverArguments(config) {
 
 export async function withOrigin(options, run) {
   const {backend, origin, peer, caFile, credentials = 'omit', stylesheets = false,
-    webSockets = false, http3Source, signal} = options;
+    webSockets = false, serverEvents = false, http3Source, signal} = options;
   const resolver = 'dnssec' in options ? resolverArguments(options.dnssec) : undefined;
-  if (typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
+  if (typeof serverEvents !== 'boolean' || typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
       !numeric(peer) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
     throw new TypeError('Invalid origin grant');
   }
@@ -96,6 +97,7 @@ export async function withOrigin(options, run) {
   if (http3 && (!text(http3Source, 63) || http3Source.includes('%') ||
       isIP(peer) !== isIP(http3Source) || webSockets)) throw new TypeError('Invalid HTTP/3 grant');
   if (resolver && webSockets) throw new TypeError('Incompatible DNSSEC grant');
+  if (serverEvents && (http3 || resolver)) throw new TypeError('Incompatible event stream grant');
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
@@ -112,6 +114,7 @@ export async function withOrigin(options, run) {
   }
   if (stylesheets) args.push('styles');
   const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
+  const streams = serverEvents && eventSources(executable, origin, peer, caFile);
   const sockets = webSockets && socketGroup(executable, origin, peer, caFile);
   const read = reader(child.stdout);
   const journal = networkJournal();
@@ -122,6 +125,7 @@ export async function withOrigin(options, run) {
   function stop() {
     failed = true;
     if (sockets) sockets.abort();
+    if (streams) streams.abort();
     child.kill('SIGKILL');
   }
   signal?.addEventListener('abort', stop, {once: true});
@@ -194,12 +198,16 @@ export async function withOrigin(options, run) {
     await guarded(async () => {
       if (!(await read(4)).equals(Buffer.from(stylesheets ? 'CHO2' : 'CHO1'))) throw new Error();
     });
-    return await withNative(run, undefined, undefined, {load, revision, events: journal.subscribe, withSocket: sockets && sockets.withSocket});
+    return await withNative(run, undefined, undefined, {
+      load, revision, events: journal.subscribe,
+      withSocket: sockets && sockets.withSocket, eventSource: streams && streams.open,
+    });
   } finally {
     active = false;
     signal?.removeEventListener('abort', stop);
     if (!failed && child.stdin.writable) child.stdin.end(Buffer.alloc(4));
     const timer = setTimeout(stop, 500);
+    if (streams) await streams.shutdown();
     if (sockets) await sockets.shutdown();
     await exited;
     clearTimeout(timer);
