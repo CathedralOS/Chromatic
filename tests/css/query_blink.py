@@ -62,9 +62,12 @@ class DocumentQueries(unittest.TestCase):
             ('<div class=x></div><frameset><frame id=F>',
              ["*", ".x", "frame#f", "FRAME#F", "body, frameset", "#F, html"]),
         ]
-        inputs = [{"html": prefix + html, "selectors": selectors}
-                  for prefix in doctypes for html, selectors in fixtures]
-        self.compare(inputs)
+        # Bound each Chromium session to one document mode. A slow
+        # capture in one mode must not consume the next mode's deadline.
+        for prefix in doctypes:
+            with self.subTest(doctype=prefix):
+                self.compare([{"html": prefix + html, "selectors": selectors}
+                              for html, selectors in fixtures])
 
     def test_generated_relationships(self):
         # Nested candidates, foster parenting and detached contents in
