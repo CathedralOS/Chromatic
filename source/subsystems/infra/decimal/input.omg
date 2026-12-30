@@ -1,0 +1,169 @@
+use subsystems/infra/decimal/words.omg;
+use subsystems/infra/decimal/round.omg as rounding;
+use {omega}/language/core/float/float.omg as ieee;
+
+// The 39 whole and 135 fractional groups each contain eight digits.
+const POINT: u64 = 312;
+const END: u64 = 1392;
+
+// A rounding midpoint for binary64 is always a multiple of 2^-1075.
+// It therefore terminates by the 1075th decimal fractional place.
+// Retain 1080 places and record any later nonzero digit for exact ties.
+machine trailing(
+    bytes: @[u8]
+) -> bool8
+    terminates by bytes.length
+    reaches none
+{
+    transition {
+        bytes.length == 0 -> false,
+        bytes[0] >= 49 && bytes[0] <= 57 -> true,
+        _ -> trailing(@bytes[1..])
+    }
+}
+
+// Place validated digits into eight-digit groups. The initial position
+// can lie inside a group. Pad the last partial group on the right.
+machine store(
+    bytes: @[u8],
+    groups: @mutable [u32; 174],
+    slot: u64,
+    value: u32
+) -> bool8
+    requires slot <= END, value < 100000000
+    terminates by bytes.length
+    reaches none
+{
+    let byte: u8 = match bytes.length == 0 {
+        true -> 0,
+        false -> bytes[0]
+    };
+    let result: bool8 = match {
+        slot == END -> trailing(bytes),
+        bytes.length == 0 -> {
+            match slot % 8 != 0 {
+                true -> {
+                    groups[slot / 8] = pad(value, 8 - slot % 8);
+                },
+                false -> {}
+            };
+            false
+        },
+        byte == 95 || byte == 46 -> store(@bytes[1..], groups, slot, value),
+        byte < 48 || byte > 57 -> false,
+        _ -> {
+            let next: u32 = (value % 10000000u32) * 10u32 + ((byte - 48) as u32);
+            match slot % 8 == 7 {
+                true -> {
+                    groups[slot / 8] = next;
+                    store(@bytes[1..], groups, slot + 1, 0)
+                },
+                false -> store(@bytes[1..], groups, slot + 1, next)
+            }
+        }
+    };
+    result
+}
+
+machine pad(
+    value: u32,
+    n: u64
+) -> u32
+    terminates by n
+    reaches none
+{
+    transition {
+        n == 0 -> value,
+        _ -> pad((value % 10000000u32) * 10u32, n - 1)
+    }
+}
+
+// Compute the position of the first nonzero digit. Saturate outside
+// the working window only after cancellation with the exponent.
+// Zero is the overflow sentinel. More than 309 whole positions always
+// overflow. More than 323 zeros before the first fractional digit always
+// round to zero, represented here by END.
+machine position(
+    whole: u64,
+    zeros: u64,
+    negative: bool8,
+    exponent: u64
+) -> u64
+    ensures result <= END
+    reaches none
+{
+    let slot: u64 = match {
+        !negative && whole >= zeros && (whole - zeros > 309 || exponent > 309) -> 0,
+        !negative && whole >= zeros -> difference(whole - zeros + exponent, 0),
+        !negative -> difference(exponent, zeros - whole),
+        whole >= zeros -> difference(whole - zeros, exponent),
+        zeros - whole > 323 || exponent > 323 -> END,
+        _ -> difference(0, zeros - whole + exponent)
+    };
+    slot
+}
+
+machine difference(
+    positive: u64,
+    negative: u64
+) -> u64
+    ensures result <= END
+    reaches none
+{
+    transition {
+        positive >= negative && positive - negative > 309 -> 0,
+        positive >= negative -> POINT - (positive - negative),
+        negative - positive > 323 -> END,
+        _ -> POINT + (negative - positive)
+    }
+}
+
+// Supply a valid unsigned decimal significand, its whole digit count,
+// and a sign and magnitude for the exponent. An optional point and
+// separators do not contribute to either digit count.
+public machine convert(
+    coefficient: @[u8],
+    whole: u64,
+    negative: bool8,
+    exponent: u64
+) -> f64
+    reaches none
+{
+    let leading: Leading = skip(coefficient, 0, 0);
+    let slot: u64 = position(whole, leading.zeros, negative, exponent);
+    let result: f64 = match {
+        leading.start >= coefficient.length || slot == END -> 0.0f64,
+        slot == 0 -> |ieee|::infinity::<f64>(),
+        _ -> {
+            mutable groups: [u32; 174];
+            mutable binary: [u32; 88];
+            let rest: bool8 = store(@coefficient[leading.start..], @mutable groups, slot, 0);
+            mutable remaining: |words|::Remainder = |words|::convert(@mutable groups, @mutable binary);
+            remaining.sticky = remaining.sticky || rest;
+            |rounding|::nearest(@binary, remaining)
+        }
+    };
+    result
+}
+
+data Leading [copy] {
+    start: u64;
+    zeros: u64;
+}
+
+machine skip(
+    bytes: @[u8],
+    i: u64,
+    zeros: u64
+) -> Leading
+    requires zeros <= i, i <= bytes.length
+    terminates by bytes.length - i
+    reaches none
+{
+    transition {
+        i == bytes.length -> Leading { start: i, zeros: zeros },
+        bytes[i] == 48 -> skip(bytes, i + 1, zeros + 1),
+        bytes[i] == 46 || bytes[i] == 95 -> skip(bytes, i + 1, zeros),
+        _ -> Leading { start: i, zeros: zeros }
+    }
+}

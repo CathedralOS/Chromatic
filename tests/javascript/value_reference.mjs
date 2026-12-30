@@ -62,6 +62,30 @@ for (const source of [
   '1.5 / .25', '0.3 - 0.2 - 0.1', '1.23e-20', '10e+22', '.1E+23',
 ]) rows.push(['decimal', source]);
 
+// Decimal halfway cases are exact rational numbers. Construct their
+// integer numerators without using Number conversion as an oracle.
+const wide = new Set([
+  '1e23', '1e-23', '1.23e-21', '9007199254740993', '18446744073709551615',
+  '123456789012345678901234567890.125', '0.000123_456_789_012_345_678e+27',
+  '1.7976931348623157e308', '1.7976931348623159e308', '1e309', '-1e309',
+  '1e-323', '5e-324', '2e-324', '-1e-324', '1e-325', '2.2250738585072014e-308',
+  '1e99999999999999999999999', '-9e-99999999999999999999999',
+  '0.' + '0'.repeat(1100) + '25e1102', '1' + '0'.repeat(1200) + 'e-1200',
+]);
+for (const coefficient of [1n, 3n, (1n << 53n) - 1n]) {
+  const half = coefficient * 5n ** 1075n;
+  for (const change of [-1n, 0n, 1n]) wide.add((half + change).toString() + 'e-1075');
+}
+for (const delta of [-1n, 0n, 1n]) wide.add((overflow - (1n << 970n) + delta).toString());
+for (const n of [53n, 63n, 120n, 256n, 512n, 1023n]) {
+  const half = (1n << n) + (1n << (n - 53n));
+  for (const delta of [-1n, 0n, 1n]) wide.add((half + delta).toString());
+}
+const halfway = '1.00000000000000011102230246251565404236316680908203125';
+wide.add(halfway);
+wide.add(halfway + '0'.repeat(1200) + '1');
+for (const source of wide) rows.push(['wide', source]);
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);

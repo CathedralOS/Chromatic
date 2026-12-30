@@ -1,0 +1,97 @@
+use subsystems/infra/decimal/words.omg;
+use {omega}/language/core/float/float.omg as ieee;
+
+// Eight headroom bits precede the largest finite exponent. The
+// minimum normal leading bit is at 1032 + 1021. The following bit
+// starts the explicit fraction for all subnormal numbers.
+const FRACTION: u64 = 2054;
+const END: u64 = 2112;
+
+machine bit(
+    data_words: @[u32; 88],
+    index: u64
+) -> u64
+    requires index < END
+    ensures result <= 1
+    reaches none
+{
+    ((data_words[index / 24] >> (23u32 - ((index % 24) as u32))) & 1u32) as u64
+}
+
+machine first(
+    data_words: @[u32; 88],
+    index: u64
+) -> u64
+    requires index <= FRACTION
+    ensures result <= FRACTION
+    terminates by FRACTION - index
+    reaches none
+{
+    let found: bool8 = index < FRACTION && bit(data_words, index) != 0;
+    transition {
+        index == FRACTION || found -> index,
+        _ -> first(data_words, index + 1)
+    }
+}
+
+machine tail(
+    data_words: @[u32; 88],
+    index: u64
+) -> bool8
+    requires index <= END
+    terminates by END - index
+    reaches none
+{
+    let found: bool8 = index < END && bit(data_words, index) != 0;
+    transition {
+        index == END -> false,
+        found -> true,
+        _ -> tail(data_words, index + 1)
+    }
+}
+
+machine fraction(
+    data_words: @[u32; 88],
+    start: u64,
+    count: u64,
+    value: u64
+) -> u64
+    requires start <= FRACTION, count <= 52
+    ensures result <= 0xfffffffffffff
+    terminates by 52 - count
+    reaches none
+{
+    let next: u64 = bit(data_words, start + count);
+    transition count == 52 {
+        true -> value & 0xfffffffffffffu64,
+        false -> fraction(data_words, start, count + 1, ((value & 0x7ffffffffffffu64) << 1u64) | next)
+    }
+}
+
+public machine nearest(
+    data_words: @[u32; 88],
+    remainder: |words|::Remainder
+) -> f64
+    reaches none
+{
+    let leading: u64 = first(data_words, 0);
+    let result: f64 = match {
+        remainder.overflow || leading < 8 -> |ieee|::infinity::<f64>(),
+        _ -> {
+            let exponent: u64 = FRACTION - leading;
+            let start: u64 = match leading == FRACTION {
+                true -> leading,
+                false -> leading + 1
+            };
+            let mantissa: u64 = fraction(data_words, start, 0, 0);
+            let guard: bool8 = bit(data_words, start + 52) != 0;
+            let extra: bool8 = remainder.sticky || tail(data_words, start + 53);
+            let increment: u64 = match guard && (extra || (mantissa & 1u64) != 0) {
+                true -> 1,
+                false -> 0
+            };
+            |ieee|::from_bits(exponent * 0x10000000000000u64 + mantissa + increment)
+        }
+    };
+    result
+}

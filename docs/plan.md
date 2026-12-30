@@ -810,11 +810,11 @@ and precedence for one expression with prefix and binary operators.
 The [primitive operations](javascript.md#primitive-operations) accept
 supplied numbers, booleans, null and undefined. The isolated
 [expression evaluator](javascript.md#standalone-evaluation) supports
-a decimal fast path, binary, octal and hexadecimal integers, booleans,
+decimal, binary, octal and hexadecimal Number literals, booleans,
 null and short-circuit evaluation.
 The [value comparison](verification.md#expression-value-comparison)
-checks native, Psi, Chromium and Firefox together. Continue with exact
-conversion outside the decimal fast path, string values, remaining semicolon
+checks native, Psi, Chromium and Firefox together. Continue with string
+values, remaining semicolon
 insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
