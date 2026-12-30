@@ -376,6 +376,12 @@ prologue. It has no access to a page, realm or external services.
   rejects `-x ** y` but accepts `(-x) ** y` and `x ** -y`. A prefix
   applies through calls and property accesses. The resulting unary
   expression cannot be assigned to. Defer `delete` and update expressions.
+- Each arm of a [conditional expression](https://tc39.es/ecma262/#sec-conditional-operator)
+  accepts an assignment. For example, `a ? b = x : c = y` is valid.
+  An unparenthesized comma cannot separate the middle arm from its
+  colon. Track outstanding question marks at the current delimiter and
+  call depths so that `a ? f(b, c) : d` and `a ? b ? c : d : e` are valid.
+  A colon starts a fresh operator chain. Defer labelled statements.
 - The parser stores up to 128 simultaneous operator chains, keyed by the
   enclosing call and delimiter depths. The next nested chain reports
   `Unsupported`. More operators at the same level reuse the entry.

@@ -41,6 +41,23 @@ def cases():
         invalid = target in values or (strict and target in restricted)
         yield 'strict' if strict else 'sloppy', f'{prefix}{target} {op} x', invalid
 
+    # Each arm starts an AssignmentExpression. A comma is legal
+    # inside a call or group but cannot close an unfinished middle arm.
+    arms = ('a', 'a = 1', 'a += 2', 'a && b', 'a ?? b', 'a || b',
+            'a ? b : c', '(a, b)', 'f(a, b)', 'o[a, b]')
+    for test, yes, no in product(('x', 'x || y', 'x ?? y', '!x', 'x + y'), arms, arms):
+        yield 'conditional', f'{test} ? {yes} : {no}', False
+    for arm in arms:
+        yield 'conditional', f'x ? {arm}', True
+        yield 'conditional', f'x ? {arm} :', True
+        yield 'conditional', f'x ? {arm}, y : z', True
+        yield 'conditional', f'(x ? {arm} : y) = z', True
+        yield 'conditional', f'(x ? y : {arm}).z = w', False
+    for op, left in product(assignment, ('a', 'o.x', 'a + b', 'null')):
+        invalid = left in ('a + b', 'null')
+        yield 'conditional', f'x ? {left} {op} y : z', invalid
+        yield 'conditional', f'x ? y : {left} {op} z', invalid
+
 
 if __name__ == '__main__':
     raise SystemExit(verify("compare.javascript_expressions", cases()))
