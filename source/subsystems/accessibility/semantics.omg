@@ -1,0 +1,259 @@
+use source/subsystems/dom/tree.omg;
+use source/subsystems/dom/traversal.omg;
+use source/subsystems/dom/fields.omg;
+use source/subsystems/html/tokenizer/ascii.omg;
+
+// Static HTML input controls only. IDs are DOM indices, not ranks in a
+// filtered tree. All offsets are absolute, half-open spans of DOM bytes.
+// A missing attribute has the empty span 0..0.
+public data Row [copy] {
+    next: u64;
+    checkbox: bool8;
+    checked: bool8;
+    disabled: bool8;
+    readonly: bool8;
+    name_start: u64;
+    name_end: u64;
+    value_start: u64;
+    value_end: u64;
+}
+
+data Kind [copy] {
+    case Skip;
+    case Input;
+    case Unsupported;
+}
+
+machine keyword(
+    value: @[u8],
+    expected: @[u8],
+    i: u64
+) -> bool8
+    requires i <= value.length
+    terminates by value.length - i
+    reaches none
+{
+    let same: bool8 = match {
+        value.length != expected.length -> false,
+        i == value.length -> true,
+        |ascii|::lower(value[i]) != expected[i] -> false,
+        _ -> keyword(value, expected, i + 1)
+    };
+    same
+}
+
+// The supported name source is a standalone aria-label already in
+// flat form. Do not expose a raw span when normalization would change it.
+// A text input's value may contain spaces, but line breaks are stripped.
+machine verbatim(
+    value: @[u8],
+    label: bool8,
+    i: u64
+) -> bool8
+    requires i <= value.length
+    terminates by value.length - i
+    reaches none
+{
+    transition {
+        i == value.length -> true,
+        value[i] == 10 || value[i] == 13 -> false,
+        label && value[i] < 32 -> false,
+        label && value[i] == 32 && (i == 0 || i + 1 == value.length || value[i - 1] == 32) -> false,
+        _ -> verbatim(value, label, i + 1)
+    }
+}
+
+// The tokenizer has decoded references, folded attribute names and
+// discarded duplicate keys. Boolean attributes use presence, not value.
+machine attribute(
+    row: @mutable Row,
+    tag: @[u8],
+    key: @[u8],
+    bytes: @[u8],
+    start: u64,
+    stop: u64
+) -> bool8
+    requires start <= stop, stop <= bytes.length
+    reaches none
+{
+    let value: @[u8] = @bytes[start..stop];
+    let ok: bool8 = match {
+        key == "id" || key == "class" -> true,
+        tag == "meta" && key == "charset" -> keyword(value, "utf-8", 0),
+        tag != "input" -> false,
+        key == "name" -> true,
+        key == "type" -> {
+            row.checkbox = keyword(value, "checkbox", 0);
+            row.checkbox || keyword(value, "text", 0)
+        },
+        key == "checked" -> {
+            row.checked = true;
+            true
+        },
+        key == "disabled" -> {
+            row.disabled = true;
+            true
+        },
+        key == "readonly" -> {
+            row.readonly = true;
+            true
+        },
+        key == "aria-label" -> {
+            row.name_start = start;
+            row.name_end = stop;
+            verbatim(value, true, 0)
+        },
+        key == "value" -> {
+            row.value_start = start;
+            row.value_end = stop;
+            verbatim(value, false, 0)
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine attributes(
+    row: @mutable Row,
+    tag: @[u8],
+    bytes: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let mid: u64 = |fields|::separator(bytes, cursor);
+    let ok: bool8 = match {
+        cursor == bytes.length -> (!row.checked || row.checkbox) && (!row.readonly || !row.checkbox),
+        mid == cursor || mid == bytes.length -> false,
+        _ -> {
+            let stop: u64 = |fields|::separator(bytes, mid + 1);
+            match {
+                stop == bytes.length -> false,
+                !attribute(row, tag, @bytes[cursor..mid], bytes, mid + 1, stop) -> false,
+                _ -> attributes(row, tag, bytes, stop + 1)
+            }
+        }
+    };
+    ok
+}
+
+machine whitespace(
+    bytes: @[u8],
+    i: u64
+) -> bool8
+    requires i <= bytes.length
+    terminates by bytes.length - i
+    reaches none
+{
+    let ok: bool8 = match {
+        i == bytes.length -> true,
+        |ascii|::space(bytes[i]) || bytes[i] == 13 -> whitespace(bytes, i + 1),
+        _ -> false
+    };
+    ok
+}
+
+machine title(
+    node: |tree|::Node,
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    (node.kind in |tree|::Kind::Element) && node.start <= node.name_end && node.name_end <= bytes.length && @bytes[node.start..node.name_end] == "title"
+}
+
+machine classify(
+    node: |tree|::Node,
+    parent: |tree|::Node,
+    bytes: @[u8],
+    row: @mutable Row
+) -> Kind
+    reaches none
+{
+    let result: Kind = match {
+        node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> Kind::Unsupported,
+        node.kind in |tree|::Kind::Document -> Kind::Unsupported,
+        node.kind in |tree|::Kind::Text -> {
+            match title(parent, bytes) || whitespace(@bytes[node.start..node.stop], 0) {
+                true -> Kind::Skip,
+                false -> Kind::Unsupported
+            }
+        },
+        !(node.kind in |tree|::Kind::Element) -> Kind::Skip,
+        !(node.space in |tree|::Space::Html) || node.name_end == node.stop || bytes[node.name_end] != 0 -> Kind::Unsupported,
+        _ -> {
+            let tag: @[u8] = @bytes[node.start..node.name_end];
+            match {
+                !attributes(row, tag, @bytes[..node.stop], node.name_end + 1) -> Kind::Unsupported,
+                tag == "input" && node.first == 0 -> Kind::Input,
+                tag == "html" || tag == "head" || tag == "body" || tag == "title" || tag == "meta" -> Kind::Skip,
+                tag == "main" || tag == "form" || tag == "div" -> Kind::Skip,
+                _ -> Kind::Unsupported
+            }
+        }
+    };
+    result
+}
+
+machine visit(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [Row],
+    pos: |traversal|::Position,
+    previous: u64,
+    remaining: u64
+) -> bool8
+    requires rows.length == nodes.length, previous < rows.length
+    terminates by remaining
+    reaches none
+{
+    let id: u64 = pos.index;
+    let ok: bool8 = match {
+        pos.failed -> false,
+        id == 0 -> true,
+        remaining == 0 || id >= nodes.length || nodes[id].parent >= nodes.length -> false,
+        _ -> {
+            mutable row: Row;
+            let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
+            match classify(nodes[id], nodes[nodes[id].parent], bytes, @mutable row) {
+                Kind::Unsupported -> false,
+                Kind::Skip -> visit(nodes, bytes, rows, next, previous, remaining - 1),
+                Kind::Input -> {
+                    rows[previous].next = id;
+                    rows[id] = row;
+                    visit(nodes, bytes, rows, next, id, remaining - 1)
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Supply a fresh zeroed table with one row per DOM ID. Follow the next
+// chain from row zero only after success. Discard partial rows on failure.
+public machine project(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [Row]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        nodes.length == 0 || rows.length != nodes.length -> false,
+        _ -> {
+            let root: |tree|::Node = nodes[0];
+            match {
+                !(root.kind in |tree|::Kind::Document) || root.parent != 0 || root.next != 0 || root.previous != 0 -> false,
+                (root.first == 0) != (root.last == 0) || root.first >= nodes.length -> false,
+                nodes[root.first].parent != 0 || nodes[root.first].previous != 0 -> false,
+                _ -> {
+                    let pos: |traversal|::Position = |traversal|::Position { index: root.first, depth: 0, failed: false };
+                    visit(nodes, bytes, rows, pos, 0, nodes.length - 1)
+                }
+            }
+        }
+    };
+    ok
+}
