@@ -1,0 +1,97 @@
+# HTML input and tree construction
+
+Run these commands from the [project root](../README.md).
+
+## UTF-8 input
+
+```sh
+printf 'one\r\ntwo\r' | build/chromatic preprocess
+python3 tests/input.py -v
+```
+
+The `preprocess` command reads UTF-8 on stdin and writes normalized bytes to stdout. Each CRLF or lone CR becomes LF, including across reads. The 4096-byte buffer limits working space only. Empty input succeeds. Reported I/O failures return exit status 74. Decoding, BOM removal, character references and tokenizer-specific NUL handling belong to other stages.
+
+The command `python3 tests/input.py -v` uses Python 3.10+'s standard library, rebuilds the executable and compares five cases against expected bytes in native and Psi modes. It also runs all 363 nonempty sequences of up to five CR, LF and ordinary bytes and a 16 MiB stream through the native path.
+
+## Tokenizer diagnostics
+
+```sh
+printf '<P>hello</p>' | build/chromatic tokens | od -tc
+python3 tests/tokens.py -v
+python3 tests/html5lib.py
+```
+
+Exit 64 indicates invalid arguments. Use `tokens cdata` or `tokens plaintext` to start directly in the CDATA section or PLAINTEXT state. A CDATA terminator returns to Data.
+
+Use `tokens rcdata textarea`, `tokens rawtext style` or `tokens script script` to model text elements. Each accepts an optional last start tag of one to eight ASCII letters, covering all HTML elements that use these states. Without a last start tag, every end tag stays literal. RCDATA decodes character references. RAWTEXT and Script data preserve them. A matching end tag returns the tokenizer to Data except in double escaped Script data. The tokenizer never executes JavaScript.
+
+The default `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](../tests/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
+
+The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The system page allocator grows the name buffer on demand. Its capacity is reused across tags and released when the stream ends. Exit 71 indicates a name storage failure. The exact duplicate check scans previous names and may take quadratic time on tags with many distinct names. Address this before accepting untrusted input. Discard the entire trace on any nonzero exit. Use the separate `tree` command for automatic text state changes.
+
+The html5lib runner verifies the SHA-256 digest of each of the 13 HTML tokenizer suites in the [inventory](inventory.json) and caches them under `build/`. Each fixture runs once per initial state. The runner compares tokens and ordered parse error codes, excluding source locations, and checks the fixture, initial-state and unsupported counts per suite.
+
+The pinned corpus contains 6,820 fixtures and 7,046 initial-state cases. All 7,042 cases with UTF-8 inputs must pass. Four inputs in `unicodeCharsProblematic.test` contain unpaired surrogates, which cannot be encoded on the diagnostic interface. The runner counts those separately without replacing them. The optional `xmlViolation.test` suite checks XML infoset coercion and remains outside the HTML tokenizer totals.
+
+The [named reference generator](../tools/entities/README.md) produces the checked-in Omega data from a pinned WHATWG snapshot. Keep the [upstream notice](../tools/entities/NOTICE.txt) with binary distributions. Building the engine does not require Python or network access to WHATWG.
+
+## Committed tags
+
+```sh
+printf '<a href="x&amp;y" HREF=ignored>text</a>' | build/chromatic tags | od -tc
+python3 tests/tags.py -v
+python3 tests/tags.py --corpus
+```
+
+The `tags` command feeds tokenizer events to an Omega tag assembler. It starts in Data and emits only completed tags, without tree construction or automatic text state changes. Each record starts with `s` for a start tag, `v` for a self-closing start tag, or `e` for an end tag. NUL-terminated UTF-8 fields follow in order, starting with the tag name and then accepted attribute name and value pairs. An empty name ends the list. End tags have no attributes.
+
+One reusable buffer holds the current tag, including attribute values. Storage grows with the largest tag seen. Exit 71 reports an allocation failure. As with `tokens`, discard the diagnostic stream on any nonzero exit.
+
+The corpus check compares tag records against all 6,700 representable Data-state cases. Of these, 447 cases expect 453 tags in total. The rest must emit no records. The four unpaired-surrogate cases remain unsupported.
+
+## Native document trees
+
+After building, try a trusted UTF-8 document and run the regression checks.
+
+```sh
+printf '<title>A &amp; B</title><p>One<p>Two' | build/chromatic tree
+printf '<b>one<p>two</b>' | build/chromatic tree div
+printf '<lineargradient/><path/>' | build/chromatic tree 'svg path'
+omega build --build-dir build/tests/stack --profile default tests/omega/build.omg </dev/null
+./build/tests/stack/stack_tests </dev/null
+omega run --profile default tests/omega/build.omg </dev/null
+python3 tests/dom.py -v
+python3 tests/tree_runner.py -v
+python3 tests/trees.py --backend native --check-baseline
+```
+
+The stack tests exercise growth, lookup and removal of an open element while retaining its DOM descendants. They also check sibling links, insertion before an existing node, text coalescing on either side of a table and reparenting with cycle rejection. Formatting checks cover marker boundaries and the limit of three equivalent entries, including reordered attributes. The parser stores stable node indices and stack positions separately. Stack positions can change at every tag.
+
+The Omega parser consumes tokenizer events directly, inserts implied html, head and body elements, selects text states and coalesces text across reads. It runs offline with scripting disabled. In HTML, a start tag spelled `image` produces a void `img` element. The tokenizer and `tags` command retain the original tag name. The diagnostic prints a WPT-style tree with a final LF. Attributes retain input order in storage and sort by name in the dump. Discard output on any nonzero exit.
+
+Run `python3 tests/trees.py --backend native` for strict conformance. Any mismatch or unrun fixture returns a nonzero status. Use `--suite ruby.dat` to select one file. The optional `--check-baseline` regression check reports every mismatch and requires the exact per-file counts, failure indices and digest of failing trees in the [inventory](inventory.json). A crash or timeout always fails this check. Review each changed tree before updating a baseline.
+
+| Pinned WPT file | Total | Native passes | Native failures | Chromium passes | Unrun on each |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tests1.dat | 112 | 112 | 0 | 112 | 0 |
+| adoption01.dat | 18 | 18 | 0 | 18 | 0 |
+| adoption02.dat | 4 | 4 | 0 | 4 | 0 |
+| tables01.dat | 19 | 19 | 0 | 19 | 0 |
+| ruby.dat | 21 | 21 | 0 | 21 | 0 |
+| inbody01.dat | 4 | 4 | 0 | 4 | 0 |
+| blocks.dat | 48 | 48 | 0 | 48 | 0 |
+| namespace-sensitivity.dat | 1 | 1 | 0 | 1 | 0 |
+| plain-text-unsafe.dat | 53 | 53 | 0 | 48 | 0 |
+| foreign-fragment.dat | 66 | 66 | 0 | 66 | 0 |
+| svg.dat | 8 | 8 | 0 | 8 | 0 |
+| math.dat | 8 | 8 | 0 | 8 | 0 |
+| tests_innerHTML_1.dat | 81 | 81 | 0 | 80 | 0 |
+| tests6.dat | 52 | 52 | 0 | 52 | 0 |
+| doctype01.dat | 37 | 37 | 0 | 37 | 0 |
+| **Total** | **532** | **532** | **0** | **526** | **0** |
+
+Both backends run 344 whole documents and 188 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](inventory.json) lists the 34 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
+
+Five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. The sixth is an `input` tag in a detached `select` in `tests_innerHTML_1.dat`. See the [case analysis](plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
+
+This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Qualified attribute namespaces and template contents remain incomplete. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. Quirks mode selection remains open. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.

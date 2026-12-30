@@ -1,0 +1,97 @@
+# Verification and measurement
+
+Run these commands from the [project root](../README.md).
+
+## Verification on Linux
+
+Run one profile at a time in a clean checkout.
+Use the pinned compiler with its matching library, Python 3.10+ and Node 24.
+The first corpus run fetches pinned test data and verifies its checksums.
+The `reference` and `all` profiles also require sandboxed Chromium at the
+[inventory pin](inventory.json) and Pillow (tested with 13.0.0).
+
+```sh
+python3 tools/verify.py all --list
+python3 tools/verify.py native
+python3 tools/verify.py icu
+python3 tools/verify.py reference
+python3 tools/verify.py all
+```
+
+The native profile includes Psi checks and native agent tests without a
+Chromium dependency. The reference profile runs comparisons and shared
+automation tests. The optional `icu` profile builds separate Linux x86-64
+native tests against the system ICU 76.1 library with matching data
+(tested with Debian `libicu76` 76.1-4). The combined profile runs all
+three. Only the separate [hosted profile](hosted.md)
+runs the network-enabled HTTPS fixture target. The [encoding profile](encoding.md)
+decodes labelled HTML with the optional Strings package. The separate
+[shaping profile](shaping.md) exercises a Linux x86-64 native
+HarfBuzz boundary with pinned DejaVu Sans. Run `python3 tools/verify.py shaping`
+with the documented system libraries. Add the pinned Chromium installation
+and use `python3 tools/verify.py shaping-reference` to compare text widths
+and glyph counts. The [outline profile](outlines.md) compares
+every unhinted glyph in the pinned font with fontTools 4.61.1.
+Run `python3 tools/verify.py outlines` for that optional comparison.
+Run `python3 tools/verify.py latin-reference` for [document layout](latin.md)
+with the same verified face, or `python3 tools/verify.py latin` without Chromium.
+Use `python3 tools/verify.py latin-pixels-reference` for [Latin PNG output](latin.md#painting)
+and the measured differences from Chromium. The `latin-pixels` profile
+checks the same native images against the Python renderer offline.
+The [coverage profile](coverage.md) tests individual glyph masks
+against polygon and quadratic references with `python3 tools/verify.py coverage`.
+The pure font decoder checks run under `native` and `all`. The catalogue checks all declared test commands, implementation paths and dependency edges
+before execution. Each run creates a private directory under `build/` with
+individual logs and a `report.json` updated after each command. A failed
+build stops execution to avoid stale binaries. Other failures are recorded
+and the runner continues. Any failed or unrun command fails the run.
+
+Report totals count commands. Read the logs for case counts, known
+reference differences and unsupported inputs. Matching a recorded
+baseline can include known failures, such as the six Chromium tree cases.
+The [100-command run at 8565195](verification-8565195.md) covers
+Ahem layout, ICU and a separate hosted HTTPS profile.
+The [84-command run at 5ed1e80](verification-5ed1e80.md) records
+the first complete inventory run with the pure URL constructors. See also
+the [57-command run at 966be24](verification-966be24.md) and the
+[first full inventory run](verification-e05713d.md). Each report
+covers only the listed revision and links to raw screenshot measurements
+where available.
+
+## Headless reference
+
+Run the [Chromium adapter](../tools/reference/README.md) explicitly on a trusted static fixture. This Node 24 tool is separate from the native engine. The comparison suite requires the exact Chromium version and CDP revision recorded in the inventory.
+
+```sh
+printf '<title>Example</title><button>Next</button>' | node tools/reference/chromium.mjs
+node --test tools/reference/*.test.mjs tests/reference.mjs
+python3 tests/blink.py -v
+python3 tests/trees.py --backend chromium --check-baseline
+```
+
+The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. The markup checks compare ordered attributes, DOCTYPE fields, processing instructions and 1,029 comment tokens against Blink DOM data in static fixtures. A browser upgrade fails the pin check until the reference is reviewed.
+
+Processing instructions such as `<?pi>` emit a target and data. Invalid and reserved targets become comments. A known difference between stages is visible with `<?a x\0y>`, where `\0` denotes a NUL byte. The [HTML processing instruction data state](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-data-state) appends that byte to the token. Pinned Blink exposes U+FFFD in its DOM. The comparison checks both stages, including the same replacement at the native DOM boundary.
+
+## Agent screenshot measurements
+
+Build Chromatic first, then run the [probe](../tests/measure.py) on Linux
+x86-64. The paired run uses the pinned Chromium and Pillow. Native-only
+runs need Node and the Python standard library.
+
+```sh
+python3 tests/measure.py --backend native --repeats 1
+python3 tests/measure.py --repeats 3 >build/agent-measurements.json
+```
+
+Each trial starts a fresh Node worker and explicitly selects a backend.
+Both documents contain the same 256 two-pixel stripes. One sheet has two
+matching rules and the other has 64. Each element matches one rule. The
+probe checks every capture against independently constructed RGB bytes.
+
+The JSON separates browser setup, page open through first PNG and two
+repeat captures on the same page. Timings include transport and encoding.
+They exclude Node startup, validation and teardown. The RSS sample sums
+live worker descendants after capture, excluding Node. It double-counts
+shared pages and can miss short-lived allocations. A missing measurement
+has a null value and reason. Use dedicated hardware for comparisons.
