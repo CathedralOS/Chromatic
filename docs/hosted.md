@@ -1,0 +1,139 @@
+# Trusted HTTPS fixtures
+
+Run these commands from the [project root](../README.md).
+
+## Opt-in HTTPS fixture rendering
+
+The separate [hosted target](../targets/hosted/build.omg) exercises real HTTPS navigation
+for **trusted test fixtures** on Linux x86-64. The default application still
+has no network dependency. This target gives native libraries process
+privileges, including filesystem and network access. Only use trusted local
+libraries, resolver configuration, URLs and peers. These tests do not
+establish safety for arbitrary web content.
+
+Check out [Network](https://github.com/CathedralOS/Network/commit/c43552368b46f3154a64c63c4f693c993e9a3f3e)
+and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
+beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
+and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
+`python3-h2`) for an independent HTTP/2 peer.
+Run `python3 tools/verify.py hosted` for the recorded profile. It checks
+that both siblings are clean Git checkouts at the exact revisions before
+building and running the following commands. This check detects revision
+drift. Use trusted worktrees and trusted system libraries.
+
+```sh
+omega build build.omg </dev/null
+omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null
+python3 tests/hosted.py -v
+```
+
+The suite needs Node 24 for the [named-fixture agent test](../tools/automation/README.md#trusted-https-fixtures).
+It creates an ephemeral certificate and loopback HTTPS server. It
+checks the actual requested paths, including fragment removal and relative
+redirects, and compares the final PNG byte for byte against offline output.
+It also checks refusal without a PNG for an unrelated trust anchor,
+failed HTTP status, wrong content type or digest, malformed UTF-8 and a
+response one byte above the decoded body limit.
+
+For a known fixture, supply the canonical permitted HTTPS origin without
+a trailing slash, initial URL, absolute PEM trust bundle path and lowercase
+SHA-256 of the expected decoded document. Obtain that digest independently
+from the trusted fixture before navigation.
+
+```sh
+timeout 45 build/targets/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" >page.png
+```
+
+For an offline consumer, append `document` as the final argument to
+obtain the verified HTML before newline normalization. The binary
+response consists of the following fields, in order.
+
+| Bytes | Field |
+| --- | --- |
+| 4 | ASCII `CHD1` |
+| 1 | Number of redirects, 0 through 5 |
+| 4 | Final request URL byte length, unsigned big-endian, 1 through 8,192 |
+| variable | Canonical final request URL, without fragment |
+| 1 | Reserved zero |
+| 4 | Body byte length, unsigned big-endian, at most 262,144 |
+| variable | Exact pinned body bytes |
+
+Require a successful process exit and one complete frame with no
+trailing bytes. Discard the entire output on failure. Request URLs
+can contain sensitive query data. Protect the arguments and output.
+The response carries no network authority. Passing the bytes to the
+offline session creates a fresh static document with no live origin or
+subresource loading.
+
+Only same-origin HTTPS is permitted, with at most five redirects and no
+userinfo. A successful document must be UTF-8, exactly text/html, status
+200, at most 256 KiB after decoding and match the supplied digest. The pin
+protects the renderer input. It does not restrict IP ranges or replace
+certificate verification. The host provider has a five-second socket
+timeout. Supervise total time externally. The default PNG and document
+modes have no cookie jar, subresource fetching or script execution.
+
+### Linked stylesheet fixture
+
+Use this separate PNG mode for a trusted page that links one to eight stylesheets.
+Supply the document SHA-256 digest followed by the mode and one SHA-256
+digest per stylesheet, in DOM order. Each digest covers the decoded UTF-8
+bytes of one resource. Repeat a digest for repeated links.
+
+```sh
+timeout 75 build/targets/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" stylesheet "$CSS_SHA256" "$SECOND_CSS_SHA256" >styled.png
+```
+
+This mode uses Network's strict URL and IDNA handling and one fresh private
+navigation session per invocation. The grant covers the entire origin.
+Each resource is limited to 64 KiB and five same-origin HTTPS redirects.
+Cookies can flow between permitted requests, including redirects. Session
+state is discarded at process exit. Use only a dedicated fixture origin.
+
+The document pin must match before parsing and link discovery. Use
+`<!doctype html>` and attached `<link rel="stylesheet" href="…">` elements.
+An optional `integrity` attribute may accompany these two attributes in
+any order. Before sending any stylesheet request, check all metadata,
+check the link count against the digest count and
+resolve every href against the final document URL. Reject any forbidden
+origin at this stage. The `stylesheet` mode loads sheets serially. Each must have status 200,
+exactly text/css and its own matching digest. A failed check stops further
+requests. Each verified sheet joins the cascade at its link's position.
+CSS bytes never pass through the HTML tokenizer. A caller should bound the
+whole run as shown above, including all redirects.
+
+Use `parallel` in place of `stylesheet` to authorize concurrent GETs to the
+same origin. All initial requests can reach the peer before any stylesheet
+pin is checked. Choose this only when the resources are independent and
+you permit that disclosure. Requests share one cookie snapshot. Apply
+response cookie changes in document order. Follow allowed redirects
+individually after the batch, checking the grant again at each hop.
+These requests bypass the resource cache. A failed check produces no PNG.
+The profile allows up to 128 KiB encoded and 64 KiB decoded per sheet.
+The initial group and each redirected fetch have a ten-second deadline.
+Set an external deadline for the entire render.
+
+With HTTP/2 the provider can multiplex the initial requests. The hosted
+test waits for both stylesheet requests on one connection before sending
+gzip responses in reverse order. It checks pixels against inline CSS and
+checks that a failed caller pin withholds the entire image. HTTP/1.1
+connections are also allowed.
+
+For a link with `integrity="sha384-…"`, supply the standard padded
+base64 digest of the decoded stylesheet. Generate it locally with
+`openssl dgst -sha384 -binary style.css | openssl base64 -A`. This strict
+profile accepts one to eight ASCII whitespace-separated sha256, sha384
+or sha512 tokens in up to 1024 bytes. Reject unknown algorithms, malformed
+base64, missing padding and options before contacting any stylesheet
+endpoint. One digest at the strongest listed algorithm must match. A
+weaker match cannot override it. The caller's SHA-256 pin is always
+checked independently. The profile supports same-origin responses only.
+
+The fixture rejects base elements, other links, media conditions, foreign
+elements and nested imports. These restrictions leave the offline renderer
+and the named-fixture document format unchanged.
+
+Exit 64 indicates usage, 77 indicates an origin or URL refusal, 69 indicates
+fetch failure (including certificate validation and response limits), and
+65 indicates a rejected response, redirect or document. Renderer errors
+propagate to the caller.

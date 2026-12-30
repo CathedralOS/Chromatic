@@ -1,0 +1,223 @@
+# Style, layout and paint
+
+Run these commands from the [project root](../README.md).
+
+## CSS color values
+
+The first CSS module parses single values independently of the DOM. It accepts
+the 148 named colors, 3, 4, 6 and 8 digit hex colors, `transparent`,
+`currentColor`, `inherit`, `initial` and `unset`. Keywords use ASCII case
+folding. Comments and whitespace can surround a token.
+
+Comma-separated `rgb()` and `rgba()` accept three decimal numbers or three
+percentages, plus optional alpha as a number or percentage. The parser
+clamps each channel, then rounds to the nearest byte with ties upward.
+Modern space-separated syntax, exponents, escapes, system colors and other
+functions remain open.
+
+```sh
+omega build --build-dir build/tests/rgb --profile rgb tests/omega/build.omg </dev/null
+build/tests/rgb/rgb_tests </dev/null
+omega run --profile rgb tests/omega/build.omg </dev/null
+```
+
+The separate color and declaration suite uses the following commands.
+
+```sh
+omega build --build-dir build/tests/colors --profile color tests/omega/build.omg </dev/null
+python3 tests/colors.py
+```
+
+The [runner](../tests/colors.py) reads 685 data rows from five pinned CSS Color
+WPT files without executing their scripts. It checks validity and sRGB bytes
+on native and Psi. The computed-value examples use the same red parent color
+as the fixtures. Each executable also runs 37 local color checks, 40 declaration
+checks and 17 sizing checks.
+The declaration tests exercise inline `color` and `background-color` values,
+source order, `!important`, inheritance and recovery after invalid syntax.
+A flag reports rejected declarations. Recovery stops beyond 64 nested blocks.
+### Inline dimensions
+
+Computed rows retain `width` and `height` as `auto` or a nonnegative length
+in units of 1/64 CSS pixel. Supported inputs include decimal `px`, unitless
+zero, `inherit`, `initial` and `unset`. Nonzero negative sizes, percentages,
+exponents and other units are rejected. Values above 33,554,428px saturate.
+The `style` command still prints only colors and declaration status.
+
+### Compound selectors
+
+The [selector matcher](../source/subsystems/css/selectors.omg) takes a lowercase
+HTML element name and accepted DOM attributes. It checks every member of a
+comma-separated list, including nonmatching members. Each compound can
+combine a type or `*` with class and ID selectors. HTML type names ignore
+ASCII case. IDs and class tokens use exact case. Unescaped ASCII identifiers
+and comments between complete tokens are supported. Combinators, namespaces,
+escapes and pseudo-classes remain open.
+
+```sh
+omega build --build-dir build/tests/selectors --profile selector tests/omega/build.omg </dev/null
+build/tests/selectors/selector_tests </dev/null
+omega run --profile selector tests/omega/build.omg </dev/null
+```
+
+### Embedded stylesheets
+
+```sh
+printf '<!doctype html><style>.sky{height:40px;background-color:teal}</style><div class=sky>' | build/chromatic png >build/sky.png
+python3 tests/sheets.py -v
+python3 tests/sheet_blink.py -v
+```
+
+Use trusted, modern HTML documents with attribute-free `<style>` elements
+and up to 1,024 flat rules in total. The supported properties are `color`,
+`background-color`, single-color `background`, `width`, `height` and
+`display` with `none` or `block`. Each property is selected by
+importance, inline priority, selector specificity and document order.
+Later sheets can style earlier elements. Unsupported selectors, at-rules,
+nesting, unsupported declarations in a sheet and mixing rules with foreign
+elements give exit 65 before `style`, `boxes` or `png` writes any output.
+
+### Document colors
+
+```sh
+printf '<div style="color:teal"><p style="background-color:currentColor">Hi' | build/chromatic style
+python3 tests/styles.py -v
+python3 tests/style_blink.py -v
+```
+
+The `style` diagnostic parses a trusted document in Omega and emits one row
+per attached element in document order. Each row contains foreground and
+background in `#rrggbbaa` form, an inline declaration status and the local
+element name. A row marked `partial` had at least one invalid or unsupported
+declaration. An `ok` row can have no inline style. The status covers only
+that element's style attribute.
+
+The initial foreground is black and the initial background is transparent.
+The diagnostic ignores external sheets, user agent rules and
+presentation attributes. CSSOM serialization remains pending.
+The Blink comparisons use a separate script-disabled Chromium process under
+a light color scheme. They check computed values on selected fixtures,
+including reparented nodes and 256 alpha levels.
+
+## Native block geometry
+
+```sh
+printf '<!doctype html><div style="width:50.5px;height:20px"></div>' | build/chromatic boxes
+python3 tests/boxes.py -v
+python3 tests/box_blink.py -v
+```
+
+Each line gives `x y width height name` in document order. All four numbers
+are integers in 1/64 CSS pixel units. Compare with Chromium at 800×600,
+device scale one, without scrollbars. The body has an 8px default margin.
+Children can overflow fixed heights. The diagnostic handles `html`, `body`,
+`div`, `main`, `section`, `header`, `footer`, `nav`, `article` and `aside`.
+
+A `display:none` element generates no boxes for itself or its descendants.
+A hidden `html` produces zero rows and a white page. A hidden `body` cannot
+supply the canvas background. Explicit `display:block` is supported on the
+listed block elements.
+
+Use trusted fixtures with a modern HTML doctype. Missing or non-HTML
+doctypes, visible text, unsupported inline declarations, unsupported links,
+`hidden` and `dir` on rendered blocks give exit 65. Legacy doctype IDs,
+other browser defaults, presentational attributes and quirks mode are
+outside the comparison scope.
+
+## Controlled text layout and paint
+
+The CSS fixture shorthand recognizes `font:20px/20px Ahem` and
+`font:20px/20px DejaVuSans` as separate faces. The second name is a
+single controlled family identifier. Neither enables automatic font loading.
+The style computation follows importance, specificity and declaration
+order. A child specifying its own face overrides an inherited one.
+Ordinary and Ahem rendering reject visible blocks selecting DejaVuSans.
+
+For static font tests, select `boxes-ahem` or `png-ahem` and specify
+`font:20px/20px Ahem` in the document. The computed face inherits. These
+modes use metrics and rectangles verified against WPT Ahem 1.50. They
+load no system or page fonts. This fixture path is separate from ordinary
+screenshots, agent sessions and hosted navigation.
+
+```sh
+printf '<!doctype html><div style="width:99px;font:20px/20px Ahem;color:navy">AB CD' | build/chromatic boxes-ahem
+printf '<!doctype html><div style="width:99px;font:20px/20px Ahem;color:navy">AB CD' | build/chromatic png-ahem >build/words.png
+python3 tests/ahem_font.py
+python3 tests/text.py -v
+python3 tests/ahem.py --backend native
+python3 tests/ahem.py --backend chromium
+```
+
+Visible text must be left-to-right leaf content with opaque color and
+an integral line origin. Use ASCII letters, digits, ampersands and
+collapsible spaces, tabs or line breaks. The document can contain at
+most 4,096 ink glyphs. A word can overflow its containing block.
+The [comparison](plan.md#native-rendering) uses an 800×600 content
+viewport with scrollbars hidden. Use `--platform-scrollbars` with the
+Chromium command to reproduce two known differences.
+
+## Native screenshots
+
+```sh
+printf '<!doctype html><body style="background-color:navy"><div style="height:40px;background-color:gold">' | build/chromatic png >build/example.png
+python3 tests/paint.py -v
+python3 tests/paint_blink.py -v
+```
+
+The `png` command takes the same trusted inputs as `boxes` and writes
+one 800×600 opaque RGB8 image on stdout. It paints inline and embedded
+`background-color` in normal flow, clips at the viewport and propagates
+the root or body background over white. It runs offline without Chromium.
+Discard output on any nonzero exit. Ordinary screenshots do not support
+visible text, scrollbars, image loading or script execution yet.
+
+The first test runs the native executable with an empty PATH and a fresh
+working directory. The separate differential suite needs pinned Chromium,
+Node 24 and Pillow (tested with 13.0.0). It compares all RGB pixels in 29
+documents at scale one, including five sweeps of all 256 alpha values.
+
+To test the rasterizer directly with both native and Psi, run the following
+from the repository root. The 3×2 fixture exercises overlapping translucent
+fills, clipping and paint order independent of node IDs. Separate checks
+reject invalid dimensions, inconsistent buffers and malformed traversal links.
+
+```sh
+omega build --build-dir build/tests/raster --profile raster tests/omega/build.omg </dev/null
+build/tests/raster/raster_tests </dev/null
+omega run --profile raster tests/omega/build.omg </dev/null
+```
+
+## WPT rendering pairs
+
+```sh
+python3 tests/reftests.py -v
+python3 tests/reftests.py --compare-chromium -v
+```
+
+The first command renders the pinned HTML files unchanged with the native
+binary. The second also requires an exact RGB match with Chromium for **each
+file**, including references. Only the test-to-reference check applies WPT
+fuzzy metadata. The runner accepts one relative `rel=match` reference
+and optional reference-specific numerical ranges. It checks the observed
+maximum channel difference and count of differing pixels against the
+inventory. Three infrastructure pairs test the comparison rules themselves. One CSS
+Color pair tests clamping in a translucent legacy RGB background. Three
+CSS Backgrounds pairs check canvas propagation under `display:none`.
+
+Layout ignores links whose `rel` is exactly `match`, `mismatch`, `author` or
+`help`. The engine never fetches an `href`. The test runner downloads only
+inventory entries and checks their SHA-256 digests.
+
+## PNG encoder
+
+```sh
+omega build --build-dir build/tests/png --profile png tests/omega/build.omg </dev/null
+python3 tests/encoder.py -v
+```
+
+The [encoder](../source/subsystems/graphics/png.omg) takes tightly packed,
+top-down RGB8 data. Each dimension must be between 1 and 4096. Call
+`required` for the exact output size. Invalid dimensions return zero.
+The encoder uses uncompressed DEFLATE blocks and takes 1,443,663 bytes
+for 800×600. The test harness validates the PNG chunks and scanlines
+with Python's standard library and compares native and Psi bytes.

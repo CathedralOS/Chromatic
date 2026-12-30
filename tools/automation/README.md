@@ -68,7 +68,7 @@ the executable by SHA-256. The process retains one parsed DOM. Requests
 run in order with a ten-second deadline per operation. Unexpected exits
 fail subsequent captures. The driver never restarts a document.
 
-Use the [native block subset](../../README.md#native-block-geometry).
+Use the [native block subset](../../docs/rendering.md#native-block-geometry).
 Unsupported layout fails at capture. Closing a document releases the process.
 Ending the callback cancels remaining sessions and waits for process exit.
 This transport has no sandbox for untrusted HTML.
@@ -231,7 +231,7 @@ deadlines and terminate abandoned sessions.
 
 ## Trusted HTTPS fixtures
 
-Use the [hosted build and loopback test](../../README.md#opt-in-https-fixture-rendering)
+Use the [hosted build and loopback test](../../docs/hosted.md)
 on Linux x86-64. In this separate workflow the caller grants one canonical
 HTTPS origin, an absolute PEM trust path and a fixed list of names, URLs
 and independently obtained body digests. Use trusted fixtures only.

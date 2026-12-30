@@ -20,6 +20,20 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [tools/automation](../tools/automation) | Agent-facing browser API with explicit backend selection and scoped handles. |
 | [tools/reference](../tools/reference) | Offline Chromium fixtures and differential probes. |
 
+## Dependency direction
+
+Keep parsing, style, layout and graphics algorithms under `source/subsystems/`.
+These modules do not import `source/application/`. The application layer
+assembles them into streams, sessions and render operations. Consumers
+choose capabilities and optional providers in their own build plans.
+When a consumer needs an internal helper, first decide whether the helper
+is a useful engine API or belongs in an engine-local test.
+
+Keep build outputs, downloaded corpora and temporary experiments under
+the ignored `build/` directory. Document new user workflows in the
+corresponding [subsystem guide](../README.md#engine-guides). The root
+README covers the quick start, agent entry point and navigation.
+
 ## Adding a target or test
 
 Keep reusable code in the engine. The engine has no dependency on a
