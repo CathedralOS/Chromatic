@@ -1,7 +1,6 @@
 """Compare native query results with querySelectorAll on pinned Chromium."""
 from itertools import permutations, product
 from random import Random
-from subprocess import PIPE, run
 import unittest
 
 from ..corpus import ROOT, UPSTREAM
@@ -428,14 +427,26 @@ class DocumentQueries(unittest.TestCase):
         self.assertEqual(len(set(selectors)), 87)
         self.compare([{"html": html, "selectors": selectors}])
 
-        # A second :has() in the same outer compound exceeds the native
-        # grammar, even when the two functions occupy separate :is() arms.
+        # Both alternatives need their own predicate result.
         selector = ':is(div:has(input), svg:has(a))'
         inputs = [{"html": html, "selectors": [selector]}]
         self.assertEqual(capture("queries", inputs, root=ROOT, pin=UPSTREAM["chromium"]), [[[5, 13]]])
-        actual = run([ROOT / "build/chromatic", "query", selector], cwd=ROOT, input=html.encode(),
-                     stdout=PIPE, timeout=5)
-        self.assertEqual((actual.returncode, actual.stdout), (65, b""))
+        self.assertEqual(query(html, selector), [5, 13])
+
+    def test_repeated_relative_predicates(self):
+        html = ('<!doctype html><main><div><i></i><b></b></div><div><i></i></div>'
+                '<div><b></b></div><div></div><aside><i><b></b></i></aside>'
+                '<svg><a href="ok"/></svg></main>')
+        arms = ['i', '> b', '+ div', '~ aside', '> i + b', '> b, + aside', 'em, i > b', ':link']
+        selectors = [f'div:has({a}):has({b})' for a, b in product(arms, repeat=2)]
+        selectors += [f':is(div:has({a}), aside:has({b}))' for a, b in product(arms, repeat=2)]
+        selectors += [f':has({a}):not(:has({b}))' for a, b in product(arms, repeat=2)]
+        selectors += ['main:has(i):has(b) div:has(> i):not(:has(b))',
+                      'div:has(> i, + aside):has(~ svg, i):has(b)',
+                      ':where(div:has(i), svg:has(a)):not(:has(b))',
+                      ':has(svg):is(:has(aside), :has(i)):not(:has(em))']
+        self.assertEqual(len(set(selectors)), 196)
+        self.compare([{"html": html, "selectors": selectors}])
 
     def test_relative_chains(self):
         html = ('<!doctype html><main><div><b></b><i></i>gap<!--c--><em></em></div>'

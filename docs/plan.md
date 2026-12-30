@@ -392,11 +392,11 @@ not grant input or navigation permissions. The pinned WPT closest
 fixture passes 28/29 cases on native and 29/29 on Chromium. Row 25
 requires form validation for `:invalid`. Native handles lists of
 relative chains inside `:has()` across all four combinators. It agrees
-with Chromium on 87 of 88 single-step queries and all 264 chain and list
-queries. Native refuses `:is(div:has(input), svg:has(a))`, which returns
-positions 5 and 13 in Chromium. Native passes 51/53 cases in two WPT fixtures for `:has()`.
-Complex selectors inside `:is()` and multiple `:has()` predicates on one
-compound remain open.
+with Chromium on all 88 single-step queries, 264 chain and list queries
+and 196 queries with multiple predicates. In particular,
+`:is(div:has(input), svg:has(a))` returns positions 5 and 13 on both
+backends. Native passes 51/53 cases in two WPT fixtures for `:has()`.
+Complex selectors inside `:is()` remain open.
 For mixed HTML, SVG and MathML documents, [tag lookup](../source/subsystems/dom/elements.omg)
 supports qualified names and namespace lookups. Class lookup also
 uses the same element records and document order. Only full quirks
