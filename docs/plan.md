@@ -210,12 +210,15 @@ absolute and relative HTTP(S) URLs with ASCII domains and IPv4. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 200 valid and 102 invalid cases, with zero failures and
-685 unrun. Of those, 677 use unsupported syntax or bases and eight require query
+Native and Psi match 202 valid and 155 invalid cases, with zero failures and
+630 unrun. Of those, 622 use unsupported syntax or bases and eight require query
 parameter serialization. The runner checks the digest of unrun indices
 so changes in coverage are visible. Invalid syntax, unsupported behavior
 and exhausted storage have separate outcomes.
 
+The authority parser splits the port and path before decoding host
+bytes. For example, `%3A80` in the host fails domain validation and
+`%30x7f.1` becomes `127.0.0.1`. Non-ASCII and IDNA labels remain open.
 The [IPv4 pass](../source/subsystems/url/ipv4.omg) checks the final label
 before numeric conversion. For example, a final `09` selects the IPv4
 parser and fails octal validation. With `123site` the host stays a domain.
