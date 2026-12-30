@@ -155,6 +155,9 @@ if (mode === 'invalid') {
     const page = await browser.openURL(item);
     const previous = await page.navigation();
     assert.equal(previous.cacheStatus, 'network');
+    // The DNS relay requires proof of the first page before it can
+    // interpret a reset as the client closing a completed exchange.
+    process.stdout.write('1');
     const events = browser.networkEvents();
     const hit = assert.rejects(page.navigateURL(item), /transport failed/);
     assert.equal((await events.next()).value.kind, 'start');
