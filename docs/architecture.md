@@ -37,7 +37,16 @@ Keep dependencies between subsystem directories acyclic. The verification
 runner checks formatted Omega imports in every subsystem, including files
 outside the selected profile. It resolves local imports inside the engine
 and rejects missing modules, cycles and imports from the application,
-tests or optional packages. When moving a module, update its imports
+tests or optional packages.
+
+The runner also resolves local imports from application code, build plans,
+Omega tests and optional targets. It checks references to
+`{chromatic_engine}`, `{chromatic_fixture}` and `{chromatic_navigation}`
+against their own package roots. Missing external checkouts do not block
+these checks. Omega still resolves symbols, visibility and capability
+grants when building each profile.
+
+When moving a module, update its imports
 and [inventory](inventory.json) references together. The verifier checks
 local file paths in unit fields such as `source`, `traversal` and
 `resolver`. The `chromium` field refers to the upstream checkout.
