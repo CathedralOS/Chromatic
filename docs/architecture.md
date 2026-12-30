@@ -114,7 +114,8 @@ The [JavaScript scanner](javascript.md) borrows decoded UTF-8 and
 returns token spans and diagnostics. The parser owns lexical goals and
 strictness. The engine needs no process services or sibling checkout.
 The optional [Unicode target](../targets/javascript/) binds Strings
-providers for names, lexical lookahead and property escapes. Keep Unicode
+providers for names, lexical lookahead, property escapes and raw
+UTF-8 characters inside quoted expression operands. Keep Unicode
 tables in Strings and language rules in [the engine](../source/subsystems/javascript/).
 The [runtime](../source/subsystems/javascript/runtime/) owns primitive
 operations. It consumes values independently of parser state and has

@@ -39,7 +39,7 @@ machine deliver(
 
 // Allocate only for visited quoted tokens. The cursor advances after
 // complete decoding. A failed call publishes no span or partial string.
-machine atom(
+machine atom<const Read: |text|::Decode>(
     raw: @[u8],
     offset: u64,
     units: @mutable [u16],
@@ -52,7 +52,7 @@ machine atom(
         raw.length == 0 || (raw[0] != 34 && raw[0] != 39) -> deliver(|literal|::atom(raw), offset),
         start > units.length -> Step::Stop { result: Result::Limit },
         _ -> {
-            let decoded: |quoted|::Result = |quoted|::decode::<|text|::defer>(raw, false, @mutable units[start..]);
+            let decoded: |quoted|::Result = |quoted|::decode::<Read>(raw, false, @mutable units[start..]);
             match decoded.status {
                 |quoted|::Status::Full -> Step::Stop { result: Result::Limit },
                 |quoted|::Status::Ready -> {
@@ -69,7 +69,7 @@ machine atom(
 
 // Descend to the left child first. The start of the final child's
 // contiguous subtree gives the left root without searching or copying.
-machine enter(
+machine enter<const Read: |text|::Decode>(
     source: @[u8],
     nodes: @[|tree|::Node],
     index: u64,
@@ -87,7 +87,7 @@ machine enter(
             let node: |tree|::Node = nodes[index];
             match {
                 node.start > node.stop || node.stop > source.length -> limit,
-                node.form in |tree|::Form::Atom -> atom(@source[node.start..node.stop], node.start, units, cursor),
+                node.form in |tree|::Form::Atom -> atom::<Read>(@source[node.start..node.stop], node.start, units, cursor),
                 index == 0 || depth >= frames.length -> limit,
                 _ -> {
                     frames[depth] = Frame::First { parent: index };
@@ -148,7 +148,7 @@ machine resume(
     step
 }
 
-machine run(
+machine run<const Read: |text|::Decode>(
     source: @[u8],
     nodes: @[|tree|::Node],
     frames: @mutable [Frame],
@@ -168,11 +168,11 @@ machine run(
             match current {
                 Step::Stop { result as stopped } -> stopped,
                 Step::Enter { index } -> {
-                    let next: Step = enter(source, nodes, index, frames, depth, units, cursor);
+                    let next: Step = enter::<Read>(source, nodes, index, frames, depth, units, cursor);
                     match {
-                        !(next in Step::Enter) -> run(source, nodes, frames, units, cursor, depth, next, remaining - 1),
+                        !(next in Step::Enter) -> run::<Read>(source, nodes, frames, units, cursor, depth, next, remaining - 1),
                         depth >= frames.length -> Result::Limit,
-                        _ -> run(source, nodes, frames, units, cursor, depth + 1, next, remaining - 1)
+                        _ -> run::<Read>(source, nodes, frames, units, cursor, depth + 1, next, remaining - 1)
                     }
                 },
                 Step::Return { value } ->
@@ -181,8 +181,8 @@ machine run(
                         _ -> {
                             let next: Step = resume(source, nodes, value, @mutable frames[depth - 1], @units[..]);
                             match next in Step::Enter {
-                                true -> run(source, nodes, frames, units, cursor, depth, next, remaining - 1),
-                                false -> run(source, nodes, frames, units, cursor, depth - 1, next, remaining - 1)
+                                true -> run::<Read>(source, nodes, frames, units, cursor, depth, next, remaining - 1),
+                                false -> run::<Read>(source, nodes, frames, units, cursor, depth - 1, next, remaining - 1)
                             }
                         }
                     }
@@ -195,7 +195,7 @@ machine run(
 // costs one Enter and at most one Return, including the root. The
 // caller owns all scratch space. Only a returned String span requires
 // keeping its units alive. No realm or host I/O is available.
-public machine evaluate(
+public machine evaluate_with<const Read: |text|::Decode>(
     source: @[u8],
     nodes: @mutable [|tree|::Node],
     frames: @mutable [Frame],
@@ -211,8 +211,21 @@ public machine evaluate(
         |lower|::Result::Ready { count } ->
             match {
                 count == 0 || count > nodes.length || count > 0x7fffffffffffffff -> Result::Limit,
-                _ -> run(source, @nodes[..count], frames, units, @mutable cursor, 0, Step::Enter { index: count - 1 }, count * 2)
+                _ -> run::<Read>(source, @nodes[..count], frames, units, @mutable cursor, 0, Step::Enter { index: count - 1 }, count * 2)
             }
     };
     result
+}
+
+// Standalone evaluation has no non-ASCII source decoder. Unicode
+// escapes remain available without the optional Strings dependency.
+public machine evaluate(
+    source: @[u8],
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [Frame],
+    units: @mutable [u16]
+) -> Result
+    reaches none
+{
+    evaluate_with::<|text|::defer>(source, nodes, frames, units)
 }
