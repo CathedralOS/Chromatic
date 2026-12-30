@@ -63,7 +63,7 @@ For example, `#\31 0` matches `id="10"` and `.one\,two` matches the single
 class `one,two`. Escaped punctuation stays in the token. A final
 backslash contributes U+FFFD. A backslash followed by a newline rejects
 the list. Escapes in attribute names, unquoted operands and pseudo-class
-names remain open, as do namespaces.
+names remain open. Stylesheets do not yet accept namespace prefixes.
 
 [Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
@@ -185,9 +185,22 @@ paragraphs with neither condition. The [compound scanner](../source/subsystems/c
 keeps the enclosing match and list result in a stack of 16 frames.
 It checks every argument even after a match. Empty arguments, invalid
 list members, pseudo-elements and deeper nesting reject the whole query.
-Combinators inside negation remain unsupported. The any-namespace
-universal `*|*` matches every element in the supported HTML documents.
-Active foreign content still rejects the query.
+Combinators inside negation remain unsupported.
+
+Document queries support [namespace prefixes](https://drafts.csswg.org/selectors-4/#type-ns)
+on type and universal selectors. In an HTML-only tree, `*|div` matches
+HTML divs and `*|*` matches all elements. The selectors `|div` and `|*`
+require elements with no namespace, so both are valid and match nothing.
+The parsed attributes of those HTML elements have no namespace.
+Both `[|title]` and `[*|title]` match a title attribute. The prefix
+in `[|lang|=en]` leaves the value operator `|=` intact.
+
+Comments can separate a prefix from its local name. Whitespace inside
+the name, an undeclared prefix, or a missing local name invalidates
+the whole list. Active foreign elements still reject CSS queries.
+The [Chromium comparison](../tests/css/query_blink.py) checks 36
+combinations on a static HTML tree. The four WPT rows requiring
+namespace mutations remain separate.
 
 The [language matcher](../source/subsystems/css/matching/lang.omg)
 accepts one unescaped basic range. For example, `:lang(en)` matches
