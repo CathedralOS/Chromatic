@@ -61,6 +61,29 @@ class URLBatch(unittest.TestCase):
             with self.subTest(url=case):
                 self.assertEqual(result, {"failure": True})
 
+    def test_ipv6(self):
+        rows = native("native", [
+            ("https://[0:0:0:0:0:0:0:1]:0443/x", None),
+            ("../b", "http://[::FFFF:192.0.2.128]:08080/a"),
+            ("//[2001:0DB8::1]:?q", "http://base"),
+            ("http://[1:2:3:4:5:6::8]:9#f", None),
+        ])
+        self.assertEqual(rows[0]["href"], "https://[::1]/x")
+        self.assertEqual(rows[0]["origin"], "https://[::1]")
+        self.assertEqual(rows[1]["href"], "http://[::ffff:c000:280]:8080/b")
+        self.assertEqual(rows[1]["hostname"], "[::ffff:c000:280]")
+        self.assertEqual(rows[1]["origin"], "http://[::ffff:c000:280]:8080")
+        self.assertEqual(rows[2]["href"], "http://[2001:db8::1]/?q")
+        self.assertEqual(rows[3]["href"], "http://[1:2:3:4:5:6:0:8]:9/#f")
+
+    def test_invalid_brackets(self):
+        cases = ["[]", "[", "[::1", "[::1]x", "[::1]1", "x[::]", "a]",
+                 "[::1]:65536", "[::1]::", "[::1]]", "[::%31]", "[fe80::1%25eth0]"]
+        rows = native("native", [(f"http://{host}/", None) for host in cases])
+        for host, row in zip(cases, rows, strict=True):
+            with self.subTest(host=host):
+                self.assertEqual(row, {"failure": True})
+
     def test_ipv4(self):
         rows = native("native", [
             ("https://0x7f.01:0443/x", None),
