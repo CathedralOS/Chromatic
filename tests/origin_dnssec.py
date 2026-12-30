@@ -149,6 +149,7 @@ class Validated(SignedZone, unittest.TestCase):
         self.addCleanup(server.server_close)
         server.socket = context.wrap_socket(server.socket, server_side=True)
         self.requests = server.seen = []
+        server.keep_styles = False
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 3)
