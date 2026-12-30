@@ -126,6 +126,8 @@ def checks():
     yield "quic", "python3 tests/quic.py -v"
     yield "quic-dnssec", "omega build --build-dir build/targets/origin_quic_dnssec --profile dnssec targets/origin_quic/build.omg </dev/null"
     yield "quic-dnssec", "python3 tests/origin_quic_dnssec.py -v"
+    yield "quic-doq", "omega build --build-dir build/targets/origin_quic_doq --profile doq targets/origin_quic/build.omg </dev/null"
+    yield "quic-doq", "python3 tests/origin_doq.py -v"
     yield "gecko-reference", "python3 -m tests.css.query_gecko"
     yield "reference", "python3 -m tests.css.query_blink -v"
     yield "reference", "python3 -m tests.css.selectors --backend chromium --check-baseline"
@@ -189,7 +191,7 @@ def digest(path):
 def check_dependencies(suite, upstream):
     # Fixed sibling paths match the optional build plans. Never fetch a dependency or
     # choose a path from metadata. Check before running either build plan.
-    siblings = {"quic-dnssec": ("Network", "Cryptography"), "dnssec": ("Network", "Cryptography"),
+    siblings = {"quic-doq": ("Network", "Cryptography"), "quic-dnssec": ("Network", "Cryptography"), "dnssec": ("Network", "Cryptography"),
                 "quic": ("Network", "Cryptography"), "hosted": ("Network", "Cryptography"), "encoding": ("Strings",),
                 "encoding-reference": ("Strings",)}
     for name in siblings.get(suite, ()):
@@ -205,7 +207,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
         "encoding", "encoding-reference", "gecko-reference", "parse-reductions", "test262-index", "test262-reference",
-        "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "shaping", "shaping-reference",
+        "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
     ))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
@@ -226,7 +228,7 @@ def main():
         selected.add("shaping")
     if args.suite == "all":
         selected = {"build", "native", "icu", "reference"}
-    if selected & {"native", "reference", "gecko-reference", "hosted", "dnssec", "quic", "quic-dnssec", "encoding"}:
+    if selected & {"native", "reference", "gecko-reference", "hosted", "dnssec", "quic", "quic-dnssec", "quic-doq", "encoding"}:
         selected.add("build")
     steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
              for group, command in checks() if group in selected]

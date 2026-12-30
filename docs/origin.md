@@ -19,7 +19,8 @@ bundle path in `caFile`. The origin determines the port. The original
 hostname remains the HTTP authority, TLS server name and certificate
 identity. Direct HTTPS connections use the numeric peer. The default
 profile performs no name lookup. The optional [DNSSEC profile](#dnssec)
-adds an independent resolver grant. Neither profile requests a proxy or
+adds an independent resolver grant. The [DoQ profile](#confirm-a-site-with-dns-over-quic)
+requires a matching HTTP/3 binding and address. These profiles request no proxy or
 an alternative service. Keep the trust file and
 executables stable for the session. The native code, its dependencies
 and the server must be trusted. Never take the grant from a document.
@@ -275,6 +276,54 @@ wrong trust, cancellation and signed address mismatches. A redirect
 upgrades through HSTS. Two compressed stylesheets share one connection.
 The rendered PNG must match the inline CSS fixture after a subsequent
 navigation fails.
+
+## Confirm a site with DNS over QUIC
+
+Set `doq` on a single-site HTTP/3 grant to require the trusted resolver to
+confirm service and address before every page and redirect hop.
+
+```js
+await withOrigin({
+  backend: 'native',
+  origin: 'https://page.example.test:8443',
+  peer: '127.0.0.1',
+  http3Source: '127.0.0.1',
+  caFile: '/run/example/site.pem',
+  doq: {
+    identity: 'resolver.test',
+    source: '127.0.0.1',
+    peer: '127.0.0.1',
+    port: 853,
+    caFile: '/run/example/resolver.pem'
+  }
+}, async browser => {
+  const page = await browser.openURL('https://page.example.test:8443/news');
+  await page.close();
+});
+```
+
+The [DoQ worker](../targets/origin_quic/doq.omg) receives separate numeric
+grants for DNS and the original site. It asks for an HTTPS binding with
+explicit `h3` on the approved host and port, then checks the site address
+against A or AAAA records on another stream of the same resolver connection.
+For this example the owner is `_8443._https.page.example.test` and the
+record must name the target `page.example.test.`. A missing binding, an
+incompatible offer or a changed address refuses the load. Hints cannot
+authorize a peer. Each lookup and GET share a five-second budget.
+
+The resolver can observe the requested site. Both PEM files extend
+provider roots. This profile trusts the resolver's answers and performs
+no local DNSSEC validation. Use the [signed profile](#validated-quic) when
+local verification is required. Credentials can be omitted or same-origin.
+The DoQ worker accepts individual document loads only. Linked CSS,
+alternate ports, cross-origin grants, page groups, pooling and other
+optional exchanges are unavailable. An AbortSignal terminates the worker.
+
+Run `python3 tools/verify.py quic-doq` with the [HTTP/3 prerequisites](hosted.md#http3-loopback-fixtures)
+and Knot DNS 3.4.6. Set `KNOTD` and `KNOTC` for nonstandard executable
+locations. The isolated loopback test updates both address families while
+a session is open and checks that refused navigation preserves the document,
+history and rendered pixels.
 
 ## Live HTTP/3
 
