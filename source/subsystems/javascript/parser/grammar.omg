@@ -8,6 +8,8 @@ public data Phase [copy] {
     case Bound;
     case Initializer;
     case Reference;
+    case Restricted;
+    case Call;
     case Arguments;
     case Property;
     case End;
@@ -100,7 +102,8 @@ machine primary(
             let reference: bool8 = |words|::identifier_reference(word, context(strict));
             match {
                 statement && raw == "var" -> Action::Advance { phase: Phase::Binding },
-                raw == "true" || raw == "false" || raw == "null" -> complete,
+                raw == "true" || raw == "false" || raw == "null" || raw == "this" -> complete,
+                strict && (word in |words|::Class::RestrictedBinding) -> Action::Advance { phase: Phase::Restricted },
                 reference -> Action::Advance { phase: Phase::Reference },
                 _ -> Action::Unsupported
             }
@@ -117,6 +120,30 @@ machine primary(
     action
 }
 
+machine assignment(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    raw == "=" || raw == "+=" || raw == "-=" || raw == "*=" || raw == "**=" || raw == "/=" || raw == "%=" || raw == "<<=" || raw == ">>=" || raw == ">>>="
+        || raw == "&=" || raw == "|=" || raw == "^=" || raw == "&&=" || raw == "||=" || raw == "??="
+}
+
+// Each operator requires a fresh assignment expression. A property
+// always establishes a new target, even on a restricted name or call.
+// Leave direct assignments to call results for the web legacy rules.
+machine target(
+    phase: Phase
+) -> Action
+    reaches none
+{
+    transition phase {
+        Phase::Reference -> Action::Advance { phase: Phase::Initializer },
+        Phase::Call -> Action::Unsupported,
+        _ -> Action::Invalid
+    }
+}
+
 // A completed argument resumes the same suffix grammar as a call
 // result. Until other delimiters are supported, a count of open calls
 // suffices. No argument list or syntax tree is allocated here.
@@ -130,7 +157,7 @@ public machine step(
     reaches none
 {
     let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";";
-    let complete: bool8 = (phase in Phase::Reference) || (phase in Phase::End) || (phase in Phase::StringStatement);
+    let complete: bool8 = (phase in Phase::Reference) || (phase in Phase::Restricted) || (phase in Phase::Call) || (phase in Phase::End) || (phase in Phase::StringStatement);
     let action: Action = match {
         phase in Phase::Binding -> binding(token.kind, raw, strict),
         phase in Phase::Property ->
@@ -142,18 +169,19 @@ public machine step(
         depth > 0 && terminator -> Action::Invalid,
         phase in Phase::Arguments ->
             match {
-                raw == ")" -> Action::Advance { phase: Phase::End },
+                raw == ")" -> Action::Advance { phase: Phase::Call },
                 raw == "," -> Action::Invalid,
                 _ -> primary(token.kind, raw, token.start, false, strict)
             },
-        (phase in Phase::Initializer) && terminator -> Action::Invalid,
+        (phase in Phase::Initializer) && (terminator || raw == "," || raw == ")") -> Action::Invalid,
         terminator -> Action::Advance { phase: Phase::Statement },
         (phase in Phase::Bound) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
+        complete && (token.kind in |lex|::Kind::Punctuation) && assignment(raw) -> target (phase),
         complete && (token.kind in |lex|::Kind::Template) -> template(token.kind, true),
         complete && raw == "." -> Action::Advance { phase: Phase::Property },
         complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
         complete && depth > 0 && raw == "," -> Action::Advance { phase: Phase::Arguments },
-        complete && depth > 0 && raw == ")" -> Action::Advance { phase: Phase::End },
+        complete && depth > 0 && raw == ")" -> Action::Advance { phase: Phase::Call },
         (phase in Phase::Statement) || (phase in Phase::Initializer) -> primary(token.kind, raw, token.start, phase in Phase::Statement, strict),
         _ -> Action::Unsupported
     };
@@ -172,7 +200,7 @@ public machine separates(
 {
     transition {
         !token.line -> false,
-        !((phase in Phase::StringStatement) || (phase in Phase::End) || (phase in Phase::Bound)) -> false,
+        !((phase in Phase::StringStatement) || (phase in Phase::End) || (phase in Phase::Call) || (phase in Phase::Bound)) -> false,
         (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) -> true,
         token.kind in |lex|::Kind::Identifier -> raw != "in" && raw != "instanceof",
         _ -> false
