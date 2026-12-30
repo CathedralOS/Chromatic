@@ -224,17 +224,20 @@ in a syntax tree, runtime semantics or Test262 execution.
 
 Run `python3 tools/verify.py value-reference` with the same pinned tools.
 The [offline generator](../tests/javascript/value_reference.mjs) builds
-10,755 distinct expressions. There are 14 single operands, 70 prefix cases,
+10,859 distinct expressions. There are 14 single operands, 70 prefix cases,
 4,312 binary pairs, 480 ungrouped chains, 968 grouped chains, 186 radix
 cases, 198 decimal fast path cases, 52 wider decimal cases, 308 bitwise
 cases, 144 remainder cases, 2,418 string cases, 185 concatenations,
 616 conditionals, 108 `typeof` expressions, 504 numeric string cases,
-56 whitespace cases and 136 mixed additions. Each Boolean, null and
-undefined appears on both sides of 13 strings and four nested operands. Twelve operations cover each of 42 string spellings.
+56 whitespace cases, 136 mixed additions and 104 Number formatting cases.
+Each Boolean, null and undefined appears on both sides of 13 strings
+and four nested operands. Add each of 52 Number expressions to an
+empty string on the left and a ten-character string on the right.
+The inputs include subnormals, infinities, NaN and values near powers
+of ten. Twelve operations cover each of 42 numeric string spellings.
 Whitespace cases put each of 25 whitespace or line terminator characters
 and three lookalikes both around and inside a number.
-For each of 27 primitive
-operands, compare the type name, a second `typeof`, a concatenated
+For each of 27 primitive operands, compare the type name, a second `typeof`, a concatenated
 name and the type of a selected conditional arm.
 The conditional cases exercise the truth values of
 14 primitives, including NaN, both zero signs and a nonempty string
@@ -293,6 +296,13 @@ negative dividend and three divisors. Express both magnitudes as integer
 multiples of the smallest positive subnormal. Compute their integer
 remainder and restore the dividend sign, including on zero. Check the
 full returned bit pattern.
+
+A third [native check](../tests/javascript/formatting.py) covers 12,282
+Number spellings. For each finite exponent field, select six significands
+with alternating signs and supply 31 significant digits in scientific
+notation. CPython supplies independent shortest round-trip digits.
+Adjust the decimal point, exponent style and zero sign to ECMAScript
+rules, then compare the entire UTF-16 result.
 
 To isolate arithmetic cost, build the optional native
 [remainder timing probe](../tests/omega/javascript/runtime/remainder_range.omg).

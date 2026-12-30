@@ -1,0 +1,112 @@
+use subsystems/infra/decimal/dyadic.omg;
+
+// The first digit is at 10^power. Count zero signals a failed bound.
+public data Digits [copy] {
+    coefficient: u64;
+    count: u64;
+    power: i32;
+}
+
+const FIRST: u64 = 100000000000000000;
+const CARRY: u64 = 1000000000000000000;
+
+// A candidate exactly on a midpoint is admissible only for an even
+// binary significand. The sticky bit distinguishes a true equality
+// from an endpoint whose first 18 digits happen to match.
+machine above_lower(
+    digits: u64,
+    power: i32,
+    low: |dyadic|::Head,
+    even: bool8
+) -> bool8
+    reaches none
+{
+    transition {
+        power != low.power -> power > low.power,
+        digits != low.digits -> digits > low.digits,
+        _ -> even && !low.sticky
+    }
+}
+
+machine below_upper(
+    digits: u64,
+    power: i32,
+    high: |dyadic|::Head,
+    even: bool8
+) -> bool8
+    requires power <= 308
+    reaches none
+{
+    let p: i32 = match digits == CARRY { true -> power + 1, false -> power };
+    let d: u64 = match digits == CARRY { true -> FIRST, false -> digits };
+    transition {
+        p != high.power -> p < high.power,
+        d != high.digits -> d < high.digits,
+        _ -> even || high.sticky
+    }
+}
+
+// Try decimal grids from one through seventeen significant digits.
+// On the first grid intersecting the interval, choose the nearest
+// admissible point. An exact tie goes to the even decimal coefficient.
+machine choose(
+    low: |dyadic|::Head,
+    center: |dyadic|::Head,
+    high: |dyadic|::Head,
+    even: bool8,
+    step: u64,
+    count: u64
+) -> Digits
+    requires step >= 10, step <= FIRST, count <= 17
+    requires center.digits >= FIRST, center.digits < CARRY, center.power <= 308
+    terminates by step
+    reaches none
+{
+    let floor: u64 = center.digits / step;
+    let rest: u64 = center.digits % step;
+    let down: u64 = center.digits - rest;
+    let up: u64 = down + step;
+    let a: bool8 = above_lower(down, center.power, low, even);
+    let b: bool8 = below_upper(up, center.power, high, even);
+    let nearer: bool8 = rest > step / 2 ||
+        (rest == step / 2 && (center.sticky || (floor & 1u64) != 0));
+    transition {
+        b && (!a || nearer) && up == CARRY -> Digits { coefficient: 1, count: 1, power: center.power + 1 },
+        b && (!a || nearer) -> Digits { coefficient: floor + 1, count: count, power: center.power },
+        a -> Digits { coefficient: floor, count: count, power: center.power },
+        step < 100 || count >= 17 -> Digits { coefficient: 0, count: 0, power: 0 },
+        _ -> choose(low, center, high, even, step / 10, count + 1)
+    }
+}
+
+// Input is the magnitude of a finite, nonzero binary64 value. Work
+// in quarter ulps. At a power of two above the smallest normal, the
+// spacing on the low side is half the spacing on the high side.
+public machine magnitude(
+    bits: u64
+) -> Digits
+    requires bits > 0, bits < 0x7ff0000000000000
+    reaches none
+{
+    let field: u64 = (bits >> 52u64) & 0x7ffu64;
+    let fraction: u64 = bits & 0xfffffffffffffu64;
+    let biased: u64 = match field == 0 { true -> 1, false -> field };
+    let m: u64 = match field == 0 { true -> fraction, false -> fraction + 0x10000000000000 };
+    let below: u64 = match field > 1 && fraction == 0 { true -> 1, false -> 2 };
+    let seed: u64 = m * 4;
+    let invalid: Digits = Digits { coefficient: 0, count: 0, power: 0 };
+    let result: Digits = match {
+        biased == 0 || biased >= 2047 || seed <= below || seed > 0x7ffffffffffffc -> invalid,
+        _ -> {
+            let low: |dyadic|::Head = |dyadic|::expand(seed - below, biased);
+            let center: |dyadic|::Head = |dyadic|::expand(seed, biased);
+            let high: |dyadic|::Head = |dyadic|::expand(seed + 2, biased);
+            match low.digits == 0 || high.digits == 0 ||
+                center.digits < FIRST || center.digits >= CARRY || center.power > 308 {
+                true -> invalid,
+                false -> choose(low, center, high, (m & 1u64) == 0, FIRST, 1)
+            }
+        }
+    };
+    result
+}

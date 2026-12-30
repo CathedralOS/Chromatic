@@ -1,0 +1,128 @@
+use subsystems/infra/decimal/shortest.omg;
+use {omega}/language/core/float/float.omg as ieee;
+
+// Fill right to left, consuming trailing whole-number zeroes before
+// the coefficient. Leading fractional zeroes follow from division.
+machine fill(
+    output: @mutable [u8],
+    stop: u64,
+    point: u64,
+    padding: u64,
+    coefficient: u64
+) -> bool8
+    requires stop <= output.length
+    terminates by stop
+    reaches none
+{
+    let ok: bool8 = match {
+        stop == 0 -> coefficient == 0 && padding == 0,
+        stop - 1 == point -> {
+            output[stop - 1] = 46;
+            fill(output, stop - 1, point, padding, coefficient)
+        },
+        padding > 0 -> {
+            output[stop - 1] = 48;
+            fill(output, stop - 1, point, padding - 1, coefficient)
+        },
+        _ -> {
+            output[stop - 1] = (48u64 + coefficient % 10) as u8;
+            fill(output, stop - 1, point, 0, coefficient / 10)
+        }
+    };
+    ok
+}
+
+machine exponent(
+    power: i32,
+    output: @mutable [u8]
+) -> u64
+    requires power >= -324, power <= 308
+    reaches none
+{
+    let n: u64 = match power < 0 { true -> (0 - power) as u64, false -> power as u64 };
+    let width: u64 = match { n >= 100 -> 3, n >= 10 -> 2, _ -> 1 };
+    let result: u64 = match output.length >= width + 2 {
+        true -> {
+            output[0] = 101;
+            output[1] = match power < 0 { true -> 45, false -> 43 };
+            match fill(@mutable output[2..], width, width, 0, n) {
+                true -> width + 2,
+                false -> 0
+            }
+        },
+        false -> 0
+    };
+    result
+}
+
+// ECMAScript uses fixed notation for decimal powers -6 through 20.
+// Outside that range, keep one digit before the point and always
+// include a sign on the exponent.
+machine render(
+    digits: |shortest|::Digits,
+    output: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let p: i32 = digits.power;
+    let n: u64 = digits.count;
+    let result: u64 = match {
+        n == 0 || n > 17 || p < -324 || p > 308 -> 0,
+        _ -> {
+            let scientific: bool8 = p < -6 || p > 20;
+            let point: u64 = match scientific || p < 0 { true -> 1, false -> (p + 1) as u64 };
+            let leading: u64 = match p < 0 && p >= -6 { true -> (0 - p) as u64, false -> 0 };
+            let pad: u64 = match point > n { true -> point - n, false -> 0 };
+            let size: u64 = match n + leading > point { true -> n + leading + 1, false -> point };
+            match {
+                size > output.length -> 0,
+                _ -> {
+                    let ok: bool8 = fill(output, size, point, pad, digits.coefficient);
+                    match {
+                        !ok -> 0,
+                        !scientific -> size,
+                        _ -> {
+                            let suffix: u64 = exponent(p, @mutable output[size..]);
+                            match suffix == 0 || suffix > output.length - size {
+                                true -> 0,
+                                false -> size + suffix
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// A negative fixed-point value may need a sign, "0.", five zeroes
+// and 17 significant digits. Zero count signals failure.
+public machine finite(
+    value: f64,
+    output: @mutable [u8; 25]
+) -> u64
+    reaches none
+{
+    let bits: u64 = |ieee|::to_bits(value);
+    let magnitude: u64 = bits & 0x7fffffffffffffffu64;
+    let result: u64 = match {
+        magnitude < 1 -> {
+            output[0] = 48;
+            1
+        },
+        magnitude >= 0x7ff0000000000000 -> 0,
+        _ -> {
+            let digits: |shortest|::Digits = |shortest|::magnitude(magnitude);
+            match bits == magnitude {
+                true -> render(digits, @mutable output[..]),
+                false -> {
+                    output[0] = 45;
+                    let size: u64 = render(digits, @mutable output[1..]);
+                    match size == 0 || size > 24 { true -> 0, false -> size + 1 }
+                }
+            }
+        }
+    };
+    result
+}
