@@ -20,6 +20,8 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, ':focus'), [])
         self.assertEqual(query(source, 'input:not(:FOCUS)'), [3, 4])
         self.assertEqual(query(source, 'body:has(> :focus)'), [])
+        self.assertEqual(query(source, ':focus-within'), [])
+        self.assertEqual(query(source, 'html:not(:focus-within) body'), [2])
 
     def test_foreign_elements(self):
         source = ('<!doctype html><a>HTML</a><svg><a class=Blue></a><lineargradient/>'
