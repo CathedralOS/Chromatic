@@ -168,19 +168,21 @@ types. The matcher rejects counts that exceed a byte.
 
 [Document queries](rendering.md#document-queries) use the parsed mode to
 match class and ID selectors. The native engine agrees with pinned Chromium
-on 216/216 selector lists over 36 local documents. A separate seeded
+on 234/234 selector lists over 39 local documents. A separate seeded
 comparison matched 400/400 generated lists over two trees in quirks and
 standards modes. Four more selector patterns exercise all 64 three-link
 combinations each, with 256/256 matches. Attribute equality agrees on
 204/204 queries across 51 names in two modes with and without the ASCII
 case-insensitive flag. All six attribute operators agree on 120/120
-queries spanning ten operands and both flag settings. The comparison checks
+queries spanning ten operands and both flag settings. The form state
+comparison matched 16/16 ordered lists over all 64 combinations of six
+boolean attributes in one document. The comparison checks
 the ordered element positions, including empty attributes, duplicate IDs,
 foster parenting, inert templates and retired bodies. Active SVG and MathML remain open.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. Native
-matches 138 and rejects 55. Chromium matches all 193 static cases. Next
+matches 142 and rejects 51. Chromium matches all 193 static cases. Next
 expand coverage of escapes, type indexing and functional pseudo-classes.
 
 The `style` diagnostic resolves attached elements in preorder, including nodes

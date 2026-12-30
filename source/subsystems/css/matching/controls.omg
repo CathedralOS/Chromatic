@@ -1,0 +1,179 @@
+use subsystems/dom/attributes.omg;
+use subsystems/dom/tree.omg;
+use subsystems/dom/traversal.omg;
+
+// Selector state for static HTML controls. It confers no interaction
+// authority. An arbitrary element with a disabled attribute is neither.
+public data State [copy] {
+    case Neither;
+    case Enabled;
+    case Disabled;
+    case Invalid;
+}
+
+data Kind [copy] {
+    case Other;
+    case Control;
+    case Select;
+    case Fieldset;
+    case Legend;
+    case Option;
+    case Group;
+    case Stop;
+    case Invalid;
+}
+
+machine kind(
+    node: |tree|::Node,
+    bytes: @[u8]
+) -> Kind
+    reaches none
+{
+    let result: Kind = match {
+        !(node.kind in |tree|::Kind::Element) -> Kind::Invalid,
+        !(node.space in |tree|::Space::Html) -> Kind::Other,
+        node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Kind::Invalid,
+        _ -> {
+            let tag: @[u8] = @bytes[node.start..node.name_end];
+            match {
+                tag == "input" || tag == "textarea" || tag == "button" -> Kind::Control,
+                tag == "select" -> Kind::Select,
+                tag == "fieldset" -> Kind::Fieldset,
+                tag == "legend" -> Kind::Legend,
+                tag == "option" -> Kind::Option,
+                tag == "optgroup" -> Kind::Group,
+                tag == "datalist" || tag == "hr" -> Kind::Stop,
+                _ -> Kind::Other
+            }
+        }
+    };
+    result
+}
+
+machine own(
+    node: |tree|::Node,
+    bytes: @[u8]
+) -> State
+    reaches none
+{
+    let result: State = match {
+        node.name_end >= node.stop || node.stop > bytes.length -> State::Invalid,
+        _ ->
+            match |attributes|::lookup(@bytes[..node.stop], "disabled", node.name_end + 1) {
+                |attributes|::Lookup::Absent -> State::Enabled,
+                |attributes|::Lookup::Value { start as _, stop as _ } -> State::Disabled,
+                _ -> State::Invalid
+            }
+    };
+    result
+}
+
+// The first legend child exempts its own subtree, even when the
+// fieldset has other elements before that legend.
+machine legend(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    remaining: u64
+) -> State
+    terminates by remaining
+    reaches none
+{
+    let prev: |traversal|::Position = |traversal|::previous_element(nodes, id);
+    let result: State = match {
+        prev.failed || prev.index >= nodes.length || remaining == 0 -> State::Invalid,
+        prev.index == 0 -> State::Enabled,
+        _ ->
+            match kind(nodes[prev.index], bytes) {
+                Kind::Invalid -> State::Invalid,
+                Kind::Legend -> State::Disabled,
+                _ -> legend(nodes, bytes, prev.index, remaining - 1)
+            }
+    };
+    result
+}
+
+machine fieldset(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64
+) -> State
+    requires id < nodes.length, nodes[id].parent < nodes.length
+    reaches none
+{
+    let result: State = match own(nodes[nodes[id].parent], bytes) {
+        State::Disabled ->
+            match kind(nodes[id], bytes) {
+                Kind::Invalid -> State::Invalid,
+                Kind::Legend -> legend(nodes, bytes, id, nodes.length),
+                _ -> State::Disabled
+            },
+        State::Enabled -> State::Enabled,
+        _ -> State::Invalid
+    };
+    result
+}
+
+// Ordinary controls inherit from every disabled fieldset except through
+// its first legend. Options and groups first look for an owning select.
+// Pinned Chromium includes that select's disabled state in both queries.
+machine inherit(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    choice: bool8,
+    remaining: u64
+) -> State
+    terminates by remaining
+    reaches none
+{
+    let result: State = match {
+        remaining == 0 || id == 0 || id >= nodes.length -> State::Invalid,
+        _ -> {
+            let parent: u64 = nodes[id].parent;
+            match {
+                parent == 0 -> State::Enabled,
+                parent == id || parent >= nodes.length -> State::Invalid,
+                _ -> {
+                    let category: Kind = kind(nodes[parent], bytes);
+                    let select: bool8 = choice && (category in Kind::Select);
+                    let step: State = match {
+                        category in Kind::Invalid -> State::Invalid,
+                        choice && ((category in Kind::Stop) || (category in Kind::Option)) -> State::Neither,
+                        select || (choice && (category in Kind::Group)) -> own(nodes[parent], bytes),
+                        !choice && (category in Kind::Fieldset) -> fieldset(nodes, bytes, id),
+                        _ -> State::Enabled
+                    };
+                    match step {
+                        State::Enabled -> inherit(nodes, bytes, parent, choice && !select, remaining - 1),
+                        State::Neither -> State::Enabled,
+                        _ -> step
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine state(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64
+) -> State
+    requires id < nodes.length
+    reaches none
+{
+    let category: Kind = kind(nodes[id], bytes);
+    let result: State = match {
+        category in Kind::Invalid -> State::Invalid,
+        (category in Kind::Other) || (category in Kind::Legend) || (category in Kind::Stop) -> State::Neither,
+        _ ->
+            match own(nodes[id], bytes) {
+                State::Disabled -> State::Disabled,
+                State::Enabled -> inherit(nodes, bytes, id, (category in Kind::Option) || (category in Kind::Group), nodes.length),
+                _ -> State::Invalid
+            }
+    };
+    result
+}
