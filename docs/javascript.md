@@ -101,10 +101,19 @@ In either Unicode mode, the [property escape reader](../source/subsystems/javasc
 checks the spelling of `\p{…}` and `\P{…}` before consulting Unicode data.
 Only the six [nonbinary property names and aliases](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/table-nonbinary-unicode-properties.html)
 can precede `=`. Values require ASCII letters, digits or underscores.
-For example, `\p{ASCII=Y}` is invalid. Defer well-formed values until
-the Unicode alias lookup is available. In legacy mode, escaped `p`
+For example, `\p{ASCII=Y}` is invalid. In legacy mode, escaped `p`
 and `P` are ordinary characters and the following braces retain their
 usual quantifier rules.
+
+The standalone parser defers property values that need Unicode data.
+The [optional Script parser](../targets/javascript/script.omg) supplies
+the same Strings revision for names, lookahead and property values.
+It accepts lone general categories and checks named values for
+`General_Category`, `Script` and `Script_Extensions`. Names are
+case-sensitive. For example, `\p{sc=Grek}` is valid and `\p{sc=grek}`
+is invalid. A lone name outside the category table may be a binary
+property. Defer it until that grammar is available. No lookup here
+tests a scalar against a property.
 
 The parser counts open groups and tracks whether a quantifier can follow.
 An unmatched closing parenthesis points to itself. An unclosed group
@@ -345,6 +354,7 @@ token or production. For example, `var a = ;` lacks an initializer and
 is invalid, while a destructuring declaration is unsupported. The default
 entry point uses the standalone scanner. Supply the same name and
 lookahead providers as the token reader to `parse_with` for Unicode names.
+Use `parse_with_properties` to supply an additional property resolver.
 No result implies that the script was executed.
 
 ## Verification
