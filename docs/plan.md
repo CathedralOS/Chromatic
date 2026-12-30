@@ -206,12 +206,12 @@ as `%20`. WPT and Node reject that host. Follow the
 when handling forbidden domain code points.
 
 The [native record](../source/subsystems/url/absolute.omg) handles
-absolute and relative HTTP(S) URLs with ASCII domains and IPv4. The
+absolute and relative HTTP(S) URLs with ASCII domains, IPv4 and IPv6. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 202 valid and 155 invalid cases, with zero failures and
-630 unrun. Of those, 622 use unsupported syntax or bases and eight require query
+Native and Psi match 216 valid and 197 invalid cases, with zero failures and
+574 unrun. Of those, 566 use unsupported syntax or bases and eight require query
 parameter serialization. The runner checks the digest of unrun indices
 so changes in coverage are visible. Invalid syntax, unsupported behavior
 and exhausted storage have separate outcomes.
@@ -224,7 +224,13 @@ before numeric conversion. For example, a final `09` selects the IPv4
 parser and fails octal validation. With `123site` the host stays a domain.
 The canonical host in each successful record is also used for the origin.
 
-Next extend host parsing, query serialization, credentials,
+[IPv6](../source/subsystems/url/ipv6.omg) accepts embedded IPv4 only as
+four decimal octets without leading zeros. The parser keeps a separate
+41-byte buffer for the canonical host since even a single compressed
+zero can expand during serialization. The authority parser recognizes
+a port only after the closing bracket.
+
+Next extend scheme support, IDNA, query serialization, credentials,
 non-special schemes and file paths. Separate opaque origin identity
 from the string `null`. Parsing alone grants no network authority.
 

@@ -1,0 +1,265 @@
+// https://url.spec.whatwg.org/#concept-ipv6-parser
+// A compressed address is expanded to exactly eight 16-bit pieces.
+// Index 9 marks the absence of a compression marker.
+const NO_GAP: u64 = 9;
+
+machine separator(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length || input[i] == 58 || input[i] == 46 -> i,
+        _ -> separator(input, i + 1)
+    }
+}
+
+machine number(
+    input: @[u8],
+    i: u64,
+    radix: u32,
+    value: u32
+) -> u32
+    requires i <= input.length, radix <= 16
+    terminates by input.length - i
+    reaches none
+{
+    let result: u32 = match {
+        input.length == 0 || input.length > 4 || value > 65535 -> 65536,
+        i == input.length -> value,
+        _ -> {
+            let byte: u8 = input[i];
+            let digit: u32 = match {
+                byte >= 48 && byte <= 57 -> (byte - 48) as u32,
+                byte >= 65 && byte <= 70 -> (byte - 55) as u32,
+                byte >= 97 && byte <= 102 -> (byte - 87) as u32,
+                _ -> 16
+            };
+            match digit >= radix {
+                true -> 65536,
+                false -> number(input, i + 1, radix, value * radix + digit)
+            }
+        }
+    };
+    result
+}
+
+// An embedded IPv4 address has four decimal octets with no leading
+// zeros. Standalone IPv4 host syntax would also allow octal and hex.
+machine tail(
+    input: @[u8],
+    i: u64,
+    count: u64,
+    packed: u64
+) -> u64
+    requires i <= input.length, count <= 3
+    terminates by input.length - i
+    reaches none
+{
+    let stop: u64 = separator(input, i);
+    let octet: u64 = number(@input[i..stop], 0, 10, 0) as u64;
+    transition {
+        octet > 255 || packed > 0xffffff -> 0x100000000,
+        stop - i > 1 && input[i] == 48 -> 0x100000000,
+        count == 3 && stop == input.length -> packed * 256 + octet,
+        count == 3 || stop == input.length || input[stop] != 46 -> 0x100000000,
+        _ -> tail(input, stop + 1, count + 1, packed * 256 + octet)
+    }
+}
+
+// Shift the suffix backwards to open a gap for one or more zeros.
+// The pieces array is initially zeroed.
+machine expand(
+    pieces: @mutable [u32],
+    count: u64,
+    gap: u64,
+    end: u64
+) -> bool8
+    requires end <= pieces.length
+    terminates by end
+    reaches none
+{
+    let ok: bool8 = match {
+        gap == NO_GAP -> count == end,
+        gap > count || count >= end -> false,
+        gap == count -> true,
+        _ -> {
+            let piece: u32 = pieces[count - 1];
+            pieces[end - 1] = piece;
+            pieces[count - 1] = 0;
+            expand(pieces, count - 1, gap, end - 1)
+        }
+    };
+    ok
+}
+
+machine read(
+    input: @[u8],
+    i: u64,
+    pieces: @mutable [u32],
+    count: u64,
+    gap: u64
+) -> bool8
+    requires i <= input.length, pieces.length == 8
+    terminates by input.length - i
+    reaches none
+{
+    let stop: u64 = separator(input, i);
+    let ok: bool8 = match {
+        i == input.length -> expand(pieces, count, gap, 8),
+        stop == i || count >= 8 -> false,
+        stop < input.length && input[stop] == 46 -> {
+            let address: u64 = tail(input, i, 0, 0);
+            match count > 6 || address > 0xffffffff {
+                true -> false,
+                false -> {
+                    pieces[count] = (address >> 16u64) as u32;
+                    pieces[count + 1] = (address & 65535u64) as u32;
+                    expand(pieces, count + 2, gap, 8)
+                }
+            }
+        },
+        _ -> {
+            let word: u32 = number(@input[i..stop], 0, 16, 0);
+            pieces[count] = word;
+            match {
+                word > 65535 -> false,
+                stop == input.length -> expand(pieces, count + 1, gap, 8),
+                input.length - stop < 2 -> false,
+                input[stop + 1] != 58 -> read(input, stop + 1, pieces, count + 1, gap),
+                gap != NO_GAP -> false,
+                _ -> read(input, stop + 2, pieces, count + 1, count + 1)
+            }
+        }
+    };
+    ok
+}
+
+data Run [copy] {
+    start: u64;
+    length: u64;
+}
+
+// Only a strictly longer run of at least two zeros replaces the first.
+machine longest(
+    pieces: @[u32],
+    i: u64,
+    start: u64,
+    best: Run
+) -> Run
+    requires start <= i, i <= pieces.length
+    terminates by pieces.length - i
+    reaches none
+{
+    transition {
+        i == pieces.length -> best,
+        pieces[i] != 0 -> longest(pieces, i + 1, i + 1, best),
+        i > start && i + 1 - start > best.length -> longest(pieces, i + 1, start, Run { start: start, length: i + 1 - start }),
+        _ -> longest(pieces, i + 1, start, best)
+    }
+}
+
+machine word(
+    value: u32,
+    output: @mutable [u8],
+    i: u64,
+    shift: u32
+) -> u64
+    requires shift <= 12
+    terminates by shift
+    reaches none
+{
+    let digit: u8 = ((value >> shift) & 15u32) as u8;
+    let end: u64 = match {
+        i >= output.length -> 0,
+        _ -> {
+            output[i] = match digit < 10 {
+                true -> digit + 48,
+                false -> digit + 87
+            };
+            match shift < 4 {
+                true -> i + 1,
+                false -> word(value, output, i + 1, shift - 4)
+            }
+        }
+    };
+    end
+}
+
+// https://url.spec.whatwg.org/#concept-ipv6-serializer
+machine serialize(
+    pieces: @[u32],
+    i: u64,
+    run: Run,
+    output: @mutable [u8],
+    cursor: u64
+) -> u64
+    requires i <= pieces.length
+    ensures result <= output.length
+    terminates by pieces.length - i
+    reaches none
+{
+    let result: u64 = match {
+        cursor == 0 || cursor >= output.length -> 0,
+        i == pieces.length -> {
+            output[cursor] = 93;
+            cursor + 1
+        },
+        output.length - cursor < 2 -> 0,
+        i == run.start && run.length > 1 && run.length <= pieces.length - i -> {
+            output[cursor] = 58;
+            output[cursor + 1] = 58;
+            serialize(pieces, i + run.length, run, output, cursor + 2)
+        },
+        _ -> {
+            let start: u64 = match i == 0 || (i >= run.start && i - run.start == run.length) {
+                true -> cursor,
+                false -> {
+                    output[cursor] = 58;
+                    cursor + 1
+                }
+            };
+            let value: u32 = pieces[i];
+            let shift: u32 = match {
+                value >= 4096 -> 12,
+                value >= 256 -> 8,
+                value >= 16 -> 4,
+                _ -> 0
+            };
+            let end: u64 = word(value, output, start, shift);
+            serialize(pieces, i + 1, run, output, end)
+        }
+    };
+    result
+}
+
+// Supply only the bytes inside the brackets. Output includes both brackets.
+// Eight four-digit pieces, seven colons and two brackets fit in 41 bytes.
+public machine parse(
+    input: @[u8],
+    output: @mutable [u8]
+) -> u64
+    requires output.length >= 41
+    ensures result <= 41
+    reaches none
+{
+    mutable pieces: [u32; 8];
+    let valid: bool8 = match input.length >= 2 && input[0] == 58 && input[1] == 58 {
+        true -> read(input, 2, @mutable pieces[..], 0, 0),
+        false -> read(input, 0, @mutable pieces[..], 0, NO_GAP)
+    };
+    let length: u64 = match valid {
+        false -> 0,
+        true -> {
+            mutable empty: Run;
+            let run: Run = longest(@pieces[..], 0, 0, empty);
+            output[0] = 91;
+            serialize(@pieces[..], 0, run, @mutable output[..41], 1)
+        }
+    };
+    length
+}

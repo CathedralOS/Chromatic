@@ -1,3 +1,4 @@
+use source/subsystems/url/ipv6.omg;
 use source/subsystems/url/ipv4.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
@@ -11,13 +12,21 @@ public data Status [copy] {
     case Ready;
 }
 
+// Only domains are serialized directly from the scratch span. Bracketed
+// IPv6 can grow during canonicalization, even with no port or suffix.
+public data Host [copy] {
+    case Domain;
+    case IPv4(value: u32);
+    case IPv6(bytes: [u8; 41], length: u64);
+}
+
 // Half-open spans in the caller's scratch storage, meaningful on Ready.
 // Port is [port..path], omitting any leading zeros and default port.
 // The path, query and fragment still need component-specific parsing.
 public data Authority [copy] {
     status: Status;
     secure: bool8;
-    address: |ipv4|::Result;
+    address: Host;
     host: u64;
     host_end: u64;
     port: u64;
@@ -121,8 +130,7 @@ machine boundary(
     }
 }
 
-// Credentials and bracketed hosts require separate branches before
-// splitting on a port colon. Reject neither as a malformed domain here.
+// Credentials must be handled before splitting a port.
 machine simple(
     input: @[u8],
     i: u64
@@ -133,12 +141,13 @@ machine simple(
 {
     transition {
         i == input.length -> true,
-        input[i] == 64 || input[i] == 91 || input[i] == 93 -> false,
+        input[i] == 64 -> false,
         _ -> simple(input, i + 1)
     }
 }
 
 machine port_start(
+    bracketed: bool8,
     input: @[u8],
     i: u64
 ) -> u64
@@ -148,8 +157,10 @@ machine port_start(
     reaches none
 {
     transition {
-        i == input.length || input[i] == 58 -> i,
-        _ -> port_start(input, i + 1)
+        i == input.length -> i,
+        bracketed && input[i] == 93 -> i + 1,
+        !bracketed && input[i] == 58 -> i,
+        _ -> port_start(bracketed, input, i + 1)
     }
 }
 
@@ -274,6 +285,55 @@ machine zeros(
     }
 }
 
+machine parse_host(
+    input: @mutable [u8],
+    record: @mutable Authority,
+    host: u64,
+    colon: u64
+) -> Status
+    requires host <= colon, colon <= input.length
+    reaches none
+{
+    let status: Status = match {
+        host == colon || (colon < input.length && input[colon] != 58) -> Status::Invalid,
+        input[host] == 91 -> {
+            match colon - host < 2 || input[colon - 1] != 93 {
+                true -> Status::Invalid,
+                false -> {
+                    mutable canonical: [u8; 41];
+                    let length: u64 = |ipv6|::parse(@input[host + 1..colon - 1], @mutable canonical[..]);
+                    record.host_end = colon;
+                    record.address = Host::IPv6 { bytes: canonical, length: length };
+                    match length == 0 {
+                        true -> Status::Invalid,
+                        false -> Status::Ready
+                    }
+                }
+            }
+        },
+        _ -> {
+            let size: u64 = decode(@mutable input[host..colon], 0, 0);
+            let end: u64 = host + size;
+            record.host_end = end;
+            let checked: Status = domain(@mutable input[host..end], 0, 0);
+            match checked in Status::Ready {
+                false -> checked,
+                true -> {
+                    match |ipv4|::parse(@input[host..end]) {
+                        |ipv4|::Result::Invalid -> Status::Invalid,
+                        |ipv4|::Result::Domain -> Status::Ready,
+                        |ipv4|::Result::Address { value } -> {
+                            record.address = Host::IPv4 { value: value };
+                            Status::Ready
+                        }
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
 machine authority(
     input: @mutable [u8],
     record: @mutable Authority
@@ -286,7 +346,7 @@ machine authority(
         _ -> {
             let host: u64 = slashes(input, start);
             let path: u64 = boundary(input, host);
-            let colon: u64 = port_start(@input[..path], host);
+            let colon: u64 = port_start(host < path && input[host] == 91, @input[..path], host);
             record.secure = start == 6;
             record.host = host;
             record.path = path;
@@ -294,21 +354,7 @@ machine authority(
             match {
                 !simple(@input[host..path], 0) -> Status::Unsupported,
                 _ -> {
-                    let size: u64 = decode(@mutable input[host..colon], 0, 0);
-                    let end: u64 = host + size;
-                    record.host_end = end;
-                    let checked: Status = domain(@mutable input[host..end], 0, 0);
-                    let valid: Status = match checked in Status::Ready {
-                        false -> checked,
-                        true -> {
-                            let address: |ipv4|::Result = |ipv4|::parse(@input[host..end]);
-                            record.address = address;
-                            match address in |ipv4|::Result::Invalid {
-                                true -> Status::Invalid,
-                                false -> Status::Ready
-                            }
-                        }
-                    };
+                    let valid: Status = parse_host(@mutable input[..path], record, host, colon);
                     match {
                         !(valid in Status::Ready) || colon >= path || path - colon == 1 -> valid,
                         _ -> {
