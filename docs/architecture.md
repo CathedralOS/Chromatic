@@ -23,9 +23,19 @@ Executables import its public definitions through `{chromatic_engine}`.
 ## Dependency direction
 
 Keep parsing, style, layout and graphics algorithms under `source/subsystems/`.
-These modules do not import `source/application/`. The application layer
+Keep dependencies between subsystem directories acyclic. The verification
+runner checks formatted Omega imports in every subsystem, including files
+outside the selected profile. It rejects cycles and imports from the
+application, tests or optional packages. The application layer
 assembles them into streams, sessions and render operations. Consumers
 choose capabilities and optional providers in their own build plans.
+
+Shared web primitives belong in [Infra](../source/subsystems/infra/ascii.omg).
+For example, the HTML tokenizer receives normalized newlines, while a
+decoded attribute can contain CR. Both use the Infra definition of ASCII
+whitespace, which excludes vertical tab. CSS, layout and accessibility can
+use these rules without importing the tokenizer.
+
 When a consumer needs an internal helper, first decide whether the helper
 is a useful engine API or belongs in an engine-local test.
 

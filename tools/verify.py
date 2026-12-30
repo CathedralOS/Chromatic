@@ -112,6 +112,32 @@ def checks():
         yield "reference", f"python3 tests/{test}.py -v"
 
 
+def check_subsystems(root):
+    # Omega formats each use on a single line. Check even modules outside
+    # the selected build profile. Omega itself resolves names and grants.
+    graph = TopologicalSorter()
+    for path in sorted(root.rglob("*.omg")):
+        relative = path.relative_to(root)
+        if len(relative.parts) < 2:
+            raise ValueError(f"place {relative} in a subsystem directory")
+        owner = relative.parts[0]
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            words = line.split()
+            if not words or words[0] != "use":
+                continue
+            if len(words) < 2:
+                raise ValueError(f"{relative}:{number} expected a formatted use declaration")
+            target = words[1].removesuffix(";")
+            if target.startswith(("{omega}/", "{system}/")):
+                continue
+            parts = target.split("/")
+            if len(parts) < 3 or parts[0] != "subsystems" or ".." in parts:
+                raise ValueError(f"{relative}:{number} imports outside the engine subsystems: {target}")
+            if parts[1] != owner:
+                graph.add(owner, parts[1])
+    graph.prepare()  # Reject cycles between subsystems.
+
+
 def validate(inventory):
     # BuildPlan paths are package boundaries. Keep the public application
     # entry stable and place new diagnostics under a target or test package.
@@ -121,6 +147,7 @@ def validate(inventory):
     for package in ("source", "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/fixture", "targets/quic", "targets/encoding"):
         if not (ROOT / package / "build.omg").is_file():
             raise ValueError(f"missing package entry for {package}")
+    check_subsystems(ROOT / "source/subsystems")
     units = inventory["units"]
     dependencies = {unit["id"]: set(unit["requires"]) for unit in units}
     if not units or len(units) != len(dependencies):
