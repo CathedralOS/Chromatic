@@ -99,7 +99,7 @@ type counts. The matcher rejects counts that exceed a byte.
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
 its computed colors and next node in document order. [Comparisons with
-Blink](../tests/style_blink.py) cover 17 controlled light-theme documents.
+Blink](../tests/style_blink.py) cover 22 controlled light-theme documents.
 
 The [embedded stylesheet pass](../source/subsystems/css/sheet.omg) stores
 selector spans in the document byte arena and parses each declaration list
@@ -175,9 +175,12 @@ HTML. URL navigation, history and origin-scoped persistence remain open.
 The [WPT image runner](../tests/reftests.py) starts with three infrastructure
 pairs. The first differs by exactly 100 pixels with maximum channel delta
 255. The other two match exactly, exercising both zero-range rules.
-Pinned Chromium matches all four native images pixel for pixel. Track CSS
-pairs separately. Add support for more box types and shaped text. Measure
-stage time and peak storage independently.
+The first CSS pair, `css/css-color/out-of-gamut-legacy-rgb.html`, covers
+[Chromium issue 1483736](https://crbug.com/1483736). It checks that a
+translucent background with channel values of 500 paints like the same
+color with channel values of 255. Pinned Chromium matches all six native
+images pixel for pixel. Add support for more box types and shaped text.
+Measure stage time and peak storage independently.
 
 ## Compiler follow-up
 

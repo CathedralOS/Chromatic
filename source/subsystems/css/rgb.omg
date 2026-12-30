@@ -1,0 +1,176 @@
+use source/subsystems/css/syntax.omg;
+
+// CSS Color 4 legacy comma-separated rgb() and rgba().
+// https://drafts.csswg.org/css-color-4/#rgb-functions
+machine digits(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length || input[i] < 48 || input[i] > 57 -> i,
+        _ -> digits(input, i + 1)
+    }
+}
+
+// The largest in-range integral channel is 255. All digits have already
+// been consumed, so an arbitrarily long magnitude may saturate here.
+machine integer(
+    input: @[u8],
+    i: u64,
+    value: u64
+) -> u64
+    requires i <= input.length
+    ensures result <= 255
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        value >= 255 -> 255,
+        i == input.length -> value,
+        input[i] < 48 || input[i] > 57 -> 0,
+        _ -> integer(input, i + 1, 10 * value + ((input[i] - 48) as u64))
+    }
+}
+
+// Right-to-left decimal multiplication leaves floor(fraction * factor)
+// in the carry. Scaling by twice the byte range lets us round halfway
+// cases upward exactly, without truncating fractional input digits.
+machine fraction(
+    input: @[u8],
+    i: u64,
+    factor: u64,
+    carry: u64
+) -> u64
+    requires i <= input.length, factor <= 510, carry <= 510
+    ensures result <= 510
+    terminates by i
+    reaches none
+{
+    transition {
+        i == 0 -> carry,
+        input[i - 1] < 48 || input[i - 1] > 57 -> 0,
+        _ -> fraction(input, i - 1, factor, (((input[i - 1] - 48) as u64) * factor + carry) / 10)
+    }
+}
+
+machine channel(
+    whole: @[u8],
+    decimal: @[u8],
+    negative: bool8,
+    percent: bool8,
+    alpha: bool8
+) -> u64
+    ensures result <= 255
+    reaches none
+{
+    let factor: u64 = match percent || alpha {
+        true -> 510,
+        false -> 2
+    };
+    let value: u64 = integer(whole, 0, 0) * factor + fraction(decimal, decimal.length, factor, 0);
+    let rounded: u64 = match percent {
+        true -> (value + 100) / 200,
+        false -> (value + 1) / 2
+    };
+    transition {
+        negative -> 0,
+        rounded > 255 -> 255,
+        _ -> rounded
+    }
+}
+
+// Require a closing delimiter even on trailing comments.
+machine trailing(
+    input: @[u8],
+    i: u64,
+    comment: bool8
+) -> bool8
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length -> !comment,
+        comment && input.length - i >= 2 && input[i] == 42 && input[i + 1] == 47 -> trailing(input, i + 2, false),
+        comment -> trailing(input, i + 1, true),
+        input.length - i >= 2 && input[i] == 47 && input[i + 1] == 42 -> trailing(input, i + 2, true),
+        input[i] == 9 || input[i] == 10 || input[i] == 12 || input[i] == 13 || input[i] == 32 -> trailing(input, i + 1, false),
+        _ -> false
+    }
+}
+
+machine channels(
+    input: @[u8],
+    cursor: u64,
+    index: u64,
+    percentages: bool8,
+    packed: u64
+) -> u64
+    requires cursor <= input.length, index <= 3
+    terminates by 3 - index
+    reaches none
+{
+    let first: u64 = |syntax|::skip(input, cursor);
+    let negative: bool8 = first < input.length && input[first] == 45;
+    let start: u64 = match first < input.length && (input[first] == 43 || input[first] == 45) {
+        true -> first + 1,
+        false -> first
+    };
+    let point: u64 = digits(input, start);
+    let decimal: u64 = match point < input.length && input[point] == 46 {
+        true -> point + 1,
+        false -> point
+    };
+    let stop: u64 = digits(input, decimal);
+    let percent: bool8 = stop < input.length && input[stop] == 37;
+    let next: u64 = match stop < input.length && input[stop] == 37 {
+        true -> stop + 1,
+        false -> stop
+    };
+    let sep: u64 = |syntax|::skip(input, next);
+    let result: u64 = match {
+        sep == input.length || packed > 0xffffff -> 0,
+        stop == decimal && (decimal != point || point == start) -> 0,
+        index > 0 && index < 3 && percentages != percent -> 0,
+        _ -> {
+            let byte: u64 = channel(@input[start..point], @input[decimal..stop], negative, percent, index == 3);
+            let color: u64 = packed * 256 + byte;
+            match {
+                input[sep] == 44 && index < 3 -> channels(input, sep + 1, index + 1, percent, color),
+                input[sep] != 41 || index < 2 || !trailing(input, sep + 1, false) -> 0,
+                index == 2 -> 0x100000000 + color * 256 + 255,
+                _ -> 0x100000000 + color
+            }
+        }
+    };
+    result
+}
+
+// Zero rejects malformed input and unsupported syntax (including exponents,
+// escapes, calc(), none and modern space/slash syntax). On success the
+// validity bit above the packed RRGGBBAA distinguishes transparent black.
+public machine parse(
+    input: @[u8]
+) -> u64
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, 0);
+    let result: u64 = match input.length - start < 4 {
+        true -> 0,
+        false -> {
+            mutable lower: [u8; 4];
+            let size: u64 = |syntax|::fold(@input[start..start + 4], @mutable lower[..], 0);
+            match {
+                @lower[..size] == "rgb(" -> channels(input, start + 4, 0, false, 0),
+                @lower[..size] == "rgba" && input.length - start >= 5 && input[start + 4] == 40 -> channels(input, start + 5, 0, false, 0),
+                _ -> 0
+            }
+        }
+    };
+    result
+}
