@@ -1,7 +1,7 @@
 // One fresh Node worker per trial. Only the trusted, fixed fixtures in measure.py.
 import {readFileSync, readdirSync} from 'node:fs';
 import {cpus} from 'node:os';
-import {withBrowser} from '../tools/automation/agent.mjs';
+import {withBrowser} from '../../tools/automation/agent.mjs';
 
 // Linux proc_pid_stat(5), fields 3, 4 and 24. The parenthesized command
 // field can contain spaces and ')'. Exclude this worker and skip zombies.
