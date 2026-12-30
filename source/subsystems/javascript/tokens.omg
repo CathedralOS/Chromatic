@@ -1,3 +1,4 @@
+use subsystems/javascript/regexp.omg;
 use subsystems/javascript/templates.omg;
 use subsystems/javascript/trivia.omg;
 use subsystems/javascript/punctuation.omg;
@@ -15,6 +16,7 @@ public data Kind [copy] {
     case Identifier(escaped: bool8);
     case Private(escaped: bool8);
     case Numeric(form: |numbers|::Kind, bigint: bool8);
+    case RegularExpression(close: u64);
     case Template(form: |templates|::Form, cooking: |templates|::Cooking);
     case Quoted(escaped: bool8, legacy: bool8);
 }
@@ -49,10 +51,10 @@ public machine scan(
     ensures offset <= result.start, result.start <= result.next, result.next <= input.length
     reaches none
 {
-    scan_with::<ascii, |names|::ascii_initial>(input, offset, source, goal, strict)
+    scan_with::<ascii, |names|::ascii_lookahead>(input, offset, source, goal, strict)
 }
 
-public machine scan_with<const Read: NameReader, const Initial: |names|::Initial>(
+public machine scan_with<const Read: NameReader, const Check: |names|::Lookahead>(
     input: @[u8],
     offset: u64,
     source: |trivia|::Goal,
@@ -74,12 +76,12 @@ public machine scan_with<const Read: NameReader, const Initial: |names|::Initial
             },
         start == input.length -> Token { kind: Kind::End, start: start, next: start, line: gap.line },
         _ -> element::<Read,
-        Initial>(input, start, gap.line, goal, strict || (source in |trivia|::Goal::Module))
+        Check>(input, start, gap.line, goal, strict || (source in |trivia|::Goal::Module))
     };
     token
 }
 
-machine element<const Read: NameReader, const Initial: |names|::Initial>(
+machine element<const Read: NameReader, const Check: |names|::Lookahead>(
     input: @[u8],
     start: u64,
     line: bool8,
@@ -95,12 +97,15 @@ machine element<const Read: NameReader, const Initial: |names|::Initial>(
     let token: Token = match {
         end > start -> Token { kind: Kind::Punctuation, start: start, next: end, line: line },
         // Slash and closing brace were deferred by the lexical goal.
-        byte == 47 -> Token {
-                kind: Kind::Unsupported,
-                start: start,
-                next: start,
-                line: line
-            },
+        byte == 47 -> {
+            let literal: |regexp|::Literal = |regexp|::scan::<Check>(input, start);
+            let kind: Kind = match literal.status {
+                |regexp|::Status::Ready -> Kind::RegularExpression { close: literal.close },
+                |regexp|::Status::Invalid -> Kind::Invalid,
+                |regexp|::Status::Unsupported -> Kind::Unsupported
+            };
+            Token { kind: kind, start: start, next: literal.next, line: line }
+        },
         byte == 125 || byte == 96 -> {
             let part: |templates|::Part = |templates|::scan(input, start);
             let kind: Kind = match part.form in |templates|::Form::Unterminated {
@@ -118,7 +123,7 @@ machine element<const Read: NameReader, const Initial: |names|::Initial>(
             Token { kind: kind, start: start, next: text.next, line: line }
         },
         byte == 46 || (byte >= 48 && byte <= 57) -> {
-            let number: |numbers|::Literal = |numbers|::scan_with::<Initial>(input, start, strict);
+            let number: |numbers|::Literal = |numbers|::scan_with::<Check>(input, start, strict);
             let kind: Kind = match {
                 number.kind in |numbers|::Kind::Unsupported -> Kind::Unsupported,
                 number.kind in |numbers|::Kind::Invalid -> Kind::Invalid,
