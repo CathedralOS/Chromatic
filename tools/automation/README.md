@@ -330,7 +330,9 @@ JS
 
 Native snapshots identify their limited projection as `form-controls`.
 They include textboxes and checkboxes in document order. [Flat names](../../docs/controls.md#native-control-semantics)
-come from `aria-label` or `title`. Textboxes also fall back to `placeholder`
+come from `aria-label`, a wrapping `label` or `title`, in that order. A label
+can directly wrap one input with a single optional text node before or after it.
+Explicit `for` associations are unsupported. Textboxes also fall back to `placeholder`
 and then `aria-placeholder`. Names collapse ASCII whitespace runs to
 one space. The HTML placeholder drops CR and LF before this step.
 Use `getAttribute` with a query handle to read the original attribute.
