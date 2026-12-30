@@ -14,6 +14,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [targets/encoding](../targets/encoding) | Label resolution, decoder selection and byte order mark policy. Strings receives no process services. |
 | [targets/fixture](../targets/fixture) | Shared fixture policy, integrity checks and stylesheet discovery. No network services. |
 | [targets/hosted](../targets/hosted) | HTTPS over TCP through Network, including HTTP/2 stylesheet requests. |
+| [targets/input](../targets/input) | Unicode grapheme boundaries via Strings and a conformance probe. Only the probe needs input and output. |
 | [targets/javascript](../targets/javascript) | Optional Unicode identifier package. Strings supplies UTF-8 decoding and identifier properties with no process services. |
 | [targets/navigation](../targets/navigation) | Shared request framing, redirect policy, same-origin styles and admission to the renderer. No network services. |
 | [targets/origin](../targets/origin) | [Live HTTPS pages](origin.md) over TCP scoped to one origin, a numeric peer and a trust bundle. |

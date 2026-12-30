@@ -72,7 +72,7 @@ PROVIDERS = {
 }
 APPLICATIONS = (
     "tests/omega", "targets/text", "targets/url", "targets/hosted", "targets/origin",
-    "targets/origin_quic", "targets/quic", "targets/encoding",
+    "targets/origin_quic", "targets/quic", "targets/encoding", "targets/input",
 )
 
 
