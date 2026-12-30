@@ -101,6 +101,7 @@ def checks():
     yield "hosted", "omega build --build-dir build/targets/origin targets/origin/build.omg </dev/null"
     yield "hosted", "python3 tests/origin.py -v"
     yield "hosted", "python3 tests/origin_cors.py -v"
+    yield "hosted", "python3 tests/origin_transfer.py -v"
     yield "hosted", "python3 tests/event_source.py -v"
     yield "dnssec", "omega build --build-dir build/targets/origin_dnssec --profile dnssec targets/origin/build.omg </dev/null"
     yield "dnssec", "python3 tests/origin_dnssec.py -v"

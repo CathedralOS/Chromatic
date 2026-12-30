@@ -119,7 +119,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/f5d9e68034ffc998bac66697f13c06c0c90278b2/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/5c636d38d0d8ed2755a33596b8a2c9967eea286f/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. Only a secure answer containing the original granted peer
@@ -371,7 +371,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/f5d9e68034ffc998bac66697f13c06c0c90278b2/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/5c636d38d0d8ed2755a33596b8a2c9967eea286f/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -386,6 +386,64 @@ a generic rejection with no response bytes. The adapter records no
 cross-origin response in page history or the navigation event journal.
 See the [automation example](../tools/automation/README.md#read-a-cross-origin-resource)
 and [two-peer isolation tests](../tests/origin_cors.py).
+
+## Single-use binary transfers
+
+Use the direct numeric worker with a trusted `transfer` grant to stream
+one resource at the same origin as the active page. This is an exclusive
+operation on the unstyled profile. Additional CORS, DNSSEC, CONNECT,
+QUIC, WSS and event grants are excluded. The offline renderer has no
+transfer commands.
+
+Choose the method and canonical HTTPS URL including its exact path and
+query before starting the session. A GET takes no body settings. For a
+POST or PUT, independently approve the content and pass its exact positive
+length up to 16 MiB and a trusted `provide(offset, capacity)` function.
+It may return a promise and must supply a nonempty Uint8Array up to the
+requested size. The native worker requests sequential windows up to
+8 KiB. Writes set Content-Type to application/octet-stream and derive
+Origin from the authorized page origin.
+
+[The worker](../targets/origin/transfer.omg) uses the same peer, trust
+file, partition, HSTS rules and credential selection as page navigation.
+After a successful source visit, `browser.withTransfer(url, callback)`
+consumes the grant before submitting the request. The callback receives
+a verified 2xx status, Content-Type or null, and an async byte iterator.
+Each yielded array owns its bytes. Raw headers and credentials stay
+private. The operation neither follows redirects nor retries. A write
+can reach the server even if the response fails.
+
+Consume the full body before trusting the result. A late failure can
+follow previously delivered bytes. Leaving the loop or returning from
+the callback early cancels delivery. Only a completed transfer can
+update cookies and HSTS. Exceptions escaping a callback, malformed
+frames, transport errors and profile abort close the worker. A callback
+cannot issue a nested navigation or use its iterator after its scope.
+The [automation example](../tools/automation/README.md#stream-a-binary-resource)
+shows both read and write grants.
+
+Encoded and decoded response limits are each 16 MiB. The deadline is
+30 seconds in total, 15 seconds for the head and 5 seconds for idle
+reads. Each blocking wait for a local acknowledgment or upload reply
+is bounded to 5 seconds. The launcher's 35-second watchdog also applies.
+The application must keep the JavaScript event loop responsive.
+
+For `transfer` startup, send one length-prefixed URL, a method byte
+(1 GET, 2 POST, 3 PUT) and a four-byte upload length before CHO1.
+Command word 65,532 starts the operation. The [adapter](../tools/automation/transfer.mjs)
+reads a tag byte, a two-byte length and the payload, all big-endian.
+
+| Tag | Payload | Local reply |
+| --- | --- | --- |
+| 1 | Four-byte status and up to 2,048 media type bytes | 1 for more or 0 to cancel |
+| 2 | Up to 2,048 decoded body bytes | 1 for more or 0 to cancel |
+| 3 | Four-byte upload offset and four-byte capacity | Two-byte size and that many bytes |
+| 4, 5 or 6 | Empty success, failure or cancellation | None |
+
+[Independent TLS tests](../tests/origin_transfer.py) withhold the tail
+until the consumer sees the first span, compare both uploaded bodies
+byte for byte and exercise cancellation, grant mismatch and refusal of
+replay after 307 and 421.
 
 ## Server-sent events
 

@@ -230,6 +230,10 @@ export async function withNative(run, fixtures, profile, origin) {
           assertActive();
           return origin.eventSource(url, options);
         }}),
+        ...(origin.withTransfer && {withTransfer: (url, callback) => {
+          assertActive();
+          return origin.withTransfer(url, callback);
+        }}),
         ...(origin.fetchCors && {fetchCors: url => {
           assertActive();
           return origin.fetchCors(url);
