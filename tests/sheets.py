@@ -16,14 +16,45 @@ class EmbeddedRules(unittest.TestCase):
                                           ("html", "head", "body", "template", "div")])
         self.assertEqual(boxes(source), boxes(DOCTYPE + '<div style="height:3px">'))
 
+    def test_quoted_attribute_values(self):
+        source = DOCTYPE + """
+            <style>
+              [title='},@/*{']/*"}*/ { color:teal }
+              [title*="] {"] { color:purple }
+              [data-id=""] { color:red }
+              [id^='node ' i] { color:blue }
+            </style>
+            <div title="},@/*{"></div><div title="] {x"></div>
+            <div data-id></div><div id="Node X"></div><div>"""
+        self.assertEqual(styles(source)[-5:], [
+            row("div", "#008080ff"), row("div", "#800080ff"),
+            row("div", "#ff0000ff"), row("div", "#0000ffff"), row("div"),
+        ])
+
+    def test_escaped_selector_delimiters(self):
+        source = DOCTYPE + r"""
+            <style>
+              [x='\61'] { color:red }
+              #a\{b.x\}y { color:blue }
+              [title='a\'},@/*'] { color:teal }
+              .b\,c { color:purple }
+            </style>
+            <div x=a></div><div id="a{b" class="x}y" x=a></div>
+            <div title="a'},@/*"></div><div class="b,c"></div><div>"""
+        self.assertEqual(styles(source)[-5:], [
+            row("div", "#ff0000ff"), row("div", "#0000ffff"),
+            row("div", "#008080ff"), row("div", "#800080ff"), row("div"),
+        ])
+
     def test_cascade(self):
         source = DOCTYPE + """
             <style>
               #pane { width:100px; height:4px; color:green }
+              [title="}"] { color:red }
               .notice { color:purple !important; height:8px }
               div { color:tomato!important; background-color:currentcolor }
             </style>
-            <div id=pane class=notice style="color:gold; width:70px"></div>
+            <div title="}" id=pane class=notice style="color:gold; width:70px"></div>
             <style>.notice { color:navy!important }</style>"""
         for psi in (False, True):
             with self.subTest(psi=psi):
@@ -91,6 +122,8 @@ class EmbeddedRules(unittest.TestCase):
             "div{.red{color:red}}", "@media all{div{height:2px}}", "@import 'x';",
             ":root{color:blue}", "p:first-child{color:blue}",
             "div,span:hover{color:red}", "body div{color:teal}", "#x>{color:blue}",
+            "div{color:red}[x='unterminated]{color:blue}", "[x='line\nbreak']{color:red}",
+            r"[x='\']{color:red}", ".x\\\ny{color:teal}", r"div{color:\72 ed}", "div{color:'red'}", "'div'{color:blue}",
             "div{color:red}" * 1025,
         ]
         documents = [DOCTYPE + "<style>" + css + "</style><div>" for css in invalid]

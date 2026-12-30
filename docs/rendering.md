@@ -58,7 +58,7 @@ UTF-8 identifiers and comments between complete tokens are
 supported. Names keep their Unicode spelling. For example, `.é` differs
 from a class spelled with `e` followed by U+0301. Case-insensitive matching
 folds only ASCII. Malformed UTF-8 rejects the entire selector list.
-Document queries decode escapes in [type, class and ID names](../source/subsystems/css/matching/names.omg).
+Queries and stylesheets decode escapes in [type, class and ID names](../source/subsystems/css/matching/names.omg).
 For example, `#\31 0` matches `id="10"` and `.one\,two` matches the single
 class `one,two`. Escaped punctuation stays in the token. A final
 backslash contributes U+FFFD. A backslash followed by a newline rejects
@@ -67,7 +67,7 @@ names remain open, as do namespaces.
 
 [Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
-case-insensitive flag as in `[data-state=open i]`. Document queries also
+case-insensitive flag as in `[data-state=open i]`. Both queries and stylesheets
 accept single- or double-quoted strings. Equality with an empty operand
 requires a present empty value. By default the [HTML case rules](https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors)
 fold ASCII for 46 names including `type` and `lang`. In quirks mode
@@ -355,7 +355,10 @@ and up to 1,024 flat rules in total. The supported properties are `color`,
 `background-color`, single-color `background`, `width`, `height` and
 `display` with `none` or `block`. Each property is selected by
 importance, inline priority, selector specificity and document order.
-Later sheets can style earlier elements. Unsupported selectors, at-rules,
+Later sheets can style earlier elements. A quoted selector operand such
+as `[title="}"]` can contain braces and comment markers. Escaped braces inside a class
+or ID also leave the rule intact. String values
+in declarations remain unsupported. Unsupported selectors, at-rules,
 nesting, unsupported declarations in a sheet and mixing rules with foreign
 elements give exit 65 before `style`, `boxes` or `png` writes any output.
 
