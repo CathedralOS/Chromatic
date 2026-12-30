@@ -12,9 +12,9 @@ from tempfile import mkdtemp
 from time import monotonic
 
 if __package__:
-    from .verification import guides, packages
+    from .verification import guides, packages, python_imports
 else:
-    from verification import guides, packages
+    from verification import guides, packages, python_imports
 
 ROOT = Path(__file__).resolve().parents[1]
 INVENTORY = ROOT / "docs/inventory.json"
@@ -186,6 +186,7 @@ def checks():
 def validate(inventory):
     guides.check_guides(ROOT)
     packages.check_packages(ROOT)
+    python_imports.check_imports(ROOT / "tests")
     units = inventory["units"]
     dependencies = {unit["id"]: set(unit["requires"]) for unit in units}
     if not units or len(units) != len(dependencies):

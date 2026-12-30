@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from verification.guides import check_guides
+from verification.python_imports import check_imports
 from verification.packages import (
     APPLICATIONS, PROVIDERS, check_node_entries, check_packages, check_python_entry,
     check_subsystems, check_unit_files,
@@ -72,6 +73,53 @@ class PackageTests(unittest.TestCase):
             check_python_entry(self.root, "python3 -m tests.url")
         (suite / "__main__.py").touch()
         check_python_entry(self.root, "python3 -m tests.url")
+
+    def test_relative_imports(self):
+        suite = self.root / "tests"
+        cases = suite / "html"
+        cases.mkdir(parents=True)
+        helper = suite / "corpus.py"
+        helper.write_text("raise AssertionError('must not execute')\n")
+        user = cases / "trees.py"
+        user.write_text("def read():\n    from ..corpus import ROOT\nfrom . import rows as fixtures\n")
+        rows = cases / "rows.py"
+        rows.touch()
+        check_imports(suite)
+        rows.rename(cases / "renamed.py")
+        with self.assertRaisesRegex(ValueError, r"html/trees.py:3.*html/rows.py"):
+            check_imports(suite)
+        user.write_text("from .. import corpus\nfrom ..html.renamed import case\n")
+        check_imports(suite)
+        helper.unlink()
+        with self.assertRaisesRegex(ValueError, r"html/trees.py:1.*corpus.py"):
+            check_imports(suite)
+
+    def test_relative_package_exports(self):
+        suite = self.root / "tests"
+        package = suite / "rendering"
+        package.mkdir(parents=True)
+        init = package / "__init__.py"
+        init.write_text("from optional import decoder as read\nDOCTYPE = 'html'\n")
+        (package / "paint.py").write_text("from . import DOCTYPE, read\n")
+        check_imports(suite)
+        init.write_text("DOCTYPE = 'html'\n")
+        with self.assertRaisesRegex(ValueError, r"rendering/paint.py:1.*read.py"):
+            check_imports(suite)
+
+    def test_relative_import_boundaries(self):
+        suite = self.root / "tests"
+        suite.mkdir()
+        user = suite / "cases.py"
+        user.write_text("from ..tools import secret\n")
+        with self.assertRaisesRegex(ValueError, "cases.py:1.*leaves tests"):
+            check_imports(suite)
+        user.write_text("from .helper import sample\n")
+        (suite / "helper.py").symlink_to(self.module)
+        with self.assertRaisesRegex(ValueError, "helper.py"):
+            check_imports(suite)
+        user.write_text("from . import\n")
+        with self.assertRaisesRegex(ValueError, "cases.py:1"):
+            check_imports(suite)
 
     def test_node_entry_points(self):
         suite = self.root / "tests/reference"
