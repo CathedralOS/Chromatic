@@ -105,15 +105,22 @@ For example, `\p{ASCII=Y}` is invalid. In legacy mode, escaped `p`
 and `P` are ordinary characters and the following braces retain their
 usual quantifier rules.
 
+Both parsers check [binary properties](../source/subsystems/javascript/parser/regexp/binary.omg)
+against the pinned ECMAScript tables. The 98 [code point spellings](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/table-binary-unicode-properties.html)
+allow either polarity with `u` or `v`. The seven [properties of strings](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/table-binary-unicode-properties-of-strings.html)
+allow only positive escapes with `v`. For example, `/\p{RGI_Emoji}/v`
+is valid and `/\P{RGI_Emoji}/v` is invalid. See the [Ecma terms](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/LICENSE.md)
+and the table digests in the [inventory](inventory.json).
+
 The standalone parser defers property values that need Unicode data.
 The [optional Script parser](../targets/javascript/script.omg) supplies
 the same Strings revision for names, lookahead and property values.
 It accepts lone general categories and checks named values for
 `General_Category`, `Script` and `Script_Extensions`. Names are
 case-sensitive. For example, `\p{sc=Grek}` is valid and `\p{sc=grek}`
-is invalid. A lone name outside the category table may be a binary
-property. Defer it until that grammar is available. No lookup here
-tests a scalar against a property.
+is invalid. The optional parser rejects lone names outside both the
+binary and general category tables. No lookup here tests a scalar
+against a property.
 
 The parser counts open groups and tracks whether a quantifier can follow.
 An unmatched closing parenthesis points to itself. An unclosed group
