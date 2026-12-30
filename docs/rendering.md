@@ -58,7 +58,7 @@ Unescaped UTF-8 identifiers and comments between complete tokens are
 supported. Names keep their Unicode spelling. For example, `.é` differs
 from a class spelled with `e` followed by U+0301. Case-insensitive matching
 folds only ASCII. Malformed UTF-8 rejects the entire selector list.
-Namespaces and escapes remain open.
+Namespaces and identifier escapes remain open.
 
 [Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
@@ -68,6 +68,15 @@ requires a present empty value. By default the [HTML case rules](https://html.sp
 fold ASCII for 46 names including `type` and `lang`. In quirks mode
 `#ID` can match `id="id"`, while `[id=ID]` still compares the exact value.
 The `s` flag remains unsupported.
+
+The [escape scanner](../source/subsystems/css/matching/escapes.omg)
+follows [CSS Syntax](https://drafts.csswg.org/css-syntax-3/#consume-an-escaped-code-point)
+inside quoted attribute values. For example, `[title="caf\e9"]` matches
+`title="café"`. A hex escape consumes up to six digits and one optional
+whitespace character. CRLF counts as one newline. Zero, surrogates and
+values above U+10FFFF decode to U+FFFD. Backslash followed by a newline
+continues the string. An unescaped newline or missing closing quote
+rejects the entire query before it returns any elements.
 
 The [value matcher](../source/subsystems/css/matching/values.omg) compares
 whole words separated by ASCII whitespace for `~=`. The `|=` operator checks
@@ -175,7 +184,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 142 | 0 | 51 | 5 |
+| Native | 193 | 146 | 0 | 47 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh
