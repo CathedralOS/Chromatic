@@ -1,4 +1,4 @@
-# JavaScript lexical grammar
+# JavaScript syntax
 
 The native [scanner](../source/subsystems/javascript/) reads decoded UTF-8
 without allocation or I/O. The caller owns the source and retains it
@@ -199,6 +199,31 @@ connects both providers. Import
 to recognize raw UTF-8 and escaped names with Unicode 18 properties.
 It preserves source bytes and performs no normalization. See the
 [registered comparison](verification.md#unicode-identifier-names).
+
+## Script recognition
+
+The [Script parser](../source/subsystems/javascript/parser/script.omg)
+recognizes a subset of the [Script grammar](https://tc39.es/ecma262/#sec-scripts).
+It borrows the full decoded UTF-8 input. Each call starts a new directive
+prologue. It has no access to a page, realm or external services.
+
+- A statement may be empty, an expression or a single `var` binding.
+- An expression or initializer may be a number, quoted string, boolean,
+  `null`, identifier reference or zero-argument call to a name.
+- Terminate statements with a semicolon or the end of the script.
+  The parser defers other semicolon insertion decisions, including
+  a line break followed by an operator.
+- A standalone quoted expression can enable strict mode only after its
+  statement terminator is known. The next token sees the new strictness.
+  A previous legacy escape can instead cause a retrospective error.
+
+Only `Accepted` covers the entire input. `Invalid` gives the byte offset
+of a known lexical or grammar error. `Unsupported` stops at an unresolved
+token or production. For example, `var a = ;` lacks an initializer and
+is invalid, while a destructuring declaration is unsupported. The default
+entry point uses the standalone scanner. Supply the same name and
+lookahead providers as the token reader to `parse_with` for Unicode names.
+No result implies that the script was executed.
 
 ## Verification
 
