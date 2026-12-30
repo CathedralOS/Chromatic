@@ -813,8 +813,9 @@ supplied numbers, strings, booleans, null and undefined. The isolated
 decimal, binary, octal and hexadecimal Number literals, booleans,
 null, quoted ASCII and escaped strings, and short-circuit evaluation.
 The [value comparison](verification.md#expression-value-comparison)
-checks native, Psi, Chromium and Firefox together. Continue with raw UTF-8
-string values through Strings, string concatenation and coercion, remaining
+checks native, Psi, Chromium and Firefox together. The optional Strings decoder
+also supports raw UTF-8 in quoted operands. Continue with string
+concatenation and coercion, remaining
 semicolon insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972

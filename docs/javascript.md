@@ -543,8 +543,14 @@ are allowed. Negation is a separate operation, so
 Identifiers including `undefined` need binding resolution. BigInt is deferred.
 
 The evaluator uses the [quoted literal decoder](#utf-16-string-values)
-for ASCII source and escapes. Raw non-ASCII string content requires a
-decoder provider and remains unsupported in standalone evaluation.
+for ASCII source and escapes. For raw non-ASCII string content,
+call `evaluate` on the [optional Strings adapter](../targets/javascript/string_value.omg).
+It uses the same evaluator with the Strings UTF-8 reader. For example,
+`'π' === '\u03c0'` returns true. The comparison uses the original code
+units without normalization, so a precomposed é and an e followed by
+a combining acute accent still differ. The provider changes only how
+the evaluator reads string content. The standalone grammar continues
+to determine which identifiers it recognizes.
 String storage grows only for visited literals. The source byte length
 is a sufficient number of UTF-16 slots. Exhaustion reports `Limit`
 without publishing a partial value. For example, `1 || 'skip'` needs
