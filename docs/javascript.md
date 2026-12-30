@@ -228,6 +228,13 @@ prologue. It has no access to a page, realm or external services.
   and calls on those expressions. Dot properties accept IdentifierName,
   including reserved words. Calls can nest and take a trailing comma
   after the last argument. Defer spread arguments and private names.
+- A [`new` expression](https://tc39.es/ecma262/#sec-new-operator)
+  accepts simple and dotted constructor names, with or without arguments.
+  In `new ns.C` the dot extends the constructor name. The whole expression
+  cannot be assigned to. In `new C().x` the property belongs to the result
+  and can be assigned to. Whether a value is constructible is a runtime
+  question. Defer computed constructors, nested `new new` prefixes,
+  `new.target` and constructors that use tagged templates.
 - A computed key takes an expression. Its commas stay inside the
   brackets, even in `var x = f(o[a, b], c), y`. Each open bracket
   stores its enclosing call depth. The 129th simultaneous computed
@@ -285,7 +292,7 @@ build/tests/parser/parser_tests </dev/null
 omega run --profile parser tests/omega/javascript/build.omg </dev/null
 ```
 
-Run the [binary expression cases](../tests/omega/javascript/expressions.omg)
+Run the [operator and constructor cases](../tests/omega/javascript/expressions.omg)
 separately, including the nesting limit.
 
 ```sh
