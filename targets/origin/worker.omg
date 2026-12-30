@@ -164,6 +164,7 @@ machine authorize(
 data Operation [copy] {
     case Page;
     case Sheets;
+    case Pool(count: u64, maximum: u64);
     case Ordered(count: u64);
 }
 
@@ -187,7 +188,7 @@ trait Transport<Settings, Profile> {
         operation: Operation,
         request: @mutable |exchange|::Request
     ) -> u8
-        reaches |memory|::OsPageMemory + |clock|::ClockObservation + |timer|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput
+        reaches |memory|::OsPageMemory + |clock|::ClockObservation + |timer|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput + |io|::StandardOutput
         blocks?
         terminates?;
 }
@@ -223,13 +224,9 @@ machine session<Settings, Profile, const Sender: Transport<Settings, Profile>>(
 {
     let count: u64 = |exchange|::count(request);
     let origin_length: u64 = grant.origin_length;
-    let pages: u64 = match step == |exchange|::BATCH && grant.ordered {
+    let pages: u64 = match (step == |exchange|::BATCH || (step == |exchange|::POOL && grant.proxy_length == 0)) && grant.ordered {
         true -> blocks? |frames|::read(request, budget),
         false -> 0
-    };
-    let charge: u64 = match step == |exchange|::BATCH {
-        true -> pages,
-        false -> 1
     };
     let next: i32 = match {
         step == 0 -> blocks? |exchange|::read(request, budget),
@@ -237,7 +234,15 @@ machine session<Settings, Profile, const Sender: Transport<Settings, Profile>>(
             let status: u8 = blocks? Sender::submit(settings, app, grant, Operation::Ordered { count: pages }, request);
             |frames|::send(request, @grant.origin[..origin_length], pages, status, false)
         },
-        step == |exchange|::BATCH -> 64,
+        step == |exchange|::POOL && pages > 0 && pages <= budget -> {
+            request.pool_charge = 0;
+            let result: u8 = blocks? Sender::submit(settings, app, grant, Operation::Pool { count: pages, maximum: budget }, request);
+            match result == 0 {
+                true -> 0,
+                false -> 74
+            }
+        },
+        step == |exchange|::BATCH || step == |exchange|::POOL -> 64,
         step == |exchange|::UPGRADE && grant.profile_socket -> blocks? Sender::profile_command(settings, app, grant),
         step == |exchange|::CORS && grant.cors && request.loaded -> blocks? Sender::profile_command(settings, app, grant),
         step == |exchange|::TRANSFER && grant.transfer && request.loaded && !request.transferred -> {
@@ -254,6 +259,11 @@ machine session<Settings, Profile, const Sender: Transport<Settings, Profile>>(
             |exchange|::complete(request, status)
         },
         _ -> 74
+    };
+    let charge: u64 = match {
+        step == |exchange|::BATCH -> pages,
+        step == |exchange|::POOL -> request.pool_charge,
+        _ -> 1
     };
     transition {
         next > 0 || (step == 0 && next == 0) -> next,

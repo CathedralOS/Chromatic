@@ -5,14 +5,14 @@ use {network_navigation}/session.omg as nav;
 use exchange.omg;
 use styles.omg;
 
-machine word(
+public machine word(
 ) -> u64
     blocks?
 {
     mutable bytes: [u8; 4];
     let size: u64 = match blocks? |frame|::read_word(@mutable bytes[..], 0) {
         |frame|::Integer::Ready { size } -> size,
-        _ -> 0
+        _ -> 65536
     };
     size
 }
@@ -26,15 +26,15 @@ public machine read(
 {
     let count: u64 = blocks? word();
     request.batch.extra = 0;
-    let valid: bool8 = !request.styles && count > 0 && count <= 8 && count <= remaining && blocks? targets(@mutable request.batch.jobs, count, 0);
+    let valid: bool8 = !request.styles && count > 0 && count <= 8 && count <= remaining && blocks? targets(@mutable request.batch.jobs[..], count, 0);
     transition valid {
         true -> count,
         false -> 0
     }
 }
 
-machine targets(
-    slots: @mutable [|nav|::Resource; 8],
+public machine targets(
+    slots: @mutable [|nav|::Resource],
     count: u64,
     page_index: u64
 ) -> bool8
@@ -42,7 +42,7 @@ machine targets(
     terminates?
 {
     let size: u64 = blocks? word();
-    let valid: bool8 = page_index < 8 && blocks? |exchange|::read_target(@mutable slots[page_index], size);
+    let valid: bool8 = page_index < slots.length && page_index < 8 && blocks? |exchange|::read_target(@mutable slots[page_index], size);
     transition {
         !valid || page_index >= 8 -> false,
         page_index + 1 == count -> true,
@@ -59,15 +59,31 @@ public machine send(
     status: u8,
     retired: bool8
 ) -> i32 {
-    let refused: bool8 = status == |nav|::REFUSED && request.batch.jobs[0].page.outcome == 0;
-    transition count > 0 && count <= 8 && !request.styles {
-        true -> emit(@mutable request.batch, grant, count, status, refused, retired, false, 0),
-        false -> 64
+    transition request.styles {
+        true -> 64,
+        false -> send_slots(@mutable request.batch.jobs[..], grant, count, status, retired)
     }
 }
 
+public machine send_slots(
+    slots: @mutable [|nav|::Resource],
+    grant: @[u8],
+    count: u64,
+    status: u8,
+    retired: bool8
+) -> i32 {
+    let response: i32 = match count > 0 && count <= 8 && count <= slots.length {
+        true -> {
+            let refused: bool8 = status == |nav|::REFUSED && slots[0].page.outcome == 0;
+            emit(slots, grant, count, status, refused, retired, false, 0)
+        },
+        false -> 64
+    };
+    response
+}
+
 machine emit(
-    batch: @mutable |styles|::Batch,
+    slots: @mutable [|nav|::Resource],
     grant: @[u8],
     count: u64,
     status: u8,
@@ -76,23 +92,23 @@ machine emit(
     skipped: bool8,
     page_index: u64
 ) -> i32
-    requires page_index < 8
+    requires page_index < 8 && page_index < slots.length
     terminates by 8u64 - page_index
 {
-    let outcome: u8 = batch.jobs[page_index].page.outcome;
-    let length: u64 = batch.jobs[page_index].page.length;
+    let outcome: u8 = slots[page_index].page.outcome;
+    let length: u64 = slots[page_index].page.length;
     let response: i32 = match {
         refused -> |frame|::header(1, 0),
         skipped || (outcome == 0 && retired) -> |frame|::header(4, 0),
         outcome == |nav|::REFUSED -> |frame|::header(1, 0),
         outcome == |nav|::REDIRECT -> |frame|::header(3, 0),
         outcome != |nav|::OK || (page_index + 1 == count && status != |nav|::OK) -> |frame|::header(2, 0),
-        !|exchange|::accepted(@batch.jobs[page_index]) || !|exchange|::canonical(@mutable batch.jobs[page_index], grant) || length > 65536 || !|styles|::text(@batch.jobs[page_index].bytes[..length]) ->
+        !|exchange|::accepted(@slots[page_index]) || !|exchange|::canonical(@mutable slots[page_index], grant) || length > 65536 || !|styles|::text(@slots[page_index].bytes[..length]) ->
             |frame|::header(3, 0),
-        _ -> |exchange|::emit(@batch.jobs[page_index], 0, false, batch)
+        _ -> |exchange|::emit_document(@slots[page_index], 0, false, 0)
     };
     transition {
-        response != 0 || page_index >= 7 || page_index + 1 >= count -> response,
-        _ -> emit(batch, grant, count, status, refused, retired, skipped || outcome != |nav|::OK, page_index + 1)
+        response != 0 || page_index + 1 >= slots.length || page_index >= 7 || page_index + 1 >= count -> response,
+        _ -> emit(slots, grant, count, status, refused, retired, skipped || outcome != |nav|::OK, page_index + 1)
     }
 }

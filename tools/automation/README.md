@@ -547,6 +547,31 @@ navigation. The [HTTPS tests](../../tests/origin.py) check connection reuse,
 proxy grants and cookies. The [HTTP/3 tests](../../tests/origin_quic.mjs)
 show mixed results and queue ordering.
 
+### Choose the next batch from a response
+
+Use a direct numeric HTTPS profile for [response-driven navigation](../../docs/origin.md#keep-a-connection-while-choosing-the-next-url).
+The caller keeps the same private transport pool while inspecting the
+first result. Submit one group at a time and await it before the callback
+returns. A server may close the connection between groups.
+
+```js
+await withOrigin({backend: 'native', origin, peer, caFile}, async browser => {
+  await browser.withPagePool(async pool => {
+    const [first] = await pool.navigatePages([origin + '/catalog/start']);
+    if (first.status !== 'ok') return;
+    const {requestURL} = await first.page.navigation();
+    await first.page.close();
+    const next = new URL('details', requestURL);
+    const [detail] = await pool.navigatePages([next.href]);
+    if (detail.status === 'ok') await detail.page.close();
+  });
+});
+```
+
+The profile is exclusive until the callback settles. A stopped or denied
+group ends the pool. Use the same [entry statuses](#open-ordered-pages)
+as ordinary batches. An uncaught callback error terminates the worker.
+
 ### Read a cross-origin resource
 
 Grant one independent [CORS destination](../../docs/origin.md#anonymous-cors-reads)
