@@ -1,54 +1,68 @@
-use subsystems/javascript/tokens.omg as lex;
-use subsystems/javascript/trivia.omg;
-use subsystems/javascript/punctuation.omg as punct;
+use subsystems/javascript/parser/grammar.omg;
 
-// After whole-Script recognition, locate expression statements in a
-// declaration-free list. Empty blocks and empty statements contribute
-// no value. A closing brace can end an expression without a semicolon.
-public data Item [copy] {
-    case End;
-    case Empty(next: u64);
-    case Expression(start: u64, stop: u64);
+// The grammar owns token boundaries, including every inserted semicolon.
+// Empty statements and blocks have no expression to evaluate. In this
+// declaration-free subset they cannot change a normal completion.
+public data Span [copy] {
+    start: u64;
+    stop: u64;
+}
+
+public data Result [copy] {
+    case Ready(count: u64);
     case Unsupported(offset: u64);
+    case Invalid(offset: u64);
+    case Limit;
 }
 
-machine boundary(
-    source: @[u8],
+public data Writer {
+    enabled: bool8;
+    result: Result;
+    active: bool8;
+    start: u64;
+}
+
+// A statement can end at the same transition that starts another.
+// Stop at the end of the previous token, before intervening trivia.
+// Keep recognizing after a lowering failure so syntax errors win.
+public machine advance(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    previous_end: u64,
     start: u64,
-    cursor: u64
-) -> Item
-    requires start < cursor, cursor <= source.length
-    terminates by source.length - cursor
+    phase: |grammar|::Phase,
+    next: |grammar|::Phase
+)
     reaches none
 {
-    // Quoted literals and comments are indivisible. Division is the
-    // only supported slash operator. The expression parser checks each
-    // operand goal and rejects RegExp literals before evaluation.
-    let token: |lex|::Token = |lex|::scan(source, cursor, |trivia|::Goal::Script, |punct|::Goal::Div, false);
-    let raw: @[u8] = @source[token.start..token.next];
-    let result: Item = match {
-        token.kind in |lex|::Kind::End || raw == ";" || raw == "}" -> Item::Expression { start: start, stop: token.start },
-        token.next <= cursor || raw == "{" || (token.kind in |lex|::Kind::Template) -> Item::Unsupported { offset: token.start },
-        _ -> boundary(source, start, token.next)
+    let begins: bool8 = phase in |grammar|::Phase::Statement;
+    let ends: bool8 = next in |grammar|::Phase::Statement;
+    match writer.result {
+        Result::Ready { count } -> {
+            match {
+                writer.active && (begins || ends) -> {
+                    match count < spans.length {
+                        true -> {
+                            spans[count] = Span { start: writer.start, stop: previous_end };
+                            writer.result = Result::Ready { count: count + 1 };
+                        },
+                        false -> { writer.result = Result::Limit; }
+                    };
+                    writer.active = false;
+                },
+                _ -> {}
+            };
+            match {
+                !begins || ends -> {},
+                (next in |grammar|::Phase::If) || (next in |grammar|::Phase::Binding) || (next in |grammar|::Phase::Throw) -> {
+                    writer.result = Result::Unsupported { offset: start };
+                },
+                _ -> {
+                    writer.active = true;
+                    writer.start = start;
+                }
+            };
+        },
+        _ -> {}
     };
-    result
-}
-
-public machine next(
-    source: @[u8],
-    cursor: u64
-) -> Item
-    requires cursor <= source.length
-    reaches none
-{
-    let token: |lex|::Token = |lex|::scan(source, cursor, |trivia|::Goal::Script, |punct|::Goal::RegExp, false);
-    let raw: @[u8] = @source[token.start..token.next];
-    let item: Item = match {
-        token.kind in |lex|::Kind::End -> Item::End,
-        raw == ";" || raw == "{" || raw == "}" -> Item::Empty { next: token.next },
-        token.next <= token.start || (token.kind in |lex|::Kind::RegularExpression) || (token.kind in |lex|::Kind::Template) ->
-            Item::Unsupported { offset: token.start },
-        _ -> boundary(source, token.start, token.next)
-    };
-    item
 }

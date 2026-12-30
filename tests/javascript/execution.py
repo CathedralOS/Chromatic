@@ -24,6 +24,10 @@ def controls():
     for source in ("", ";", ";;;", "{}", "{;{}}", "// empty", "#! script\n{}"):
         yield source, "undefined"
     for source, number in [
+        ("1\n2\n3", 3), ("1\r\n{2\n3}", 3), ("1/*\n*/2", 2),
+        ("1\u20282\u20293", 3), ("'use strict'\n3", 3), ("{8}\n1\n+2", 3),
+        ("6\n/ 2", 3), ("8\n- 4", 4), ("1\n~1", -2), ("1\n, 2", 2),
+        ("true\n? 3\n: 5", 3), ("(1\n+ 2)\n4", 4),
         ("1;2;3", 3), ("1;{};;", 1), ("1;{2;{3;}}", 3), ("{1} {2}", 2),
         ("1; 2 / 4;", 0.5), ("/* ; */ 8; // ;\n -0", -0.0),
         ("'use strict'; true ? 4 : missing;", 4), ("'a'; Infinity", float("inf")),
@@ -39,6 +43,11 @@ def controls():
     yield "true; void 0; {}", "undefined"
     yield "true; false;", "false"
     yield "1; null; ;", "null"
+    yield "1\n'first'\n'last'", "s:" + "last".encode("utf-16be").hex()
+    yield "1\n!0", "true"
+    yield "1\nmissing", ["unsupported", 2]
+    yield "1\nif (true) { 2 }", ["unsupported", 2]
+    yield "1\nvar x; -2 ** 3", ["invalid", 12]
     yield "1; missing; 3", ["unsupported", 3]
     yield "1; var x = 2;", ["unsupported", 3]
     yield "1; throw 2;", ["unsupported", 3]

@@ -194,10 +194,10 @@ three contain an empty block following a line terminator (CR, U+2028
 or U+2029). All four yield Undefined. The [fifth Script](https://github.com/tc39/test262/blob/3bdf15a6e251c469fea90cc613486b84272785a7/test/language/comments/hashbang/use-strict.js)
 needs a `with` statement at byte 378. Record that outcome as unsupported
 and retain the filename and offset. A positive Script that reports
-a syntax error or exhausts its budget fails. Separately, 34 synthetic
-controls check primitive results, empty completions, unsupported forms,
-diagnostics and isolation. The runner requires native and Psi to agree
-on all 39 responses. Page script execution remains disabled.
+a syntax error or exhausts its budget fails. Separately, 51 synthetic
+controls check primitive results, empty completions, automatic semicolons,
+unsupported forms, diagnostics and isolation. The runner requires native and Psi to agree
+on all 56 responses. Page script execution remains disabled.
 
 ## Test262 Script parsing
 

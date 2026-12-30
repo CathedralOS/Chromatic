@@ -8,6 +8,7 @@ use subsystems/javascript/parser/grammar.omg;
 use subsystems/javascript/trivia.omg;
 use subsystems/javascript/punctuation.omg as punct;
 use subsystems/javascript/directives.omg;
+use subsystems/javascript/parser/statement_list.omg as list;
 
 // Recognition only. Accepted requires a complete Script in this
 // grammar. Unsupported makes no claim about syntax or execution.
@@ -55,7 +56,9 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
     stack: @mutable |delimiters|::Stack,
     operators: @mutable |operators|::Stack,
     nesting: |delimiters|::Cursor,
-    before: |directives|::Prologue
+    before: |directives|::Prologue,
+    writer: @mutable |list|::Writer,
+    spans: @mutable [|list|::Span]
 ) -> Result
     requires nesting.calls <= i, nesting.blocks <= i, i <= input.length, nesting.used <= stack.frames.length
     ensures result.next <= input.length
@@ -142,6 +145,10 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                         strict: scope.strict
                     },
                 |grammar|::Action::Advance { phase as next } -> {
+                    match writer.enabled {
+                        true -> { |list|::advance(writer, spans, i, token.start, phase, next); },
+                        false -> {}
+                    };
                     let state: |directives|::Prologue = update(input, i, phase, next, scope);
                     match state.phase {
                         |directives|::Phase::Invalid { offset } ->
@@ -161,7 +168,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                                     let after: |delimiters|::Cursor = |delimiters|::advance(stack, nesting, enclosure, binding_list, phase, raw, next, token.next);
                                     match {
                                         after.limit || after.calls > token.next || after.blocks > token.next || after.used > stack.frames.length -> unsupported,
-                                        _ -> run::<Read, Check, Resolve, Decode>(input, token.next, next, stack, operators, after, state)
+                                        _ -> run::<Read, Check, Resolve, Decode>(input, token.next, next, stack, operators, after, state, writer, spans)
                                     }
                                 }
                             }
@@ -181,7 +188,10 @@ public machine parse_with_unicode<const Read: |lex|::NameReader, const Check: |n
     mutable stack: |delimiters|::Stack;
     mutable operators: |operators|::Stack;
     mutable empty: |delimiters|::Cursor;
-    run::<Read, Check, Resolve, Decode>(input, 0, |grammar|::Phase::Statement, @mutable stack, @mutable operators, empty, |directives|::begin(false))
+    mutable disabled: |list|::Writer;
+    mutable unused: [|list|::Span; 1];
+    run::<Read, Check, Resolve, Decode>(input, 0, |grammar|::Phase::Statement, @mutable stack, @mutable operators,
+        empty, |directives|::begin(false), @mutable disabled, @mutable unused[..0])
 }
 
 public machine parse_with_properties<const Read: |lex|::NameReader, const Check: |names|::Lookahead, const Resolve: |properties|::Resolver>(
@@ -209,4 +219,27 @@ public machine parse(
     reaches none
 {
     parse_with::<|lex|::ascii, |names|::ascii_lookahead>(input)
+}
+
+// Publish expression spans only after recognizing the complete Script.
+public machine statements(
+    input: @[u8],
+    spans: @mutable [|list|::Span]
+) -> |list|::Result
+    reaches none
+{
+    mutable stack: |delimiters|::Stack;
+    mutable operators: |operators|::Stack;
+    mutable empty: |delimiters|::Cursor;
+    mutable writer: |list|::Writer;
+    writer.enabled = true;
+    let checked: Result = run::<|lex|::ascii, |names|::ascii_lookahead, |properties|::unavailable, |text|::defer>(
+        input, 0, |grammar|::Phase::Statement, @mutable stack, @mutable operators,
+        empty, |directives|::begin(false), @mutable writer, spans);
+    let result: |list|::Result = match checked.status {
+        Status::Invalid -> |list|::Result::Invalid { offset: checked.next },
+        Status::Unsupported -> |list|::Result::Unsupported { offset: checked.next },
+        Status::Accepted -> writer.result
+    };
+    result
 }

@@ -556,12 +556,20 @@ the entire Script before the first statement runs. For example,
 `missing; -2 ** 3` reports a syntax error at `**` before evaluating
 the unsupported name.
 
-The [statement walker](../source/subsystems/javascript/parser/statement_list.omg)
-distinguishes token boundaries from punctuation inside comments and
-quoted strings. Separate expressions with semicolons. A closing block
-brace or the end of the Script can terminate the final expression.
-Other automatic semicolon insertion boundaries can remain unsupported
-even when recognition succeeds.
+The [parser](../source/subsystems/javascript/parser/script.omg) records
+[expression spans](../source/subsystems/javascript/parser/statement_list.omg)
+in caller-owned storage during recognition. Explicit semicolons, closing
+braces, end of input and automatic semicolons all use the grammar's
+statement transitions. For example, `1\n2` returns two and `8\n- 4`
+returns four. Quoted punctuation and comments never supply tokens.
+The grammar still defers some line breaks following bare names.
+
+An empty statement or block needs no span. With insufficient capacity,
+the parser continues checking the Script for syntax errors, then reports
+a limit for an otherwise supported Script. The probe provides 4,096
+spans for at most 8,192 bytes. Each expression needs at least one byte
+and every adjacent pair needs a separator. Recognition alone allocates
+no statement table.
 
 In this subset a block cannot create a binding. Evaluate its statements
 in source order. Empty statements and empty blocks preserve the previous
