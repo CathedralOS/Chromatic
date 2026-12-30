@@ -1317,6 +1317,13 @@ await withOrigin({backend: 'native', origin, peer, caFile,
 });
 ```
 
+To use HTTP/3 for the page and subscription, add `http3Source` with
+the approved local IP address. The peer and local address must have
+the same IP family. Each reconnect uses a new direct HTTP/3 connection.
+The [profile event tests](../../docs/hosted.md#http3-profile-event-tests)
+exercise both credential modes. The independent `serverEvents` option
+remains TCP only.
+
 ### Secure messaging from automation
 
 Enable [secure WebSockets](../../docs/origin.md#secure-websockets) on a

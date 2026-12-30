@@ -1,3 +1,5 @@
+use {chromatic_navigation}/event_pipe.omg;
+use events.omg;
 use {chromatic_navigation}/socket_pipe.omg as pipe;
 use socket_http3.omg as chat;
 use {chromatic_navigation}/ranges.omg;
@@ -52,8 +54,9 @@ data Grant {
     redirects: |follow|::Routes;
     transfer: bool8;
     decoded: bool8;
-    socket: bool8;
-    stream: |pipe|::Grant;
+    channel: |grants|::ProfileStream;
+    socket: |pipe|::Grant;
+    events: |event_pipe|::Grant;
     permission: |binary|::Permission;
     peer: |race|::Candidate;
     source: [u8; 16];
@@ -85,7 +88,8 @@ machine main()
         status != 0 -> status,
         grant.sites -> blocks? |destinations|::run(@grant, @mutable worker.request),
         origin_length >= 268 || (grant.transfer && !(blocks? |binary|::authorize(@mutable grant.permission, @grant.origin[..origin_length]))) -> 64,
-        grant.socket && !(blocks? |pipe|::authorize(@mutable grant.stream, @grant.origin[..origin_length])) -> 64,
+        grant.channel == |grants|::ProfileStream::Events && !(blocks? |event_pipe|::authorize(@mutable grant.events, @grant.origin[..origin_length])) -> 64,
+        grant.channel == |grants|::ProfileStream::Http3Socket && !(blocks? |pipe|::authorize(@mutable grant.socket, @grant.origin[..origin_length])) -> 64,
         grant.asset_enabled && !(blocks? |asset|::authorize(@mutable grant.asset, @grant.origin[..origin_length], grant.peer.family)) -> 64,
         grant.decoded && grant.permission.method != |http|::GET -> 64,
         grant.cors != |cross|::Delivery::None && !(blocks? |cross|::authorize::<|follow|::Routes, |follow|::add>(@mutable grant.cross, @mutable grant.redirects, @grant.origin[..origin_length], grant.cors, grant.peer.family)) ->
@@ -204,9 +208,15 @@ machine authorize_transport(
             },
         _ -> |cross|::Delivery::None
     };
-    grant.socket = match option {
-        |args|::ArgumentRead::Ok { length } -> source_index == 5 && grant.credentials == |browser|::OMIT && length == 10 && @option_bytes[..10] == "profile-h3",
-        _ -> false
+    grant.channel = match option {
+        |args|::ArgumentRead::Ok { length } ->
+            match {
+                source_index == 5 && grant.credentials == |browser|::OMIT && length == 10 && @option_bytes[..10] == "profile-h3" ->
+                    |grants|::ProfileStream::Http3Socket,
+                source_index == 5 && length == 14 && @option_bytes[..14] == "profile-events" -> |grants|::ProfileStream::Events,
+                _ -> |grants|::ProfileStream::None
+            },
+        _ -> |grants|::ProfileStream::None
     };
     grant.alternative = match option {
         |args|::ArgumentRead::Ok { length } ->
@@ -216,8 +226,8 @@ machine authorize_transport(
             },
         _ -> 0
     };
-    let complete: bool8 = grant.sites || match selecting || grant.socket || grant.alternative != 0 || grant.page_cache || grant.styles || grant.transfer
-            || grant.cors != |cross|::Delivery::None {
+    let complete: bool8 = grant.sites || match selecting || grant.channel != |grants|::ProfileStream::None || grant.alternative != 0 || grant.page_cache
+            || grant.styles || grant.transfer || grant.cors != |cross|::Delivery::None {
         true -> |args|::ProcessArgumentReader::read_argument(source_index +| 2, @mutable option_bytes[..]) in |args|::ArgumentRead::End,
         false -> option in |args|::ArgumentRead::End
     };
@@ -298,14 +308,20 @@ machine run(
     let sheet_count: u64 = |exchange|::count(@worker.request);
     let cached_sheets: bool8 = step == |exchange|::SHEETS && grant.page_cache && grant.styles && sheet_count > 0 && sheet_count <= 8;
     let ordered: bool8 = step == |exchange|::BATCH || step == |exchange|::POOL;
-    let special: bool8 = ordered || step == |exchange|::UPGRADE || step == |exchange|::TRANSFER || step == |exchange|::CORS;
+    let active: bool8 = worker.request.loaded && origin_length < 268;
+    let special: bool8 = ordered || step == |exchange|::SUBSCRIBE || step == |exchange|::UPGRADE || step == |exchange|::TRANSFER || step == |exchange|::CORS;
     let command: i32 = match {
-        step == |exchange|::UPGRADE && grant.socket && worker.request.loaded && worker.remaining > 0 && width <= 16 && ca_length < 4096 -> {
+        step == |exchange|::SUBSCRIBE && active && grant.channel == |grants|::ProfileStream::Events && worker.remaining > 0 -> {
             worker.remaining = worker.remaining - 1;
             worker.step = 0;
-            blocks? |chat|::run(@mutable worker.app, @grant.stream, @grant.source[..width], @grant.peer.octets[..width], @grant.ca[..ca_length])
+            blocks? |events|::run(@mutable worker.app.app, grant)
         },
-        ordered && !grant.socket && !grant.page_cache && grant.alternative == 0 && !grant.transfer && grant.cors == |cross|::Delivery::None ->
+        step == |exchange|::UPGRADE && active && grant.channel == |grants|::ProfileStream::Http3Socket && worker.remaining > 0 && width <= 16 && ca_length < 4096 -> {
+            worker.remaining = worker.remaining - 1;
+            worker.step = 0;
+            blocks? |chat|::run(@mutable worker.app, @grant.socket, @grant.source[..width], @grant.peer.octets[..width], @grant.ca[..ca_length])
+        },
+        ordered && grant.channel == |grants|::ProfileStream::None && !grant.page_cache && grant.alternative == 0 && !grant.transfer && grant.cors == |cross|::Delivery::None ->
             blocks? |batch|::run(worker, grant),
         step == |exchange|::CORS && worker.request.loaded && |cross|::claim(grant.cors, @mutable worker.request.transferred) ->
             blocks? |cors|::run(worker, grant),

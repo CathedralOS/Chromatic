@@ -75,6 +75,15 @@ assert.equal(address(profileGrant.setup), socket.profileSocket);
 const eventGrant = grant(events, 'https', ['profile-events']);
 assert(eventGrant.allowProfileEvents && !eventGrant.allowProfileSocket);
 assert.equal(address(eventGrant.setup), events.profileEventSource);
+for (const credentials of ['omit', 'same-origin']) {
+  const quicEvents = grant({...events, ...http3, credentials}, 'quic', [http3.http3Source, 'profile-events']);
+  assert(quicEvents.allowProfileEvents && !quicEvents.allowProfileSocket && !quicEvents.serverEvents);
+  assert.deepEqual(quicEvents.setup, eventGrant.setup);
+}
+for (const denied of [dnssec, doq, proxy, sites, pageCache, stream, transfer, styles, profile, quicSocket,
+  {serverEvents: true}, {webSockets: true}, {http3Fallback: 'tcp'}, {http3AlternativePort: 8443}]) {
+  assert.throws(() => authorizeOrigin({...direct, ...events, ...http3, ...denied}), TypeError);
+}
 assert.equal(address(grant({...styles, ...profile}, 'https', ['profile-styles'], 'CHO2').setup), profile.profileSocket);
 
 const stylesheetAsset = {

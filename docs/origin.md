@@ -244,7 +244,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/c25c40e9143ea6297ba7c53ab594fa8a7450eb2e/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/6e709a506ecc0420dbcf11eaf4659ecaea00a478/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -988,7 +988,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/c25c40e9143ea6297ba7c53ab594fa8a7450eb2e/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/6e709a506ecc0420dbcf11eaf4659ecaea00a478/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -1329,8 +1329,10 @@ checks both resume IDs, cookie isolation, cancellation and early exit.
 Use `profileEventSource` to approve a single canonical HTTPS URL on
 the granted origin. Include the exact path and query, omit fragments
 and limit the URL to 4,363 bytes. Keep this trusted address independent
-of page content. Use a numeric peer and leave other optional services
-disabled. After visiting a page, call `browser.withProfileEvents(callback)`.
+of page content. Use a numeric peer. For direct HTTP/3, include the
+local `http3Source` address in the same family as the peer. Leave all
+other optional services disabled. After visiting a page, call
+`browser.withProfileEvents(callback)`.
 Only the callback can read that subscription.
 
 The worker applies the active profile's HSTS and credential policy on
@@ -1345,8 +1347,18 @@ This operation reserves the navigation worker until the callback
 returns. Read through HTTP 204 to resume navigation. Returning early,
 breaking out of the loop, aborting the origin or encountering a stream
 failure closes the session so unread event frames cannot reach a page.
-For concurrent navigation or independently cancellable feeds, use
-`serverEvents` instead.
+For concurrent navigation or independently cancellable feeds over TCP,
+use `serverEvents`.
+
+Both transports use [the same event framing](../targets/navigation/event_pipe.omg)
+and subscription command 65,530. The HTTP/3 worker accepts the startup
+word `profile-events` after the local address. It binds the URL once and
+rechecks the origin, credential mode, source, peer and path on each retry.
+A completed 200 can change cookies for the retry. The authenticated 204
+stop can change them for subsequent page loads. The event permission
+does not include Alt-Svc, TCP fallback, DNS or cross-origin destinations.
+As with other direct HTTP/3 requests, the supplied trust file extends the
+native roots. See the [dual-stack test](../tests/events_http3.py).
 
 ## Profile WebSockets
 
