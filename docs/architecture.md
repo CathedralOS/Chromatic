@@ -86,6 +86,21 @@ number of visits by the node count. Only the
 [tree diagnostic](../source/application/dump.omg) explicitly walks
 detached contents.
 
+The [JavaScript scanner](../source/subsystems/javascript/trivia.omg) takes
+a borrowed, decoded UTF-8 source and a byte offset at the end of a token
+or zero for a fresh source. Pass the entire source each time. Slicing at
+the cursor would incorrectly allow another hashbang. A leading U+FEFF
+is whitespace and also prevents a hashbang. Script admits
+[HTML-like comments](https://tc39.es/ecma262/#sec-html-like-comments)
+under Annex B. Module leaves those bytes for the token parser.
+
+A successful scan returns the first byte after the gap and a flag for
+any line terminator, including those inside block comments. Use that
+flag for restricted productions and automatic semicolon insertion.
+An unterminated block returns its opening slash for diagnostics. The
+scanner does no decoding, allocation or I/O. Run the `trivia` profile
+in [tests/omega](../tests/omega/build.omg) for native and Psi checks.
+
 The CSS [compound matcher](../source/subsystems/css/selectors.omg) is shared
 by stylesheets and [document queries](../source/subsystems/css/query.omg).
 Keep the token scanner and relationship walks in

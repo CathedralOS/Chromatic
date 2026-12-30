@@ -1,0 +1,96 @@
+// ECMA-262 lexical grammar and Annex B HTML-like comments. The caller
+// supplies decoded UTF-8 and a byte offset immediately after a token,
+// or zero at the start of the full source. Never strip a leading BOM.
+public data Goal [copy] {
+    case Script;
+    case Module;
+}
+
+// On success next is the first token byte or input.length. On failure
+// it points to the opening slash of the unterminated block comment.
+public data Gap [copy] {
+    next: u64;
+    line: bool8;
+    unterminated: bool8;
+}
+
+data Mode [copy] {
+    case Between;
+    case Single;
+    case Block;
+}
+
+// LF, CR, LS and PS. The caller needs only presence, so treating CRLF
+// as two successive separators still produces one line flag.
+public machine line_at(
+    input: @[u8],
+    i: u64
+) -> bool8
+    reaches none
+{
+    i < input.length && (input[i] == 10 || input[i] == 13 || (input.length - i >= 3 && input[i] == 0xe2 && input[i + 1] == 0x80 && (input[i + 2] == 0xa8
+        || input[i + 2] == 0xa9)))
+}
+
+// UTF-8 triples for U+1680, U+2000..200A, U+202F, U+205F, U+3000 and BOM.
+machine wide_space(
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    bytes == "\xe1\x9a\x80" || bytes == "\xe2\x80\xaf" || bytes == "\xe2\x81\x9f" || bytes == "\xe3\x80\x80" || bytes == "\xef\xbb\xbf" || (bytes.length == 3
+        && bytes[0] == 0xe2 && bytes[1] == 0x80 && bytes[2] >= 0x80 && bytes[2] <= 0x8a)
+}
+
+public machine skip(
+    input: @[u8],
+    start: u64,
+    goal: Goal
+) -> Gap
+    requires start <= input.length
+    ensures start <= result.next, result.next <= input.length
+    reaches none
+{
+    scan(input, start, goal in Goal::Script, start, Mode::Between, false, start)
+}
+
+machine scan(
+    input: @[u8],
+    i: u64,
+    web: bool8,
+    start: u64,
+    mode: Mode,
+    line: bool8,
+    opening: u64
+) -> Gap
+    requires start <= opening, opening <= i, i <= input.length
+    ensures start <= result.next, result.next <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let remaining: u64 = input.length - i;
+    let terminator: bool8 = line_at(input, i);
+    let pair: @[u8] = match remaining >= 2 {
+        true -> @input[i..i + 2],
+        false -> @input[i..i]
+    };
+    let wide: bool8 = (mode in Mode::Between) && remaining >= 3 && input[i] >= 0xe1 && wide_space(@input[i..i + 3]);
+    let block: bool8 = mode in Mode::Block;
+    transition {
+        remaining == 0 && block -> Gap { next: opening, line: line, unterminated: true },
+        remaining == 0 -> Gap { next: i, line: line, unterminated: false },
+        block && remaining >= 2 && pair == "*/" -> scan(input, i + 2, web, start, Mode::Between, line, opening),
+        block -> scan(input, i + 1, web, start, mode, line || terminator, opening),
+        terminator && remaining >= 3 && input[i] == 0xe2 -> scan(input, i + 3, web, start, Mode::Between, true, opening),
+        terminator -> scan(input, i + 1, web, start, Mode::Between, true, opening),
+        mode in Mode::Single -> scan(input, i + 1, web, start, mode, line, opening),
+        input[i] == 9 || input[i] == 11 || input[i] == 12 || input[i] == 32 -> scan(input, i + 1, web, start, mode, line, opening),
+        remaining >= 2 && pair == "\xc2\xa0" -> scan(input, i + 2, web, start, mode, line, opening),
+        wide -> scan(input, i + 3, web, start, mode, line, opening),
+        remaining >= 2 && pair == "/*" -> scan(input, i + 2, web, start, Mode::Block, line, i),
+        remaining >= 2 && (pair == "//" || (i == 0 && pair == "#!")) -> scan(input, i + 2, web, start, Mode::Single, line, opening),
+        web && remaining >= 4 && @input[i..i + 4] == "<!--" -> scan(input, i + 4, web, start, Mode::Single, line, opening),
+        web && (start == 0 || line) && remaining >= 3 && @input[i..i + 3] == "-->" -> scan(input, i + 3, web, start, Mode::Single, line, opening),
+        _ -> Gap { next: i, line: line, unterminated: false }
+    }
+}
