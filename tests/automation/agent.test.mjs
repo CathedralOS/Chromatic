@@ -3,3 +3,4 @@
 import './agent/controls.mjs';
 import './agent/documents.mjs';
 import './agent/queries.mjs';
+import './agent/elements.mjs';

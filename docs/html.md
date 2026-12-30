@@ -279,6 +279,13 @@ such as `xml:base`, or a declaration with an unexpected value cannot
 change these bindings. The resolver only describes immutable parser
 output. Script-created attributes will need explicit namespace metadata.
 
+The [DOM attribute reader](../source/subsystems/dom/attributes.omg)
+shares this resolver for `get_ns`. For the SVG element above, a null
+namespace with local name `href` yields `a`, while the XLink namespace
+with the same local name yields `b`. For the HTML child, use a null
+namespace with the entire local name `xlink:href` to get `c`. The
+[agent API](../tools/automation/README.md) exposes this as `getAttributeNS`.
+
 ## Document compatibility mode
 
 ```sh

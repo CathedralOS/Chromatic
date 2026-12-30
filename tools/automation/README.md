@@ -51,7 +51,8 @@ read-only handle and a zero-based ordinal among all document elements.
 The implied `html`, `head` and `body` elements occupy the first three
 positions in this example. A handle survives other queries on the same
 static document. A replacement creates a fresh scope. Only query handles
-work with `page.textContent(handle)` and `page.getAttribute(handle, name)`.
+work with `page.textContent(handle)`, `page.getAttribute(handle, name)`
+and `page.getAttributeNS(handle, namespace, local)`.
 Control actions require a control
 snapshot and following links requires a link snapshot.
 
@@ -81,6 +82,23 @@ qualified spelling, including capitals in names such as `viewBox`.
 A relative `href` remains relative. Use a link snapshot to navigate.
 The name limit is 1,024 UTF-8 bytes and the value limit is 65,536 bytes.
 Attribute values are also untrusted page data.
+
+Use `getAttributeNS` to select by namespace URI and exact local name.
+Both `null` and `''` mean no namespace. The local name is case-sensitive
+even for HTML. Each field accepts up to 1,024 UTF-8 bytes. A namespace
+URI is a literal identifier and never causes a network request.
+
+```js
+const icon = await page.getElementById('icon');
+if (icon) {
+  const xlink = 'http://www.w3.org/1999/xlink';
+  console.log(await page.getAttributeNS(icon.handle, xlink, 'href'));
+  console.log(await page.getAttributeNS(icon.handle, null, 'href'));
+}
+```
+
+See [foreign attributes](../../docs/html.md#foreign-attributes) for the
+namespaces assigned during HTML parsing.
 
 Selectors accept at most 1,024 UTF-8 bytes. More than 256 matches
 reject the whole `queryAll` request. The native backend supports
@@ -388,7 +406,12 @@ from the repository root. All multi-byte integers use big-endian byte order.
     of literal ID. The result uses the same zero-or-one record framing
     as `M`. Invalid UTF-8 returns status 65. Truncated or oversized
     requests terminate the session.
-15. Send ASCII `Q` or close stdin to release the document. No response follows.
+15. Send ASCII `N` with a four-byte DOM index, then two length-prefixed
+    UTF-8 fields for the namespace URI and local name. Each has a four-byte
+    length and a 1,024-byte limit. A zero-length URI means no namespace.
+    Results use the `V` framing. Malformed UTF-8 rejects the complete request
+    with status 65. Truncated and oversized fields end the session.
+16. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.
