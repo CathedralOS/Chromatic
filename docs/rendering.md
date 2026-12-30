@@ -581,6 +581,23 @@ result. Pinned Chromium passes all 29. Native passes 28 including
 row 29 (`:has(> :scope)`). It refuses row 25 (`:invalid`). The baseline
 records the exact refused rows for each backend.
 
+The [relative selector probe](../tests/css/relational.py) extracts
+literal calls from two further WPT pages with scripts disabled. For
+`querySelectorAll` it compares IDs in tree order, which also matches
+the order in the pinned expected lists. Single results and
+`matches` booleans are checked separately. Pinned Chromium passes
+all 53 assertions.
+
+| WPT page | Native passes | Unsupported | Wrong result |
+| --- | ---: | ---: | ---: |
+| `css/selectors/has-basic.html` | 12/18 | 6 | 0 |
+| `css/selectors/has-relative-argument.html` | 8/35 | 27 | 0 |
+
+Unsupported rows require chains or lists inside `:has()` or complex
+selectors inside `:is()`. Row numbers follow the test calls in source
+order, starting at one. The [inventory](inventory.json) pins the
+exact rows for each backend.
+
 Three separate WPT documents check selectors on SVG. Both backends
 pass all three cases. The probe loads each pinned HTML document with
 scripts disabled and performs its checks through the agent API.
