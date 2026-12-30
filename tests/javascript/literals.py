@@ -97,7 +97,7 @@ def main():
             raise ValueError("Expected malformed batch rejection")
     results = {
         "native": scan(native, data, len(cases)),
-        "psi": scan(["omega", "run", "--profile", "literal_probe", "tests/omega/build.omg"], data, len(cases)),
+        "psi": scan(["omega", "run", "--profile", "literal_probe", "tests/omega/javascript/build.omg"], data, len(cases)),
         "chromium_script": parse(capture, scripts),
         "firefox_function": parse(compile_bodies, scripts),
     }

@@ -29,11 +29,11 @@ def checks():
     yield "test262-reference", "python3 -m tests.javascript.compile_tests -v"
     yield "test262-reference", "python3 -m tests.javascript.compile"
     yield "test262-native", "python3 -m tests.javascript.native_tests -v"
-    yield "test262-native", "omega build --build-dir build/tests/script --profile script_probe tests/omega/build.omg </dev/null"
+    yield "test262-native", "omega build --build-dir build/tests/script --profile script_probe tests/omega/javascript/build.omg </dev/null"
     yield "test262-native", "python3 -m tests.javascript.native"
     yield "parse-reductions", "python3 -m tests.javascript.reductions"
     yield "parse-reductions", "python3 -m tests.javascript.identifier_reference"
-    yield "literal-reference", "omega build --build-dir build/tests/literals --profile literal_probe tests/omega/build.omg </dev/null"
+    yield "literal-reference", "omega build --build-dir build/tests/literals --profile literal_probe tests/omega/javascript/build.omg </dev/null"
     yield "literal-reference", "python3 -m tests.javascript.literals"
     yield "native", "python3 tests/verification/packages.py -v"
     yield "native", "python3 -m tests.verification.upstream -v"
@@ -71,15 +71,17 @@ def checks():
         ("rgb", "rgb", "build/tests/rgb/rgb_tests"),
         ("selectors", "selector", "build/tests/selectors/selector_tests"),
         ("query", "query", "build/tests/query/query_tests"),
-        ("lexical", "lexical", "build/tests/lexical/lexical_tests"),
-        ("syntax", "syntax", "build/tests/syntax/syntax_tests"),
-        ("parser", "parser", "build/tests/parser/parser_tests"),
         ("edit", "edit", "build/tests/edit/edit_tests"),
         ("raster", "raster", "build/tests/raster/raster_tests"),
     ):
         yield "native", f"omega build --build-dir build/tests/{directory} --profile {profile} tests/omega/build.omg </dev/null"
         yield "native", f"{binary} </dev/null"
         yield "native", f"omega run --profile {profile} tests/omega/build.omg </dev/null"
+    for profile in ("lexical", "syntax", "parser"):
+        plan = "tests/omega/javascript/build.omg"
+        yield "native", f"omega build --build-dir build/tests/{profile} --profile {profile} {plan} </dev/null"
+        yield "native", f"build/tests/{profile}/{profile}_tests </dev/null"
+        yield "native", f"omega run --profile {profile} {plan} </dev/null"
     yield "native", "omega build --build-dir build/targets/url targets/url/build.omg </dev/null"
     yield "native", "python3 -m tests.url.protocol -v"
     for backend in ("native", "psi"):

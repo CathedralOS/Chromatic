@@ -164,6 +164,22 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tests/omega/probe.omg:1.*application/main.omg"):
             check_packages(self.root)
 
+    def test_nested_test_program(self):
+        self.packages()
+        tests = self.root / "tests/omega"
+        script = tests / "javascript/script.omg"
+        script.touch()
+        plan = script.with_name("build.omg")
+        plan.write_text("use script.omg;\n")
+        check_packages(self.root)
+        (tests / "build.omg").write_text("use javascript/script.omg;\n")
+        with self.assertRaisesRegex(ValueError, "nested test program.*script.omg"):
+            check_packages(self.root)
+        (tests / "build.omg").write_text("")
+        script.rename(tests / "script.omg")
+        with self.assertRaisesRegex(ValueError, "javascript/build.omg:1.*script.omg"):
+            check_packages(self.root)
+
     def test_invalid_import_components(self):
         for name in ("subsystems/./dom", "subsystems//dom", "{system}/../dom"):
             self.user.write_text(f"use {name}/traversal.omg;\n")

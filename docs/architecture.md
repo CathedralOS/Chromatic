@@ -88,6 +88,12 @@ number of visits by the node count. Only the
 [tree diagnostic](../source/application/dump.omg) explicitly walks
 detached contents.
 
+The [JavaScript test plan](../tests/omega/javascript/build.omg) owns the
+lexical, syntax, parser and corpus probe profiles. Imports within this
+package start at `tests/omega/javascript/`. Keep its test programs out
+of the parent build so that parser changes can be checked independently
+of other test programs. Only the probes receive input and output services.
+
 The [JavaScript scanner](javascript.md) borrows decoded UTF-8 and
 returns token spans and diagnostics. The parser owns lexical goals and
 strictness. The engine needs no process services or sibling checkout.
