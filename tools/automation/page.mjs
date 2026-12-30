@@ -31,6 +31,12 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     }
   }
 
+  async function navigate(previous, name, destination) {
+    const next = await loader(name, destination);
+    await replace(previous, next.html, next.navigation);
+    return navigation;
+  }
+
   return {
     links: () => enqueue(doc => doc.links(navigation?.requestURL ?? '')),
     snapshot: () => enqueue(doc => doc.snapshot()),
@@ -41,10 +47,10 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     replaceContent: html => enqueue(previous => replace(previous, html, null)),
     ...(loader && {
       navigation: () => enqueue(() => navigation),
-      navigateFixture: name => enqueue(async previous => {
-        const next = await loader(name);
-        await replace(previous, next.html, next.navigation);
-        return navigation;
+      navigateFixture: name => enqueue(previous => navigate(previous, name)),
+      followFixture: (handle, name) => enqueue(previous => {
+        if (!navigation) throw new Error('Expected a verified fixture document');
+        return navigate(previous, name, previous.linkDestination(handle));
       }),
     }),
     close: () => enqueue(doc => {

@@ -266,10 +266,30 @@ Treat the command arguments and final request URL as sensitive. The
 browser exposes the renderer and transport SHA-256 fingerprints as
 `revision` and `transportRevision`.
 
-Only pages opened with `openFixture` receive `navigateFixture(name)` and
-`navigation()`. The latter returns the last successful request URL without
-fragment, redirect count and digest, or null after `replaceContent`. Both
+Only pages opened with `openFixture` receive `navigateFixture(name)`,
+`followFixture(handle, name)` and `navigation()`. The last returns the most
+recent successful request URL without fragment, redirect count and digest,
+or null after `replaceContent`. All three
 run in the page command queue. A load failure preserves the old page and
 handles. A successful load resets them. No history, live origin, cookies,
 script execution, subresource loads or storage are provided. The ordinary
 `withBrowser` entry point has no fixture transport.
+
+For an index and form registered separately, the agent can choose a named
+destination and verify that the current document actually links to it.
+
+```js
+const page = await browser.openFixture('index');
+const {nodes} = await page.links();
+const link = nodes.find(node => node.name === 'Form');
+await page.followFixture(link.handle, 'form');
+const controls = await page.snapshot();
+```
+
+The destination bound privately to the current handle must exactly equal
+the registered URL, including query and fragment, before any request.
+Register canonical URLs. Only the registered URL is sent to the transport.
+The same redirect, origin and final digest checks apply. Mutating the
+returned node cannot redirect a load. Following requires a verified source
+document and fails after `replaceContent` until another named load succeeds.
+This is an explicit navigation request with no simulated click or events.

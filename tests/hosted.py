@@ -16,6 +16,9 @@ HOSTED = ROOT / "build/hosted/chromatic_hosted"
 HTML = (b'<!doctype html>\r\n<body style="background-color:navy">'
         b'<div style="height:40px;background-color:gold"></div>')
 CONTROLS = b'<!doctype html><input type=checkbox aria-label="Done">'
+LINKS = (b'<nav><a href="controls">Form</a><a href="page">Bad pin</a>'
+         b'<a href="/controls?extra">Extra</a><a href="//127.0.0.1:1/forbidden">Away</a>'
+         b'<a href="/controls#heading">Fragment</a></nav>')
 PIN = sha256(HTML).hexdigest()
 INVALID = b"<body>\xff"
 OVERSIZE = b" " * (256 * 1024 + 1)
@@ -25,6 +28,7 @@ class Peer(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.seen.append(self.path)
         location = {
+            "/sub/start": "/index",
             "/from/start": "../page?q=1#section",
             "/away": "https://127.0.0.1:1/forbidden",
             "/loop": "/loop",
@@ -36,7 +40,8 @@ class Peer(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        body = {"/invalid": INVALID, "/oversize": OVERSIZE, "/controls": CONTROLS}.get(self.path, HTML)
+        body = {"/invalid": INVALID, "/oversize": OVERSIZE, "/controls": CONTROLS,
+                "/index": LINKS}.get(self.path, HTML)
         self.send_response(404 if self.path == "/missing" else 200)
         self.send_header("Content-Type", "text/plain" if self.path == "/text" else "text/html")
         self.send_header("Content-Length", str(len(body)))
@@ -130,6 +135,14 @@ class Navigation(unittest.TestCase):
                                     "/controls"])
         offline = subprocess.check_output([OFFLINE, "png"], input=HTML, timeout=15)
         self.assertEqual(result.stdout, offline)
+
+    def test_follow_approved_link(self):
+        self.seen.clear()
+        subprocess.run(["node", "tests/follow.mjs", self.origin, self.cert,
+                        sha256(LINKS).hexdigest(), sha256(CONTROLS).hexdigest()],
+                       cwd=ROOT, input=b"", timeout=60, check=True)
+        self.assertEqual(self.seen, ["/sub/start", "/index", "/sub/start", "/index",
+                                    "/page", "/controls"])
 
     def test_tls_trust(self):
         self.navigate(self.origin + "/page", 69, [], ca=self.untrusted)
