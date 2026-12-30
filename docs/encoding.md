@@ -72,8 +72,11 @@ fallback. The [Encoding Standard](https://encoding.spec.whatwg.org/#decode)
 defines no UTF-32 signature. The bytes FF FE 00 00 decode to one U+0000.
 Malformed sequences produce U+FFFD, with a single replacement for a final
 UTF-16 high surrogate followed by an odd byte. The web Windows-1252 index
-maps all bytes, including five C1 controls. Strings retains separate strict
-and lossy conversion APIs for other consumers.
+maps all bytes, including five C1 controls. The
+[pinned Strings registry](https://github.com/CathedralOS/Strings/blob/5357b7681d2e9b56e259c11f982fc6901836086091b9cc45763c9760c2613667/encodings/registry.omg)
+now dispatches that label directly to the web decoder. The adapter uses
+the same registry path for all supported single-byte codecs. Strings
+retains separate strict and lossy APIs for other consumers.
 
 Use `decode-raw` to test a codec without document signature detection.
 For example, `FE FF` alone selects UTF-16BE and yields empty output with
