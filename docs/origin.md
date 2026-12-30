@@ -84,20 +84,43 @@ I/O timeout. The launcher still limits the whole navigation to 35 seconds.
 
 ## Additional navigation origins
 
-A caller can grant [additional HTTPS destinations](../targets/origin/destinations.omg)
-for anonymous top-level pages. Supply `pageCache: true`, leave credentials
-at `omit` and pass `navigationOrigins` as one to seven extra pairs of
-canonical origin and numeric peer. Each entry authorizes **all paths**
-on that origin. The entire list shares one CA file. Only grant trusted
-content, including all destinations reached by following links.
+For anonymous top-level pages, leave credentials at `omit` and pass
+`navigationOrigins` as one to seven extra pairs of canonical HTTPS origin
+and numeric peer. Each entry authorizes **all paths** on that origin.
+The entire list shares one CA file. Only grant trusted content, including
+all destinations reached by following links.
+
+* For [TCP](../targets/origin/destinations.omg) choose exactly one
+  option. With `pageCache: true`, switching origins drops cached pages,
+  even if a later hop fails. With `stylesheets: true`, bypass the cache
+  and discover the sheets on the final document's connection pool.
+  Discovery and transfer share the final hop's five-second deadline.
+* For [QUIC](../targets/origin_quic/destinations.omg) supply `http3Source`
+  and leave the cache off. Every peer must match the source address
+  family. Each hop uses a new connection. Alt-Svc, DNS resolution and
+  TCP fallback are disabled.
+
+On either transport, `stylesheets: true` permits up to eight sheets
+on the final document's own origin. A top-level grant for another
+origin never authorizes its sheets. An invalid URL in the group
+prevents every stylesheet request.
 
 Both processes take a snapshot at startup. The worker checks each typed
 URL, link and redirect, then the adapter checks the reported final origin.
 The initial URL must use HTTPS. A redirect must resolve to HTTPS after
 HSTS processing. Cookies are disabled, including on same-origin hops.
-Switching origins drops cached pages, even if a later hop fails.
 History and relative links use the final URL. Other profile services
-remain unavailable. See the [example](../tools/automation/README.md#follow-links-across-approved-origins).
+remain unavailable. See the [examples](../tools/automation/README.md#follow-links-across-approved-origins).
+
+On the private command line, append `sites` and the extra origin and peer
+pairs after the usual credentials (TCP) or source address (QUIC).
+For stylesheet discovery, use `site-styles`. The workers share
+the [pair parser](../targets/navigation/grants.omg). Only the cached
+TCP form accepts cache reload flags. Both reject commands for other services.
+The [QUIC peer](../tests/destinations_quic.conf) serves two names on
+distinct IPs and ports. The [navigation check](../tests/quic.py) compares
+the rendering with inline CSS and confirms the absence of credentials.
+With a debug build of nginx it also verifies QUIC connection and stream IDs.
 
 ## Explicit CONNECT proxy
 
@@ -171,7 +194,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/9d35a84f48cf7e4e56d31cd31f8dd97953c8cc36/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/bae82d4a8bd0232c4a455826d8ad18f005c12ef5/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -552,7 +575,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/9d35a84f48cf7e4e56d31cd31f8dd97953c8cc36/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/bae82d4a8bd0232c4a455826d8ad18f005c12ef5/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

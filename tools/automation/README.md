@@ -724,6 +724,25 @@ await withOrigin({
 });
 ```
 
+To load sheets over TCP, replace `pageCache: true` with
+`stylesheets: true` above. For HTTP/3 grant a local source address in
+the same family as every peer and leave the page cache disabled.
+On either transport only the final document's own origin may serve
+sheets. The grant never extends to cross-origin subresources.
+
+```js
+await withOrigin({
+  backend: 'native', origin, peer: '127.0.0.1', caFile,
+  http3Source: '127.0.0.1', stylesheets: true,
+  navigationOrigins: [{origin: 'https://docs.example.test', peer: '127.0.0.2'}],
+}, async browser => {
+  const page = await browser.openURL(origin + '/manual');
+  const {requestURL, stylesheets} = await page.navigation();
+  console.log(requestURL, stylesheets);
+  await page.close();
+});
+```
+
 ### Open ordered pages
 
 With a numeric peer, explicit CONNECT proxy or numeric HTTP/3, submit up

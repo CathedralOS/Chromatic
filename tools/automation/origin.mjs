@@ -44,9 +44,9 @@ function attachments(bytes) {
   return count ? bytes : undefined;
 }
 
-function navigationGrants(origin, peers) {
+function navigationGrants(origin, peers, http3Source, stylesheets) {
   const approved = new Set([origin]);
-  const args = ['sites'];
+  const args = [stylesheets ? 'site-styles' : 'sites'];
   if (!Array.isArray(peers) || peers.length < 1 || peers.length > 7) throw new TypeError('Invalid navigation grants');
   const count = peers.length;
   for (let siteIndex = 0; siteIndex < count; siteIndex++) {
@@ -56,7 +56,7 @@ function navigationGrants(origin, peers) {
     }
     const {origin: site, peer} = entry;
     if (!text(site, 267) || !site.startsWith('https://') || URL.parse(site)?.origin !== site ||
-        approved.has(site) || !numeric(peer)) throw new TypeError('Invalid navigation grant');
+        approved.has(site) || !numeric(peer) || (http3Source && isIP(peer) !== isIP(http3Source))) throw new TypeError('Invalid navigation grant');
     approved.add(site);
     args.push(site, peer);
   }
@@ -167,9 +167,14 @@ export async function withOrigin(options, run) {
       shared || subscription || stylesheets || cors || transfer))) {
     throw new TypeError('Invalid page cache grant');
   }
-  const sites = 'navigationOrigins' in options ? navigationGrants(origin, options.navigationOrigins) : undefined;
-  if (sites && (!pageCache || credentials !== 'omit')) throw new TypeError('Incompatible navigation grant');
   const alternate = http3AlternativePort !== undefined;
+  const sites = 'navigationOrigins' in options
+    ? navigationGrants(origin, options.navigationOrigins, http3Source, stylesheets)
+    : undefined;
+  if (sites && (credentials !== 'omit' || (!pageCache && !http3 && !stylesheets) || resolver || alternate ||
+      cors || transfer || shared || subscription || webSockets || serverEvents || tunnel)) {
+    throw new TypeError('Incompatible navigation grant');
+  }
   if (alternate && (!http3 || resolver || cors || transfer || stylesheets || !Number.isInteger(http3AlternativePort) ||
       http3AlternativePort < 1 || http3AlternativePort > 65535 || http3AlternativePort === Number(URL.parse(origin)?.port || 443))) {
     throw new TypeError('Invalid HTTP/3 alternative grant');
@@ -196,7 +201,7 @@ export async function withOrigin(options, run) {
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
-  else if (stylesheets && !tunnel) args.push('styles');
+  else if (stylesheets && !tunnel && !sites) args.push('styles');
   const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
   const streams = serverEvents && eventSources(executable, origin, peer, caFile);
   const sockets = webSockets && socketGroup(executable, origin, peer, caFile, webSocketProtocol, webSocketDeflate);
@@ -464,8 +469,8 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      withPagePool: !alternate && !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
-      loadPages: !alternate && !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
+      withPagePool: !sites && !alternate && !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
+      loadPages: !sites && !alternate && !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
       fetchCors: cors?.mode === 'cors' && fetchCors,
       withCorsRange: cors?.mode === 'cors-range' && withCorsReader,
       withCorsPut: cors?.putLimit && ((url, bytes, callback) => withCorsReader(url, callback, bytes)),

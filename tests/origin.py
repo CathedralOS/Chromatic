@@ -160,29 +160,59 @@ class Origin(unittest.TestCase):
         self.assertEqual(self.names, ["browser.invalid"] * 2)
 
     def test_granted_destinations(self):
-        self.serve("::1", cache_index=True)
+        ports = []
+
+        class Linked(Peer):
+            def do_GET(self):
+                if self.path in ("/linked", "/assets/first"):
+                    ports.append(self.client_address[1])
+                if self.path not in ("/inline", "/linked", "/other-site"):
+                    return super().do_GET()
+                self.server.seen.append((self.path, self.headers.get("Host"), self.headers.get("Cookie")))
+                source = first_origin if self.path == "/other-site" else ""
+                sheet = (b"<style>" + FIRST + b"</style>" if self.path == "/inline"
+                         else f'<link rel="stylesheet" href="{source}/assets/first">'.encode())
+                body = b"<!doctype html>" + sheet + b"<body><div></div>"
+                self.send_response(200)
+                self.send_header("Cache-Control", "max-age=600")
+                self.send_header("Set-Cookie", "private=yes; Path=/; Secure")
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.serve("::1", keep_styles=True, handler=Linked, cache_index=True)
         next_origin, next_seen, next_authority = self.origin, self.seen, self.authority
 
-        class Depart(Peer):
+        class Depart(Linked):
             def do_GET(self):
-                if self.path != "/depart":
+                if self.path not in ("/depart", "/styled"):
                     return super().do_GET()
                 self.server.seen.append((self.path, self.headers.get("Host"), self.headers.get("Cookie")))
                 self.send_response(302)
-                self.send_header("Location", next_origin + "/start")
+                self.send_header("Location", next_origin + ("/start" if self.path == "/depart" else "/linked"))
                 self.send_header("Set-Cookie", "ignored=yes; Secure; Path=/")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
         self.serve("127.0.0.1", handler=Depart)
+        first_origin = self.origin
         run = subprocess.run(["node", "tests/destinations.mjs", self.origin, self.peer, self.ca, next_origin],
                              cwd=ROOT, timeout=35, capture_output=True)
         self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen, next_seen))
         self.assertEqual(self.seen, [(path, self.authority, None)
-                                    for path in ["/home", "/depart", "/home", "/away"]])
+                                    for path in ["/home", "/depart", "/home", "/away", "/inline", "/styled", "/inline"]])
         self.assertEqual(next_seen, [(path, next_authority, None) for path in [
-            "/start", "/docs/index", "/docs/form?x=1", "/docs/index", "/docs/index"]])
-        self.assertEqual(self.names, ["browser.invalid"] * 9)
+            "/start", "/docs/index", "/docs/form?x=1", "/docs/index", "/docs/index",
+            "/linked", "/assets/first", "/other-site", "/linked", "/assets/first"]])
+        self.assertEqual(self.names, ["browser.invalid"] * 15)
+        self.assertEqual(ports, [ports[0], ports[0], ports[2], ports[2]])
+        for mode, extra in [("same-origin", [next_origin, "::1"]), ("omit", []), ("omit", [next_origin]),
+                            ("omit", [next_origin, "::1", "page-cache"])]:
+            refused = subprocess.run([ORIGIN, self.origin, self.peer, self.ca, mode, "site-styles", *extra],
+                                     input=b"", capture_output=True, timeout=5)
+            self.assertIn(refused.returncode, [64, 77])
+            self.assertFalse(refused.stdout)
         for mode, extra in [("omit", []), ("omit", [next_origin]), ("omit", [self.origin, self.peer]),
                             ("same-origin", [next_origin, "::1"]), ("omit", [next_origin, "localhost"])]:
             refused = subprocess.run([ORIGIN, self.origin, self.peer, self.ca, mode, "sites", *extra],

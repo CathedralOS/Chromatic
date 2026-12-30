@@ -219,6 +219,106 @@ class Quic(unittest.TestCase):
             self.assertEqual(result.stdout, b"")
         return result.stdout
 
+    def test_navigation_grants(self):
+        worker = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
+        origin = self.origins["ipv4"]
+        address = "127.0.0.1"
+        second = "https://other.test"
+        for mode, tail, expected in [
+            ("omit", ["sites"], 77), ("omit", ["site-styles", second], 77),
+            ("same-origin", ["sites", second, address], 64),
+            ("same-origin", ["site-styles", second, address], 64),
+            ("omit", ["sites", origin, address], 77),
+            ("omit", ["sites", second, "::1"], 77),
+            ("omit", ["sites", second, address, ""], 77),
+            ("omit", ["site-styles", second, address, "transfer"], 77),
+            ("omit", ["sites", *[field for site_index in range(8)
+                                 for field in (f"https://site{site_index}.test", address)]], 77),
+        ]:
+            with self.subTest(mode=mode, tail=tail):
+                result = subprocess.run([worker, origin, address, self.ca, mode, address, *tail],
+                                        input=b"", capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertFalse(result.stdout)
+        for command in range(65530, 65536):
+            with self.subTest(command=command):
+                result = subprocess.run([worker, origin, address, self.ca, "omit", address, "sites", second, address],
+                                        input=command.to_bytes(4, "big"), capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 64, result.stderr)
+                self.assertEqual(result.stdout, b"CHO1")
+
+    def test_navigation(self):
+        config = (ROOT / "tests/destinations_quic.conf").read_text()
+        nginx = os.environ.get("NGINX_BIN", "nginx")
+        debug = b"--with-debug" in subprocess.check_output([nginx, "-V"], stderr=subprocess.STDOUT, timeout=5)
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-nodes", "-days", "1", "-subj", "/CN=fixture.test", "-addext",
+                "subjectAltName=DNS:fixture.test,DNS:other.test", "-keyout", "key.pem", "-out", "cert.pem",
+            ], cwd=base, check=True, timeout=10)
+            with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as primary,
+                  socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as secondary):
+                primary.bind(("127.0.0.1", 0))
+                secondary.bind(("127.0.0.1", 0))
+                first = primary.getsockname()[1]
+                second = secondary.getsockname()[1]
+            (base / "nginx.conf").write_text(config.replace("PRIMARY", str(first)).replace("SECONDARY", str(second)))
+            peer = subprocess.Popen([nginx, "-p", folder + "/", "-c", "nginx.conf", "-e", "stderr"])
+            try:
+                time.sleep(0.3)
+                self.assertIsNone(peer.poll())
+                result = subprocess.run(["node", "tests/destinations_quic.mjs", f"https://fixture.test:{first}",
+                                         "127.0.0.1", base / "cert.pem", f"https://other.test:{second}", "127.0.0.2"],
+                                        cwd=ROOT, capture_output=True, timeout=45)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, render(b'<!doctype html><style>' + FIRST + b'</style><body><div></div>'))
+            finally:
+                stop(peer)
+            paths = ["/docs/page", "/home", "/depart", "/middle", "/docs/page", "/docs/sheet.css",
+                     "/blocked", "/cross", "/broken", "/home", "/home", "/docs/page", "/docs/sheet.css",
+                     "/return", "/home"]
+            records = [line.split() for line in (base / "seen.log").read_text().splitlines()]
+            self.assertEqual([record[6] for record in records], paths)
+            for request_index, record in enumerate(records):
+                address, name, port = ("127.0.0.1", "fixture.test", first) if request_index in (1, 2, 6, 10, 14) else (
+                    "127.0.0.2", "other.test", second)
+                self.assertEqual(record[2:6], [address, "h3", name, f"{name}:{port}"])
+                self.assertEqual(record[8:], ["-"] * 4)
+            children = (5, 9, 12)
+            for request_index in children:
+                self.assertEqual(records[request_index][1], records[request_index - 1][1])
+            if debug:
+                self.verify_navigation_streams(base / "debug.log", records, children)
+
+    def verify_navigation_streams(self, path, records, children):
+        # nginx assigns each HTTP/3 request its own log ID. Correlate
+        # the stream receive event with its parent connection.
+        owner = {}
+        received = {}
+        for line in path.read_text(errors="replace").splitlines():
+            fields = line.split()
+            if len(fields) < 9 or fields[5:7] != ["quic", "stream"]:
+                continue
+            request, stream = fields[4], fields[7]
+            if stream not in ("id:0x0", "id:0x4"):
+                continue
+            if fields[8] == "create":
+                owner[stream] = request
+            if len(fields) >= 10 and fields[8] == "recv" and fields[9].startswith("len:"):
+                received[request] = (owner[stream], stream)
+        documents = set()
+        for request_index, record in enumerate(records):
+            connection, stream = received["*" + record[0]]
+            if request_index in children:
+                self.assertEqual(stream, "id:0x4")
+                self.assertEqual(connection, received["*" + records[request_index - 1][0]][0])
+            else:
+                self.assertEqual(stream, "id:0x0")
+                self.assertNotIn(connection, documents)
+                documents.add(connection)
+
     def test_alternative_grant(self):
         worker = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
         origin = self.origins["ipv4"]
