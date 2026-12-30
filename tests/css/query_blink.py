@@ -131,6 +131,14 @@ class DocumentQueries(unittest.TestCase):
         self.compare([{"html": "<!doctype html>" + prefix + body, "selectors": queries}
                       for prefix in prefixes])
 
+    def test_slotted(self):
+        html = '<!doctype html><main><slot></slot><p class=x></p></main>'
+        selectors = [prefix + 'slot::slotted(' + arg + end
+                     for prefix in ('', 'p, ', 'main > ')
+                     for arg in ('p', 'p.x', ' * ', '[title=")"]', ':not(.a, .b)', 'p:nth-child(1)')
+                     for end in ('', ')')]
+        self.compare([{"html": html, "selectors": selectors}])
+
     def test_pseudo_elements(self):
         queries = [f'main > p{prefix}{name}/**/{tail}'
                    for prefix in (':', '::')

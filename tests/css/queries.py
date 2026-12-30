@@ -158,6 +158,23 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'template > :first-child'), [])
         self.assertEqual(query(source, ':scope/**/ > head:first-child'), [1])
 
+    def test_slotted(self):
+        html = '<main><slot></slot><p class=x></p></main>'
+        for selector in ('::slotted(p)', 'slot::SLOTTED(p.x)', 'main > ::slotted( * )',
+                         'slot::slotted([title=")"])', '::slotted(p', '::slotted(.x/**/',
+                         '::slotted(:not(.a, .b))'):
+            with self.subTest(selector=selector):
+                self.assertEqual(query(html, selector), [])
+                self.assertEqual(query(html, 'p, ' + selector), [5])
+        for selector in ('::slotted', ':slotted(p)', '::slotted()', '::slotted(',
+                         '::slotted(.x, p)', '::slotted(> p)', '::slotted(p .x)',
+                         '::slotted(p) + p', '::slotted(p).x', ':not(::slotted(p))',
+                         '::slotted(p::before)', '::slotted(::slotted(p))', '::slotted(p))'):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', '*, ' + selector],
+                             input=html.encode(), cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_pseudo_elements(self):
         source = '<!doctype html><main><p>text</p><b></b></main>'
         for prefix in (':', '::'):

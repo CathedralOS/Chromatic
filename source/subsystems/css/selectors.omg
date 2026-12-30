@@ -136,11 +136,31 @@ machine negation(
     input.length - i >= 5 && |ascii|::matches_lower(@input[i..i + 5], ":not(", 0)
 }
 
-// Save the enclosing list when entering :not(). The scan cursor only
+// Save the enclosing list when entering a function. The scan cursor only
 // advances, so nested arguments never restart the selector scanner.
 data Frame [copy] {
     part: Compound;
     best: u64;
+    slotted: bool8;
+}
+
+// A terminal ::slotted() takes one compound and denotes a pseudo-element.
+// Its simple block can end at EOF. Never expose a distributed node as a hit.
+machine finish_slot(
+    needs: @mutable |structural|::Needs,
+    part: Compound,
+    best: u64
+) -> u64
+    reaches none
+{
+    let result: u64 = match {
+        needs.pseudo_element || winner(part, best) == 0 -> 0,
+        _ -> {
+            needs.pseudo_element = true;
+            1
+        }
+    };
+    result
 }
 
 machine scan(
@@ -165,12 +185,18 @@ machine scan(
 {
     mutable current: Compound = part;
     let result: u64 = match {
+        i == input.length && depth == 1 && stack.length != 0 && stack[0].slotted -> finish_slot(needs, part, best),
         i == input.length && depth != 0 -> 0,
         i == input.length -> winner(part, best),
         input[i] == 41 -> {
             let inner: u64 = winner(part, best);
             match {
                 depth == 0 || depth > stack.length || inner == 0 || needs.pseudo_element -> 0,
+                stack[depth - 1].slotted ->
+                    match |lex|::trivia(input, i + 1) == input.length {
+                        true -> finish_slot(needs, part, best),
+                        false -> 0
+                    },
                 _ -> {
                     let outer: Frame = stack[depth - 1];
                     current = outer.part;
@@ -179,6 +205,7 @@ machine scan(
                 }
             }
         },
+        input[i] == 44 && depth == 1 && stack.length != 0 && stack[0].slotted -> 0,
         input[i] == 44 -> {
             let score: u64 = winner(part, best);
             mutable fresh: Compound;
@@ -205,13 +232,23 @@ machine scan(
                 false -> scan(stack, depth, needs, context, language, input, name, attrs, id, classes, quirks, i + 3, current, best)
             }
         },
+        context.available && depth == 0 && input.length - i >= 10 && |ascii|::matches_lower(@input[i..i + 10], "::slotted(", 0) -> {
+            match part.gap || stack.length == 0 {
+                true -> 0,
+                false -> {
+                    stack[0] = Frame { part: current, best: best, slotted: true };
+                    mutable fresh: Compound;
+                    scan(stack, 1, needs, context, language, input, name, attrs, id, classes, quirks, i + 10, fresh, 1)
+                }
+            }
+        },
         context.available && input.length - i >= 5 && negation(input, i) -> {
             match {
                 part.gap || part.classes >= 255 || depth >= stack.length -> 0,
                 _ -> {
                     current.present = true;
                     current.classes = part.classes + 1;
-                    stack[depth] = Frame { part: current, best: best };
+                    stack[depth] = Frame { part: current, best: best, slotted: false };
                     mutable fresh: Compound;
                     scan(stack, depth + 1, needs, context, language, input, name, attrs, id, classes, quirks, i + 5, fresh, 1)
                 }
