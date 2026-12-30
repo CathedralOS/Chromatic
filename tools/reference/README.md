@@ -5,7 +5,7 @@ Run from the repository root on Linux with Node 24 and sandboxed `chromium` on P
 ```sh
 printf '<title>Example</title><button>Next</button>' |
   node tools/reference/chromium.mjs --screenshot /tmp/viewport.png
-node --test tools/reference/*.test.mjs
+node --test tests/reference/chromium.test.mjs tests/reference/session.test.mjs tests/reference/trees.test.mjs
 ```
 
 This reference adapter accepts one trusted, static UTF-8 HTML fixture on stdin.

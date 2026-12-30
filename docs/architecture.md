@@ -24,6 +24,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [tests](../tests) | Integration tests, pinned corpus runners and differential checks. |
 | [tests/automation](../tests/automation) | Native session and binding tests, plus agent comparisons against pinned Chromium. |
 | [tests/css](../tests/css) | Pinned selector fixtures and agent probes for first and ordered matches. |
+| [tests/reference](../tests/reference) | Chromium capture, session isolation, tree probes and native/Psi newline comparison. |
 | [tests/url](../tests/url) | URL constructor, file and IDNA comparisons. Shared transport validates native frames and reference results. |
 | [tools/automation](../tools/automation) | Agent-facing browser API with explicit backend selection and scoped handles. |
 | [tools/reference](../tools/reference) | Offline Chromium fixtures and differential probes. |
@@ -39,8 +40,11 @@ tests or optional packages. When moving a module, update its imports
 and [inventory](inventory.json) references together. The verifier checks
 local file paths in unit fields such as `source`, `traversal` and
 `resolver`. The `chromium` field refers to the upstream checkout.
-The catalogue also checks Python script and module entry points without
-importing test code. Run `python3 tools/verify.py all --list` to check the current tree and
+The catalogue checks Python scripts, Python modules and Node test
+entry points without importing test code. Register each `*.test.mjs`
+under `tests/` by its full path. Keeping the filenames explicit lets
+the verifier detect missing files even when other suites still exist.
+Run `python3 tools/verify.py all --list` to check the current tree and
 `python3 tests/verification/packages.py -v` to exercise the checks.
 
 The application layer assembles engine subsystems into streams, sessions and render operations. Consumers

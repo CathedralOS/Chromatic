@@ -3,7 +3,7 @@ import {mkdtemp, readdir, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {withChromium} from './session.mjs';
+import {withChromium} from '../../tools/reference/session.mjs';
 
 test('two simultaneous fixtures have separate cookies and lifetimes', async () => {
   const title = await withChromium(async ({version, revision, createPage}) => {

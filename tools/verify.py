@@ -119,9 +119,9 @@ def checks():
     yield "reference", "python3 -m tests.url.constructors --backend chromium --check-baseline"
     for backend in ("node", "chromium"):
         yield "reference", f"python3 -m tests.url.idna --backend {backend} --check-baseline"
-    yield "reference", "node --test tests/automation/*.test.mjs"
-    yield "reference", "node --test tools/reference/*.test.mjs"
-    yield "reference", "node --test tests/reference.mjs"
+    yield "reference", "node --test tests/automation/agent.test.mjs tests/automation/native.test.mjs"
+    yield "reference", "node --test tests/reference/chromium.test.mjs tests/reference/session.test.mjs tests/reference/trees.test.mjs"
+    yield "reference", "node --test tests/reference/newlines.test.mjs"
     yield "reference", "python3 tests/measure.py --repeats 1"
     yield "reference", "python3 tests/reftests.py --compare-chromium -v"
     yield "reference", "python3 tests/trees.py --backend chromium --check-baseline"
@@ -165,6 +165,26 @@ def check_python_entry(root, command):
             require_file(root, entry, command)
         case ["python3", script, *_]:
             require_file(root, script, command)
+
+
+def check_node_entries(root, catalog):
+    # Explicit files keep a partial suite from passing after a move.
+    entries = set()
+    for command in catalog:
+        match shlex.split(command):
+            case ["node", "--test", *files]:
+                if not files:
+                    raise ValueError("expected Node test files")
+                for name in files:
+                    require_file(root, name, command)
+                    if not name.startswith("tests/") or not name.endswith(".mjs"):
+                        raise ValueError(f"place Node tests under tests/: {name}")
+                    entries.add(name)
+    for folder in ("tools", "tests"):
+        for path in sorted((root / folder).rglob("*.test.mjs")):
+            name = path.relative_to(root).as_posix()
+            if name not in entries:
+                raise ValueError(f"unregistered Node test: {name}")
 
 
 def check_subsystems(root):
@@ -220,6 +240,7 @@ def validate(inventory):
         declared.update(unit.get("tests", []))
         check_unit_files(ROOT, unit)
     catalog = [command for group, command in checks() if group != "build"]
+    check_node_entries(ROOT, catalog)
     for command in catalog:
         check_python_entry(ROOT, command)
     if len(set(catalog)) != len(catalog) or set(catalog) != declared:
@@ -227,13 +248,7 @@ def validate(inventory):
 
 
 def arguments(command):
-    args = shlex.split(command.removesuffix(" </dev/null"))
-    if "*" in args[-1]:
-        paths = sorted(ROOT.glob(args[-1]))
-        if not paths:
-            raise ValueError(f"empty test glob {args[-1]}")
-        args[-1:] = [str(path.relative_to(ROOT)) for path in paths]
-    return args
+    return shlex.split(command.removesuffix(" </dev/null"))
 
 
 def git(*args):
