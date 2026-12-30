@@ -38,6 +38,12 @@ class BlockTests(unittest.TestCase):
                 self.assertEqual(boxes(DOCTYPE + f"<link rel='{rel}' href='test.html'><div>"),
                                  boxes(DOCTYPE + "<div>"))
 
+    def test_inactive_links(self):
+        for attributes in ("disabled", "disabled='DISABLED'", "type=text/css media=' Print '"):
+            with self.subTest(attributes=attributes):
+                self.assertEqual(boxes(DOCTYPE + f"<link rel=' StyleSheet ' href='/unused' {attributes}><div>"),
+                                 boxes(DOCTYPE + "<div>"))
+
     def test_suppressed_boxes(self):
         self.assertEqual(boxes(DOCTYPE + "<html style='display:none'>"), [])
         self.assertEqual(boxes(DOCTYPE + "<body style='display:none'>"), [["html", 0, 0, 51200, 0]])
@@ -90,6 +96,8 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<div style='background:url(x)'>", DOCTYPE + "<link rel='match stylesheet'>", DOCTYPE + "<link rel=preload>",
                        DOCTYPE + "<link rel='canonical preload'>", DOCTYPE + "<link rel='ICON stylesheet'>",
                        DOCTYPE + "<link rel='shortcut  icon'>", DOCTYPE + "<link rel=preconnect>",
+                       DOCTYPE + "<link rel=stylesheet media='screen,print'>",
+                       DOCTYPE + "<link rel=stylesheet disabled type=text/plain>",
                        DOCTYPE + "<link rel=stylesheet>", DOCTYPE + "<link>", "<div>", "<!doctype svg>", DOCTYPE + "visible text",
                        DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>@media print{div{}}</style>",
                        DOCTYPE + "<div style='margin:0'>", DOCTYPE + "<div style='height:20%'>"):

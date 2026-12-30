@@ -295,12 +295,16 @@ await withOrigin(grant, async browser => {
     if (mode === 'styled') for (const path of [
       '/cross', '/tampered', '/css-type', '/css-limit', '/sheet-away', '/many',
       '/legacy', '/repeat', '/duplicate', '/css-label', '/mixed', '/preload',
+      '/conflict', '/retype', '/twice', '/unsupported', '/combination', '/query-list', '/inactive-url', '/print-peer',
     ]) {
       await assert.rejects(page.navigateURL(origin + path), /refused/);
       assert.equal(await page.navigation(), before);
     }
     assert.deepEqual(await page.screenshot(), expected);
     if (mode === 'styled') {
+      const selected = await page.navigateURL(origin + '/screen');
+      assert.equal(selected.stylesheets, 2);
+      assert.deepEqual(await page.screenshot(), expected);
       await page.navigateURL(origin + '/bare');
       assert.equal((await page.navigation()).stylesheets, 0);
     }

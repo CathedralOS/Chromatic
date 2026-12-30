@@ -65,7 +65,7 @@ await withOrigin({...grant, stylesheets: true}, async browser => {
   assert.equal(visit.stylesheets, 1);
   assert.equal(visit.redirects, 2);
   const image = await page.screenshot();
-  for (const path of [second.origin + '/', origin + '/blocked', next + '/cross', next + '/broken']) {
+  for (const path of [second.origin + '/', origin + '/blocked', next + '/cross', next + '/inactive', next + '/conflict', next + '/broken']) {
     await assert.rejects(page.navigateURL(path), /refused/);
     assert.deepEqual(await page.history(), {index: 1, urls: [origin + '/home', landing]});
     assert.deepEqual(await page.screenshot(), image);
