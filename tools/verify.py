@@ -1,0 +1,154 @@
+"""Run the Linux verification inventory, keeping native and reference steps distinct."""
+import argparse
+from graphlib import TopologicalSorter
+from hashlib import sha256
+import json
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+from tempfile import mkdtemp
+from time import monotonic
+
+ROOT = Path(__file__).resolve().parents[1]
+INVENTORY = ROOT / "docs/inventory.json"
+
+
+def checks():
+    # Commands come from this reviewed catalogue. Never execute metadata or
+    # pass command text to a shell. Run build-dependent tests in order.
+    yield "build", "omega build build.omg </dev/null"
+    yield "native", "node --test tools/automation/native.test.mjs"
+    for test in ("session", "paint", "tree_runner"):
+        yield "native", f"python3 tests/{test}.py -v"
+    yield "native", "python3 tests/trees.py --backend native"
+    yield "native", "python3 tests/trees.py --backend native --check-baseline"
+    yield "native", "python3 tests/html5lib.py"
+    yield "native", "python3 tests/tags.py --corpus"
+    for directory, plan, binary in (
+        ("stack", "stack_tests", "./build/stack/stack_tests"),
+        ("accessibility", "semantics_tests", "build/accessibility/semantics"),
+        ("control-row", "control_row_tests", "build/control-row/control_row"),
+        ("edit", "edit_tests", "build/edit/edit_tests"),
+        ("raster", "raster_tests", "build/raster/raster_tests"),
+    ):
+        yield "native", f"omega build --build-dir build/{directory} {plan}.omg </dev/null"
+        yield "native", f"{binary} </dev/null"
+        yield "native", f"omega run {plan}.omg </dev/null"
+    for directory, plan, test in (("colors", "color_tests", "colors.py"),
+                                  ("png", "png_tests", "encoder.py -v")):
+        yield "native", f"omega build --build-dir build/{directory} {plan}.omg </dev/null"
+        yield "native", f"python3 tests/{test}"
+    for test in ("boxes", "styles", "dom", "tags", "input", "tokens"):
+        yield "native", f"python3 tests/{test}.py -v"
+    yield "reference", "node --test tools/automation/*.test.mjs"
+    yield "reference", "node --test tools/reference/*.test.mjs"
+    yield "reference", "node --test tests/reference.mjs"
+    yield "reference", "python3 tests/trees.py --backend chromium --check-baseline"
+    for test in ("blink", "style_blink", "box_blink", "control_bounds", "paint_blink"):
+        yield "reference", f"python3 tests/{test}.py -v"
+
+
+def validate(inventory):
+    units = inventory["units"]
+    dependencies = {unit["id"]: set(unit["requires"]) for unit in units}
+    if not units or len(units) != len(dependencies):
+        raise ValueError("empty inventory or duplicate unit IDs")
+    missing = set().union(*dependencies.values()) - dependencies.keys()
+    if missing:
+        raise ValueError(f"unknown dependencies {sorted(missing)}")
+    tuple(TopologicalSorter(dependencies).static_order())
+    declared = set()
+    for unit in units:
+        if unit["status"] != "planned" and not unit.get("tests"):
+            raise ValueError(f"missing test inventory for {unit['id']}")
+        declared.update(unit.get("tests", []))
+        for field in ("source", "diagnostic", "bindings", "page", "native_transport", "framing", "transport"):
+            if field in unit and not (ROOT / unit[field]).is_file():
+                raise ValueError(f"missing {field} for {unit['id']}")
+    catalog = [command for group, command in checks() if group != "build"]
+    if len(set(catalog)) != len(catalog) or set(catalog) != declared:
+        raise ValueError(f"verification catalogue drift {sorted(declared.symmetric_difference(catalog))}")
+
+
+def arguments(command):
+    args = shlex.split(command.removesuffix(" </dev/null"))
+    if "*" in args[-1]:
+        paths = sorted(ROOT.glob(args[-1]))
+        if not paths:
+            raise ValueError(f"empty test glob {args[-1]}")
+        args[-1:] = [str(path.relative_to(ROOT)) for path in paths]
+    return args
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def digest(path):
+    return sha256(Path(path).read_bytes()).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", choices=("native", "reference", "all"))
+    parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
+    args = parser.parse_args()
+    data = json.loads(INVENTORY.read_bytes())
+    validate(data)
+    steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
+             for group, command in checks() if group in ("build", args.suite) or args.suite == "all"]
+    if args.list:
+        for step in steps:
+            print(step["group"], shlex.join(step["argv"]))
+        return 0
+
+    compiler = shutil.which("omega")
+    if not compiler:
+        parser.error("omega is required on PATH, see README.md")
+    (ROOT / "build").mkdir(exist_ok=True)
+    output = Path(mkdtemp(dir=ROOT / "build", prefix=f"verify-{args.suite}-"))
+    print(f"Writing logs to {output}", flush=True)
+    report = {
+        "suite": args.suite, "revision": git("rev-parse", "HEAD"),
+        "dirty": bool(git("status", "--porcelain")), "inventory_sha256": digest(INVENTORY),
+        "pins": {name: record["commit"] for name, record in data["upstream"].items() if "commit" in record},
+        "omega_sha256": digest(compiler), "steps": steps,
+    }
+
+    def save():
+        report["commands"] = {status: sum(s["status"] == status for s in steps)
+                              for status in ("passed", "failed", "unrun")}
+        temp = output / "report.tmp"
+        temp.write_text(json.dumps(report, indent=2) + "\n")
+        temp.replace(output / "report.json")
+
+    save()
+    for number, step in enumerate(steps, 1):
+        log = output / f"{number:02d}.log"
+        print(f"[{number}/{len(steps)}] {shlex.join(step['argv'])}", flush=True)
+        started = monotonic()
+        with log.open("wb") as stream:
+            try:
+                result = subprocess.run(step["argv"], cwd=ROOT, stdin=subprocess.DEVNULL,
+                                        stdout=stream, stderr=subprocess.STDOUT)
+                code = result.returncode
+            except OSError as exc:
+                stream.write(str(exc).encode())
+                code = 127
+        step.update(log=log.name, seconds=round(monotonic() - started, 3),
+                    exit_code=code, status="passed" if code == 0 else "failed")
+        if step["group"] == "build" and code == 0:
+            report["binary_sha256"] = digest(ROOT / "build/chromatic")
+        save()
+        if code:
+            print(f"Failed, see {log}", file=sys.stderr)
+            if step["argv"][:2] == ["omega", "build"]:
+                break
+    print(json.dumps(report["commands"]))
+    return int(report["commands"]["passed"] != len(steps))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -21,6 +21,34 @@ The test command uses Python 3.10+'s standard library, rebuilds the executable a
 
 See the [development plan](docs/plan.md) and [dependency and test inventory](docs/inventory.json).
 
+## Verification on Linux
+
+Run one profile at a time in a clean checkout. Each builds Chromatic.
+Use the pinned compiler with its matching library, Python 3.10+ and Node 24.
+The first corpus run fetches pinned test data and verifies its checksums.
+The `reference` and `all` profiles also require sandboxed Chromium at the
+[inventory pin](docs/inventory.json) and Pillow (tested with 13.0.0).
+
+```sh
+python3 tools/verify.py all --list
+python3 tools/verify.py native
+python3 tools/verify.py reference
+python3 tools/verify.py all
+```
+
+The native profile includes Psi checks and native agent tests without a
+Chromium dependency. The reference profile runs comparisons and shared
+automation tests. The combined profile runs both. The catalogue checks
+all declared test commands, implementation paths and dependency edges
+before execution. Each run creates a private directory under `build/` with
+individual logs and a `report.json` updated after each command. A failed
+build stops execution to avoid stale binaries. Other failures are recorded
+and the runner continues. Any failed or unrun command fails the run.
+
+Report totals count commands. Read the logs for case counts, known
+reference differences and unsupported inputs. Matching a recorded
+baseline can include known failures, such as the five Chromium tree cases.
+
 ## Tokenizer diagnostics
 
 ```sh
