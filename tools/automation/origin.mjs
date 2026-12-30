@@ -341,7 +341,7 @@ export async function withOrigin(options, run) {
     try {
       await queue;
       if (!active || failed) throw new Error('Origin session ended');
-      return await profileSession(child, read, exited, callback, stop, extendedSocket);
+      return await profileSession(child, read, exited, callback, stop, extendedSocket, webSocketProtocol);
     } finally {
       exclusive = false;
     }

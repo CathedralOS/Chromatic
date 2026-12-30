@@ -81,6 +81,20 @@ assert.equal(address(profileGrant.setup), socket.profileSocket);
 const privateHttp2 = grant({...socket, credentials: 'same-origin'}, 'https', ['private-h2']);
 assert(privateHttp2.extendedSocket && privateHttp2.allowProfileSocket && !privateHttp2.allowProfileEvents);
 assert.equal(address(privateHttp2.setup), socket.profileSocket);
+const namedHttp2 = grant({...socket, webSocketProtocol: 'chat.v2'}, 'https', ['profile-h2-sub']);
+const namedHttp3 = grant({...quicSocket, credentials: 'same-origin', webSocketProtocol: 'chat.v2'},
+  'quic', [http3.http3Source, 'private-h3-sub']);
+for (const request of [namedHttp2, namedHttp3]) {
+  assert.equal(request.webSocketProtocol, 'chat.v2');
+  assert.equal(address(request.setup), profile.profileSocket);
+  assert.equal(address(request.setup.subarray(4 + request.setup.readUInt32BE(0))), 'chat.v2');
+}
+for (const options of [socket, quicSocket]) {
+  for (const webSocketProtocol of ['', 'chat, mqtt', 'bad\n', '💬', 'x'.repeat(129), 4]) {
+    assert.throws(() => authorizeOrigin({...direct, ...options, webSocketProtocol}), TypeError);
+  }
+}
+assert.throws(() => authorizeOrigin({...direct, ...profile, webSocketProtocol: 'chat.v2'}), TypeError);
 const eventGrant = grant(events, 'https', ['profile-events']);
 assert(eventGrant.allowProfileEvents && !eventGrant.allowProfileSocket);
 assert.equal(address(eventGrant.setup), events.profileEventSource);

@@ -106,7 +106,8 @@ export function authorizeOrigin(options) {
       (webSockets !== true || credentials !== 'omit' || profileSocket !== undefined))) {
     throw new TypeError('Invalid WebSocket compression grant');
   }
-  if (webSocketProtocol !== undefined && (webSockets !== true || typeof webSocketProtocol !== 'string' ||
+  if (webSocketProtocol !== undefined && ((webSockets !== true && !['h2', 'h3'].includes(options.profileSocketTransport)) ||
+      typeof webSocketProtocol !== 'string' ||
       webSocketProtocol.length < 1 || webSocketProtocol.length > 128 || /[^a-zA-Z0-9!#$%&'*+.^_`|~-]/.test(webSocketProtocol))) {
     throw new TypeError('Invalid WebSocket protocol grant');
   }
@@ -209,13 +210,16 @@ export function authorizeOrigin(options) {
   }
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
-  if (extendedSocket) args.push((credentials === 'omit' ? 'profile-' : 'private-') + (http3Socket ? 'h3' : 'h2'));
+  const negotiate = extendedSocket && webSocketProtocol !== undefined;
+  if (extendedSocket) args.push((credentials === 'omit' ? 'profile-' : 'private-') +
+    (http3Socket ? 'h3' : 'h2') + (negotiate ? '-sub' : ''));
   else if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
   else if (stylesheets && !tunnel && !sites && !pageCache) args.push('styles');
 
   const worker = tcpFallback ? 'quicSelection' : doq ? 'quicConfirmed' : http3 ? (resolver ? 'quicValidated' : 'quic') : (resolver ? 'validated' : 'https');
   const protocol = pageCache ? (stylesheets ? 'CHC2' : 'CHC1') : (stylesheets ? 'CHO2' : 'CHO1');
-  const setup = shared || subscription ? startupField(subscription ? profileEventSource : profileSocket)
+  const setup = negotiate ? Buffer.concat([startupField(profileSocket), startupField(webSocketProtocol)])
+    : shared || subscription ? startupField(subscription ? profileEventSource : profileSocket)
     : cors?.setup ?? transfer?.setup ?? sheet?.setup;
 
   // Pools require direct transport. Ordered batches can use an explicit

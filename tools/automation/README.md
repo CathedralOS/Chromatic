@@ -1399,6 +1399,13 @@ await withOrigin({
 });
 ```
 
+For either extended transport, set `webSocketProtocol: 'chat.v2'` if the
+application requires that exact subprotocol. The callback runs only
+after the server agrees. Inspect `socket.protocol` for the selected
+value. Without the option this value is empty and the peer must omit
+the selection. The [grant](../../docs/origin.md#require-an-application-protocol)
+permits one token with either credential mode.
+
 For [HTTP/3 extended CONNECT](../../docs/origin.md#http3-profile-sockets)
 set `profileSocketTransport: 'h3'` in the same example and add
 `http3Source` with an approved local IP. The page and WebSocket each

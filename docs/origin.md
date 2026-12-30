@@ -1462,6 +1462,24 @@ The socket protocol below applies until the worker confirms a clean
 close with tag 4 and an empty payload. A command cannot choose a new
 address. This mode counts against the 1,024-command budget.
 
+### Require an application protocol
+
+With `profileSocketTransport` set to `h2` or `h3`, an optional
+`webSocketProtocol` names one exact protocol, for example `chat.v2`.
+Use 1–128 ASCII HTTP token characters. The browser verifies the
+server's single, case-sensitive selection before the callback and
+before updating the cookie jar. `socket.protocol` reports the agreed
+name. Without a grant the client sends no offer, rejects unsolicited
+selections and reports an empty string. A different selection, an
+omission when required, repeated selection or extension fails the
+opening. The profile cannot resume on a weaker protocol.
+
+The worker names below gain a `-sub` suffix when this option is set.
+After the URL write another 32-bit big-endian length and the token
+bytes once at startup. The application cannot provide a new token in
+a later command. Workers repeat validation before emitting their
+startup banner.
+
 ### HTTP/2 profile sockets
 
 Select `profileSocketTransport: 'h2'` together with `profileSocket` for
@@ -1487,9 +1505,17 @@ an unsuccessful response or an invalid certificate ends the session without
 a redirect, an HTTP/1.1 retry or a new destination.
 
 Each text or binary message can contain up to 4,096 bytes including all
-fragments. The session permits up to 65,535 DATA bytes in each direction
-and 256 outbound masks including control frames. There is no compression
-or subprotocol. The provider has a five-minute deadline. Blocking callbacks
+fragments. The provider accounts for up to 16 MiB of HTTP/2 DATA and
+32 MiB of encrypted traffic per direction, 65,536 inbound HTTP/2 frames
+and 4,096 outbound masks including control frames. It can split a masked
+frame across peer grants. `socket.send` waits for all of its bytes to reach
+the local TLS transport. While waiting for credit, the worker can hold
+one incoming message. Another message or a required control reply at
+that point can end the session. An abort rejects pending sends.
+The [HTTP/2 peer](../tests/socket_http2.py) checks more than 1 MiB in each
+direction under a 1024-byte stream window and cancellation after a single
+byte of a masked frame. Compression is unavailable.
+The provider has a five-minute deadline. Blocking callbacks
 or local I/O can delay releasing it. Only a clean close with code 1000
 returns the channel to the page. Abort the origin to stop a waiting receive.
 
@@ -1513,7 +1539,7 @@ cookies and discards response metadata. Same-origin mode selects up to
 4 KiB of cookies for the socket path, including HttpOnly cookies, and
 applies the validated opening response before invoking the callback.
 JavaScript cannot read those fields. The next navigation sees accepted
-cookie changes. No compression, subprotocols, redirects or retries. A missing
+cookie changes. No compression, redirects or retries. A missing
 setting, failed callback, abort or bad reply ends the profile.
 
 The 4,096-byte message limit applies across fragments. Network permits
