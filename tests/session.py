@@ -78,6 +78,24 @@ class SessionTests(unittest.TestCase):
         response = pack(">BI", 0, len(first + second)) + first + second
         self.assertEqual(result.stdout, READY + response + UNSUPPORTED + response)
 
+    def test_snapshot_charset_labels(self):
+        for html, query in ((b"<input aria-label=Task>", b"S"),
+                            (b"<a href='https://h/'>Link</a>", b"J" + opening(b""))):
+            def snapshot(label):
+                source = b"<meta charset='" + label + b"'>" + html
+                return run(COMMAND, input=opening(source) + query + b"Q",
+                           stdout=PIPE, timeout=5, check=True).stdout
+
+            expected = snapshot(b"utf-8")
+            self.assertEqual(expected[:len(READY) + 1], READY + b"\0")
+            for label in (b"Utf8", b"unicode-1-1-utf-8", b"unicode11utf8",
+                          b"unicode20utf8", b" \tX-Unicode20Utf8\r\n", b"uTf&#45;8"):
+                with self.subTest(html=html, label=label):
+                    self.assertEqual(snapshot(label), expected)
+            for label in (b"ascii", b"utf-16", b"utf-8\v", b"latin1", b"", b"unknown"):
+                with self.subTest(html=html, label=label):
+                    self.assertEqual(snapshot(label), READY + UNSUPPORTED)
+
     def test_links_in_document_order(self):
         source = ('<a href="../a b?x=1&amp;y=2">A &amp; B</a>'
                   '<a aria-label="雪" href="Http://0x7f.1:80">Other</a>').encode()

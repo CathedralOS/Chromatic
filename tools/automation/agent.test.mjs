@@ -178,6 +178,7 @@ test('native control records match the textbox and checkbox subset of pinned AX'
     '<input disabled readonly value="z"><input aria-label="y" value="">',
     '<form><input type=checkbox value=yes checked=false><input type=text disabled></form>',
     '<!doctype html><meta charset="utf-8"><title>Title</title><main><div><input></div></main>',
+    '<meta charset=" uTF8 "><input aria-label="雪" value="茶">',
     '<input aria-label=first aria-label=second value=one value=two>',
     '<input aria-label="Duplicated"><input aria-label="Duplicated">',
   ];
@@ -197,7 +198,7 @@ test('native control records match the textbox and checkbox subset of pinned AX'
     });
   }
   const expected = await project('chromium');
-  assert.equal(expected.flat().length, 13);
+  assert.equal(expected.flat().length, 14);
   assert.deepEqual(await project('native'), expected);
 });
 
@@ -325,6 +326,8 @@ test('link names and canonical destinations match AX in tree order', async () =>
       '<a href="https://example.org/雪">雪</a></main>',
     '<section><a href="https://[::1]/">Same</a><a href="https://[::1]/">Same</a></section>',
     '<title>None</title><div>None</div>',
+    '<meta charset="x-unicode20utf8"><a href="https://h/雪">雪</a>' +
+      '<a href="https://h/tea">茶</a>',
   ];
   await withBrowser({backend}, async reference => {
     await withBrowser({backend: 'native'}, async native => {
