@@ -3,6 +3,7 @@ from base64 import b64encode
 from hashlib import sha256, sha384
 from pathlib import Path
 import gzip
+import json
 import os
 import re
 import zlib
@@ -207,13 +208,14 @@ class Quic(unittest.TestCase):
                 raise RuntimeError(cls.logs[mode].read_text(errors="replace"))
             cls.origins[mode] = f"https://fixture.test:{port}"
 
-    def navigate(self, path, code, pins=(), mode="ipv4", grant=None, expected=None, trust=None, contacts=None):
+    def navigate(self, path, code, pins=(), mode="ipv4", grant=None, expected=None, trust=None, contacts=None,
+                 timeline=False):
         origin = self.origins[mode]
         digest = expected or pin(self.pages.get(path, b""))
         log = self.logs[mode]
         offset = log.stat().st_size
         result = subprocess.run([APP, grant or origin, origin + path, trust or self.ca,
-                                 digest, mode, *pins], capture_output=True, timeout=20)
+                                 digest, "timeline" + mode[-1] if timeline else mode, *pins], capture_output=True, timeout=20)
         self.assertEqual(result.returncode, code, (path, result.stderr))
         if contacts is not None:
             lines = log.read_bytes()[offset:]
@@ -558,6 +560,29 @@ class Quic(unittest.TestCase):
                               (0, "/away.html"), (0, "/bad.html"), (4, "/first.css?q"),
                               (8, "/last.css"), (0, "/index.html"), (0, "/eight.html")]
                              + [(4 * stream_index, "/first.css") for stream_index in range(1, 8)] + [(32, "/last.css")])
+
+    def test_timeline(self):
+        for family in self.origins:
+            for path, pins, sheets in [
+                ("/index.html", [], []),
+                ("/docs/page.html", [pin(FIRST), pin(LAST)], ["/first.css?q", "/last.css"]),
+                ("/eight.html", [pin(FIRST)] * 7 + [pin(LAST)], ["/first.css"] * 7 + ["/last.css"]),
+            ]:
+                requests = [(0, path)] + [(4 * sheet_index, sheet) for sheet_index, sheet in enumerate(sheets)]
+                framed = self.navigate(path, 0, pins, family, contacts=requests, timeline=True)
+                reply = subprocess.check_output(["node", "tests/quic_timeline.mjs", str(len(pins))],
+                                                input=framed, timeout=10)
+                decoded = json.loads(reply)
+                self.assertEqual(decoded["digest"], pin(render(INLINE if pins else DOC)))
+                connections = decoded["timeline"]
+                self.assertEqual([batch["kind"] for batch in connections],
+                                 ["document", "stylesheets"] if pins else ["document"])
+                observed = [stream["streamId"] for batch in connections for stream in batch["streams"]]
+                self.assertEqual(observed, [stream_id for stream_id, _ in requests])
+            self.navigate("/index.html", 65, mode=family, expected=pin(b""), timeline=True)
+            self.navigate("/docs/page.html", 65, [pin(FIRST), pin(FIRST)], family, timeline=True)
+            self.navigate("/away.html", 77, [pin(FIRST), pin(LAST)], family, timeline=True,
+                          contacts=[(0, "/away.html")])
 
     def test_document(self):
         for family in self.origins:

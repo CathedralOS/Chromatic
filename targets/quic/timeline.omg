@@ -1,0 +1,97 @@
+// One handshake for the document, another for all linked sheets.
+// The clocks have different origins. Keep both batches separate.
+use {network_http3}/fetch.omg;
+use {network_http3}/timing.omg;
+use {chromatic_engine}/application/frame.omg;
+use {chromatic_engine}/application/trace.omg;
+use {omega}/language/core/types/reflect.omg;
+
+data Navigation {
+    enabled: bool8;
+    page: |timing|::Report;
+    styles: |timing|::Report;
+}
+
+machine request(
+    enabled: bool8,
+    grant: @[u8],
+    jobs: @[|fetch|::Request],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8],
+    headers: @mutable [|fetch|::Block],
+    report: @mutable |timing|::Report
+) -> |fetch|::Batch
+    blocks?
+{
+    let batch: |fetch|::Batch = match enabled {
+        true -> blocks? |fetch|::observe(grant, jobs, peer, peer, ca, timeout_ms, body, headers, report),
+        false -> blocks? |fetch|::batch_with_headers(grant, jobs, peer, peer, ca, timeout_ms, body, headers)
+    };
+    batch
+}
+
+machine phase_id(
+    identifier: @mutable u64,
+    info: @|reflect|::CaseInfo
+) {
+    $identifier = match info.has_stable_number {
+        true -> info.stable_number,
+        false -> 0
+    };
+}
+
+machine unexpected<Value>(
+    identifier: @mutable u64,
+    info: @|reflect|::FieldInfo,
+    value: @Value
+) {
+    $identifier = 0;
+}
+
+machine streams(
+    batch: @|timing|::Report,
+    stream_index: u64
+) -> bool8
+    terminates by 8u64 -| stream_index
+{
+    let written: bool8 = match stream_index < 8 && stream_index < batch.count {
+        true -> {
+            let row: |timing|::Stream = batch.streams[stream_index];
+            mutable identifier: u64;
+            |reflect|::visit_active_fields::<|timing|::Phase, phase_id, unexpected>(@row.phase, @mutable identifier);
+            row.phase == |timing|::Phase::Complete && identifier == 4 && row.stream_id == 4 *| stream_index && batch.ready_us <= row.submitted_us
+                && row.submitted_us <= row.headers_us && row.headers_us <= row.complete_us && row.complete_us <= batch.total_us && |frame|::header(
+                row.stream_id as u8,
+                row.submitted_us
+            ) == 0 && |frame|::header(identifier as u8, row.headers_us) == 0 && |frame|::header(stream_index as u8, row.complete_us) == 0
+        },
+        false -> false
+    };
+    transition {
+        stream_index == batch.count -> true,
+        stream_index >= 8 || !written -> false,
+        _ -> streams(batch, stream_index + 1)
+    }
+}
+
+machine connection(
+    report: @|timing|::Report,
+    kind: u8
+) -> bool8 {
+    report.established && report.count > 0 && report.count <= 8 && report.total_us <= 0xffffffff && |frame|::header(report.count as u8, report.ready_us) == 0
+        && |frame|::header(kind, report.total_us) == 0 && streams(report, 0)
+}
+
+machine write(
+    navigation: @Navigation,
+    sheet_count: u64
+) -> bool8 {
+    let connections: u8 = match sheet_count == 0 {
+        true -> 1,
+        false -> 2
+    };
+    navigation.page.count == 1 && navigation.styles.count == sheet_count && |trace|::write("CHQ1") == 0 && |frame|::header(connections, 15) == 0
+        && connection(@navigation.page, 1) && (sheet_count == 0 || connection(@navigation.styles, 2))
+}
