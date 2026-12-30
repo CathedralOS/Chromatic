@@ -34,6 +34,27 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<p><frameset>', 'body, p, frameset'), [2])
         self.assertEqual(query('<div id=x><div id=x>', '#x'), [3, 4])
 
+    def test_namespace_prefixes(self):
+        source = '<main><div TITLE="a-b"></div><p title=a><span></span>'
+        for selector, expected in [
+            ('*|DIV', [4]), ('|div', []), ('|*', []),
+            ('main > *|*', [4, 5]), ('main :not(|*)', [4, 5, 6]),
+            ('div + *|p > |span', []), ('|*, *|span', [6]),
+            ('*/**/|/**/div', [4]), (r'*|\64 iv[|title|=a]', [4]),
+            ('[ |TITLE ]', [4, 5]), ('[*|title=a]', [5]),
+            ('[*/**/|/**/title |= a]', [4, 5]), ('*|p[*|title] span', [6]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(source, selector), expected)
+        for invalid in ('*|', '|', '||div', '*||div', 'ns|div', '*|.note', '|#id',
+                        '*| div', '| *', '*|/**/:first-child', 'div|*', 'p*|div',
+                        '[|*]', '[*|*]', '[|]', '[*| title]', '[* |title]',
+                        '[ns|title]', '[title||=a]', '[*|title|]', '*|/*'):
+            with self.subTest(selector=invalid):
+                result = run([ROOT / 'build/chromatic', 'query', 'main, ' + invalid],
+                             input=source.encode(), cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_query_ancestors(self):
         source = '<main><div><div><i id=one></i></div></div><i id=two>'
         self.assertEqual(query(source, 'main > div i'), [6])

@@ -94,6 +94,14 @@ class DocumentQueries(unittest.TestCase):
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
 
+    def test_namespace_prefixes(self):
+        html = '<main><div title="a-b"></div><p TITLE=a><b title></b><i></i>'
+        types = ['*|div', '|div', '*|*', '|*', r'*/**/|/**/\64 iv', '*|P']
+        filters = ['[|title]', '[*|TITLE]', '[ |title|=a]', '[*/**/|/**/title="a"]',
+                   ':not(|div)', ':not(*|div, |*)']
+        selectors = ['main ' + tag + condition for tag, condition in product(types, filters)]
+        self.compare([{"html": html, "selectors": selectors}])
+
     def test_negation(self):
         html = ('<main lang=en><p class=X></p><b data-k="),("></b><p id=y hidden></p>'
                 '<p></p><fieldset disabled><input><input disabled></fieldset>'
