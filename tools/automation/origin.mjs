@@ -12,6 +12,7 @@ import {socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
+const validated = fileURLToPath(new URL('../../build/targets/origin_dnssec/chromatic_origin_dnssec', import.meta.url));
 const quic = fileURLToPath(new URL('../../build/targets/origin_quic/chromatic_origin_quic', import.meta.url));
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -59,22 +60,49 @@ function decode(origin, bytes, id, styled, http3) {
   return {html, navigation, linked};
 }
 
-export async function withOrigin({backend, origin, peer, caFile, credentials = 'omit', stylesheets = false, webSockets = false, http3Source, signal}, run) {
+function numeric(address) {
+  return text(address, 63) && !address.includes('%') && isIP(address) !== 0;
+}
+
+function trustFile(path) {
+  return text(path, 4095) && isAbsolute(path);
+}
+
+// Snapshot these independent permissions before any asynchronous file I/O.
+// A misspelled field or incomplete configuration must never select plain HTTPS.
+function resolverArguments(config) {
+  const fields = ['peer', 'port', 'identity', 'caFile', 'anchorFile'];
+  if (!config || typeof config !== 'object' || Reflect.ownKeys(config).length !== fields.length ||
+      !fields.every(field => Object.hasOwn(config, field))) throw new TypeError('Invalid DNSSEC grant');
+  const {peer, port, identity, caFile, anchorFile} = config;
+  if (!numeric(peer) || !Number.isInteger(port) || port < 1 || port > 65535 ||
+      !text(identity, 253) || !/^[a-z0-9.-]+$/.test(identity) ||
+      identity.split('.').some(label => !label || label.length > 63 || label.startsWith('-') || label.endsWith('-')) ||
+      isIP(identity) || URL.parse('https://' + identity)?.hostname !== identity ||
+      !trustFile(caFile) || !trustFile(anchorFile)) throw new TypeError('Invalid DNSSEC grant');
+  return [peer, String(port), identity, caFile, anchorFile];
+}
+
+export async function withOrigin(options, run) {
+  const {backend, origin, peer, caFile, credentials = 'omit', stylesheets = false,
+    webSockets = false, http3Source, signal} = options;
+  const resolver = 'dnssec' in options ? resolverArguments(options.dnssec) : undefined;
   if (typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
-      !text(peer, 63) || !isIP(peer) || peer.includes('%') ||
-      !text(caFile, 4095) || !isAbsolute(caFile) || !['omit', 'same-origin'].includes(credentials)) {
+      !numeric(peer) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
     throw new TypeError('Invalid origin grant');
   }
   const http3 = http3Source !== undefined;
   if (http3 && (!text(http3Source, 63) || http3Source.includes('%') ||
       isIP(peer) !== isIP(http3Source) || webSockets)) throw new TypeError('Invalid HTTP/3 grant');
-  const executable = http3 ? quic : https;
+  if (resolver && (http3 || webSockets)) throw new TypeError('Incompatible DNSSEC grant');
+  const executable = resolver ? validated : http3 ? quic : https;
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
   if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');
   const revision = 'sha256:' + digest(await readFile(executable));
   signal?.throwIfAborted();
   const args = [origin, peer, caFile, credentials];
+  if (resolver) args.push(...resolver);
   const env = {PATH: ''};
   if (http3) {
     args.push(http3Source);

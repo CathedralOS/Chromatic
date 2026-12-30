@@ -379,6 +379,12 @@ This is an explicit navigation request with no simulated click or events.
 
 ## Live pages from a trusted origin
 
+To require a signed DNS answer for the granted peer, use the separate
+[DNSSEC profile](../../docs/origin.md#dnssec). Its `dnssec` option
+requires a resolver peer, port, TLS identity, CA file and DNS trust
+anchor. It supports the same credentials and stylesheets as HTTPS.
+Omit the option for numeric HTTPS without name lookup.
+
 For [live HTTP/3](../../docs/origin.md#live-http3) add
 `http3Source: '127.0.0.1'` to a grant for an IPv4 loopback fixture.
 Use `'::1'` with an IPv6 loopback peer. The separate QUIC process

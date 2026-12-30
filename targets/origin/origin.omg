@@ -1,132 +1,63 @@
-// One origin, one explicitly chosen numeric peer, one private browser profile.
-// Document URLs and responses stay on the pipes. No pinless fixture fallback.
-use {chromatic_navigation}/exchange.omg as x;
-use socket.omg as chat;
-
+// Numeric HTTPS and the independent WebSocket child. No resolver.
+use {omega}/language/core/authority/time_authority.omg as clock;
+use {system}/time/time_host.omg as timer;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {network_navigation}/browser.omg;
-
-use {network_url}/target.omg as url;
-use {network_url}/host.omg as hosts;
-use {network_racing}/race.omg;
+use {network_navigation}/session.omg as nav;
 use {network_hosted_http}/pinning.omg;
-
 use {omega}/language/core/process/process_exit.omg as proc;
-use {system}/arguments/arguments.omg as args;
+use worker.omg;
+use socket.omg as chat;
 
 machine main()
     blocks?
     terminates?
 {
-    mutable grant: [u8; 268];
-    mutable ip: [u8; 64];
-    mutable ca: [u8; 4096];
-    mutable mode: [u8; 16];
-    let g: u64 = argument(1, @mutable grant[..]);
-    let p: u64 = argument(2, @mutable ip[..]);
-    let c: u64 = argument(3, @mutable ca[..]);
-    let m: u64 = argument(4, @mutable mode[..]);
-    let credentials: u8 = match {
-        m == 4 && @mode[..4] == "omit" -> |browser|::OMIT,
-        m == 11 && @mode[..11] == "same-origin" -> |browser|::SAME_ORIGIN,
-        m == 6 && @mode[..6] == "socket" -> 254,
-        _ -> 255
+    mutable grant: |worker|::Grant;
+    let status: i32 = |worker|::authorize(@mutable grant, 5);
+    let origin_length: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+    let route: Route = Route {
+        destination: |pinning|::Destination::Pinned { endpoint: grant.endpoint }
     };
-    mutable sheets: [u8; 16];
-    let opt: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(5, @mutable sheets[..]);
-    let styles: bool8 = match opt {
-        |args|::ArgumentRead::Ok { length } -> length == 6 && @sheets[..6] == "styles",
-        _ -> false
-    };
-    let result: i32 = match (styles || (opt in |args|::ArgumentRead::End)) && g > 0 && g < 268 && p > 0 && p < 64 && c > 0 && c < 4096 && ca[0] == 47
-            && credentials != 255 {
-        true -> blocks? open(@grant[..g], @ip[..p], @ca[..c], credentials, styles),
-        false -> 64
+    let result: i32 = match {
+        status != 0 -> status,
+        origin_length >= 268 || ca_length >= 4096 -> 64,
+        grant.socket -> blocks? |chat|::run(grant.endpoint, @grant.origin[..origin_length], @grant.ca[..ca_length]),
+        _ -> blocks? |worker|::run::<Route,
+        Numeric::submit>(@route, @grant)
     };
     |proc|::ProcessExit::exit_process(result)
 }
 
-machine argument(
-    index: u64,
-    b: @mutable [u8]
-) -> u64 {
-    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, b);
-    transition r {
-        |args|::ArgumentRead::Ok { length } -> length,
-        _ -> 0
-    }
+data Route {
+    destination: |pinning|::Destination;
 }
 
-machine open(
-    grant: @[u8],
-    ip: @[u8],
-    ca: @[u8],
-    credentials: u8,
-    styles: bool8
-) -> i32
-    blocks?
-    terminates?
-{
-    let target: |url|::Target = |url|::prepare(grant);
-    let v4: |hosts|::Host = |hosts|::parse(ip, false);
-    let v6: |hosts|::Host = |hosts|::parse(ip, true);
-    mutable endpoint: |race|::Candidate;
-    endpoint.port = target.port;
-    endpoint.grant = 1;
-    match {
-        v4.kind == |hosts|::IPV4 -> {
-            endpoint.family = 4;
-            endpoint.octets = v4.address;
-        },
-        v6.kind == |hosts|::IPV6 -> {
-            endpoint.family = 6;
-            endpoint.octets = v6.address;
-        },
-        _ -> {}
-    };
-    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: endpoint };
-    mutable state: |browser|::Browser;
-    mutable request: |x|::Request;
-    let result: i32 = match {
-        !|pinning|::allowed(route, grant) -> 77,
-        credentials == 254 && styles -> 64,
-        credentials == 254 -> blocks? |chat|::run(endpoint, grant, ca),
-        |x|::begin(@mutable request, styles) != 0 -> 74,
-        _ -> blocks? session(@mutable state, @mutable request, route, grant, ca, credentials, 1024, 0)
-    };
-    |browser|::revoke(@mutable state);
-    result
-}
-
-machine session(
-    state: @mutable |browser|::Browser,
-    r: @mutable |x|::Request,
-    route: |pinning|::Destination,
-    grant: @[u8],
-    ca: @[u8],
-    credentials: u8,
-    budget: u64,
-    step: i32
-) -> i32
-    blocks?
-    terminates?
-{
-    let n: u64 = |x|::count(r);
-    let next: i32 = match {
-        step == 0 -> blocks? |x|::read(r, budget),
-        step == |x|::FETCH -> {
-            let status: u8 = blocks? |browser|::pages(state, credentials, route, 1, grant, ca, 5000, @mutable r.jobs[..]);
-            blocks? |x|::page(r, grant, status)
-        },
-        step == |x|::SHEETS && n > 0 && n <= 8 -> {
-            let status: u8 = blocks? |browser|::resources(state, credentials, route, 1, grant, ca, 5000, @mutable r.batch.jobs[..n]);
-            |x|::complete(r, status)
-        },
-        _ -> 74
-    };
-    transition {
-        next > 0 || (step == 0 && next == 0) -> next,
-        next == 0 && budget > 0 -> blocks? session(state, r, route, grant, ca, credentials, budget - 1, 0),
-        next == 0 -> 64,
-        _ -> blocks? session(state, r, route, grant, ca, credentials, budget, next)
+Numeric satisfies |worker|::Transport<Route> {
+    machine submit(
+        route: @Route,
+        app: @mutable |browser|::Browser,
+        grant: @|worker|::Grant,
+        resources: bool8,
+        jobs: @mutable [|nav|::Resource]
+    ) -> u8
+        reaches |clock|::ClockObservation + |timer|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput
+        blocks?
+        terminates?
+    {
+        let origin_length: u64 = grant.origin_length;
+        let ca_length: u64 = grant.ca_length;
+        let destination: |pinning|::Destination = route.destination;
+        let result: u8 = match {
+            origin_length >= 268 || ca_length >= 4096 -> |nav|::REFUSED,
+            resources ->
+                blocks? |browser|::resources(app, grant.credentials, destination, 1, @grant.origin[..origin_length], @grant.ca[..ca_length], 5000, jobs),
+            _ -> blocks? |browser|::pages(app, grant.credentials, destination, 1, @grant.origin[..origin_length], @grant.ca[..ca_length], 5000, jobs)
+        };
+        result
     }
 }

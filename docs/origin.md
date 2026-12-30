@@ -17,8 +17,10 @@ Pass a canonical ASCII HTTPS origin with a DNS hostname, no slash, an
 independently chosen IPv4 or IPv6 literal in `peer`, and an absolute PEM
 bundle path in `caFile`. The origin determines the port. The original
 hostname remains the HTTP authority, TLS server name and certificate
-identity. The numeric peer is used for every connection. No name lookup,
-proxy or alternative service is requested. Keep the trust file and
+identity. Every HTTPS connection uses the numeric peer. The default
+profile performs no name lookup. The optional [DNSSEC profile](#dnssec)
+adds an independent resolver grant. Neither profile requests a proxy or
+an alternative service. Keep the trust file and
 executables stable for the session. The native code, its dependencies
 and the server must be trusted. Never take the grant from a document.
 
@@ -54,6 +56,64 @@ scripts or submit forms. Subresource loading is off by default. It opens a fresh
 per hop. Limits include 1,024 navigations per profile, 4,363 URL bytes,
 256 KiB encoded and 64 KiB decoded per response, five seconds per hop
 and a 35-second transport watchdog per navigation once dequeued.
+
+## DNSSEC
+
+Use the [validated worker](../targets/origin/validated.omg) to require
+that the explicitly granted address also appears in a locally validated
+DNS answer. Supply both the ordinary HTTPS grant and a `dnssec` object.
+
+```js
+await withOrigin({
+  backend: 'native',
+  origin: 'https://app.signed.example.net',
+  peer: '127.0.0.1',
+  caFile: '/trusted/app.pem',
+  dnssec: {
+    peer: '127.0.0.2',
+    port: 853,
+    identity: 'resolver.fixture.test',
+    caFile: '/trusted/resolver.pem',
+    anchorFile: '/trusted/zone.key'
+  }
+}, async browser => {
+  const page = await browser.openURL('https://app.signed.example.net/start');
+  await page.close();
+});
+```
+
+All five resolver fields are required. Use an unscoped numeric address,
+a TCP port from 1 through 65535 and a lowercase ASCII resolver name
+without a trailing dot. The resolver CA bundle replaces default TLS
+roots. The separate static DNSKEY or DS file uses libunbound text
+format. Supply absolute paths. Keep files, system time and native
+dependencies trusted. The caller owns anchor selection and rollover.
+
+This grants the named resolver access to the origin question, aliases
+and supporting validation queries over authenticated DNS over TLS.
+[Network](https://github.com/CathedralOS/Network/tree/dfc2997a19474f568d339c4fd7fd570c42d8fcff/hosted/validated_navigation)
+checks the origin before lookup and again before HTTPS. Each navigation
+hop and each stylesheet group independently requests A for IPv4 or AAAA
+for IPv6. Only a secure answer containing the original granted peer
+permits HTTPS. Aliases never change the origin TLS identity or authority.
+There is no fallback to system DNS, another answer or direct HTTPS.
+This profile cannot be combined with HTTP/3 or WebSockets.
+
+The [shared command loop](../targets/origin/worker.omg) retains the same
+credential, redirect, header and output policy. Lookup and HTTPS share
+the five-second budget for each hop or group. The worker observes
+launcher disconnects while polling the resolver. Aborting the session
+terminates the worker, including queued operations. Local file loading
+and native provider cleanup can add latency.
+
+Install the [hosted prerequisites](hosted.md#opt-in-https-fixture-rendering)
+plus Debian 13 `libunbound8`, `unbound` and `ldnsutils`. Run
+`python3 tools/verify.py dnssec`. This builds the renderer and the
+dedicated worker with `--profile dnssec`. The [loopback test](../tests/origin_dnssec.py)
+signs a temporary zone and serves it over TLS from an independent
+Unbound process. It checks both IP families, CNAME resolution, changed
+signed data, a valid address outside the grant, separate TLS trust,
+private cookies, stylesheet requests and cancellation during lookup.
 
 ## Live HTTP/3
 
@@ -123,7 +183,9 @@ includes the group. History revisits fetch the page and its links again.
 ## Local protocol and tests
 
 The [adapter](../tools/automation/origin.mjs) passes origin, peer, CA path
-and credentials to the child. It expects CHO1 on startup. Each request is
+and credentials to the child. The DNSSEC worker also takes resolver peer,
+port, identity, resolver CA path and anchor path before the optional
+`styles` argument. The adapter expects CHO1 on startup. Each request is
 a four-byte big-endian length followed by UTF-8 URL bytes. Zero closes
 the profile. Each response has a status byte and a four-byte length.
 Nonzero status with zero length reports a refusal (1), transport or

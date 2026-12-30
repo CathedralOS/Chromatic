@@ -1,0 +1,181 @@
+// A single grant check and exchange loop for both HTTPS transports.
+// Only the statically selected sender determines how to reach the peer.
+use {omega}/language/core/authority/time_authority.omg as clock;
+use {system}/time/time_host.omg as timer;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {network_navigation}/browser.omg;
+use {network_navigation}/session.omg as nav;
+use {chromatic_navigation}/exchange.omg as x;
+use {network_url}/target.omg as url;
+use {network_url}/host.omg as hosts;
+use {network_racing}/race.omg;
+use {network_hosted_http}/pinning.omg;
+use {system}/arguments/arguments.omg as args;
+
+boundary trait Input {
+    machine poll(
+        fds: @mutable [i32; 2],
+        count: u64,
+        timeout: i32
+    ) -> i32
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput;
+}
+
+data Grant {
+    origin: [u8; 268];
+    origin_length: u64;
+    endpoint: |race|::Candidate;
+    ca: [u8; 4096];
+    ca_length: u64;
+    credentials: u8;
+    socket: bool8;
+    styles: bool8;
+}
+
+machine argument(
+    index: u64,
+    buffer: @mutable [u8]
+) -> u64 {
+    let argument: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buffer);
+    transition argument {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    }
+}
+
+machine endpoint(
+    address: @[u8],
+    port: u16,
+    grant: u64
+) -> |race|::Candidate {
+    let ipv4: |hosts|::Host = |hosts|::parse(address, false);
+    let ipv6: |hosts|::Host = |hosts|::parse(address, true);
+    mutable peer: |race|::Candidate;
+    peer.port = port;
+    peer.grant = grant;
+    match {
+        ipv4.kind == |hosts|::IPV4 -> {
+            peer.family = 4;
+            peer.octets = ipv4.address;
+        },
+        ipv6.kind == |hosts|::IPV6 -> {
+            peer.family = 6;
+            peer.octets = ipv6.address;
+        },
+        _ -> {}
+    };
+    peer
+}
+
+machine authorize(
+    grant: @mutable Grant,
+    option_index: u64
+) -> i32 {
+    mutable address: [u8; 64];
+    mutable mode: [u8; 16];
+    mutable sheets: [u8; 16];
+    let origin_length: u64 = argument(1, @mutable grant.origin[..]);
+    let address_length: u64 = argument(2, @mutable address[..]);
+    let ca_length: u64 = argument(3, @mutable grant.ca[..]);
+    let mode_length: u64 = argument(4, @mutable mode[..]);
+    grant.origin_length = origin_length;
+    grant.ca_length = ca_length;
+    grant.socket = mode_length == 6 && @mode[..6] == "socket";
+    grant.credentials = match {
+        mode_length == 4 && @mode[..4] == "omit" -> |browser|::OMIT,
+        mode_length == 11 && @mode[..11] == "same-origin" -> |browser|::SAME_ORIGIN,
+        _ -> 255
+    };
+    let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(option_index, @mutable sheets[..]);
+    grant.styles = match option {
+        |args|::ArgumentRead::Ok { length } -> length == 6 && @sheets[..6] == "styles",
+        _ -> false
+    };
+    let complete: bool8 = match grant.styles {
+        true -> |args|::ProcessArgumentReader::read_argument(option_index +| 1, @mutable sheets[..]) in |args|::ArgumentRead::End,
+        false -> option in |args|::ArgumentRead::End
+    };
+    let status: i32 = match {
+        !complete || (grant.socket && grant.styles) || (!grant.socket && grant.credentials == 255) -> 64,
+        origin_length == 0 || origin_length >= 268 || address_length == 0 || address_length >= 64 || ca_length == 0 || ca_length >= 4096 || grant.ca[0] != 47 ->
+            64,
+        _ -> {
+            let target: |url|::Target = |url|::prepare(@grant.origin[..origin_length]);
+            grant.endpoint = endpoint(@address[..address_length], target.port, 1);
+            let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: grant.endpoint };
+            match |pinning|::allowed(route, @grant.origin[..origin_length]) {
+                true -> 0,
+                false -> 77
+            }
+        }
+    };
+    status
+}
+
+trait Transport<Settings> {
+    machine submit(
+        settings: @Settings,
+        app: @mutable |browser|::Browser,
+        grant: @Grant,
+        resources: bool8,
+        jobs: @mutable [|nav|::Resource]
+    ) -> u8
+        reaches |clock|::ClockObservation + |timer|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput
+        blocks?
+        terminates?;
+}
+
+machine run<Settings, const Submit: Transport<Settings>::submit>(
+    settings: @Settings,
+    grant: @Grant
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable app: |browser|::Browser;
+    mutable request: |x|::Request;
+    let result: i32 = match {
+        |x|::begin(@mutable request, grant.styles) != 0 -> 74,
+        _ -> blocks? session::<Settings,
+        Submit>(settings, grant, @mutable app, @mutable request, 1024, 0)
+    };
+    |browser|::revoke(@mutable app);
+    result
+}
+
+machine session<Settings, const Submit: Transport<Settings>::submit>(
+    settings: @Settings,
+    grant: @Grant,
+    app: @mutable |browser|::Browser,
+    request: @mutable |x|::Request,
+    budget: u64,
+    step: i32
+) -> i32
+    blocks?
+    terminates?
+{
+    let count: u64 = |x|::count(request);
+    let origin_length: u64 = grant.origin_length;
+    let next: i32 = match {
+        step == 0 -> blocks? |x|::read(request, budget),
+        step == |x|::FETCH && origin_length < 268 -> {
+            let status: u8 = blocks? Submit(settings, app, grant, false, @mutable request.jobs[..]);
+            blocks? |x|::page(request, @grant.origin[..origin_length], status)
+        },
+        step == |x|::SHEETS && count > 0 && count <= 8 -> {
+            let status: u8 = blocks? Submit(settings, app, grant, true, @mutable request.batch.jobs[..count]);
+            |x|::complete(request, status)
+        },
+        _ -> 74
+    };
+    transition {
+        next > 0 || (step == 0 && next == 0) -> next,
+        next == 0 && budget > 0 -> blocks? session::<Settings,
+        Submit>(settings, grant, app, request, budget - 1, 0), next == 0 -> 64,
+        _ -> blocks? session::<Settings,
+        Submit>(settings, grant, app, request, budget, next)
+    }
+}

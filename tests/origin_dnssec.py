@@ -1,0 +1,197 @@
+"""Authenticated DNS over TLS with a signed zone and a separate HTTPS peer."""
+from pathlib import Path
+from threading import Thread
+import shutil
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+import unittest
+
+import origin
+
+
+ZONE = """$ORIGIN signed.example.net.
+$TTL 300
+@ IN SOA ns hostmaster 1 7200 3600 604800 120
+@ IN NS ns
+ns IN A 192.0.2.1
+app IN CNAME edge
+edge IN A 127.0.0.1
+edge IN AAAA ::1
+other IN A 127.0.0.2
+bogus IN A 192.0.2.66
+"""
+
+FORWARDER = """server:
+    interface: 127.0.0.1@{port}
+    tls-port: {port}
+    tls-service-key: "resolver.key"
+    tls-service-pem: "resolver.pem"
+    do-udp: no
+    chroot: ""
+    username: ""
+    directory: "."
+    pidfile: ""
+    use-syslog: no
+    log-queries: yes
+    module-config: "iterator"
+    local-zone: "." refuse
+    local-zone: "signed.example.net." transparent
+auth-zone:
+    name: signed.example.net.
+    zonefile: zone.signed
+    for-downstream: yes
+    for-upstream: no
+    fallback-enabled: no
+"""
+
+
+class Validated(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.app_ca = self.certificate("app", "*.signed.example.net")
+        self.resolver_ca = self.certificate("resolver", "resolver.fixture.test")
+        self.serve_dns()
+
+    def command(self, *args):
+        return subprocess.run(args, cwd=self.directory, timeout=10, check=True, capture_output=True, text=True).stdout
+
+    def certificate(self, name, identity):
+        self.command("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                     "-nodes", "-subj", "/CN=fixture.test", "-addext", "subjectAltName=DNS:" + identity,
+                     "-days", "1", "-keyout", name + ".key", "-out", name + ".pem")
+        return self.directory / (name + ".pem")
+
+    def serve_https(self, peer="127.0.0.1"):
+        self.peer = peer
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.app_ca, self.directory / "app.key")
+        self.names = []
+        context.set_servername_callback(lambda sock, name, context: self.names.append(name))
+        server_type = origin.Six if self.peer == "::1" else origin.HTTPServer
+        server = server_type((self.peer, 0), origin.Peer)
+        self.addCleanup(server.server_close)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        self.requests = server.seen = []
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_port
+
+    def serve_dns(self):
+        (self.directory / "zone").write_text(ZONE)
+        key = self.command("ldns-keygen", "-a", "ECDSAP256SHA256", "-k", "signed.example.net.").strip()
+        self.anchor = self.directory / (key + ".key")
+        self.command("ldns-signzone", "zone", key)
+        self.command("ldns-verify-zone", "zone.signed")
+        # Corrupt the address after signing, making the bogus RR match our grant.
+        signed = self.directory / "zone.signed"
+        signed.write_text(signed.read_text().replace("192.0.2.66", "127.0.0.1"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.command("ldns-verify-zone", "zone.signed")
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            self.dns_port = reservation.getsockname()[1]
+        (self.directory / "unbound.conf").write_text(FORWARDER.format(port=self.dns_port))
+        self.log = self.directory / "unbound.log"
+        with self.log.open("wb") as log:
+            server = subprocess.Popen([shutil.which("unbound") or "/usr/sbin/unbound", "-d", "-c", "unbound.conf"],
+                                      cwd=self.directory, stdout=log, stderr=log)
+        self.addCleanup(server.wait, 5)
+        self.addCleanup(server.kill)
+        for _ in range(100):
+            if server.poll() is not None:
+                self.fail(self.log.read_text())
+            if "start of service" in self.log.read_text():
+                return
+            time.sleep(.03)
+        self.fail(self.log.read_text())
+
+    def arguments(self, mode, name="app", identity="resolver.fixture.test", resolver_ca=None, ca=None, port=None):
+        site = f"https://{name}.signed.example.net:{self.port}"
+        return ["node", "tests/origin_dnssec.mjs", site, self.peer, ca or self.app_ca, str(port or self.dns_port),
+                identity, resolver_ca or self.resolver_ca, self.anchor, mode]
+
+    def launch(self, *args, **options):
+        result = subprocess.run(self.arguments(*args, **options), cwd=origin.ROOT, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, (result.stderr[-900:], self.log.read_text()[-900:], self.requests))
+
+    def test_validated_navigation(self):
+        self.serve_https()
+        self.launch("pages")
+        authority = f"app.signed.example.net:{self.port}"
+        self.assertEqual(self.requests[:5], [
+            ("/start", authority, None), ("/docs/index", authority, "id=alpha"),
+            ("/away", authority, None), ("/plain", authority, None), ("/layout", authority, None)])
+        self.assertCountEqual(self.requests[5:], [(path, authority, "sheet=yes") for path in ("/assets/first", "/assets/last")])
+        self.assertEqual(set(self.names), {"app.signed.example.net"})
+        questions = self.log.read_text()
+        # Five page requests (including a redirect) plus one independent CSS batch.
+        self.assertEqual(questions.count(" app.signed.example.net. A IN"), 6, questions)
+        self.assertNotIn("wrong.invalid", questions)
+        self.assertNotIn(" AAAA IN", questions)
+
+    def test_ipv6(self):
+        self.serve_https("::1")
+        self.launch("ipv6")
+        self.assertEqual(self.requests, [("/docs/index", f"app.signed.example.net:{self.port}", None)])
+        self.assertIn(" app.signed.example.net. AAAA IN", self.log.read_text())
+        self.assertNotIn(" A IN", self.log.read_text())
+
+    def test_native_grants(self):
+        self.serve_https()
+        worker = origin.ROOT / "build/targets/origin_dnssec/chromatic_origin_dnssec"
+        grant = [f"https://app.signed.example.net:{self.port}", self.peer, self.app_ca, "omit", self.peer,
+                 str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor]
+        for index, value in [(3, "socket"), (4, "localhost"), (4, "127.1"), (4, "::"), (5, "0"), (5, "65536"),
+                             (6, "resolver.fixture.test."), (7, "./trust"), (8, "relative")]:
+            with self.subTest(index=index, value=value):
+                command = [worker, *grant[:index], value, *grant[index+1:]]
+                result = subprocess.run(command, input=bytes(4), timeout=4, capture_output=True)
+                self.assertEqual((result.returncode, result.stdout), (64, b""))
+        self.assertNotIn(" A IN", self.log.read_text())
+        self.assertEqual(self.names, [])
+
+    def test_no_fallback(self):
+        self.serve_https()
+        self.launch("invalid")
+        self.launch("refuse", identity="wrong.invalid")
+        self.launch("refuse", resolver_ca=self.app_ca)
+        self.assertNotIn(" A IN", self.log.read_text())
+        self.launch("refuse", name="other")
+        self.launch("refuse", name="bogus")
+        self.assertIn(" other.signed.example.net. A IN", self.log.read_text())
+        self.assertIn(" bogus.signed.example.net. A IN", self.log.read_text())
+        self.assertEqual(self.names, [])
+        self.launch("refuse", ca=self.resolver_ca)
+        self.assertEqual(self.names, ["app.signed.example.net"])
+        self.assertEqual(self.requests, [])
+
+    def test_cancel_during_lookup(self):
+        self.serve_https()
+        with socket.socket() as silent:
+            silent.bind(("127.0.0.1", 0))
+            silent.listen()
+            silent.settimeout(5)
+            command = self.arguments("abort", port=silent.getsockname()[1])
+            with subprocess.Popen(command, cwd=origin.ROOT, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    with silent.accept()[0] as connection:
+                        connection.settimeout(4)
+                        self.assertTrue(connection.recv(4096))
+                        _, error = child.communicate(b"cancel", timeout=4)
+                        self.assertEqual(child.returncode, 0, error[-900:])
+                        self.assertEqual(connection.recv(4096), b"")
+                finally:
+                    child.kill()
+        self.assertEqual(self.names, [])
+        self.assertEqual(self.requests, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
