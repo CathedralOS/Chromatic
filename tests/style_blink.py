@@ -119,6 +119,20 @@ class DocumentQueries(unittest.TestCase):
                      for state in ('enabled', 'disabled')]
         self.compare([{"html": "<!doctype html>" + "".join(groups), "selectors": selectors}])
 
+    def test_escaped_names(self):
+        html = ('<div id="10" class="x:Y a+b a,b x[1]"><i class="a.b"></i></div>'
+                '<p id="a b" class="�"><b></b></p><p id="a>b" class="🚀">'
+                '<p id="#foo:bar" class="test.foo[5]bar -1">')
+        queries = [r'#\31 0', r'.x\:y', r'.x\3a Y', r'.a\+b, #a\>b',
+                   r'.a\,b > .a\.b', r'.x\[1\] + p', r'#a\ b', r'#a\20 b > b',
+                   r'.\0  b', r'.\0 b', r'd\69 v > \69', r'.\1F680',
+                   '.\\', r'\.x', r'#\0000310', r'.\🚀', r'#\#foo\:bar',
+                   r'.test\.foo\[5\]bar', r'.-\31', r'.\2d 1']
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            queries.append('#\\31' + newline + '0')
+        self.compare([{"html": prefix + html, "selectors": queries}
+                      for prefix in ('', '<!doctype html>')])
+
     def test_attribute_escapes(self):
         html = ('<!doctype html><p title="a&quot;] ,+b" data-v="café"></p>'
                 '<p title="🚀" data-v="ab"></p><p title="�" data-v="&#92;"></p><p title="a b">')
