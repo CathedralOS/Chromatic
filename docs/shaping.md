@@ -19,7 +19,7 @@ omega build --build-dir build/shaping shaping.omg </dev/null
 python3 tests/shaping.py
 ```
 
-The 69 successful runs include six fixed regression vectors, thirteen other edge and coverage cases and fifty seeded Latin strings. Fourteen rejection cases in each mode exercise malformed or unsupported text, input bounds, truncation and a changed font. Two more reject invalid command lines. The harness compares every field to direct C array reads from the **same HarfBuzz build**. This checks the Omega bindings, serialization and decoding. It does not establish agreement with a separate shaping engine, Chromium or browser layout. Psi covers the pure decoder and placement.
+The 69 successful runs include six fixed regression vectors, thirteen other edge and coverage cases and fifty seeded Latin strings. Fourteen rejection cases in each of the glyph and measurement modes exercise malformed or unsupported text, input bounds, truncation and a changed font. Two more reject invalid command lines. Eight check wrapping bounds and unsupported text. The harness compares every field to direct C array reads from the **same HarfBuzz build**. This checks the Omega bindings, serialization and decoding. It does not establish agreement with a separate shaping engine, Chromium or browser layout. Psi covers the pure decoder and placement.
 
 ## Compare against pinned Chromium
 
@@ -78,6 +78,31 @@ big-endian signed 32-bit values for its baseline-relative origin in 1/512px.
 A combining mark can move back along the baseline without affecting the
 next glyph. The native tests check all origins against direct C array
 positions accumulated independently in Python.
+
+### Breaking lines
+
+`build/shaping/shape wrap` expects a four-byte big-endian available
+width in 1/64px units, from 0 through 1,048,576, followed by the font
+and text. Each output line consists of four big-endian unsigned 32-bit
+words giving the first glyph index, exclusive end index, advance in
+1/512px units and layout width in 1/64px units. Zero lines is a failure.
+
+The [Omega pass](../source/subsystems/layout/wrap.omg) accepts words
+of Latin letters and ASCII digits with supported combining marks.
+The input must already have exactly one space at each word boundary
+and no leading or trailing spaces. Break before a word that would
+overflow and discard the separating space. A long word can overflow
+an otherwise empty line. The first word always starts at the left edge.
+
+The [wrapping comparison](../tests/wrap_blink.py) runs with the
+`shaping-reference` profile. The pinned browser allows one layout unit
+of slack in these fixtures. For example, `a b` occupies 2,004 units
+and stays together at 2,003. At 2,002 it yields lines of 785 and 813.
+Across 30 runs at six widths, all 180 cases and 466 line widths match.
+The harness also checks the reference rectangles at 20px line spacing
+and the resulting block heights. Native output contains horizontal metrics
+only. These measurements leave general Unicode line breaking, punctuation,
+hyphenation, mixed styling and bidi open.
 
 ## Limits
 

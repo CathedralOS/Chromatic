@@ -1,3 +1,5 @@
+use source/subsystems/layout/wrap.omg;
+use source/application/frame.omg;
 use source/subsystems/layout/shaped.omg;
 use {system}/arguments/arguments.omg;
 use source/subsystems/text/glyphs.omg;
@@ -147,10 +149,57 @@ machine measure(
     result
 }
 
+machine lines(
+    rows: @[|wrap|::Line],
+    bytes: @mutable [u8],
+    i: u64,
+    used: u64
+) -> i32
+    requires i <= rows.length, used <= bytes.length
+    terminates by rows.length - i
+    reaches |process|::StandardOutput
+{
+    let code: i32 = match {
+        i == rows.length -> write(@bytes[..used]),
+        bytes.length - used < 16 -> 70,
+        _ -> {
+            let row: |wrap|::Line = rows[i];
+            match {
+                row.start >= row.stop || row.stop > 256 || row.advance > 16776960 || row.layout > 2097120 -> 70,
+                _ -> {
+                    word(bytes, used, row.start as u32);
+                    word(bytes, used + 4, row.stop as u32);
+                    word(bytes, used + 8, row.advance as u32);
+                    word(bytes, used + 12, row.layout as u32);
+                    lines(rows, bytes, i + 1, used + 16)
+                }
+            }
+        }
+    };
+    code
+}
+
+machine wrapped(
+    text: @[u8],
+    glyphs: @[|glyphs|::Glyph],
+    width: u64,
+    bytes: @mutable [u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    mutable rows: [|wrap|::Line; 256];
+    let count: u64 = |wrap|::layout(text, glyphs, width, @mutable rows[..]);
+    transition {
+        count == 0 || count > 256 -> 65,
+        _ -> lines(@rows[..count], bytes, 0, 0)
+    }
+}
+
 data Mode [copy] {
     case Invalid;
     case Glyphs;
     case Measure;
+    case Wrap;
 }
 
 machine mode(
@@ -161,14 +210,14 @@ machine mode(
     let selected: Mode = match |arguments|::ProcessArgumentReader::read_argument(1, @mutable arg[..]) {
         |arguments|::ArgumentRead::End -> Mode::Glyphs,
         |arguments|::ArgumentRead::Ok { length } -> {
-            match length == 7 && @arg[..7] == "measure" {
-                false -> Mode::Invalid,
-                true -> {
-                    match |arguments|::ProcessArgumentReader::read_argument(2, @mutable arg[..]) {
-                        |arguments|::ArgumentRead::End -> Mode::Measure,
-                        _ -> Mode::Invalid
-                    }
-                }
+            let choice: Mode = match {
+                length == 7 && @arg[..7] == "measure" -> Mode::Measure,
+                length == 4 && @arg[..4] == "wrap" -> Mode::Wrap,
+                _ -> Mode::Invalid
+            };
+            match |arguments|::ProcessArgumentReader::read_argument(2, @mutable arg[..]) {
+                |arguments|::ArgumentRead::End -> choice,
+                _ -> Mode::Invalid
             }
         },
         _ -> Mode::Invalid
@@ -177,7 +226,8 @@ machine mode(
 }
 
 machine run(
-    selected: Mode
+    selected: Mode,
+    width: u64
 ) -> i32
     blocks?
     reaches |process|::StandardInput + |process|::StandardOutput + |harfbuzz|::Shaping
@@ -200,6 +250,7 @@ machine run(
                 |harfbuzz|::Result::Ready { count } ->
                     match {
                         count == 0 || count > 256 -> 70,
+                        selected in Mode::Wrap -> wrapped(@text[..end], @output[..count], width, @mutable bytes[..]),
                         selected in Mode::Measure -> measure(@output[..count], @mutable bytes[..]),
                         _ -> record(@output[..count], @mutable bytes[..], 0, 0)
                     }
@@ -213,9 +264,17 @@ machine entry_start()
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |harfbuzz|::Shaping
 {
     let selected: Mode = mode();
-    let code: i32 = match selected in Mode::Invalid {
-        true -> 64,
-        false -> blocks? run(selected)
+    mutable header: [u8; 4];
+    let code: i32 = match selected {
+        Mode::Invalid -> 64,
+        Mode::Wrap -> {
+            match blocks? |frame|::read_word(@mutable header[..], 0) {
+                |frame|::Integer::Invalid -> 64,
+                |frame|::Integer::Failed -> 74,
+                |frame|::Integer::Ready { size } -> blocks? run(selected, size)
+            }
+        },
+        _ -> blocks? run(selected, 0)
     };
     |process_exit|::ProcessExit::exit_process(code);
 }

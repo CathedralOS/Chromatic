@@ -152,7 +152,11 @@ def check():
     native(font[:-1], b"", 64)
     invoke(font[:-1] + bytes([font[-1] ^ 1]), b"office", 66, "measure")
     invoke(font[:-1], b"", 64, "measure")
-    rejected = 2 * (sum(map(len, errors.values())) + 2) + 2
+    invoke(b"", b"\0\0", 64, "wrap")
+    invoke(struct.pack(">I", 1048577) + font, b"a", 64, "wrap")
+    for text in (" a", "a ", "a  b", "a-b", "\u0301a", "a \u0301b"):
+        invoke(struct.pack(">I", 1000) + font, text.encode(), 65, "wrap")
+    rejected = 2 * (sum(map(len, errors.values())) + 2) + 2 + 8
     print(f"Native HarfBuzz 10.2.0, {len(words)} matching runs, {rejected} expected rejections, "
           "0 failed, 0 unrun")
 
