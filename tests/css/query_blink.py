@@ -5,7 +5,7 @@ import unittest
 
 from ..corpus import ROOT, UPSTREAM
 from .queries import query
-from .foreign import mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links
+from .foreign import mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links, required_controls
 from ..rendering.reference import capture
 
 
@@ -158,6 +158,35 @@ class DocumentQueries(unittest.TestCase):
                     ':not(:root) > :not(:only-of-type)', 'p:NOT( div )', 'p:not(:visited)']
         self.compare([{"html": prefix + html, "selectors": queries}
                       for prefix in ('', '<!doctype html>')])
+
+    def test_required_controls(self):
+        # Chromium includes inputs outside required's applicability and
+        # buttons in :optional. HTML and Firefox exclude them. Pin both.
+        odd = list(range(3, 33, 2))
+        even = list(range(4, 33, 2))
+        extra = list(range(33, 47))
+        optional = (odd + [47, 49], odd + extra + [47, 49])
+        differences = [
+            {
+                ':optional': optional,
+                ':enabled:optional': optional,
+                ':is(:optional, :required)': (list(range(3, 33)) + [47, 48, 49, 50], list(range(3, 51))),
+                'input:not(:optional)': (even + extra + [48, 50], even + [48, 50]),
+                'input:required + input:optional': (odd[1:] + [49], odd[1:] + [33, 49]),
+            },
+            {
+                ':optional': ([5, 8, 14], [5, 8, 11, 13, 14]),
+                ':enabled:optional': ([5, 14], [5, 11, 13, 14]),
+                ':is(:optional, :required)': ([4, 5, 7, 8, 9, 12, 14, 15], [4, 5, 7, 8, 9, 11, 12, 13, 14, 15]),
+                'input:not(:optional)': ([4, 7, 12, 13], [4, 7, 12]),
+                'input:required + input:optional': ([5], [5, 13]),
+            },
+            {},
+        ]
+        for item, delta in zip(required_controls(), differences, strict=True):
+            self.assertEqual(len(set(item["selectors"])), 16)
+            self.assertTrue(delta.keys() <= set(item["selectors"]))
+            self.compare([item], differences=delta)
 
     def test_foreign_controls(self):
         self.compare(mixed_controls())
