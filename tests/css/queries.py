@@ -232,6 +232,16 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<html lang="">' + en + '<p>', 'p:lang(en)'), [])
         self.assertEqual(query(fr + '<meta http-equiv=content-language><p>', 'p:lang(fr)'), [5])
 
+    def test_required_controls(self):
+        html = ('<!doctype html><form><input required=false disabled><input type=hidden required>'
+                '<button></button><input type=" button "><select required></select>'
+                '<textarea readonly></textarea><input type=range><input type=COLOR required></form>')
+        self.assertEqual(query(html, ':required'), [4, 8])
+        self.assertEqual(query(html, r':\6f ptional'), [7, 9])
+        self.assertEqual(query(html, 'input:not(:required, :optional)'), [5, 10, 11])
+        self.assertEqual(query(html, 'form:has(:required:disabled)'), [3])
+        self.assertEqual(query(html, 'button:optional'), [])
+
     def test_foreign_controls(self):
         source = ('<!doctype html><form><input type=radio name=x checked>'
                   '<svg><input type="checkbox" checked="" disabled=""/><foreignObject>'
@@ -670,6 +680,8 @@ class SelectorQueries(unittest.TestCase):
             (["div || span"], b"<div><span>", 65), ([":checked()"], b"<div><svg/>", 65),
             (["html, :is(:enabled())"], b"<body><math></math>", 65),
             ([":only-of-type, :enabled()"], b"<div></div><svg/>", 65),
+            (["*, input:required()"], b"<input required>", 65),
+            (["*, :optional(x)"], b"<textarea>", 65),
             (["html, svg:disabled()"], b"<svg/>", 65),
             (["body > svg:checked()"], b"<svg/>", 65),
             (["input:disabled()"], b"<input disabled><svg/>", 65),
