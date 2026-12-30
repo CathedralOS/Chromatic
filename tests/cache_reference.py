@@ -34,12 +34,16 @@ document.body.append(frame);
         digest = b64encode(sha256(public_key).digest()).decode()
         subprocess.run(["node", "tests/cache_reference.mjs", profile, str(port), digest],
                        cwd=ROOT, timeout=30, check=True)
-        return (root / "seen.log").read_text().splitlines()
+        requests = (root / "seen.log").read_text().splitlines()
+        connections = [line.split() for line in (root / "connections.log").read_text().splitlines()]
+        return requests, connections
 
 
 class ChromiumReference(unittest.TestCase):
     def test_reuse(self):
-        rows = reference()
+        rows, connections = reference()
+        self.assertEqual([path for _, _, path in connections], [row.split("|")[2] for row in rows])
+        self.assertEqual(len({connection for _, connection, path in connections if path != "/compare"}), 1)
         css = Counter()
         pages = []
         for row in rows:
