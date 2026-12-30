@@ -81,10 +81,11 @@ an open select and insert the input outside it.
 
 ### Next work
 
-1. Select quirks and limited-quirks mode using the stored DOCTYPE name,
-   public and system identifiers and the tokenizer's force-quirks flag.
-   The dump follows WPT conventions. Internal storage also distinguishes
-   an absent identifier from an explicitly empty one.
+1. Extend [document mode](html.md#document-compatibility-mode) coverage
+   beyond the initial declaration and paragraph/table interaction.
+   Carry the selected mode through style and layout before supporting
+   legacy pages. The native dump follows WPT conventions and internal
+   storage distinguishes an absent identifier from an empty one.
 2. Resolve qualified attribute namespaces.
 3. Complete template handling, including template-specific foster insertion.
 4. Before exposing node handles, verify that a discarded document's handles

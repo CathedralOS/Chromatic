@@ -8,6 +8,7 @@ import unittest
 from html5lib import ROOT
 from tokens import tokenize
 from trees import chromium, tree
+from wpt import UPSTREAM, data_file
 
 
 class BlinkComparison(unittest.TestCase):
@@ -409,6 +410,25 @@ class BlinkComparison(unittest.TestCase):
         for source, expected in zip(inputs, chromium(inputs), strict=True):
             with self.subTest(source=source):
                 self.assertEqual(tree(source), expected)
+
+    def test_mode_table_insertion(self):
+        prefixes = [
+            '<!doctype html>', '', '</unknown><!doctype html>', '<?sample?><!doctype html>',
+            '<!doctype html PUBLIC "html">', '<!doctype other>', '<!doctype html SYSTEM>',
+        ]
+        prefixes.extend(data_file(row).decode() for row in UPSTREAM['wpt']['document_modes'])
+        inputs = [prefix + '<p>x<table>' for prefix in prefixes]
+        for source, expected in zip(inputs, chromium(inputs), strict=True):
+            with self.subTest(source=source):
+                self.assertEqual(tree(source), expected)
+
+    def test_initial_null_divergence(self):
+        # NUL is outside the initial insertion mode's whitespace set.
+        # The subsequent doctype arrives too late to change the mode.
+        source = '\0<!doctype html><p>x<table>'
+        shell = '| <html>\n|   <head>\n|   <body>\n|     <p>\n|       "x"\n'
+        self.assertEqual(tree(source), shell + '|       <table>')
+        self.assertEqual(list(chromium([source])), ['| <!DOCTYPE html>\n' + shell + '|     <table>'])
 
     def test_rcdata_fragment_null_divergence(self):
         # The RCDATA tokenizer emits a replacement character. Blink drops

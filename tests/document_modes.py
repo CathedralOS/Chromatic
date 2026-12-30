@@ -42,6 +42,9 @@ class DocumentModes(unittest.TestCase):
             ('<!doctype other><!doctype html>', 'quirks'),
             ('<html><!doctype html>', 'quirks'),
             ('x<!doctype html>', 'quirks'),
+            ('</unknown><!doctype html>', 'quirks'),
+            ('\0<!doctype html>', 'quirks'),
+            ('<?sample?><!doctype html>', 'no-quirks'),
         ):
             with self.subTest(html=html):
                 self.assertEqual(mode(html), expected)
