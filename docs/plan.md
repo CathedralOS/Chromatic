@@ -212,8 +212,8 @@ a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 298 valid and 220 invalid cases, with zero failures and
-469 unrun due to unsupported syntax or bases. The runner checks the
+Native and Psi match 373 valid and 239 invalid cases, with zero failures and
+375 unrun due to unsupported syntax or bases. The runner checks the
 digest of unrun indices so changes in coverage are visible. Invalid
 syntax, unsupported behavior and exhausted storage have separate outcomes.
 
@@ -257,8 +257,15 @@ checks a separate Omega origin serialization on every successful URL
 against the scheme and host spans, excluding credentials. Network use
 and redaction of sensitive URLs need separate policy and review.
 
-Next implement IDNA, non-special schemes and file paths. Separate opaque origin identity
-from the string `null`. Parsing alone grants no network authority.
+The [opaque path serializer](../source/subsystems/url/opaque.omg)
+preserves slashes and dot segments as data. In `data:x  ?q` only the
+space immediately before the question mark becomes `%20`. The query
+retains apostrophes. Fragment-only references resolve against opaque
+paths. Other scheme-less references fail. Construction never executes
+the payload. The serialized origin `null` carries no identity.
+
+Next implement IDNA, hierarchical non-special URLs, file paths and
+blob origin lookup. Parsing alone grants no network authority.
 
 ### Internationalized domain names
 

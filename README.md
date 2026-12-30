@@ -55,6 +55,9 @@ exclusions and screenshot measurements at those revisions.
 ## Native URL components
 
 ```sh
+omega build --build-dir build/opaque opaque_tests.omg </dev/null
+build/opaque/opaque_tests </dev/null
+omega run opaque_tests.omg </dev/null
 omega build --build-dir build/params params_tests.omg </dev/null
 build/params/params_tests </dev/null
 omega run params_tests.omg </dev/null
@@ -95,7 +98,9 @@ components run without network authority.
 The [absolute URL record](source/subsystems/url/absolute.omg) indexes
 the canonical URL in an output buffer. The href may contain credentials.
 Use `origin` with that record and its matching buffer to serialize only
-the scheme, host and optional port. Parsing credentials grants no
+the scheme, host and optional port for network URLs. For opaque paths
+such as `data:text/plain,x` the serialized origin is `null`. Never use
+that string as an identity or permission. Parsing credentials grants no
 permission to transmit them. The diagnostic accepts length-prefixed
 UTF-8 inputs. A null base selects absolute parsing. An explicit empty
 base fails even with an absolute input. A supported base enables
