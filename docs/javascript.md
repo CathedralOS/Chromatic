@@ -485,11 +485,13 @@ a Boolean and Undefined respectively.
 [Number remainder](../source/subsystems/javascript/runtime/remainder.omg)
 implements [ECMAScript %](https://tc39.es/ecma262/#sec-numeric-types-number-remainder).
 Truncating a rounded floating quotient can pick the wrong multiple.
-For example, `1 % 0.1` is just below 0.1. The runtime doubles the
-divisor magnitude until the next doubling would exceed the dividend
-magnitude. It works back down one bit at a time, subtracting each
-scaled divisor that fits. Every subtraction has operands within a
-factor of two and is exact. The dividend supplies the sign, including
+For example, `1 % 0.1` is just below 0.1. The runtime expresses both
+magnitudes as integer significands times powers of two. Compute the
+integer remainder at the dividend scale, then shift down to the
+divisor scale in steps of up to 11 bits. Each reduction leaves at
+most 53 bits, so every intermediate fits in a 64-bit word. The
+largest exponent gap takes at most 186 shifts. Scale the exact
+integer result by the divisor’s power of two. The dividend supplies the sign, including
 for a zero result. An infinite dividend, zero divisor or NaN operand
 produces NaN. A finite dividend modulo infinity survives unchanged.
 

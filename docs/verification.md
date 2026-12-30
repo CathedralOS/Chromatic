@@ -301,6 +301,16 @@ the median process CPU time separately from expression evaluation.
 The sum is a quick check. Use the integer case comparisons above
 to verify individual results.
 
+On Linux x86-64 (Xeon Platinum 8573C, Omega `91593256`), the
+[scaled subtraction baseline](https://github.com/CathedralOS/Chromatic/commit/7c28bab)
+took 6.60 seconds of CPU time for this probe. The 11-bit reduction
+took 0.45 seconds. Each number is the median of five measured runs
+after one warmup, alternating order and using the same logical CPU.
+This input deliberately exercises the maximum scale gap. A separate
+native run of the 12,282 decimal-spelled remainder cases including
+parsing took 6.08 and 5.98 seconds respectively (seven runs each).
+That difference was within the observed run-to-run variation.
+
 ### Regular expression syntax comparison
 
 Run `python3 tools/verify.py pattern-reference` with the same pinned tools
