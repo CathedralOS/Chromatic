@@ -20,7 +20,16 @@ public data Options [copy] {
     target: u64;
 }
 
+// Document queries start in Collect. Element queries first locate the
+// connected scope in document order, retaining the global ordinal.
+data Phase [copy] {
+    case Collect;
+    case SeekSubject;
+    case SeekParent;
+}
+
 data Search [copy] {
+    phase: Phase;
     anchors: |structural|::Anchors;
     limit: u64;
     first_only: bool8;
@@ -57,19 +66,31 @@ machine visit(
         pos.failed -> Status::InvalidTree,
         // An element lookup ends at its subject. Reaching the end of
         // the document first means the supplied ID was not connected.
-        id == 0 && options.anchors.scope != 0 -> Status::Unsupported,
+        id == 0 && !(options.phase in Phase::Collect) -> Status::Unsupported,
         id == 0 -> Status::Ready,
         remaining == 0 || id >= nodes.length || ordinal >= nodes.length -> Status::InvalidTree,
         _ -> {
             let node: |tree|::Node = nodes[id];
-            let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
+            let collecting: bool8 = options.phase in Phase::Collect;
+            let root: u64 = match collecting {
+                true -> options.anchors.scope,
+                false -> 0
+            };
+            let next: |traversal|::Position = |traversal|::next(nodes, pos, root);
             match {
                 !(node.kind in |tree|::Kind::Element) ->
                     visit(store, selector, positions, types, choices, parts, results, options, next, ordinal, remaining - 1),
                 node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Status::InvalidTree,
-                // Keep validating the active document after a first hit.
-                (options.anchors.scope != 0 && options.anchors.scope != id) || (options.first_only && results.length != 0) ->
+                // Keep validating the search tree after a first hit.
+                (!collecting && options.anchors.scope != id) || (options.first_only && results.length != 0) ->
                     visit(store, selector, positions, types, choices, parts, results, options, next, ordinal + 1, remaining - 1),
+                options.phase in Phase::SeekParent -> {
+                    // Limit candidates to descendants without clipping the
+                    // ancestor chain used to match the selector itself.
+                    mutable inside: Search = options;
+                    inside.phase = Phase::Collect;
+                    visit(store, selector, positions, types, choices, parts, results, inside, |traversal|::children(nodes, id), ordinal + 1, remaining - 1)
+                },
                 _ -> {
                     let rank: u64 = match parts.length == 0 {
                         true -> {
@@ -92,7 +113,7 @@ machine visit(
                         rank == 0 -> Status::Unsupported,
                         rank > 1 && results.length >= options.limit -> Status::Limit,
                         rank > 1 && !|buffer|::push_in_place::<Hit>(results, Hit { id: id, ordinal: ordinal }) -> Status::Exhausted,
-                        options.anchors.scope != 0 -> Status::Ready,
+                        options.phase in Phase::SeekSubject -> Status::Ready,
                         _ -> visit(store, selector, positions, types, choices, parts, results, options, next, ordinal + 1, remaining - 1)
                     }
                 }
@@ -265,6 +286,7 @@ machine search(
     let first: |traversal|::Position = |traversal|::document(nodes);
     let status: Status = match {
         nodes.length == 0 || first.failed -> Status::InvalidTree,
+        !(options.phase in Phase::Collect) && options.anchors.scope == 0 -> Status::Unsupported,
         |selectors|::match_in_mode(store.mode, selector, "html", "") != 0 ->
             visit(store, selector, @empty[..0], @no_types[..0], @none_checked[..0], @parts[..0], results, options, first, 0, nodes.length - 1),
         _ ->
@@ -300,7 +322,23 @@ public machine collect(
     reaches |virtual_memory|::OsPageMemory
 {
     let anchors: |structural|::Anchors = |structural|::Anchors { scope: 0, target: options.target };
-    search(live, store, selector, results, Search { anchors: anchors, limit: options.limit, first_only: options.first_only })
+    search(live, store, selector, results, Search { phase: Phase::Collect, anchors: anchors, limit: options.limit, first_only: options.first_only })
+}
+
+// Element.querySelector and Element.querySelectorAll on connected roots.
+// The scope is an anchor only. It cannot itself appear in the result.
+public machine descendants(
+    live: @[|input_state|::Row],
+    store: @|tree|::Store,
+    selector: @[u8],
+    results: @mutable |buffer|::DynamicBuffer<Hit>,
+    options: Options,
+    parent: u64
+) -> Status
+    reaches |virtual_memory|::OsPageMemory
+{
+    let anchors: |structural|::Anchors = |structural|::Anchors { scope: parent, target: options.target };
+    search(live, store, selector, results, Search { phase: Phase::SeekParent, anchors: anchors, limit: options.limit, first_only: options.first_only })
 }
 
 // DOM Element.matches for a connected element in a static document.
@@ -317,14 +355,7 @@ public machine select_element(
     reaches |virtual_memory|::OsPageMemory
 {
     let anchors: |structural|::Anchors = |structural|::Anchors { scope: id, target: target };
-    let status: Status = match id == 0 {
-        true -> {
-            |buffer|::clear::<Hit>(results);
-            Status::Unsupported
-        },
-        false -> search(live, store, selector, results, Search { anchors: anchors, limit: 1, first_only: true })
-    };
-    status
+    search(live, store, selector, results, Search { phase: Phase::SeekSubject, anchors: anchors, limit: 1, first_only: true })
 }
 
 public machine select_first(

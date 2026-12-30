@@ -159,6 +159,15 @@ For a paragraph directly inside `main`, `main > :scope` matches and
 A valid miss returns zero hits. A detached, missing or non-element ID
 is rejected. An invalid list publishes no partial result.
 
+The same engine implements [scoped descendant queries](https://dom.spec.whatwg.org/#scope-match-a-selectors-string).
+It locates the connected parent in document order and continues with its
+children. The parent's descendants keep their original document ordinals.
+The parent itself cannot appear in the results. A selector can use
+ancestors above the parent, for example `body > :scope > button` for
+a search within a form that is a direct child of the body.
+First and bounded queries share the same selector plan. A result that
+exceeds the bound is rejected in full.
+
 For document queries, `:root` and `:scope` both select the document
 element. The [structural matcher](../source/subsystems/css/matching/structural.omg)
 checks `:first-child`, `:last-child` and `:only-child` against element

@@ -5,7 +5,7 @@ import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {
-  idRequest, classRequest, tagRequest, tagNSRequest, queryRequest, matchRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
+  idRequest, classRequest, tagRequest, tagNSRequest, queryRequest, withinRequest, matchRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
   decodeAttribute, querySnapshots,
 } from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
@@ -113,9 +113,11 @@ async function openSession(documents, assertActive, html, executable, profile, l
     if (response.length) throw new Error('Unexpected input response');
   }
 
-  function find(selector, first) {
+  function find(selector, first, scope) {
     return timed(async () => {
-      const payload = await exchange(queryRequest(selector, first));
+      const request = scope ? withinRequest(queries.resolve(scope.handle), selector, first) :
+        queryRequest(selector, first);
+      const payload = await exchange(request);
       if (!payload) throw new Error('Unsupported native selector, document or query limit');
       const rows = decodeMatches(payload);
       return first ? queries.first(rows) : queries.project(rows);
@@ -149,6 +151,8 @@ async function openSession(documents, assertActive, html, executable, profile, l
     getElementsByTagNameNS: (namespace, local) => timed(() => collect(tagNSRequest(namespace, local))),
     query: selector => find(selector, true),
     queryAll: selector => find(selector, false),
+    queryWithin: (handle, selector) => find(selector, true, {handle}),
+    queryAllWithin: (handle, selector) => find(selector, false, {handle}),
     matches: (handle, selector) => timed(async () => {
       const id = queries.resolve(handle);
       const payload = await exchange(matchRequest(id, selector));

@@ -87,6 +87,11 @@ export function queryRequest(selector, first = false) {
   return field(first ? 77 : 70, selector); // M for the first match, F for all
 }
 
+export function withinRequest(id, selector, first) {
+  validate(selector);
+  return fieldsRequest(first ? 113 : 102, id, [selector]); // q or f
+}
+
 export function matchRequest(id, selector) {
   validate(selector);
   return fieldsRequest(109, id, [selector]); // m
@@ -247,20 +252,20 @@ export function chromiumQueries(page) {
       await page('Runtime.releaseObjectGroup', {objectGroup});
     }
   }
-  async function query(selector) {
+  async function query(selector, parent = null) {
     validate(selector);
     nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
-    const {nodeId: id} = await page('DOM.querySelector', {nodeId, selector});
+    const {nodeId: id} = await page('DOM.querySelector', {nodeId: parent ?? nodeId, selector});
     if (id === 0) return null;
-    return selector === '*' ? snapshots.first([{id, ordinal: 0}]) : first(id);
+    return parent === null && selector === '*' ? snapshots.first([{id, ordinal: 0}]) : first(id);
   }
-  async function queryAll(selector) {
+  async function queryAll(selector, parent = null) {
     validate(selector);
     nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
-    const {nodeIds} = await page('DOM.querySelectorAll', {nodeId, selector});
+    const {nodeIds} = await page('DOM.querySelectorAll', {nodeId: parent ?? nodeId, selector});
     if (nodeIds.length > 256) throw new RangeError('Query exceeds 256 matches');
     if (!nodeIds.length) return snapshots.project([]);
-    const all = selector === '*' ? nodeIds :
+    const all = parent === null && selector === '*' ? nodeIds :
       (await page('DOM.querySelectorAll', {nodeId, selector: '*'})).nodeIds;
     const order = new Map(all.map((id, ordinal) => [id, ordinal]));
     return snapshots.project(nodeIds.map(id => ({id, ordinal: order.get(id)})));
@@ -323,6 +328,8 @@ export function chromiumQueries(page) {
   }
   return {
     title, getElementById, getElementsByClassName, getElementsByTagName, getElementsByTagNameNS, query, queryAll, matches,
+    queryWithin: (handle, selector) => query(selector, snapshots.resolve(handle)),
+    queryAllWithin: (handle, selector) => queryAll(selector, snapshots.resolve(handle)),
     textContent: handle => read(handle, null),
     getAttribute, getAttributeNS, clear: snapshots.clear,
   };
