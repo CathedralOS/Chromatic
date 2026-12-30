@@ -1,0 +1,133 @@
+use source/subsystems/text/glyphs.omg;
+use source/subsystems/text/harfbuzz.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/process/process_exit.omg;
+
+// Test transport. Read exactly the pinned font size, then at most 256
+// bytes of text and an extra byte to distinguish an oversized run.
+machine read(
+    input: @mutable [u8],
+    filled: u64
+) -> u64
+    requires filled <= input.length
+    terminates by input.length - filled
+    blocks?
+    reaches |process|::StandardInput
+{
+    let result: u64 = match filled == input.length {
+        true -> filled,
+        false ->
+            match blocks? |console|::Console::read_stdin_bytes(@mutable input[filled..]) {
+                |fs|::IoResult::Ok { count } ->
+                    match {
+                        count == 0 -> filled,
+                        count > input.length - filled -> 0,
+                        _ -> blocks? read(input, filled + count)
+                    },
+                _ -> 0
+            }
+    };
+    result
+}
+
+machine write(
+    bytes: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match |console|::Console::write_stdout_bytes(bytes) {
+        |fs|::IoResult::Ok { count } ->
+            match count == bytes.length {
+                true -> 0,
+                false -> 74
+            },
+        _ -> 74
+    };
+    status
+}
+
+machine word(
+    bytes: @mutable [u8],
+    i: u64,
+    value: u32
+)
+    requires i <= bytes.length, bytes.length - i >= 4
+    reaches none
+{
+    bytes[i] = (value >> 24) as u8;
+    bytes[i + 1] = ((value >> 16) & 255u32) as u8;
+    bytes[i + 2] = ((value >> 8) & 255u32) as u8;
+    bytes[i + 3] = (value & 255u32) as u8;
+}
+
+machine bits(
+    value: i32
+) -> u32
+    reaches none
+{
+    let x: i64 = value as i64;
+    transition x >= 0 {
+        true -> x as u32,
+        false -> (4294967296i64 + x) as u32
+    }
+}
+
+// Each 24-byte record starts with two unsigned big-endian words followed
+// by four signed words in the same field order as Glyph.
+machine record(
+    rows: @[|glyphs|::Glyph],
+    bytes: @mutable [u8],
+    i: u64,
+    used: u64
+) -> i32
+    requires i <= rows.length, used <= bytes.length
+    terminates by rows.length - i
+    reaches |process|::StandardOutput
+{
+    let result: i32 = match {
+        i == rows.length -> write(@bytes[..used]),
+        bytes.length - used < 24 -> 70,
+        _ -> {
+            let g: |glyphs|::Glyph = rows[i];
+            word(bytes, used, g.id);
+            word(bytes, used + 4, g.cluster);
+            word(bytes, used + 8, bits(g.x_offset));
+            word(bytes, used + 12, bits(g.y_offset));
+            word(bytes, used + 16, bits(g.x_advance));
+            word(bytes, used + 20, bits(g.y_advance));
+            record(rows, bytes, i + 1, used + 24)
+        }
+    };
+    result
+}
+
+machine entry_start()
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |harfbuzz|::Shaping
+{
+    mutable font: [u8; 759720];
+    mutable text: [u8; 257];
+    mutable output: [|glyphs|::Glyph; 256];
+    mutable bytes: [u8; 6144];
+    let size: u64 = blocks? read(@mutable font[..], 0);
+    let end: u64 = blocks? read(@mutable text[..], 0);
+    let status: i32 = match {
+        size != 759720 || end > 257 -> 64,
+        _ ->
+            match blocks? |harfbuzz|::latin_run(@font, @text[..end], @mutable output[..]) {
+                |harfbuzz|::Result::Invalid -> 64,
+                |harfbuzz|::Result::Unsupported -> 65,
+                |harfbuzz|::Result::WrongFont -> 66,
+                |harfbuzz|::Result::Capacity -> 67,
+                |harfbuzz|::Result::Unavailable -> 70,
+                |harfbuzz|::Result::Ready { count } ->
+                    match count > 0 && count <= 256 {
+                        false -> 70,
+                        true -> record(@output[..count], @mutable bytes[..], 0, 0)
+                    }
+            }
+    };
+    |process_exit|::ProcessExit::exit_process(status);
+}

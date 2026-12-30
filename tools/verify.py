@@ -69,6 +69,8 @@ def checks():
     yield "icu", "python3 tests/international.py -v"
     yield "icu", "python3 tests/urls.py --backend icu --check-baseline"
     yield "icu", "python3 tests/idna.py --backend icu --check-baseline"
+    yield "shaping", "omega build --build-dir build/shaping shaping.omg </dev/null"
+    yield "shaping", "python3 tests/shaping.py"
     yield "hosted", "omega build --build-dir build/hosted hosted.omg </dev/null"
     yield "hosted", "python3 tests/hosted.py -v"
     yield "reference", "python3 tests/ahem.py --backend chromium"
@@ -141,7 +143,7 @@ def check_hosted_dependencies(upstream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("native", "icu", "reference", "all", "hosted"))
+    parser.add_argument("suite", choices=("native", "icu", "reference", "all", "hosted", "shaping"))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
     args = parser.parse_args()
     data = json.loads(INVENTORY.read_bytes())
@@ -178,6 +180,9 @@ def main():
         "omega_sha256": digest(compiler), "steps": steps,
     }
 
+    if args.suite == "shaping":
+        report["shaping_inputs"] = data["upstream"]["latin_shaping"]["sha256"]
+
     def save():
         report["commands"] = {status: sum(s["status"] == status for s in steps)
                               for status in ("passed", "failed", "unrun")}
@@ -202,6 +207,8 @@ def main():
                     exit_code=code, status="passed" if code == 0 else "failed")
         if step["group"] == "build" and code == 0:
             report["binary_sha256"] = digest(ROOT / "build/chromatic")
+        if step["group"] == "shaping" and step["argv"][:2] == ["omega", "build"] and code == 0:
+            report["shaping_sha256"] = digest(ROOT / "build/shaping/shape")
         save()
         if code:
             print(f"Failed, see {log}", file=sys.stderr)
