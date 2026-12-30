@@ -1,0 +1,74 @@
+use {chromatic_engine}/subsystems/javascript/parser/script.omg;
+use {chromatic_engine}/application/frame.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/process/process_exit.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+// Each source gets a fresh Script parse. Reply with a status byte
+// and big-endian source offset. The input is never evaluated.
+machine report(
+    source: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let row: |script|::Result = |script|::parse(source);
+    let status: u8 = match row.status {
+        |script|::Status::Accepted -> 1,
+        |script|::Status::Invalid -> 0,
+        |script|::Status::Unsupported -> 2
+    };
+    |frame|::header(status, row.next)
+}
+
+machine consume(
+    buffer: @mutable [u8],
+    remaining: u64
+) -> i32
+    terminates by remaining
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput
+{
+    let code: i32 = match remaining == 0 {
+        true ->
+            match blocks? |frame|::read_to_limit(@mutable buffer[..], 0) {
+                |frame|::Integer::Ready { size } ->
+                    match size == 0 {
+                        true -> 0,
+                        false -> 65
+                    },
+                |frame|::Integer::Invalid -> 65,
+                |frame|::Integer::Failed -> 74
+            },
+        false ->
+            match blocks? |frame|::read_field(buffer) {
+                |frame|::Integer::Ready { size } ->
+                    match {
+                        size > buffer.length -> 65,
+                        !|bytes|::valid_utf8(@buffer[..size]) -> 65,
+                        report(@buffer[..size]) != 0 -> 74,
+                        _ -> blocks? consume(buffer, remaining - 1)
+                    },
+                |frame|::Integer::Invalid -> 65,
+                |frame|::Integer::Failed -> 74
+            }
+    };
+    code
+}
+
+machine entry_start()
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit
+{
+    mutable count: [u8; 4];
+    mutable buffer: [u8; 8192];
+    let code: i32 = match blocks? |frame|::read_word(@mutable count[..], 0) {
+        |frame|::Integer::Ready { size } ->
+            match {
+                size == 0 || size > 1024 -> 65,
+                _ -> blocks? consume(@mutable buffer[..], size)
+            },
+        |frame|::Integer::Invalid -> 65,
+        |frame|::Integer::Failed -> 74
+    };
+    |process_exit|::ProcessExit::exit_process(code);
+}
