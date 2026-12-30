@@ -531,7 +531,9 @@ Both native and Psi matched the URL baseline of 231 passed and 756
 unrun at that revision. The release compiler SHA-256 was
 `b945ebe0f0bb71268fde70979568f9172a42643a95e28d7935d284d09fccc186`.
 To reproduce, use the matching compiler and library with the following
-commands in a clean checkout of that Chromatic revision.
+commands in a clean checkout of that Chromatic revision. That revision
+predates the [current package layout](architecture.md). Its URL runner
+expects `build/url/url_tests`.
 
 ```sh
 omega build build.omg </dev/null
@@ -540,16 +542,21 @@ python3 tests/session.py -v
 python3 tests/paint.py -v
 node_path="$(command -v node)"
 PATH="" "$node_path" --test tools/automation/native.test.mjs
-omega build --build-dir build/targets/url targets/url/build.omg </dev/null
+omega build --build-dir build/url url_tests.omg </dev/null
 python3 tests/url_runner.py -v
 python3 tests/urls.py --backend native --check-baseline
 python3 tests/urls.py --backend psi --check-baseline
 ```
 
-[Omega #30250](https://github.com/CathedralOS/Omega/issues/30250)
-tracks a rejected cursor postcondition when a different transition arm
-recurses to the slice length. Use the minimal example on the issue to
-check any fix against the corresponding direct return.
+[Omega #30259](https://github.com/CathedralOS/Omega/pull/30259) merged as
+`4e614c265338` and closed the [cursor postcondition issue](https://github.com/CathedralOS/Omega/issues/30250).
+The reduced case checks a direct return of the input cursor when another
+arm recurses to the slice length. [Omega #30292](https://github.com/CathedralOS/Omega/pull/30292)
+merged as `91593256d64b` and addressed the
+[affine disposal regression](https://github.com/CathedralOS/Omega/issues/30286)
+encountered during adoption agency compilation. Keep the compiler and
+its bundled library at the same revision during downstream verification.
+The [inventory](inventory.json) records the default pin separately.
 
 ## Integration
 
