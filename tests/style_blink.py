@@ -104,6 +104,14 @@ class DocumentQueries(unittest.TestCase):
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
 
+    def test_pseudo_elements(self):
+        queries = [f'main > p{prefix}{name}/**/{tail}'
+                   for prefix in (':', '::')
+                   for name in ('before', 'AFTER', 'First-Line', 'first-letter')
+                   for tail in ('', ', b', ', b, ::before, p')]
+        self.compare([{"html": "<!doctype html><main><p>text</p><b></b></main>",
+                       "selectors": queries}])
+
     def test_typed_siblings(self):
         names = ('i', 'b', 'x-a')
         groups = []
