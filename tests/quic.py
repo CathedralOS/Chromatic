@@ -2,7 +2,10 @@
 from base64 import b64encode
 from hashlib import sha256, sha384
 from pathlib import Path
+import gzip
+import os
 import re
+import zlib
 import socket
 import subprocess
 import tempfile
@@ -104,6 +107,46 @@ class Quic(unittest.TestCase):
         if code:
             self.assertEqual(result.stdout, b"")
         return result.stdout
+
+    def test_coded_browser_responses(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            public = base / "public"
+            (public / "docs").mkdir(parents=True)
+            (public / "reject").mkdir()
+            for name in ("cert.pem", "key.pem"):
+                (base / name).write_bytes((self.ca.parent / name).read_bytes())
+            (public / "docs/page.html").write_bytes(gzip.compress(LINKS))
+            (public / "first.css").write_bytes(zlib.compress(FIRST))
+            (public / "last.css").write_bytes(gzip.compress(LAST))
+            (public / "reject/oversize").write_bytes(gzip.compress(b"x" * 65537))
+            (public / "reject/truncated").write_bytes(gzip.compress(DOC)[:-1])
+            (public / "index.html").write_bytes(DOC)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            config = (ROOT / "tests/origin_coding.conf").read_text()
+            (base / "nginx.conf").write_text(config.replace("PORT", str(port)))
+            peer = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", folder + "/",
+                                     "-c", "nginx.conf", "-e", "stderr"])
+            try:
+                time.sleep(0.3)
+                self.assertIsNone(peer.poll())
+                result = subprocess.run(
+                    ["node", "tests/origin_coding.mjs", f"https://fixture.test:{port}", self.ca],
+                    cwd=ROOT, input=b"", timeout=45, capture_output=True)
+            finally:
+                stop(peer)
+            observed = (base / "seen.log").read_text().splitlines()
+            self.assertEqual(result.returncode, 0, (result.stderr, observed))
+            self.assertEqual(result.stdout, render(INLINE))
+            expected = [("/start", "-"), ("/docs/page.html", "gzip"), ("/first.css?q", "deflate"),
+                        ("/last.css", "gzip"), ("/reject/oversize", "gzip"),
+                        ("/reject/truncated", "gzip"), ("/index.html", "-")]
+            def row(path, coding):
+                cookie = "-" if path == "/start" else "session=known"
+                return f"{path} h3 fixture.test {cookie} [gzip, deflate, br] [{coding}]"
+            self.assertCountEqual(observed, [row(*case) for case in expected])
 
     def test_live_origins(self):
         for family, peer in [("ipv4", "127.0.0.1"), ("ipv6", "::1")]:

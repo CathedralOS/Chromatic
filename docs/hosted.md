@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/7b35895861b1c2f947bde9b4234ff3b317783bf1)
+Check out [Network](https://github.com/CathedralOS/Network/commit/c1f468e133266b06230e94f2e2edbd0b13468753)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
@@ -190,7 +190,8 @@ propagate to the caller.
 <a id="http3"></a>
 
 The QUIC profile builds both the [live browser target](origin.md#live-http3)
-and the pinned target below. Live tests use Node 24, GLib and libidn2.
+and the pinned target below. Live tests use Node 24, GLib, libidn2, libbrotlidec and nginx with HTTP/3.
+Set `NGINX_BIN` to the absolute executable path if nginx is outside PATH.
 
 The separate [QUIC target](../targets/quic/build.omg) renders an HTTPS
 document and up to eight same-origin stylesheets on Linux x86-64.
@@ -202,7 +203,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/7b35895861b1c2f947bde9b4234ff3b317783bf1/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/c1f468e133266b06230e94f2e2edbd0b13468753/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.
