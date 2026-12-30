@@ -77,8 +77,8 @@ Both transports accept the optional anonymous navigation grants below.
 Only the active origin keeps stored responses. The QUIC cache uses
 one source interface, with no Alt-Svc, DNS or TCP fallback. An
 anonymous single-origin grant can also [cache linked stylesheets](#cache-linked-stylesheets).
-The cache excludes proxies, DNSSEC, DoQ, page groups and optional
-origin services.
+The [signed cache](#validated-cache) checks DNSSEC on every read.
+The cache excludes proxies, DoQ, page groups and optional origin services.
 
 `page.navigation()` and each successful journal response include
 `cacheStatus` for the final hop. A fresh hit reports the HTTP version
@@ -221,7 +221,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/57793bc7a1881b235bf4cbe2b3cb18d86e7b685a/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/a93b333644853df5e6d8e6e3b1ca8ebdee845895/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -250,6 +250,27 @@ A second TLS peer withholds its reply after reading a complete DNS
 question. Both browser transports interrupt a pending navigation and
 a pool submission on IPv4 and IPv6. The tests check resolver closure
 and a passive origin socket for any TCP connection or QUIC datagram.
+
+### Validated cache
+
+Combine `pageCache: true` and the `dnssec` settings above to retain up
+to four pages for one anonymous endpoint over TCP or HTTP/3. Omit
+credentials, linked stylesheets, multiple origins and service grants.
+Both workers accept `signed-cache` after the resolver and any QUIC
+source arguments. They use the same CHC1 framing as `page-cache`.
+
+A fresh hit still costs a signed lookup. Every visit checks the URL and
+numeric peer against a new secure answer before reading any stored bytes
+or sending validators. A zero TTL cannot authorize reuse. The earliest
+signed expiry bounds all four slots, including during a conditional
+reload. If the old lifetime lapses during validation, a new secure match
+can authorize only an unconditional GET. Refusal, cancellation or timeout
+clears the cache. The cancellation tests relay the first signed lookup,
+then withhold the second answer. Aborting the session prevents both the
+fresh hit and the next queued URL from being delivered. A previously
+rendered page keeps its snapshot on failed
+navigation. For a change in trust material or grants, close the session
+and start a new one.
 
 ### Read a second signed origin
 
@@ -770,7 +791,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/57793bc7a1881b235bf4cbe2b3cb18d86e7b685a/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/a93b333644853df5e6d8e6e3b1ca8ebdee845895/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

@@ -166,8 +166,9 @@ export async function withOrigin(options, run) {
   if (transfer && (cors || tunnel || resolver || shared || subscription || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible transfer grant');
   }
-  if (typeof pageCache !== 'boolean' || (pageCache && (resolver || tunnel || serverEvents || webSockets ||
+  if (typeof pageCache !== 'boolean' || (pageCache && (tunnel || serverEvents || webSockets ||
       (http3 && (http3AlternativePort !== undefined || 'doq' in options)) ||
+      (resolver && (credentials !== 'omit' || stylesheets)) ||
       (stylesheets && (credentials !== 'omit' || 'navigationOrigins' in options)) ||
       shared || subscription || cors || transfer))) {
     throw new TypeError('Invalid page cache grant');
@@ -206,7 +207,7 @@ export async function withOrigin(options, run) {
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
   if (sites) args.push(...sites.args);
-  else if (pageCache) args.push(stylesheets ? 'cached-styles' : 'page-cache');
+  else if (pageCache) args.push(resolver ? 'signed-cache' : (stylesheets ? 'cached-styles' : 'page-cache'));
   if (cors) {
     const signed = cors.mode === 'cors-refresh' ? 'signed-refresh' : 'signed-cors';
     args.push(resolver ? signed : cors.mode);
