@@ -95,8 +95,9 @@ async function openSession(documents, assertActive, html, executable, profile, l
 
   async function act(handle, command, text) {
     const target = snapshots.resolve(handle);
-    if (command === 'C' && target.role !== 'checkbox') throw new Error('Expected a checkbox');
-    if (target.role === 'checkbox' && command !== 'C' && command !== 'K' && command !== 'O') {
+    const checkbox = command === 'C' || command === '+' || command === '-';
+    if (checkbox && target.role !== 'checkbox') throw new Error('Expected a checkbox');
+    if (target.role === 'checkbox' && !checkbox && command !== 'K' && command !== 'O') {
       throw new Error('Expected a text field');
     }
     if (target.readonly && command !== 'O') throw new Error('Read-only target');
@@ -194,6 +195,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
     }),
     focus: handle => timed(() => act(handle, 'O')),
     click: handle => timed(() => act(handle, 'C')),
+    setChecked: (handle, checked) => timed(() => act(handle, checked ? '+' : '-')),
     press: (handle, code) => timed(() => {
       if (!keys.has(code)) throw new TypeError('Unsupported key');
       return act(handle, keys.get(code));

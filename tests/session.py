@@ -503,10 +503,28 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0) + READY
                          + UNSUPPORTED * 4 + snapshot(4) + READY * 2 + snapshot(5))
 
-    def test_truncated_focus_target(self):
-        for size in range(4):
-            result = run(COMMAND, input=opening(b'<input>') + b'O' + bytes(size), stdout=PIPE, timeout=5)
-            self.assertEqual((result.returncode, result.stdout), (65, READY))
+    def test_truncated_control_target(self):
+        for command in (b'O', b'+', b'-'):
+            for size in range(4):
+                result = run(COMMAND, input=opening(b'<input>') + command + bytes(size), stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, READY))
+
+    def test_set_checked_uses_live_state_and_skips_repeated_activation(self):
+        source = opening(b'<input type=checkbox checked><input type=checkbox disabled><input>')
+        check = b'+' + pack('>I', 4)
+        uncheck = b'-' + pack('>I', 4)
+        focus = b'O' + pack('>I', 6)
+
+        def snapshot(box, text):
+            return (pack('>BI', 0, 39) + pack('>IBII', 4, box, 0, 0)
+                    + pack('>IBII', 5, 5, 0, 0) + pack('>IBII', 6, text, 0, 0))
+
+        rejected = b'-' + pack('>I', 5) + b'+' + pack('>I', 6) + b'-' + pack('>I', 999)
+        actions = check + b'S' + rejected + check + b'S' + uncheck + b'S' + focus + uncheck + b'S' + check + b'SQ'
+        result = run(COMMAND, input=source + actions, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(3, 0)
+                         + UNSUPPORTED * 3 + READY + snapshot(3, 0) + READY + snapshot(17, 0)
+                         + READY * 2 + snapshot(1, 16) + READY + snapshot(19, 0))
 
     def test_checkbox_commands(self):
         source = b"<input type=checkbox><input type=checkbox disabled>"

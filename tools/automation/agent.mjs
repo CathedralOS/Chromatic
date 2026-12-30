@@ -117,9 +117,10 @@ function documentSession({page, close}) {
         arguments: [{value: operation}, {value: operation === 'press' && value === 'Space'}], returnByValue: true,
       });
       if (exceptionDetails) throw new Error('Could not inspect target');
-      const {error, x, y} = result.value;
+      const {error, x, y, checked} = result.value;
       if (error) throw new Error(error);
-      if (operation !== 'click') {
+      if (operation === 'setChecked' && checked === value) return;
+      if (operation !== 'click' && operation !== 'setChecked') {
         await page('DOM.focus', {backendNodeId});
         const focused = await page('Runtime.callFunctionOn', {
           objectId: object.objectId,
@@ -141,6 +142,13 @@ function documentSession({page, close}) {
         const pointer = {x, y, button: 'left', clickCount: 1};
         await page('Input.dispatchMouseEvent', {...pointer, type: 'mousePressed', buttons: 1});
         await page('Input.dispatchMouseEvent', {...pointer, type: 'mouseReleased', buttons: 0});
+        if (operation === 'setChecked') {
+          const after = await page('Runtime.callFunctionOn', {
+            objectId: object.objectId, returnByValue: true,
+            functionDeclaration: 'function () { return this.isConnected && this.ownerDocument === document ? this.checked : null; }',
+          });
+          if (after.result.value !== value) throw new Error('Checkbox did not reach the requested state');
+        }
       }
     } finally {
       await page('Runtime.releaseObject', {objectId: object.objectId});
@@ -179,6 +187,7 @@ function documentSession({page, close}) {
     snapshot,
     focus: handle => act(handle, 'focus'),
     click: handle => act(handle, 'click'),
+    setChecked: (handle, checked) => act(handle, 'setChecked', checked),
     press(handle, code) {
       if (!keys.has(code)) throw new TypeError('Unsupported key');
       return act(handle, 'press', code);
@@ -217,8 +226,9 @@ function inspectTarget(operation, space) {
     return {error: 'Disabled target'};
   }
   const checkbox = this instanceof HTMLInputElement && this.type === 'checkbox';
-  if (operation === 'click' && !checkbox) return {error: 'Expected a checkbox'};
-  if (operation !== 'click' && !(checkbox && (space || operation === 'focus'))) {
+  const pointer = operation === 'click' || operation === 'setChecked';
+  if (pointer && !checkbox) return {error: 'Expected a checkbox'};
+  if (!pointer && !(checkbox && (space || operation === 'focus'))) {
     if (!(this instanceof HTMLTextAreaElement ||
           (this instanceof HTMLInputElement && this.type === 'text'))) {
       return {error: 'Expected a text field'};
@@ -235,7 +245,7 @@ function inspectTarget(operation, space) {
   const y = rect.top + rect.height / 2;
   if (!this.checkVisibility({opacityProperty: true, visibilityProperty: true}) ||
       document.elementFromPoint(x, y) !== this) return {error: 'Target hidden or covered'};
-  return {x, y};
+  return {x, y, checked: checkbox && this.checked};
 }
 
 export function delta(before, after) {

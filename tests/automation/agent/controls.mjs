@@ -366,3 +366,38 @@ test('explicit focus transfers without editing or activating a control', async (
     });
   }
 });
+
+test('setChecked observes queued state and preserves focus on retries', async () => {
+  const html = '<!doctype html><input aria-label="Task"><input aria-label="Done" type="checkbox">' +
+    '<input aria-label="Locked" type="checkbox" disabled checked>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const before = await page.snapshot();
+      const task = find(before, 'textbox', 'Task');
+      const box = find(before, 'checkbox', 'Done');
+      const locked = find(before, 'checkbox', 'Locked');
+      const element = await page.query('input[type=checkbox]');
+      await assert.rejects(page.setChecked(box.handle, 'false'), /boolean/);
+      await assert.rejects(page.setChecked(task.handle, false), /Expected a checkbox/);
+      await assert.rejects(page.setChecked(locked.handle, true), /Disabled/);
+      await assert.rejects(page.setChecked(element.handle, true), /stale/);
+      await page.setChecked(box.handle, false);
+      assert.deepEqual(await page.snapshot(), before);
+      const [, , selected, , , after] = await Promise.all([
+        page.setChecked(box.handle, true), page.setChecked(box.handle, true),
+        page.query(':checked:focus'), page.focus(task.handle),
+        page.setChecked(box.handle, true), page.snapshot(),
+      ]);
+      assert.deepEqual(selected, element);
+      assert.deepEqual(find(after, 'checkbox', 'Done'), {...box, checked: 'true'});
+      assert.equal(find(after, 'textbox', 'Task').focused, true);
+      assert.equal(await page.getAttribute(element.handle, 'checked'), null);
+      await page.setChecked(box.handle, false);
+      assert.deepEqual(find(await page.snapshot(), 'checkbox', 'Done'), {...box, focused: true});
+      await page.replaceContent(html);
+      await assert.rejects(page.setChecked(box.handle, true), /stale/);
+      await page.close();
+    });
+  }
+});
