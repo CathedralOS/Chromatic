@@ -49,6 +49,7 @@ machine encode(
 }
 
 machine string_result(
+    tag: u8,
     units: @[u16]
 ) -> i32
     requires units.length <= 8192
@@ -58,50 +59,40 @@ machine string_result(
     let size: u64 = units.length * 2;
     let status: i32 = match {
         !encode(units, @mutable bytes[..size]) -> 70,
-        write(8, units.length) != 0 -> 74,
+        write(tag, units.length) != 0 -> 74,
         size == 0 -> 0,
         _ -> |trace|::write(@bytes[..size])
     };
     status
 }
 
-machine report(
-    source: @[u8],
-    whole: bool8
+// Script responses reserve bit 4 for a throw. The remaining bits
+// encode exactly the same primitive payload as an ordinary value.
+machine emit(
+    value: |primitive|::Value,
+    units: @[u16],
+    thrown: bool8
 ) -> i32
+    requires units.length <= 8192
     reaches |process|::StandardOutput
 {
-    mutable nodes: [|tree|::Node; 256];
-    mutable units: [u16; 8192];
-    mutable frames: [|expression|::Frame; 128];
-    let result: |expression|::Result = match whole {
-        true -> {
-            // At most 4096 expressions fit in an 8192-byte Script.
-            mutable spans: [|list|::Span; 4096];
-            |script|::evaluate(source, @mutable spans[..], @mutable nodes[..], @mutable frames[..], @mutable units[..])
-        },
-        false -> |expression|::evaluate_in::<|text|::defer>(|bindings|::Scope::InitialValues,
-            source, @mutable nodes[..], @mutable frames[..], @mutable units[..])
+    let flag: u8 = match thrown {
+        true -> 16,
+        false -> 0
     };
-    let status: i32 = match result {
-        |expression|::Result::Invalid { offset } -> write(5, offset),
-        |expression|::Result::Unsupported { offset } -> write(6, offset),
-        |expression|::Result::Limit -> write(7, 0),
-        |expression|::Result::Ready { value } ->
-            match value {
-                |primitive|::Value::Undefined -> write(0, 0),
-                |primitive|::Value::Null -> write(1, 0),
-                |primitive|::Value::Boolean { flag } -> match flag {
-                    false -> write(2, 0),
-                    true -> write(3, 0)
-                },
-                |primitive|::Value::Number { number } -> write(4, |ieee|::to_bits(number)),
-                |primitive|::Value::String { start, stop } -> match {
-                    start > stop || stop > units.length -> 70,
-                    _ -> string_result(@units[start..stop])
-                },
-                |primitive|::Value::Unsupported -> 70
-            }
+    let status: i32 = match value {
+        |primitive|::Value::Undefined -> write(flag, 0),
+        |primitive|::Value::Null -> write(flag | 1u8, 0),
+        |primitive|::Value::Boolean { flag as truth } -> match truth {
+            false -> write(flag | 2u8, 0),
+            true -> write(flag | 3u8, 0)
+        },
+        |primitive|::Value::Number { number } -> write(flag | 4u8, |ieee|::to_bits(number)),
+        |primitive|::Value::String { start, stop } -> match {
+            start > stop || stop > units.length -> 70,
+            _ -> string_result(flag | 8u8, @units[start..stop])
+        },
+        |primitive|::Value::Unsupported -> 70
     };
     status
 }
@@ -111,7 +102,18 @@ machine evaluate_expression(
 ) -> i32
     reaches |process|::StandardOutput
 {
-    report(source, false)
+    mutable nodes: [|tree|::Node; 256];
+    mutable units: [u16; 8192];
+    mutable frames: [|expression|::Frame; 128];
+    let result: |expression|::Result = |expression|::evaluate_in::<|text|::defer>(
+        |bindings|::Scope::InitialValues, source, @mutable nodes[..], @mutable frames[..], @mutable units[..]);
+    let status: i32 = match result {
+        |expression|::Result::Invalid { offset } -> write(5, offset),
+        |expression|::Result::Unsupported { offset } -> write(6, offset),
+        |expression|::Result::Limit -> write(7, 0),
+        |expression|::Result::Ready { value } -> emit(value, @units[..], false)
+    };
+    status
 }
 
 machine evaluate_script(
@@ -119,7 +121,21 @@ machine evaluate_script(
 ) -> i32
     reaches |process|::StandardOutput
 {
-    report(source, true)
+    mutable nodes: [|tree|::Node; 256];
+    mutable units: [u16; 8192];
+    mutable frames: [|expression|::Frame; 128];
+    // At most 4096 expressions fit in an 8192-byte Script.
+    mutable spans: [|list|::Span; 4096];
+    let result: |script|::Result = |script|::evaluate(source, @mutable spans[..],
+        @mutable nodes[..], @mutable frames[..], @mutable units[..]);
+    let status: i32 = match result {
+        |script|::Result::Invalid { offset } -> write(5, offset),
+        |script|::Result::Unsupported { offset } -> write(6, offset),
+        |script|::Result::Limit -> write(7, 0),
+        |script|::Result::Normal { value } -> emit(value, @units[..], false),
+        |script|::Result::Thrown { value } -> emit(value, @units[..], true)
+    };
+    status
 }
 
 machine entry_script()

@@ -577,11 +577,22 @@ completion. The initial result is Undefined. For example, `1; {2;} {};`
 returns two, while `1; void 0;` returns Undefined. An expression may
 reuse the previous value's storage because failure publishes no value.
 Each expression sees the same immutable [initial values](../source/subsystems/javascript/runtime/bindings.omg).
-Each new Script starts with fresh scratch state. No declarations, calls,
-exception handling, event dispatch or page access are available.
+Each new Script starts with fresh scratch state.
+
+A [throw statement](https://tc39.es/ecma262/#sec-throw-statement)
+evaluates its operand once. A primitive result ends the Script with a
+Throw completion, even when that result is Undefined. The caller keeps
+the same UTF-16 buffer live for a thrown string as for a normal one.
+For example, `throw 'stop'; missing` throws the string without reading
+the name. A later syntax error still prevents execution. Declarations
+and control flow that the statement recorder cannot represent stop
+the entire Script before evaluation. Calls, error objects, catch and
+finally clauses, event dispatch and page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
-separate build profile and uses the expression probe's wire format.
+separate build profile. It uses the expression wire format for normal
+values and sets bit 4 of a primitive tag for a thrown value. The decoder
+rejects this bit on diagnostics and on every expression-only response.
 Run [the raw Script checks](verification.md#raw-script-execution)
 for native and Psi results. These checks include synthetic control cases
 for evaluation order, resource limits and string storage reuse.

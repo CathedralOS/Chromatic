@@ -50,7 +50,23 @@ def controls():
     yield "1\nvar x; -2 ** 3", ["invalid", 12]
     yield "1; missing; 3", ["unsupported", 3]
     yield "1; var x = 2;", ["unsupported", 3]
-    yield "1; throw 2;", ["unsupported", 3]
+    for source, value in [
+        ("throw undefined", "undefined"), ("throw null", "null"),
+        ("throw false", "false"), ("throw /**/ true", "true"),
+        ("1; throw 2;", pack(">d", 2).hex()), ("throw -0", pack(">d", -0.0).hex()),
+        ("throw NaN", "NaN"), ("throw ''", "s:"),
+        ("'old'; {throw 'a' + '\\ud800';} 'new'", "s:0061d800"),
+        ("throw (0, 'x'); missing", "s:0078"), ("throw 1, false", "false"),
+        ("1\nthrow true ? 3 : missing\n4", pack(">d", 3).hex()),
+        ("throw 6\n/ 2", pack(">d", 3).hex()), ("throw 1; throw 2;", pack(">d", 1).hex()),
+    ]:
+        yield source, ["throw", value]
+    yield "throw\n2", ["invalid", 6]
+    yield "throw /*\n*/ 3", ["invalid", 12]
+    yield "throw 0; -2 ** 3", ["invalid", 12]
+    yield "throw missing; 3", ["unsupported", 6]
+    yield "throw 1; var x", ["unsupported", 9]
+    yield "throw " + "!" * 129 + "0", ["limit", 0]
     yield "1; /x/;", ["unsupported", 3]
     yield "1; -2 ** 3", ["invalid", 6]
     yield "missing; -2 ** 3", ["invalid", 12]
@@ -85,8 +101,8 @@ def main():
     checks = list(controls())
     # No strict prefix, harness, source rewriting or injected assert calls.
     inputs = [s.encode("utf-8") for s, _ in checks] + [s.encode("utf-8") for _, _, _, s in cases]
-    native = evaluate(NATIVE, inputs)
-    psi = evaluate(PSI, inputs)
+    native = evaluate(NATIVE, inputs, script=True)
+    psi = evaluate(PSI, inputs, script=True)
     if native != psi:
         raise ValueError(f"Script completion disagreement: {list(zip(native, psi, strict=True))}")
     for (source, expected), actual in zip(checks, native[:len(checks)], strict=True):
