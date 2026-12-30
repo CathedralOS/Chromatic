@@ -760,8 +760,9 @@ The [native scanner](javascript.md) reads tokens under caller-selected
 lexical goals. It preserves raw spellings, strictness flags and the
 distinction between invalid input and unsupported syntax. The optional
 Strings target supplies Unicode properties. The [directive state](javascript.md#directive-prologues)
-consumes parser-supplied expression spans. Continue with templates,
-regular expressions, UTF-16 string values and statement parsing. Connect
+consumes parser-supplied expression spans. The [template scanner](javascript.md#template-literals)
+tracks substitution boundaries and invalid escapes. Continue with regular
+expressions, UTF-16 string values and statement parsing. Connect
 directives once the parser can decide automatic semicolon insertion.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972

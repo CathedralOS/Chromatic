@@ -18,8 +18,8 @@ the span includes its leading hash. Parser lookahead can rescan the
 same offset with a different goal.
 
 Stop on `End`, `Invalid` or `Unsupported`. The latter two use `next` as
-a diagnostic offset. Never advance past an unsupported regular expression,
-template or unresolved Unicode boundary as though it were punctuation.
+a diagnostic offset. Never advance past an unsupported regular expression
+or unresolved Unicode boundary as though it were punctuation.
 The optional [token adapter](../targets/javascript/tokens.omg) exposes
 the same `scan` signature with Unicode 18 identifier properties. For `scan_with`,
 supply matching name and numeric lookahead providers.
@@ -85,6 +85,23 @@ continuation consumes both bytes. Raw U+2028 and U+2029 are legal.
 The scanner preserves the spelling and escape flags. Only an exact
 unescaped spelling can enable strict mode.
 For example, `'\08'` is illegal in strict mode while `'\0'` is legal.
+
+## Template literals
+
+The [template scanner](../source/subsystems/javascript/templates.omg)
+reads one part at a time. A backtick starts a whole template or a head.
+After the parser consumes a substitution expression, pass the offset
+before its closing brace with the `TemplateTail` or
+`RegExpOrTemplateTail` goal. The brace then starts a middle or a tail.
+Nested expressions and the choice of goal belong to the parser.
+Each returned span includes its delimiters. Keep the original source
+for later raw and cooked value construction.
+
+The parser decides whether a template is tagged. An invalid escape
+records `Cooking::Undefined` with the first offending backslash. Reject
+that part in an untagged template. In a tagged template the part has
+an undefined cooked value. Unterminated parts fail in either context.
+Escaped backticks and dollar signs never open a new part.
 
 ## Directive prologues
 
