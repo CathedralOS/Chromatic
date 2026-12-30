@@ -131,6 +131,36 @@ class DocumentQueries(unittest.TestCase):
         self.compare([{"html": "<!doctype html>" + prefix + body, "selectors": queries}
                       for prefix in prefixes])
 
+    def test_checked(self):
+        sizes = ('', '0', '1', '+02x', '-2', '02', '2px', ' 2', '1.2', '2147483647',
+                 '2147483648', '4294967295', '4294967296', '999999999999999999999')
+        fixtures = [
+            '<input type=" CHECKBOX" checked><input type=checkbox checked=false>'
+            '<input type=CHECKBOX disabled><input checked><div checked></div>',
+            '<input type=radio checked><input type=radio checked name="">'
+            '<input type=radio name=x checked><input type=radio name=X checked>'
+            '<input type=radio name=&#120; checked disabled>',
+            '<input type=radio name=q checked><form><input type=radio name=q checked>'
+            '<div><input type=radio name=q checked></div></form>'
+            '<form><input type=radio name=q checked></form>',
+            '<select disabled><optgroup disabled><option>A</optgroup><option>B</select>'
+            '<select><option selected>C<option disabled selected>D</select>',
+            '<select multiple><option selected>A<option selected>B</select>'
+            '<select multiple><option>C</select><option selected>D</option>'
+            '<datalist><option selected>E</option></datalist>',
+            ''.join(f'<select size="{s}"><option>A<option>B</select>' for s in sizes),
+            '<select><option disabled>A<option disabled>B</select>'
+            '<select><optgroup><option disabled>C<option>D</optgroup></select>',
+            '<template><input type=radio name=a checked><option selected></template>'
+            '<input type=radio name=a checked><select><option>Visible</select>',
+        ]
+        selectors = [':checked', 'input:CHECKED', 'option:checked', '[checked]:not(:checked)',
+                     '[selected]:not(:checked)', ':checked:disabled', ':enabled:checked',
+                     ':checked + :checked', ':checked ~ input', ':checked:nth-child(odd)',
+                     ':checked:last-of-type', 'body :not(:checked)']
+        for prefix in ('', '<!doctype html>'):
+            self.compare([{'html': prefix + html, 'selectors': selectors} for html in fixtures])
+
     def test_slotted(self):
         html = '<!doctype html><main><slot></slot><p class=x></p></main>'
         selectors = [prefix + 'slot::slotted(' + arg + end

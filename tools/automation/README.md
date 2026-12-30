@@ -208,8 +208,11 @@ An unsupported command result leaves the session available.
 `click(handle)` and `press(handle, 'Space')` activate an enabled checkbox.
 Only unstyled inputs in one line directly inside the body qualify. The full
 line must fit within 784 CSS pixels. All controls must have known positions.
-Activation updates focus and live checked state in Omega. There is no event
-listener dispatch, free pointer movement or scrolling.
+Activation updates focus and live checked state in Omega. Subsequent
+`query(':checked')` and `queryAll(':checked')` calls see the change.
+`[checked]` and `getAttribute(handle, 'checked')` still read the original
+attribute. There is no event listener dispatch, free pointer movement
+or scrolling.
 
 On the same line, `insertText(handle, text)` edits an enabled, writable
 text input. Each field keeps its caret across focus changes. The initial

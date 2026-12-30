@@ -186,15 +186,17 @@ foster parenting, inert templates and retired bodies. Active SVG and MathML rema
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
-both first-match and ordered queries native matches 192 and rejects one (`:checked`).
-Chromium matches all 193. Each backend rejects all 34 invalid cases on
+both first-match and ordered queries native and Chromium each match
+all 193. Each backend rejects all 34 invalid cases on
 both operations. Typed and untyped child positions agree on 378/378
 additional queries, including negative strides and foster parenting.
 Language selection matches 228/228 local Blink comparisons over 12
 documents with explicit, inherited and default languages. Negation
 agrees on 154/154 queries in quirks and standards modes. Attribute
 selectors ending at EOF agree on 36/36 queries with complete tokens.
-Terminal `::slotted()` agrees on 36/36 further queries.
+Terminal `::slotted()` agrees on 36/36 further queries. The
+[checkedness index](rendering.md#checkedness) agrees on 192/192 local
+comparisons, with a separate two-backend test for live checkbox input.
 The [sibling index](rendering.md#typed-sibling-cost) skips sorting for
 untyped positions. Independent scratch tables limit each query to the
 positions its compounds require. Next expand coverage of functional
