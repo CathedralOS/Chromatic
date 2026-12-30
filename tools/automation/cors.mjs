@@ -59,7 +59,7 @@ function redirectFrames(source, initial, redirects, requestedWith, numeric, http
 
 // The destination is a trusted setup input. Copy the complete grant ahead
 // of any asynchronous operation. Runtime reads only send a control word.
-export function authorizeCors(source, grant, numeric, http3Source) {
+export function authorizeCors(source, grant, numeric, http3Source, signed) {
   const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events', 'preflightCache', 'putLimit', 'range', 'redirects'];
   if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
       Reflect.ownKeys(grant).some(key => !fields.includes(key)) ||
@@ -89,6 +89,7 @@ export function authorizeCors(source, grant, numeric, http3Source) {
   const target = targetURL(source, url, peer, allowOptions, numeric, http3Source);
   if (typeof requestedWith !== 'string' || !/^[\x20-\x7e]{0,256}$/.test(requestedWith) ||
       requestedWith.trim() !== requestedWith) throw new TypeError('Invalid CORS grant');
+  if (signed && requestedWith && !allowOptions) throw new TypeError('Incompatible CORS grant');
   const fieldsToSend = [Buffer.from(url), Buffer.from(peer), Buffer.of(Number(allowOptions)), Buffer.from(requestedWith)];
   const frames = fieldsToSend.flatMap(field);
   let mode = 'cors';

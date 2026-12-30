@@ -14,6 +14,20 @@ from quic import DOC, FIRST, INLINE, LAST, LINKS, ROOT, render, stop
 class ValidatedQuic(SignedZone, unittest.TestCase):
     transport = "quic"
 
+    def dashboard_port(self, backend):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as local:
+            local.bind((self.peer, 0))
+            port = local.getsockname()[1]
+        config = (ROOT / "tests/signed_dashboard.conf").read_text()
+        config = config.replace("PORT", str(port)).replace("BACKEND", str(backend))
+        (self.directory / "dashboard.conf").write_text(config)
+        server = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", str(self.directory) + "/",
+                                   "-c", "dashboard.conf", "-e", "stderr"])
+        self.addCleanup(stop, server)
+        time.sleep(.3)
+        self.assertIsNone(server.poll())
+        return port
+
     def serve(self, peer="127.0.0.1"):
         self.peer = peer
         public = self.directory / "public"
@@ -81,7 +95,7 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
         worker = ROOT / "build/targets/origin_quic_dnssec/chromatic_origin_quic_dnssec"
         args = [worker, f"https://app.signed.example.net:{self.port}", self.peer, self.app_ca, "omit", self.peer,
                 str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor, self.peer]
-        for mode in ["transfer", "cors-put", "sites", "site-styles"]:
+        for mode in ["transfer", "cors-put", "cors-stream", "cors-follow", "signed-cors", "sites", "site-styles"]:
             refused = subprocess.run([*args, mode], input=bytes(4), timeout=4, capture_output=True)
             self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         self.launch("invalid")

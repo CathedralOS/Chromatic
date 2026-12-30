@@ -38,8 +38,9 @@ machine run(
         _ -> {
             worker.remaining = worker.remaining - 1;
             worker.step = 0;
-            match |frame|::streaming(grant.cors) {
-                true -> {
+            match {
+                |frame|::get_stream(grant.cors) -> blocks? read(worker, grant, |frame|::TOTAL_MS),
+                |frame|::streaming(grant.cors) -> {
                     let route: |stream|::Grant = |stream|::Grant {
                         partition: 1,
                         source: @grant.origin[..source_length],
@@ -103,44 +104,10 @@ machine run(
                                 }
                             }
                         },
-                        _ -> {
-                            let request: |stream|::Request = |stream|::Request {
-                                address: @grant.cross.address[..length],
-                                accept: "",
-                                language: "",
-                                requested_with: @grant.cross.requested_with[..header_length]
-                            };
-                            mutable output: |binary|::Channel;
-                            let limits: |stream|::Limits = limits();
-                            let response: |sharing|::Result = match {
-                                grant.cors == |frame|::Delivery::Follow -> blocks? |follow|::get_from_quic::<|binary|::Channel,
-                                |frame|::publish>(@mutable worker.app.app, @route, @grant.redirects, @grant.source[..width], @request, limits, @mutable output), grant.cors == |frame|::Delivery::CachedStream -> {
-                                    blocks? |quic_stream|::get_with_permit::<|binary|::Channel, |frame|::publish>(
-                                        @mutable worker.app.app,
-                                        @route,
-                                        @grant.source[..width],
-                                        @request,
-                                        limits,
-                                        @mutable worker.preflight,
-                                        @mutable output
-                                    )
-                                },
-                                _ -> {
-                                    blocks? |quic_stream|::get_from::<|binary|::Channel, |frame|::publish>(
-                                        @mutable worker.app.app,
-                                        @route,
-                                        @grant.source[..width],
-                                        @request,
-                                        limits,
-                                        @mutable output
-                                    )
-                                }
-                            };
-                            |binary|::finish_response(@output, response.outcome == |sharing|::OK)
-                        }
+                        _ -> 64
                     }
                 },
-                false -> {
+                _ -> {
                     mutable body: [u8; 65536];
                     let response: |sharing|::Result = blocks? |quic|::get_from(
                         @mutable worker.app.app,
@@ -162,6 +129,76 @@ machine run(
                     |frame|::emit(response.outcome == |sharing|::OK, response.status, @response.fields[..], response.field_length, @body[..], response.length)
                 }
             }
+        }
+    };
+    code
+}
+
+machine read(
+    worker: @mutable |origin|::Worker,
+    grant: @|origin|::Grant,
+    budget_ms: u32
+) -> i32
+    blocks?
+    terminates?
+{
+    let source_length: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+    let width: u64 = grant.width;
+    let origin_length: u64 = grant.cross.origin_length;
+    let length: u64 = grant.cross.length;
+    let header_length: u64 = grant.cross.header_length;
+    let code: i32 = match {
+        source_length >= 268 || ca_length >= 4096 || width > 16 || origin_length >= length || length > 4363 || header_length > 256 -> 64,
+        !|frame|::get_stream(grant.cors) -> 64,
+        budget_ms == 0 -> {
+            mutable output: |binary|::Channel;
+            |binary|::finish_response(@output, false)
+        },
+        _ -> {
+            let route: |stream|::Grant = |stream|::Grant {
+                partition: 1,
+                source: @grant.origin[..source_length],
+                destination: @grant.cross.address[..origin_length],
+                path: @grant.cross.address[origin_length..length],
+                peer: grant.cross.peer,
+                allow_options: grant.cross.options,
+                trust_file: @grant.ca[..ca_length]
+            };
+            let request: |stream|::Request = |stream|::Request {
+                address: @grant.cross.address[..length],
+                accept: "",
+                language: "",
+                requested_with: @grant.cross.requested_with[..header_length]
+            };
+            mutable output: |binary|::Channel;
+            mutable limits: |stream|::Limits = limits();
+            limits.total_ms = budget_ms;
+            let response: |sharing|::Result = match {
+                grant.cors == |frame|::Delivery::Follow -> blocks? |follow|::get_from_quic::<|binary|::Channel,
+                |frame|::publish>(@mutable worker.app.app, @route, @grant.redirects, @grant.source[..width], @request, limits, @mutable output), grant.cors == |frame|::Delivery::CachedStream -> {
+                    blocks? |quic_stream|::get_with_permit::<|binary|::Channel, |frame|::publish>(
+                        @mutable worker.app.app,
+                        @route,
+                        @grant.source[..width],
+                        @request,
+                        limits,
+                        @mutable worker.preflight,
+                        @mutable output
+                    )
+                },
+                _ -> {
+                    blocks? |quic_stream|::get_from::<|binary|::Channel, |frame|::publish>(
+                        @mutable worker.app.app,
+                        @route,
+                        @grant.source[..width],
+                        @request,
+                        limits,
+                        @mutable output
+                    )
+                }
+            };
+            |binary|::finish_response(@output, response.outcome == |sharing|::OK)
         }
     };
     code

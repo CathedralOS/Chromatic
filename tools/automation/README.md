@@ -864,6 +864,30 @@ await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser 
 });
 ```
 
+A dashboard with a separately signed API can add the same
+[DNSSEC grant](../../docs/origin.md#read-a-second-signed-origin)
+to the streamed read. This works on TCP and HTTP/3. Each read requires
+a live signed page and a fresh secure match for the API peer. A stale
+page must be visited again. Reserve the grant for streaming GET and
+optional OPTIONS only.
+
+```js
+const cors = {
+  url: graphURL, peer: graphPeer, allowOptions: true,
+  requestedWith: 'Chart', stream: true,
+};
+await withOrigin({backend: 'native', origin, peer, caFile, dnssec, cors}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  const series = await browser.withCorsStream(graphURL, async ({body}) => {
+    const chunks = [];
+    for await (const chunk of body) chunks.push(chunk);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  });
+  console.log(series);
+  await page.close();
+});
+```
+
 To [allow selected redirects](../../docs/origin.md#authorize-a-redirect-chain)
 for that same streamed read, list the exact HTTPS URLs and numeric
 peers in traversal order. Continue calling `withCorsStream` with the
