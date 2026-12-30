@@ -195,6 +195,9 @@ The [five differences](rendering.md#document-queries) concern MathML
 links. Revisit the MathML anchor when the next Core snapshot appears.
 Mixed form queries agree with both browsers on 64/64 cases, including
 radio group ownership and the first legend of a disabled fieldset.
+For `:required` and `:optional`, native agrees with Firefox on 48/48
+and with Chromium on 38/48. The [ten differences](rendering.md#document-queries)
+involve controls to which the required attribute does not apply.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
