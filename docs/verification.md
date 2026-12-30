@@ -207,12 +207,13 @@ Chromium and the [Firefox setup](#independent-firefox-comparison).
 The [generator](../tests/javascript/expressions.py) pairs all 25 supported
 binary operators in flat, left-grouped and right-grouped expressions.
 Another 636 cases cover six unary prefixes, including the restriction
-on the left operand of exponentiation. The generator combines 24
+on the left operand of exponentiation. Another 678 cases check conditional
+arms, nested tests, missing operands and assignments. The generator combines 24
 assignment targets with 16 operators in strict and
 non-strict code. The inventory pins the ordered inputs and expectations.
 
-All three parsers accepted 2,827 cases and rejected 452 with a syntax
-error, with zero disagreements, unsupported cases or skips out of 3,279
+All three parsers accepted 3,401 cases and rejected 556 with a syntax
+error, with zero disagreements, unsupported cases or skips out of 3,957
 per parser. Native Omega and Chromium parse Scripts. Firefox compiles
 function bodies without calling them. The corpus avoids productions that
 depend on this distinction. These syntax checks do not measure precedence
@@ -257,7 +258,7 @@ source spelling intact. It never launches a browser or evaluates a script.
 
 | Pinned input | Total | Agreed | Disagreed | Unsupported | Skipped | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Parse and early error negatives | 8,965 | 1,636 | 0 | 7,124 | 0 | 205 |
+| Parse and early error negatives | 8,965 | 1,648 | 0 | 7,112 | 0 | 205 |
 | Script acceptance controls | 230 | 213 | 0 | 17 | 0 | 0 |
 
 The 205 unrun negatives require Module grammar. Unsupported means the

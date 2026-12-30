@@ -45,6 +45,8 @@ data Frame [copy] {
     // The prefix restriction lasts only for the current operand.
     family: Family;
     prefixed: bool8;
+    // The middle arm must end at a colon at this exact depth.
+    questions: u64;
 }
 
 public data Stack {
@@ -56,9 +58,10 @@ public data Result [copy] {
     case Ready;
     case Invalid;
     case Limit;
+    case Unmatched;
 }
 
-public machine active(
+machine present(
     stack: @Stack,
     calls: u64,
     frames: u64
@@ -69,19 +72,37 @@ public machine active(
     n > 0 && n <= stack.chains.length && stack.chains[n - 1].calls == calls && stack.chains[n - 1].frames == frames
 }
 
+// The two arms are AssignmentExpressions. Each starts with no
+// operator, even when the test contains a binary or unary operator.
+public machine active(
+    stack: @Stack,
+    calls: u64,
+    frames: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = stack.used;
+    n > 0 && n <= stack.chains.length && present(stack, calls, frames) && !(stack.chains[n - 1].family in Family::None)
+}
+
+// Report an incomplete conditional before discarding its frame.
 public machine finish(
     stack: @mutable Stack,
     calls: u64,
     frames: u64
-)
+) -> bool8
     reaches none
 {
-    match stack.used > 0 && active(stack, calls, frames) {
+    let n: u64 = stack.used;
+    let complete: bool8 = match n > 0 && n <= stack.chains.length && present(stack, calls, frames) {
         true -> {
-            stack.used = stack.used - 1;
+            let ready: bool8 = stack.chains[n - 1].questions == 0;
+            stack.used = n - 1;
+            ready
         },
-        false -> {}
+        false -> true
     };
+    complete
 }
 
 public machine extend(
@@ -94,9 +115,14 @@ public machine extend(
 {
     let n: u64 = stack.used;
     let result: Result = match {
-        n > 0 && n <= stack.chains.length && active(stack, calls, frames) -> {
+        n > 0 && n <= stack.chains.length && present(stack, calls, frames) -> {
             let current: Family = stack.chains[n - 1].family;
             match {
+                current in Family::None -> {
+                    stack.chains[n - 1].family = next;
+                    stack.chains[n - 1].prefixed = next in Family::Prefix;
+                    Result::Ready
+                },
                 (current in Family::Logical) && (next in Family::Coalesce) -> Result::Invalid,
                 (current in Family::Coalesce) && (next in Family::Logical) -> Result::Invalid,
                 (next in Family::Power) && stack.chains[n - 1].prefixed -> Result::Invalid,
@@ -117,7 +143,46 @@ public machine extend(
         },
         n >= stack.chains.length -> Result::Limit,
         _ -> {
-            stack.chains[n] = Frame { calls: calls, frames: frames, family: next, prefixed: next in Family::Prefix };
+            stack.chains[n] = Frame { calls: calls, frames: frames, family: next, prefixed: next in Family::Prefix, questions: 0 };
+            stack.used = n + 1;
+            Result::Ready
+        }
+    };
+    result
+}
+
+// Nested tests in a middle arm need only a count. A colon consumes
+// the innermost question. A colon with no open test could be a label.
+public machine branch(
+    stack: @mutable Stack,
+    calls: u64,
+    frames: u64,
+    question: bool8
+) -> Result
+    reaches none
+{
+    let n: u64 = stack.used;
+    let result: Result = match {
+        n > 0 && n <= stack.chains.length && present(stack, calls, frames) -> {
+            let count: u64 = stack.chains[n - 1].questions;
+            match {
+                !question && count == 0 -> Result::Unmatched,
+                question && count == 0xffffffffffffffff -> Result::Limit,
+                _ -> {
+                    stack.chains[n - 1].questions = match question {
+                        true -> count + 1,
+                        false -> count - 1
+                    };
+                    stack.chains[n - 1].family = Family::None;
+                    stack.chains[n - 1].prefixed = false;
+                    Result::Ready
+                }
+            }
+        },
+        !question -> Result::Unmatched,
+        n >= stack.chains.length -> Result::Limit,
+        _ -> {
+            stack.chains[n] = Frame { calls: calls, frames: frames, family: Family::None, prefixed: false, questions: 1 };
             stack.used = n + 1;
             Result::Ready
         }
