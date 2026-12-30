@@ -217,7 +217,8 @@ class SignedZone(SignedDashboard):
             resolver.listen()
             resolver.settimeout(7)
             command = self.arguments("abort-cache", port=resolver.getsockname()[1])
-            with subprocess.Popen(command, cwd=origin.ROOT, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            with subprocess.Popen(command, cwd=origin.ROOT, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                 try:
                     with resolver.accept()[0] as client, socket.create_connection(("127.0.0.1", self.dns_port), 5) as peer:
                         client.settimeout(5)
@@ -225,11 +226,20 @@ class SignedZone(SignedDashboard):
                             ready, _, _ = select.select([client, peer], [], [], 5)
                             self.assertTrue(ready, "DNS relay stalled")
                             source = ready[0]
-                            data = source.recv(16384)
+                            try:
+                                data = source.recv(16384)
+                            except ConnectionResetError:
+                                if source is not client:
+                                    raise
+                                # A client closing with unread TLS records may
+                                # reset its socket. Require page delivery below.
+                                break
                             if not data:
                                 break
                             destination = peer if source is client else client
                             destination.sendall(data)
+                    self.assertTrue(select.select([child.stdout], [], [], 6)[0], "first page stalled")
+                    self.assertEqual(child.stdout.read(1), b"1", "first page was not delivered")
                     with resolver.accept()[0] as connection:
                         connection.settimeout(5)
                         with context.wrap_socket(connection, server_side=True) as encrypted:
