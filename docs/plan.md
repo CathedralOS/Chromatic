@@ -725,7 +725,7 @@ evaluated trees, reproduction steps and remaining differences.
 
 ## Integration
 
-Use the inventory to assign independently testable units. Agree on shared contracts before splitting work. Update status, dependencies, upstream paths, build instructions and tests alongside each implementation. Record license and attribution before importing third-party material. Review small PRs with independent checks and verify the merged revision. Recheck upstream pins periodically and report behavioral drift separately from local regressions.
+Use the inventory to assign independently testable units. Agree on shared contracts before splitting work. Update status, dependencies, upstream paths, build instructions and tests alongside each implementation. Record license and attribution before importing third-party material. Review small PRs with independent checks and verify the merged revision. [Recheck upstream pins](verification.md#upstream-file-changes) periodically and report behavioral drift separately from local regressions.
 
 Minimize Omega failures with native and Psi evidence. Fix general compiler defects with regression tests in Omega. File specification gaps for an owner decision and take an unblocked unit. Track the ratified language and supported bootstrap route as they evolve.
 

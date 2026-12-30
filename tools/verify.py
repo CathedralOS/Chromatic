@@ -20,6 +20,7 @@ def checks():
     # pass command text to a shell. Run build-dependent tests in order.
     yield "build", "omega build build.omg </dev/null"
     yield "native", "python3 tests/verification/packages.py -v"
+    yield "native", "python3 -m tests.verification.upstream -v"
     yield "native", "node --test tests/automation/native.test.mjs"
     yield "native", "python3 tests/measure.py --backend native --repeats 1"
     for test in ("session", "paint", "tree_runner", "document_modes"):

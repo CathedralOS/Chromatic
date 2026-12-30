@@ -84,6 +84,47 @@ the [57-command run at 966be24](verification/966be24/README.md) and the
 covers only the listed revision and links to raw screenshot measurements
 where available.
 
+## Upstream file changes
+
+The [comparison command](../tests/verification/drift.py) hashes tracked
+files at a specified Git commit without running them, changing pins or
+writing the corpus cache. The normal verification profiles run only
+[offline tests](../tests/verification/upstream.py) of the comparison logic.
+A live comparison uses HTTPS access to raw.githubusercontent.com.
+
+Reproduce the [inventory](inventory.json) sample with these commands.
+
+```sh
+python3 -m tests.verification.drift chromium --against adff52f4fe668b0613128218bf9a74aae97aecb5
+python3 -m tests.verification.drift wpt --against 33cad22735ee5a834e3c4ea81683b9a2c6dd3b83
+python3 -m tests.verification.drift html5lib --against c5495c539ca8a79c3c5107f5f14010bcff9a35d5
+python3 -m tests.verification.drift whatwg_entities --against 283a3531a61106d07d9a7d9fb3e6f3b9bfd33d70
+```
+
+Each command emits JSON with both revisions, per-file SHA-256 results
+and counts. Exit 0 means all bytes matched. Exit 1 reports changed
+content. Exit 2 indicates an incomplete comparison or invalid input.
+A 404 can indicate a missing revision or file. Each path is counted
+once, and each response is limited to 16 MiB.
+
+The sample found no changes in 64 WPT files, 16 html5lib files or the
+WHATWG entity table. The latter two projects were still at their pins.
+All three tracked Blink parser files changed, so the first command
+returns 1. This measures only the selected files. It cannot detect
+new upstream tests or establish a behavior change.
+
+When qualifying a new reference binary, recheck the following changes.
+
+* [Input preprocessing](https://github.com/chromium/chromium/blob/adff52f4fe668b0613128218bf9a74aae97aecb5/third_party/blink/renderer/core/html/parser/input_stream_preprocessor.h)
+  exposes the pending newline flag. Exercise CRLF split across reads.
+* [Tokenization](https://github.com/chromium/chromium/blob/adff52f4fe668b0613128218bf9a74aae97aecb5/third_party/blink/renderer/core/html/parser/html_tokenizer.cc)
+  adds feature-gated vector scanning. Compare short and long script
+  data, raw text and attribute values containing CR, LF and NUL.
+* [Tree construction](https://github.com/chromium/chromium/blob/adff52f4fe668b0613128218bf9a74aae97aecb5/third_party/blink/renderer/core/html/parser/html_tree_builder.cc)
+  adds a switch for whitespace-only frameset eligibility. Revisit
+  [the replacement character cases](plan.md#nul-handling) with the
+  candidate's feature configuration recorded.
+
 ## Independent Firefox comparison
 
 The optional `gecko-reference` profile compares native document queries
