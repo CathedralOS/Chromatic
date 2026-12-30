@@ -1,5 +1,5 @@
-// One pin and one path per subscription. A separate worker keeps the
-// navigation loop available while the stream is waiting or reconnecting.
+use {network_navigation}/browser.omg;
+use {network_hosted_eventsource}/browser.omg as profile;
 use {chromatic_engine}/application/frame.omg;
 use {network_hosted_eventsource}/session.omg as events;
 use {network_eventsource}/schedule.omg;
@@ -22,6 +22,8 @@ const LIMITS: |events|::Limits = |events|::Limits {
     max_decoded: 16777216
 };
 
+// An anonymous subscription gets a separate worker so navigation can
+// continue during delivery and reconnects.
 machine run(
     route: |pinning|::Destination,
     origin: @[u8],
@@ -55,16 +57,31 @@ machine listen(
     terminates?
 {
     let result: |events|::Result = blocks? |events|::publish::<u64, deliver>(route, subscription, count, 1, origin, ca, LIMITS);
+    let outcome: i32 = blocks? finish_attempt(result);
+    transition {
+        outcome == RETRY_DUE -> blocks? listen(route, origin, ca, subscription, count),
+        _ -> outcome
+    }
+}
+
+const RETRY_DUE: i32 = -1;
+
+machine finish_attempt(
+    result: |events|::Result
+) -> i32
+    blocks?
+    terminates?
+{
     let delay: u64 = result.due -| |events|::now();
     let retry: bool8 = result.phase == |schedule|::WAITING && delay <= 30000;
-    match retry && delay > 0 && delay <= 30000 {
+    match retry && delay > 0 {
         true -> blocks? |timer|::TimeHost::sleep(delay as u32),
         false -> {}
     };
     let done: bool8 = result.phase == |schedule|::CLOSED && result.status == 204 && |channel|::emit(0, "");
     transition {
         done -> 0,
-        retry -> blocks? listen(route, origin, ca, subscription, count),
+        retry -> RETRY_DUE,
         _ -> 74
     }
 }
@@ -82,4 +99,48 @@ machine deliver(
         && |channel|::emit(2, @message.kind[..kind_length]) && |channel|::emit(3, @message.payload[..length]);
     $count = $count +| 1;
     sent
+}
+
+// The profile worker owns its grant. Reuse only its original path,
+// credentials and numeric endpoint across clean reconnects. A redirect
+// cannot extend the grant.
+machine shared(
+    app: @mutable |browser|::Browser,
+    route: |pinning|::Destination,
+    credentials: u8,
+    origin: @[u8],
+    ca: @[u8],
+    address: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable subscription: |profile|::Subscription;
+    mutable count: u64;
+    let ready: bool8 = |profile|::open(app, @mutable subscription, route, 0, credentials, 1, origin, address, ca, RETRY, |events|::now() +| 300000);
+    transition ready && address.length > origin.length {
+        true -> blocks? resume(app, route, credentials, origin, ca, @address[origin.length..], @mutable subscription, @mutable count),
+        false -> 77
+    }
+}
+
+machine resume(
+    app: @mutable |browser|::Browser,
+    route: |pinning|::Destination,
+    credentials: u8,
+    origin: @[u8],
+    ca: @[u8],
+    path: @[u8],
+    subscription: @mutable |profile|::Subscription,
+    count: @mutable u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let result: |events|::Result = blocks? |profile|::publish::<u64, deliver>(app, subscription, route, credentials, 1, origin, path, ca, LIMITS, count);
+    let outcome: i32 = blocks? finish_attempt(result);
+    transition {
+        outcome == RETRY_DUE -> blocks? resume(app, route, credentials, origin, ca, path, subscription, count),
+        _ -> outcome
+    }
 }

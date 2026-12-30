@@ -27,6 +27,13 @@ boundary trait Input {
         reaches |trust|::ForeignCodeExecution + |io|::StandardInput;
 }
 
+// A live profile can grant exactly one kind of stream at startup.
+data ProfileStream [copy] {
+    case None;
+    case Socket;
+    case Events;
+}
+
 data Grant {
     origin: [u8; 268];
     origin_length: u64;
@@ -37,7 +44,7 @@ data Grant {
     socket: bool8;
     proxy: [u8; 64];
     proxy_length: u64;
-    profile_socket: bool8;
+    stream: ProfileStream;
     cors: bool8;
     transfer: bool8;
     events: bool8;
@@ -78,10 +85,16 @@ machine authorize(
         _ -> 255
     };
     let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(option_index, @mutable sheets[..]);
-    grant.profile_socket = match option {
-        |args|::ArgumentRead::Ok { length } -> (length == 7 && @sheets[..7] == "profile") || (length == 14 && @sheets[..14] == "profile-styles"),
-        _ -> false
+    grant.stream = match option {
+        |args|::ArgumentRead::Ok { length } ->
+            match {
+                option_index == 5 && length == 14 && @sheets[..14] == "profile-events" -> ProfileStream::Events,
+                (length == 7 && @sheets[..7] == "profile") || (length == 14 && @sheets[..14] == "profile-styles") -> ProfileStream::Socket,
+                _ -> ProfileStream::None
+            },
+        _ -> ProfileStream::None
     };
+    let shared: bool8 = grant.stream != ProfileStream::None;
     grant.cors = match option {
         |args|::ArgumentRead::Ok { length } -> option_index == 5 && length == 4 && @sheets[..4] == "cors",
         _ -> false
@@ -95,22 +108,23 @@ machine authorize(
         _ -> false
     };
     grant.styles = match option {
-        |args|::ArgumentRead::Ok { length } -> tunnel_styles || (length == 6 && @sheets[..6] == "styles") || (length == 14 && grant.profile_socket),
+        |args|::ArgumentRead::Ok { length } ->
+            tunnel_styles || (length == 6 && @sheets[..6] == "styles") || (length == 14 && grant.stream == ProfileStream::Socket),
         _ -> false
     };
-    let grouped: bool8 = !grant.styles && !grant.socket && !grant.events && !grant.profile_socket && !grant.cors && !grant.transfer;
+    let grouped: bool8 = !grant.styles && !grant.socket && !grant.events && !shared && !grant.cors && !grant.transfer;
     let tunnel: bool8 = match option {
         |args|::ArgumentRead::Ok { length } -> tunnel_styles || (option_index == 5 && length == 5 && @sheets[..5] == "proxy"),
         _ -> false
     };
     grant.ordered = grouped && option_index == 5;
     grant.pooled = grouped && !tunnel;
-    let complete: bool8 = match grant.styles || grant.profile_socket || grant.cors || grant.transfer || tunnel {
+    let complete: bool8 = match grant.styles || shared || grant.cors || grant.transfer || tunnel {
         true -> |args|::ProcessArgumentReader::read_argument(option_index +| 1, @mutable sheets[..]) in |args|::ArgumentRead::End,
         false -> option in |args|::ArgumentRead::End
     };
     let status: i32 = match {
-        !complete || ((grant.socket || grant.events) && (grant.styles || grant.profile_socket || grant.cors || grant.transfer || tunnel)) || (!grant.socket && !grant.events && grant.credentials == 255) ->
+        !complete || ((grant.socket || grant.events) && (grant.styles || shared || grant.cors || grant.transfer || tunnel)) || (!grant.socket && !grant.events && grant.credentials == 255) ->
             64,
         origin_length == 0 || origin_length >= 268 || address_length == 0 || address_length >= 64 || ca_length == 0 || ca_length >= 4096 || grant.ca[0] != 47 ->
             64,
@@ -226,13 +240,14 @@ machine session<Settings, Profile, const Sender: Transport<Settings, Profile>>(
             }
         },
         step == |exchange|::BATCH || step == |exchange|::POOL -> 64,
-        step == |exchange|::UPGRADE && grant.profile_socket -> blocks? Sender::profile_command(settings, app, grant),
+        step == |exchange|::SUBSCRIBE && grant.stream == ProfileStream::Events && request.loaded -> blocks? Sender::profile_command(settings, app, grant),
+        step == |exchange|::UPGRADE && grant.stream == ProfileStream::Socket -> blocks? Sender::profile_command(settings, app, grant),
         step == |exchange|::CORS && grant.cors && request.loaded -> blocks? Sender::profile_command(settings, app, grant),
         step == |exchange|::TRANSFER && grant.transfer && request.loaded && !request.transferred -> {
             request.transferred = true;
             blocks? Sender::profile_command(settings, app, grant)
         },
-        step == |exchange|::CORS || step == |exchange|::TRANSFER -> 64,
+        step == |exchange|::CORS || step == |exchange|::TRANSFER || step == |exchange|::SUBSCRIBE -> 64,
         step == |exchange|::FETCH && origin_length < 268 -> {
             let status: u8 = blocks? Sender::submit(settings, app, grant, Operation::Page, request);
             blocks? |exchange|::page(request, @grant.origin[..origin_length], status)

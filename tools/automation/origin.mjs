@@ -8,7 +8,7 @@ import {isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {withNative} from './native.mjs';
 import {networkJournal} from './events.mjs';
-import {eventSources} from './event-source.mjs';
+import {eventSources, profileEvents} from './event-source.mjs';
 import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 import {authorizeTransfer, transferSession} from './transfer.mjs';
@@ -98,10 +98,11 @@ function resolverArguments(config) {
 
 export async function withOrigin(options, run) {
   const {backend, origin, peer, connectProxy, caFile, credentials = 'omit', stylesheets = false,
-    webSockets = false, serverEvents = false, profileSocket, http3Source, signal} = options;
+    webSockets = false, serverEvents = false, profileSocket, profileEventSource, http3Source, signal} = options;
   const tunnel = connectProxy !== undefined;
+  const subscription = profileEventSource !== undefined;
   if (tunnel && (peer !== undefined || 'dnssec' in options || http3Source !== undefined || profileSocket !== undefined ||
-      serverEvents || webSockets || !numericProxy(connectProxy))) throw new TypeError('Invalid proxy grant');
+      subscription || serverEvents || webSockets || !numericProxy(connectProxy))) throw new TypeError('Invalid proxy grant');
   const resolver = 'dnssec' in options ? resolverArguments(options.dnssec) : undefined;
   if (typeof serverEvents !== 'boolean' || typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
       (!tunnel && !numeric(peer)) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
@@ -112,6 +113,11 @@ export async function withOrigin(options, run) {
       isIP(peer) !== isIP(http3Source) || webSockets)) throw new TypeError('Invalid HTTP/3 grant');
   if (resolver && webSockets) throw new TypeError('Incompatible DNSSEC grant');
   if (serverEvents && (http3 || resolver)) throw new TypeError('Incompatible event stream grant');
+  if (subscription && (http3 || resolver || serverEvents || webSockets || stylesheets || profileSocket !== undefined ||
+      !text(profileEventSource, 4363) || !profileEventSource.startsWith(origin + '/') ||
+      /[\0-\x20#]/.test(profileEventSource) || URL.parse(profileEventSource)?.href !== profileEventSource)) {
+    throw new TypeError('Invalid profile event grant');
+  }
   const shared = profileSocket !== undefined;
   if (shared && (http3 || resolver || !text(profileSocket, 4361) ||
       !profileSocket.startsWith('wss://' + origin.slice(8) + '/') ||
@@ -119,11 +125,11 @@ export async function withOrigin(options, run) {
     throw new TypeError('Invalid profile socket grant');
   }
   const cors = 'cors' in options ? authorizeCors(origin, options.cors, numeric) : undefined;
-  if (cors && (tunnel || (http3 && isIP(cors.peer) !== isIP(http3Source)) || resolver || shared || stylesheets || serverEvents || webSockets)) {
+  if (cors && (tunnel || (http3 && isIP(cors.peer) !== isIP(http3Source)) || resolver || shared || subscription || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible CORS grant');
   }
   const transfer = 'transfer' in options ? authorizeTransfer(origin, options.transfer) : undefined;
-  if (transfer && (cors || tunnel || resolver || shared || stylesheets || serverEvents || webSockets)) {
+  if (transfer && (cors || tunnel || resolver || shared || subscription || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible transfer grant');
   }
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
@@ -143,6 +149,7 @@ export async function withOrigin(options, run) {
   }
   if (cors) args.push('cors');
   if (transfer) args.push('transfer');
+  if (subscription) args.push('profile-events');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
   else if (stylesheets && !tunnel) args.push('styles');
   const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
@@ -168,9 +175,9 @@ export async function withOrigin(options, run) {
   child.stdin.on('error', stop);
   child.stdout.on('error', stop);
 
-  async function guarded(exchange) {
+  async function guarded(exchange, timeout = stylesheets ? 40000 : 35000) {
     if (!active || failed) throw new Error('Origin session ended');
-    const timer = setTimeout(stop, stylesheets ? 40000 : 35000);
+    const timer = setTimeout(stop, timeout);
     try {
       const result = await exchange();
       if (!active || failed) throw new Error();
@@ -324,6 +331,26 @@ export async function withOrigin(options, run) {
     });
   }
 
+  async function withProfileEvents(callback) {
+    if (!active || failed) throw new Error('Origin session ended');
+    if (!visited) throw new Error('Visit a page before opening a profile event stream');
+    if (typeof callback !== 'function') throw new TypeError('Expected an event callback');
+    if (exclusive) throw new Error('Profile operation is active');
+    exclusive = true;
+    try {
+      await queue;
+      return await guarded(() => {
+        child.stdin.write(Buffer.of(0, 0, 255, 250));
+        return Promise.race([
+          profileEvents(read, origin, callback, stop),
+          exited.then(() => { throw new Error('Origin session ended'); }),
+        ]);
+      }, 305000);
+    } finally {
+      exclusive = false;
+    }
+  }
+
   async function withProfileSocket(callback) {
     if (!active || failed) throw new Error('Origin session ended');
     if (!visited) throw new Error('Visit a page before opening a profile socket');
@@ -343,8 +370,8 @@ export async function withOrigin(options, run) {
     await guarded(async () => {
       if (cors) child.stdin.write(cors.setup);
       if (transfer) child.stdin.write(transfer.setup);
-      if (shared) {
-        const bytes = Buffer.from(profileSocket);
+      if (shared || subscription) {
+        const bytes = Buffer.from(subscription ? profileEventSource : profileSocket);
         const size = Buffer.alloc(4);
         size.writeUInt32BE(bytes.length);
         child.stdin.write(Buffer.concat([size, bytes]));
@@ -353,10 +380,11 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      withPagePool: !tunnel && !transfer && !cors && !shared && !stylesheets && withPagePool,
-      loadPages: !transfer && !cors && !shared && !resolver && !stylesheets && loadPages,
+      withPagePool: !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
+      loadPages: !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
       fetchCors: cors && fetchCors,
       withTransfer: transfer && withTransfer,
+      withProfileEvents: subscription && withProfileEvents,
       withProfileSocket: shared && withProfileSocket,
       withSocket: sockets && sockets.withSocket, eventSource: streams && streams.open,
     });
