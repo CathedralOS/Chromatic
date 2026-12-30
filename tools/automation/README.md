@@ -504,8 +504,9 @@ try {
 
 ### Open ordered pages
 
-With numeric HTTP/3 and linked styles disabled, submit up to eight
-absolute URLs on [one connection](../../docs/origin.md#ordered-http3-pages).
+With a numeric peer, explicit CONNECT proxy or numeric HTTP/3, submit up
+to eight absolute URLs in [one batch](../../docs/origin.md#ordered-pages).
+Leave linked styles, DNSSEC and the shared profile socket disabled.
 The entire list is checked before contact. Each GET uses the latest
 cookie and HSTS state. A redirect stops the batch. Use `openURL` for
 ordinary redirect following.
@@ -534,8 +535,9 @@ await withOrigin({backend: 'native', origin, peer, caFile, http3Source}, async b
 
 A malformed command, aborted session or renderer failure rejects the call.
 The ordinary profile queue serializes batches with `openURL` and page
-navigation. The [peer tests](../../tests/origin_quic.mjs) show mixed
-results and queue ordering.
+navigation. The [HTTPS tests](../../tests/origin.py) check connection reuse,
+proxy grants and cookies. The [HTTP/3 tests](../../tests/origin_quic.mjs)
+show mixed results and queue ordering.
 
 ### Subscribe to server-sent events
 

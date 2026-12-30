@@ -69,8 +69,9 @@ TLS still authenticates the granted HTTPS name with the supplied CA.
 
 The [worker](../targets/origin/worker.omg) checks the proxy grant at
 startup and uses [one private proxy profile](../targets/origin/tunnel.omg).
-The launcher never reads proxy settings from the environment. Each page
-or approved redirect opens a new tunnel under the same grant. Cookie
+The launcher never reads proxy settings from the environment. Each `openURL`
+or approved redirect opens a new tunnel. [Ordered pages](#ordered-pages)
+share a connection pool for one command. Cookie
 and HSTS updates apply to the next hop. Credentials default to omit.
 A refusal ends that request without a direct retry. A new proxy needs
 a new `withOrigin` scope. The proxy profile supports HTML navigation
@@ -80,8 +81,9 @@ event subscriptions. No proxy authentication is attempted.
 The [loopback test](../tests/origin.py) accepts exactly one synthetic
 authority and connects only to its local TLS peer. It checks a redirect,
 link navigation, HttpOnly cookie scope, a refused cross-origin redirect
-and a 407. All five CONNECT requests omit Cookie, Authorization and
-Proxy-Authorization. Only four TLS handshakes reach the origin.
+and a 407. Two further groups exercise ten GETs through two tunnels.
+All seven CONNECT requests omit Cookie, Authorization and Proxy-Authorization.
+Only six TLS handshakes reach the origin.
 
 ## DNSSEC
 
@@ -212,20 +214,24 @@ gzip styles. It sends truncated and over-limit gzip responses with new
 cookie and HSTS headers. The next successful request must still be
 upgraded and carry the previous cookie.
 
-### Ordered HTTP/3 pages
+## Ordered pages
 
 Use [`browser.navigatePages(urls)`](../tools/automation/README.md#open-ordered-pages)
 to load one to eight HTML documents in order. This method is available
-for a numeric HTTP/3 grant with linked styles disabled. The [worker](../targets/origin_quic/batch.omg)
-checks every origin before opening UDP. A refused URL in the list
-prevents contact for the entire command. Credentials and HSTS are
+for direct numeric HTTPS, an explicit CONNECT proxy or numeric HTTP/3.
+It is unavailable with DNSSEC, linked styles or a profile socket.
+The [HTTPS](../targets/origin/worker.omg) and [HTTP/3](../targets/origin_quic/batch.omg)
+workers read the entire command and check every URL before opening a
+connection. A refused URL in the list prevents contact for the entire command. Credentials and HSTS are
 checked again for each request after the preceding response.
 
-One five-second deadline covers the connection and all GETs. The client
-uses streams 0, 4, ..., 28 on that connection. A subsequent command
-uses a fresh connection. A redirect stops execution without following
-the target. Expiry, provider failure and server GOAWAY also stop the
-sequence. A completed response can still be unsuitable for rendering,
+The HTTPS worker uses one private connection pool per batch. On a
+persistent peer, eight pages use one HTTP/1.1 connection or HTTP/2
+streams 1 through 15 (odd IDs). A peer can force reconnection.
+HTTP/3 uses streams 0, 4, ..., 28 under one five-second deadline.
+A subsequent command uses a fresh pool or QUIC connection. A redirect
+stops execution without following the target. Expiry, provider failure
+and HTTP/3 GOAWAY also stop the sequence. A completed response can still be unsuitable for rendering,
 for example because of its media type or text encoding.
 
 Results retain input order. A successful entry includes a normal Page

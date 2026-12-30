@@ -11,6 +11,7 @@ use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {network_hosted_http}/connect.omg;
 use {omega}/language/core/collections/slice.omg;
 use {chromatic_navigation}/exchange.omg;
+use {chromatic_navigation}/batch.omg as frames;
 use {network_url}/target.omg as url;
 use {network_url}/host.omg as hosts;
 use {network_racing}/race.omg;
@@ -39,13 +40,14 @@ data Grant {
     profile_socket: bool8;
     events: bool8;
     styles: bool8;
+    ordered: bool8;
 }
 
 machine argument(
-    index: u64,
+    argument_index: u64,
     buffer: @mutable [u8]
 ) -> u64 {
-    let argument: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buffer);
+    let argument: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(argument_index, buffer);
     transition argument {
         |args|::ArgumentRead::Ok { length } -> length,
         _ -> 0
@@ -105,6 +107,7 @@ machine authorize(
         |args|::ArgumentRead::Ok { length } -> (length == 6 && @sheets[..6] == "styles") || (length == 14 && grant.profile_socket),
         _ -> false
     };
+    grant.ordered = option_index == 5 && !grant.styles && !grant.socket && !grant.events && !grant.profile_socket;
     let tunnel: bool8 = match option {
         |args|::ArgumentRead::Ok { length } -> option_index == 5 && length == 5 && @sheets[..5] == "proxy",
         _ -> false
@@ -148,6 +151,12 @@ machine authorize(
     status
 }
 
+data Operation [copy] {
+    case Page;
+    case Sheets;
+    case Ordered(count: u64);
+}
+
 trait Transport<Settings, Profile> {
     machine revoke(
         profile: @mutable Profile
@@ -165,7 +174,7 @@ trait Transport<Settings, Profile> {
         settings: @Settings,
         app: @mutable Profile,
         grant: @Grant,
-        resources: bool8,
+        operation: Operation,
         request: @mutable |exchange|::Request
     ) -> u8
         reaches |memory|::OsPageMemory + |clock|::ClockObservation + |timer|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput
@@ -204,23 +213,36 @@ machine session<Settings, Profile, const Sender: Transport<Settings, Profile>>(
 {
     let count: u64 = |exchange|::count(request);
     let origin_length: u64 = grant.origin_length;
+    let pages: u64 = match step == |exchange|::BATCH && grant.ordered {
+        true -> blocks? |frames|::read(request, budget),
+        false -> 0
+    };
+    let charge: u64 = match step == |exchange|::BATCH {
+        true -> pages,
+        false -> 1
+    };
     let next: i32 = match {
         step == 0 -> blocks? |exchange|::read(request, budget),
         step == |exchange|::UPGRADE && grant.profile_socket -> blocks? Sender::upgrade(settings, app, grant),
+        step == |exchange|::BATCH && pages > 0 && pages <= 8 && pages <= budget && origin_length < 268 -> {
+            let status: u8 = blocks? Sender::submit(settings, app, grant, Operation::Ordered { count: pages }, request);
+            |frames|::send(request, @grant.origin[..origin_length], pages, status, false)
+        },
+        step == |exchange|::BATCH -> 64,
         step == |exchange|::FETCH && origin_length < 268 -> {
-            let status: u8 = blocks? Sender::submit(settings, app, grant, false, request);
+            let status: u8 = blocks? Sender::submit(settings, app, grant, Operation::Page, request);
             blocks? |exchange|::page(request, @grant.origin[..origin_length], status)
         },
         step == |exchange|::SHEETS && count > 0 && count <= 8 -> {
-            let status: u8 = blocks? Sender::submit(settings, app, grant, true, request);
+            let status: u8 = blocks? Sender::submit(settings, app, grant, Operation::Sheets, request);
             |exchange|::complete(request, status)
         },
         _ -> 74
     };
     transition {
         next > 0 || (step == 0 && next == 0) -> next,
-        next == 0 && budget > 0 -> blocks? session::<Settings,
-        Profile, Sender>(settings, grant, app, request, budget - 1, 0), next == 0 -> 64,
+        next == 0 && charge > 0 && budget >= charge -> blocks? session::<Settings,
+        Profile, Sender>(settings, grant, app, request, budget - charge, 0), next == 0 -> 64,
         _ -> blocks? session::<Settings,
         Profile, Sender>(settings, grant, app, request, budget, next)
     }

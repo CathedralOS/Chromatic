@@ -276,7 +276,7 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      loadPages: http3 && !resolver && !stylesheets && loadPages,
+      loadPages: !shared && !resolver && !stylesheets && loadPages,
       withProfileSocket: shared && withProfileSocket,
       withSocket: sockets && sockets.withSocket, eventSource: streams && streams.open,
     });
