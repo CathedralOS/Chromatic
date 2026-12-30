@@ -108,7 +108,7 @@ def checks():
     yield "native", "python3 -m tests.css.sheets -v"
     yield "native", "python3 -m tests.html.dom -v"
     yield "native", "python3 -m tests.html.tags -v"
-    yield "native", "python3 tests/input.py -v"
+    yield "native", "python3 -m tests.html.stream -v"
     yield "native", "python3 -m tests.html.tokens -v"
     yield "native", "python3 -m tests.css.queries -v"
     yield "native", "python3 -m tests.css.selectors --backend native --check-baseline"

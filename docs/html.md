@@ -6,12 +6,12 @@ Run these commands from the [project root](../README.md).
 
 ```sh
 printf 'one\r\ntwo\r' | build/chromatic preprocess
-python3 tests/input.py -v
+python3 -m tests.html.stream -v
 ```
 
 The `preprocess` command reads UTF-8 on stdin and writes normalized bytes to stdout. Each CRLF or lone CR becomes LF, including across reads. The 4096-byte buffer limits working space only. Empty input succeeds. Reported I/O failures return exit status 74. Decoding, BOM removal, character references and tokenizer-specific NUL handling belong to other stages.
 
-The command `python3 tests/input.py -v` uses Python 3.10+'s standard library, rebuilds the executable and compares five cases against expected bytes in native and Psi modes. It also runs all 363 nonempty sequences of up to five CR, LF and ordinary bytes and a 16 MiB stream through the native path.
+The command `python3 -m tests.html.stream -v` uses Python 3.10+'s standard library, rebuilds the executable and compares five cases against expected bytes in native and Psi modes. It also runs all 363 nonempty sequences of up to five CR, LF and ordinary bytes and a 16 MiB stream through the native path.
 
 ## Tokenizer diagnostics
 
