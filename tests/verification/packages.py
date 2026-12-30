@@ -74,6 +74,31 @@ class PackageTests(unittest.TestCase):
         (suite / "__main__.py").touch()
         check_python_entry(self.root, "python3 -m tests.url")
 
+    def test_direct_script_sibling_imports(self):
+        suite = self.root / "tests"
+        suite.mkdir()
+        helper = suite / "session.py"
+        helper.write_text("raise AssertionError('must not execute')\n")
+        script = suite / "control_bounds.py"
+        script.write_text("import os, sys\nfrom h2.config import H2Configuration\nfrom session import exact\n")
+        check_imports(suite)
+        helper.unlink()
+        with self.assertRaisesRegex(ValueError, r"control_bounds.py:3.*session.py"):
+            check_imports(suite)
+
+    def test_direct_script_dotted_imports(self):
+        suite = self.root / "tests"
+        folder = suite / "rendering"
+        folder.mkdir(parents=True)
+        script = suite / "measure.py"
+        script.write_text("def probe():\n    import json, rendering.png as image\n")
+        helper = folder / "png.py"
+        helper.touch()
+        check_imports(suite)
+        helper.rename(folder / "decoder.py")
+        with self.assertRaisesRegex(ValueError, r"measure.py:2.*rendering/png.py"):
+            check_imports(suite)
+
     def test_relative_imports(self):
         suite = self.root / "tests"
         cases = suite / "html"
