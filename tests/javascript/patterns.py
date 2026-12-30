@@ -40,6 +40,29 @@ def cases():
     for flags in parts:
         invalid = len(set(flags)) != len(flags) or bool(set(flags) - set('ims'))
         yield 'scoped', f'/(?{flags}:a)/', invalid
+    # Exact spellings from the pinned ECMA-262 tables listed in the inventory.
+    points = """
+        AHex ASCII ASCII_Hex_Digit Alpha Alphabetic Any Assigned Bidi_C Bidi_Control Bidi_M
+        Bidi_Mirrored CI CWCF CWCM CWKCF CWL CWT CWU Case_Ignorable Cased Changes_When_Casefolded
+        Changes_When_Casemapped Changes_When_Lowercased Changes_When_NFKC_Casefolded
+        Changes_When_Titlecased Changes_When_Uppercased DI Dash Default_Ignorable_Code_Point Dep
+        Deprecated Dia Diacritic EBase EComp EMod EPres Emoji Emoji_Component Emoji_Modifier
+        Emoji_Modifier_Base Emoji_Presentation Ext ExtPict Extended_Pictographic Extender Gr_Base Gr_Ext
+        Grapheme_Base Grapheme_Extend Hex Hex_Digit IDC IDS IDSB IDST IDS_Binary_Operator
+        IDS_Trinary_Operator ID_Continue ID_Start Ideo Ideographic Join_C Join_Control LOE
+        Logical_Order_Exception Lower Lowercase Math NChar Noncharacter_Code_Point Pat_Syn Pat_WS
+        Pattern_Syntax Pattern_White_Space QMark Quotation_Mark RI Radical Regional_Indicator SD STerm
+        Sentence_Terminal Soft_Dotted Term Terminal_Punctuation UIdeo Unified_Ideograph Upper Uppercase
+        VS Variation_Selector White_Space XIDC XIDS XID_Continue XID_Start space
+    """.split()
+    strings = """
+        Basic_Emoji Emoji_Keycap_Sequence RGI_Emoji RGI_Emoji_Flag_Sequence RGI_Emoji_Modifier_Sequence
+        RGI_Emoji_Tag_Sequence RGI_Emoji_ZWJ_Sequence
+    """.split()
+    for flag, escape, name in product(('u', 'v'), ('p', 'P'), points + strings):
+        invalid = name in strings and (flag != 'v' or escape == 'P')
+        yield 'property', f'/\\{escape}{{{name}}}/{flag}', invalid
+
 
 if __name__ == '__main__':
     raise SystemExit(verify("compare.javascript_patterns", cases()))

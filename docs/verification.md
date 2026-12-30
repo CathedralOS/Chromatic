@@ -223,15 +223,16 @@ as the [expression comparison](#expression-syntax-comparison). The
 [generator](../tests/javascript/patterns.py) combines atoms, assertions
 and quantifiers in legacy, Unicode and UnicodeSets modes. It also checks
 repeated quantifiers, 225 ordered pairs of decimal bounds, 66 cases
-with stray delimiters and 600 combinations of scoped flags. The
+with stray delimiters, 600 combinations of scoped flags and 420 binary
+property escapes. The
 [shared runner](../tests/javascript/syntax_reference.py) never evaluates
 the generated code or matches input against a pattern.
 
 | Grammar | Total | Agreed | Disagreed | Unsupported | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native Script | 1,483 | 1,483 | 0 | 0 | 0 |
-| Chromium Script | 1,483 | 1,468 | 15 | 0 | 0 |
-| Firefox FunctionBody | 1,483 | 1,468 | 15 | 0 | 0 |
+| Native Script | 1,903 | 1,903 | 0 | 0 | 0 |
+| Chromium Script | 1,903 | 1,888 | 15 | 0 | 0 |
+| Firefox FunctionBody | 1,903 | 1,888 | 15 | 0 | 0 |
 
 Both browsers accepted the same 15 reversed ranges. The smallest
 example here is `/a{2147483648,2147483647}/`. Both rejected
@@ -251,7 +252,7 @@ source spelling intact. It never launches a browser or evaluates a script.
 
 | Pinned input | Total | Agreed | Disagreed | Unsupported | Skipped | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Parse and early error negatives | 8,965 | 1,472 | 0 | 7,288 | 0 | 205 |
+| Parse and early error negatives | 8,965 | 1,500 | 0 | 7,260 | 0 | 205 |
 | Script acceptance controls | 230 | 211 | 0 | 19 | 0 | 0 |
 
 The 205 unrun negatives require Module grammar. Unsupported means the
@@ -333,8 +334,8 @@ Run `python3 tools/verify.py javascript-unicode` to compare six
 [name and token checks](../targets/javascript/tests/names.omg), three
 [string value checks](../targets/javascript/tests/values.omg) and two
 [Script checks](../targets/javascript/tests/scripts.omg) in native Omega
-and Psi. The latter cover ten accepted Scripts, eight exact syntax error
-offsets and two explicit unsupported outcomes. The older `unicode-identifiers` command selects the same suite.
+and Psi. The latter cover twelve accepted Scripts, eleven exact syntax error
+offsets and one explicit unsupported outcome. The older `unicode-identifiers` command selects the same suite.
 The value tests cover raw and escaped non-ASCII characters, surrogate
 pairs, isolated surrogate escapes, line separators, invalid UTF-8 and
 a one-unit output buffer. A template tail checks raw and cooked values
