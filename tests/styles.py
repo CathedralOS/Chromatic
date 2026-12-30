@@ -81,6 +81,15 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'main + em'), [10])
         self.assertEqual(query('<div><span>', 'div + span'), [])
 
+    def test_empty(self):
+        source = ('<main><p></p><p> </p><p>\t\n</p><p><!--x--><?pi abc?></p>'
+                  '<p><i></i></p><template><i></i></template></main>')
+        self.assertEqual(query(source, ':empty'), [1, 4, 7, 9, 10])
+        self.assertEqual(query(source, 'p:EMPTY'), [4, 7])
+        self.assertEqual(query(source, 'p:empty + p > :only-child:empty'), [9])
+        self.assertEqual(query(source, 'template:empty'), [10])
+        self.assertEqual(query('<p><!--x-->' + '<!--x-->' * 512 + ' ', 'p:empty'), [])
+
     def test_structural_queries(self):
         source = ('<!--c--><main>before<i></i>text<b>gap<!--c--><i></i></b>'
                   '<!--c--><template><i></i></template>after</main>')

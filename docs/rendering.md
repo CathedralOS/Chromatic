@@ -125,7 +125,16 @@ For document queries, `:root` and `:scope` both select the document
 element. The [structural matcher](../source/subsystems/css/matching/structural.omg)
 checks `:first-child`, `:last-child` and `:only-child` against element
 siblings in the parsed tree. For example, `main > i:only-child` still
-matches the `i` in `<main>before<i></i>after</main>`. The parser records
+matches the `i` in `<main>before<i></i>after</main>`.
+
+The `:empty` query follows pinned Chromium. A child element or any nonempty
+text node prevents a match, including whitespace-only text. Comments,
+processing instructions and detached template contents do not. The
+[Selectors Level 4 draft](https://drafts.csswg.org/selectors-4/#the-empty-pseudo)
+allows document whitespace. Track this difference separately from WPT
+rows 106 and 107, which both match their expected ID lists.
+
+The parser records
 which compounds need sibling checks, so ordinary class and attribute
 matches can skip them. Embedded stylesheets still accept only compound
 selector lists without pseudo-classes.
@@ -148,7 +157,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 134 | 0 | 59 | 5 |
+| Native | 193 | 136 | 0 | 57 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh
