@@ -3,7 +3,7 @@ from itertools import product
 import json
 
 from urls import native, reference
-from wpt import INVENTORY
+from corpus import INVENTORY
 
 
 def inputs():

@@ -4,7 +4,7 @@ import unittest
 
 from boxes import DOCTYPE, boxes
 from styles import styles, row
-from wpt import ROOT
+from corpus import ROOT
 
 
 class EmbeddedRules(unittest.TestCase):

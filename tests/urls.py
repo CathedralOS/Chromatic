@@ -11,7 +11,7 @@ import json
 import re
 from subprocess import PIPE, run
 
-from wpt import INVENTORY, ROOT, UPSTREAM, data_file
+from corpus import INVENTORY, ROOT, UPSTREAM, wpt_file
 
 REQUIRED = ("href", "protocol", "username", "password", "host", "hostname",
             "port", "pathname", "search", "hash")
@@ -20,7 +20,7 @@ FIELDS = (*REQUIRED, "origin", "searchParams")
 
 def fixtures():
     suite = UPSTREAM["wpt"]["url"]
-    data = json.loads(data_file(suite).decode("utf-8"))
+    data = json.loads(wpt_file(suite).decode("utf-8"))
     cases = []
     invalid = 0
     for item in data:

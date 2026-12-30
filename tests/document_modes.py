@@ -3,7 +3,7 @@ from subprocess import PIPE, run
 import unittest
 
 from trees import tree
-from wpt import ROOT, UPSTREAM, data_file
+from corpus import ROOT, UPSTREAM, wpt_file
 
 
 def mode(source):
@@ -20,7 +20,7 @@ class DocumentModes(unittest.TestCase):
         self.assertEqual(len(fixtures), 6)
         for fixture in fixtures:
             with self.subTest(path=fixture['path']):
-                html = data_file(fixture).decode()
+                html = wpt_file(fixture).decode()
                 self.assertEqual(mode(html), fixture['expected'])
                 table = tree(html + '<p>x<table>').splitlines()[-1]
                 expected = '|       <table>' if fixture['expected'] == 'quirks' else '|     <table>'

@@ -4,7 +4,7 @@ from subprocess import PIPE, run
 import unittest
 
 from styles import ROOT, styles
-from wpt import UPSTREAM
+from corpus import UPSTREAM
 
 
 def reference(inputs):

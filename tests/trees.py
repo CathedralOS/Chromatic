@@ -10,13 +10,13 @@ from pathlib import Path
 import re
 from subprocess import PIPE, run, SubprocessError
 
-from wpt import ROOT, INVENTORY, UPSTREAM, data_file
+from corpus import ROOT, INVENTORY, UPSTREAM, wpt_file
 
 CONTEXTS = UPSTREAM["wpt"]["tree"]["fragment_contexts"]
 
 
 def fixtures(suite):
-    return documents(data_file(suite), suite)
+    return documents(wpt_file(suite), suite)
 
 
 def documents(data, suite):

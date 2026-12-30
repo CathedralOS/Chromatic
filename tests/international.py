@@ -3,7 +3,7 @@ from subprocess import PIPE, run
 import unittest
 
 from urls import native
-from wpt import ROOT
+from corpus import ROOT
 
 
 class International(unittest.TestCase):

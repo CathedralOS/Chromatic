@@ -8,7 +8,7 @@ from hashlib import sha256
 import json
 
 from urls import native, reference
-from wpt import INVENTORY, UPSTREAM, data_file
+from corpus import INVENTORY, UPSTREAM, wpt_file
 
 
 def usv_string(text):
@@ -19,7 +19,7 @@ def usv_string(text):
 
 def fixtures(suite):
     path = suite["path"]
-    data = json.loads(data_file(suite).decode("utf-8"))
+    data = json.loads(wpt_file(suite).decode("utf-8"))
     cases = []
     skipped = []
     replaced = []

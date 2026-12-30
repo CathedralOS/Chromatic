@@ -8,7 +8,7 @@ import unittest
 from html5lib import ROOT
 from tokens import tokenize
 from trees import chromium, tree
-from wpt import UPSTREAM, data_file
+from corpus import UPSTREAM, wpt_file
 
 
 class BlinkComparison(unittest.TestCase):
@@ -416,7 +416,7 @@ class BlinkComparison(unittest.TestCase):
             '<!doctype html>', '', '</unknown><!doctype html>', '<?sample?><!doctype html>',
             '<!doctype html PUBLIC "html">', '<!doctype other>', '<!doctype html SYSTEM>',
         ]
-        prefixes.extend(data_file(row).decode() for row in UPSTREAM['wpt']['document_modes'])
+        prefixes.extend(wpt_file(row).decode() for row in UPSTREAM['wpt']['document_modes'])
         inputs = [prefix + '<p>x<table>' for prefix in prefixes]
         for source, expected in zip(inputs, chromium(inputs), strict=True):
             with self.subTest(source=source):

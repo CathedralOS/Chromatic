@@ -7,7 +7,7 @@ import unittest
 
 from encoder import decode
 from paint import invoke
-from wpt import UPSTREAM, data_file
+from corpus import UPSTREAM, wpt_file
 
 
 class Metadata(HTMLParser):
@@ -85,7 +85,7 @@ class Reftests(unittest.TestCase):
             self.assertTrue(group["cases"])
             ref = group["reference"]
             path = ref["path"]
-            inputs = [data_file(item).decode("utf-8") for item in [ref, *group["cases"]]]
+            inputs = [wpt_file(item).decode("utf-8") for item in [ref, *group["cases"]]]
             images = [render(source) for source in inputs]
             if compare_chromium:
                 from paint_blink import decode as read_image, reference

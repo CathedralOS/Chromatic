@@ -10,7 +10,7 @@ import coverage
 from encoder import decode
 import latin
 import shaping
-from wpt import UPSTREAM
+from corpus import UPSTREAM
 
 WIDTH, HEIGHT = 800, 600
 INK = np.array([0x23, 0x50, 0x9A], dtype=np.int32)

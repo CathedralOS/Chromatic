@@ -4,7 +4,7 @@ from subprocess import PIPE, run
 import unittest
 
 from boxes import DOCTYPE, boxes
-from wpt import ROOT, UPSTREAM
+from corpus import ROOT, UPSTREAM
 
 
 class BlockComparison(unittest.TestCase):

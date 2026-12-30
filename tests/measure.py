@@ -9,7 +9,7 @@ import platform
 from subprocess import PIPE, run
 
 from encoder import decode as native_rgb
-from wpt import ROOT, UPSTREAM
+from corpus import ROOT, UPSTREAM
 
 
 def fixture(rules):

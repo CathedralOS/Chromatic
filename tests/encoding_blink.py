@@ -5,7 +5,7 @@ from random import Random
 from subprocess import run
 
 from encoding import CASES, decoded
-from wpt import ROOT
+from corpus import ROOT
 
 rng = Random(0x1252)
 inputs = [(label, data) for label, data, _ in CASES]

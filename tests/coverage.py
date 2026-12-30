@@ -13,7 +13,7 @@ from fontTools.ttLib import TTFont
 import numpy as np
 
 from shaping import CRYPTO, FONT, verified
-from wpt import ROOT
+from corpus import ROOT
 
 BUILD = ROOT / "build/targets/coverage"
 WIDTH, HEIGHT, RATE = 40, 32, 8

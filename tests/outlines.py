@@ -10,7 +10,7 @@ import fontTools
 from fontTools.ttLib import TTFont
 
 from shaping import CRYPTO, EXPECTED, FONT, verified
-from wpt import ROOT
+from corpus import ROOT
 
 
 def native(font, indices, code=0):

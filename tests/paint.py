@@ -5,7 +5,7 @@ import unittest
 
 from boxes import DOCTYPE
 from encoder import decode
-from wpt import ROOT
+from corpus import ROOT
 
 WHITE = b"\xff" * 3
 BLUE = b"\x00\x00\xff"

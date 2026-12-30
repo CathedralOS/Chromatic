@@ -2,7 +2,7 @@
 from subprocess import PIPE, run
 import unittest
 
-from wpt import ROOT
+from corpus import ROOT
 
 DOCTYPE = "<!doctype html>"
 

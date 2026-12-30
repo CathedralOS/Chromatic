@@ -9,7 +9,7 @@ from boxes import DOCTYPE, boxes
 from paint_blink import decode, reference as screenshots
 from style_blink import reference as colors
 from styles import styles
-from wpt import ROOT, UPSTREAM
+from corpus import ROOT, UPSTREAM
 
 CASES = [
     "<style>html{display:none;background:red}</style><body style='background:blue'>",

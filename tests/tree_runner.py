@@ -1,10 +1,14 @@
 """Offline invariants for WPT tree framing, comparison and failure accounting."""
 from contextlib import redirect_stdout
-from io import StringIO
+from hashlib import sha256
+from io import BytesIO, StringIO
+from pathlib import Path
 from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import corpus
 import trees
 
 SUITE = {"path": "unit.dat", "cases": 3, "fragments": [2]}
@@ -14,6 +18,39 @@ DATA = (b"#data\na\r\n\nb\n#errors\n#new-errors\n(1:2) err\n#document\n| a\n\n"
 
 
 FRAGMENT = {"html": "<b>", "context": "div"}
+
+
+class CorpusTests(unittest.TestCase):
+    def test_independent_files_with_the_same_name(self):
+        first = {"path": "a/unit.dat", "sha256": sha256(DATA).hexdigest()}
+        second = {"path": "b/unit.dat", "sha256": sha256(b"other").hexdigest()}
+        with TemporaryDirectory() as tmp, patch.object(corpus, "ROOT", Path(tmp)):
+            legacy = Path(tmp) / "build" / f"wpt-{corpus.UPSTREAM['wpt']['commit']}-unit.dat"
+            legacy.parent.mkdir()
+            legacy.write_bytes(DATA)
+            with patch.object(corpus, "urlopen", return_value=BytesIO(b"other")) as fetch:
+                self.assertEqual(corpus.wpt_file(first), DATA)
+                fetch.assert_not_called()
+                self.assertEqual(corpus.wpt_file(second), b"other")
+                fetch.assert_called_once()
+            legacy.unlink()
+            with patch.object(corpus, "urlopen", side_effect=AssertionError("unexpected download")):
+                self.assertEqual(corpus.wpt_file(first), DATA)
+                self.assertEqual(corpus.wpt_file(second), b"other")
+
+    def test_reject_bad_download_and_bad_cache(self):
+        entry = {"path": "unit.dat", "sha256": sha256(DATA).hexdigest()}
+        with TemporaryDirectory() as tmp, patch.object(corpus, "ROOT", Path(tmp)):
+            with patch.object(corpus, "urlopen", return_value=BytesIO(b"truncated")):
+                with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                    corpus.wpt_file(entry)
+            self.assertFalse(list(Path(tmp).rglob("*.dat")))
+            with patch.object(corpus, "urlopen", return_value=BytesIO(DATA)):
+                self.assertEqual(corpus.wpt_file(entry), DATA)
+            cached, = Path(tmp).rglob("*.dat")
+            cached.write_bytes(b"truncated")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                corpus.wpt_file(entry)
 
 
 class TreeRunnerTests(unittest.TestCase):

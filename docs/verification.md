@@ -6,7 +6,10 @@ Run these commands from the [project root](../README.md).
 
 Run one profile at a time in a clean checkout.
 Use the pinned compiler with its matching library, Python 3.10+ and Node 24.
-The first corpus run fetches pinned test data and verifies its checksums.
+The first corpus run fetches pinned data into `build/corpus/wpt/` and
+`build/corpus/html5lib/`. The [loader](../tests/corpus.py) checks SHA-256
+on every read. Filenames include the expected digest. Existing flat
+cache files under `build/` are reused when their contents match.
 The `reference` and `all` profiles also require sandboxed Chromium at the
 [inventory pin](inventory.json) and Pillow (tested with 13.0.0).
 

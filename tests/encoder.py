@@ -4,7 +4,7 @@ from subprocess import PIPE, run
 import unittest
 import zlib
 
-from wpt import ROOT
+from corpus import ROOT
 
 
 def decode(png, width, height):

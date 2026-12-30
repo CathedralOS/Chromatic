@@ -4,7 +4,7 @@ from subprocess import PIPE, run
 import unittest
 
 from urls import decode, frame, native
-from wpt import ROOT
+from corpus import ROOT
 
 
 class URLBatch(unittest.TestCase):
