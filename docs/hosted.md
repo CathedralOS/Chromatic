@@ -92,6 +92,8 @@ state is discarded at process exit. Use only a dedicated fixture origin.
 
 The document pin must match before parsing and link discovery. Use
 `<!doctype html>` and attached `<link rel="stylesheet" href="…">` elements.
+The hosted renderer checks the parsed document mode before requesting
+stylesheets. Quirks and limited-quirks documents fail with exit 65.
 An optional `integrity` attribute may accompany these two attributes in
 any order. Before sending any stylesheet request, check all metadata,
 check the link count against the digest count and

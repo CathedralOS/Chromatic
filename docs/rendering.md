@@ -68,7 +68,7 @@ python3 tests/sheets.py -v
 python3 tests/sheet_blink.py -v
 ```
 
-Use trusted, modern HTML documents with attribute-free `<style>` elements
+Use trusted [no-quirks documents](html.md#document-compatibility-mode) with attribute-free `<style>` elements
 and up to 1,024 flat rules in total. The supported properties are `color`,
 `background-color`, single-color `background`, `width`, `height` and
 `display` with `none` or `block`. Each property is selected by
@@ -118,11 +118,16 @@ A hidden `html` produces zero rows and a white page. A hidden `body` cannot
 supply the canvas background. Explicit `display:block` is supported on the
 listed block elements.
 
-Use trusted fixtures with a modern HTML doctype. Missing or non-HTML
-doctypes, visible text, unsupported inline declarations, unsupported links,
-`hidden` and `dir` on rendered blocks give exit 65. Legacy doctype IDs,
-other browser defaults, presentational attributes and quirks mode are
-outside the comparison scope.
+The HTML parser selects the document mode once. Both stylesheet collection
+and block layout read it from the same document. Quirks and limited-quirks
+documents give exit 65 with no output for boxes, PNGs and embedded sheets.
+The inline-only `style` diagnostic remains available in all three modes.
+A failed capture leaves the agent session open.
+
+Visible text without a supported font, unsupported inline declarations,
+unsupported links, `hidden` and `dir` on rendered blocks also give exit 65.
+Other browser defaults and presentational attributes remain outside the
+comparison scope.
 
 ## Controlled text layout and paint
 

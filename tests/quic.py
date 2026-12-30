@@ -57,6 +57,8 @@ class Quic(unittest.TestCase):
         (public / "docs").mkdir(parents=True)
         cls.pages = {
             "/index.html": DOC, "/docs/page.html": LINKS, "/first.css": FIRST, "/last.css": LAST,
+            "/quirks.html": LINKS.replace(b'<!doctype html>', b'<!doctype html PUBLIC "html">'),
+            "/limited.html": LINKS.replace(b'<!doctype html>', b'<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">'),
             "/wrong.css": DOC, "/oversize.html": b"x" * 65537, "/invalid.html": b"\xff",
             "/bad.html": LINKS.replace(TOKEN, b64encode(bytes(48))),
             "/away.html": LINKS.replace(b"/last.css", b"https://other.test/last.css"),
@@ -125,6 +127,8 @@ class Quic(unittest.TestCase):
         self.navigate("/index.html", 65, expected=pin(b""))
         self.navigate("/index.html", 64, [pin(FIRST)] * 9)
         self.navigate("/oversize.html", 69)
+        for path in ("/quirks.html", "/limited.html"):
+            self.navigate(path, 65, [pin(FIRST), pin(LAST)], contacts=[(0, path)])
         for path in ("/invalid.html", "/missing.html", "/wrong.css"):
             self.navigate(path, 65)
         self.navigate("/docs/page.html", 65, [pin(FIRST)])

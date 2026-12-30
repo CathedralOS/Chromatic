@@ -54,6 +54,22 @@ class EmbeddedRules(unittest.TestCase):
                 expected = row("div") if byte in (11, 160) else row("div", "#ff0000ff")
                 self.assertEqual(styles(source)[-1], expected)
 
+    def test_compatibility_mode_precedes_rendering(self):
+        # The name alone cannot distinguish these documents from standards mode.
+        for prefix in ('<!doctype html PUBLIC "html">', '<!doctype html PUBLIC>',
+                       '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">',
+                       '<!doctype html PUBLIC "-//W3C//DTD HTML 4.01 Frameset//EN" "x">'):
+            for sheet in ('', '<style>.x{color:red}</style>'):
+                source = prefix + sheet + '<div class=X></div>'
+                for command in ('style', 'boxes', 'png', 'boxes-ahem', 'png-ahem'):
+                    if not sheet and command == 'style':
+                        self.assertEqual(styles(source)[-1], row('div'))
+                        continue
+                    with self.subTest(prefix=prefix, sheet=sheet, command=command):
+                        result = run([ROOT / 'build/chromatic', command], input=source.encode(),
+                                     cwd=ROOT, stdout=PIPE, timeout=5)
+                        self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_boundaries(self):
         declaration = "div{height:2px}"
         source = DOCTYPE + "<style>" + declaration * 1024 + "</style><div>"

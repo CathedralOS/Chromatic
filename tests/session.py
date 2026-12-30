@@ -61,7 +61,9 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(response, READY + 2 * (pack(">BI", 0, len(png)) + png))
 
     def test_unsupported_is_recoverable(self):
-        for source in (b"", b"<input>", b"<!doctype html>text"):
+        for source in (b"", b"<input>", b"<!doctype html>text",
+                       b'<!doctype html PUBLIC "html"><div>',
+                       b'<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"><div>'):
             with self.subTest(source=source):
                 result = run(COMMAND, input=opening(source) + b"PP", stdout=PIPE,
                              timeout=10, check=True)

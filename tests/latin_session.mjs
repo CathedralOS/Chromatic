@@ -38,6 +38,12 @@ test('capture retains one parsed document and matches the one-shot renderer', as
     await assert.rejects(page.replaceContent(''), /65536/);
     await assert.rejects(page.replaceContent('\ud800'), /well-formed/);
     assert.ok((await page.screenshot()).equals(expected));
+    for (const id of ['html', '-//W3C//DTD XHTML 1.0 Transitional//EN']) {
+      const legacy = html.replace('<!doctype html>', '<!doctype html PUBLIC "' + id + '">');
+      assert.equal(raw('png', font, Buffer.from(legacy), 65).length, 0);
+      await page.replaceContent(legacy);
+      await assert.rejects(page.screenshot(), /Unsupported native layout/);
+    }
     await page.replaceContent(html.replace('Hello world', 'Hello'));
     assert.ok(!(await page.screenshot()).equals(expected));
     await page.close();
