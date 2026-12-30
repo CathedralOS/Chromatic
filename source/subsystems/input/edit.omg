@@ -87,8 +87,6 @@ machine write(
     }
 }
 
-// Endpoints are always boundaries. Check interior positions before
-// shifting a single byte, even for a one-byte insertion.
 public machine insert_with<const Locate: |positions|::Locate>(
     storage: @mutable [u8],
     state: @mutable State,
@@ -96,22 +94,8 @@ public machine insert_with<const Locate: |positions|::Locate>(
 ) -> bool8
     reaches none
 {
-    let length: u64 = state.length;
     let caret: u64 = state.caret;
-    let ok: bool8 = match {
-        length > storage.length || caret > length || text.length > storage.length - length -> false,
-        !valid(@storage[..length], caret) || !valid(text, 0) -> false,
-        text.length == 0 -> true,
-        caret != 0 && caret != length && (|positions|::neighbors::<Locate>(@storage[..length], caret) in |positions|::Neighbors::Unsupported) -> false,
-        _ -> {
-            make_room(storage, caret, length, text.length);
-            write(@mutable storage[caret..caret + text.length], text, 0);
-            state.length = length + text.length;
-            state.caret = caret + text.length;
-            true
-        }
-    };
-    ok
+    replace_range_with::<Locate>(storage, state, caret, caret, text)
 }
 
 public machine insert(
@@ -150,8 +134,67 @@ machine erase(
     }
 }
 
-// Whole-value replacement is independent of segmentation. Validate
-// before the first write and clear bytes vacated by a shorter value.
+// Endpoints are always boundaries. An interior edit must respect
+// both UTF-8 alignment and the supplied segmentation policy.
+machine boundary<const Locate: |positions|::Locate>(
+    value: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= value.length
+    reaches none
+{
+    let accepted: bool8 = match {
+        offset == 0 || offset == value.length -> true,
+        (value[offset] & 0xc0u8) == 0x80u8 -> false,
+        _ -> |positions|::neighbors::<Locate>(value, offset) in |positions|::Neighbors::Ready
+    };
+    accepted
+}
+
+// Replace [start, stop) in byte coordinates, leaving the caret after
+// the replacement. Validate the complete operation before moving the
+// suffix. A rejected edit leaves even the unused storage unchanged.
+public machine replace_range_with<const Locate: |positions|::Locate>(
+    storage: @mutable [u8],
+    state: @mutable State,
+    start: u64,
+    stop: u64,
+    text: @[u8]
+) -> bool8
+    reaches none
+{
+    let length: u64 = state.length;
+    let ok: bool8 = match {
+        start > stop || stop > length || length > storage.length -> false,
+        text.length > storage.length - start -> false,
+        !valid(@storage[..length], state.caret) || !valid(text, 0) -> false,
+        start == stop && start == state.caret && text.length == 0 -> true,
+        !boundary::<Locate>(@storage[..length], start) -> false,
+        stop != start && !boundary::<Locate>(@storage[..length], stop) -> false,
+        _ -> {
+            let next: u64 = start + text.length;
+            let tail: u64 = length - stop;
+            match {
+                tail > storage.length - next -> false,
+                next > stop && next - stop > storage.length - length -> false,
+                _ -> {
+                    match {
+                        next > stop -> make_room(storage, stop, length, next - stop),
+                        next < stop -> erase(@mutable storage[..length], next, stop - next),
+                        _ -> {}
+                    };
+                    write(@mutable storage[start..next], text, 0);
+                    state.length = next + tail;
+                    state.caret = next;
+                    true
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Whole-value replacement uses only the two endpoints.
 public machine replace(
     storage: @mutable [u8],
     state: @mutable State,
@@ -160,21 +203,7 @@ public machine replace(
     reaches none
 {
     let length: u64 = state.length;
-    let ok: bool8 = match {
-        length > storage.length || text.length > storage.length -> false,
-        !valid(@storage[..length], state.caret) || !valid(text, 0) -> false,
-        _ -> {
-            write(@mutable storage[..text.length], text, 0);
-            match text.length < length {
-                true -> erase(@mutable storage[..length], text.length, length - text.length),
-                false -> {}
-            };
-            state.length = text.length;
-            state.caret = text.length;
-            true
-        }
-    };
-    ok
+    replace_range_with::<|positions|::ascii>(storage, state, 0, length, text)
 }
 
 machine move_or_erase(
