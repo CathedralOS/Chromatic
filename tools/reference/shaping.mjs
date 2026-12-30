@@ -8,12 +8,12 @@ const {upstream} = JSON.parse(readFileSync(new URL('../../docs/inventory.json', 
 const font = readFileSync('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf');
 const expected = upstream.latin_shaping.sha256['DejaVuSans.ttf'];
 if (createHash('sha256').update(font).digest('hex') !== expected) throw new Error('Unexpected font');
-const words = JSON.parse(await new Response(process.stdin).text());
-if (!Array.isArray(words) || !words.length || words.length > 256 ||
+const {words, wrap = false} = JSON.parse(await new Response(process.stdin).text());
+if (typeof wrap !== 'boolean' || !Array.isArray(words) || !words.length || words.length > 256 ||
     !words.every(word => typeof word === 'string' && word.isWellFormed() &&
       word.length && Buffer.byteLength(word) <= 256)) throw new Error('Invalid shaping batch');
 
-async function measure(data, words) {
+async function measure(data, words, wrap) {
   const face = new FontFace('Pinned', new Uint8Array(data));
   document.fonts.add(face);
   await face.load();
@@ -33,6 +33,20 @@ async function measure(data, words) {
   return elements.map(node => {
     const range = new Range();
     range.selectNodeContents(node);
+    if (wrap) {
+      const full = range.getBoundingClientRect().width * 64;
+      const widths = [0, 3000, Math.floor(full / 2), full - 2, full - 1, full];
+      node.style.whiteSpace = 'normal';
+      return {cases: widths.map(width => {
+        node.style.width = width / 64 + 'px';
+        const box = node.getBoundingClientRect();
+        if (box.width * 64 !== width) throw new Error('Inexact block width');
+        const rects = [...range.getClientRects()];
+        return {width, height: box.height, lines: rects.map(rect => [
+          (rect.x - box.x) * 64, (rect.y - rects[0].y) * 64, rect.width * 64,
+        ])};
+      })};
+    }
     return {
       canvas512: context.measureText(node.textContent).width * 512,
       range64: range.getBoundingClientRect().width * 64,
@@ -50,7 +64,7 @@ const results = await withChromium(async ({version, revision, createPage}) => {
     const {result: {objectId}} = await page('Runtime.evaluate', {expression: 'document'});
     const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
       objectId, functionDeclaration: measure.toString(),
-      arguments: [{value: [...font]}, {value: words}], awaitPromise: true, returnByValue: true,
+      arguments: [{value: [...font]}, {value: words}, {value: wrap}], awaitPromise: true, returnByValue: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? 'Measurement failed');
     await page('DOM.enable');

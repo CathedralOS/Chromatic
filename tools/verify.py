@@ -72,6 +72,7 @@ def checks():
     yield "shaping", "omega build --build-dir build/shaping shaping.omg </dev/null"
     yield "shaping", "python3 tests/shaping.py"
     yield "shaping-reference", "python3 tests/shaping_blink.py"
+    yield "shaping-reference", "python3 tests/wrap_blink.py"
     yield "hosted", "omega build --build-dir build/hosted hosted.omg </dev/null"
     yield "hosted", "python3 tests/hosted.py -v"
     yield "reference", "python3 tests/ahem.py --backend chromium"

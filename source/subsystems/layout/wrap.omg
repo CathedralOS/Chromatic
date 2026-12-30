@@ -1,0 +1,142 @@
+use source/subsystems/text/glyphs.omg;
+
+// Horizontal lines over one already shaped LTR run. Keep glyph intervals
+// half open. Exclude the discarded space at a soft wrap from both lines.
+public data Line [copy] {
+    start: u64;
+    stop: u64;
+    advance: u64;
+    layout: u64;
+}
+
+const SPACE: u32 = 3;
+const LIMIT: u64 = 16776960;
+
+// The shaper already checked UTF-8 and the restricted Latin repertoire.
+// Require single interior ASCII spaces and reject punctuation with
+// potentially different break opportunities. Marks need a base.
+machine words(
+    text: @[u8],
+    i: u64,
+    first: bool8
+) -> bool8
+    requires i <= text.length
+    terminates by text.length - i
+    reaches none
+{
+    transition {
+        i == text.length -> !first,
+        text[i] == 32 && !first -> words(text, i + 1, true),
+        (text[i] >= 65 && text[i] <= 90) || (text[i] >= 97 && text[i] <= 122) || (text[i] >= 48 && text[i] <= 57) -> words(text, i + 1, false),
+        text.length - i < 2 -> false,
+        text[i] == 195 || (text[i] == 204 && !first) -> words(text, i + 2, false),
+        _ -> false
+    }
+}
+
+machine end(
+    glyphs: @[|glyphs|::Glyph],
+    i: u64
+) -> u64
+    requires i <= glyphs.length
+    ensures i <= result, result <= glyphs.length
+    terminates by glyphs.length - i
+    reaches none
+{
+    transition {
+        i == glyphs.length || glyphs[i].id == SPACE -> i,
+        _ -> end(glyphs, i + 1)
+    }
+}
+
+machine sum(
+    glyphs: @[|glyphs|::Glyph],
+    i: u64,
+    width: u64
+) -> u64
+    requires i <= glyphs.length, width <= LIMIT
+    ensures result <= LIMIT
+    terminates by glyphs.length - i
+    reaches none
+{
+    transition {
+        i == glyphs.length -> width,
+        glyphs[i].x_advance < 0 || glyphs[i].x_advance > 65535 || glyphs[i].y_advance != 0 -> 0,
+        width + (glyphs[i].x_advance as u64) > LIMIT -> 0,
+        _ -> sum(glyphs, i + 1, width + (glyphs[i].x_advance as u64))
+    }
+}
+
+machine fit(
+    glyphs: @[|glyphs|::Glyph],
+    lines: @mutable [Line],
+    available: u64,
+    i: u64,
+    n: u64,
+    cursor: u64
+) -> u64
+    requires i <= glyphs.length, glyphs.length <= 256, n <= lines.length, available <= 1048576, cursor <= LIMIT
+    terminates by glyphs.length - i
+    reaches none
+{
+    let result: u64 = match {
+        i == glyphs.length -> n,
+        glyphs[i].id == SPACE -> 0,
+        _ -> {
+            let stop: u64 = end(glyphs, i + 1);
+            let width: u64 = sum(@glyphs[i..stop], 0, 0);
+            // Pinned Blink permits one layout unit of slack. Never
+            // split the first word, including in a zero-width box.
+            let fresh: bool8 = n == 0 || cursor + width >(available + 1) * 8;
+            let index: u64 = match n == 0 || fresh {
+                true -> n,
+                false -> n - 1
+            };
+            let advance: u64 = match fresh {
+                true -> width,
+                false -> cursor + width
+            };
+            match {
+                index >= lines.length || width == 0 || advance > LIMIT -> 0,
+                _ -> {
+                    match fresh {
+                        true -> {
+                            lines[index].start = i;
+                        },
+                        false -> {}
+                    };
+                    lines[index].stop = stop;
+                    lines[index].advance = advance;
+                    lines[index].layout = (advance + 7) >> 3u64;
+                    match {
+                        stop == glyphs.length -> index + 1,
+                        stop + 1 == glyphs.length -> 0,
+                        glyphs[stop].x_advance <= 0 || glyphs[stop].x_advance > 65535 -> 0,
+                        advance + (glyphs[stop].x_advance as u64) > LIMIT -> 0,
+                        _ -> fit(glyphs, lines, available, stop + 1, index + 1, advance + (glyphs[stop].x_advance as u64))
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Supply the original text and its matching decoded DejaVu Sans glyphs.
+// Width is in 1/64 CSS pixels. Zero lines signals failure. Discard the
+// entire scratch buffer on failure.
+public machine layout(
+    text: @[u8],
+    glyphs: @[|glyphs|::Glyph],
+    available: u64,
+    lines: @mutable [Line]
+) -> u64
+    reaches none
+{
+    let count: u64 = match {
+        text.length == 0 || text.length > 256 || !words(text, 0, true) -> 0,
+        glyphs.length == 0 || glyphs.length > 256 || available > 1048576 -> 0,
+        _ -> fit(glyphs, lines, available, 0, 0, 0)
+    };
+    count
+}

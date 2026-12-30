@@ -11,7 +11,7 @@ def check():
     font = verified(FONT)
     words = corpus()
     result = json.loads(check_output(["node", "tools/reference/shaping.mjs"], cwd=ROOT,
-                                     input=json.dumps(words).encode(), timeout=90))
+                                     input=json.dumps(dict(words=words)).encode(), timeout=90))
     print(result["backend"], result["version"], result["revision"])
     if result["backend"] != "chromium" or len(result["rows"]) != len(words):
         raise ValueError("Unexpected shaping reference")
