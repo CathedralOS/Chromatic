@@ -222,15 +222,16 @@ Run `python3 tools/verify.py pattern-reference` with the same pinned tools
 as the [expression comparison](#expression-syntax-comparison). The
 [generator](../tests/javascript/patterns.py) combines atoms, assertions
 and quantifiers in legacy, Unicode and UnicodeSets modes. It also checks
-repeated quantifiers and 225 ordered pairs of decimal bounds. The
+repeated quantifiers, 225 ordered pairs of decimal bounds, 66 cases
+with stray delimiters and 600 combinations of scoped flags. The
 [shared runner](../tests/javascript/syntax_reference.py) never evaluates
 the generated code or matches input against a pattern.
 
 | Grammar | Total | Agreed | Disagreed | Unsupported | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native Script | 817 | 817 | 0 | 0 | 0 |
-| Chromium Script | 817 | 802 | 15 | 0 | 0 |
-| Firefox FunctionBody | 817 | 802 | 15 | 0 | 0 |
+| Native Script | 1,483 | 1,483 | 0 | 0 | 0 |
+| Chromium Script | 1,483 | 1,468 | 15 | 0 | 0 |
+| Firefox FunctionBody | 1,483 | 1,468 | 15 | 0 | 0 |
 
 Both browsers accepted the same 15 reversed ranges. The smallest
 example here is `/a{2147483648,2147483647}/`. Both rejected
