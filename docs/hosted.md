@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/f6f7c7fb84a6fbb5bd94e106b5c3ea4f5e2e8946)
+Check out [Network](https://github.com/CathedralOS/Network/commit/f0c6e4c6503d36d93169150ba3ffcf356c75f1c9)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl,
 libbrotli1, libzstd1 and OpenSSL 3. Install the zstd CLI to generate
@@ -213,7 +213,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/f6f7c7fb84a6fbb5bd94e106b5c3ea4f5e2e8946/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/f0c6e4c6503d36d93169150ba3ffcf356c75f1c9/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.
@@ -239,3 +239,47 @@ bytes. No redirects, cookies, alternate services, ambient credentials,
 JavaScript fetching or arbitrary web browsing are supported here. This
 target uses the same restricted layout renderer as the hosted fixtures.
 Neither the ordinary hosted profile nor the offline executable loads quiche.
+
+### Inspect HTTP/3 fixture timing
+
+Use `timeline4` or `timeline6` in the family position to request a
+`CHQ1` prefix followed by the same PNG. The worker checks every grant,
+digest and attachment before writing the prefix. Discard all output if
+the child fails, including render or write failures. Keep the binary
+output private. Timings and resource counts can reveal page structure.
+
+```sh
+timeout 30 build/targets/quic/chromatic_quic "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" timeline6 "$CSS_PIN" >page.chq &&
+node --input-type=module <<'JS'
+import {readFileSync, writeFileSync} from 'node:fs';
+import {decodeQuicTimeline} from './tools/automation/quic.mjs';
+const {png, timeline} = decodeQuicTimeline(readFileSync('page.chq'), 1);
+writeFileSync('page.png', png);
+console.log(timeline.flatMap(batch => batch.streams.map(stream => ({
+  resource: batch.kind, position: stream.resourceIndex, stream: stream.streamId,
+  waitingUs: stream.headersUs - stream.submittedUs,
+  receivingUs: stream.completeUs - stream.headersUs
+}))));
+JS
+```
+
+Pass the exact number of expected stylesheets to the
+[decoder](../tools/automation/quic.mjs), including zero.
+The two connections each start a fresh monotonic clock before binding
+UDP. Elapsed microseconds mark provider observations and include local
+scheduling. Compare intervals within each connection. The worker sends
+no URL, certificate, pin, header value or wall clock in these records.
+
+The magic is followed by one byte for connection count and a four-byte
+big-endian stream record size of 15. Each subsequent pair uses a one-byte
+tag followed by a four-byte big-endian time in microseconds.
+
+| Record | First pair | Second pair | Third pair |
+| --- | --- | --- | --- |
+| Connection | stream count, ready | kind (1 document, 2 stylesheets), total | |
+| Stream | stream ID, submitted | Network phase ID (4 complete), headers | resource position, complete |
+
+Each connection is immediately followed by its streams in request order.
+Positions start at zero. IDs start at zero on each connection and advance
+by four. The [worker](../targets/quic/timeline.omg) reads the phase ID
+using Omega reflection. A single connection carries just the document.

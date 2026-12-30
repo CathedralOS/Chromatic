@@ -2,6 +2,7 @@
 use {chromatic_engine}/subsystems/html/parser/stream.omg;
 use {chromatic_engine}/subsystems/html/parser/storage.omg;
 use {chromatic_engine}/subsystems/css/sheet.omg;
+use timeline.omg;
 use {network_http3}/fetch.omg;
 use {network_url}/target.omg as url;
 use {omega}/language/core/collections/slice.omg;
@@ -18,21 +19,24 @@ machine main()
     mutable address: [u8; 4364];
     mutable ca: [u8; 4096];
     mutable expected: [u8; 65];
-    mutable family: [u8; 5];
+    mutable family: [u8; 10];
     mutable pins: [|sheets|::Pin; 8];
     let grant_length: u64 = |options|::argument(1, @mutable grant[..]);
     let url_length: u64 = |options|::argument(2, @mutable address[..]);
     let ca_length: u64 = |options|::argument(3, @mutable ca[..]);
     let digest_length: u64 = |options|::argument(4, @mutable expected[..]);
     let family_length: u64 = |options|::argument(5, @mutable family[..]);
+    let timed: bool8 = family_length == 9;
     let count: u64 = |options|::read_pins(@mutable pins, 0);
     let v4: [u8; 4] = [127, 0, 0, 1];
     let v6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     let status: i32 = match {
-        grant_length == 0 || grant_length > 267 || url_length == 0 || url_length > 4363 || ca_length == 0 || ca_length >= 4096 || digest_length != 64 || count > 8 || family_length != 4 ->
+        grant_length == 0 || grant_length > 267 || url_length == 0 || url_length > 4363 || ca_length == 0 || ca_length >= 4096 || digest_length != 64 || count > 8 || (family_length != 4 && !timed) ->
             64,
-        @family[..4] == "ipv4" -> blocks? load(@grant[..grant_length], @address[..url_length], @ca[..ca_length], @expected[..64], @pins[..count], @v4[..]),
-        @family[..4] == "ipv6" -> blocks? load(@grant[..grant_length], @address[..url_length], @ca[..ca_length], @expected[..64], @pins[..count], @v6[..]),
+        (!timed && @family[..4] == "ipv4") || (timed && @family[..9] == "timeline4") ->
+            blocks? load(@grant[..grant_length], @address[..url_length], @ca[..ca_length], @expected[..64], @pins[..count], @v4[..], timed),
+        (!timed && @family[..4] == "ipv6") || (timed && @family[..9] == "timeline6") ->
+            blocks? load(@grant[..grant_length], @address[..url_length], @ca[..ca_length], @expected[..64], @pins[..count], @v6[..], timed),
         _ -> 64
     };
     |proc|::ProcessExit::exit_process(status)
@@ -72,11 +76,14 @@ machine load(
     ca: @[u8],
     expected: @[u8],
     pins: @[|sheets|::Pin],
-    peer: @[u8]
+    peer: @[u8],
+    timed: bool8
 ) -> i32
     blocks?
     terminates?
 {
+    mutable navigation: |timeline|::Navigation;
+    navigation.enabled = timed;
     let base: |url|::Target = |url|::prepare(address);
     mutable jobs: [|fetch|::Request; 1];
     mutable headers: [|fetch|::Block; 1];
@@ -85,7 +92,7 @@ machine load(
     jobs[0].capacity = body.length;
     let batch: |fetch|::Batch = match base.status == |url|::OK && |slice|::copy_bytes_range(address, @mutable jobs[0].url[..], 0, 0, address.length) {
         false -> |fetch|::Batch { outcome: |fetch|::REFUSED, .. },
-        true -> blocks? |fetch|::batch_with_headers(grant, @jobs[..], peer, peer, ca, 5000, @mutable body[..], @mutable headers[..])
+        true -> blocks? |timeline|::request(timed, grant, @jobs[..], peer, ca, 5000, @mutable body[..], @mutable headers[..], @mutable navigation.page)
     };
     let html_length: u64 = batch.responses[0].length;
     let result: i32 = match {
@@ -100,7 +107,7 @@ machine load(
                     mutable document: |storage|::Storage = move allocated;
                     let parsed: bool8 = |stream|::parse(@mutable body[..html_length], @mutable document);
                     let code: i32 = match parsed {
-                        true -> blocks? styles(@mutable document, grant, @base, ca, pins, peer),
+                        true -> blocks? styles(@mutable document, grant, @base, ca, pins, peer, @mutable navigation),
                         false -> 71
                     };
                     |storage|::release(move document);
@@ -117,7 +124,8 @@ machine styles(
     base: @|url|::Target,
     ca: @[u8],
     pins: @[|sheets|::Pin],
-    peer: @[u8]
+    peer: @[u8],
+    navigation: @mutable |timeline|::Navigation
 ) -> i32
     blocks?
     terminates?
@@ -133,15 +141,16 @@ machine styles(
         status != 0 || sheet_count == 0 -> status,
         sheet_count > 8 || !stage(@links, @mutable jobs, 0) -> 70,
         _ -> {
-            let batch: |fetch|::Batch = blocks? |fetch|::batch_with_headers(
+            let batch: |fetch|::Batch = blocks? |timeline|::request(
+                navigation.enabled,
                 grant,
                 @jobs[..sheet_count],
-                peer,
                 peer,
                 ca,
                 10000,
                 @mutable body[..],
-                @mutable headers[..sheet_count]
+                @mutable headers[..sheet_count],
+                @mutable navigation.styles
             );
             match {
                 batch.outcome == |fetch|::REFUSED -> 77,
@@ -150,9 +159,11 @@ machine styles(
             }
         }
     };
+    let emitted: bool8 = code != 0 || sheet_count > 8 || !navigation.enabled || |timeline|::write(navigation, sheet_count);
     transition {
         sheet_count > 8 -> 70,
         code != 0 -> code,
+        !emitted -> 74,
         _ -> |sheets|::render(document, @entries[..sheet_count])
     }
 }
