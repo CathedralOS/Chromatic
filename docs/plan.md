@@ -311,10 +311,38 @@ and merged as `36b25accec7a`. Validation used the reviewed head
 tests passed. At Chromatic `205f521` the compiler passed 346 tree cases,
 six native paint tests, eight protocol tests and nine native driver tests.
 The [projected field loan](https://github.com/CathedralOS/Omega/issues/30235)
-is tracked separately. [Omega #30249](https://github.com/CathedralOS/Omega/issues/30249)
-tracks a call using a slice selected from a literal, a field and a
-parameter. The control serializer currently passes the selected slice
-to a helper directly in each match arm.
+is tracked separately.
+
+[Omega #30252](https://github.com/CathedralOS/Omega/pull/30252) fixed
+[loan tracking for a slice selected from several sources](https://github.com/CathedralOS/Omega/issues/30249).
+The reviewed branch had been tested before a separate main update and
+missed the required rebase before merge. We repeated verification on
+the exact squash commit `4b4ddfdbdf3a62fc7128df039ab08fdfc56260ec`.
+All 1,123 focused compiler tests passed. A separate pre-merge borrow
+suite had passed 76 of 77, with the same diagnostic mismatch on the
+unmodified compiler recorded in [Omega #30255](https://github.com/CathedralOS/Omega/issues/30255).
+
+At Chromatic `9c920bb`, the merged compiler with its matching library
+passed 346 native tree cases, 12 session tests, six paint tests, 11
+native driver tests with an empty PATH and seven URL runner tests.
+Both native and Psi matched the URL baseline of 231 passed and 756
+unrun at that revision. The release compiler SHA-256 was
+`b945ebe0f0bb71268fde70979568f9172a42643a95e28d7935d284d09fccc186`.
+To reproduce, use the matching compiler and library with the following
+commands in a clean checkout of that Chromatic revision.
+
+```sh
+omega build build.omg </dev/null
+python3 tests/trees.py --backend native
+python3 tests/session.py -v
+python3 tests/paint.py -v
+node_path="$(command -v node)"
+PATH="" "$node_path" --test tools/automation/native.test.mjs
+omega build --build-dir build/url url_tests.omg </dev/null
+python3 tests/url_runner.py -v
+python3 tests/urls.py --backend native --check-baseline
+python3 tests/urls.py --backend psi --check-baseline
+```
 
 [Omega #30250](https://github.com/CathedralOS/Omega/issues/30250)
 tracks a rejected cursor postcondition when a different transition arm
