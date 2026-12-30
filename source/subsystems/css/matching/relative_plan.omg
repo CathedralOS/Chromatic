@@ -2,8 +2,6 @@ use subsystems/css/matching/logical_plan.omg as logic;
 use subsystems/css/matching/complex.omg;
 use subsystems/css/matching/structural.omg;
 use subsystems/css/matching/tokens.omg as lex;
-use subsystems/css/selectors.omg;
-use subsystems/dom/tree.omg;
 
 // Each step owns a distinct bit. A nonterminal step can only use a
 // witness already marked by its successor in the same chain.
@@ -249,6 +247,50 @@ machine predicates(
     result
 }
 
+// Reserve the witness first. Its argument lists follow immediately,
+// so the reverse walk settles every predicate before testing the witness.
+// The next free bit then belongs to the successor of this chain.
+machine witness(
+    buffer: @mutable Buffer,
+    input: @[u8],
+    axis: |structural|::Axis,
+    start: u64,
+    stop: u64,
+    terminal: bool8
+) -> Result
+    requires start <= stop, stop <= input.length, buffer.count < buffer.steps.length
+    reaches none
+{
+    mutable spans: [|structural|::Relative; 64];
+    mutable needs: |structural|::Needs;
+    let result: Result = match {
+        !|complex|::requirement(@input[start..stop], @mutable spans[..], @mutable needs) -> Result::Invalid,
+        needs.pseudo_element || needs.relative_count > spans.length -> Result::Invalid,
+        _ -> {
+            let index: u64 = buffer.count;
+            mutable step: Step;
+            step.axis = axis;
+            step.start = start;
+            step.stop = stop;
+            step.needs = needs;
+            let mask: u64 = reserve(buffer, step);
+            match predicates(buffer, input, start, stop, @spans[..needs.relative_count], 0) {
+                Result::Invalid -> Result::Invalid,
+                Result::Limit -> Result::Limit,
+                Result::Ready { mask as nested } -> {
+                    buffer.steps[index].predicates = nested;
+                    buffer.steps[index].successor = match terminal {
+                        true -> 0,
+                        false -> buffer.free
+                    };
+                    Result::Ready { mask: mask }
+                }
+            }
+        }
+    };
+    result
+}
+
 // Parse left to right in source order. Only the leading steps of
 // alternatives contribute to the enclosing compound's mask.
 machine append(
@@ -284,60 +326,27 @@ machine append(
                     match {
                         stop <= start || stop > input.length -> Result::Invalid,
                         _ -> {
-                            mutable probe: |structural|::Context;
-                            probe.space = |tree|::Space::Html;
-                            probe.available = true;
-                            mutable needs: |structural|::Needs;
-                            mutable spans: [|structural|::Relative; 64];
-                            let rank: u64 = |selectors|::capture(
-                                @mutable spans[..],
-                                @mutable needs,
-                                probe,
-                                "",
-                                |tree|::Mode::NoQuirks,
-                                @input[start..stop],
-                                "html",
-                                ""
-                            );
                             let next: u64 = |lex|::trivia(input, stop);
+                            let terminal: bool8 = next == input.length || (next < input.length && input[next] == 44);
                             match {
-                                rank == 0 || needs.pseudo_element || needs.relative_count > spans.length -> Result::Invalid,
                                 next < stop || next > input.length -> Result::Invalid,
-                                _ -> {
-                                    let terminal: bool8 = next == input.length || (next < input.length && input[next] == 44);
-                                    let index: u64 = buffer.count;
-                                    mutable step: Step;
-                                    step.axis = axis;
-                                    step.start = start;
-                                    step.stop = stop;
-                                    step.needs = needs;
-                                    let mask: u64 = reserve(buffer, step);
-                                    let selected: u64 = match first {
-                                        true -> heads | mask,
-                                        false -> heads
-                                    };
-                                    match predicates(buffer, input, start, stop, @spans[..needs.relative_count], 0) {
+                                _ ->
+                                    match witness(buffer, input, axis, start, stop, terminal) {
                                         Result::Invalid -> Result::Invalid,
                                         Result::Limit -> Result::Limit,
-                                        Result::Ready { mask as nested } ->
+                                        Result::Ready { mask } -> {
+                                            let selected: u64 = match first {
+                                                true -> heads | mask,
+                                                false -> heads
+                                            };
                                             match {
-                                                index >= buffer.steps.length -> Result::Invalid,
-                                                _ -> {
-                                                    buffer.steps[index].predicates = nested;
-                                                    buffer.steps[index].successor = match terminal {
-                                                        true -> 0,
-                                                        false -> buffer.free
-                                                    };
-                                                    match {
-                                                        next >= input.length -> Result::Ready { mask: selected },
-                                                        terminal -> append(buffer, input, next + 1, true, selected),
-                                                        next == stop && input[next] != 62 && input[next] != 43 && input[next] != 126 -> Result::Invalid,
-                                                        _ -> append(buffer, input, next, false, selected)
-                                                    }
-                                                }
+                                                next >= input.length -> Result::Ready { mask: selected },
+                                                terminal -> append(buffer, input, next + 1, true, selected),
+                                                next == stop && input[next] != 62 && input[next] != 43 && input[next] != 126 -> Result::Invalid,
+                                                _ -> append(buffer, input, next, false, selected)
                                             }
+                                        }
                                     }
-                                }
                             }
                         }
                     }
