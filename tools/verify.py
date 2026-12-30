@@ -36,6 +36,7 @@ def checks():
         ("accessibility", "semantics_tests", "build/accessibility/semantics"),
         ("control-row", "control_row_tests", "build/control-row/control_row"),
         ("ahem-css", "ahem_css_tests", "build/ahem-css/ahem_css_tests"),
+        ("ink", "ink_tests", "build/ink/ink_tests"),
         ("scan", "scan_tests", "build/scan/scan_tests"),
         ("outline-unit", "outline_tests", "build/outline-unit/outline_tests"),
         ("glyphs", "glyph_tests", "build/glyphs/glyph_tests"),
