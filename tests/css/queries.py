@@ -155,9 +155,38 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'main > :not(:is(p, :where(a)))'), [5])
         self.assertEqual(query(source, ':is(' * 16 + 'p' + ')' * 16), [4, 6, 7])
         self.assertEqual(query(source, '::slotted(:is(p, b))'), [])
+        self.assertEqual(query('<p>', ':is(p, div > i)'), [3])
+
+    def test_complex_arguments(self):
+        source = ('<!doctype html><main><p class=x></p><div><i></i></div><div><i></i></div>'
+                  '<input type=checkbox required></main>')
+        for selector, expected in [
+            (':is(p, div > i)', [4, 6, 8]), ('main > :not(.x > b)', [4, 5, 7, 9]),
+            (r'i:\69 s(.x ~ div > i)', [6, 8]), ('i:not(.x + div > i)', [8]),
+            ('div:has(:is(.x ~ div i))', [5, 7]), ('main:has(> :where(.x + div) > i)', [3]),
+            ('div:has(> :is(div > i):not(.x + div i))', [7]),
+            ('div:has(i):where(.x ~ div):not(.x + div)', [7]),
+            ('div:is(.x + div):has(i), i:where(.x + div + div i)', [5, 8]),
+            ('div:has(> :is(div:nth-of-type(2) i:first-child))', [7]),
+            (':is(div + input:invalid)', [9]), ('main:has(:where(div + :invalid))', [3]),
+            ('i:is([id=">"] i, p/**/+/**/div > i)', [6]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(source, selector), expected)
+
+    def test_complex_argument_limits(self):
+        args = ','.join(['p > i'] * 32)
+        self.assertEqual(query('<p><i>', f':is({args})'), [4])
+        self.assertEqual(query('<p><i>', 'p:has(:where(p > i))' + ':has(i)' * 62), [3])
+        for selector in (f':not({args},p)', ':is(p > i, i::before)', ':has(:is(p > :has(i)))',
+                         ':is(p > i):where(p > i, + b)', ':has(:where(p > i))' + ':has(i)' * 63):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', '*, ' + selector],
+                             input=b'<p><i>', stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
 
     def test_matches_any_limits(self):
-        for selector in (':is(p, div > i)', ':where(p, :unknown)', ':is(p, [x=])',
+        for selector in (':is(p, div > > i)', ':where(p, :unknown)', ':is(p, [x=])',
                          ':where(p::before)', ':not(:is(.x),)',
                          ':is(p', ':where(p))', '::is(p)', ':is(p,) b,', ':where(' * 17 + 'p' + ')' * 17):
             with self.subTest(selector=selector):
@@ -183,11 +212,12 @@ class SelectorQueries(unittest.TestCase):
             with self.subTest(selector=selector):
                 self.assertEqual(query(html, selector), expected)
         self.assertEqual(query(html, ':not(' * 16 + 'p' + ')' * 16), [4, 6, 7])
+        self.assertEqual(query('<p>', ':not(.x > b)'), [0, 1, 2, 3])
 
     def test_negation_refusal(self):
         for selector in (':not()', ':not(/**/)', ':not(,p)', ':not(p,)', ':not(p,,i)',
                          ':not(p:not())', ':not(:before)', ':not(i::after)', ':not(i::after, p)',
-                         ':not([a=])', ':not(.x, :unknown)', ':not(>)', ':not(.x > b)',
+                         ':not([a=])', ':not(.x, :unknown)', ':not(>)', ':not(.x > > b)',
                          ':not(p))', ':not(p', ':not(' * 17 + 'p' + ')' * 17):
             with self.subTest(selector=selector):
                 result = run([ROOT / "build/chromatic", "query", f'*, {selector}'],

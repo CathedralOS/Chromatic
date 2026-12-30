@@ -1,7 +1,7 @@
+use subsystems/css/matching/logical_plan.omg as logic;
+use subsystems/css/matching/complex.omg;
 use subsystems/css/matching/structural.omg;
 use subsystems/css/matching/tokens.omg as lex;
-use subsystems/css/selectors.omg;
-use subsystems/dom/tree.omg;
 
 // Each step owns a distinct bit. A nonterminal step can only use a
 // witness already marked by its successor in the same chain.
@@ -12,9 +12,12 @@ public data Step [copy] {
     needs: |structural|::Needs;
     mask: u64;
     successor: u64;
+    arguments: |logic|::Range;
+    predicates: u64;
 }
 
-public data Buffer [copy] {
+public data Buffer {
+    lists: |logic|::Lists;
     steps: [Step; 64];
     count: u64;
     free: u64;
@@ -30,15 +33,71 @@ data Result [copy] {
     case Limit;
 }
 
-public data Groups [copy] {
+data Groups [copy] {
     case Ready(starts: u64, heads: u64);
     case Invalid;
     case Limit;
 }
 
+public machine parse(
+    input: @[u8],
+    parts: @mutable [|complex|::Part],
+    buffer: @mutable Buffer
+) -> |complex|::Parse
+    reaches none
+{
+    mutable spans: [|structural|::Relative; 64];
+    let result: |complex|::Parse = match |complex|::split(input, parts, @mutable spans[..]) {
+        |complex|::Parse::Unsupported -> |complex|::Parse::Unsupported,
+        |complex|::Parse::Limit -> |complex|::Parse::Limit,
+        |complex|::Parse::Ready { count } ->
+            match {
+                count > parts.length -> |complex|::Parse::Limit,
+                _ -> attach(buffer, input, @mutable parts[..count], @spans[..], 0)
+            }
+    };
+    result
+}
+
+// Each part consumes exactly its own spans from the front of the queue.
+machine attach(
+    buffer: @mutable Buffer,
+    input: @[u8],
+    parts: @mutable [|complex|::Part],
+    spans: @[|structural|::Relative],
+    index: u64
+) -> |complex|::Parse
+    requires index <= parts.length
+    terminates by parts.length - index
+    reaches none
+{
+    let result: |complex|::Parse = match {
+        index == parts.length -> |complex|::Parse::Ready { count: index },
+        _ -> {
+            let part: |complex|::Part = parts[index];
+            let size: u64 = part.needs.relative_count;
+            match {
+                size > spans.length -> |complex|::Parse::Limit,
+                size == 0 -> attach(buffer, input, parts, spans, index + 1),
+                _ ->
+                    match collect(buffer, input, part.start, part.stop, @spans[..size], 0, 0) {
+                        Groups::Invalid -> |complex|::Parse::Unsupported,
+                        Groups::Limit -> |complex|::Parse::Limit,
+                        Groups::Ready { starts, heads } -> {
+                            parts[index].starts = starts;
+                            parts[index].mask = heads;
+                            attach(buffer, input, parts, @spans[size..], index + 1)
+                        }
+                    }
+            }
+        }
+    };
+    result
+}
+
 // Record the boundary of each :has() and the union of its alternative
 // heads. The document index still uses one bit per relative compound.
-public machine collect(
+machine collect(
     buffer: @mutable Buffer,
     input: @[u8],
     start: u64,
@@ -77,11 +136,157 @@ machine include(
     reaches none
 {
     let result: Result = match {
+        span.logical -> nested_argument(buffer, input, start, stop, span),
         start >= stop -> Result::Invalid,
         stop > input.length -> Result::Invalid,
         span.start >= span.stop -> Result::Invalid,
         span.stop > stop - start -> Result::Invalid,
         _ -> append(buffer, @input[..start + span.stop], start + span.start, true, 0)
+    };
+    result
+}
+
+machine reserve(
+    buffer: @mutable Buffer,
+    step: Step
+) -> u64
+    requires buffer.count < buffer.steps.length
+    reaches none
+{
+    let mask: u64 = match buffer.count == 0 {
+        true -> 1,
+        false -> buffer.free
+    };
+    let needs: |structural|::Needs = step.needs;
+    let index: u64 = buffer.count;
+    buffer.steps[index] = step;
+    buffer.steps[index].mask = mask;
+    buffer.position = buffer.position || needs.position;
+    buffer.typed = buffer.typed || needs.earlier_type || needs.later_type;
+    buffer.checked = buffer.checked || needs.checked;
+    buffer.validity = buffer.validity || needs.validity;
+    buffer.free = match mask <= 0x7fffffffffffffff {
+        true -> mask << 1,
+        false -> 0
+    };
+    buffer.count = index + 1;
+    mask
+}
+
+machine logical(
+    buffer: @mutable Buffer,
+    input: @[u8],
+    start: u64,
+    stop: u64
+) -> Result
+    reaches none
+{
+    let result: Result = match {
+        start >= stop || stop > input.length -> Result::Invalid,
+        buffer.count >= buffer.steps.length -> Result::Limit,
+        _ ->
+            match |logic|::compile(@mutable buffer.lists, @input[start..stop]) {
+                |logic|::Result::Invalid -> Result::Invalid,
+                |logic|::Result::Limit -> Result::Limit,
+                |logic|::Result::Ready { range, needs } -> {
+                    mutable step: Step;
+                    step.start = start;
+                    step.stop = stop;
+                    step.needs = needs;
+                    step.arguments = range;
+                    let mask: u64 = reserve(buffer, step);
+                    Result::Ready { mask: mask }
+                }
+            }
+    };
+    result
+}
+
+machine nested_argument(
+    buffer: @mutable Buffer,
+    input: @[u8],
+    start: u64,
+    stop: u64,
+    span: |structural|::Relative
+) -> Result
+    reaches none
+{
+    let result: Result = match {
+        !span.logical -> Result::Invalid,
+        start >= stop -> Result::Invalid,
+        stop > input.length -> Result::Invalid,
+        span.start >= span.stop -> Result::Invalid,
+        span.stop > stop - start -> Result::Invalid,
+        _ -> logical(buffer, input, start + span.start, start + span.stop)
+    };
+    result
+}
+
+// Each complex logical list inside a relative step contributes one
+// predicate bit. Nested :has() remains invalid.
+machine predicates(
+    buffer: @mutable Buffer,
+    input: @[u8],
+    start: u64,
+    stop: u64,
+    spans: @[|structural|::Relative],
+    mask: u64
+) -> Result
+    terminates by spans.length
+    reaches none
+{
+    let result: Result = match {
+        spans.length == 0 -> Result::Ready { mask: mask },
+        _ ->
+            match nested_argument(buffer, input, start, stop, spans[0]) {
+                Result::Invalid -> Result::Invalid,
+                Result::Limit -> Result::Limit,
+                Result::Ready { mask as bit } -> predicates(buffer, input, start, stop, @spans[1..], mask | bit)
+            }
+    };
+    result
+}
+
+// Reserve the witness first. Its argument lists follow immediately,
+// so the reverse walk settles every predicate before testing the witness.
+// The next free bit then belongs to the successor of this chain.
+machine witness(
+    buffer: @mutable Buffer,
+    input: @[u8],
+    axis: |structural|::Axis,
+    start: u64,
+    stop: u64,
+    terminal: bool8
+) -> Result
+    requires start <= stop, stop <= input.length, buffer.count < buffer.steps.length
+    reaches none
+{
+    mutable spans: [|structural|::Relative; 64];
+    mutable needs: |structural|::Needs;
+    let result: Result = match {
+        !|complex|::requirement(@input[start..stop], @mutable spans[..], @mutable needs) -> Result::Invalid,
+        needs.pseudo_element || needs.relative_count > spans.length -> Result::Invalid,
+        _ -> {
+            let index: u64 = buffer.count;
+            mutable step: Step;
+            step.axis = axis;
+            step.start = start;
+            step.stop = stop;
+            step.needs = needs;
+            let mask: u64 = reserve(buffer, step);
+            match predicates(buffer, input, start, stop, @spans[..needs.relative_count], 0) {
+                Result::Invalid -> Result::Invalid,
+                Result::Limit -> Result::Limit,
+                Result::Ready { mask as nested } -> {
+                    buffer.steps[index].predicates = nested;
+                    buffer.steps[index].successor = match terminal {
+                        true -> 0,
+                        false -> buffer.free
+                    };
+                    Result::Ready { mask: mask }
+                }
+            }
+        }
     };
     result
 }
@@ -121,54 +326,27 @@ machine append(
                     match {
                         stop <= start || stop > input.length -> Result::Invalid,
                         _ -> {
-                            mutable probe: |structural|::Context;
-                            probe.space = |tree|::Space::Html;
-                            probe.available = true;
-                            mutable needs: |structural|::Needs;
-                            let rank: u64 = |selectors|::match_at(@mutable needs, probe, "", |tree|::Mode::NoQuirks, @input[start..stop], "html", "");
                             let next: u64 = |lex|::trivia(input, stop);
+                            let terminal: bool8 = next == input.length || (next < input.length && input[next] == 44);
                             match {
-                                rank == 0 || needs.pseudo_element || needs.relative_count != 0 -> Result::Invalid,
                                 next < stop || next > input.length -> Result::Invalid,
-                                _ -> {
-                                    let terminal: bool8 = next == input.length || (next < input.length && input[next] == 44);
-                                    let mask: u64 = match buffer.count == 0 {
-                                        true -> 1,
-                                        false -> buffer.free
-                                    };
-                                    let free: u64 = match mask <= 0x7fffffffffffffff {
-                                        true -> mask << 1,
-                                        false -> 0
-                                    };
-                                    let successor: u64 = match terminal {
-                                        true -> 0,
-                                        false -> free
-                                    };
-                                    let selected: u64 = match first {
-                                        true -> heads | mask,
-                                        false -> heads
-                                    };
-                                    buffer.steps[buffer.count] = Step {
-                                        axis: axis,
-                                        start: start,
-                                        stop: stop,
-                                        needs: needs,
-                                        mask: mask,
-                                        successor: successor
-                                    };
-                                    buffer.position = buffer.position || needs.position;
-                                    buffer.typed = buffer.typed || needs.earlier_type || needs.later_type;
-                                    buffer.checked = buffer.checked || needs.checked;
-                                    buffer.validity = buffer.validity || needs.validity;
-                                    buffer.free = free;
-                                    buffer.count = buffer.count + 1;
-                                    match {
-                                        next >= input.length -> Result::Ready { mask: selected },
-                                        terminal -> append(buffer, input, next + 1, true, selected),
-                                        next == stop && input[next] != 62 && input[next] != 43 && input[next] != 126 -> Result::Invalid,
-                                        _ -> append(buffer, input, next, false, selected)
+                                _ ->
+                                    match witness(buffer, input, axis, start, stop, terminal) {
+                                        Result::Invalid -> Result::Invalid,
+                                        Result::Limit -> Result::Limit,
+                                        Result::Ready { mask } -> {
+                                            let selected: u64 = match first {
+                                                true -> heads | mask,
+                                                false -> heads
+                                            };
+                                            match {
+                                                next >= input.length -> Result::Ready { mask: selected },
+                                                terminal -> append(buffer, input, next + 1, true, selected),
+                                                next == stop && input[next] != 62 && input[next] != 43 && input[next] != 126 -> Result::Invalid,
+                                                _ -> append(buffer, input, next, false, selected)
+                                            }
+                                        }
                                     }
-                                }
                             }
                         }
                     }

@@ -223,12 +223,11 @@ The grammar inside each function still applies. For example, an escaped
 function name does not enable escapes in the numeric formula.
 
 Document queries accept [negation](https://drafts.csswg.org/selectors-4/#negation)
-over a list of compounds. For example, `p:not(.note, [hidden])` selects
+over a list of selectors. For example, `p:not(.note, [hidden])` selects
 paragraphs with neither condition. The [compound scanner](../source/subsystems/css/selectors.omg)
 keeps the enclosing match and list result in a stack of 16 frames.
 It checks every argument even after a match. Empty arguments, invalid
 list members, pseudo-elements and deeper nesting reject the whole query.
-Combinators inside negation remain unsupported.
 
 The [matches-any](https://drafts.csswg.org/selectors-4/#matches) selectors
 `:is()` and `:where()` share the same stack. For example,
@@ -236,8 +235,24 @@ The [matches-any](https://drafts.csswg.org/selectors-4/#matches) selectors
 without a hidden attribute. CSS visibility and actionability require
 separate checks. An empty alternative contributes no matches, so
 `:where(,a,)` selects anchors and `:is()` selects nothing. The native
-query rejects unsupported nonempty arguments, including combinators
-inside these functions. Full forgiving parsing remains open.
+query rejects unsupported nonempty arguments. Full forgiving parsing
+remains open.
+
+For a list with combinators, the [logical argument planner](../source/subsystems/css/matching/logical_plan.omg)
+prepares the same [complex selectors](../source/subsystems/css/matching/complex.omg)
+used by the outer query. For example, `div:has(:is(p + div i))` matches
+a div containing an i that descends from a div immediately after a p.
+The [relationship matcher](../source/subsystems/css/matching/relationships.omg)
+tests each candidate within the original query scope. A match marks that
+element. Subsequent relative steps can use the mark to find anchors.
+
+Complex lists work directly in a compound, including a relative step.
+The lists share a budget of 64 argument compounds per query. Each list
+uses one bit of the same 64-bit index as relative steps. Empty alternatives,
+pseudo-elements and further indexed predicates inside a complex list
+refuse the whole query. The stylesheet matcher still accepts only compound
+alternatives. The [comparison](../tests/css/query_blink.py) tests all
+192 combinations of three functions, eight lists and eight contexts.
 
 Queries accept [`:has()`](https://drafts.csswg.org/selectors-4/#relational)
 with relative selector lists. For example, `label:has(> :checked)`
@@ -248,7 +263,7 @@ on a nested element therefore returns its parent.
 
 The [relative index](../source/subsystems/css/matching/relative.omg)
 uses one 64-bit word per DOM slot for the duration of a query that
-uses `:has()`. Each relative compound gets a bit. Matching elements
+uses `:has()` or complex logical arguments. Each relative compound gets a bit. Matching elements
 mark their parents, ancestors or preceding siblings in the active tree.
 Marking stops at an existing bit because earlier nodes on that path
 were already covered. Both sides share the same [compound evaluation](../source/subsystems/css/matching/subject.omg),
@@ -270,7 +285,7 @@ both descendants while `div:has(i, b)` requires either one. They can
 appear in either tree order.
 
 Native rejects nested `:has()`, pseudo-elements in the argument
-and more than 64 relative compounds across the entire selector list. Each argument
+and queries exceeding the shared 64-bit limit. Each argument
 must close with a parenthesis. Stylesheets do not yet support `:has()`.
 
 Document queries support [namespace prefixes](https://drafts.csswg.org/selectors-4/#type-ns)
@@ -677,11 +692,11 @@ all 53 assertions.
 
 | WPT page | Native passes | Unsupported | Wrong result |
 | --- | ---: | ---: | ---: |
-| `css/selectors/has-basic.html` | 16/18 | 2 | 0 |
+| `css/selectors/has-basic.html` | 18/18 | 0 | 0 |
 | `css/selectors/has-relative-argument.html` | 35/35 | 0 | 0 |
 
-Rows 8 and 9 of `has-basic.html` require complex selectors inside
-`:is()` and remain unsupported. Row numbers follow the test calls in source
+Rows 8 and 9 of `has-basic.html` exercise
+`:has(:is(.target ~ .sibling .descendant))`. Row numbers follow the test calls in source
 order, starting at one. The [inventory](inventory.json) pins the
 exact rows for each backend.
 

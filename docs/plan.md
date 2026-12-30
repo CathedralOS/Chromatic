@@ -403,8 +403,10 @@ relative chains inside `:has()` across all four combinators. It agrees
 with Chromium on all 88 single-step queries, 264 chain and list queries
 and 196 queries with multiple predicates. In particular,
 `:is(div:has(input), svg:has(a))` returns positions 5 and 13 on both
-backends. Native passes 51/53 cases in two WPT fixtures for `:has()`.
-Complex selectors inside `:is()` remain open.
+backends. Native passes 53/53 cases in two WPT fixtures for `:has()`.
+[Complex arguments](rendering.md#document-queries) in `:is()`, `:where()`
+and `:not()` agree with Chromium on 192/192 additional comparisons.
+Further nesting and full forgiving parsing remain open.
 For mixed HTML, SVG and MathML documents, [tag lookup](../source/subsystems/dom/elements.omg)
 supports qualified names and namespace lookups. Class lookup also
 uses the same element records and document order. Only full quirks
@@ -732,6 +734,14 @@ The [inventory](inventory.json) now pins that revision. See the
 [combined run](verification/085de5a/README.md) and
 [downstream verification](verification/73c1f5b/README.md) for the two
 evaluated trees, reproduction steps and remaining differences.
+
+[Omega #30476](https://github.com/CathedralOS/Omega/issues/30476) asks
+how distinct recursive call sites may transfer a narrowing exclusive
+slice. The pinned compiler accepts a single call after the branches
+join and rejects the same transfer from two mutually exclusive arms.
+The [selector list compiler](../source/subsystems/css/matching/complex.omg)
+keeps one mutable slice and advances a checked offset. Revisit the
+reduced examples when the ownership rule is clarified.
 
 ## Integration
 
