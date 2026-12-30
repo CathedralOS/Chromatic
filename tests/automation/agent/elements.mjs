@@ -182,3 +182,50 @@ test('namespace reads use the expanded name on the original element', async () =
     });
   }
 });
+
+test('namespace collections share handles across HTML, SVG and MathML', async () => {
+  const svg = 'http://www.w3.org/2000/svg';
+  const math = 'http://www.w3.org/1998/Math/MathML';
+  const html = 'http://www.w3.org/1999/xhtml';
+  const source = '<!doctype html><a id=outer></a><svg><a id=inner>SVG</a>' +
+    '<lineargradient/><foreignObject><a>HTML</a></foreignObject></svg>' +
+    '<math><mi>x</mi></math><template><a>hidden</a></template>' +
+    '<form name=getElementsByTagNameNS><input name=querySelectorAll></form>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(source);
+      const find = page.getElementsByTagNameNS;
+      const anchors = await find('*', 'a');
+      assert.equal(anchors.backend, backend);
+      assert.equal(anchors.projection, 'document-elements');
+      assert.deepEqual(anchors.nodes.map(node => node.ordinal), [3, 5, 8]);
+      const [outer, inner, embedded] = anchors.nodes;
+      assert.deepEqual(await page.getElementById('inner'), inner);
+      assert.deepEqual((await find(svg, 'a')).nodes, [inner]);
+      assert.deepEqual((await find(html, 'a')).nodes, [outer, embedded]);
+      assert.deepEqual((await find(svg, '*')).nodes.map(node => node.ordinal), [4, 5, 6, 7]);
+      assert.deepEqual((await find(math, '*')).nodes.map(node => node.ordinal), [9, 10]);
+      assert.deepEqual((await find(svg, 'linearGradient')).nodes.map(node => node.ordinal), [6]);
+      assert.equal(await page.textContent(inner.handle), 'SVG');
+      assert.equal(await page.textContent(embedded.handle), 'HTML');
+      for (const [ns, local] of [[null, '*'], ['', '*'], ['urn:other', 'a'],
+        [svg, 'lineargradient'], [html, 'A'], ['*', ''], ['*', 'a, input'], [svg, 'a\u0000']]) {
+        assert.deepEqual((await find(ns, local)).nodes, []);
+      }
+      for (const invalid of [4, {}, '\ud800', undefined]) {
+        await assert.rejects(find(invalid, 'a'), TypeError);
+        await assert.rejects(find(svg, invalid), TypeError);
+      }
+      await assert.rejects(find(null, null), TypeError);
+      await assert.rejects(find('é'.repeat(513), '*'), RangeError);
+      await assert.rejects(find('*', 'é'.repeat(513)), RangeError);
+      await page.replaceContent('<table><div></div></table>' + '<br>'.repeat(256));
+      await assert.rejects(page.textContent(inner.handle), /stale/);
+      await assert.rejects(find('*', '*'), /256/);
+      assert.deepEqual(await find(html, 'div'), await page.queryAll('div'));
+      assert.equal((await find(html, 'div')).nodes[0].ordinal, 3);
+      assert.deepEqual(await find('*', 'br'), await page.queryAll('br'));
+      await page.close();
+    });
+  }
+});

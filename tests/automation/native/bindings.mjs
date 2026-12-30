@@ -154,3 +154,10 @@ test('attribute frames distinguish absence from truncation and empty values', as
     assert.throws(() => decodeAttribute(Buffer.from(invalid)), /frame/);
   }
 });
+
+test('element namespace frames have two UTF-8 fields without a handle', async () => {
+  const {tagNSRequest} = await import('../../../tools/automation/queries.mjs');
+  assert.deepEqual([...tagNSRequest(null, '*')], [85, 0, 0, 0, 0, 0, 0, 0, 1, 42]);
+  assert.deepEqual([...tagNSRequest('*', 'é')], [85, 0, 0, 0, 1, 42, 0, 0, 0, 2, 195, 169]);
+  assert.throws(() => tagNSRequest('*', 'é'.repeat(513)), RangeError);
+});

@@ -68,6 +68,7 @@ export async function openPage(create, assertActive, html, loader, navigation = 
         return doc.setFragment(text);
       }),
     }),
+    getElementsByTagNameNS: (namespace, local) => enqueue(doc => doc.getElementsByTagNameNS(namespace, local)),
     getElementById: key => enqueue(doc => {
       if (typeof key !== 'string' || !key.isWellFormed()) throw new TypeError('Expected a well-formed ID');
       if (Buffer.byteLength(key) > 1024) throw new RangeError('ID exceeds 1024 bytes');

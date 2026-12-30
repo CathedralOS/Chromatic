@@ -5,7 +5,7 @@ import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {
-  idRequest, queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
+  idRequest, tagNSRequest, queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
   decodeAttribute, querySnapshots,
 } from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
@@ -137,6 +137,11 @@ async function openSession(documents, assertActive, html, executable, profile, l
       const payload = await exchange(idRequest(key));
       if (!payload) throw new Error('Unsupported native element ID');
       return queries.first(decodeMatches(payload));
+    }),
+    getElementsByTagNameNS: (namespace, local) => timed(async () => {
+      const payload = await exchange(tagNSRequest(namespace, local));
+      if (!payload) throw new RangeError('Query exceeds 256 matches');
+      return queries.project(decodeMatches(payload));
     }),
     query: selector => find(selector, true),
     queryAll: selector => find(selector, false),
