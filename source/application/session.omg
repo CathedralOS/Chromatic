@@ -2,17 +2,97 @@ use source/application/controls.omg;
 use source/application/frame.omg;
 use source/application/output.omg;
 use source/application/styles.omg;
+use source/subsystems/accessibility/semantics.omg;
 use source/subsystems/dom/tree.omg;
+use source/subsystems/layout/control_row.omg;
 use {system}/virtual_memory/virtual_memory.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
 use {system}/console/console.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {omega}/language/core/authority/process_authority.omg as process;
 
-// One immutable document per process. Only control bytes read after the
-// declared HTML length select operations. Unsupported layout is recoverable.
+const QUIT: u8 = 81;
+const PNG: u8 = 80;
+const SNAPSHOT: u8 = 83;
+const BOUNDS: u8 = 66;
+
+data Projection [copy] {
+    case Pending;
+    case Unsupported;
+    case Ready;
+}
+
+data State {
+    projection: Projection;
+}
+
+machine query_bounds(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @[|semantics|::Row],
+    projection: Projection
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput
+{
+    mutable data_bytes: [u8; 4];
+    let result: i32 = match blocks? |frame|::read_word(@mutable data_bytes[..], 0) {
+        |frame|::Integer::Invalid -> 64,
+        |frame|::Integer::Failed -> 74,
+        |frame|::Integer::Ready { size as id } -> {
+            match {
+                !(projection in Projection::Ready) || id == 0 || id >= rows.length -> 65,
+                _ -> {
+                    let box: |control_row|::Bounds = |control_row|::locate(nodes, bytes, rows, id);
+                    |controls|::bounds(box)
+                }
+            }
+        }
+    };
+    result
+}
+
+// Project once on the first snapshot. Only a successful projection
+// authorizes subsequent operations on document-local control IDs.
+machine request(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [|semantics|::Row],
+    state: @mutable State,
+    command: u8
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let result: i32 = match {
+        command == PNG -> |styles|::document(|output|::Output::Session, nodes, bytes),
+        command == BOUNDS -> blocks? query_bounds(nodes, bytes, rows, state.projection),
+        command != SNAPSHOT -> 64,
+        rows.length == 0 -> 70,
+        _ -> {
+            match state.projection in Projection::Pending {
+                true -> {
+                    state.projection = match |semantics|::project(nodes, bytes, rows) {
+                        true -> Projection::Ready,
+                        false -> Projection::Unsupported
+                    };
+                },
+                false -> {}
+            };
+            match state.projection in Projection::Ready {
+                true -> |controls|::snapshot(rows, bytes),
+                false -> 65
+            }
+        }
+    };
+    result
+}
+
 machine listen(
     nodes: @[|tree|::Node],
-    bytes: @[u8]
+    bytes: @[u8],
+    rows: @mutable [|semantics|::Row],
+    state: @mutable State
 ) -> i32
     blocks?
     terminates?
@@ -23,16 +103,13 @@ machine listen(
         |fs|::IoResult::Error { kind as _ } -> 74,
         |fs|::IoResult::Ok { count } -> {
             match {
-                count == 0 || op[0] == 81 -> 0, // EOF or Q
-                op[0] != 80 && op[0] != 83 -> 65,
+                count == 0 || op[0] == QUIT -> 0,
                 _ -> {
-                    let code: i32 = match op[0] {
-                        83 -> |controls|::snapshot(nodes, bytes),
-                        _ -> |styles|::document(|output|::Output::Session, nodes, bytes)
-                    };
+                    let code: i32 = blocks? request(nodes, bytes, rows, state, op[0]);
                     match {
+                        code == 64 -> 65,
                         code == 65 && |frame|::header(65, 0) != 0 -> 74,
-                        code == 0 || code == 65 -> blocks? listen(nodes, bytes),
+                        code == 0 || code == 65 -> blocks? listen(nodes, bytes, rows, state),
                         _ -> code
                     }
                 }
@@ -50,9 +127,19 @@ public machine serve(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
-    let code: i32 = match |frame|::header(0, 0) == 0 {
-        false -> 74,
-        true -> blocks? listen(nodes, bytes)
+    let status: i32 = match |buffer|::allocate_zeroed::<|semantics|::Row>(nodes.length) {
+        |buffer|::CreateOutcome::Failed -> 71,
+        |buffer|::CreateOutcome::Ok { buffer as owned } -> {
+            mutable table: |buffer|::DynamicBuffer<|semantics|::Row> = move owned;
+            let rows: @mutable [|semantics|::Row] = |buffer|::as_mut_slice::<|semantics|::Row>(@mutable table);
+            mutable state: State;
+            let code: i32 = match |frame|::header(0, 0) == 0 {
+                false -> 74,
+                true -> blocks? listen(nodes, bytes, rows, @mutable state)
+            };
+            |buffer|::release::<|semantics|::Row>(move table);
+            code
+        }
     };
-    code
+    status
 }

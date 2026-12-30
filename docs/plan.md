@@ -135,8 +135,15 @@ across captures. A process exit invalidates the page. The initial native
 form-control snapshot uses document-scoped handles and matches 13
 textbox and checkbox records in eight fixtures against the corresponding
 subset of Chromium's AX tree. A disabled text input with readonly set
-reports disabled with the AX readonly field false. Next, measure input
-geometry and actionability before adding targeted native input. Compare
+reports disabled with the AX readonly field false.
+
+The [single-line control layout](../source/subsystems/layout/control_row.omg)
+matches 150 input rectangles in 30 documents on pinned Chromium. At scale
+one, unstyled checkboxes occupy 13×13 pixels with 20px horizontal advance.
+Text fields occupy 185×21 and start one pixel lower when the same line
+contains a checkbox. The observed collapsed gap is 4px. Reject wrapping
+and wrappers until general inline layout and font metrics replace these
+Linux defaults. Next, use supported rectangles to gate native input. Compare
 shared workflows and exercise revocation across navigations. Grow the rendering
 suite with stylesheet cascade, more box types, shaped text and WPT
 reference pairs. Measure stage time and peak storage independently.

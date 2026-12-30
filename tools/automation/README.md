@@ -140,7 +140,12 @@ from the repository root. All multi-byte integers use big-endian byte order.
    two UTF-8 strings. The low four bits indicate checkbox, checked,
    disabled and read-only, respectively. Each index belongs to this
    process only. The public API replaces it with an opaque handle.
-5. Send ASCII `Q` or close stdin to release the document. No response follows.
+5. After a successful snapshot send `B` and a four-byte control ID to
+   query its bounds. The payload contains four unsigned four-byte
+   integers for x, y, width and height in CSS pixels. The entire line
+   must fit at default size, with all inputs directly inside the body.
+   Unsupported geometry or a missing control returns status 65.
+6. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.
