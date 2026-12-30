@@ -224,10 +224,10 @@ in a syntax tree, runtime semantics or Test262 execution.
 
 Run `python3 tools/verify.py value-reference` with the same pinned tools.
 The [offline generator](../tests/javascript/value_reference.mjs) builds
-6,732 distinct expressions. There are 14 single operands, 70 prefix cases,
+9,150 distinct expressions. There are 14 single operands, 70 prefix cases,
 4,312 binary pairs, 480 ungrouped chains, 968 grouped chains, 186 radix
 cases, 198 decimal fast path cases, 52 wider decimal cases, 308 bitwise
-cases and 144 remainder cases. The remainder pairs span subnormals to
+cases, 144 remainder cases and 2,418 string cases. The remainder pairs span subnormals to
 the largest finite dividend and include negative exact multiples.
 Bitwise cases check truncation toward zero, sign extension, large operands
 and the low five bits of shift counts. The radix cases cover exact values, ties
@@ -244,7 +244,12 @@ Psi. The browser probes use offline blank pages with page scripts
 disabled. Only generated expressions enter the reference evaluations.
 The [value probe](../tests/omega/javascript/probes/value.omg) uses the
 same [batch reader](../tests/omega/javascript/probes/batch.omg) as the
-Script syntax probe. Each expression gets 256 nodes and 128 frames.
+Script syntax probe. Each expression gets 256 nodes, 128 frames and
+8,192 UTF-16 slots. String results have tag 8, an eight-byte unit
+count and that many big-endian UTF-16 code units. The two browser
+probes use `charCodeAt` to report the identical units in hex. This
+preserves NUL, isolated surrogate escapes and supplementary pairs.
+The runner rejects truncated or trailing bytes and oversized counts.
 
 Compare types before comparing values. Preserve binary64 bits including
 negative zero and both infinities. Count all NaN payloads as the same

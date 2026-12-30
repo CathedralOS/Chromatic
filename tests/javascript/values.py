@@ -22,10 +22,17 @@ def digest(data):
 
 def evaluate(command, sources):
     result = run(command, cwd=ROOT, input=pack(sources), stdout=PIPE, timeout=300, check=True)
-    if len(result.stdout) != RESPONSE.size * len(sources):
-        raise ValueError("Incomplete value batch")
+    return decode(result.stdout, sources)
+
+
+def decode(data, sources):
+    cursor = 0
     values = []
-    for source, (tag, payload) in zip(sources, RESPONSE.iter_unpack(result.stdout), strict=True):
+    for source in sources:
+        if len(data) - cursor < RESPONSE.size:
+            raise ValueError("Incomplete value batch")
+        tag, payload = RESPONSE.unpack_from(data, cursor)
+        cursor += RESPONSE.size
         if tag < len(CONSTANTS) and not any(payload):
             values.append(CONSTANTS[tag])
         elif tag == 4:
@@ -34,8 +41,17 @@ def evaluate(command, sources):
             values.append(["invalid" if tag == 5 else "unsupported", int.from_bytes(payload, "big")])
         elif tag == 7 and not any(payload):
             values.append(["limit", 0])
+        elif tag == 8:
+            count = int.from_bytes(payload, "big")
+            stop = cursor + 2 * count
+            if count > len(source) or stop > len(data):
+                raise ValueError("Invalid UTF-16 payload")
+            values.append("s:" + data[cursor:stop].hex())
+            cursor = stop
         else:
             raise ValueError("Invalid value response")
+    if cursor != len(data):
+        raise ValueError("Trailing value response")
     return values
 
 
@@ -62,6 +78,16 @@ def check_native(unit_id, cases, expected_count):
 def check_frames():
     cases = [b"1", b"2 ** 3", b"-1 ** 2", b"!" * 129 + b"0", b"null"]
     expected = ["3ff0000000000000", ["unsupported", 2], ["invalid", 3], ["limit", 0], "null"]
+    cases += [b"'a\\0'", b"''", b"'\\ud800'", b"false"]
+    expected += ["s:00610000", "s:", "s:d800", "false"]
+    header = RESPONSE.pack(8, (1).to_bytes(8, "big"))
+    for malformed in (header[:-1], header, header + b"x", header + b"xyz",
+                      RESPONSE.pack(8, (3).to_bytes(8, "big")) + bytes(6)):
+        try:
+            decode(malformed, [b"''"])
+        except ValueError:
+            continue
+        raise ValueError("Accepted malformed value response")
     if evaluate(NATIVE, cases) != expected:
         raise ValueError("Value tags, offsets or isolation changed")
 
