@@ -224,11 +224,14 @@ in a syntax tree, runtime semantics or Test262 execution.
 
 Run `python3 tools/verify.py value-reference` with the same pinned tools.
 The [offline generator](../tests/javascript/value_reference.mjs) builds
-9,951 distinct expressions. There are 14 single operands, 70 prefix cases,
+10,059 distinct expressions. There are 14 single operands, 70 prefix cases,
 4,312 binary pairs, 480 ungrouped chains, 968 grouped chains, 186 radix
 cases, 198 decimal fast path cases, 52 wider decimal cases, 308 bitwise
-cases, 144 remainder cases, 2,418 string cases, 185 concatenations and
-616 conditionals. The conditional cases exercise the truth values of
+cases, 144 remainder cases, 2,418 string cases, 185 concatenations,
+616 conditionals and 108 `typeof` expressions. For each of 27 primitive
+operands, compare the type name, a second `typeof`, a concatenated
+name and the type of a selected conditional arm.
+The conditional cases exercise the truth values of
 14 primitives, including NaN, both zero signs and a nonempty string
 containing NUL. Each pair appears with a nested conditional in the
 test, the middle arm and the alternate arm.

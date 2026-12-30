@@ -162,6 +162,15 @@ for (const a of conditions) {
   }
 }
 
+// Apply typeof only to closed operands. An unbound name needs a
+// separate environment and reference-resolution test.
+for (const operand of [...atoms, ...strings]) {
+  const name = 'typeof ' + operand;
+  rows.push(['typeof', name], ['typeof', 'typeof ' + name]);
+  rows.push(['typeof', "'[' + " + name + " + ']'"]);
+  rows.push(['typeof', 'typeof (' + operand + ' ? null : void 0)']);
+}
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);

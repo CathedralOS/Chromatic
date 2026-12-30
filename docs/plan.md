@@ -811,7 +811,8 @@ The [primitive operations](javascript.md#primitive-operations) accept
 supplied numbers, strings, booleans, null and undefined. The isolated
 [expression evaluator](javascript.md#standalone-evaluation) supports
 decimal, binary, octal and hexadecimal Number literals, booleans,
-null, quoted ASCII and escaped strings, short circuits and conditional branches.
+null, quoted ASCII and escaped strings, short circuits, conditional branches
+and `typeof` on evaluated primitives.
 The [value comparison](verification.md#expression-value-comparison)
 checks native, Psi, Chromium and Firefox together. The optional Strings decoder
 also supports raw UTF-8 in quoted operands. The evaluator concatenates
