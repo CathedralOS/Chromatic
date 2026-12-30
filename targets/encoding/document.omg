@@ -1,0 +1,118 @@
+use {strings}/encodings/domains.omg;
+use {strings}/encodings/utf8.omg;
+use {strings}/encodings/utf16.omg;
+use {strings}/encodings/windows1252.omg;
+
+public data Encoding [copy] {
+    case Unsupported;
+    case Utf8;
+    case Utf16Le;
+    case Utf16Be;
+    case Windows1252;
+}
+
+// Emit a replacement per maximal ill-formed subsequence. A split
+// prefix before a non-continuation must leave the next byte unread.
+machine repair(
+    input: @[u8],
+    output: @mutable [u8],
+    i: u64,
+    written: u64,
+    replaced: bool8
+) -> |domains|::TranscodeResult
+    requires i <= input.length, written <= output.length
+    terminates by input.length - i
+    reaches none
+{
+    let result: |domains|::TranscodeResult = match i == input.length {
+        true -> |domains|::TranscodeResult::Ok { written_length: written, had_replacements: replaced },
+        false -> {
+            let decoded: |utf8|::DecodeScalarResult = |utf8|::decode_utf8_scalar(input, i);
+            let size: u64 = match decoded {
+                |utf8|::DecodeScalarResult::EndOfInput -> 0,
+                |utf8|::DecodeScalarResult::InvalidSequence { byte_length } -> byte_length,
+                |utf8|::DecodeScalarResult::Ok { byte_length,.. } -> byte_length
+            };
+            let scalar: u32 = match decoded {
+                |utf8|::DecodeScalarResult::Ok { scalar_value,.. } -> scalar_value,
+                _ -> |utf8|::UNICODE_REPLACEMENT_SCALAR
+            };
+            match {
+                size == 0 || size > input.length - i -> |domains|::TranscodeResult::InvalidInput { byte_offset: i },
+                _ ->
+                    match |utf8|::encode_utf8_scalar(scalar, @mutable output[written..]) {
+                        |utf8|::EncodeScalarResult::InvalidScalar -> |domains|::TranscodeResult::InvalidInput { byte_offset: i },
+                        |utf8|::EncodeScalarResult::BufferTooSmall -> |domains|::TranscodeResult::BufferTooSmall,
+                        |utf8|::EncodeScalarResult::Ok { length } ->
+                            match length <= output.length - written {
+                                true -> repair(input, output, i + size, written + length, replaced || (decoded in |utf8|::DecodeScalarResult::InvalidSequence)),
+                                false -> |domains|::TranscodeResult::BufferTooSmall
+                            }
+                    }
+            }
+        }
+    };
+    result
+}
+
+// At EOF, WHATWG's shared UTF-16 decoder signals one error for a
+// pending high surrogate together with a pending byte. Suppress only
+// that final byte, leaving the high surrogate for lossy transcoding.
+machine utf16_end(
+    bytes: @[u8],
+    little: bool8
+) -> u64
+    ensures result <= bytes.length
+    reaches none
+{
+    let n: u64 = bytes.length;
+    let end: u64 = match {
+        n < 3 || n % 2 == 0 -> n,
+        _ -> {
+            let lead: u8 = match little {
+                true -> bytes[n - 2],
+                false -> bytes[n - 3]
+            };
+            match lead >= 0xd8 && lead <= 0xdb {
+                true -> n - 1,
+                false -> n
+            }
+        }
+    };
+    end
+}
+
+// A BOM overrides the supplied encoding once. Bound detection to
+// three bytes because the web has no UTF-32 signature.
+public machine decode(
+    fallback: Encoding,
+    input: @[u8],
+    output: @mutable [u8]
+) -> |domains|::TranscodeResult
+    reaches none
+{
+    let bom: |domains|::BomDetection = match input.length < 3 {
+        true -> |domains|::detect_bom(input),
+        false -> |domains|::detect_bom(@input[..3])
+    };
+    let codec: Encoding = match bom.kind {
+        |domains|::BomKind::Utf8 -> Encoding::Utf8,
+        |domains|::BomKind::Utf16Le -> Encoding::Utf16Le,
+        |domains|::BomKind::Utf16Be -> Encoding::Utf16Be,
+        _ -> fallback
+    };
+    let result: |domains|::TranscodeResult = match {
+        (fallback in Encoding::Unsupported) || bom.byte_length > input.length -> |domains|::TranscodeResult::InvalidInput { byte_offset: 0 },
+        _ -> {
+            let bytes: @[u8] = @input[bom.byte_length..];
+            match codec {
+                Encoding::Utf8 -> repair(bytes, output, 0, 0, false),
+                Encoding::Utf16Le -> |utf16|::utf16_le_to_utf8(@bytes[..utf16_end(bytes, true)], |domains|::TranscodeMode::Lossy, output),
+                Encoding::Utf16Be -> |utf16|::utf16_be_to_utf8(@bytes[..utf16_end(bytes, false)], |domains|::TranscodeMode::Lossy, output),
+                Encoding::Windows1252 -> |windows1252|::web_windows1252_to_utf8(bytes, output),
+                Encoding::Unsupported -> |domains|::TranscodeResult::InvalidInput { byte_offset: 0 }
+            }
+        }
+    };
+    result
+}

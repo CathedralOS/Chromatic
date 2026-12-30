@@ -43,7 +43,8 @@ automation tests. The optional `icu` profile builds separate Linux x86-64
 native tests against the system ICU 76.1 library with matching data
 (tested with Debian `libicu76` 76.1-4). The combined profile runs all
 three. Only the separate [hosted profile](#opt-in-https-fixture-rendering)
-runs the network-enabled HTTPS fixture target. The separate
+runs the network-enabled HTTPS fixture target. The [encoding profile](docs/encoding.md)
+decodes labelled HTML with the optional Strings package. The separate
 [shaping profile](docs/shaping.md) exercises a Linux x86-64 native
 HarfBuzz boundary with pinned DejaVu Sans. Run `python3 tools/verify.py shaping`
 with the documented system libraries. Add the pinned Chromium installation

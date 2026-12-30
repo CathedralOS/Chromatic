@@ -1,0 +1,96 @@
+use document.omg;
+use {strings}/encodings/ascii.omg;
+use {strings}/encodings/domains.omg;
+use {chromatic_engine}/application/frame.omg;
+use {chromatic_engine}/application/trace.omg;
+use {chromatic_engine}/application/main.omg as renderer;
+use {system}/arguments/arguments.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg;
+
+data Mode [copy] {
+    case Invalid;
+    case Decode;
+    case Png;
+}
+
+machine encoding(
+    label: @[u8]
+) -> |document|::Encoding
+    reaches none
+{
+    let value: |document|::Encoding = match {
+        |ascii|::ascii_equal_ignore_case(label, "utf-8") -> |document|::Encoding::Utf8,
+        |ascii|::ascii_equal_ignore_case(label, "utf-16le") -> |document|::Encoding::Utf16Le,
+        |ascii|::ascii_equal_ignore_case(label, "utf-16be") -> |document|::Encoding::Utf16Be,
+        |ascii|::ascii_equal_ignore_case(label, "windows-1252") -> |document|::Encoding::Windows1252,
+        _ -> |document|::Encoding::Unsupported
+    };
+    value
+}
+
+machine run(
+    mode: Mode,
+    codec: |document|::Encoding
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    mutable input: [u8; 65537];
+    // One U+FFFD per byte is the largest possible expansion.
+    mutable output: [u8; 196608];
+    let status: i32 = match blocks? |frame|::read_to_limit(@mutable input[..], 0) {
+        |frame|::Integer::Failed -> 74,
+        |frame|::Integer::Invalid -> 64,
+        |frame|::Integer::Ready { size } ->
+            match size > 65536 {
+                true -> 64,
+                false ->
+                    match |document|::decode(codec, @input[..size], @mutable output[..]) {
+                        |domains|::TranscodeResult::Ok { written_length,.. } ->
+                            match {
+                                written_length > output.length -> 70,
+                                mode in Mode::Png -> |renderer|::render_png(@mutable output[..written_length]),
+                                written_length == 0 -> 0,
+                                _ -> |trace|::write(@output[..written_length])
+                            },
+                        _ -> 70
+                    }
+            }
+    };
+    status
+}
+
+machine entry_start()
+    blocks?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |virtual_memory|::OsPageMemory
+{
+    mutable arg: [u8; 16];
+    let mode: Mode = match |arguments|::ProcessArgumentReader::read_argument(1, @mutable arg[..]) {
+        |arguments|::ArgumentRead::Ok { length } ->
+            match {
+                length == 6 && @arg[..6] == "decode" -> Mode::Decode,
+                length == 3 && @arg[..3] == "png" -> Mode::Png,
+                _ -> Mode::Invalid
+            },
+        _ -> Mode::Invalid
+    };
+    let codec: |document|::Encoding = match |arguments|::ProcessArgumentReader::read_argument(2, @mutable arg[..]) {
+        |arguments|::ArgumentRead::Ok { length } ->
+            match length <= arg.length {
+                true -> encoding(@arg[..length]),
+                false -> |document|::Encoding::Unsupported
+            },
+        _ -> |document|::Encoding::Unsupported
+    };
+    let status: i32 = match |arguments|::ProcessArgumentReader::read_argument(3, @mutable arg[..]) {
+        |arguments|::ArgumentRead::End ->
+            match {
+                mode in Mode::Invalid || (codec in |document|::Encoding::Unsupported) -> 64,
+                _ -> blocks? run(mode, codec)
+            },
+        _ -> 64
+    };
+    |process_exit|::ProcessExit::exit_process(status);
+}
