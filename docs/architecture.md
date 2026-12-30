@@ -75,6 +75,12 @@ decoded attribute can contain CR. Both use the Infra definition of ASCII
 whitespace, which excludes vertical tab. CSS, layout and accessibility can
 use these rules without importing the tokenizer.
 
+The [UTF-8 scalar writer](../source/subsystems/infra/utf8.omg) takes an
+output slice, offset and scalar. It returns the number of bytes written,
+or zero if the scalar is invalid or the space is insufficient. Each
+caller applies its own replacement rules before writing. For example,
+HTML handles numeric references in the [tokenizer](../source/subsystems/html/tokenizer/reference.omg).
+
 When a consumer needs an internal helper, first decide whether the helper
 is a useful engine API or belongs in an engine-local test.
 
