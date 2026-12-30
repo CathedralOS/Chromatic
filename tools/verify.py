@@ -65,7 +65,7 @@ def checks():
         ("rgb", "rgb", "build/tests/rgb/rgb_tests"),
         ("selectors", "selector", "build/tests/selectors/selector_tests"),
         ("query", "query", "build/tests/query/query_tests"),
-        ("trivia", "trivia", "build/tests/trivia/trivia_tests"),
+        ("lexical", "lexical", "build/tests/lexical/lexical_tests"),
         ("edit", "edit", "build/tests/edit/edit_tests"),
         ("raster", "raster", "build/tests/raster/raster_tests"),
     ):

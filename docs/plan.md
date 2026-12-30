@@ -743,6 +743,11 @@ The [selector list compiler](../source/subsystems/css/matching/complex.omg)
 keeps one mutable slice and advances a checked offset. Revisit the
 reduced examples when the ownership rule is clarified.
 
+[Omega #30480](https://github.com/CathedralOS/Omega/issues/30480)
+tracks a record field postcondition lost when recursion advances the
+lower bound. The JavaScript scanner carries the original token boundary
+separately from the opening slash and proves both bounds on every exit.
+
 ## Integration
 
 Use the inventory to assign independently testable units. Agree on shared contracts before splitting work. Update status, dependencies, upstream paths, build instructions and tests alongside each implementation. Record license and attribution before importing third-party material. Review small PRs with independent checks and verify the merged revision. [Recheck upstream pins](verification.md#upstream-file-changes) periodically and report behavioral drift separately from local regressions.
@@ -752,10 +757,12 @@ Minimize Omega failures with native and Psi evidence. Fix general compiler defec
 ## JavaScript conformance
 
 The native [lexical scanner](../source/subsystems/javascript/trivia.omg)
-skips whitespace and comments between tokens. Continue with punctuation,
-identifiers and literals. Pass the parser's lexical goal explicitly when
-distinguishing division from regular expressions and template tails.
-Keep malformed input distinct from unsupported grammar.
+skips whitespace and comments between tokens. The
+[punctuator scanner](../source/subsystems/javascript/punctuation.omg)
+uses the parser's lexical goal for division and closing braces.
+Continue with numeric literals, identifiers and strings. Keep malformed
+input distinct from unsupported grammar and preserve raw spellings for
+strict-mode and escaped-keyword checks.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has run zero. The

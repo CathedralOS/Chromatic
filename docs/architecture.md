@@ -98,8 +98,22 @@ A successful scan returns the first byte after the gap and a flag for
 any line terminator, including those inside block comments. Use that
 flag for restricted productions and automatic semicolon insertion.
 An unterminated block returns its opening slash for diagnostics. The
-scanner does no decoding, allocation or I/O. Run the `trivia` profile
-in [tests/omega](../tests/omega/build.omg) for native and Psi checks.
+scanner does no decoding, allocation or I/O.
+
+After a successful gap, pass its end to the
+[punctuator scanner](../source/subsystems/javascript/punctuation.omg).
+It recognizes the longest spelling at that byte. An unchanged cursor
+leaves the input to another production. The parser chooses whether a
+slash can start division and whether a closing brace continues a
+template. The scanner never infers those choices from prior tokens.
+With `a?.5:b` it recognizes only `?` and leaves `.5` for a number.
+The `lexical` profile runs both sets of checks in one process.
+
+```sh
+omega build --build-dir build/tests/lexical --profile lexical tests/omega/build.omg </dev/null
+build/tests/lexical/lexical_tests </dev/null
+omega run --profile lexical tests/omega/build.omg </dev/null
+```
 
 The CSS [compound matcher](../source/subsystems/css/selectors.omg) is shared
 by stylesheets and [document queries](../source/subsystems/css/query.omg).
