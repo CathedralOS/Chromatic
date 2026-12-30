@@ -1,0 +1,94 @@
+use subsystems/dom/attributes.omg;
+use subsystems/dom/input_state.omg;
+use subsystems/dom/tree.omg;
+use subsystems/dom/traversal.omg;
+use subsystems/infra/ascii.omg;
+
+// Both requiredness checks and placeholder display need only emptiness.
+// Keep the live editor bytes private to the session.
+public data Presence [copy] {
+    case Empty;
+    case Nonempty;
+    case Unsupported;
+    case Invalid;
+}
+
+// Text inputs strip CR and LF. URLs and email addresses also strip
+// outer ASCII whitespace. No intermediate sanitized string is needed.
+machine markup(
+    bytes: @[u8],
+    trim: bool8
+) -> Presence
+    terminates by bytes.length
+    reaches none
+{
+    let blank: bool8 = trim && |ascii|::all_space(bytes, 0);
+    transition {
+        bytes.length == 0 -> Presence::Empty,
+        blank -> Presence::Empty,
+        trim -> Presence::Nonempty,
+        bytes[0] != 10 && bytes[0] != 13 -> Presence::Nonempty,
+        _ -> markup(@bytes[1..], trim)
+    }
+}
+
+public machine single(
+    attrs: @[u8],
+    current: |input_state|::Text,
+    trim: bool8
+) -> Presence
+    reaches none
+{
+    let result: Presence = match {
+        current in |input_state|::Text::Empty -> Presence::Empty,
+        current in |input_state|::Text::Nonempty -> Presence::Nonempty,
+        _ ->
+            match |attributes|::lookup(attrs, "value", 0) {
+                |attributes|::Lookup::Absent -> Presence::Empty,
+                |attributes|::Lookup::Value { start, stop } ->
+                    match {
+                        start > stop || stop > attrs.length -> Presence::Invalid,
+                        _ -> markup(@attrs[start..stop], trim)
+                    },
+                _ -> Presence::Invalid
+            }
+    };
+    result
+}
+
+// Option text collapses ASCII whitespace. A textarea containing only
+// whitespace has a value. Neither operation consults the layout tree.
+public machine content(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    parent: u64,
+    pos: |traversal|::Position,
+    trim: bool8,
+    remaining: u64
+) -> Presence
+    terminates by remaining
+    reaches none
+{
+    let id: u64 = pos.index;
+    let result: Presence = match {
+        pos.failed || id >= nodes.length -> Presence::Invalid,
+        id == 0 -> Presence::Empty,
+        remaining == 0 -> Presence::Invalid,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            let part: Presence = match {
+                node.kind in |tree|::Kind::Element -> Presence::Unsupported,
+                !(node.kind in |tree|::Kind::Text) -> Presence::Empty,
+                node.start > node.stop || node.stop > bytes.length -> Presence::Invalid,
+                node.start == node.stop -> Presence::Empty,
+                trim && |ascii|::all_space(@bytes[node.start..node.stop], 0) -> Presence::Empty,
+                _ -> Presence::Nonempty
+            };
+            match part in Presence::Empty {
+                false -> part,
+                true -> content(nodes, bytes, parent, |traversal|::next(nodes, pos, parent), trim, remaining - 1)
+            }
+        }
+    };
+    result
+}

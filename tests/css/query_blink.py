@@ -6,7 +6,7 @@ import unittest
 from ..corpus import ROOT, UPSTREAM
 from .queries import query
 from .foreign import mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links
-from .form_cases import constraint_validation, radio_validation, required_controls
+from .form_cases import constraint_validation, placeholder_controls, radio_validation, required_controls
 from ..rendering.reference import capture
 
 
@@ -176,6 +176,11 @@ class DocumentQueries(unittest.TestCase):
         ]
         self.assertEqual(len(set(selectors)), 192)
         self.compare([{"html": html, "selectors": selectors}])
+
+    def test_placeholder_controls(self):
+        fixtures = placeholder_controls()
+        self.assertEqual(sum(len(f["selectors"]) for f in fixtures), 72)
+        self.compare(fixtures)
 
     def test_radio_validation(self):
         fixtures = radio_validation()

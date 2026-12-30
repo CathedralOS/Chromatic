@@ -309,6 +309,23 @@ class SelectorQueries(unittest.TestCase):
                          input=source.encode(), stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, b''))
 
+    def test_placeholder_controls(self):
+        html = ('<!doctype html><form><input placeholder><input placeholder=x value=" ">'
+                '<input placeholder=x value="&#13;&#10;" required><textarea placeholder=x>\n</textarea>'
+                '<input type=checkbox checked placeholder=x><input aria-placeholder=x></form>')
+        self.assertEqual(query(html, ':placeholder-shown'), [4, 6, 7])
+        self.assertEqual(query(html, r':\70 laceholder-shown:invalid'), [6])
+        self.assertEqual(query(html, 'input:checked, :placeholder-shown'), [4, 6, 7, 8])
+        self.assertEqual(query(html, 'form:has(> textarea:placeholder-shown)'), [3])
+        self.assertEqual(query(html, ':is(input + :placeholder-shown)'), [6, 7])
+        self.assertEqual(query('<input type=number value=123>', ':placeholder-shown'), [])
+        self.assertEqual(query('<input type=url placeholder=x value="&#9;">', ':placeholder-shown'), [3])
+        for selector in ('*, :placeholder-shown', 'form:has(:placeholder-shown)', ':is(form > :placeholder-shown)'):
+            result = run([ROOT / "build/chromatic", "query", selector], cwd=ROOT,
+                         input=(html + '<input type=number value=3 placeholder=x>').encode(),
+                         stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+
     def test_unsupported_validation(self):
         for attrs in ('type=email', 'type=url', 'type=date', 'pattern=x', 'type=number'):
             source = '<input required><input ' + attrs + '>'

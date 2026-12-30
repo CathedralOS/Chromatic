@@ -73,3 +73,35 @@ def radio_validation():
                  'fieldset:invalid', 'input:checked', 'input:checked:valid', ':enabled:invalid',
                  'form:has(input:invalid)', ':not(:valid,:invalid)']
     return [{"html": "<!doctype html>" + html, "selectors": selectors} for html in documents]
+
+
+def placeholder_controls():
+    types = ['text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month', 'week',
+             'time', 'datetime-local', 'number', 'checkbox', 'radio', 'file', 'hidden',
+             'range', 'color', 'submit', 'image', 'reset', 'button', 'unknown', '', ' hidden ']
+    documents = [
+        ''.join(f'<input type="{kind.upper()}" placeholder=x>' for kind in types),
+        '<form><input placeholder><input placeholder=""><input placeholder=" ">'
+        '<input placeholder="&#10;"><input aria-placeholder=x><input title=x>'
+        '<input disabled placeholder=x><input readonly placeholder=x><input hidden placeholder=x></form>',
+        '<input placeholder=x value="&#13;&#10;"><input placeholder=x value=" ">'
+        '<input placeholder=x value="&#9;"><input placeholder=x value="雪">'
+        '<input placeholder=x value=" " type=url><input type=email placeholder=x value=" &#9;">'
+        '<input type=email multiple placeholder=x value=","><input type=tel placeholder=x value=" ">',
+        '<textarea placeholder=x></textarea><textarea placeholder=x>\n</textarea>'
+        '<textarea placeholder=x>\n\n</textarea><textarea placeholder=x> </textarea>'
+        '<textarea placeholder=x>&amp;</textarea><textarea placeholder value=abc></textarea>',
+        '<svg><input placeholder="x"/><foreignObject><input placeholder=x></foreignObject></svg>'
+        '<math><input placeholder="x"/><mtext><input placeholder=x></mtext></math>'
+        '<template><input placeholder=x></template><div placeholder=x></div>',
+        '<form><fieldset disabled><input placeholder=x required><input value=ok placeholder=x></fieldset>'
+        '<input placeholder=x required><input type=checkbox placeholder=x checked></form>',
+    ]
+    selectors = [
+        ':placeholder-shown', 'input:PLACEHOLDER-SHOWN', 'textarea:placeholder-shown',
+        '[placeholder]:not(:placeholder-shown)', ':placeholder-shown:disabled',
+        ':enabled:placeholder-shown', ':placeholder-shown:required', ':placeholder-shown:empty',
+        'input + :placeholder-shown', 'form:has(:placeholder-shown)',
+        ':is(form > :placeholder-shown)', 'body:has(> :is(input + :placeholder-shown))',
+    ]
+    return [{"html": "<!doctype html>" + html, "selectors": selectors} for html in documents]
