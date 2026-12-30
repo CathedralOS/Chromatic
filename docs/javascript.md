@@ -214,8 +214,13 @@ prologue. It has no access to a page, realm or external services.
 - An [if statement](https://tc39.es/ecma262/#sec-if-statement) needs
   a parenthesized expression. A comma can separate operands in the
   condition. An empty test or a trailing comma is invalid. Accept
-  a block or empty statement as the body. Defer other bodies and
-  `else` clauses.
+  a block or empty statement in either arm and support `else if` chains.
+  Only the first token after a completed consequent can be its `else`.
+  For example, `if (x); else {}` is valid, while `if (x) {}; else {}`
+  has an intervening statement. Defer other statement bodies.
+- Track up to 128 nested braced consequents by block depth, separately
+  from expression frames. At the next opening brace the parser reports
+  `Unsupported`. Ordinary blocks and alternatives use no branch slots.
 - A [throw statement](https://tc39.es/ecma262/#sec-throw-statement) needs
   an expression on the same line as `throw`. A line terminator inside a
   comment between them also causes a syntax error.
