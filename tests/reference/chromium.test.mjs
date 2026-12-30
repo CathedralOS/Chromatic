@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 
-const cli = join(import.meta.dirname, 'chromium.mjs');
+const cli = join(import.meta.dirname, '../../tools/reference/chromium.mjs');
 
 test('Chromium captures a static, non-scripted fixture and removes its profile', t => {
   const dir = mkdtempSync(join(tmpdir(), 'chromatic-test-'));

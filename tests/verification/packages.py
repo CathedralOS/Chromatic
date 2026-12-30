@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify import check_python_entry, check_subsystems, check_unit_files
+from verify import check_node_entries, check_python_entry, check_subsystems, check_unit_files
 
 
 class PackageTests(unittest.TestCase):
@@ -39,6 +39,32 @@ class PackageTests(unittest.TestCase):
             check_python_entry(self.root, "python3 -m tests.url")
         (suite / "__main__.py").touch()
         check_python_entry(self.root, "python3 -m tests.url")
+
+    def test_node_entry_points(self):
+        suite = self.root / "tests/reference"
+        suite.mkdir(parents=True)
+        session = suite / "session.test.mjs"
+        session.write_text("throw Error('must not execute')")
+        capture = suite / "capture.test.mjs"
+        capture.touch()
+        command = "node --test tests/reference/session.test.mjs tests/reference/capture.test.mjs"
+        check_node_entries(self.root, [command])
+        with self.assertRaisesRegex(ValueError, "unregistered Node test.*capture"):
+            check_node_entries(self.root, ["node --test tests/reference/session.test.mjs"])
+        capture.unlink()
+        with self.assertRaisesRegex(ValueError, "missing local file.*capture"):
+            check_node_entries(self.root, [command])
+        with self.assertRaisesRegex(ValueError, "expected Node test files"):
+            check_node_entries(self.root, ["node --test"])
+
+    def test_node_driver_boundary(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "driver.test.mjs").touch()
+        with self.assertRaisesRegex(ValueError, "unregistered Node test"):
+            check_node_entries(self.root, [])
+        with self.assertRaisesRegex(ValueError, "place Node tests under tests/"):
+            check_node_entries(self.root, ["node --test tools/driver.test.mjs"])
 
     def test_moved_module(self):
         check_subsystems(self.engine)

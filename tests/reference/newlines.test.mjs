@@ -5,7 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 
-const root = new URL('../', import.meta.url);
+const root = new URL('../../', import.meta.url);
 const {upstream} = JSON.parse(readFileSync(new URL('docs/inventory.json', root)));
 
 function run(command, args, input) {

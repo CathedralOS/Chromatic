@@ -3,7 +3,7 @@ import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {test} from 'node:test';
 
-const cli = new URL('trees.mjs', import.meta.url);
+const cli = new URL('../../tools/reference/trees.mjs', import.meta.url);
 
 test('tree capture uses disabled scripting, separate documents and WPT field ordering', () => {
   const input = JSON.stringify([
