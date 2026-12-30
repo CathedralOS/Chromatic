@@ -193,7 +193,8 @@ including an empty XML language and an HTML child inside SVG.
 Mixed link queries match Chromium on 22/22 lists and Firefox on 17/22.
 The [five differences](rendering.md#document-queries) concern MathML
 links. Revisit the MathML anchor when the next Core snapshot appears.
-Form-state tests still require HTML-only trees.
+Mixed form queries agree with both browsers on 64/64 cases, including
+radio group ownership and the first legend of a disabled fieldset.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
@@ -371,7 +372,7 @@ Agents can query a static document and use a document-scoped element
 handle to [read its text and attributes](../tools/automation/README.md#query-document-elements).
 Both backends support `page.query()` for the first match and `page.queryAll()`
 for up to 256 matches. The native first-match path stores one hit and
-continues checking the remaining tree for unsupported elements.
+continues validating the remaining tree before returning it.
 For mixed HTML, SVG and MathML documents, [tag lookup](../source/subsystems/dom/elements.omg)
 supports qualified names and namespace lookups. Class lookup also
 uses the same element records and document order. Only full quirks

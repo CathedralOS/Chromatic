@@ -162,3 +162,23 @@ test('mixed document queries share identity with DOM lookups and fragment target
     });
   }
 });
+
+test('form queries keep HTML control state across SVG boundaries', async () => {
+  const source = '<!doctype html><fieldset disabled><legend><svg><foreignObject>' +
+    '<input id=first type=checkbox checked></foreignObject></svg></legend>' +
+    '<svg><input type="checkbox" checked=""/><foreignObject>' +
+    '<input id=last type=checkbox checked></foreignObject></svg></fieldset>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(source);
+      const first = await page.getElementById('first');
+      const last = await page.getElementById('last');
+      assert.ok(first && last);
+      assert.deepEqual((await page.queryAll('input:checked')).nodes, [first, last]);
+      assert.deepEqual(await page.query('input:enabled'), first);
+      assert.deepEqual(await page.query('input:disabled'), last);
+      assert.equal(await page.query('svg > input:checked'), null);
+      await page.close();
+    });
+  }
+});
