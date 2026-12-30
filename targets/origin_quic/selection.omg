@@ -1,0 +1,64 @@
+// Only this entry point can authorize both transports for a page.
+// The active Network profile retains the decision across redirect hops.
+use origin.omg;
+use {chromatic_navigation}/exchange.omg;
+use {network_http3_browser}/selection.omg as dual;
+use {omega}/language/core/process/process_exit.omg as proc;
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable grant: |origin|::Grant;
+    mutable request: |exchange|::Request;
+    mutable profile: |dual|::Profile;
+    let status: i32 = match {
+        |origin|::authorize_transport(@mutable grant, 5, true) != 0 -> 64,
+        |exchange|::begin(@mutable request, false) != 0 -> 74,
+        _ -> blocks? run(@grant, @mutable profile, @mutable request, 1024, 0)
+    };
+    |dual|::revoke(@mutable profile);
+    |proc|::ProcessExit::exit_process(status)
+}
+
+machine run(
+    grant: @|origin|::Grant,
+    profile: @mutable |dual|::Profile,
+    request: @mutable |exchange|::Request,
+    remaining: u64,
+    pending: i32
+) -> i32
+    blocks?
+    terminates?
+{
+    let step: i32 = match pending == 0 {
+        true -> blocks? |exchange|::read(request, remaining),
+        false -> pending
+    };
+    let origin_length: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+    let width: u64 = grant.width;
+    let next: i32 = match {
+        step >= 0 -> step,
+        step != |exchange|::FETCH || remaining == 0 || origin_length >= 268 || ca_length >= 4096 || width > 16 -> 64,
+        _ -> {
+            let result: |dual|::Result = blocks? |dual|::visit(
+                profile,
+                1,
+                @grant.origin[..origin_length],
+                @grant.ca[..ca_length],
+                @grant.source[..width],
+                grant.peer,
+                5000,
+                350,
+                @mutable request.jobs[..]
+            );
+            blocks? |exchange|::page(request, @grant.origin[..origin_length], result.outcome)
+        }
+    };
+    transition {
+        step >= 0 || next > 0 -> next,
+        next == 0 -> blocks? run(grant, profile, request, remaining -| 1, 0),
+        _ -> blocks? run(grant, profile, request, remaining, next)
+    }
+}

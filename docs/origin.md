@@ -244,7 +244,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/ea27b030a79e754282342ddd104b348a16abd68c/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/c25c40e9143ea6297ba7c53ab594fa8a7450eb2e/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -418,6 +418,35 @@ and Knot DNS 3.4.6. Set `KNOTD` and `KNOTC` for nonstandard executable
 locations. The isolated loopback test updates both address families while
 a session is open and checks that refused navigation preserves the document,
 history and rendered pixels.
+
+## Select HTTPS after initial UDP silence
+
+Use `http3Fallback: 'tcp'` with a numeric peer, `http3Source` and
+`credentials: 'omit'` to permit **both** transports to the HTTPS origin
+port. The [selection worker](../targets/origin_quic/selection.omg) accepts
+only the fixed arguments `origin peer caFile omit source quic-first` and
+the ordinary CHO1 page format. It refuses pooled and ordered page groups,
+stylesheets, DNS workers, proxies, alternate ports, cache, WebSockets,
+CORS, transfers and subscriptions. A Web page cannot enable this grant.
+
+Authorize both trust models. The QUIC source is fixed. TCP uses the
+OS-selected source address and the same numeric destination. Quiche
+extends its roots and TCP replaces its roots with the supplied file.
+The first QUIC flight has a 350 ms receive budget within the five-second
+hop deadline. Network can select TCP only after a silent wait with no
+datagram, HTTP session or request and after closing UDP. A failed
+certificate, unusable datagram, stalled response or abort never authorizes
+another transport. A blocked native call can outlast its budget.
+
+The first decision applies across the redirect chain and later navigations.
+Each hop has its own connection. Inspect `navigation().version` after
+awaiting the navigation to see the final negotiated version. Transport
+failure closes the Network profile. Start a new grant to select again.
+
+Run `python3 tools/verify.py quic-selection` with the
+[HTTP/3 socket prerequisites](hosted.md#http3-profile-socket-tests).
+[Loopback peers](../tests/quic_selection.py) verify paths, rendered
+pixels, cancellation and the absence of a second request on failure.
 
 ## Live HTTP/3
 
@@ -950,7 +979,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/ea27b030a79e754282342ddd104b348a16abd68c/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/c25c40e9143ea6297ba7c53ab594fa8a7450eb2e/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

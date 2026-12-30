@@ -745,6 +745,12 @@ to require signed address validation before any UDP traffic. This
 combination uses the [validated QUIC worker](../../docs/origin.md#validated-quic),
 built by `python3 tools/verify.py quic-dnssec`.
 
+To grant both UDP and TCP for anonymous pages on that peer, see
+[selection after UDP silence](../../docs/origin.md#select-https-after-initial-udp-silence).
+Set `http3Fallback: 'tcp'` alongside `http3Source` only if you authorize
+the TCP source route and both trust policies. Build the dedicated worker
+with `python3 tools/verify.py quic-selection`.
+
 For individual pages the [DNS over QUIC worker](../../docs/origin.md#confirm-a-site-with-dns-over-quic)
 checks the granted HTTP/3 service and address on every hop. Supply
 `doq` with the resolver identity, numeric source and peer, port and CA file.
