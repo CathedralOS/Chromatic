@@ -172,9 +172,12 @@ The [shared page queue](../tools/automation/page.mjs) replaces a static
 fixture with a fresh isolated context. Both backends revoke prior handles
 and reject cross-document deltas, including when reloading identical
 HTML. URL navigation, history and origin-scoped persistence remain open.
-Grow the rendering
-suite with more box types, shaped text and WPT
-reference pairs. Measure stage time and peak storage independently.
+The [WPT image runner](../tests/reftests.py) starts with three infrastructure
+pairs. The first differs by exactly 100 pixels with maximum channel delta
+255. The other two match exactly, exercising both zero-range rules.
+Pinned Chromium matches all four native images pixel for pixel. Track CSS
+pairs separately. Add support for more box types and shaped text. Measure
+stage time and peak storage independently.
 
 ## Compiler follow-up
 

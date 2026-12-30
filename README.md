@@ -225,7 +225,7 @@ Children can overflow fixed heights. The diagnostic handles `html`, `body`,
 `div`, `main`, `section`, `header`, `footer`, `nav`, `article` and `aside`.
 
 Use trusted fixtures with a modern HTML doctype. Missing or non-HTML
-doctypes, visible text, unsupported inline declarations, link elements,
+doctypes, visible text, unsupported inline declarations, unsupported links,
 `hidden` and `dir` on rendered blocks give exit 65. Legacy doctype IDs,
 other browser defaults, presentational attributes and quirks mode are
 outside the comparison scope.
@@ -239,7 +239,7 @@ python3 tests/paint_blink.py -v
 ```
 
 The `png` command takes the same trusted inputs as `boxes` and writes
-one 800×600 opaque RGB8 image on stdout. It paints inline
+one 800×600 opaque RGB8 image on stdout. It paints inline and embedded
 `background-color` in normal flow, clips at the viewport and propagates
 the root or body background over white. It runs offline without Chromium.
 Discard output on any nonzero exit. The engine has no text rendering,
@@ -260,6 +260,25 @@ omega build --build-dir build/raster raster_tests.omg </dev/null
 build/raster/raster_tests </dev/null
 omega run raster_tests.omg </dev/null
 ```
+
+## WPT rendering pairs
+
+```sh
+python3 tests/reftests.py -v
+python3 tests/reftests.py --compare-chromium -v
+```
+
+The first command renders the pinned HTML files unchanged with the native
+binary. The second also requires an exact RGB match with Chromium for **each
+file**, including references. Only the test-to-reference check applies WPT
+fuzzy metadata. The runner accepts one same-directory `rel=match` reference
+and optional reference-specific numerical ranges. It checks the observed
+maximum channel difference and count of differing pixels against the
+inventory. The first three pairs test the WPT comparison rules themselves.
+
+Layout ignores links whose `rel` is exactly `match`, `mismatch`, `author` or
+`help`. The engine never fetches an `href`. The test runner downloads only
+inventory entries and checks their SHA-256 digests.
 
 ## PNG encoder
 
