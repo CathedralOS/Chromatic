@@ -1,0 +1,170 @@
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+// A Latin LTR glyph, in visual order. cluster is a byte offset in the
+// original UTF-8 run. Position units are 1/64 CSS pixel, positive y up.
+public data Glyph [copy] {
+    id: u32;
+    cluster: u32;
+    x_offset: i32;
+    y_offset: i32;
+    x_advance: i32;
+    y_advance: i32;
+}
+
+// Accept only HarfBuzz 10.2.0's fixed numeric serialization. The cursor
+// sentinel 0 propagates failure. All positions are bounded independently
+// of the caller's capacity or native provider's reported size.
+data Number [copy] {
+    value: i32;
+    end: u64;
+}
+
+machine digits(
+    input: @[u8],
+    i: u64,
+    value: i32,
+    negative: bool8
+) -> Number
+    requires i <= input.length, value >= 0, value <= 65535
+    terminates by input.length - i
+    reaches none
+{
+    let result: Number = match {
+        i == input.length || input[i] < 48 || input[i] > 57 -> {
+            let signed: i32 = match negative {
+                true -> 0i32 - value,
+                false -> value
+            };
+            Number { value: signed, end: i }
+        },
+        _ -> {
+            let next: i32 = value * 10 + ((input[i] - 48) as i32);
+            match next > 65535 {
+                true -> Number { value: 0, end: 0 },
+                false -> digits(input, i + 1, next, negative)
+            }
+        }
+    };
+    result
+}
+
+machine number(
+    input: @[u8],
+    start: u64,
+    prefix: @[u8]
+) -> Number
+    reaches none
+{
+    let invalid: Number = Number { value: 0, end: 0 };
+    let result: Number = match {
+        start == 0 || start >= input.length || prefix.length >= input.length - start -> invalid,
+        @input[start..start + prefix.length] != prefix -> invalid,
+        _ -> {
+            let sign: u64 = start + prefix.length;
+            let negative: bool8 = input[sign] == 45;
+            let first: u64 = match negative {
+                true -> sign + 1,
+                false -> sign
+            };
+            match {
+                first >= input.length || input[first] < 48 || input[first] > 57 -> invalid,
+                input[first] == 48 && (negative || (first + 1 < input.length && input[first + 1] >= 48 && input[first + 1] <= 57)) -> invalid,
+                _ -> digits(input, first, 0, negative)
+            }
+        }
+    };
+    result
+}
+
+machine rows(
+    raw: @[u8],
+    text: @[u8],
+    scratch: @mutable [Glyph; 256],
+    i: u64,
+    start: u64,
+    previous: u32,
+    count: u64
+) -> bool8
+    requires i < count, count <= 256
+    terminates by count - i
+    reaches none
+{
+    let glyph: Number = number(raw, start, "{\"g\":");
+    let cluster: Number = number(raw, glyph.end, ",\"cl\":");
+    let dx: Number = number(raw, cluster.end, ",\"dx\":");
+    let dy: Number = number(raw, dx.end, ",\"dy\":");
+    let ax: Number = number(raw, dy.end, ",\"ax\":");
+    let ay: Number = number(raw, ax.end, ",\"ay\":");
+    let end: u64 = ay.end;
+    let valid: bool8 = match {
+        end == 0 || end >= raw.length || raw.length - end < 2 || raw[end] != 125 -> false,
+        glyph.value <= 0 || glyph.value >= 6253 || cluster.value < 0 || ax.value < 0 || ay.value != 0 -> false,
+        _ -> {
+            let offset: u64 = cluster.value as u64;
+            let k: u32 = cluster.value as u32;
+            match {
+                k < previous || (i == 0 && k != 0) || offset >= text.length -> false,
+                text[offset] >= 128 && text[offset] < 192 -> false,
+                _ -> {
+                    scratch[i] = Glyph {
+                        id: glyph.value as u32,
+                        cluster: k,
+                        x_offset: dx.value,
+                        y_offset: dy.value,
+                        x_advance: ax.value,
+                        y_advance: ay.value
+                    };
+                    match {
+                        i + 1 == count -> raw[end + 1] == 93 && end + 2 == raw.length,
+                        raw[end + 1] != 44 -> false,
+                        _ -> rows(raw, text, scratch, i + 1, end + 2, k, count)
+                    }
+                }
+            }
+        }
+    };
+    valid
+}
+
+machine publish(
+    scratch: @[Glyph],
+    output: @mutable [Glyph],
+    i: u64
+)
+    requires i <= scratch.length, scratch.length <= output.length
+    terminates by scratch.length - i
+    reaches none
+{
+    match i < scratch.length {
+        true -> {
+            output[i] = scratch[i];
+        },
+        false -> {}
+    };
+    transition i < scratch.length {
+        true -> publish(scratch, output, i + 1),
+        false -> {}
+    }
+}
+
+// Keep all decoded records private until every field and delimiter checks.
+public machine decode(
+    raw: @[u8],
+    text: @[u8],
+    count: u64,
+    output: @mutable [Glyph]
+) -> bool8
+    reaches none
+{
+    mutable scratch: [Glyph; 256];
+    let ok: bool8 = match {
+        count == 0 || count > 256 || count > output.length || raw.length == 0 || raw.length >= 32768 || raw[0] != 91 -> false,
+        text.length == 0 || text.length > 256 || !|bytes|::valid_utf8(text) -> false,
+        !rows(raw, text, @mutable scratch, 0, 1, 0, count) -> false,
+        _ -> {
+            publish(@scratch[..count], output, 0);
+            true
+        }
+    };
+    ok
+}

@@ -181,6 +181,13 @@ Two observations at scale one are covered by regression tests.
   (256 − alpha)/256 with truncation. Check all 256 alpha bytes against
   each fixture backdrop.
 
+The [pure glyph decoder](../source/subsystems/text/glyphs.omg) accepts
+bounded numeric runs for DejaVu Sans. It keeps clusters in UTF-8 byte
+offsets and signed positions in 1/64 CSS pixels. Run `omega run glyph_tests.omg`
+and the corresponding native test in the [inventory](inventory.json)
+to check malformed records and atomic publication. Shaping, font fallback
+and rasterization require separate evidence.
+
 The [agent API](../tools/automation/README.md) exposes screenshots on
 both backends. Each native session now keeps a parsed document alive
 across captures. A process exit invalidates the page. The initial native
