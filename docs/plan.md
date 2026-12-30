@@ -761,8 +761,10 @@ skips whitespace and comments between tokens. The
 [punctuator scanner](../source/subsystems/javascript/punctuation.omg)
 uses the parser's lexical goal for division and closing braces.
 The [numeric scanner](../source/subsystems/javascript/numbers.omg)
-recognizes token spans and defers value conversion. Continue with
-identifier boundaries, Unicode escapes and strings. Keep malformed
+recognizes token spans and defers value conversion. Share the
+[Unicode escape reader](../source/subsystems/javascript/escapes.omg)
+between identifiers and strings. Continue with identifier boundaries
+and string literals. Keep malformed
 input distinct from unsupported grammar and preserve raw spellings for
 strict-mode and escaped-keyword checks.
 
