@@ -169,7 +169,7 @@ async function openSession(documents, assertActive, html) {
   }
 }
 
-export async function withNative(run) {
+export async function withNative(run, fixtures) {
   const revision = await fingerprint();
   const documents = new Set();
   let active = true;
@@ -188,6 +188,14 @@ export async function withNative(run) {
     return await run({
       backend: 'native', version: 'Chromatic/experimental', revision,
       open: html => openPage(create, assertActive, html),
+      ...(fixtures && {
+        transportRevision: fixtures.revision,
+        openFixture: async name => {
+          assertActive();
+          const {html, navigation} = await fixtures.load(name);
+          return openPage(create, assertActive, html, fixtures.load, navigation);
+        },
+      }),
     });
   } finally {
     active = false;
