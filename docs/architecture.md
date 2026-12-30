@@ -105,7 +105,9 @@ strictness. The engine needs no process services or sibling checkout.
 The optional [Unicode target](../targets/javascript/) binds Strings
 providers for names, lexical lookahead and property escapes. Keep Unicode
 tables in Strings and language rules in [the engine](../source/subsystems/javascript/).
-The scanner gives no authority to run page scripts.
+The [runtime](../source/subsystems/javascript/runtime/) owns primitive
+operations. It consumes values independently of parser state and has
+no authority to run page scripts.
 
 The CSS [compound matcher](../source/subsystems/css/selectors.omg) is shared
 by stylesheets and [document queries](../source/subsystems/css/query.omg).

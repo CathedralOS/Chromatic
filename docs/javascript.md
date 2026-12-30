@@ -1,4 +1,4 @@
-# JavaScript syntax
+# JavaScript syntax and values
 
 The native [scanner](../source/subsystems/javascript/) reads decoded UTF-8
 without allocation or I/O. The caller owns the source and retains it
@@ -463,6 +463,32 @@ errors, deferred forms and capacity boundaries.
 omega build --build-dir build/tests/expression_tree --profile expression_tree tests/omega/javascript/build.omg </dev/null
 build/tests/expression_tree/expression_tree_tests </dev/null
 omega run --profile expression_tree tests/omega/javascript/build.omg </dev/null
+```
+
+## Primitive operations
+
+The [runtime](../source/subsystems/javascript/runtime/primitive.omg)
+accepts supplied Number, Boolean, Null and Undefined values. It uses
+Omega binary64 arithmetic for `+`, `-`, `*` and `/`. The numeric comparisons
+and strict and loose equality operations cover these four types. Unary
+`+` and `-` apply numeric conversion. Logical negation and `void` return
+a Boolean and Undefined respectively.
+
+Check `keep_left` before evaluating the right operand of `&&`, `||`
+or `??`. A true result preserves the left value, including its type
+and zero sign. For example, `0 ?? 1` yields zero while `0 || 1` yields
+one. `Unsupported` indicates that an operation or operand is outside the
+implemented subset. Never convert it to JavaScript `undefined`.
+
+The [primitive tests](../tests/omega/javascript/runtime/primitive.omg)
+compare number bits, classify NaN separately and verify that unknown
+operands propagate only on evaluated branches. They require no realm,
+browser process, network access or page script.
+
+```sh
+omega build --build-dir build/tests/primitives --profile primitives tests/omega/javascript/build.omg </dev/null
+build/tests/primitives/primitives_tests </dev/null
+omega run --profile primitives tests/omega/javascript/build.omg </dev/null
 ```
 
 ## Verification

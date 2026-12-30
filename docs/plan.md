@@ -807,7 +807,9 @@ Conditional expressions track each assignment arm independently.
 Dynamic import syntax checks specifiers and options without loading modules.
 The [expression tree](javascript.md#expression-trees) records token spans
 and precedence for one expression with prefix and binary operators.
-Continue with primitive evaluation in isolation, remaining semicolon
+The [primitive operations](javascript.md#primitive-operations) accept
+supplied numbers, booleans, null and undefined. Connect them to the tree
+in an isolated expression evaluator. Continue with remaining semicolon
 insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
