@@ -61,7 +61,16 @@ async function svgObservations(browser) {
   const all = await observe(labeled, 'svg.test', false);
   const one = all === null ? null : all.length === 1;
   await labeled.close();
-  return {not_root: notRoot, class: one};
+
+  const linked = await browser.open(svg.namespace);
+  const target = await linked.getElementById('thesvg');
+  if (!target) throw new Error('Missing SVG namespace target');
+  const link = await observe(linked, '[*|href]', true);
+  const links = await observe(linked, '[*|href]', false);
+  const namespace = link === null || links === null ? null :
+    link[0]?.handle === target.handle && links.length === 1 && links[0].handle === target.handle;
+  await linked.close();
+  return {not_root: notRoot, class: one, namespace};
 }
 
 await withBrowser({backend}, async browser => {

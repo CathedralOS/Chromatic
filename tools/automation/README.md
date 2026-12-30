@@ -58,7 +58,9 @@ snapshot and following links requires a link snapshot.
 
 CSS queries can cross SVG and MathML boundaries in an HTML document.
 Use the exact foreign name, for example
-`await page.query('svg > linearGradient')`. Attribute selectors, `:link`, `:any-link`, `:lang()`
+`await page.query('svg > linearGradient')`. Use `svg[viewBox]` to check
+a case-sensitive attribute or `svg a[*|href]` to include XLink targets.
+`:link`, `:any-link`, `:lang()`
 and form-state selectors still require an HTML-only native document.
 See [document queries](../../docs/rendering.md#document-queries).
 

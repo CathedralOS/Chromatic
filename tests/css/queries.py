@@ -34,6 +34,25 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<body><math></math>', 'html'), [0])
         self.assertEqual(query('<div></div><svg/>', ':only-of-type'), [0, 1, 2, 3, 4])
 
+    def test_foreign_attributes(self):
+        source = ('<!doctype html><a xlink:href="html"></a><svg viewBox="1" xmlns="svg">'
+                  '<a xlink:href="XL" href="plain" xml:lang="EN"></a>'
+                  '<a href="plain" xlink:href="XL"></a><a xlink:href="XL" foo:bar=""></a></svg>'
+                  '<math definitionurl="test"><mi xml:lang="EN"></mi></math>')
+        for selector, expected in [
+            ('[viewBox]', [4]), ('[VIEWBOX]', []), ('[xmlns]', []), ('[*|xmlns]', [4]),
+            ('[*|href="plain"]', [5, 6]), ('[*|href=XL]', [5, 6, 7]), ('[|href=XL]', []),
+            ('[href]', [5, 6]), ('[lang]', []), ('[*|lang=en i]', [5, 9]), ('[*|lang=en]', []),
+            (r'[xlink\:href]', [3]), (r'[foo\:bar]', [7]), ('[*|bar]', []),
+            ('svg > :is([*|href]):not([href])', [7]), ('[definitionURL]', [8]),
+            ('[definitionurl]', []), (r'[*|href="\58 L"]', [5, 6, 7]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(source, selector), expected)
+        self.assertEqual(query('<div><svg/>', '[x]'), [])
+        self.assertEqual(query('<body><math></math>', 'html, :is([id])'), [0])
+        self.assertEqual(query('<div></div><svg/>', ':only-of-type, [id]'), [0, 1, 2, 3, 4])
+
     def test_query_modes(self):
         source = '<div id=AnChOr class="one NEXT"><span class=Next></span>'
         strict = '<!doctype html>'
@@ -572,9 +591,9 @@ class SelectorQueries(unittest.TestCase):
             (["*, ::after-x"], b"<p>", 65), (["*, ::first-child"], b"<p>", 65),
             (["*, :lang()"], b"<p>", 65), (["*, :lang(en,fr)"], b"<p>", 65),
             (["*, :lang(en-)"], b"<p>", 65), (["*, :lang(*)"], b"<p>", 65),
-            (["div || span"], b"<div><span>", 65), (["[x]"], b"<div><svg/>", 65),
-            (["html, :is([id])"], b"<body><math></math>", 65),
-            ([":only-of-type, [id]"], b"<div></div><svg/>", 65),
+            (["div || span"], b"<div><span>", 65), ([":link"], b"<div><svg/>", 65),
+            (["html, :is(:link)"], b"<body><math></math>", 65),
+            ([":only-of-type, :enabled"], b"<div></div><svg/>", 65),
             (["html, svg:any-link"], b"<svg/>", 65),
             (["body > svg:lang(en)"], b"<svg/>", 65),
             (["input:disabled"], b"<input disabled><svg/>", 65),

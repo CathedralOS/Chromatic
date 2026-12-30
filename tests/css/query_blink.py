@@ -5,7 +5,7 @@ import unittest
 
 from ..corpus import ROOT, UPSTREAM
 from .queries import query
-from .foreign import mixed_elements
+from .foreign import mixed_attributes, mixed_elements
 from ..rendering.reference import capture
 
 
@@ -24,6 +24,16 @@ class DocumentQueries(unittest.TestCase):
         inputs = mixed_elements()
         for item in inputs:
             self.assertTrue(differences.keys() <= set(item["selectors"]))
+        self.compare(inputs, differences=differences)
+
+    def test_foreign_attributes(self):
+        differences = {
+            '[VIEWBOX]': ([], [4]), '[*|HREF="xl" i]': ([], [5, 6, 7]),
+            '[definitionurl]': ([], [8]), '[definitionUrl]': ([], [8]),
+            '[|type=abc]': ([3], []),
+        }
+        inputs = mixed_attributes()
+        self.assertTrue(differences.keys() <= set(inputs[0]["selectors"]))
         self.compare(inputs, differences=differences)
 
     def test_documents(self):
