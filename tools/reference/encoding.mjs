@@ -13,17 +13,25 @@ if (!Array.isArray(inputs) || !inputs.length || inputs.length > 128 ||
 }
 
 function decode(batch) {
+  const allowed = new Set([
+    'utf-8', 'utf-16be', 'utf-16le', 'ibm866', 'koi8-r', 'koi8-u', 'macintosh',
+    'iso-8859-2', 'iso-8859-3', 'iso-8859-4', 'iso-8859-5', 'iso-8859-6',
+    'iso-8859-7', 'iso-8859-8', 'iso-8859-8-i', 'iso-8859-10', 'iso-8859-13',
+    'iso-8859-14', 'iso-8859-15', 'iso-8859-16', 'windows-874', 'windows-1250',
+    'windows-1251', 'windows-1252', 'windows-1253', 'windows-1254', 'windows-1255',
+    'windows-1256', 'windows-1257', 'windows-1258', 'x-mac-cyrillic', 'x-user-defined',
+  ]);
   return batch.map(([label, data]) => {
-    const encoding = new TextDecoder(label).encoding;
-    if (!['windows-1252', 'utf-8', 'utf-16le', 'utf-16be'].includes(encoding)) {
-      throw new Error('Unsupported fixture encoding');
-    }
+    // Validate even when the BOM will override the supplied label.
+    const decoder = new TextDecoder(label);
+    if (!allowed.has(decoder.encoding)) throw new Error('Unsupported fixture encoding');
     const bytes = Uint8Array.fromBase64(data);
     // TextDecoder consumes a matching signature. Choose the effective
     // encoding up front since it does not override a conflicting label.
     if (bytes[0] === 0xff && bytes[1] === 0xfe) label = 'utf-16le';
     else if (bytes[0] === 0xfe && bytes[1] === 0xff) label = 'utf-16be';
     else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) label = 'utf-8';
+    else return decoder.decode(bytes);
     return new TextDecoder(label).decode(bytes);
   });
 }
