@@ -77,7 +77,7 @@ export async function withOrigin(options, run) {
   const env = {PATH: ''};
   if (http3 && process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   const child = spawn(executable, grant.args, {env, stdio: ['pipe', 'pipe', 'ignore']});
-  const streams = serverEvents && eventSources(executable, origin, peer, caFile);
+  const streams = serverEvents && eventSources(executable, origin, peer, caFile, grant.http3Source);
   const sockets = webSockets && socketGroup(executable, origin, peer, caFile, webSocketProtocol, webSocketDeflate);
   const read = reader(child.stdout);
   const journal = networkJournal();

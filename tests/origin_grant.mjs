@@ -96,6 +96,15 @@ for (const options of [socket, quicSocket]) {
   }
 }
 assert.throws(() => authorizeOrigin({...direct, ...profile, webSocketProtocol: 'chat.v2'}), TypeError);
+const standalone = {serverEvents: true};
+for (const credentials of ['same-origin', 'omit']) {
+  const plan = grant({...standalone, ...http3, credentials}, 'quic', [http3.http3Source], 'CHO1', true, true);
+  assert(plan.serverEvents && !plan.allowProfileEvents && plan.http3Source === http3.http3Source);
+}
+for (const denied of [dnssec, doq, events, profile, sites, pageCache, transfer, stream, proxy,
+  {http3AlternativePort: 8443}, {http3Fallback: 'tcp'}]) {
+  assert.throws(() => authorizeOrigin({...direct, ...http3, ...standalone, ...denied}), TypeError);
+}
 const eventGrant = grant(events, 'https', ['profile-events']);
 assert(eventGrant.allowProfileEvents && !eventGrant.allowProfileSocket);
 assert.equal(address(eventGrant.setup), events.profileEventSource);

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {withOrigin} from '../tools/automation/origin.mjs';
 
-const [origin, peer, caFile] = process.argv.slice(2);
-const grant = {backend: 'native', origin, peer, caFile, credentials: 'same-origin'};
+const [origin, peer, caFile, transport] = process.argv.slice(2);
+const http3Source = transport === 'h3' ? peer : undefined;
+const grant = {backend: 'native', origin, peer, caFile, http3Source, credentials: 'same-origin'};
 await withOrigin(grant, async browser => assert.equal(browser.eventSource, undefined));
-for (const extra of [{serverEvents: 'yes'}, {serverEvents: true, http3Source: peer}]) {
+for (const extra of [{serverEvents: 'yes'}, {serverEvents: true, http3Source: peer, http3AlternativePort: 8443}]) {
   await assert.rejects(withOrigin({...grant, ...extra}, () => assert.fail()), /grant/);
 }
 
@@ -13,6 +14,9 @@ await withOrigin({...grant, serverEvents: true}, async browser => {
   for (const url of ['https://other.invalid/feed', origin + '/x#fragment', origin + '/x\n']) {
     assert.throws(() => browser.eventSource(url), /Invalid event URL/);
   }
+  const stopped = AbortSignal.abort();
+  assert.throws(() => browser.eventSource(origin + '/never', {signal: stopped}), {name: 'AbortError'});
+  if (http3Source) assert.throws(() => browser.eventSource(origin + '/a/../never'), /Invalid event URL/);
   const page = await browser.openURL(origin + '/begin');
   const feed = browser.eventSource(origin + '/feed');
   const first = feed.next();
@@ -42,7 +46,30 @@ await withOrigin({...grant, serverEvents: true}, async browser => {
     assert.equal(event.data, 'open');
     break;
   }
+  if (http3Source) {
+    const feeds = [];
+    for (let feedIndex = 0; feedIndex < 4; feedIndex++) {
+      const source = browser.eventSource(origin + '/parallel?feed=' + feedIndex);
+      feeds.push(source);
+      assert.equal((await source.next()).value.data, String(feedIndex));
+    }
+    assert.throws(() => browser.eventSource(origin + '/fifth'), /limit/);
+    await Promise.all(feeds.map(source => source.return()));
+    await page.navigateURL(origin + '/alive');
+  }
   await page.close();
   retained = browser.eventSource;
 });
 assert.throws(() => retained(origin + '/after'), /ended/);
+
+if (http3Source) {
+  let lingering;
+  await withOrigin({...grant, credentials: 'omit', serverEvents: true}, async browser => {
+    const page = await browser.openURL(origin + '/begin');
+    lingering = browser.eventSource(origin + '/waiting');
+    assert.equal((await lingering.next()).value.data, 'open');
+    await page.navigateURL(origin + '/alive');
+    await page.close();
+  });
+  await assert.rejects(lingering.next(), /aborted/);
+}

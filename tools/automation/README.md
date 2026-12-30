@@ -1374,7 +1374,10 @@ publishing any partial output. An early loop exit cancels delivery.
 Use a [pinned event stream](../../docs/origin.md#server-sent-events)
 while pages remain available for navigation. Supply the granted HTTPS
 origin, its numeric peer and the absolute CA bundle path. Each feed is
-credential-free. Breaking from the loop releases the worker.
+credential-free. Breaking from the loop releases its worker while
+navigation and other feeds remain available. For direct HTTP/3, add
+`http3Source` with the approved local address in the same IP family
+as the peer. Use a canonical HTTPS URL on the exact granted origin.
 
 ```js
 import {withOrigin} from './tools/automation/origin.mjs';
@@ -1414,8 +1417,7 @@ To use HTTP/3 for the page and subscription, add `http3Source` with
 the approved local IP address. The peer and local address must have
 the same IP family. Each reconnect uses a new direct HTTP/3 connection.
 The [profile event tests](../../docs/hosted.md#http3-profile-event-tests)
-exercise both credential modes. The independent `serverEvents` option
-remains TCP only.
+exercise both credential modes and the independent `serverEvents` option.
 
 ### Secure messaging from automation
 

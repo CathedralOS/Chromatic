@@ -258,7 +258,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/d714bff8dec5c5a6df55491a0b512d432c6fb1d6/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/401e7e14dd0dbfdbcee52f0bfe4c6dd0c07c9061/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -1177,7 +1177,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/d714bff8dec5c5a6df55491a0b512d432c6fb1d6/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/401e7e14dd0dbfdbcee52f0bfe4c6dd0c07c9061/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -1485,20 +1485,32 @@ The returned async iterator yields complete UTF-8 records with
 `origin`, `type`, `lastEventId` and `data`. Its default type is
 `message`. Use `networkEvents()` separately for navigation history.
 
-The [worker](../targets/origin/events.omg) pins the same IP, CA and TLS
+The [TCP worker](../targets/origin/events.omg) pins the same IP, CA and TLS
 name and has no cookie jar. It sends no page credentials, ignores
 Set-Cookie and refuses redirects. Each retry stays on the original path.
 A partial event at EOF cannot advance Last-Event-ID. HTTP 204 ends the
 iterator normally. TLS, header, decoding, framing and limit failures
 reject a read. An event already delivered remains visible if the response
-later fails. The DNSSEC and HTTP/3 profiles reject this option.
+later fails.
+
+For [direct HTTP/3](../targets/origin_quic/events.omg), add `http3Source`
+in the same family as the numeric peer. Supply an exact canonical HTTPS
+URL including any query. The independent worker requires credentials
+`omit` even on a credentialed page. It receives the origin, peer, CA,
+`omit`, source and `events` arguments and reads one length-prefixed URL.
+Its response starts with event frames. No navigation or profile commands
+are accepted. Each retry uses a new connection to the same peer. The
+normal HTTP/3 trust model applies. DNSSEC, DoQ, alternate ports, fallback,
+proxies, page caching and multiple origins exclude this option.
 
 Each subscription has its own child, independent of navigation. Allow
 up to four at a time, one pending read each. Break from the loop, call
 `return()` or abort the signal to close a subscription. Ending the
 origin session also stops its children. Read promptly. The launcher
 pulls one record at a time and the child stops on a short or blocked
-local write. No unbounded application queue accumulates.
+local write. No unbounded application queue accumulates. Cancellation
+stops the feed process and releases its socket. On QUIC this abrupt stop
+does not guarantee delivery of a CONNECTION_CLOSE frame to the server.
 
 The total lifetime is five minutes with up to 16 attempts and 1,024
 events. Each attempt limits encoded input to 4 MiB, decoded input to
@@ -1536,8 +1548,8 @@ This operation reserves the navigation worker until the callback
 returns. Read through HTTP 204 to resume navigation. Returning early,
 breaking out of the loop, aborting the origin or encountering a stream
 failure closes the session so unread event frames cannot reach a page.
-For concurrent navigation or independently cancellable feeds over TCP,
-use `serverEvents`.
+For concurrent navigation or independently cancellable feeds on either
+transport, use `serverEvents`.
 
 Both transports use [the same event framing](../targets/navigation/event_pipe.omg)
 and subscription command 65,530. The HTTP/3 worker accepts the startup

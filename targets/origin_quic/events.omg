@@ -1,5 +1,5 @@
-// The worker holds the active profile exclusively. The application
-// cannot change either endpoint or the event URL on a reconnect.
+// Only the profile adapter borrows the active page. Both workers keep
+// the original local address, numeric peer and event URL on reconnect.
 use {chromatic_navigation}/event_pipe.omg as pipe;
 use {chromatic_navigation}/channel.omg;
 use {network_hosted_eventsource}/session.omg as events;
@@ -63,6 +63,57 @@ machine resume(
     let outcome: i32 = blocks? |pipe|::finish_attempt(result.phase, result.status, result.due -| |events|::now());
     transition outcome == |pipe|::RETRY_DUE {
         true -> blocks? resume(app, grant, path, subscription, count),
+        false -> outcome
+    }
+}
+
+// One private worker per feed. This path has no reference to the page,
+// its cookie jar or its cache, even when the page uses credentials.
+machine independent(
+    grant: @|origin|::Grant
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable feed: |quic|::Anonymous;
+    mutable count: u64;
+    let origin_length: u64 = grant.origin_length;
+    let length: u64 = grant.events.length;
+    let ready: bool8 = grant.credentials == |browser|::OMIT && grant.width <= 16 && origin_length < 268 && grant.ca_length < 4096 && length <= 4363
+        && |quic|::open_anonymous(
+        @mutable feed,
+        grant.peer,
+        @grant.source[..grant.width],
+        1,
+        @grant.origin[..origin_length],
+        @grant.events.address[..length],
+        @grant.ca[..grant.ca_length],
+        |channel|::EVENT_RETRY,
+        |events|::now() +| (|pipe|::TOTAL_MS as u64)
+    );
+    transition ready && origin_length < length && length <= 4363 {
+        true -> blocks? attempt(grant, @grant.events.address[origin_length..length], @mutable feed, @mutable count),
+        false -> 77
+    }
+}
+
+machine attempt(
+    grant: @|origin|::Grant,
+    path: @[u8],
+    feed: @mutable |quic|::Anonymous,
+    count: @mutable u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let result: |events|::Result = match grant.width <= 16 && grant.origin_length < 268 && grant.ca_length < 4096 {
+        true -> blocks? |quic|::publish_anonymous::<u64,
+        |pipe|::deliver>(feed, grant.peer, @grant.source[..grant.width], 1, @grant.origin[..grant.origin_length], path, @grant.ca[..grant.ca_length], LIMITS, count), false ->
+            |events|::Result { .. }
+    };
+    let outcome: i32 = blocks? |pipe|::finish_attempt(result.phase, result.status, result.due -| |events|::now());
+    transition outcome == |pipe|::RETRY_DUE {
+        true -> blocks? attempt(grant, path, feed, count),
         false -> outcome
     }
 }

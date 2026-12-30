@@ -127,7 +127,9 @@ export function authorizeOrigin(options) {
   if (http3 && (!boundedText(http3Source, 63) || http3Source.includes('%') ||
       isIP(peer) !== isIP(http3Source) || webSockets)) throw new TypeError('Invalid HTTP/3 grant');
   if (resolver && webSockets) throw new TypeError('Incompatible DNSSEC grant');
-  if (serverEvents && (http3 || resolver)) throw new TypeError('Incompatible event stream grant');
+  if (serverEvents && (resolver || 'doq' in options || http3AlternativePort !== undefined)) {
+    throw new TypeError('Incompatible event stream grant');
+  }
   if (subscription && (http3AlternativePort !== undefined || 'doq' in options || resolver ||
       serverEvents || webSockets || stylesheets || profileSocket !== undefined ||
       !boundedText(profileEventSource, 4363) || !profileEventSource.startsWith(origin + '/') ||
@@ -231,7 +233,7 @@ export function authorizeOrigin(options) {
     !shared && !subscription && !stylesheets;
   return Object.freeze({
     worker, args: Object.freeze(args), setup, protocol, signal,
-    origin, peer, caFile, http3, tcpFallback, sites, pageCache, stylesheets, cors, transfer,
+    origin, peer, caFile, http3, http3Source, tcpFallback, sites, pageCache, stylesheets, cors, transfer,
     serverEvents, webSockets, webSocketProtocol, webSocketDeflate, extendedSocket,
     allowProfileSocket: shared, allowProfileEvents: subscription,
     allowLinkedPool: pageCache && stylesheets && !resolver && !sites && !sheet,
