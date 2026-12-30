@@ -1,0 +1,120 @@
+use subsystems/javascript/numbers.omg;
+use subsystems/javascript/runtime/decimal.omg;
+use subsystems/javascript/runtime/radix.omg;
+use subsystems/javascript/runtime/primitive.omg;
+use {omega}/language/core/float/float.omg as ieee;
+
+// StringNumericLiteral trims both WhiteSpace and LineTerminator.
+// Every such point is a single UTF-16 code unit. Interior characters
+// must belong to the ASCII number grammar.
+machine space(
+    unit: u16
+) -> bool8
+    reaches none
+{
+    (unit >= 9 && unit <= 13) || unit == 32 || unit == 0xa0 || unit == 0x1680 ||
+    (unit >= 0x2000 && unit <= 0x200a) || unit == 0x2028 || unit == 0x2029 ||
+    unit == 0x202f || unit == 0x205f || unit == 0x3000 || unit == 0xfeff
+}
+
+machine invalid() -> |primitive|::Value
+    reaches none
+{
+    |primitive|::Value::Number { number: |ieee|::quiet_nan::<f64>() }
+}
+
+// Leading zeroes on a decimal string never introduce legacy octal.
+// Keep one digit before a dot, exponent or end of input.
+machine first(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        input.length - i < 2 || input[i] != 48 -> i,
+        input[i + 1] < 48 || input[i + 1] > 57 -> i,
+        _ -> first(input, i + 1)
+    }
+}
+
+machine magnitude(
+    input: @[u8],
+    signed: bool8
+) -> |primitive|::Value
+    reaches none
+{
+    let start: u64 = first(input, 0);
+    let token: |numbers|::Literal = |numbers|::scan(input, start, true);
+    let result: |primitive|::Value = match {
+        input == "Infinity" -> |primitive|::Value::Number { number: |ieee|::infinity::<f64>() },
+        token.next != input.length || token.bigint -> invalid(),
+        token.kind in |numbers|::Kind::Decimal -> |decimal|::convert(@input[start..]),
+        // A radix prefix must start at the original unsigned spelling.
+        signed || start != 0 || input.length < 3 -> invalid(),
+        token.kind in |numbers|::Kind::Binary -> |radix|::integer(@input[2..], 1),
+        token.kind in |numbers|::Kind::Octal -> |radix|::integer(@input[2..], 3),
+        token.kind in |numbers|::Kind::Hex -> |radix|::integer(@input[2..], 4),
+        _ -> invalid()
+    };
+    result
+}
+
+machine ascii(
+    units: @[u16],
+    bytes: @mutable [u8],
+    i: u64
+) -> |primitive|::Value
+    requires i <= units.length, units.length == bytes.length
+    terminates by units.length - i
+    reaches none
+{
+    let result: |primitive|::Value = match {
+        i == units.length -> match {
+            i == 0 -> |primitive|::Value::Number { number: 0.0f64 },
+            bytes[0] == 43 -> magnitude(@bytes[1..], true),
+            bytes[0] == 45 -> |primitive|::prefix("-", magnitude(@bytes[1..], true)),
+            _ -> magnitude(@bytes[..], false)
+        },
+        units[i] > 127 || units[i] == 95 -> invalid(),
+        _ -> {
+            bytes[i] = units[i] as u8;
+            ascii(units, bytes, i + 1)
+        }
+    };
+    result
+}
+
+// Keep capacity exhaustion distinct from a syntactically invalid
+// number. The probe accepts at most 8,192 bytes of source per case.
+machine parse(
+    units: @[u16]
+) -> |primitive|::Value
+    reaches none
+{
+    mutable bytes: [u8; 8192];
+    let result: |primitive|::Value = match units.length <= bytes.length {
+        true -> ascii(units, @mutable bytes[..units.length], 0),
+        false -> |primitive|::Value::Unsupported
+    };
+    result
+}
+
+public machine convert(
+    units: @[u16]
+) -> |primitive|::Value
+    terminates by units.length
+    reaches none
+{
+    let leading: bool8 = units.length > 0 && space(units[0]);
+    let trailing: bool8 = units.length > 0 && space(units[units.length - 1]);
+    transition {
+        units.length == 0 -> |primitive|::Value::Number { number: 0.0f64 },
+        leading -> convert(@units[1..]),
+        trailing -> convert(@units[..units.length - 1]),
+        _ -> parse(units)
+    }
+}

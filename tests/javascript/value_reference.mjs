@@ -171,6 +171,35 @@ for (const operand of [...atoms, ...strings]) {
   rows.push(['typeof', 'typeof (' + operand + ' ? null : void 0)']);
 }
 
+// StringNumericLiteral accepts signed decimal, Infinity and unsigned
+// radix prefixes. It does not use the source scanner's legacy octal.
+for (const text of [
+  '', ' ', '0', '-0', '+1', '010', '0008', '00e+9', '000.005', '.5',
+  '-1.e2', '5e-324', '-1e-325', '1e309', '9007199254740993',
+  'Infinity', '-Infinity', '+Infinity', 'infinity', 'NaN',
+  '0x10', '0o11', '0B101', '0x20000000000003', '0b', '0X',
+  '+0x10', '-0b1', '00o1', '1n', '1_2', '0xf_f', '1e+', '+', '.',
+  '--0', '+ 1', '0 1', '2.3.4', '2\\x00', '\\ud800', '\\uFF11',
+]) {
+  const source = "'" + text + "'";
+  for (const prefix of ['+', '-', '~']) rows.push(['numericString', prefix + source]);
+  for (const [left, op, right] of [
+    [source, '==', '0'], ['true', '!=', source], [source, '<', '3'],
+    ['0', '>=', source], [source, '-', "'2'"], ['1', '*', source],
+    [source, '/', '2'], [source, '%', '3'], [source, '>>>', '1'],
+  ]) rows.push(['numericString', [left, op, right].join(' ')]);
+}
+
+for (const point of [
+  9, 10, 11, 12, 13, 32, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003,
+  0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028,
+  0x2029, 0x202f, 0x205f, 0x3000, 0xfeff, 0x85, 0x180e, 0x200b,
+]) {
+  const unit = '\\u' + point.toString(16).padStart(4, '0');
+  rows.push(['numericSpace', "+'" + unit + "42" + unit + "'"]);
+  rows.push(['numericSpace', "+'4" + unit + "2'"]);
+}
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);

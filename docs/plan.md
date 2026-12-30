@@ -812,11 +812,12 @@ supplied numbers, strings, booleans, null and undefined. The isolated
 [expression evaluator](javascript.md#standalone-evaluation) supports
 decimal, binary, octal and hexadecimal Number literals, booleans,
 null, quoted ASCII and escaped strings, short circuits, conditional branches
-and `typeof` on evaluated primitives.
+and `typeof` on evaluated primitives. Numeric operators and mixed comparisons
+can convert strings to Numbers.
 The [value comparison](verification.md#expression-value-comparison)
 checks native, Psi, Chromium and Firefox together. The optional Strings decoder
 also supports raw UTF-8 in quoted operands. The evaluator concatenates
-adjacent string spans. Continue with mixed-type string coercion, remaining
+adjacent string spans. Continue with mixed-type concatenation, remaining
 semicolon insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972

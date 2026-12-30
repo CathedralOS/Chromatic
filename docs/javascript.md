@@ -587,10 +587,26 @@ units without normalization, so a precomposed é and an e followed by
 a combining acute accent still differ. The provider changes only how
 the evaluator reads string content. The standalone grammar continues
 to determine which identifiers it recognizes.
-String storage grows only for visited literals. The source byte length
+String storage grows for visited literals and type names. The source byte length
 is a sufficient number of UTF-16 slots. Exhaustion reports `Limit`
 without publishing a partial value. For example, `1 || 'skip'` needs
 no string storage, while `'a' === 'b'` needs two slots.
+
+The [coercion layer](../source/subsystems/javascript/runtime/coercion.omg)
+converts strings to Numbers for unary `+`, `-` and `~`, numeric binary
+operations, mixed relational comparisons and loose equality with a
+Number or Boolean. For example, `'2' > '10'` compares code units and
+returns true, while `'2' > 10` returns false. Strict equality preserves
+types. Addition with a string still requires two strings.
+
+[StringToNumber](../source/subsystems/javascript/runtime/string_number.omg)
+trims ECMAScript whitespace and line terminators at both ends. An empty
+result gives positive zero. Decimal strings allow signs, leading zeros
+and `Infinity`. For example, `+'010'` gives ten. Radix prefixes require
+an unsigned spelling. Invalid inputs such as `'+0xff'`, `'1_000'` and
+`'2n'` yield NaN. The converter uses the same rounded decimal and radix
+paths as literals. A trimmed input above 8,192 UTF-16 units exceeds its
+scratch space and reports `Unsupported`.
 
 The [decimal fast path](../source/subsystems/javascript/runtime/decimal.omg)
 accumulates an integer coefficient up to 2⁵³, ignoring the decimal point
@@ -636,6 +652,9 @@ to check the same generated expressions across four runtimes.
 omega build --build-dir build/tests/evaluation --profile evaluation tests/omega/javascript/build.omg </dev/null
 build/tests/evaluation/evaluation_tests </dev/null
 omega run --profile evaluation tests/omega/javascript/build.omg </dev/null
+omega build --build-dir build/tests/coercion --profile coercion tests/omega/javascript/build.omg </dev/null
+build/tests/coercion/coercion_tests </dev/null
+omega run --profile coercion tests/omega/javascript/build.omg </dev/null
 ```
 
 ## Verification
