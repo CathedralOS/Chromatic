@@ -7,6 +7,7 @@ use {chromatic_engine}/subsystems/html/parser/storage.omg;
 use {chromatic_engine}/subsystems/dom/tree.omg;
 use {chromatic_engine}/subsystems/dom/traversal.omg;
 use {chromatic_engine}/subsystems/dom/fields.omg;
+use {chromatic_engine}/subsystems/html/navigation/relations.omg;
 use {chromatic_engine}/subsystems/css/sheet.omg;
 use {system}/virtual_memory/dynamic_buffer.omg as buffer;
 use {network_url}/target.omg as url;
@@ -22,7 +23,7 @@ public machine discover(
     grant: @[u8],
     expected: u64
 ) -> i32 {
-    let code: i32 = collect(document, links, base, grant);
+    let code: i32 = collect_links(document, links, base, grant, false);
     transition {
         links.count != expected || expected > 8 -> 65,
         _ -> code
@@ -35,6 +36,18 @@ public machine collect(
     base: @|url|::Target,
     grant: @[u8]
 ) -> i32 {
+    collect_links(document, links, base, grant, true)
+}
+
+// Pinned fixtures count all links against the supplied digests. Live
+// documents can also carry metadata with no corresponding transfer.
+machine collect_links(
+    document: @|storage|::Storage,
+    links: @mutable Resources,
+    base: @|url|::Target,
+    grant: @[u8],
+    allow_metadata: bool8
+) -> i32 {
     let nodes: @[|tree|::Node] = |tree|::nodes(@document.tree);
     // Both transports reject unsupported layout before authorizing a sheet.
     let valid: bool8 = (document.tree.mode in |tree|::Mode::NoQuirks) && nodes.length > 0 && visit(
@@ -42,6 +55,7 @@ public machine collect(
         |tree|::bytes(@document.tree),
         |traversal|::document(nodes),
         links,
+        allow_metadata,
         nodes.length
     );
     let code: i32 = match {
@@ -151,18 +165,19 @@ machine resolve(
 machine visit(
     nodes: @[|tree|::Node],
     bytes: @[u8],
-    pos: |traversal|::Position,
-    link: @mutable Resources,
+    position: |traversal|::Position,
+    links: @mutable Resources,
+    allow_metadata: bool8,
     remaining: u64
 ) -> bool8
     terminates by remaining
 {
     let ok: bool8 = match {
-        pos.failed -> false,
-        pos.index == 0 -> true,
-        pos.index >= nodes.length || remaining == 0 -> false,
+        position.failed -> false,
+        position.index == 0 -> true,
+        position.index >= nodes.length || remaining == 0 -> false,
         _ -> {
-            let node: |tree|::Node = nodes[pos.index];
+            let node: |tree|::Node = nodes[position.index];
             let accepted: bool8 = match {
                 !(node.kind in |tree|::Kind::Element) -> true,
                 !(node.space in |tree|::Space::Html) -> false,
@@ -175,11 +190,12 @@ machine visit(
                             match {
                                 name == "base" -> false,
                                 name != "link" -> true,
-                                link.count >= 8 -> false,
+                                allow_metadata && |relations|::ignored(attrs) -> true,
+                                links.count >= 8 -> false,
                                 _ -> {
-                                    let index: u64 = link.count;
-                                    let selected: bool8 = select_link(@mutable link.rows[index], pos.index, attrs);
-                                    link.count = index + 1;
+                                    let resource_index: u64 = links.count;
+                                    let selected: bool8 = select_link(@mutable links.rows[resource_index], position.index, attrs);
+                                    links.count = resource_index + 1;
                                     selected
                                 }
                             }
@@ -187,7 +203,7 @@ machine visit(
                     }
             };
             match accepted {
-                true -> visit(nodes, bytes, |traversal|::next(nodes, pos, 0), link, remaining - 1),
+                true -> visit(nodes, bytes, |traversal|::next(nodes, position, 0), links, allow_metadata, remaining - 1),
                 false -> false
             }
         }
@@ -199,25 +215,29 @@ machine visit(
 // cross-origin mode or nested imports. Accept rel, href and optional integrity in any order.
 machine select_link(
     link: @mutable Resource,
-    index: u64,
+    node_id: u64,
     attrs: @[u8]
 ) -> bool8 {
-    let r: u64 = |fields|::value(attrs, "rel", 0);
-    let end: u64 = |fields|::separator(attrs, r);
-    let h: u64 = |fields|::value(attrs, "href", 0);
-    let stop: u64 = |fields|::separator(attrs, h);
-    let n: u64 = stop - h;
-    let start: u64 = |fields|::value(attrs, "integrity", 0);
-    let finish: u64 = |fields|::separator(attrs, start);
+    let relation_start: u64 = |fields|::value(attrs, "rel", 0);
+    let relation_end: u64 = |fields|::separator(attrs, relation_start);
+    let href_start: u64 = |fields|::value(attrs, "href", 0);
+    let href_end: u64 = |fields|::separator(attrs, href_start);
+    let href_length: u64 = href_end - href_start;
+    let integrity_start: u64 = |fields|::value(attrs, "integrity", 0);
+    let integrity_end: u64 = |fields|::separator(attrs, integrity_start);
+    let integrity_length: u64 = integrity_end - integrity_start;
+    // The DOM encodes key and value as two NUL-terminated fields.
+    // rel=stylesheet and href use 21 fixed bytes, integrity adds 11.
     let allowed: bool8 = match {
-        start == attrs.length -> n <= 4096 && attrs.length == n + 21,
-        finish < attrs.length && n <= 4096 && finish - start <= 1024 && attrs.length == n + 32 + (finish - start) ->
-            |sri|::prepare(@attrs[start..finish], @mutable link.metadata),
+        href_length == 0 || href_length > 4096 -> false,
+        integrity_start == attrs.length -> attrs.length == href_length + 21,
+        integrity_end < attrs.length && integrity_length <= 1024 && attrs.length == href_length + 32 + integrity_length ->
+            |sri|::prepare(@attrs[integrity_start..integrity_end], @mutable link.metadata),
         _ -> false
     };
-    let valid: bool8 = allowed && link.node == 0 && end < attrs.length && stop < attrs.length && @attrs[r..end] == "stylesheet" && n > 0 && n <= 4096
-        && |slice|::copy_bytes_range(attrs, @mutable link.href[..], h, 0, n);
-    link.node = index;
-    link.length = n;
+    let valid: bool8 = allowed && link.node == 0 && relation_end < attrs.length && href_end < attrs.length && @attrs[relation_start..relation_end] == "stylesheet"
+        && |slice|::copy_bytes_range(attrs, @mutable link.href[..], href_start, 0, href_length);
+    link.node = node_id;
+    link.length = href_length;
     valid
 }

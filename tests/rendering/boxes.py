@@ -33,9 +33,9 @@ class BlockTests(unittest.TestCase):
         ])
 
     def test_metadata_links(self):
-        for rel in ("help", "author", "match", "mismatch"):
+        for rel in ("help", "author", "match", "mismatch", "Canonical", " \tIcOn\n", "shortcut icon"):
             with self.subTest(rel=rel):
-                self.assertEqual(boxes(DOCTYPE + f"<link rel={rel} href='test.html'><div>"),
+                self.assertEqual(boxes(DOCTYPE + f"<link rel='{rel}' href='test.html'><div>"),
                                  boxes(DOCTYPE + "<div>"))
 
     def test_suppressed_boxes(self):
@@ -88,6 +88,8 @@ class BlockTests(unittest.TestCase):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
                        DOCTYPE + "<div style='background:url(x)'>", DOCTYPE + "<link rel='match stylesheet'>", DOCTYPE + "<link rel=preload>",
+                       DOCTYPE + "<link rel='canonical preload'>", DOCTYPE + "<link rel='ICON stylesheet'>",
+                       DOCTYPE + "<link rel='shortcut  icon'>", DOCTYPE + "<link rel=preconnect>",
                        DOCTYPE + "<link rel=stylesheet>", DOCTYPE + "<link>", "<div>", "<!doctype svg>", DOCTYPE + "visible text",
                        DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>@media print{div{}}</style>",
                        DOCTYPE + "<div style='margin:0'>", DOCTYPE + "<div style='height:20%'>"):

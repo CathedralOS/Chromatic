@@ -43,11 +43,17 @@ Edits to the returned link metadata cannot change its destination.
 Replacing the content locally removes the navigation base. Offline
 documents have no URL-loading methods.
 
-Only a complete HTTP/1.1, HTTP/2 or HTTP/3 200 response of type `text/html` or
-`text/html; charset=utf-8` with valid UTF-8 replaces the current page.
-These MIME spellings are exact. On rejection the old document and its
-handles survive. Network may have already processed cookies or HSTS
-from a response. A successful replacement invalidates prior handles.
+Only a complete HTTP/1.1, HTTP/2 or HTTP/3 200 response with one
+`text/html` Content-Type and valid UTF-8 replaces the current page.
+The [transport check](../targets/navigation/media.omg) ignores ASCII
+case in the type and accepts one optional charset parameter. The label
+can be an unquoted or quoted token. It must resolve to UTF-8 using
+[the same six labels as the engine](../source/subsystems/encoding/labels.omg).
+For example, `Text/HTML;charset="UTF-8"` works. Extra parameters, duplicate
+fields and unsupported encodings fail before linked requests start.
+The consumer does no MIME sniffing or transcoding. On rejection the
+old document and its handles survive. Network may have already processed
+cookies or HSTS from a response. A successful replacement invalidates prior handles.
 `navigation()` returns a session-local ID, final request URL, redirect count, HTTP version
 (1, 2 or 3) and the observed SHA-256 of the decoded bytes. That digest is
 computed after receipt. Treat URLs, digests and page contents as private.
@@ -213,7 +219,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/54d896969bd8141dd3bdd4a6d875a5b752b15c06/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/22d6e92118e9f574aa0d0e1f1dbbcf731dfc29db/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -490,17 +496,25 @@ worker. The callback receives no socket or profile handle.
 ## Linked stylesheets
 
 Set `stylesheets: true` in the grant to load up to eight linked stylesheets
-per document. This opts into the strict [fixture link profile](hosted.md#linked-stylesheet-fixture).
-Supply a standards-mode HTML document without foreign elements or a base
-tag. Every link must have only `rel="stylesheet"`, `href` and optional
-`integrity` attributes. The origin process resolves all links against the
-final document URL and checks the entire list before starting any CSS
-requests. A bad destination anywhere in the list stops the batch.
+per document. Supply standards-mode HTML without foreign elements or a
+base tag. Each stylesheet link must have only `rel="stylesheet"`, `href`
+and optional `integrity` attributes. The origin process resolves every
+stylesheet against the final document URL and checks the entire list
+before starting any CSS requests. A bad destination stops the batch.
+
+The live worker and offline renderer [ignore](../source/subsystems/html/navigation/relations.omg)
+the metadata relations `canonical`, `icon`, `shortcut icon`, `author`,
+`help`, `match` and `mismatch`. Comparison ignores surrounding ASCII
+whitespace and letter case. A metadata link never contributes an
+address, transfer or stylesheet slot. Mixed relations, preloads and
+connection hints fail before the first sheet request. The separate
+[digest-pinned fixtures](hosted.md#linked-stylesheet-fixture) still
+require every link to select a stylesheet.
 
 One concurrent group uses the same peer, trust, origin and credentials
-policy as the document. Each sheet must return 200, UTF-8 and exactly
-`text/css` or `text/css; charset=utf-8` within the same byte limits as
-HTML. Redirects for CSS fail. With a numeric HTTPS grant, the page and
+policy as the document. Each sheet must return 200, UTF-8 and a
+`text/css` Content-Type under the same charset and byte limits as HTML.
+Redirects for CSS fail. With a numeric HTTPS grant, the page and
 its sheets share one pool and one five-second deadline, including link
 discovery. On TCP the peer can close a connection and force a new one.
 On QUIC the group requires the original connection. Each redirect starts
@@ -708,7 +722,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/54d896969bd8141dd3bdd4a6d875a5b752b15c06/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/22d6e92118e9f574aa0d0e1f1dbbcf731dfc29db/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
