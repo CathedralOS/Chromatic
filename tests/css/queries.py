@@ -248,6 +248,36 @@ class SelectorQueries(unittest.TestCase):
                              input=html.encode(), cwd=ROOT, stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, b''))
 
+    def test_pseudo_identifiers(self):
+        html = ('<!doctype html><main lang=en><p>one</p><p></p>'
+                '<input type=checkbox checked><a href=x></a><slot></slot></main>')
+        for selector, expected in [
+            (r':\72 oot:\73 cope', [0]),
+            (r'main > :\66 irst-child', [4]),
+            (r'p:n\74 h-child(2):e\6D pty', [5]),
+            (r'p:\00004eOT(:\65 mpty)', [4]),
+            (r'p:\6c ang(en):n\6ft(:last-of-type)', [4]),
+            (r':\63 hecked:\65nabled', [6]),
+            (r':any\2d link:\6e ot(:v\69 sited)', [7]),
+            (r'p::be\66 ore, a, slot::\73 lotted(p)', [7]),
+            (r'main:\6e ot(:\6e ot(:\6c ang(en)))', [3]),
+            (r'p:\6c ast-of-type + input', [6]),
+            (':\\72\r\noot > body', [2]),
+            (r':\72 oot  p', [4, 5]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(html, selector), expected)
+
+    def test_invalid_pseudo_identifiers(self):
+        for selector in (r':\72 ootx', r'::\72 oot', r':\6e ot (p)', r':\6e ot\28 p)',
+                         r':n\6f t()', r':\6e ot(::b\65 fore)', r'::\73 lotted(p,div)',
+                         r':\73 lotted(p)', r'::\6e ot(p)', r':\65mpty()', r':\0 oot',
+                         r':\72 oot\:empty', r'p::a\66 ter + p', ':ro\\\not', ':\\'):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', '*, ' + selector],
+                             input=b'<p>', cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_pseudo_elements(self):
         source = '<!doctype html><main><p>text</p><b></b></main>'
         for prefix in (':', '::'):

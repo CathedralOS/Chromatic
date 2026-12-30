@@ -197,6 +197,7 @@ agrees on 154/154 queries in quirks and standards modes. Attribute
 selectors ending at EOF agree on 36/36 queries with complete tokens.
 On static HTML trees, namespace prefixes agree on 36/36 queries and
 escaped attribute names and unquoted operands agree on 24/24 queries.
+Escaped pseudo-class and pseudo-element names agree on 56/56 queries.
 Terminal `::slotted()` agrees on 36/36 further queries. The
 [checkedness index](rendering.md#checkedness) agrees on 192/192 local
 comparisons, with a separate two-backend test for live checkbox input.

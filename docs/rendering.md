@@ -66,7 +66,8 @@ the list. Attribute names and unquoted values use the same identifier
 scanner. For example, `[data\:key=\31 \ a]` matches `data:key="1 a"`.
 The scanner finds the end of each token before decoding it, so an
 escaped bracket stays inside the name or value. Only strings allow
-escaped line continuations. Escapes in pseudo-class names remain open. Stylesheets do not yet accept namespace prefixes.
+escaped line continuations. Stylesheets do not yet accept namespace
+prefixes or pseudo-classes.
 
 [Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
@@ -181,6 +182,15 @@ When a group ends, a second walk assigns reverse positions just within
 that group. The two passes together visit each row twice. Each candidate
 can now read either position in constant time. The query releases its
 scratch rows on every exit.
+
+Document queries decode the names of supported pseudo-classes and
+pseudo-elements with the same [identifier scanner](../source/subsystems/css/matching/tokens.omg).
+For example, `p:\6e ot(:\65 mpty)` matches `p:not(:empty)`. The
+[dispatcher](../source/subsystems/css/matching/pseudo.omg) uses the raw
+end of the name to recognize a function. An escaped parenthesis is part
+of the name. An actual opening parenthesis must follow the name directly.
+The grammar inside each function still applies. For example, an escaped
+function name does not enable escapes in the numeric formula.
 
 Document queries accept [negation](https://drafts.csswg.org/selectors-4/#negation)
 over a list of compounds. For example, `p:not(.note, [hidden])` selects
