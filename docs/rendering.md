@@ -55,8 +55,8 @@ string. The attribute contributes the same specificity as a class. HTML
 type and attribute names ignore ASCII case. IDs and class tokens ignore ASCII case only in full quirks
 mode. They use exact case in limited-quirks and no-quirks documents.
 Unescaped ASCII identifiers and comments between complete tokens are
-supported. Attribute value comparisons, combinators, namespaces, escapes
-and pseudo-classes remain open.
+supported. Attribute value comparisons, sibling combinators, namespaces,
+escapes and pseudo-classes remain open.
 
 ```sh
 omega build --build-dir build/tests/selectors --profile selector tests/omega/build.omg </dev/null
@@ -89,6 +89,16 @@ No matches produce empty output with exit 0. Unsupported lists or active
 foreign elements give exit 65 before output. The CLI takes one selector
 list of at most 1,024 bytes. Incorrect arguments give exit 64.
 
+Queries also support child (`>`) and descendant (whitespace) combinators.
+For example, `main > div a[href]` matches anchors nested anywhere in a
+`div` that is a direct child of `main`. The [parser](../source/subsystems/css/complex.omg)
+stores up to 512 compound spans, enough for a 1,024-byte request.
+The [matcher](../source/subsystems/css/relationships.omg) starts at the
+candidate element and follows parent links. When searching for an
+ancestor, it tests the entire child chain at each possible starting
+point. A closer `div` with the wrong parent cannot mask a match above it.
+Embedded stylesheets still accept only compound selector lists.
+
 ### Static WPT selector cases
 
 The [runner](../tests/selector_corpus.py) reads WPT's
@@ -107,7 +117,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 12 | 0 | 181 | 5 |
+| Native | 193 | 47 | 0 | 146 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh

@@ -52,7 +52,7 @@ Attribute values are also untrusted page data.
 
 Queries accept at most 1,024 UTF-8 bytes and 256 matches. An excess
 rejects the whole query. The native backend supports
-[compound selector lists on HTML](../../docs/rendering.md#document-queries).
+[HTML compound, child and descendant selectors](../../docs/rendering.md#document-queries).
 Chromium uses CDP's `DOM.querySelectorAll` and its full selector grammar.
 Neither backend visits detached template contents in a document query.
 

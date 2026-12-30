@@ -1,3 +1,5 @@
+use subsystems/css/complex.omg;
+use subsystems/css/relationships.omg;
 use subsystems/css/selectors.omg;
 use subsystems/dom/traversal.omg;
 use subsystems/dom/tree.omg;
@@ -22,6 +24,7 @@ public data Status [copy] {
 machine visit(
     store: @|tree|::Store,
     selector: @[u8],
+    parts: @[|complex|::Part],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
     limit: u64,
     pos: |traversal|::Position,
@@ -42,16 +45,19 @@ machine visit(
             let node: |tree|::Node = nodes[id];
             let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
             match {
-                !(node.kind in |tree|::Kind::Element) -> visit(store, selector, results, limit, next, ordinal, remaining - 1),
+                !(node.kind in |tree|::Kind::Element) -> visit(store, selector, parts, results, limit, next, ordinal, remaining - 1),
                 !(node.space in |tree|::Space::Html) -> Status::Unsupported,
                 node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Status::InvalidTree,
                 _ -> {
-                    let rank: u64 = |selectors|::match_in_mode(store.mode, selector, @bytes[node.start..node.name_end], @bytes[node.name_end + 1..node.stop]);
+                    let rank: u64 = match parts.length == 0 {
+                        true -> |selectors|::match_in_mode(store.mode, selector, @bytes[node.start..node.name_end], @bytes[node.name_end + 1..node.stop]),
+                        false -> |relationships|::matches(store, selector, parts, id)
+                    };
                     match {
                         rank == 0 -> Status::Unsupported,
                         rank > 1 && results.length >= limit -> Status::Limit,
                         rank > 1 && !|buffer|::push_in_place::<Hit>(results, Hit { id: id, ordinal: ordinal }) -> Status::Exhausted,
-                        _ -> visit(store, selector, results, limit, next, ordinal + 1, remaining - 1)
+                        _ -> visit(store, selector, parts, results, limit, next, ordinal + 1, remaining - 1)
                     }
                 }
             }
@@ -72,11 +78,22 @@ public machine select_bounded(
 {
     |buffer|::clear::<Hit>(results);
     let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    // The 1024-byte session and CLI limit admits at most 512 compounds.
+    mutable parts: [|complex|::Part; 512];
     let first: |traversal|::Position = |traversal|::document(nodes);
     let status: Status = match {
         nodes.length == 0 || first.failed -> Status::InvalidTree,
-        |selectors|::match_in_mode(store.mode, selector, "html", "") == 0 -> Status::Unsupported,
-        _ -> visit(store, selector, results, limit, first, 0, nodes.length - 1)
+        |selectors|::match_in_mode(store.mode, selector, "html", "") != 0 -> visit(store, selector, @parts[..0], results, limit, first, 0, nodes.length - 1),
+        _ ->
+            match |complex|::parse(selector, @mutable parts[..]) {
+                |complex|::Parse::Unsupported -> Status::Unsupported,
+                |complex|::Parse::Limit -> Status::Limit,
+                |complex|::Parse::Ready { count } ->
+                    match {
+                        count == 0 || count > parts.length -> Status::Unsupported,
+                        _ -> visit(store, selector, @parts[..count], results, limit, first, 0, nodes.length - 1)
+                    }
+            }
     };
     match status in Status::Ready {
         true -> {},

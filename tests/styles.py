@@ -54,6 +54,21 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<p><frameset>', 'body, p, frameset'), [2])
         self.assertEqual(query('<div id=x><div id=x>', '#x'), [3, 4])
 
+    def test_query_ancestors(self):
+        source = '<main><div><div><i id=one></i></div></div><i id=two>'
+        self.assertEqual(query(source, 'main > div i'), [6])
+        self.assertEqual(query(source, 'main > div > i'), [])
+        self.assertEqual(query(source, 'main i, main > i, #one'), [6, 7])
+        self.assertEqual(query(source, 'main/**/ > /**/div [ id ]'), [6])
+        self.assertEqual(query('<div><span>', 'div span'), [4])
+        self.assertEqual(query('<p>', '* ' * 512), [])
+        for selector in ('main >', 'main/**/div', 'main > > div', 'main > , div',
+                         'main div, > p', 'main div /*', 'main [ id /**/', 'main, div + i'):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', selector], input=source.encode(),
+                             cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_attribute_presence(self):
         source = '<a HREF data-a class=x>1</a><a href="">2</a><a>3</a>'
         self.assertEqual(query(source, "a[ HreF ]"), [3, 4])
@@ -65,7 +80,7 @@ class SelectorQueries(unittest.TestCase):
         for args, html, code in [
             ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
             ([""], b"", 65), (["*, [hidden=yes]"], b"<p>", 65),
-            (["div span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
+            (["div + span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
         ]:
             with self.subTest(args=args):

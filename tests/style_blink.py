@@ -1,5 +1,7 @@
 """Compare style diagnostics to getComputedStyle and querySelectorAll on the pinned Chromium backend."""
 import json
+from itertools import product
+from random import Random
 from subprocess import PIPE, run
 import unittest
 
@@ -24,6 +26,10 @@ class DocumentQueries(unittest.TestCase):
         doctypes = ("", "<!doctype html>",
                     '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">')
         fixtures = [
+            ('<main><div id=A><div><i id=one class=X></i></div></div><i id=two></i>'
+             '<template><i class=x></i></template></main>',
+             ["main > div i", "main > div > i", "main i, main>i, #one", "main * > i.X",
+              "html/**/ > BODY #a > div [ ID ]", "main template i, main>template"]),
             ('<a HREF data-a class=X></a><a href=""></a><a></a>'
              '<div id=a class=x DATA-A><template><a href></a></template></div>',
              ["a[ HREF ]", "[data-a].X[href]", "[missing]", "[href], [class]",
@@ -38,6 +44,34 @@ class DocumentQueries(unittest.TestCase):
         ]
         inputs = [{"html": prefix + html, "selectors": selectors}
                   for prefix in doctypes for html, selectors in fixtures]
+        self.compare(inputs)
+
+    def test_generated_relationships(self):
+        # Nested candidates, foster parenting and detached contents in
+        # both quirks and standards mode. Keep the order reproducible.
+        trees = [
+            '<div class=A><p><i></i></p><div class=a><div data-x><span><i class=A></i></span>'
+            '</div><div><i></i></div></div><i data-x></i></div><i></i>',
+            '<table><div data-x><span><i class=A></i></span></div><tr><td><div><i></i></div>'
+            '</table><template><i></i></template>',
+        ]
+        rng = Random(20261230)
+        links = [' > ', ' ', '>', ' /**/ ', '/**/ >/**/', '\t']
+        parts = ['html', 'body', 'div', 'DIV', 'i', '*', '[data-x]', '.A', '.a',
+                 'span', 'p', 'table', 'td', 'div.a']
+
+        def group():
+            count = rng.randrange(1, 7)
+            return rng.choice(parts) + ''.join(rng.choice(links) + rng.choice(parts)
+                                               for _ in range(1, count))
+
+        inputs = []
+        for html, prefix in product(trees, ['', '<!doctype html>']):
+            selectors = [', '.join(group() for _ in range(rng.randint(1, 3))) for _ in range(100)]
+            inputs.append({"html": prefix + html, "selectors": selectors})
+        self.compare(inputs)
+
+    def compare(self, inputs):
         for item, rows in zip(inputs, reference(inputs, queries=True), strict=True):
             for selector, expected in zip(item["selectors"], rows, strict=True):
                 with self.subTest(source=item["html"], selector=selector):

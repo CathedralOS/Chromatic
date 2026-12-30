@@ -371,7 +371,8 @@ test('query frames reject malformed records and recover after valid refusals', a
 
   await withBrowser({backend}, async browser => {
     const page = await browser.open('<div><span>');
-    await assert.rejects(page.queryAll('div span'), /Unsupported native/);
+    assert.deepEqual(await page.queryAll('div span'), await page.queryAll('div > span'));
+    await assert.rejects(page.queryAll('div + span'), /Unsupported native/);
     assert.deepEqual((await page.queryAll('span')).nodes.map(n => n.ordinal), [4]);
     await page.replaceContent('<p><svg/>');
     await assert.rejects(page.queryAll('p'), /Unsupported native/);
