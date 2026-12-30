@@ -391,8 +391,9 @@ descendants with the same handles and ordinals as page-wide queries.
 not grant input or navigation permissions. The pinned WPT closest
 fixture passes 28/29 cases on native and 29/29 on Chromium. Row 25
 requires form validation for `:invalid`. Native handles one compound
-per `:has()` argument across all four combinators. A further 88 local
-relative selector queries agree with Chromium. Relative selector
+per `:has()` argument across all four combinators. Native agrees with Chromium on 87/88
+local queries. It refuses `:is(div:has(input), svg:has(a))`, which
+returns positions 5 and 13 in Chromium. Relative selector
 lists, chains and multiple predicates on one compound remain open.
 For mixed HTML, SVG and MathML documents, [tag lookup](../source/subsystems/dom/elements.omg)
 supports qualified names and namespace lookups. Class lookup also
