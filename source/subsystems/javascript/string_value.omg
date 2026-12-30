@@ -1,3 +1,4 @@
+use subsystems/javascript/templates.omg;
 use subsystems/javascript/source_text.omg as text;
 use subsystems/javascript/strings.omg as quoted;
 use subsystems/javascript/escapes.omg;
@@ -10,6 +11,7 @@ public data Status [copy] {
     case Invalid;
     case Unsupported;
     case Full;
+    case Undefined;
 }
 
 public data Result [copy] {
@@ -135,11 +137,17 @@ machine escaped<const Read: |text|::Decode>(
     result
 }
 
+public data Mode [copy] {
+    case Raw;
+    case Cooked;
+}
+
 machine copy_units<const Read: |text|::Decode>(
     input: @[u8],
     i: u64,
     output: @mutable [u16],
-    count: u64
+    count: u64,
+    mode: Mode
 ) -> Result
     requires i <= input.length, count <= output.length
     ensures result.written <= output.length, result.next <= input.length
@@ -149,24 +157,28 @@ machine copy_units<const Read: |text|::Decode>(
     let result: Result = match i == input.length {
         true -> Result { status: Status::Ready, written: count, next: i },
         false -> {
-            let unit: Unit = match input[i] == 92 && i + 1 < input.length {
-                true -> escaped::<Read>(input, i),
-                false -> raw::<Read>(input, i)
+            let unit: Unit = match {
+                input[i] == 92 && i + 1 < input.length && (mode in Mode::Cooked) -> escaped::<Read>(input, i),
+                // Template TV and TRV normalize source CR and CRLF,
+                // including the line ending after a raw backslash.
+                input[i] == 13 && i + 1 < input.length && input[i + 1] == 10 -> Unit { status: Status::Ready, value: 10, next: i + 2, skip: false },
+                input[i] == 13 -> Unit { status: Status::Ready, value: 10, next: i + 1, skip: false },
+                _ -> raw::<Read>(input, i)
             };
             match {
                 !(unit.status in Status::Ready) -> Result { status: unit.status, written: count, next: i },
                 unit.next == i || unit.value > 0x10ffff -> Result { status: Status::Invalid, written: count, next: i },
-                unit.skip -> copy_units::<Read>(input, unit.next, output, count),
+                unit.skip -> copy_units::<Read>(input, unit.next, output, count, mode),
                 count == output.length || (unit.value >= 0x10000 && output.length - count < 2) -> Result { status: Status::Full, written: count, next: i },
                 unit.value < 0x10000 -> {
                     output[count] = unit.value as u16;
-                    copy_units::<Read>(input, unit.next, output, count + 1)
+                    copy_units::<Read>(input, unit.next, output, count + 1, mode)
                 },
                 _ -> {
                     let pair: u32 = unit.value - 0x10000;
                     output[count] = (0xd800u32 + (pair >> 10u32)) as u16;
                     output[count + 1] = (0xdc00u32 + (pair & 1023u32)) as u16;
-                    copy_units::<Read>(input, unit.next, output, count + 2)
+                    copy_units::<Read>(input, unit.next, output, count + 2, mode)
                 }
             }
         }
@@ -189,12 +201,53 @@ public machine decode<const Read: |text|::Decode>(
         input.length < 2 || !(token.status in |quoted|::Status::Ready) || token.next != input.length ->
             Result { status: Status::Invalid, written: 0, next: token.next },
         _ -> {
-            let row: Result = copy_units::<Read>(@input[..input.length - 1], 1, output, 0);
+            let row: Result = copy_units::<Read>(@input[..input.length - 1], 1, output, 0, Mode::Cooked);
             let next: u64 = match row.status in Status::Ready {
                 true -> input.length,
                 false -> row.next
             };
             Result { status: row.status, written: row.written, next: next }
+        }
+    };
+    result
+}
+
+// Decode a single template part including its delimiters. Whole and
+// Tail end at the backtick. Head and Middle end after the opening brace
+// of a substitution. Only the parser can decide if Undefined is legal.
+public machine template<const Read: |text|::Decode>(
+    input: @[u8],
+    mode: Mode,
+    output: @mutable [u16]
+) -> Result
+    ensures result.written <= output.length, result.next <= input.length
+    reaches none
+{
+    let result: Result = match {
+        input.length < 2 || (input[0] != 96 && input[0] != 125) -> Result { status: Status::Invalid, written: 0, next: 0 },
+        _ -> {
+            let part: |templates|::Part = |templates|::scan(input, 0);
+            let end: u64 = match (part.form in |templates|::Form::Head) || (part.form in |templates|::Form::Middle) {
+                true -> input.length - 2,
+                false -> input.length - 1
+            };
+            let error: u64 = match part.cooking {
+                |templates|::Cooking::Valid -> 0,
+                |templates|::Cooking::Undefined { offset } -> offset
+            };
+            match {
+                (part.form in |templates|::Form::Unterminated) || part.next != input.length || end == 0 ->
+                    Result { status: Status::Invalid, written: 0, next: part.next },
+                (mode in Mode::Cooked) && error > 0 && error < end -> Result { status: Status::Undefined, written: 0, next: error },
+                _ -> {
+                    let row: Result = copy_units::<Read>(@input[..end], 1, output, 0, mode);
+                    let next: u64 = match row.status in Status::Ready {
+                        true -> input.length,
+                        false -> row.next
+                    };
+                    Result { status: row.status, written: row.written, next: next }
+                }
+            }
         }
     };
     result
