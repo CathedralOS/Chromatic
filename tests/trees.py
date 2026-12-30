@@ -23,6 +23,7 @@ def documents(data, suite):
     # Preserve CR, embedded blank lines and the source numbers of skipped cases.
     cases = []
     fragments = []
+    script_off = []
     blocks = re.split(r"\n\n(?=#(?:description|data)\n)", data.decode().removesuffix("\n"))
     for index, block in enumerate(blocks, 1):
         if block.startswith("#description\n"):
@@ -31,12 +32,18 @@ def documents(data, suite):
                 raise ValueError(f"missing WPT data in {suite['path']} #{index}")
             block = "#data\n" + body
         match = re.fullmatch(r"#data\n(.*?)^#errors\n(.*?)^#document\n(.*)", block, re.S | re.M)
-        if not match or re.search(r"^#script-", match[2], re.M):
+        if not match:
             raise ValueError(f"unsupported WPT format in {suite['path']} #{index}")
         # A genuinely empty input can have #errors immediately after #data.
         source = match[1].removesuffix("\n")
-        fragment = re.search(r"^#document-fragment\n([^\n]+)\n\Z", match[2], re.M)
-        errors = match[2][:fragment.start()] if fragment else match[2]
+        directives = match[2]
+        # A terminal script-off directive selects the existing disabled
+        # mode. Reject unknown modes, duplicates and misplaced directives.
+        if re.search(r"^#script-off\n\Z", directives, re.M):
+            script_off.append(index)
+            directives = directives.removesuffix("#script-off\n")
+        fragment = re.search(r"^#document-fragment\n([^\n]+)\n\Z", directives, re.M)
+        errors = directives[:fragment.start()] if fragment else directives
         if re.search(r"^#(?!new-errors$)", errors, re.M):
             raise ValueError(f"unknown directive in {suite['path']} #{index}")
         if fragment:
@@ -45,7 +52,8 @@ def documents(data, suite):
                 cases.append((index, {"html": source, "context": fragment[1]}, match[3]))
         else:
             cases.append((index, source, match[3]))
-    if not data or len(blocks) != suite["cases"] or fragments != suite["fragments"]:
+    if (not data or len(blocks) != suite["cases"] or fragments != suite["fragments"]
+            or script_off != suite.get("script_off", [])):
         raise ValueError(f"unexpected WPT case inventory for {suite['path']}")
     return cases
 
@@ -78,8 +86,9 @@ def native(inputs):
 def chromium(inputs):
     pin = UPSTREAM["chromium"]
     # Keep sessions bounded on slower machines. Page contexts never cross cases.
-    for start in range(0, len(inputs), 28):
-        batch = inputs[start:start + 28]
+    batch_size = 12
+    for start in range(0, len(inputs), batch_size):
+        batch = inputs[start:start + batch_size]
         result = run(["node", "tools/reference/trees.mjs"], cwd=ROOT, check=True,
                      input=json.dumps(batch).encode(), stdout=PIPE, timeout=75)
         output = json.loads(result.stdout)

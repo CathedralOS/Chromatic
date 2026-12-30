@@ -159,13 +159,28 @@ Run `python3 tests/trees.py --backend native` for strict conformance. Any mismat
 | tests9.dat | 27 | 27 | 0 | 27 | 0 |
 | tests10.dat | 54 | 54 | 0 | 54 | 0 |
 | template.dat | 127 | 127 | 0 | 125 | 0 |
-| **Total** | **740** | **740** | **0** | **732** | **0** |
+| tests18.dat | 36 | 36 | 0 | 36 | 0 |
+| **Total** | **776** | **776** | **0** | **768** | **0** |
 
-Both backends run 548 whole documents and 192 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](inventory.json) lists the 35 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
+Both backends run 584 whole documents and 192 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](inventory.json) lists the 35 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
 
 Five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. The sixth is an `input` tag in a detached `select` in `tests_innerHTML_1.dat`. Two more involve [form handling in detached template contexts](plan.md#template-contents). See the [case analysis](plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
 
 This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. The parser selects the document mode from the first eligible declaration. Indentation grows with depth.
+
+### Scripting disabled
+
+In the head, `noscript` accepts whitespace, comments, processing
+instructions and selected metadata. Its end tag returns to the head.
+Other content such as a paragraph closes the element and the parser
+processes the same token again. In the body, `noscript` uses ordinary
+HTML content rules. This implements the [scripting-disabled insertion
+mode](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inheadnoscript).
+
+The tree runner requires each explicit `#script-off` directive to match
+the case numbers recorded in the inventory. It rejects `#script-on`.
+For example, case 5 in `tests18.dat` checks the transition to plaintext
+from a head `noscript`.
 
 ### Template contents
 
@@ -269,7 +284,7 @@ One [focused comparison](../tests/blink.py) starts with NUL followed by
 Chromatic and Python html5lib 1.1 enter quirks mode, so the DOCTYPE arrives
 too late and the table is a child of the paragraph. Pinned Chromium drops
 the NUL early enough to honor the DOCTYPE and makes the table a sibling.
-This separate probe is outside the 740-case WPT tree inventory.
+This separate probe is outside the 776-case WPT tree inventory.
 
 The in-body table rule closes an open paragraph in both standards modes.
 In quirks mode the paragraph stays open. [Stylesheets and block layout](rendering.md#embedded-stylesheets)

@@ -96,6 +96,24 @@ class TreeRunnerTests(unittest.TestCase):
             with self.subTest(header=header), self.assertRaises(ValueError):
                 trees.documents(DATA.replace(b"#new-errors", header), SUITE)
 
+    def test_script_off_is_explicit_and_pinned(self):
+        disabled = DATA.replace(b"#document\n| c", b"#script-off\n#document\n| c")
+        suite = {**SUITE, "script_off": [3]}
+        self.assertEqual(trees.documents(disabled, suite), trees.documents(DATA, SUITE))
+        fragment = DATA.replace(b"div\n#document", b"div\n#script-off\n#document")
+        self.assertEqual(trees.documents(fragment, {**SUITE, "script_off": [2]}),
+                         trees.documents(DATA, SUITE))
+        with self.assertRaises(ValueError):
+            trees.documents(DATA.replace(b"#document-fragment", b"#script-off\n#document-fragment"),
+                            {**SUITE, "script_off": [2]})
+        for directive in (b"#script-on", b"#script-off\n#script-off", b"#script-off\nother"):
+            with self.subTest(directive=directive), self.assertRaises(ValueError):
+                trees.documents(disabled.replace(b"#script-off", directive), suite)
+        with self.assertRaises(ValueError):
+            trees.documents(disabled, SUITE)
+        with self.assertRaises(ValueError):
+            trees.documents(DATA, suite)
+
     def test_inventory_drift(self):
         for changes in ({"cases": 0}, {"cases": 4}, {"fragments": []}, {"fragments": [1]}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
