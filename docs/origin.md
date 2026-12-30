@@ -91,13 +91,14 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/dfc2997a19474f568d339c4fd7fd570c42d8fcff/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/59f692785c670a5c931a9cd4ae9f850401aae734/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. Only a secure answer containing the original granted peer
 permits HTTPS. Aliases never change the origin TLS identity or authority.
 There is no fallback to system DNS, another answer or direct HTTPS.
-This profile cannot be combined with HTTP/3 or WebSockets.
+You can add `http3Source` to select [validated QUIC](#validated-quic).
+WebSockets require a separate session.
 
 The [shared command loop](../targets/origin/worker.omg) retains the same
 credential, redirect, header and output policy. Lookup and HTTPS share
@@ -114,6 +115,32 @@ signs a temporary zone and serves it over TLS from an independent
 Unbound process. It checks both IP families, CNAME resolution, changed
 signed data, a valid address outside the grant, separate TLS trust,
 private cookies, stylesheet requests and cancellation during lookup.
+
+### Validated QUIC
+
+Combining `dnssec` with `http3Source` selects the dedicated
+[validated QUIC worker](../targets/origin_quic/validated.omg). For
+the preceding loopback example, add `http3Source: '127.0.0.1'` at the
+same level as `dnssec`. Supply the UDP port in the HTTPS origin as
+usual. Both workers use the [same resolver grant parser and disconnect
+monitor](../targets/navigation/grants.omg). Only the validated profile
+grants services to the resolver.
+
+The QUIC worker checks the entire request and the local and remote
+addresses before starting DNS, then requires the granted address in a
+secure answer before opening UDP. Its resolver CA replaces default
+roots. Its origin CA extends quiche's roots as in [live HTTP/3](#live-http3).
+Redirects and concurrent stylesheet groups recheck DNS and the destination.
+The original TLS name and HTTP authority survive aliases and HSTS
+upgrades. Neither Alt-Svc nor a failed handshake can change the route.
+
+Install both the DNSSEC and [QUIC prerequisites](hosted.md#http3-loopback-fixtures).
+Run `python3 tools/verify.py quic-dnssec` for the validated profile. The
+[peer tests](../tests/origin_quic_dnssec.py) exercise both address families,
+wrong trust, cancellation and signed address mismatches. A redirect
+upgrades through HSTS. Two compressed stylesheets share one connection.
+The rendered PNG must match the inline CSS fixture after a subsequent
+navigation fails.
 
 ## Live HTTP/3
 
@@ -187,9 +214,10 @@ includes the group. History revisits fetch the page and its links again.
 ## Local protocol and tests
 
 The [adapter](../tools/automation/origin.mjs) passes origin, peer, CA path
-and credentials to the child. The DNSSEC worker also takes resolver peer,
-port, identity, resolver CA path and anchor path before the optional
-`styles` argument. The adapter expects CHO1 on startup. Each request is
+and credentials to the child. Validated workers then take resolver peer,
+port, identity, resolver CA path and anchor path. Both QUIC workers take
+the source address next. By default the adapter expects CHO1 on startup.
+Each request is
 a four-byte big-endian length followed by UTF-8 URL bytes. Zero closes
 the profile. Each response has a status byte and a four-byte length.
 Nonzero status with zero length reports a refusal (1), transport or
@@ -198,7 +226,7 @@ one byte each for HTTP version and redirect count, four bytes of URL
 length, the final ASCII request URL and the remaining HTML bytes.
 Malformed or truncated framing terminates the channel.
 
-The optional fifth argument `styles` selects CHO2. Success now includes a
+The optional final argument `styles` selects CHO2. Success now includes a
 four-byte HTML length before the HTML and a four-byte stylesheet count
 after it. Each attachment has a four-byte node ID and four-byte length
 followed by decoded CSS bytes. All integers are big-endian. The renderer's

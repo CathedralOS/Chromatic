@@ -26,8 +26,9 @@ Chromium dependency. The reference profile runs comparisons and shared
 automation tests. The optional `icu` profile builds separate Linux x86-64
 native tests against the system ICU 76.1 library with matching data
 (tested with Debian `libicu76` 76.1-4). The combined profile runs all
-three. The separate [hosted](hosted.md), [DNSSEC](origin.md#dnssec) and
-[QUIC](hosted.md#http3-loopback-fixtures) profiles exercise network-enabled
+three. The separate [hosted](hosted.md), [DNSSEC](origin.md#dnssec),
+[QUIC](hosted.md#http3-loopback-fixtures) and
+[validated QUIC](origin.md#validated-quic) profiles exercise network-enabled
 HTTPS fixtures. The [encoding profile](encoding.md)
 checks the HTML prescan and decodes fixtures with the optional Strings package. The separate
 [shaping profile](shaping.md) exercises a Linux x86-64 native

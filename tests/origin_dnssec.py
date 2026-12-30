@@ -48,7 +48,8 @@ auth-zone:
 """
 
 
-class Validated(unittest.TestCase):
+class SignedZone:
+    transport = 'https'
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -65,23 +66,6 @@ class Validated(unittest.TestCase):
                      "-nodes", "-subj", "/CN=fixture.test", "-addext", "subjectAltName=DNS:" + identity,
                      "-days", "1", "-keyout", name + ".key", "-out", name + ".pem")
         return self.directory / (name + ".pem")
-
-    def serve_https(self, peer="127.0.0.1"):
-        self.peer = peer
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(self.app_ca, self.directory / "app.key")
-        self.names = []
-        context.set_servername_callback(lambda sock, name, context: self.names.append(name))
-        server_type = origin.Six if self.peer == "::1" else origin.HTTPServer
-        server = server_type((self.peer, 0), origin.Peer)
-        self.addCleanup(server.server_close)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        self.requests = server.seen = []
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 3)
-        self.addCleanup(server.shutdown)
-        self.port = server.server_port
 
     def serve_dns(self):
         (self.directory / "zone").write_text(ZONE)
@@ -115,11 +99,48 @@ class Validated(unittest.TestCase):
     def arguments(self, mode, name="app", identity="resolver.fixture.test", resolver_ca=None, ca=None, port=None):
         site = f"https://{name}.signed.example.net:{self.port}"
         return ["node", "tests/origin_dnssec.mjs", site, self.peer, ca or self.app_ca, str(port or self.dns_port),
-                identity, resolver_ca or self.resolver_ca, self.anchor, mode]
+                identity, resolver_ca or self.resolver_ca, self.anchor, mode, self.transport]
 
     def launch(self, *args, **options):
         result = subprocess.run(self.arguments(*args, **options), cwd=origin.ROOT, capture_output=True, timeout=30)
-        self.assertEqual(result.returncode, 0, (result.stderr[-900:], self.log.read_text()[-900:], self.requests))
+        self.assertEqual(result.returncode, 0, (result.stderr[-900:], self.log.read_text()[-900:]))
+        return result.stdout
+
+    def cancel_during_lookup(self):
+        with socket.socket() as silent:
+            silent.bind(("127.0.0.1", 0))
+            silent.listen()
+            silent.settimeout(5)
+            command = self.arguments("abort", port=silent.getsockname()[1])
+            with subprocess.Popen(command, cwd=origin.ROOT, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    with silent.accept()[0] as connection:
+                        connection.settimeout(4)
+                        self.assertTrue(connection.recv(4096))
+                        _, error = child.communicate(b"cancel", timeout=4)
+                        self.assertEqual(child.returncode, 0, error[-900:])
+                        self.assertEqual(connection.recv(4096), b"")
+                finally:
+                    child.kill()
+
+
+class Validated(SignedZone, unittest.TestCase):
+    def serve_https(self, peer="127.0.0.1"):
+        self.peer = peer
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.app_ca, self.directory / "app.key")
+        self.names = []
+        context.set_servername_callback(lambda sock, name, context: self.names.append(name))
+        server_type = origin.Six if self.peer == "::1" else origin.HTTPServer
+        server = server_type((self.peer, 0), origin.Peer)
+        self.addCleanup(server.server_close)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        self.requests = server.seen = []
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_port
 
     def test_validated_navigation(self):
         self.serve_https()
@@ -174,21 +195,7 @@ class Validated(unittest.TestCase):
 
     def test_cancel_during_lookup(self):
         self.serve_https()
-        with socket.socket() as silent:
-            silent.bind(("127.0.0.1", 0))
-            silent.listen()
-            silent.settimeout(5)
-            command = self.arguments("abort", port=silent.getsockname()[1])
-            with subprocess.Popen(command, cwd=origin.ROOT, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as child:
-                try:
-                    with silent.accept()[0] as connection:
-                        connection.settimeout(4)
-                        self.assertTrue(connection.recv(4096))
-                        _, error = child.communicate(b"cancel", timeout=4)
-                        self.assertEqual(child.returncode, 0, error[-900:])
-                        self.assertEqual(connection.recv(4096), b"")
-                finally:
-                    child.kill()
+        self.cancel_during_lookup()
         self.assertEqual(self.names, [])
         self.assertEqual(self.requests, [])
 

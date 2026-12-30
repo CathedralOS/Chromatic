@@ -416,7 +416,10 @@ For [live HTTP/3](../../docs/origin.md#live-http3) add
 Use `'::1'` with an IPv6 loopback peer. The separate QUIC process
 uses the original DNS authority and extends its native trust roots
 with the supplied CA file. This setting requires the QUIC build and
-cannot be combined with `webSockets`.
+cannot be combined with `webSockets`. Add the `dnssec` resolver grant
+to require signed address validation before any UDP traffic. This
+combination uses the [validated QUIC worker](../../docs/origin.md#validated-quic),
+built by `python3 tools/verify.py quic-dnssec`.
 
 Pass `stylesheets: true` to `withOrigin` for [linked CSS](../../docs/origin.md#linked-stylesheets).
 In that mode, `(await page.navigation()).stylesheets` reports the count

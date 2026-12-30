@@ -1,0 +1,112 @@
+// Trusted startup inputs, shared by both validated workers. This parser
+// and disconnect monitor have no authority to contact a network peer.
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {system}/arguments/arguments.omg as args;
+use {network_racing}/race.omg;
+use {network_url}/host.omg as hosts;
+use {network_url}/syntax.omg;
+use {network_validated_navigation}/session.omg as secure;
+use {network_hosted_dnssec}/resolve.omg as dnssec;
+
+boundary trait Input {
+    machine poll(
+        fds: @mutable [i32; 2],
+        count: u64,
+        timeout: i32
+    ) -> i32
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput;
+}
+
+public data Resolver {
+    settings: |secure|::Settings;
+    identity: [u8; 254];
+    identity_length: u64;
+}
+
+public machine argument(
+    index: u64,
+    buffer: @mutable [u8]
+) -> u64 {
+    let argument: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buffer);
+    transition argument {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    }
+}
+
+public machine endpoint(
+    address: @[u8],
+    port: u16,
+    grant: u64
+) -> |race|::Candidate {
+    let ipv4: |hosts|::Host = |hosts|::parse(address, false);
+    let ipv6: |hosts|::Host = |hosts|::parse(address, true);
+    mutable peer: |race|::Candidate;
+    peer.port = port;
+    peer.grant = grant;
+    match {
+        ipv4.kind == |hosts|::IPV4 -> {
+            peer.family = 4;
+            peer.octets = ipv4.address;
+        },
+        ipv6.kind == |hosts|::IPV6 -> {
+            peer.family = 6;
+            peer.octets = ipv6.address;
+        },
+        _ -> {}
+    };
+    peer
+}
+
+public machine configure(
+    resolver: @mutable Resolver,
+    origin_ca: @[u8; 4096],
+    origin_ca_length: u64
+) -> bool8 {
+    mutable address: [u8; 64];
+    mutable port: [u8; 6];
+    mutable ca: [u8; 4096];
+    mutable anchor: [u8; 4096];
+    let address_length: u64 = argument(5, @mutable address[..]);
+    let port_length: u64 = argument(6, @mutable port[..]);
+    let identity_length: u64 = argument(7, @mutable resolver.identity[..]);
+    let ca_length: u64 = argument(8, @mutable ca[..]);
+    let anchor_length: u64 = argument(9, @mutable anchor[..]);
+    let number: u64 = |syntax|::number(@port[..], 0, port_length, 10);
+    resolver.identity_length = identity_length;
+    let ready: bool8 = match {
+        address_length >= 64 || port_length >= 6 || number == 0 || number > 65535 || identity_length >= 254 -> false,
+        ca_length >= 4096 || anchor_length >= 4096 || origin_ca_length >= 4096 -> false,
+        _ ->
+            |secure|::configure(
+                @mutable resolver.settings,
+                endpoint(@address[..address_length], number as u16, 2),
+                @resolver.identity[..identity_length],
+                @ca[..ca_length],
+                @anchor[..anchor_length],
+                @origin_ca[..origin_ca_length]
+            )
+    };
+    ready
+}
+
+// Observe the launcher pipe for hangup or error without consuming any
+// queued commands during DNS. AbortSignal also kills the worker directly.
+public data Channel {
+    closed: bool8;
+}
+
+public Monitor satisfies |dnssec|::Controller<Channel> {
+    machine active(
+        channel: @mutable Channel,
+        phase: |dnssec|::Phase,
+        elapsed_ms: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput
+    {
+        mutable input: [i32; 2] = [0, 0];
+        channel.closed = Input::poll(@mutable input, 1, 0) != 0;
+        !channel.closed
+    }
+}

@@ -78,8 +78,8 @@ consumer, reference browser or optional native provider. Keep provider
 bindings with the target that admits their services. Delegate only the
 services needed by that dependency. The hosted, origin, origin_quic and
 QUIC targets grant network services and delegate transport to Network.
-The origin build selects a numeric or DNSSEC-validated sender at compile
-time. Only its DNSSEC profile grants services to the validating resolver.
+Each origin build selects a numeric or DNSSEC-validated sender at compile
+time. Only the DNSSEC profiles grant services to the validating resolver.
 The renderer, shared navigation and fixture policy receive no network
 services.
 

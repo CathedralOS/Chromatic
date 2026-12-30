@@ -103,6 +103,8 @@ def checks():
     yield "quic", "omega build --build-dir build/targets/quic targets/quic/build.omg </dev/null"
     yield "quic", "omega build --build-dir build/targets/origin_quic targets/origin_quic/build.omg </dev/null"
     yield "quic", "python3 tests/quic.py -v"
+    yield "quic-dnssec", "omega build --build-dir build/targets/origin_quic_dnssec --profile dnssec targets/origin_quic/build.omg </dev/null"
+    yield "quic-dnssec", "python3 tests/origin_quic_dnssec.py -v"
     yield "reference", "python3 tests/ahem.py --backend chromium"
     yield "reference", "python3 tests/file_urls.py"
     yield "reference", "python3 tests/urls.py --backend node"
@@ -197,7 +199,7 @@ def digest(path):
 def check_dependencies(suite, upstream):
     # Fixed sibling paths match the optional build plans. Never fetch a dependency or
     # choose a path from metadata. Check before running either build plan.
-    siblings = {"dnssec": ("Network", "Cryptography"),
+    siblings = {"quic-dnssec": ("Network", "Cryptography"), "dnssec": ("Network", "Cryptography"),
                 "quic": ("Network", "Cryptography"), "hosted": ("Network", "Cryptography"), "encoding": ("Strings",),
                 "encoding-reference": ("Strings",)}
     for name in siblings.get(suite, ()):
@@ -213,14 +215,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
         "encoding", "encoding-reference",
-        "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "shaping", "shaping-reference",
+        "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
     ))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
     args = parser.parse_args()
     data = json.loads(INVENTORY.read_bytes())
     validate(data)
-    # Only the explicit hosted, DNSSEC and QUIC profiles may launch a network target.
+    # Only explicit hosted transport profiles may launch a network target.
     selected = {args.suite}
     if args.suite == "latin-pixels-reference":
         selected.add("latin-pixels")
@@ -232,7 +234,7 @@ def main():
         selected.add("shaping")
     if args.suite == "all":
         selected = {"build", "native", "icu", "reference"}
-    if selected & {"native", "reference", "hosted", "dnssec", "quic", "encoding"}:
+    if selected & {"native", "reference", "hosted", "dnssec", "quic", "quic-dnssec", "encoding"}:
         selected.add("build")
     steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
              for group, command in checks() if group in selected]
