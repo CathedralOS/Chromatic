@@ -106,9 +106,8 @@ machine primary(
     action
 }
 
-// A terminator is explicit or inserted at EOF. Further ASI cases
-// require a decision about whether a following token can continue
-// this expression. Do not commit a directive before that decision.
+// A line boundary may have already terminated the previous statement.
+// Commit a string directive only after deciding its terminator.
 machine step(
     phase: Phase,
     token: |lex|::Token,
@@ -161,28 +160,71 @@ machine update(
     result
 }
 
+// These tokens cannot continue a literal, call or completed binding.
+// Defer operators, calls, computed members and tagged templates.
+// A bare reference can still be a contextual declaration introducer.
+machine separates(
+    phase: Phase,
+    token: |lex|::Token,
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    transition {
+        !token.line -> false,
+        !((phase in Phase::StringStatement) || (phase in Phase::End) || (phase in Phase::Bound)) -> false,
+        (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) -> true,
+        token.kind in |lex|::Kind::Identifier -> raw != "in" && raw != "instanceof",
+        _ -> false
+    }
+}
+
 machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     input: @[u8],
     i: u64,
-    phase: Phase,
-    scope: |directives|::Prologue
+    previous: Phase,
+    before: |directives|::Prologue
 ) -> Result
     requires i <= input.length
     ensures result.next <= input.length
     terminates by input.length - i
     reaches none
 {
-    let goal: |punct|::Goal = match (phase in Phase::Statement) || (phase in Phase::Initializer) {
+    let goal: |punct|::Goal = match (previous in Phase::Statement) || (previous in Phase::Initializer) {
         true -> |punct|::Goal::RegExp,
         false -> |punct|::Goal::Div
     };
-    let token: |lex|::Token = |lex|::scan_with::<Read, Check>(input, i, |trivia|::Goal::Script, goal, scope.strict);
+    let look: |lex|::Token = |lex|::scan_with::<Read, Check>(input, i, |trivia|::Goal::Script, goal, before.strict);
+    let insert: bool8 = separates(previous, look, @input[look.start..look.next]);
+    let phase: Phase = match insert {
+        true -> Phase::Statement,
+        false -> previous
+    };
+    let scope: |directives|::Prologue = match insert {
+        true -> update(input, i, previous, Phase::Statement, before),
+        false -> before
+    };
+    // The first token after a strict directive may itself contain
+    // a legacy escape or a leading-zero number. Rescan before use.
+    let token: |lex|::Token = match scope.strict != before.strict {
+        true -> |lex|::scan_with::<Read,
+        Check>(input, i, |trivia|::Goal::Script, |punct|::Goal::RegExp, scope.strict), false -> look
+    };
     let unsupported: Result = Result {
         status: Status::Unsupported,
         next: token.start,
         strict: scope.strict
     };
     let result: Result = match {
+        scope.phase in |directives|::Phase::Invalid ->
+            match scope.phase {
+                |directives|::Phase::Invalid { offset } ->
+                    match offset <= input.length {
+                        true -> Result { status: Status::Invalid, next: offset, strict: scope.strict },
+                        false -> unsupported
+                    },
+                _ -> unsupported
+            },
         token.kind in |lex|::Kind::Invalid -> Result {
                 status: Status::Invalid,
                 next: token.next,
