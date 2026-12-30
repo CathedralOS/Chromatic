@@ -23,13 +23,13 @@ const BOUNDS: u8 = 66;
 const CLICK: u8 = 67;
 const SPACE: u8 = 75;
 
-data Projection [copy] {
+public data Projection [copy] {
     case Pending;
     case Unsupported;
     case Ready;
 }
 
-data State {
+public data State {
     projection: Projection;
     input: |checkbox|::State;
     fields: [|text_field|::Field; 4];
@@ -101,7 +101,6 @@ machine request(
 {
     let result: i32 = match {
         command == LINKS -> blocks? |links|::request(nodes, bytes),
-        command == PNG -> |styles|::document(|output|::Output::Session, nodes, bytes),
         command == BOUNDS || command == CLICK || command == SPACE || |editing|::handles(command) -> blocks? targeted(nodes, bytes, rows, state, command),
         command != SNAPSHOT -> 64,
         rows.length == 0 -> 70,
@@ -124,6 +123,60 @@ machine request(
     result
 }
 
+// Rendering stays in the consumer. The shared protocol retains the DOM,
+// control state and response framing across every capture.
+public data Turn [copy] {
+    case Capture;
+    case Close(code: i32);
+}
+
+// A malformed request closes the session. Unsupported projections emit
+// an empty failure frame and leave subsequent requests usable.
+public machine complete(
+    code: i32
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match {
+        code == 64 -> 65,
+        code == 65 -> |frame|::header(65, 0),
+        _ -> code
+    };
+    status
+}
+
+// Process non-paint commands internally. The consumer only has to choose
+// a renderer and signal its result through complete.
+public machine next_capture(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [|semantics|::Row],
+    state: @mutable State
+) -> Turn
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    mutable op: [u8; 1];
+    let outcome: Turn = match blocks? |console|::Console::read_stdin_bytes(@mutable op[..]) {
+        |fs|::IoResult::Error { kind as _ } -> Turn::Close { code: 74 },
+        |fs|::IoResult::Ok { count } ->
+            match {
+                count == 0 || op[0] == QUIT -> Turn::Close { code: 0 },
+                op[0] == PNG -> Turn::Capture,
+                _ -> {
+                    let status: i32 = blocks? request(nodes, bytes, rows, state, op[0]);
+                    let code: i32 = complete(status);
+                    match code == 0 {
+                        true -> blocks? next_capture(nodes, bytes, rows, state),
+                        false -> Turn::Close { code: code }
+                    }
+                }
+            }
+    };
+    outcome
+}
+
 machine listen(
     nodes: @[|tree|::Node],
     bytes: @[u8],
@@ -134,21 +187,15 @@ machine listen(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
-    mutable op: [u8; 1];
-    let result: i32 = match blocks? |console|::Console::read_stdin_bytes(@mutable op[..]) {
-        |fs|::IoResult::Error { kind as _ } -> 74,
-        |fs|::IoResult::Ok { count } -> {
-            match {
-                count == 0 || op[0] == QUIT -> 0,
-                _ -> {
-                    let code: i32 = blocks? request(nodes, bytes, rows, state, op[0]);
-                    match {
-                        code == 64 -> 65,
-                        code == 65 && |frame|::header(65, 0) != 0 -> 74,
-                        code == 0 || code == 65 -> blocks? listen(nodes, bytes, rows, state),
-                        _ -> code
-                    }
-                }
+    let turn: Turn = blocks? next_capture(nodes, bytes, rows, state);
+    let result: i32 = match turn {
+        Turn::Close { code } -> code,
+        Turn::Capture -> {
+            let status: i32 = |styles|::document(|output|::Output::Session, nodes, bytes);
+            let code: i32 = complete(status);
+            match code == 0 {
+                true -> blocks? listen(nodes, bytes, rows, state),
+                false -> code
             }
         }
     };

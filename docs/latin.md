@@ -21,12 +21,28 @@ python3 tools/verify.py latin-reference
 } | build/targets/latin/latin_document boxes
 ```
 
-The input is exactly 759,720 font bytes followed by 1–65,536 bytes of
+For `boxes` and `png`, input is exactly 759,720 font bytes followed by 1–65,536 bytes of
 UTF-8 fixture HTML through EOF. The native target verifies the font
 even on blank documents. Consume output only after exit 0. Each visible
 block yields one line of `x y width height tag` in document order, in
 1/64 CSS pixels. The example wraps to two lines, giving the div a
 height of 2,560 units.
+
+## Persistent sessions
+
+The [agent profile](../tools/automation/README.md#latin-screenshots) starts
+`build/targets/latin/latin_document session`. The same font prefix precedes
+a four-byte big-endian document length and exactly that many bytes of HTML.
+The target verifies the font before accepting commands and uses the same
+[session protocol](../source/application/session.omg) as the default browser.
+The DOM, controls and document-local identifiers survive repeated captures.
+Each screenshot resolves styles, lays out text and paints a fresh RGB8
+surface. Invalid layout returns the ordinary unsupported response.
+Replacing content opens a new document and invalidates old handles.
+
+Run `node --test tests/latin_session.mjs` for native sessions. The
+`latin-reference` profile compares two Chromium agent screenshots across
+document replacement with the independent platform-font probe.
 
 ## Scope
 
