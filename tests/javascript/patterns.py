@@ -23,6 +23,23 @@ def cases():
     for low, high in product(counts, repeat=2):
         yield 'counted', f'/a{{{low},{high}}}/', int(low) > int(high)
 
+    # Annex B permits incomplete quantifier prefixes and stray closing
+    # delimiters as literals only without the Unicode modes.
+    legacy = (']', '}', '{', '{}', '{,3}', 'a{1, x}', 'a{1,2,3}', 'a{1_2}', 'a{3', 'a{{2}', 'a{2}}')
+    for flags, body in product(('', 'g', 'u', 'v', 'giu', 'dsv'), legacy):
+        yield 'legacy', f'/{body}/{flags}', 'u' in flags or 'v' in flags
+
+    # Target all permutations of the three scoped flags, repeated flags,
+    # disallowed global-only flags and a missing modifier on either side.
+    parts = ('', 'i', 'm', 's', 'im', 'mi', 'ms', 'sm', 'is', 'si',
+             'ims', 'ism', 'mis', 'msi', 'sim', 'smi', 'ii', 'mm', 'ss', 'd', 'g', 'u', 'v', 'y')
+    for enable, disable in product(parts, repeat=2):
+        flags = enable + disable
+        invalid = not flags or len(set(flags)) != len(flags) or bool(set(flags) - set('ims'))
+        yield 'scoped', f'/(?{enable}-{disable}:a)/', invalid
+    for flags in parts:
+        invalid = len(set(flags)) != len(flags) or bool(set(flags) - set('ims'))
+        yield 'scoped', f'/(?{flags}:a)/', invalid
 
 if __name__ == '__main__':
     raise SystemExit(verify("compare.javascript_patterns", cases()))
