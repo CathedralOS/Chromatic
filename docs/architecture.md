@@ -67,7 +67,11 @@ section IDs are outside this offline check. The
 local file paths in unit fields such as `source`, `traversal` and
 `resolver`. The `chromium` field refers to the upstream checkout.
 The catalogue checks Python scripts, Python modules and Node test
-entry points without importing test code. Register each `*.test.mjs`
+entry points without importing test code. The [relative import check](../tools/verification/python_imports.py)
+also resolves test modules inside `tests/`, including imports within
+functions and namespace packages. For `from . import name`, use a sibling
+module or an explicit package binding. The check leaves third-party imports
+and individual names inside a referenced module to Python. Register each `*.test.mjs`
 under `tests/` by its full path. Keeping the filenames explicit lets
 the verifier detect missing files even when other suites still exist.
 Run `python3 tools/verify.py all --list` to check the current tree and
