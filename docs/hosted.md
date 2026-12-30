@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/6e709a506ecc0420dbcf11eaf4659ecaea00a478)
+Check out [Network](https://github.com/CathedralOS/Network/commit/98621af57f23cddb71d6dfbfeb5e6d7e37a35a52)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl,
 libbrotli1, libzstd1 and OpenSSL 3. Install the zstd CLI to generate
@@ -213,7 +213,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/6e709a506ecc0420dbcf11eaf4659ecaea00a478/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/98621af57f23cddb71d6dfbfeb5e6d7e37a35a52/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.
@@ -257,7 +257,10 @@ dependencies, Node 24, OpenSSL and Python with aioquic 1.2 and wsproto 1.2.
 The [peer](../tests/socket_http3.py) serves pages and a WebSocket over
 IPv4 and IPv6 loopback. It constrains stream credit to 256 bytes, checks
 the exact CONNECT headers and verifies that a later navigation uses a new
-connection. The [same callback](../tests/extended_socket.mjs) runs against
+connection. Run every case with and without cookies. In the private
+exchange a page-only cookie skips CONNECT, the HttpOnly session cookie
+rotates, and the next page receives both in path order.
+The [same callback](../tests/extended_socket.mjs) runs against
 HTTP/2 in the hosted suite. No external server or nginx is needed for the
 socket tests.
 

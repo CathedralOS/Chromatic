@@ -244,7 +244,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/6e709a506ecc0420dbcf11eaf4659ecaea00a478/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/98621af57f23cddb71d6dfbfeb5e6d7e37a35a52/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -988,7 +988,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/6e709a506ecc0420dbcf11eaf4659ecaea00a478/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/98621af57f23cddb71d6dfbfeb5e6d7e37a35a52/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -1412,10 +1412,12 @@ returns the channel to the page. Abort the origin to stop a waiting receive.
 
 ### HTTP/3 profile sockets
 
-Use `profileSocketTransport: 'h3'` with a fixed `profileSocket`,
-`credentials: 'omit'` and a numeric `http3Source` of the same address
-family as `peer`. The direct worker accepts `profile-h3` after the source
-address. The same address field and command word apply. Visit a page
+Use `profileSocketTransport: 'h3'` with a fixed `profileSocket` and
+a numeric `http3Source` of the same address
+family as `peer`. The default `omit` grant supplies `profile-h3` after the
+source address. Explicit `credentials: 'same-origin'` supplies
+`private-h3`. The worker refuses either word in the other mode.
+Pass the same address and command as for HTTP/2. Visit a page
 successfully before calling `browser.withProfileSocket`. The grant
 excludes other socket modes, linked styles, caches, proxies, alternate
 ports, resolver workers, transfers, CORS and event streams.
@@ -1423,8 +1425,12 @@ ports, resolver workers, transfers, CORS and event streams.
 Each operation spends one command and opens a fresh QUIC connection to
 the approved IP and HTTPS port. It checks the original trust file and
 origin, requires ALPN `h3` and waits for the server to permit extended
-CONNECT. Stream zero carries RFC 9220 messages. No cookies, compression,
-subprotocols, redirects or transport retries are allowed. A missing
+CONNECT. Stream zero carries RFC 9220 messages. The default sends no
+cookies and discards response metadata. Same-origin mode selects up to
+4 KiB of cookies for the socket path, including HttpOnly cookies, and
+applies the validated opening response before invoking the callback.
+JavaScript cannot read those fields. The next navigation sees accepted
+cookie changes. No compression, subprotocols, redirects or retries. A missing
 setting, failed callback, abort or bad reply ends the profile.
 
 The 4,096-byte message limit applies across fragments. Network permits
