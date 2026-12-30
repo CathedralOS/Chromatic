@@ -126,6 +126,19 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'template > :first-child'), [])
         self.assertEqual(query(source, ':scope/**/ > head:first-child'), [1])
 
+    def test_typed_siblings(self):
+        html = ('<!doctype html><main><I></i>gap<!--c--><b></b><i class=x></i>'
+                '<em><i></i></em><x-É></x-É><x-é></x-é></main>')
+        self.assertEqual(query(html, ':root:only-of-type'), [0])
+        self.assertEqual(query(html, 'main > i:FIRST-of-Type'), [4])
+        self.assertEqual(query(html, 'i:last-of-type'), [6, 8])
+        self.assertEqual(query(html, 'i:only-of-type'), [8])
+        self.assertEqual(query(html, '.x:first-of-type'), [])
+        self.assertEqual(query(html, 'main > :only-of-type'), [5, 7, 9, 10])
+        self.assertEqual(query(html, 'i:first-of-type ~ i:last-of-type + em:only-of-type'), [7])
+        self.assertEqual(query('<div><template><p></p></template><p>', 'p:only-of-type'), [5])
+        self.assertEqual(query('<p></p>' + '<b></b>' * 512 + '<P>', 'p:last-of-type'), [516])
+
     def test_utf8_identifiers(self):
         source = ('<div id=Ω class="Éco -猫" DATA-中文=中文></div>'
                   '<p class="éco 🚀"></p><span class="e&#769;co">')
@@ -231,6 +244,7 @@ class SelectorQueries(unittest.TestCase):
             ([""], b"", 65), (["*, [hidden==yes]"], b"<p>", 65),
             (["*, [x~ =y]"], b"<p>", 65), (["[x^=]"], b"<p>", 65),
             ([":scope, :only-child()"], b"<p>", 65), ([":first-child-x"], b"<p>", 65),
+            (["*, :first-of-type()"], b"<p>", 65), ([":only-of-type-x"], b"<p>", 65),
             ([": :last-child"], b"<p>", 65), ([":root, ::root"], b"<p>", 65),
             (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),

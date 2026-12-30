@@ -176,7 +176,9 @@ combinations each, with 256/256 matches. Attribute equality agrees on
 case-insensitive flag. All six attribute operators agree on 120/120
 queries spanning ten operands and both flag settings. Quoted escapes and
 line continuations agree on 20/20 queries. Escaped type, class and ID
-names agree on 48/48 queries across two document modes. The form state
+names agree on 48/48 queries across two document modes. Typed sibling
+comparisons agree on 18/18 lists over all 81 four-element sequences of
+three tag names interleaved with text and comments. The form state
 comparison matched 16/16 ordered lists over all 64 combinations of six
 boolean attributes in one document. The comparison checks
 the ordered element positions, including empty attributes, duplicate IDs,
@@ -184,8 +186,10 @@ foster parenting, inert templates and retired bodies. Active SVG and MathML rema
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. Native
-matches 150 and rejects 43. Chromium matches all 193 static cases. Next
-expand coverage of attribute escapes, type indexing and functional pseudo-classes.
+matches 158 and rejects 35. Chromium matches all 193 static cases. Next
+expand coverage of attribute escapes and functional pseudo-classes. Measure
+wide sibling lists before adding positional indexes for `:nth-child()`
+and `:nth-of-type()`.
 
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
