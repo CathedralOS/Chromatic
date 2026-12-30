@@ -1,9 +1,8 @@
-use subsystems/html/tokenizer/names.omg;
+use subsystems/html/parser/stream.omg;
 use application/output.omg;
 use application/styles.omg;
 use subsystems/html/parser/fragment.omg;
 use subsystems/html/parser/storage.omg;
-use subsystems/html/parser/document.omg as parser;
 use application/dump.omg;
 use subsystems/dom/tree.omg;
 use subsystems/html/parser/tag.omg;
@@ -37,7 +36,7 @@ machine tree_mode(
     let selection: Command = match |arguments|::ProcessArgumentReader::read_argument(2, @mutable context[..]) {
         |arguments|::ArgumentRead::End -> Command::Tree,
         |arguments|::ArgumentRead::Ok { length } -> {
-            match length <= context.length && |fragment|::configure(@mutable state.parser.builder.context, @mutable state.lexer, @context[..length]) {
+            match length <= context.length && |fragment|::configure(@mutable state.html.parser.builder.context, @mutable state.html.lexer, @context[..length]) {
                 false -> Command::Invalid,
                 true -> no_more_arguments(3, Command::Tree)
             }
@@ -88,7 +87,7 @@ machine command(
                 },
                 length == 4 && @arg[..4] == "tree" -> tree_mode(state),
                 length == 4 && @arg[..4] == "tags" -> no_more_arguments(2, Command::Tags),
-                length == 6 && @arg[..6] == "tokens" -> initial_state(@mutable state.lexer),
+                length == 6 && @arg[..6] == "tokens" -> initial_state(@mutable state.html.lexer),
                 _ -> Command::Invalid
             }
         },
@@ -168,10 +167,8 @@ machine text_state(
 data Stream {
     operation: Command;
     output: |output|::Output;
-    newlines: |input|::Newlines;
-    lexer: |tokenizer|::Tokenizer;
+    html: |stream|::State;
     inspection: |input|::Inspection;
-    parser: |parser|::State;
 }
 
 public machine entry_start()
@@ -182,23 +179,15 @@ public machine entry_start()
     mutable state: Stream;
     mutable buffer: [u8; 4096];
     state.operation = command(@mutable state);
-    let status: i32 = match |names|::allocate() {
-        |names|::Allocation::Failed -> 71,
-        |names|::Allocation::Ready { set as owned } -> {
-            mutable names: |names|::Set = move owned;
-            let code: i32 = match |dynamic_buffer|::allocate::<u8>(0) {
-                |dynamic_buffer|::CreateOutcome::Failed -> 71,
-                |dynamic_buffer|::CreateOutcome::Ok { buffer as storage } -> {
-                    mutable fields: |dynamic_buffer|::DynamicBuffer<u8> = move storage;
-                    let outcome: i32 = match state.operation {
-                        Command::Invalid -> 64,
-                        _ -> blocks? run_stream(@mutable state, @mutable buffer[..], @mutable names, @mutable fields)
-                    };
-                    |dynamic_buffer|::release::<u8>(move fields);
-                    outcome
-                }
+    let status: i32 = match |stream|::allocate() {
+        |stream|::Allocation::Failed -> 71,
+        |stream|::Allocation::Ready { scratch as owned } -> {
+            mutable scratch: |stream|::Scratch = move owned;
+            let code: i32 = match state.operation {
+                Command::Invalid -> 64,
+                _ -> blocks? run_stream(@mutable state, @mutable buffer[..], @mutable scratch)
             };
-            |names|::release(move names);
+            |stream|::release(move scratch);
             code
         }
     };
@@ -208,8 +197,7 @@ public machine entry_start()
 machine run_stream(
     state: @mutable Stream,
     buffer: @mutable [u8],
-    names: @mutable |names|::Set,
-    fields: @mutable |dynamic_buffer|::DynamicBuffer<u8>
+    scratch: @mutable |stream|::Scratch
 ) -> i32
     blocks?
     terminates?
@@ -220,7 +208,7 @@ machine run_stream(
         |storage|::Allocation::Ready { storage as allocated } -> {
             mutable document: |storage|::Storage = move allocated;
             let initialized: bool8 = match state.operation {
-                Command::Tree -> |parser|::begin(@mutable state.parser, @mutable document),
+                Command::Tree -> |stream|::begin(@mutable state.html, @mutable document),
                 _ -> true
             };
             let code: i32 = match {
@@ -230,10 +218,10 @@ machine run_stream(
                     match blocks? |frame|::read_word(@mutable header[..], 0) {
                         |frame|::Integer::Failed -> 74,
                         |frame|::Integer::Invalid -> 65,
-                        |frame|::Integer::Ready { size } -> blocks? pump(state, buffer, names, @mutable document, fields, size)
+                        |frame|::Integer::Ready { size } -> blocks? pump(state, buffer, scratch, @mutable document, size)
                     }
                 },
-                _ -> blocks? pump(state, buffer, names, @mutable document, fields, 0)
+                _ -> blocks? pump(state, buffer, scratch, @mutable document, 0)
             };
             |storage|::release(move document);
             code
@@ -245,9 +233,8 @@ machine run_stream(
 machine pump(
     state: @mutable Stream,
     buffer: @mutable [u8],
-    names: @mutable |names|::Set,
+    scratch: @mutable |stream|::Scratch,
     document: @mutable |storage|::Storage,
-    fields: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
     remaining: u64
 ) -> i32
     blocks?
@@ -262,36 +249,45 @@ machine pump(
                 framed && count == 0 && remaining != 0 -> 65,
                 framed && count > remaining -> 74,
                 count == 0 && (state.operation in Command::Preprocess) -> 0,
+                count == 0 && !(state.operation in Command::Tree) -> {
+                    let event: |tokenizer|::Event = |tokenizer|::finish(@mutable state.html.lexer, @mutable scratch.names);
+                    deliver(state, scratch, event)
+                },
                 count == 0 -> {
-                    let event: |tokenizer|::Event = |tokenizer|::finish(@mutable state.lexer, names);
-                    let delivered: i32 = deliver(state, document, fields, event);
                     match {
-                        delivered != 0 || !(state.operation in Command::Tree) -> delivered,
-                        !|parser|::finish(@mutable state.parser, document) -> 71,
+                        !|stream|::finish(@mutable state.html, document, scratch) -> 71,
                         state.output in |output|::Output::Mode -> |dump|::mode(document.tree.mode),
                         framed -> blocks? |session|::serve(@document.tree),
                         !(state.output in |output|::Output::Tree) -> |styles|::document(state.output, @document.tree),
-                        |fragment|::active(@state.parser.builder.context) ->
-                            |dump|::fragment(|tree|::nodes(@document.tree), |tree|::bytes(@document.tree), state.parser.builder.html),
-                        _ -> |dump|::document(|tree|::nodes(@document.tree), |tree|::bytes(@document.tree), state.parser.builder.retired_body)
+                        |fragment|::active(@state.html.parser.builder.context) ->
+                            |dump|::fragment(|tree|::nodes(@document.tree), |tree|::bytes(@document.tree), state.html.parser.builder.html),
+                        _ -> |dump|::document(|tree|::nodes(@document.tree), |tree|::bytes(@document.tree), state.html.parser.builder.retired_body)
                     }
                 },
                 count > buffer.length -> 74,
                 _ -> {
-                    let size: u64 = |input|::normalize(@mutable state.newlines, @mutable buffer[..count]);
                     let result_code: i32 = match state.operation {
-                        Command::Preprocess -> |trace|::write(@buffer[..size]),
-                        Command::Tokens -> consume(state, names, document, fields, @buffer[..size], 0),
-                        Command::Tags -> consume(state, names, document, fields, @buffer[..size], 0),
-                        Command::Tree -> consume(state, names, document, fields, @buffer[..size], 0),
-                        Command::Invalid -> 64
+                        Command::Tree -> {
+                            match |stream|::feed(@mutable state.html, document, scratch, @mutable buffer[..count]) {
+                                true -> 0,
+                                false -> 71
+                            }
+                        },
+                        Command::Invalid -> 64,
+                        _ -> {
+                            let size: u64 = |input|::normalize(@mutable state.html.newlines, @mutable buffer[..count]);
+                            match state.operation in Command::Preprocess {
+                                true -> |trace|::write(@buffer[..size]),
+                                false -> diagnose(state, scratch, @buffer[..size], 0)
+                            }
+                        }
                     };
                     let rest: u64 = match count <= remaining {
                         true -> remaining - count,
                         false -> 0
                     };
                     match result_code == 0 {
-                        true -> blocks? pump(state, buffer, names, document, fields, rest),
+                        true -> blocks? pump(state, buffer, scratch, document, rest),
                         false -> result_code
                     }
                 }
@@ -301,11 +297,9 @@ machine pump(
     status
 }
 
-machine consume(
+machine diagnose(
     state: @mutable Stream,
-    names: @mutable |names|::Set,
-    document: @mutable |storage|::Storage,
-    fields: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
+    scratch: @mutable |stream|::Scratch,
     bytes: @[u8],
     cursor: u64
 ) -> i32
@@ -326,20 +320,20 @@ machine consume(
                 },
                 false -> 0
             };
-            let event: |tokenizer|::Event = |tokenizer|::push(@mutable state.lexer, names, bytes[cursor]);
+            let event: |tokenizer|::Event = |tokenizer|::push(@mutable state.html.lexer, @mutable scratch.names, bytes[cursor]);
             let wrote: i32 = match diagnostic == 0 {
-                true -> deliver(state, document, fields, event),
+                true -> deliver(state, scratch, event),
                 false -> diagnostic
             };
             let result_code: i32 = match wrote == 0 && |tokenizer|::reconsume(event) {
                 true -> {
-                    let retried: |tokenizer|::Event = |tokenizer|::push(@mutable state.lexer, names, bytes[cursor]);
-                    deliver(state, document, fields, retried)
+                    let retried: |tokenizer|::Event = |tokenizer|::push(@mutable state.html.lexer, @mutable scratch.names, bytes[cursor]);
+                    deliver(state, scratch, retried)
                 },
                 false -> wrote
             };
             match result_code == 0 {
-                true -> consume(state, names, document, fields, bytes, cursor + 1),
+                true -> diagnose(state, scratch, bytes, cursor + 1),
                 false -> result_code
             }
         }
@@ -349,25 +343,18 @@ machine consume(
 
 machine deliver(
     state: @mutable Stream,
-    document: @mutable |storage|::Storage,
-    fields: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
+    scratch: @mutable |stream|::Scratch,
     event: |tokenizer|::Event
 ) -> i32
     reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
     let status: i32 = match state.operation {
-        Command::Tree -> {
-            match |parser|::accept(@mutable state.parser, document, @mutable state.lexer, fields, event) {
-                true -> 0,
-                false -> 71
-            }
-        },
         Command::Tags -> {
-            match |tag|::accept(@mutable state.parser.tag, fields, event) {
+            match |tag|::accept(@mutable state.html.parser.tag, @mutable scratch.fields, event) {
                 |tag|::Result::Failed -> 71,
                 |tag|::Result::Pending -> 0,
                 |tag|::Result::Ready { end_tag, self_closing } ->
-                    |trace|::tag_record(|dynamic_buffer|::as_slice::<u8>(fields), state.parser.tag.name_length, end_tag, self_closing)
+                    |trace|::tag_record(|dynamic_buffer|::as_slice::<u8>(@scratch.fields), state.html.parser.tag.name_length, end_tag, self_closing)
             }
         },
         _ -> |trace|::record(event)
@@ -386,73 +373,14 @@ public machine render_png(
         |storage|::Allocation::Failed -> 71,
         |storage|::Allocation::Ready { storage as allocated } -> {
             mutable document: |storage|::Storage = move allocated;
-            let parsed: i32 = parse_fixture(bytes, @mutable document);
-            let code: i32 = match parsed == 0 {
+            let parsed: bool8 = |stream|::parse(bytes, @mutable document);
+            let code: i32 = match parsed {
                 true -> |styles|::document(|output|::Output::Png, @document.tree),
-                false -> parsed
+                false -> 71
             };
             |storage|::release(move document);
             code
         }
     };
     status
-}
-
-// Keep the completed tree alive for a caller that needs to inspect attached
-// resource links before style collection. The caller owns the fresh storage.
-public machine parse_fixture(
-    bytes: @mutable [u8],
-    document: @mutable |storage|::Storage
-) -> i32
-    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
-{
-    let status: i32 = match |names|::allocate() {
-        |names|::Allocation::Failed -> 71,
-        |names|::Allocation::Ready { set as owned } -> {
-            mutable names: |names|::Set = move owned;
-            let code: i32 = match |dynamic_buffer|::allocate::<u8>(0) {
-                |dynamic_buffer|::CreateOutcome::Failed -> 71,
-                |dynamic_buffer|::CreateOutcome::Ok { buffer as storage } -> {
-                    mutable fields: |dynamic_buffer|::DynamicBuffer<u8> = move storage;
-                    let outcome: i32 = parse(bytes, @mutable names, @mutable fields, document);
-                    |dynamic_buffer|::release::<u8>(move fields);
-                    outcome
-                }
-            };
-            |names|::release(move names);
-            code
-        }
-    };
-    status
-
-    machine parse(
-        bytes: @mutable [u8],
-        names: @mutable |names|::Set,
-        fields: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
-        document: @mutable |storage|::Storage
-    ) -> i32
-        reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
-    {
-        mutable state: Stream;
-        state.operation = Command::Tree;
-        state.output = |output|::Output::Png;
-        let size: u64 = |input|::normalize(@mutable state.newlines, bytes);
-        let code: i32 = match |parser|::begin(@mutable state.parser, document) {
-            true -> consume(@mutable state, names, document, fields, @bytes[..size], 0),
-            false -> 71
-        };
-        let result_code: i32 = match code == 0 {
-            false -> code,
-            true -> {
-                let event: |tokenizer|::Event = |tokenizer|::finish(@mutable state.lexer, names);
-                let delivered: i32 = deliver(@mutable state, document, fields, event);
-                match {
-                    delivered != 0 -> delivered,
-                    !|parser|::finish(@mutable state.parser, document) -> 71,
-                    _ -> 0
-                }
-            }
-        };
-        result_code
-    }
 }

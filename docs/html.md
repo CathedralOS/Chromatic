@@ -84,6 +84,30 @@ process image and stack and does not measure resident memory.
 The additional index costs memory and can slow duplicate-heavy inputs.
 These observations cover synthetic tags only. Document resource limits still need work.
 
+## Embedding HTML
+
+Import [stream.omg](../source/subsystems/html/parser/stream.omg) and
+[storage.omg](../source/subsystems/html/parser/storage.omg) from
+`{chromatic_engine}/subsystems/html/parser/`. Grant the engine
+`OsPageMemory`. The parser does no process I/O. The command line owns
+diagnostics and translates a failed parse to status 71.
+
+* Allocate fresh document storage for each parse. For a complete decoded
+  UTF-8 document call `|stream|::parse(bytes, store)`. The caller supplies
+  mutable bytes because the parser normalizes newlines in place.
+* For streaming, start with a fresh `|stream|::State` and allocate scratch
+  using `|stream|::allocate()`. Call `begin` once, `feed` for each chunk
+  and `finish` once at EOF. An empty chunk has no effect. Reuse or release
+  the input bytes after each call. Release scratch on success and failure.
+* Stop on the first failure and discard the partial document. The caller
+  owns the storage on both outcomes. On success, its DOM remains readable
+  after scratch release. Call `|storage|::release` to dispose of the storage
+  or `|storage|::finish` to take ownership of the DOM separately.
+
+The [stream test](../tests/omega/html/stream.omg) runs in the stack profile
+below. It parses across chunk boundaries without process streams and checks
+the surviving attributes and text.
+
 ## Native document trees
 
 After building, try a trusted UTF-8 document and run the regression checks.
