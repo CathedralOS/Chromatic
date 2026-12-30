@@ -32,6 +32,11 @@ class Peer(BaseHTTPRequestHandler):
             self.server.release.set()
             self.reply(200, "text/html")
             self.wfile.write(b"<p>Released</p>")
+        elif self.path == "/private?channel=1" and last is None:
+            self.reply(200, "text/event-stream", "page=changed; Path=/; HttpOnly; Secure")
+            self.wfile.write(b"retry: 100\nid: next\ndata: arrived\n\nid: partial\ndata: unfinished")
+        elif self.path == "/private?channel=1" and last == "next":
+            self.reply(204, "text/event-stream", "page=closed; Path=/; HttpOnly; Secure")
         elif self.path == "/feed" and last is None:
             self.reply(200, "text/event-stream", "events=private; Path=/; HttpOnly; Secure")
             self.wfile.write("retry: 10\nid: one\nevent: change\ndata: 雪\ndata: two\n\n".encode())
@@ -66,6 +71,38 @@ class Peer(BaseHTTPRequestHandler):
 
 class Subscription(unittest.TestCase):
     setUp = origin.Origin.setUp
+
+    def test_profile_credentials_and_revocation(self):
+        with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
+            server.socket = self.context.wrap_socket(server.socket, server_side=True)
+            server.requests = []
+            server.closed = {"/early": Event()}
+            server.release = Event()
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            authority = f"browser.invalid:{server.server_port}"
+            try:
+                run = subprocess.run(["node", "tests/profile_events.mjs", "https://" + authority,
+                                      "127.0.0.1", self.ca], cwd=origin.ROOT, capture_output=True, timeout=35)
+                self.assertEqual(run.returncode, 0, (run.stderr[-1500:], server.requests))
+                self.assertTrue(server.closed["/early"].wait(2))
+            finally:
+                server.shutdown()
+                thread.join(3)
+
+        self.assertEqual([(path, last, cookie) for path, last, cookie, _, _ in server.requests], [
+            ("/begin", None, None), ("/private?channel=1", None, "page=private"),
+            ("/private?channel=1", "next", "page=changed"), ("/release", None, "page=closed"),
+            ("/begin", None, None), ("/private?channel=1", None, None),
+            ("/private?channel=1", "next", None), ("/release", None, None),
+            ("/begin", None, None), ("/early", None, "page=private"),
+            ("/begin", None, None), ("/moved", None, "page=private"),
+        ])
+        for path, _, _, accept, host in server.requests:
+            self.assertEqual(host, authority)
+            if path not in ("/begin", "/release"):
+                self.assertEqual(accept, "text/event-stream")
+        self.assertTrue(all(name == "browser.invalid" for name in self.names))
 
     def test_incremental_delivery_and_cancellation(self):
         with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:

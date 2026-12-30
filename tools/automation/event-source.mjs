@@ -3,12 +3,66 @@
 import {spawn} from 'node:child_process';
 import {reader} from './reader.mjs';
 
+async function readEvent(read, origin) {
+  const decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+  async function field(tag, limit, header) {
+    const length = header.readUInt16BE(1);
+    if (header[0] !== tag || length > limit) throw new Error('Invalid event frame');
+    return decoder.decode(await read(length));
+  }
+  const header = await read(3);
+  if (header.equals(Buffer.alloc(3))) return {done: true};
+  const lastEventId = await field(1, 1024, header);
+  const type = await field(2, 256, await read(3));
+  const data = await field(3, 8192, await read(3));
+  return {done: false, value: Object.freeze({lastEventId, type, data, origin})};
+}
+
+// The navigation worker is reusable only after a terminal 204. If the
+// caller leaves earlier, unread frames must never become page replies.
+export async function profileEvents(read, origin, callback, stop) {
+  let pending = false;
+  let closed = false;
+  let complete = false;
+  const events = Object.freeze({
+    [Symbol.asyncIterator]() { return this; },
+    async next() {
+      if (closed) throw new Error('Profile event scope ended');
+      if (pending) throw new Error('Another event read is pending');
+      if (complete) return {done: true};
+      pending = true;
+      try {
+        const event = await readEvent(read, origin);
+        if (closed) throw new Error('Profile event scope ended');
+        complete = event.done;
+        return event;
+      } catch (error) {
+        closed = true;
+        stop();
+        throw error;
+      } finally {
+        pending = false;
+      }
+    },
+    async return() {
+      closed = true;
+      if (!complete) stop();
+      return {done: true};
+    },
+  });
+  try {
+    return await callback(events);
+  } finally {
+    closed = true;
+    if (!complete) stop();
+  }
+}
+
 function subscribe(executable, origin, peer, caFile, url, signal, remove) {
   const child = spawn(executable, [origin, peer, caFile, 'events'],
     {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const exited = new Promise(resolve => child.once('close', resolve));
   const read = reader(child.stdout);
-  const decode = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
   let stopped = false;
   let aborted = false;
   let reading = false;
@@ -32,12 +86,6 @@ function subscribe(executable, origin, peer, caFile, url, signal, remove) {
     stop();
   }
 
-  async function field(tag, limit, header) {
-    const length = header.readUInt16BE(1);
-    if (header[0] !== tag || length > limit) throw new Error('Invalid event frame');
-    return decode.decode(await read(length));
-  }
-
   const iterator = Object.freeze({
     [Symbol.asyncIterator]() { return this; },
     async next() {
@@ -46,17 +94,13 @@ function subscribe(executable, origin, peer, caFile, url, signal, remove) {
       if (stopped) return {done: true};
       reading = true;
       try {
-        const header = await read(3);
-        if (header.equals(Buffer.alloc(3))) {
+        const event = await readEvent(read, origin);
+        if (stopped) throw new Error();
+        if (event.done) {
           if (await exited !== 0 || stopped) throw new Error();
           await stop();
-          return {done: true};
         }
-        const lastEventId = await field(1, 1024, header);
-        const type = await field(2, 256, await read(3));
-        const data = await field(3, 8192, await read(3));
-        if (stopped) throw new Error();
-        return {done: false, value: Object.freeze({lastEventId, type, data, origin})};
+        return event;
       } catch {
         abort();
         await exited;

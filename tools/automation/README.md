@@ -694,6 +694,27 @@ await withOrigin({backend: 'native', origin, peer, caFile, serverEvents: true}, 
 });
 ```
 
+### Share cookies with one approved event stream
+
+Grant [one fixed HTTPS address](../../docs/origin.md#grant-one-stream-access-to-the-profile)
+before opening a page. The stream has exclusive access to the profile.
+This example expects the server to finish with HTTP 204. Leaving the
+loop early ends the entire origin session.
+
+```js
+import {withOrigin} from './tools/automation/origin.mjs';
+
+await withOrigin({backend: 'native', origin, peer, caFile,
+  credentials: 'same-origin', profileEventSource: origin + '/private/updates'}, async browser => {
+  const page = await browser.openURL(origin + '/start');
+  await browser.withProfileEvents(async events => {
+    for await (const event of events) await applyUpdate(event.data);
+  });
+  await page.navigateURL(origin + '/summary');
+  await page.close();
+});
+```
+
 ### Secure messaging from automation
 
 Enable [secure WebSockets](../../docs/origin.md#secure-websockets) on a

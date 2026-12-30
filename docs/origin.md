@@ -568,6 +568,30 @@ with length zero marks HTTP 204. The [live peer](../tests/event_source.py)
 waits for another page request before finishing its first response and
 checks both resume IDs, cookie isolation, cancellation and early exit.
 
+### Grant one stream access to the profile
+
+Use `profileEventSource` to approve a single canonical HTTPS URL on
+the granted origin. Include the exact path and query, omit fragments
+and limit the URL to 4,363 bytes. Keep this trusted address independent
+of page content. Use a numeric peer and leave other optional services
+disabled. After visiting a page, call `browser.withProfileEvents(callback)`.
+Only the callback can read that subscription.
+
+The worker applies the active profile's HSTS and credential policy on
+each connection. With `credentials: 'same-origin'`, a matching cookie
+set by a page can reach the stream. Accepted cookie changes on the
+stream can reach the next connection and subsequent page requests.
+The default `omit` keeps cookies out of the exchange. The stream
+refuses redirects and uses the same retry, size and time limits as an
+anonymous subscription.
+
+This operation reserves the navigation worker until the callback
+returns. Read through HTTP 204 to resume navigation. Returning early,
+breaking out of the loop, aborting the origin or encountering a stream
+failure closes the session so unread event frames cannot reach a page.
+For concurrent navigation or independently cancellable feeds, use
+`serverEvents` instead.
+
 ## Profile WebSockets
 
 To share the page's cookie policy, supply a single canonical WSS URL
