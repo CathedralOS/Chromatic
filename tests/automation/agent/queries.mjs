@@ -222,3 +222,43 @@ test('element matches keeps scope, target and root distinct across queued operat
     });
   }
 });
+
+test('element queries limit candidates to descendants and preserve document ordinals', async () => {
+  const html = '<!doctype html><p></p><main id=root>text<!--gap--><i id=a></i>' +
+    '<b><i id=b></i></b><svg><a xlink:href=""/></svg><template><i></i></template></main>' +
+    '<i id=c></i><div>' + '<br>'.repeat(257) + '</div>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const {handle} = await page.getElementById('root');
+      const a = await page.query('#a');
+      const b = await page.query('#b');
+      const inside = await page.queryAllWithin(handle, '*');
+      assert.deepEqual(inside, await page.queryAll('main *'));
+      assert.deepEqual(await page.queryWithin(handle, '*'), a);
+      assert.deepEqual(await page.queryWithin(handle, 'body > :scope > i'), a);
+      assert.deepEqual(await page.queryWithin(handle, 'p + main > b > i'), b);
+      assert.deepEqual((await page.queryAllWithin(handle, 'body i')).nodes, [a, b]);
+      assert.deepEqual(await page.queryWithin(handle, 'svg > :any-link'), await page.query('svg a'));
+      assert.deepEqual(await page.queryWithin(b.handle, '*'), null);
+      assert.equal(await page.queryWithin(handle, ':scope, :root, :scope + i'), null);
+      assert.deepEqual((await page.queryAllWithin(handle, 'template > i')).nodes, []);
+      await page.setFragment('b');
+      assert.deepEqual(await page.queryWithin(handle, ':scope :target'), b);
+      for (const invalid of [null, undefined, '', 'unknown']) {
+        await assert.rejects(page.queryWithin(invalid, '*'), /stale|Unknown/);
+        await assert.rejects(page.queryAllWithin(invalid, '*'), /stale|Unknown/);
+      }
+      await assert.rejects(page.queryWithin(handle, 'i, ['));
+      await assert.rejects(page.queryAllWithin(handle, 'é'.repeat(513)), /1024/);
+      const many = await page.query('div');
+      await assert.rejects(page.queryAllWithin(many.handle, 'br'), /256|limit/);
+      assert.deepEqual(await page.queryWithin(many.handle, 'br'), await page.query('br'));
+      const [last] = await Promise.all([page.queryWithin(handle, 'i'), page.replaceContent(html)]);
+      assert.deepEqual(last, a);
+      await assert.rejects(page.queryWithin(handle, 'i'), /stale/);
+      await assert.rejects(page.queryAllWithin(handle, '*'), /stale/);
+      await page.close();
+    });
+  }
+});

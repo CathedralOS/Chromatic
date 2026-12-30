@@ -154,6 +154,8 @@ function documentSession({page, close}) {
     getElementById: queries.getElementById,
     query: queries.query,
     queryAll: queries.queryAll,
+    queryWithin: queries.queryWithin,
+    queryAllWithin: queries.queryAllWithin,
     matches: queries.matches,
     textContent: queries.textContent,
     getAttribute: queries.getAttribute,

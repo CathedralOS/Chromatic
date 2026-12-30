@@ -128,6 +128,22 @@ class SessionTests(unittest.TestCase):
             result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))
 
+    def test_query_within(self):
+        source = opening(b'<p></p><main><i></i><b></b></main><i></i><div>' + b'<br>' * 257 + b'</div>')
+        def scoped(command, node, selector):
+            return command + pack('>I', node) + opening(selector)
+        commands = (scoped(b'q', 5, b'*') + scoped(b'f', 5, b'body > :scope > *') +
+                    scoped(b'f', 5, b':scope, p, main + i') + scoped(b'f', 6, b'*') +
+                    scoped(b'q', 0, b'i') + scoped(b'f', 9999, b'i') + scoped(b'f', 5, b'i, [') +
+                    scoped(b'f', 9, b'br') + scoped(b'q', 9, b'br') + b'IQ')
+        reply = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(reply.stdout, READY + b'\0' + opening(pack('>II', 6, 5)) +
+                         b'\0' + opening(pack('>IIII', 6, 5, 7, 6)) + READY * 2 +
+                         UNSUPPORTED * 4 + b'\0' + opening(pack('>II', 10, 9)) + READY)
+        for partial in (b'q', b'f\0\0', b'f' + pack('>I', 1048577), b'q' + pack('>II', 5, 1025)):
+            result = run(COMMAND, input=source + partial, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_matches_element(self):
         source = opening(b'<main id=m><p></p><i></i></main>' + b'<br>' * 257)
         def matches(node, selector):

@@ -73,6 +73,25 @@ if (item && await page.matches(item.handle, 'form > button:scope:enabled')) {
 element and `:target` follows the current fragment. A match gives no
 guarantee of visibility or actionability.
 
+Use `page.queryWithin(handle, selector)` for the first matching descendant
+or `page.queryAllWithin(handle, selector)` for a snapshot of up to 256
+matching descendants. Both keep the same handles and zero-based document
+positions as page-wide searches. They exclude the supplied element itself.
+
+```js
+const list = await page.query('ul');
+if (list) {
+  const items = await page.queryAllWithin(list.handle, ':scope > li');
+  const firstLink = await page.queryWithin(list.handle, 'li a[href]');
+  console.log(items.nodes.length, firstLink?.ordinal);
+}
+```
+
+`:scope` is the supplied element. A selector may refer to an ancestor
+outside the subtree. For example, `body li` also finds list items when
+the search starts at the list. Missing or stale handles reject the
+request without starting a document-wide search.
+
 CSS queries can cross SVG and MathML boundaries in an HTML document.
 Use the exact foreign name, for example
 `await page.query('svg > linearGradient')`. Use `svg[viewBox]` to check
@@ -445,6 +464,9 @@ from the repository root. All multi-byte integers use big-endian byte order.
    record for a match or no records for a miss. A disconnected or
    non-element index within the framing limit returns status 65.
    The native session consumes the selector before refusing that ID.
+   With the same index and selector framing, lowercase ASCII `q` and
+   `f` search descendants. They use the first and all result formats
+   of `M` and `F` respectively. The parent is excluded from results.
    A truncated or oversized request ends the session.
 10. Send ASCII `G` with a four-byte DOM index to read an element's UTF-8
     text content. An unknown index within the framing limit, a detached

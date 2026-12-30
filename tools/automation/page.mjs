@@ -78,6 +78,8 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     }),
     query: selector => enqueue(doc => doc.query(selector)),
     queryAll: selector => enqueue(doc => doc.queryAll(selector)),
+    queryWithin: (handle, selector) => enqueue(doc => doc.queryWithin(handle, selector)),
+    queryAllWithin: (handle, selector) => enqueue(doc => doc.queryAllWithin(handle, selector)),
     matches: (handle, selector) => enqueue(doc => doc.matches(handle, selector)),
     textContent: handle => enqueue(doc => doc.textContent(handle)),
     getAttribute: (handle, name) => enqueue(doc => doc.getAttribute(handle, name)),
