@@ -51,6 +51,28 @@ baseline can include known failures, such as the five Chromium tree cases.
 See the [first full inventory run](docs/verification-e05713d.md) for
 revision-specific results and exclusions.
 
+## Native URL components
+
+```sh
+omega build --build-dir build/authority authority_tests.omg </dev/null
+build/authority/authority_tests </dev/null
+omega run authority_tests.omg </dev/null
+omega build --build-dir build/components component_tests.omg </dev/null
+build/components/component_tests </dev/null
+omega run component_tests.omg </dev/null
+```
+
+The [authority parser](source/subsystems/url/authority.omg) uses a caller
+buffer at least as large as the UTF-8 input. It handles absolute HTTP(S)
+with simple ASCII domains and decimal ports. Credentials, encoded hosts,
+IDNA, bracketed hosts and final labels starting with a digit are outside
+this subset. Only use spans returned with `Ready`.
+
+The [serializer](source/subsystems/url/components.omg) accepts a
+preprocessed suffix after the authority. Its three offsets separate path,
+query and fragment, preserving empty delimiters. Discard output on failure.
+Both machines run without network authority.
+
 ## URL constructor comparison
 
 ```sh
