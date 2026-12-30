@@ -455,6 +455,19 @@ contexts, detached roots, error types or NodeList lifetime.
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 1 | 4 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 1 | 4 |
 
+Two separate WPT documents check selectors on SVG. Both backends
+pass both assertions. The probe loads each pinned HTML document with
+scripts disabled and performs its checks through the agent API.
+
+| Fixture in WPT `dom/nodes/` | Check |
+| --- | --- |
+| `ParentNode-querySelector-svg-not-root.html` | `svg:not(:root)` returns the same element as the literal ID lookup. |
+| `ParentNode-querySelectorAll-svg-class.html` | `svg.test` returns exactly one match despite an HTML element with the same class. |
+
+The report lists these fixtures under `svg` separately from the 198
+document cases. The [inventory](inventory.json) pins the source paths
+and digests. No page script or testharness code runs.
+
 Each operation also rejects 34 of 34 invalid selectors on both backends.
 This checks the agent API's refusal and recovery. The native protocol
 reports unsupported syntax and invalid syntax together. The CDP probe
