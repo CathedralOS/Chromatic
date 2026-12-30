@@ -2,7 +2,7 @@ use source/subsystems/url/ipv6.omg;
 use source/subsystems/url/ipv4.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
-// WHATWG URL basic parser, absolute HTTP(S) without a base. A validation
+// WHATWG URL basic parser, special network URLs without a base. A validation
 // error such as missing slashes need not be fatal. Unsupported inputs
 // must never be treated as successfully parsed or as syntax failures.
 public data Status [copy] {
@@ -25,7 +25,7 @@ public data Host [copy] {
 // The path, query and fragment still need component-specific parsing.
 public data Authority [copy] {
     status: Status;
-    secure: bool8;
+    protocol: Scheme;
     address: Host;
     host: u64;
     host_end: u64;
@@ -83,19 +83,76 @@ machine lower(
     }
 }
 
+public data Scheme [copy] {
+    case Other;
+    case Http;
+    case Https;
+    case Ws;
+    case Wss;
+    case Ftp;
+}
+
+machine starts(
+    input: @[u8],
+    prefix: @[u8],
+    i: u64
+) -> bool8
+    requires i <= prefix.length
+    terminates by prefix.length - i
+    reaches none
+{
+    let result: bool8 = match {
+        i == prefix.length -> true,
+        i >= input.length || lower(input[i]) != prefix[i] -> false,
+        _ -> starts(input, prefix, i + 1)
+    };
+    result
+}
+
 public machine scheme(
     input: @[u8]
+) -> Scheme
+    reaches none
+{
+    let result: Scheme = match {
+        starts(input, "http:", 0) -> Scheme::Http,
+        starts(input, "https:", 0) -> Scheme::Https,
+        starts(input, "ws:", 0) -> Scheme::Ws,
+        starts(input, "wss:", 0) -> Scheme::Wss,
+        starts(input, "ftp:", 0) -> Scheme::Ftp,
+        _ -> Scheme::Other
+    };
+    result
+}
+
+public machine width(
+    protocol: Scheme
 ) -> u64
     reaches none
 {
-    let prefix: u64 = match {
-        input.length < 5 -> 0,
-        lower(input[0]) != 104 || lower(input[1]) != 116 || lower(input[2]) != 116 || lower(input[3]) != 112 -> 0,
-        input[4] == 58 -> 5,
-        lower(input[4]) == 115 && input.length >= 6 && input[5] == 58 -> 6,
-        _ -> 0
-    };
-    prefix
+    transition protocol {
+        Scheme::Http -> 5,
+        Scheme::Https -> 6,
+        Scheme::Ws -> 3,
+        Scheme::Wss -> 4,
+        Scheme::Ftp -> 4,
+        Scheme::Other -> 0
+    }
+}
+
+machine default_port(
+    protocol: Scheme
+) -> u64
+    reaches none
+{
+    transition protocol {
+        Scheme::Http -> 80,
+        Scheme::Https -> 443,
+        Scheme::Ws -> 80,
+        Scheme::Wss -> 443,
+        Scheme::Ftp -> 21,
+        Scheme::Other -> 65536
+    }
 }
 
 machine slashes(
@@ -340,14 +397,15 @@ machine authority(
 ) -> Status
     reaches none
 {
-    let start: u64 = scheme(input);
+    let protocol: Scheme = scheme(input);
+    let start: u64 = width(protocol);
     let status: Status = match {
         start == 0 || start > input.length -> Status::Unsupported,
         _ -> {
             let host: u64 = slashes(input, start);
             let path: u64 = boundary(input, host);
             let colon: u64 = port_start(host < path && input[host] == 91, @input[..path], host);
-            record.secure = start == 6;
+            record.protocol = protocol;
             record.host = host;
             record.path = path;
             record.port = path;
@@ -361,7 +419,7 @@ machine authority(
                             let port: u64 = number(@input[..path], colon + 1, 0);
                             match {
                                 port > 65535 -> Status::Invalid,
-                                (start == 6 && port == 443) || (start == 5 && port == 80) -> Status::Ready,
+                                port == default_port(protocol) -> Status::Ready,
                                 _ -> {
                                     record.port = zeros(@input[..path], colon + 1);
                                     Status::Ready

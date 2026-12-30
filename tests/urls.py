@@ -94,7 +94,7 @@ def decode(payload, count):
         host, name_end, path, path_end, query_end, end = unpack(">6H", stream.read(12))
         href = stream.read(end).decode("ascii")
         if (len(href) != end or not host < name_end <= path < path_end <= query_end <= end
-                or href[:host] not in ("http://", "https://") or href[path] != "/"
+                or href[:host] not in ("http://", "https://", "ws://", "wss://", "ftp://") or href[path] != "/"
                 or (path != name_end and href[name_end] != ":")
                 or (query_end != path_end and href[path_end] != "?")
                 or (end != query_end and href[query_end] != "#")):
