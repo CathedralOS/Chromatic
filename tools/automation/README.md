@@ -56,6 +56,12 @@ and `page.getAttributeNS(handle, namespace, local)`.
 Control actions require a control
 snapshot and following links requires a link snapshot.
 
+CSS queries can cross SVG and MathML boundaries in an HTML document.
+Use the exact foreign name, for example
+`await page.query('svg > linearGradient')`. Attribute selectors, `:link`, `:any-link`, `:lang()`
+and form-state selectors still require an HTML-only native document.
+See [document queries](../../docs/rendering.md#document-queries).
+
 Use `page.getElementById(id)` to find a literal ID without CSS escaping.
 It returns the first matching record in document order or `null`. The
 handle is shared with selector results. IDs are case-sensitive even in
@@ -408,7 +414,7 @@ from the repository root. All multi-byte integers use big-endian byte order.
    [Document queries](../../docs/rendering.md#document-queries) return up
    to 256 records. Each contains a four-byte DOM index and a four-byte
    zero-based element position. A query grants no control permissions.
-   An unsupported list, active foreign content or excess matches gives
+   An unsupported selector, incompatible tree or excess matches gives
    status 65 without records. Zero matches give an empty success frame.
    Send ASCII `M` with the same selector framing for just the first match.
    It returns zero or one record and validates the whole document.

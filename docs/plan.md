@@ -182,7 +182,12 @@ three tag names interleaved with text and comments. The form state
 comparison matched 16/16 ordered lists over all 64 combinations of six
 boolean attributes in one document. The comparison checks
 the ordered element positions, including empty attributes, duplicate IDs,
-foster parenting, inert templates and retired bodies. Active SVG and MathML remain open.
+foster parenting, inert templates and retired bodies. Mixed HTML, SVG and MathML
+trees match Firefox 153.0 on 74/74 queries across standards and quirks
+modes. Pinned Chromium agrees on 50/74. The 24 [type name case
+differences](rendering.md#document-queries) are checked individually.
+Attribute, hyperlink, language and form-state tests
+still require HTML-only trees.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For

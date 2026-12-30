@@ -129,8 +129,8 @@ python3 -m tests.css.query_blink -v
 The example prints 3 and 4 on separate lines. The implied `html`, `head`
 and `body` elements occupy positions 0 through 2. A query can match the
 template element itself. Its detached contents are outside the document.
-No matches produce empty output with exit 0. Unsupported lists or active
-foreign elements give exit 65 before output. The CLI takes one selector
+No matches produce empty output with exit 0. Unsupported queries
+give exit 65 before output. The CLI takes one selector
 list of at most 1,024 bytes. Incorrect arguments give exit 64.
 
 Queries also support child (`>`) and descendant (whitespace) combinators.
@@ -176,7 +176,7 @@ In this example, `.x:nth-of-type(2)` matches the second `i`.
 The formula counts all earlier siblings of that type, regardless of class.
 
 A query that needs these tests builds a [type index](../source/subsystems/css/matching/sibling_index.omg)
-once. A stable merge groups attached elements by parent and exact local
+once. A stable merge groups attached elements by parent, namespace and exact local
 name in O(n log n) comparisons. Equal keys retain tree order, even if
 the parser moved elements. A forward pass assigns one-based positions.
 When a group ends, a second walk assigns reverse positions just within
@@ -220,10 +220,36 @@ in `[|lang|=en]` leaves the value operator `|=` intact.
 
 Comments can separate a prefix from its local name. Whitespace inside
 the name, an undeclared prefix, or a missing local name invalidates
-the whole list. Active foreign elements still reject CSS queries.
+the whole list.
 The [Chromium comparison](../tests/css/query_blink.py) checks 36
 combinations on a static HTML tree. The four WPT rows requiring
 namespace mutations remain separate.
+
+In HTML documents with attached SVG or MathML elements, native supports
+type, universal, class and ID selectors, combinators, logical functions,
+structural tests and fragment targets. Typed sibling positions group by
+both namespace and local name, even for identical spellings.
+
+[HTML 4.16.2](https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors)
+requires exact type names on foreign elements. For
+`<svg><linearGradient/></svg>`, the native matcher and Firefox 153.0
+match only the exact spelling `linearGradient`.
+Chromium 156.0.8078.79 also matches `lineargradient`. This applies
+inside combinators and logical functions. For example, `a` matches
+both HTML and SVG anchors. With `A`, Chromium still matches both
+while native and Firefox match only the HTML anchor.
+
+The [comparison](../tests/css/query_blink.py) checks 37 queries in each
+of standards and quirks modes. Native and Chromium agree on 50 of 74.
+The test checks the exact ordered results of both engines for the
+remaining 24. Firefox 153.0 (Playwright Python 1.62.0, Firefox build
+1538) agreed with native on all 74 in isolated script-disabled pages.
+
+Attribute selectors, `:link`, `:any-link`, `:lang()`, checkedness and
+enabled or disabled state still require an HTML-only tree. A single such
+test anywhere in a selector list, including a nested argument, makes the
+native query ineligible on a mixed tree. A first-match request still
+checks later elements before returning the handle.
 
 The [language matcher](../source/subsystems/css/matching/lang.omg)
 accepts one unescaped basic range. For example, `:lang(en)` matches
@@ -302,9 +328,8 @@ across HTML, SVG and MathML takes precedence over any HTML `a[name]`.
 An SVG anchor name never participates. HTML anchor names fold ASCII case in
 quirks mode. The [tree lookup](../source/subsystems/dom/identifiers.omg)
 skips detached content. See the [HTML fragment algorithm](https://html.spec.whatwg.org/multipage/browsing-the-web.html#find-a-potential-indicated-element).
-The resolver accepts mixed namespaces. The native CSS matcher still
-rejects queries on documents with active foreign elements. Scrolling
-and history remain open.
+The resolver and `:target` accept mixed namespaces. Scrolling and
+history remain open.
 
 ### Checkedness
 
