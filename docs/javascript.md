@@ -500,8 +500,18 @@ use code unit order, including lone surrogates. For example,
 `'\u{1f600}' < '\ue000'` is true because the first unit is 0xd83d.
 Only an empty string is falsy. A string is always distinct from a
 different type under strict equality, and from null and undefined under
-loose equality. Concatenation and numeric string coercion remain
-unsupported.
+loose equality.
+
+For two adjacent string spans, `+` returns the range from the first
+start to the second end. The evaluator keeps the spans adjacent by
+reclaiming temporary storage as soon as a comparison, unary operation
+or logical branch discards its inputs. For example, in
+`'a' + ('x' && 'b')`, the right branch reuses the slot that held
+`'x'`. The result occupies two slots with no copy. No scalar
+conversion takes place at a join, so even a surrogate pair split
+between two literals survives. The primitive API reports unsupported
+for nonadjacent spans, mixed-type concatenation and numeric string
+coercion.
 
 Check `keep_left` before evaluating the right operand of `&&`, `||`
 or `??`. A true result preserves the left value, including its type

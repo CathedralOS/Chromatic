@@ -5,11 +5,13 @@ use subsystems/javascript/runtime/literal.omg;
 use subsystems/javascript/source_text.omg as text;
 use subsystems/javascript/string_value.omg as quoted;
 
-// Each pending operation holds a parent index. Only the right operand
-// of a binary operator needs a saved value.
+// Save the string storage position before entering an operation.
+// A result either occupies the contiguous range from base to cursor,
+// or is a scalar and returns all of that range to the evaluator.
 public data Frame [copy] {
-    case First(parent: u64);
-    case Second(parent: u64, left: |primitive|::Value);
+    case First(parent: u64, base: u64);
+    case Second(parent: u64, base: u64, left: |primitive|::Value);
+    case Forward(parent: u64);
 }
 
 public data Result [copy] {
@@ -90,7 +92,7 @@ machine enter<const Read: |text|::Decode>(
                 node.form in |tree|::Form::Atom -> atom::<Read>(@source[node.start..node.stop], node.start, units, cursor),
                 index == 0 || depth >= frames.length -> limit,
                 _ -> {
-                    frames[depth] = Frame::First { parent: index };
+                    frames[depth] = Frame::First { parent: index, base: $cursor };
                     let right: u64 = nodes[index - 1].first;
                     match {
                         node.form in |tree|::Form::Prefix -> Step::Enter { index: index - 1 },
@@ -104,6 +106,23 @@ machine enter<const Read: |text|::Decode>(
     step
 }
 
+machine finish(
+    result: |primitive|::Value,
+    offset: u64,
+    cursor: @mutable u64,
+    base: u64
+) -> Step
+    reaches none
+{
+    match result in |primitive|::Value::String {
+        true -> {},
+        false -> {
+            $cursor = base;
+        }
+    };
+    deliver(result, offset)
+}
+
 // Complete a parent, or replace its first-child frame before entering
 // the right subtree. Unselected operands never reach literal conversion.
 machine resume(
@@ -111,14 +130,16 @@ machine resume(
     nodes: @[|tree|::Node],
     value: |primitive|::Value,
     frame: @mutable Frame,
-    units: @[u16]
+    units: @[u16],
+    cursor: @mutable u64
 ) -> Step
     reaches none
 {
     let saved: Frame = $frame;
     let index: u64 = match saved {
-        Frame::First { parent } -> parent,
-        Frame::Second { parent, left as _ } -> parent
+        Frame::First { parent,.. } -> parent,
+        Frame::Second { parent,.. } -> parent,
+        Frame::Forward { parent } -> parent
     };
     let limit: Step = Step::Stop { result: Result::Limit };
     let step: Step = match {
@@ -130,13 +151,24 @@ machine resume(
                 _ -> {
                     let op: @[u8] = @source[node.start..node.stop];
                     match saved {
-                        Frame::Second { parent as _, left } -> deliver(|primitive|::binary(op, left, value, units), node.start),
-                        Frame::First { parent as _ } ->
+                        Frame::Forward { parent as _ } -> Step::Return { value: value },
+                        Frame::Second { base, left,.. } -> {
+                            let result: |primitive|::Value = |primitive|::binary(op, left, value, units);
+                            finish(result, node.start, cursor, base)
+                        },
+                        Frame::First { base,.. } ->
                             match {
-                                node.form in |tree|::Form::Prefix -> deliver(|primitive|::prefix(op, value), node.start),
+                                node.form in |tree|::Form::Prefix -> finish(|primitive|::prefix(op, value), node.start, cursor, base),
                                 |primitive|::keep_left(op, value) -> Step::Return { value: value },
+                                op == "&&" || op == "||" || op == "??" -> {
+                                    // Only the right result survives. Release the
+                                    // left operand before decoding another string.
+                                    $cursor = base;
+                                    $frame = Frame::Forward { parent: index };
+                                    Step::Enter { index: index - 1 }
+                                },
                                 _ -> {
-                                    $frame = Frame::Second { parent: index, left: value };
+                                    $frame = Frame::Second { parent: index, base: base, left: value };
                                     Step::Enter { index: index - 1 }
                                 }
                             }
@@ -179,7 +211,7 @@ machine run<const Read: |text|::Decode>(
                     match {
                         depth == 0 -> Result::Ready { value: value },
                         _ -> {
-                            let next: Step = resume(source, nodes, value, @mutable frames[depth - 1], @units[..]);
+                            let next: Step = resume(source, nodes, value, @mutable frames[depth - 1], @units[..], cursor);
                             match next in Step::Enter {
                                 true -> run::<Read>(source, nodes, frames, units, cursor, depth, next, remaining - 1),
                                 false -> run::<Read>(source, nodes, frames, units, cursor, depth - 1, next, remaining - 1)
