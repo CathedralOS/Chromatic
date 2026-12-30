@@ -405,6 +405,31 @@ doctypes, visible text, unsupported inline declarations, unsupported links,
 other browser defaults, presentational attributes and quirks mode are
 outside the comparison scope.
 
+## Controlled text layout and paint
+
+For static font tests, select `boxes-ahem` or `png-ahem` and specify
+`font:20px/20px Ahem` in the document. The computed face inherits. These
+modes use metrics and rectangles verified against WPT Ahem 1.50. They
+load no system or page fonts. This fixture path is separate from ordinary
+screenshots, agent sessions and hosted navigation.
+
+```sh
+printf '<!doctype html><div style="width:99px;font:20px/20px Ahem;color:navy">AB CD' | build/chromatic boxes-ahem
+printf '<!doctype html><div style="width:99px;font:20px/20px Ahem;color:navy">AB CD' | build/chromatic png-ahem >build/words.png
+python3 tests/ahem_font.py
+python3 tests/text.py -v
+python3 tests/ahem.py --backend native
+python3 tests/ahem.py --backend chromium
+```
+
+Visible text must be left-to-right leaf content with opaque color and
+an integral line origin. Use ASCII letters, digits, ampersands and
+collapsible spaces, tabs or line breaks. The document can contain at
+most 4,096 ink glyphs. A word can overflow its containing block.
+The [comparison](docs/plan.md#native-rendering) uses an 800×600 content
+viewport with scrollbars hidden. Use `--platform-scrollbars` with the
+Chromium command to reproduce two known differences.
+
 ## Native screenshots
 
 ```sh
@@ -417,8 +442,8 @@ The `png` command takes the same trusted inputs as `boxes` and writes
 one 800×600 opaque RGB8 image on stdout. It paints inline and embedded
 `background-color` in normal flow, clips at the viewport and propagates
 the root or body background over white. It runs offline without Chromium.
-Discard output on any nonzero exit. The engine has no text rendering,
-scrollbars, image loading or script execution yet.
+Discard output on any nonzero exit. Ordinary screenshots do not support
+visible text, scrollbars, image loading or script execution yet.
 
 The first test runs the native executable with an empty PATH and a fresh
 working directory. The separate differential suite needs pinned Chromium,

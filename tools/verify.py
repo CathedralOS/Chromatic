@@ -29,6 +29,8 @@ def checks():
     yield "native", "python3 tests/html5lib.py"
     yield "native", "python3 tests/tags.py --corpus"
     yield "native", "python3 tests/ahem_font.py"
+    yield "native", "python3 tests/ahem.py --backend native"
+    yield "native", "python3 tests/text.py -v"
     for directory, plan, binary in (
         ("stack", "stack_tests", "./build/stack/stack_tests"),
         ("accessibility", "semantics_tests", "build/accessibility/semantics"),
@@ -69,6 +71,7 @@ def checks():
     yield "hosted", "omega build --build-dir build/offline build.omg </dev/null"
     yield "hosted", "omega build --build-dir build/hosted hosted.omg </dev/null"
     yield "hosted", "python3 tests/hosted.py -v"
+    yield "reference", "python3 tests/ahem.py --backend chromium"
     yield "reference", "python3 tests/file_urls.py"
     yield "reference", "python3 tests/urls.py --backend node"
     yield "reference", "python3 tests/urls.py --backend chromium --check-baseline"

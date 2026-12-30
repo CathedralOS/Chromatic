@@ -1,3 +1,4 @@
+use source/subsystems/layout/lines.omg;
 use source/subsystems/css/declarations.omg;
 use source/subsystems/dom/tree.omg;
 use source/subsystems/dom/fields.omg;
@@ -20,6 +21,8 @@ public data Box [copy] {
     height: u64;
     previous: u64;
     cursor: u64;
+    glyph_start: u64;
+    glyph_end: u64;
 }
 
 machine length(
@@ -75,13 +78,14 @@ machine prepare(
     bytes: @[u8],
     style: |computed|::Row,
     parent: Box,
+    fixture: bool8,
     box: @mutable Box
 ) -> bool8
     reaches none
 {
     let ok: bool8 = match {
         node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> false,
-        node.kind in |tree|::Kind::Text -> !parent.visible || whitespace(@bytes[node.start..node.stop], 0),
+        node.kind in |tree|::Kind::Text -> !parent.visible || (fixture && style.style.ahem) || whitespace(@bytes[node.start..node.stop], 0),
         !(node.kind in |tree|::Kind::Element) -> true,
         !(node.space in |tree|::Space::Html) || node.name_end == node.stop -> false,
         _ -> {
@@ -92,7 +96,7 @@ machine prepare(
                 name == "link" -> metadata(attrs) && !(style.style.display in |declarations|::Display::Block),
                 name == "head" || name == "meta" || name == "title" || name == "style" -> !(style.style.display in |declarations|::Display::Block),
                 !parent.visible -> true,
-                style.rejected || style.style.ahem -> false,
+                style.rejected || (style.style.ahem && !fixture) -> false,
                 style.style.display in |declarations|::Display::None -> {
                     box.suppressed_canvas = body || name == "html";
                     true
@@ -129,6 +133,7 @@ machine widths(
     boxes: @mutable [Box],
     id: u64,
     previous: u64,
+    fixture: bool8,
     remaining: u64
 ) -> u64
     requires nodes.length == styles.length, nodes.length == boxes.length
@@ -145,8 +150,8 @@ machine widths(
                 true -> {
                     let parent: Box = boxes[node.parent];
                     boxes[id].previous = previous;
-                    match prepare(node, bytes, styles[id], parent, @mutable boxes[id]) {
-                        true -> widths(nodes, bytes, styles, boxes, styles[id].next, id, remaining - 1),
+                    match prepare(node, bytes, styles[id], parent, fixture, @mutable boxes[id]) {
+                        true -> widths(nodes, bytes, styles, boxes, styles[id].next, id, fixture, remaining - 1),
                         false -> 0
                     }
                 }
@@ -154,6 +159,83 @@ machine widths(
         }
     };
     last
+}
+
+// Gather only direct children. Adjacent text nodes share a run through
+// comments. Mixed inline and block formatting needs anonymous boxes and
+// is unsupported here, even when the element child has no ink.
+machine children(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    parent: u64,
+    id: u64,
+    element: bool8,
+    glyphs: @mutable [|lines|::Glyph],
+    run: @mutable |lines|::Run,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> !element || run.count == 0,
+        id >= nodes.length || remaining == 0 -> false,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            let valid: bool8 = match {
+                node.parent != parent || node.start > node.stop || node.stop > bytes.length -> false,
+                node.kind in |tree|::Kind::Text -> |lines|::append(@bytes[node.start..node.stop], id, glyphs, run) in |lines|::Status::Ready,
+                _ -> (node.kind in |tree|::Kind::Element) || (node.kind in |tree|::Kind::Comment)
+            };
+            match valid {
+                false -> false,
+                true -> children(nodes, bytes, parent, node.next, element || (node.kind in |tree|::Kind::Element), glyphs, run, remaining - 1)
+            }
+        }
+    };
+    ok
+}
+
+// Assign non-overlapping spans in document order. Text contributes its
+// line height before the reverse block pass computes auto heights.
+machine runs(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    glyphs: @mutable [|lines|::Glyph],
+    start: u64,
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length, nodes.length == boxes.length, start <= glyphs.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> true,
+        id >= nodes.length || remaining == 0 -> false,
+        !boxes[id].visible || !styles[id].style.ahem -> runs(nodes, bytes, styles, boxes, glyphs, start, styles[id].next, remaining - 1),
+        _ -> {
+            mutable run: |lines|::Run;
+            let valid: bool8 = children(nodes, bytes, id, nodes[id].first, false, @mutable glyphs[start..], @mutable run, nodes.length);
+            let count: u64 = run.count;
+            match {
+                !valid || count > glyphs.length - start || count > |lines|::LIMIT -> false,
+                count != 0 && (styles[id].style.foreground & 255u32) != 255 -> false,
+                _ -> {
+                    let stop: u64 = start + count;
+                    let height: u64 = |lines|::layout(@mutable glyphs[start..stop], boxes[id].width);
+                    boxes[id].glyph_start = start;
+                    boxes[id].glyph_end = stop;
+                    boxes[id].nonempty = count > 0;
+                    boxes[id].height = height;
+                    runs(nodes, bytes, styles, boxes, glyphs, stop, styles[id].next, remaining - 1)
+                }
+            }
+        }
+    };
+    ok
 }
 
 // An empty zero-height body collapses its adjoining margins. A fixed
@@ -228,7 +310,7 @@ machine offsets(
                         true -> BODY_MARGIN,
                         false -> boxes[parent].cursor
                     };
-                    match y <= LIMIT {
+                    match y <= LIMIT && (boxes[id].glyph_start == boxes[id].glyph_end || y % 64 == 0) {
                         false -> false,
                         true -> {
                             boxes[id].y = y;
@@ -268,12 +350,14 @@ machine html_doctype(
 }
 
 // Use a fresh zeroed output table with a slot for every DOM node.
+// A nonempty glyph buffer explicitly enables the controlled Ahem face.
 public machine layout(
     nodes: @[|tree|::Node],
     bytes: @[u8],
     styles: @[|computed|::Row],
     boxes: @mutable [Box],
-    viewport_width: u64
+    viewport_width: u64,
+    glyphs: @mutable [|lines|::Glyph]
 ) -> bool8
     reaches none
 {
@@ -285,8 +369,14 @@ public machine layout(
             boxes[0].visible = true;
             boxes[0].width = viewport_width;
             let first: u64 = styles[0].next;
-            let last: u64 = widths(nodes, bytes, styles, boxes, first, 0, nodes.length - 1);
-            last != 0 && heights(nodes, styles, boxes, last, nodes.length - 1) && offsets(nodes, styles, boxes, first, nodes.length - 1)
+            let last: u64 = widths(nodes, bytes, styles, boxes, first, 0, glyphs.length > 0, nodes.length - 1);
+            last != 0 && (glyphs.length == 0 || runs(nodes, bytes, styles, boxes, glyphs, 0, first, nodes.length - 1)) && heights(
+                nodes,
+                styles,
+                boxes,
+                last,
+                nodes.length - 1
+            ) && offsets(nodes, styles, boxes, first, nodes.length - 1)
         }
     };
     ok
