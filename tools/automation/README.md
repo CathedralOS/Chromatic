@@ -374,7 +374,11 @@ focus, it keeps it. Repeating a blur is safe. Once focus is cleared,
 After focus, editing or activation, `page.query(':focus')` returns
 the focused element with a DOM handle.
 `page.queryAll(':focus-within')` returns the ancestors and the control
-itself in document order. Use the focused record in `page.snapshot()`
+itself in document order. Use `page.query(':focus-visible')` to check the
+[focus indicator heuristic](../../docs/rendering.md#focus-in-document-queries).
+For example, a checkbox that just received pointer focus can match
+`:focus` without matching `:focus-visible`.
+Use the focused record in `page.snapshot()`
 for subsequent input actions.
 A rejected disabled-control action preserves focus. A fresh native
 document starts without focus, including after `replaceContent`.
