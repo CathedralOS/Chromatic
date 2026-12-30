@@ -98,8 +98,8 @@ Fragments do not distinguish entries. Nothing survives the session.
 
 Both transports accept the optional anonymous navigation grants below.
 Only the active origin keeps stored responses. The QUIC cache uses
-one source interface, with no Alt-Svc, DNS or TCP fallback. An
-anonymous single-origin grant can also [cache linked stylesheets](#cache-linked-stylesheets).
+one source interface, with no Alt-Svc, DNS or TCP fallback. A
+single-origin grant can also [cache linked stylesheets](#cache-linked-stylesheets).
 The [signed cache](#validated-cache) checks DNSSEC on every read.
 The cache excludes proxies, DoQ, page groups and optional origin services.
 
@@ -244,7 +244,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/f0c6e4c6503d36d93169150ba3ffcf356c75f1c9/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/d6f4ce3e8b9704b0a5df5b191d6357acee852142/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -623,7 +623,7 @@ links again.
 ### Cache linked stylesheets
 
 For repeated visits, set both `stylesheets: true` and `pageCache: true`
-on an anonymous direct numeric grant. Choose one origin with no
+on a direct numeric grant. Choose one origin with no
 `navigationOrigins`. The same options work on HTTP/3 with `http3Source`.
 
 The worker checks the entire list before the first child lookup. It
@@ -666,6 +666,31 @@ Tests enforce contacts and rendered results. To repeat after building
 the hosted and QUIC targets, run `python3 tests/origin.py Origin.test_cached_styles`
 and `python3 tests/quic.py Quic.test_cached_styles` five times each.
 The interval ends before rendering and screenshots.
+
+### Private stylesheets
+
+Add `credentials: 'same-origin'` for a login session at one origin
+with both cache and stylesheet flags. Use a direct numeric peer,
+optionally with `http3Source`. Leave out other origins, signed or
+confirmed DNS, a separate `stylesheetAsset`, proxies and other services.
+The default remains anonymous.
+
+The worker selects cookies for each URL. When a Cookie header is
+selected, it bypasses cached bodies, sends no validator and retains
+no new entry. A Secure, HttpOnly login cookie scoped to `/account`
+can accompany `/account/theme.css`. The shared `/styles/first.css`
+outside that path can still be fresh. Any accepted cookie change
+invalidates all four slots before the next request. Earlier cookie
+updates survive a later load failure. Use a new session for a new
+principal or trust policy.
+
+The [paired test](../tests/private_styles.mjs) compares each page
+with an inline rendering for the expected account. The
+[HTTP/1.1 transcript](../tests/private_styles.py) and
+[HTTP/3 peer](../tests/origin_quic_cache.conf) check login, repeat,
+reload, rotation, deletion, another login, a cookie set by the first
+stylesheet and a new anonymous session. Only the public base sends
+a validator, on explicit reload.
 
 ### One stylesheet on a separate origin
 
@@ -733,10 +758,11 @@ framing. The [same navigation sequence](../tests/page_cache.mjs)
 runs against [HTTP/1.1](../tests/page_cache.py) and [HTTP/3](../tests/origin_quic_cache.conf).
 Both peers record each network request, validator and cookie.
 
-The anonymous direct `cached-styles` startup option announces CHC2.
-It uses CHC1 reload and cache fields and appends the same stylesheet
-attachments as CHO2. The worker refuses extra modes and credentialed
-profiles before opening the channel.
+The direct startup options `cached-styles` and `private-styles`
+announce CHC2. Use `omit` for the first and `same-origin` for the second.
+Both use the CHC1 reload and cache fields and append the same stylesheet
+attachments as CHO2. The worker refuses extra modes or mismatched
+credentials before opening the channel.
 
 The numeric QUIC worker in CHO1 accepts command word 65,534 followed
 by a four-byte count and that many ordinary URL frames. The [shared
@@ -903,7 +929,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/f0c6e4c6503d36d93169150ba3ffcf356c75f1c9/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/d6f4ce3e8b9704b0a5df5b191d6357acee852142/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
