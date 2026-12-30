@@ -20,6 +20,12 @@ public data Options [copy] {
     target: u64;
 }
 
+data Search [copy] {
+    anchors: |structural|::Anchors;
+    limit: u64;
+    first_only: bool8;
+}
+
 public data Status [copy] {
     case Ready;
     case Unsupported;
@@ -36,7 +42,7 @@ machine visit(
     choices: @[|forms|::Entry],
     parts: @[|complex|::Part],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
-    options: Options,
+    options: Search,
     pos: |traversal|::Position,
     ordinal: u64,
     remaining: u64
@@ -49,6 +55,9 @@ machine visit(
     let id: u64 = pos.index;
     let status: Status = match {
         pos.failed -> Status::InvalidTree,
+        // An element lookup ends at its subject. Reaching the end of
+        // the document first means the supplied ID was not connected.
+        id == 0 && options.anchors.scope != 0 -> Status::Unsupported,
         id == 0 -> Status::Ready,
         remaining == 0 || id >= nodes.length || ordinal >= nodes.length -> Status::InvalidTree,
         _ -> {
@@ -59,7 +68,7 @@ machine visit(
                     visit(store, selector, positions, types, choices, parts, results, options, next, ordinal, remaining - 1),
                 node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Status::InvalidTree,
                 // Keep validating the active document after a first hit.
-                options.first_only && results.length != 0 ->
+                (options.anchors.scope != 0 && options.anchors.scope != id) || (options.first_only && results.length != 0) ->
                     visit(store, selector, positions, types, choices, parts, results, options, next, ordinal + 1, remaining - 1),
                 _ -> {
                     let rank: u64 = match parts.length == 0 {
@@ -77,12 +86,13 @@ machine visit(
                                 @bytes[node.name_end + 1..node.stop]
                             )
                         },
-                        false -> |relationships|::matches(store, selector, positions, types, choices, options.target, parts, id)
+                        false -> |relationships|::matches(store, selector, positions, types, choices, options.anchors, parts, id)
                     };
                     match {
                         rank == 0 -> Status::Unsupported,
                         rank > 1 && results.length >= options.limit -> Status::Limit,
                         rank > 1 && !|buffer|::push_in_place::<Hit>(results, Hit { id: id, ordinal: ordinal }) -> Status::Exhausted,
+                        options.anchors.scope != 0 -> Status::Ready,
                         _ -> visit(store, selector, positions, types, choices, parts, results, options, next, ordinal + 1, remaining - 1)
                     }
                 }
@@ -142,7 +152,7 @@ machine indexed(
     choices: @[|forms|::Entry],
     parts: @[|complex|::Part],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
-    options: Options,
+    options: Search,
     first: |traversal|::Position,
     count: u64,
     needed: Plan
@@ -198,7 +208,7 @@ machine prepare(
     selector: @[u8],
     parts: @[|complex|::Part],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
-    options: Options,
+    options: Search,
     first: |traversal|::Position,
     count: u64,
     needed: Plan
@@ -236,12 +246,12 @@ machine prepare(
 
 // Return one static result per matching element in active document
 // order. On any failure the caller receives an empty result buffer.
-public machine collect(
+machine search(
     live: @[|input_state|::Row],
     store: @|tree|::Store,
     selector: @[u8],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
-    options: Options
+    options: Search
 ) -> Status
     reaches |virtual_memory|::OsPageMemory
 {
@@ -276,6 +286,43 @@ public machine collect(
         false -> {
             |buffer|::clear::<Hit>(results);
         }
+    };
+    status
+}
+
+public machine collect(
+    live: @[|input_state|::Row],
+    store: @|tree|::Store,
+    selector: @[u8],
+    results: @mutable |buffer|::DynamicBuffer<Hit>,
+    options: Options
+) -> Status
+    reaches |virtual_memory|::OsPageMemory
+{
+    let anchors: |structural|::Anchors = |structural|::Anchors { scope: 0, target: options.target };
+    search(live, store, selector, results, Search { anchors: anchors, limit: options.limit, first_only: options.first_only })
+}
+
+// DOM Element.matches for a connected element in a static document.
+// One hit means true. A valid miss is an empty result. Reject stale,
+// detached and non-element IDs even for selectors with no matches.
+public machine select_element(
+    live: @[|input_state|::Row],
+    store: @|tree|::Store,
+    selector: @[u8],
+    results: @mutable |buffer|::DynamicBuffer<Hit>,
+    target: u64,
+    id: u64
+) -> Status
+    reaches |virtual_memory|::OsPageMemory
+{
+    let anchors: |structural|::Anchors = |structural|::Anchors { scope: id, target: target };
+    let status: Status = match id == 0 {
+        true -> {
+            |buffer|::clear::<Hit>(results);
+            Status::Unsupported
+        },
+        false -> search(live, store, selector, results, Search { anchors: anchors, limit: 1, first_only: true })
     };
     status
 }
