@@ -1,0 +1,178 @@
+use subsystems/javascript/parser/expression/lower.omg;
+use subsystems/javascript/parser/expression/tree.omg;
+use subsystems/javascript/runtime/primitive.omg;
+use subsystems/javascript/runtime/literal.omg;
+
+// Each pending operation holds a parent index. Only the right operand
+// of a binary operator needs a saved value.
+public data Frame [copy] {
+    case First(parent: u64);
+    case Second(parent: u64, left: |primitive|::Value);
+}
+
+public data Result [copy] {
+    case Ready(value: |primitive|::Value);
+    case Invalid(offset: u64);
+    case Unsupported(offset: u64);
+    case Limit;
+}
+
+data Step [copy] {
+    case Enter(index: u64);
+    case Return(value: |primitive|::Value);
+    case Stop(result: Result);
+}
+
+machine deliver(
+    value: |primitive|::Value,
+    offset: u64
+) -> Step
+    reaches none
+{
+    transition value in |primitive|::Value::Unsupported {
+        true -> Step::Stop { result: Result::Unsupported { offset: offset } },
+        false -> Step::Return { value: value }
+    }
+}
+
+// Descend to the left child first. The start of the final child's
+// contiguous subtree gives the left root without searching or copying.
+machine enter(
+    source: @[u8],
+    nodes: @[|tree|::Node],
+    index: u64,
+    frames: @mutable [Frame],
+    depth: u64
+) -> Step
+    reaches none
+{
+    let limit: Step = Step::Stop { result: Result::Limit };
+    let step: Step = match {
+        index >= nodes.length -> limit,
+        _ -> {
+            let node: |tree|::Node = nodes[index];
+            match {
+                node.start > node.stop || node.stop > source.length -> limit,
+                node.form in |tree|::Form::Atom -> deliver(|literal|::atom(@source[node.start..node.stop]), node.start),
+                index == 0 || depth >= frames.length -> limit,
+                _ -> {
+                    frames[depth] = Frame::First { parent: index };
+                    let right: u64 = nodes[index - 1].first;
+                    match {
+                        node.form in |tree|::Form::Prefix -> Step::Enter { index: index - 1 },
+                        right == 0 || right >= index -> limit,
+                        _ -> Step::Enter { index: right - 1 }
+                    }
+                }
+            }
+        }
+    };
+    step
+}
+
+// Complete a parent, or replace its first-child frame before entering
+// the right subtree. Unselected operands never reach literal conversion.
+machine resume(
+    source: @[u8],
+    nodes: @[|tree|::Node],
+    value: |primitive|::Value,
+    frame: @mutable Frame
+) -> Step
+    reaches none
+{
+    let saved: Frame = $frame;
+    let index: u64 = match saved {
+        Frame::First { parent } -> parent,
+        Frame::Second { parent, left as _ } -> parent
+    };
+    let limit: Step = Step::Stop { result: Result::Limit };
+    let step: Step = match {
+        index == 0 || index >= nodes.length -> limit,
+        _ -> {
+            let node: |tree|::Node = nodes[index];
+            match {
+                node.start > node.stop || node.stop > source.length -> limit,
+                _ -> {
+                    let op: @[u8] = @source[node.start..node.stop];
+                    match saved {
+                        Frame::Second { parent as _, left } -> deliver(|primitive|::binary(op, left, value), node.start),
+                        Frame::First { parent as _ } ->
+                            match {
+                                node.form in |tree|::Form::Prefix -> deliver(|primitive|::prefix(op, value), node.start),
+                                |primitive|::keep_left(op, value) -> Step::Return { value: value },
+                                _ -> {
+                                    $frame = Frame::Second { parent: index, left: value };
+                                    Step::Enter { index: index - 1 }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    step
+}
+
+machine run(
+    source: @[u8],
+    nodes: @[|tree|::Node],
+    frames: @mutable [Frame],
+    depth: u64,
+    current: Step,
+    remaining: u64
+) -> Result
+    requires depth <= frames.length
+    terminates by remaining
+    reaches none
+{
+    let result: Result = match {
+        remaining == 0 -> Result::Limit,
+        _ ->
+            match current {
+                Step::Stop { result as stopped } -> stopped,
+                Step::Enter { index } -> {
+                    let next: Step = enter(source, nodes, index, frames, depth);
+                    match {
+                        !(next in Step::Enter) -> run(source, nodes, frames, depth, next, remaining - 1),
+                        depth >= frames.length -> Result::Limit,
+                        _ -> run(source, nodes, frames, depth + 1, next, remaining - 1)
+                    }
+                },
+                Step::Return { value } ->
+                    match {
+                        depth == 0 -> Result::Ready { value: value },
+                        _ -> {
+                            let next: Step = resume(source, nodes, value, @mutable frames[depth - 1]);
+                            match next in Step::Enter {
+                                true -> run(source, nodes, frames, depth, next, remaining - 1),
+                                false -> run(source, nodes, frames, depth - 1, next, remaining - 1)
+                            }
+                        }
+                    }
+            }
+    };
+    result
+}
+
+// The tree is built from this source on every call. Each visited node
+// costs one Enter and at most one Return, including the root. The
+// caller controls both storage limits. There is no realm or host I/O.
+public machine evaluate(
+    source: @[u8],
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [Frame]
+) -> Result
+    reaches none
+{
+    let result: Result = match |lower|::expression(source, nodes) {
+        |lower|::Result::Limit -> Result::Limit,
+        |lower|::Result::Invalid { offset } -> Result::Invalid { offset: offset },
+        |lower|::Result::Unsupported { offset } -> Result::Unsupported { offset: offset },
+        |lower|::Result::Ready { count } ->
+            match {
+                count == 0 || count > nodes.length || count > 0x7fffffffffffffff -> Result::Limit,
+                _ -> run(source, @nodes[..count], frames, 0, Step::Enter { index: count - 1 }, count * 2)
+            }
+    };
+    result
+}
