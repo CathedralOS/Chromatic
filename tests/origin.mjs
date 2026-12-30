@@ -21,7 +21,7 @@ if (mode === 'shared' || mode === 'anonymous' || mode === 'cancel-shared') {
   if (mode === 'shared') grant.credentials = 'same-origin';
 }
 if (mode === 'socket') grant.webSockets = true;
-if (mode === 'socket' || mode === 'pages' || mode === 'ordered' || mode === 'styled') grant.credentials = 'same-origin';
+if (mode === 'socket' || mode === 'pool' || mode === 'pages' || mode === 'ordered' || mode === 'styled') grant.credentials = 'same-origin';
 
 const controller = new AbortController();
 grant.signal = controller.signal;
@@ -32,6 +32,49 @@ await withOrigin(grant, async browser => {
   const offline = await browser.open('');
   assert.equal(offline.navigateURL, undefined);
   await offline.close();
+  if (grant.connectProxy || grant.stylesheets || grant.profileSocket) assert.equal(browser.withPagePool, undefined);
+  if (mode === 'pool' || mode === 'pool-h2') {
+    const seed = origin + '/docs/seed';
+    let expired;
+    await assert.rejects(browser.withPagePool(1), /callback/);
+    assert.equal(await browser.withPagePool(() => 42), 42);
+    const version = await browser.withPagePool(async pool => {
+      expired = pool;
+      await assert.rejects(pool.navigatePages([]), /navigation URL/);
+      await assert.rejects(browser.withPagePool(() => assert.fail()), /active/);
+      await assert.rejects(browser.navigatePages([seed]), /active/);
+      const pending = pool.navigatePages([seed]);
+      await assert.rejects(pool.navigatePages([seed]), /active/);
+      const [first] = await pending;
+      assert.equal(first.status, 'ok');
+      const navigation = await first.page.navigation();
+      const second = navigation.requestURL.replace(/seed$/, 'second');
+      await first.page.close();
+      const entries = await pool.navigatePages([second, origin + '/docs/last']);
+      assert.deepEqual(entries.map(entry => entry.status), ['ok', 'ok']);
+      for (const {page} of entries) {
+        assert.equal((await page.navigation()).version, navigation.version);
+        await page.close();
+      }
+      if (mode === 'pool') {
+        const refused = await pool.navigatePages([seed, 'https://other.invalid/never']);
+        assert.deepEqual(refused, [{status: 'refused'}, {status: 'refused'}]);
+        await assert.rejects(pool.navigatePages([seed]), /ended/);
+      }
+      return navigation.version;
+    });
+    assert.equal(version, mode === 'pool' ? 1 : 2);
+    await assert.rejects(expired.navigatePages([seed]), /ended/);
+    if (mode === 'pool') {
+      await browser.withPagePool(async pool => {
+        const [last] = await pool.navigatePages([origin + '/docs/again']);
+        await last.page.close();
+      });
+      const [entry] = await browser.navigatePages([origin + '/docs/after']);
+      await entry.page.close();
+    }
+    return;
+  }
   if (mode === 'ordered-h2') {
     const urls = Array.from({length: 8}, (_, pageIndex) => origin + '/docs/h2-' + pageIndex);
     const entries = await browser.navigatePages(urls);

@@ -153,6 +153,48 @@ class Origin(unittest.TestCase):
         ])
         self.assertEqual(self.names, ["browser.invalid"] * 2)
 
+    def test_pool_protocol(self):
+        self.serve("127.0.0.1")
+
+        def word(count):
+            return count.to_bytes(4, "big")
+
+        def target(url):
+            address = url.encode()
+            return word(len(address)) + address
+
+        def submit(request):
+            return subprocess.run([ORIGIN, self.origin, self.peer, self.ca, "omit"],
+                                  input=request, timeout=12, capture_output=True)
+
+        start = word(65531) + word(1) + target(self.origin + "/docs/seed")
+        for suffix in (b"", bytes(3), word(9), word(1) + word(5) + b"x"):
+            result = submit(start + suffix)
+            self.assertEqual(result.returncode, 74)
+            self.assertEqual(result.stdout[:5], b"CHO1\x00")
+            self.assertEqual(result.stdout[-1:], b"\x01")
+
+        # Leave eight URLs in the profile. A group of seven after the
+        # seed exhausts that budget. The next command must not reach TLS.
+        denied = word(65534) + word(8) + target("https://other.invalid/") * 8
+        refill = word(7) + target(self.origin + "/docs/next") * 7
+        extra = target(self.origin + "/never")
+        result = submit(denied * 127 + start + refill + word(0) + extra + word(0))
+        self.assertEqual(result.returncode, 64)
+        self.assertTrue(result.stdout.endswith(b"\x01\x00"))
+        self.assertEqual(self.names, ["browser.invalid"] * 5)
+        self.assertEqual([row[0] for row in self.seen], ["/docs/seed"] * 5 + ["/docs/next"] * 7)
+
+    def test_pool(self):
+        self.serve("127.0.0.1")
+        self.run_agent("pool")
+        self.assertEqual([(path, cookie) for path, _, cookie in self.seen], [
+            ("/docs/seed", None), ("/docs/second", "session=ordered"),
+            ("/docs/last", "session=ordered"), ("/docs/again", "session=ordered"),
+            ("/docs/after", "session=ordered"),
+        ])
+        self.assertEqual(self.names, ["browser.invalid"] * 3)
+
     def test_ordered(self):
         self.serve("127.0.0.1")
         self.check_ordered("ordered")
@@ -393,7 +435,7 @@ class Origin(unittest.TestCase):
                                                        ("strict-transport-security", "max-age=600")])
                                     conn.send_data(request.stream_id, b"<p>Secure</p>", end_stream=True)
                         sock.sendall(conn.data_to_send())
-                    if mode == "styled-h2":
+                    if mode in ("styled-h2", "pool-h2"):
                         self.assertEqual(streams, [1, 3, 5])
                     if mode == "ordered-h2":
                         self.assertEqual(streams, list(range(1, 16, 2)))
@@ -411,6 +453,12 @@ class Origin(unittest.TestCase):
     def test_hsts_and_utf8_over_h2(self):
         self.serve_h2("h2")
         self.assertEqual([p for p, _, _ in self.seen], ["/secure", "/caf%C3%A9?q=%E9%9B%AA"])
+
+    def test_pool_h2(self):
+        self.serve_h2("pool-h2")
+        self.assertEqual(self.names, ["browser.invalid"])
+        self.assertEqual(self.seen, [("/docs/" + name, self.authority, None)
+                                     for name in ("seed", "second", "last")])
 
     def test_ordered_h2(self):
         self.serve_h2("ordered-h2")

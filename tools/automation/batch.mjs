@@ -40,3 +40,44 @@ export async function readPages(read, ids, decode) {
   }
   return entries;
 }
+
+// Keep the command stream exclusive until the worker acknowledges release.
+// A terminal group already closed its connection and needs no release word.
+export async function pagePool(validText, submit, read, write, render, callback) {
+  let started = false;
+  let ended = false;
+  let pending = false;
+  let closed = false;
+
+  async function navigatePages(urls) {
+    if (closed || ended) throw new Error('Page pool ended');
+    if (pending) throw new Error('Page submission is active');
+    pending = true;
+    try {
+      const command = encodePages(urls, validText);
+      if (started) command.bytes = command.bytes.subarray(4);
+      else command.bytes.writeUInt32BE(65531);
+      started = true;
+      const entries = await submit(command);
+      const marker = (await read(1))[0];
+      if (marker > 1 || closed) throw new Error('Invalid page pool marker');
+      ended = marker === 0;
+      return await render(entries);
+    } finally {
+      pending = false;
+    }
+  }
+
+  try {
+    const result = await callback(Object.freeze({navigatePages}));
+    if (pending) throw new Error('Page submission still active');
+    if (started && !ended) {
+      ended = true;
+      write(Buffer.alloc(4));
+      if ((await read(1))[0] !== 0) throw new Error('Invalid page pool release');
+    }
+    return result;
+  } finally {
+    closed = true;
+  }
+}

@@ -206,7 +206,10 @@ export async function withNative(run, fixtures, profile, origin) {
   }
   async function navigatePages(urls) {
     assertActive();
-    const entries = await origin.loadPages(urls);
+    return renderPages(await origin.loadPages(urls));
+  }
+  async function renderPages(entries) {
+    assertActive();
     const opened = [];
     try {
       for (const {status, result} of entries) {
@@ -232,6 +235,11 @@ export async function withNative(run, fixtures, profile, origin) {
         transportRevision: origin.revision,
         networkEvents: origin.events,
         ...(origin.loadPages && {navigatePages}),
+        ...(origin.withPagePool && {withPagePool: async callback => {
+          assertActive();
+          if (typeof callback !== 'function') throw new TypeError('Expected a page pool callback');
+          return origin.withPagePool(renderPages, callback);
+        }}),
         ...(origin.eventSource && {eventSource: (url, options) => {
           assertActive();
           return origin.eventSource(url, options);
