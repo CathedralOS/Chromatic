@@ -200,6 +200,25 @@ and [grammar notation](https://tc39.es/ecma262/#sec-grammar-notation)
 guide the native implementation. Keep the original Test262 expectations.
 These parse observations do not change the execution baseline.
 
+### Reduced syntax differences
+
+With the [Firefox setup](#independent-firefox-comparison) below and
+pinned Chromium, run `python3 tools/verify.py parse-reductions`.
+This uses only [local examples](../tests/javascript/reductions.py).
+Each engine accepts three valid controls, including ordinary `using`
+and `await using` declarations, and rejects a malformed initializer.
+
+| Example | Modes | Inputs | Chromium Script | Firefox FunctionBody |
+| --- | --- | ---: | --- | --- |
+| `f()=0`, updates and loop targets | strict | 8 | accepts | SyntaxError |
+| `{\u0075sing a=null}`, escaped loop and async declarations | sloppy and strict | 10 | accepts | SyntaxError |
+
+Firefox compiles the fixed strings with the Function constructor and
+never calls the functions. The grammar differs from Script, so use
+these results as supporting evidence for the two specific rules.
+Keep them separate from Test262 counts. Both probes run offline with
+page scripts disabled.
+
 ## Independent Firefox comparison
 
 The optional `gecko-reference` profile compares native document queries
