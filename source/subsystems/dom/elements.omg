@@ -1,3 +1,4 @@
+use subsystems/infra/ascii.omg;
 use subsystems/dom/tree.omg;
 use subsystems/dom/traversal.omg;
 
@@ -20,7 +21,8 @@ data Match [copy] {
     case Invalid;
 }
 
-data Namespace [copy] {
+data Filter [copy] {
+    case Qualified;
     case Any;
     case None;
     case Exact(space: |tree|::Space);
@@ -37,31 +39,56 @@ public machine by_namespace(
 ) -> Result
     reaches none
 {
-    let space: Namespace = match {
-        uri == "*" -> Namespace::Any,
-        uri == "http://www.w3.org/1999/xhtml" -> Namespace::Exact { space: |tree|::Space::Html },
-        uri == "http://www.w3.org/2000/svg" -> Namespace::Exact { space: |tree|::Space::Svg },
-        uri == "http://www.w3.org/1998/Math/MathML" -> Namespace::Exact { space: |tree|::Space::Math },
-        _ -> Namespace::None
+    let filter: Filter = match {
+        uri == "*" -> Filter::Any,
+        uri == "http://www.w3.org/1999/xhtml" -> Filter::Exact { space: |tree|::Space::Html },
+        uri == "http://www.w3.org/2000/svg" -> Filter::Exact { space: |tree|::Space::Svg },
+        uri == "http://www.w3.org/1998/Math/MathML" -> Filter::Exact { space: |tree|::Space::Math },
+        _ -> Filter::None
     };
+    collect(store, filter, local, hits)
+}
+
+// https://dom.spec.whatwg.org/#concept-getelementsbytagname
+// The HTML parser creates unprefixed elements. Their stored names are
+// already qualified, with ASCII uppercase folded on HTML elements only.
+public machine by_tag(
+    store: @|tree|::Store,
+    name: @[u8],
+    hits: @mutable [Hit]
+) -> Result
+    reaches none
+{
+    collect(store, Filter::Qualified, name, hits)
+}
+
+machine collect(
+    store: @|tree|::Store,
+    filter: Filter,
+    local: @[u8],
+    hits: @mutable [Hit]
+) -> Result
+    reaches none
+{
     let nodes: @[|tree|::Node] = |tree|::nodes(store);
     let result: Result = match nodes.length == 0 {
         true -> Result::InvalidTree,
-        false -> visit(nodes, |tree|::bytes(store), space, local, hits, |traversal|::document(nodes), nodes.length - 1, 0, 0)
+        false -> visit(nodes, |tree|::bytes(store), filter, local, hits, |traversal|::document(nodes), nodes.length - 1, 0, 0)
     };
     result
 }
 
 machine accepts(
-    filter: Namespace,
+    filter: Filter,
     actual: |tree|::Space
 ) -> bool8
     reaches none
 {
     let result: bool8 = match filter {
-        Namespace::Any -> true,
-        Namespace::None -> false,
-        Namespace::Exact { space } -> space == actual
+        Filter::Qualified -> true,
+        Filter::Any -> true,
+        Filter::None -> false,
+        Filter::Exact { space } -> space == actual
     };
     result
 }
@@ -69,7 +96,7 @@ machine accepts(
 machine compare(
     node: |tree|::Node,
     bytes: @[u8],
-    space: Namespace,
+    filter: Filter,
     local: @[u8]
 ) -> Match
     reaches none
@@ -77,8 +104,14 @@ machine compare(
     let result: Match = match {
         node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length -> Match::Invalid,
         bytes[node.name_end] != 0 -> Match::Invalid,
-        !accepts(space, node.space) -> Match::Miss,
-        local == "*" || @bytes[node.start..node.name_end] == local -> Match::Hit,
+        !accepts(filter, node.space) -> Match::Miss,
+        local == "*" -> Match::Hit,
+        (filter in Filter::Qualified) && (node.space in |tree|::Space::Html) ->
+            match |ascii|::matches_lower(local, @bytes[node.start..node.name_end], 0) {
+                true -> Match::Hit,
+                false -> Match::Miss
+            },
+        @bytes[node.start..node.name_end] == local -> Match::Hit,
         _ -> Match::Miss
     };
     result
@@ -89,7 +122,7 @@ machine compare(
 machine visit(
     nodes: @[|tree|::Node],
     bytes: @[u8],
-    space: Namespace,
+    filter: Filter,
     local: @[u8],
     hits: @mutable [Hit],
     position: |traversal|::Position,
@@ -109,17 +142,17 @@ machine visit(
             let node: |tree|::Node = nodes[id];
             let next: |traversal|::Position = |traversal|::next(nodes, position, 0);
             match {
-                !(node.kind in |tree|::Kind::Element) -> visit(nodes, bytes, space, local, hits, next, remaining - 1, ordinal, count),
+                !(node.kind in |tree|::Kind::Element) -> visit(nodes, bytes, filter, local, hits, next, remaining - 1, ordinal, count),
                 _ ->
-                    match compare(node, bytes, space, local) {
+                    match compare(node, bytes, filter, local) {
                         Match::Invalid -> Result::InvalidTree,
-                        Match::Miss -> visit(nodes, bytes, space, local, hits, next, remaining - 1, ordinal + 1, count),
+                        Match::Miss -> visit(nodes, bytes, filter, local, hits, next, remaining - 1, ordinal + 1, count),
                         Match::Hit ->
                             match count >= hits.length {
                                 true -> Result::Limit,
                                 false -> {
                                     hits[count] = Hit { id: id, ordinal: ordinal };
-                                    visit(nodes, bytes, space, local, hits, next, remaining - 1, ordinal + 1, count + 1)
+                                    visit(nodes, bytes, filter, local, hits, next, remaining - 1, ordinal + 1, count + 1)
                                 }
                             }
                     }

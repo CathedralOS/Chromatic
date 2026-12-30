@@ -73,6 +73,18 @@ class SessionTests(unittest.TestCase):
             result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))
 
+    def test_elements_by_tag(self):
+        def tags(name):
+            return b'W' + opening(name)
+        source = opening(b'<svg><path/></svg><path></path>')
+        commands = tags(b'PATH') + tags(b'\xff') + tags(b'') + tags(b'path') + b'Q'
+        result = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + b'\0' + opening(pack('>II', 6, 5))
+                         + UNSUPPORTED + READY + b'\0' + opening(pack('>IIII', 5, 4, 6, 5)))
+        for invalid in (tags(b'path')[:-1], b'W' + pack('>I', 1025)):
+            result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_elements_by_namespace(self):
         def find(uri, local):
             return b'U' + opening(uri) + opening(local)

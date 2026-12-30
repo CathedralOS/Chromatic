@@ -68,6 +68,12 @@ const entry = await page.getElementById('price: tea & coffee');
 if (entry) console.log(await page.textContent(entry.handle));
 ```
 
+Use `page.getElementsByTagName(name)` for a literal qualified name.
+In HTML documents, `'A'` finds HTML anchors and `'a'` also finds SVG
+anchors. The lookup folds ASCII case for HTML elements only. Spell SVG
+names like `linearGradient` exactly. The wildcard `*` selects all attached
+elements. The same snapshot limits apply to both tag lookups.
+
 Use `page.getElementsByTagNameNS(namespace, local)` to inspect a mixed
 HTML, SVG and MathML document. The result is a snapshot with the same
 scope, ordinals and handles as `queryAll`. Both names are literal and
@@ -431,7 +437,9 @@ from the repository root. All multi-byte integers use big-endian byte order.
     find elements by namespace and local name. The response uses the
     `F` format. Invalid UTF-8 or more than 256 matches gives status 65.
     Truncation or an oversized field ends the session.
-17. Send ASCII `Q` or close stdin to release the document. No response follows.
+17. Send ASCII `W` with one length-prefixed qualified name to find
+    elements by tag. Field, response and error rules follow `U`.
+18. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

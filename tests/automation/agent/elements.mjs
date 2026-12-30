@@ -229,3 +229,40 @@ test('namespace collections share handles across HTML, SVG and MathML', async ()
     });
   }
 });
+
+test('qualified tag snapshots fold ASCII only for HTML elements', async () => {
+  const source = '<!doctype html><A id=outside></A><svg><a id=inside></a>' +
+    '<lineargradient/><foreignObject><A></A></foreignObject></svg>' +
+    '<math><mi>x</mi></math><template><a>hidden</a></template>' +
+    '<form name=getElementsByTagName><input name=querySelectorAll></form>' +
+    '<x-É></x-É><x:a></x:a>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(source);
+      const tags = page.getElementsByTagName;
+      const anchors = await tags('a');
+      assert.deepEqual(anchors, await page.getElementsByTagNameNS('*', 'a'));
+      assert.deepEqual(anchors.nodes.map(node => node.ordinal), [3, 5, 8]);
+      assert.deepEqual((await tags('A')).nodes, [anchors.nodes[0], anchors.nodes[2]]);
+      assert.deepEqual(await page.getElementById('inside'), anchors.nodes[1]);
+      assert.deepEqual(await tags('*'), await page.getElementsByTagNameNS('*', '*'));
+      for (const name of ['linearGradient', 'foreignObject', 'mi', 'X-É', 'X:A', 'HtML']) {
+        assert.equal((await tags(name)).nodes.length, 1, name);
+      }
+      for (const name of ['lineargradient', 'foreignobject', 'MI', 'SVG', '', 'x-é',
+        'a, input', '*|a', 'a\u0000', 'é'.repeat(512)]) {
+        assert.deepEqual((await tags(name)).nodes, [], name);
+      }
+      for (const invalid of [null, 4, {}, '\ud800', undefined]) {
+        await assert.rejects(tags(invalid), TypeError);
+      }
+      await assert.rejects(tags('é'.repeat(513)), RangeError);
+      await page.replaceContent('<table><div></div></table>' + '<br>'.repeat(256));
+      await assert.rejects(page.textContent(anchors.nodes[0].handle), /stale/);
+      await assert.rejects(tags('*'), /256/);
+      assert.deepEqual(await tags('BR'), await page.queryAll('br'));
+      assert.equal((await tags('Div')).nodes[0].ordinal, 3);
+      await page.close();
+    });
+  }
+});

@@ -68,6 +68,7 @@ export async function openPage(create, assertActive, html, loader, navigation = 
         return doc.setFragment(text);
       }),
     }),
+    getElementsByTagName: name => enqueue(doc => doc.getElementsByTagName(name)),
     getElementsByTagNameNS: (namespace, local) => enqueue(doc => doc.getElementsByTagNameNS(namespace, local)),
     getElementById: key => enqueue(doc => {
       if (typeof key !== 'string' || !key.isWellFormed()) throw new TypeError('Expected a well-formed ID');
