@@ -1,53 +1,9 @@
-// Only the worker can extend a connection. A zero count releases it.
-// A marker after each group tells the client whether it can continue.
 use worker.omg;
-use {chromatic_engine}/application/trace.omg;
+use {chromatic_navigation}/pool.omg as pages;
 use {chromatic_navigation}/exchange.omg;
-use {chromatic_navigation}/batch.omg as frames;
 use {network_navigation}/browser.omg;
 use {network_navigation}/session.omg as nav;
 use {network_hosted_http}/pinning.omg;
-use {network_hosted_http}/rounds.omg;
-
-data State {
-    origin: [u8; 268];
-    length: u64;
-    pending: u64;
-    charged: u64;
-    failed: bool8;
-}
-
-machine refill(
-    state: @mutable State,
-    slots: @mutable [|nav|::Resource],
-    completed: u64,
-    remaining: u64
-) -> |rounds|::Decision
-    blocks?
-    terminates?
-{
-    let length: u64 = state.length;
-    let more: [u8; 1] = [1];
-    state.pending = 0;
-    let sent: bool8 = length < 268 && |frames|::send_slots(slots, @state.origin[..length], completed, |nav|::OK, false) == 0 && |trace|::write(@more[..]) == 0;
-    let count: u64 = match sent {
-        true -> blocks? |frames|::word(),
-        false -> 9
-    };
-    let decision: |rounds|::Decision = match {
-        count == 0 -> |rounds|::Decision::Finish,
-        count <= 8 && count <= remaining && blocks? |frames|::targets(slots, count, 0) -> {
-            state.pending = count;
-            state.charged = state.charged +| count;
-            |rounds|::Decision::Submit { count: count }
-        },
-        _ -> {
-            state.failed = true;
-            |rounds|::Decision::Cancel
-        }
-    };
-    decision
-}
 
 machine run(
     app: @mutable |browser|::Browser,
@@ -60,26 +16,19 @@ machine run(
     blocks?
     terminates?
 {
-    let length: u64 = grant.origin_length;
-    let ca_size: u64 = grant.ca_length;
-    mutable state: State;
-    state.origin = grant.origin;
-    state.length = length;
-    state.pending = count;
-    state.charged = count;
-    state.failed = false;
-    let status: u8 = match length < 268 && ca_size < 4096 {
-        true -> blocks? |browser|::serve::<State,
-        refill>(app, grant.credentials, destination, 1, @grant.origin[..length], @grant.ca[..ca_size], 30000, maximum, @mutable state, @mutable request.batch.jobs[..], count), false ->
+    let origin_length: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+    mutable state: |pages|::State = |pages|::State {
+        origin: grant.origin,
+        origin_length: origin_length,
+        pending: count,
+        charged: count,
+        ..
+    };
+    let status: u8 = match origin_length < 268 && ca_length < 4096 {
+        true -> blocks? |browser|::serve::<|pages|::State,
+        |pages|::refill>(app, grant.credentials, destination, 1, @grant.origin[..origin_length], @grant.ca[..ca_length], 30000, maximum, @mutable state, @mutable request.batch.jobs[..], count), false ->
             |nav|::REFUSED
     };
-    request.pool_charge = state.charged;
-    let terminal: [u8; 1] = [0];
-    let code: u8 = match {
-        state.failed || length >= 268 -> 74,
-        state.pending > 0 && |frames|::send(request, @grant.origin[..length], state.pending, status, false) != 0 -> 74,
-        |trace|::write(@terminal[..]) != 0 -> 74,
-        _ -> 0
-    };
-    code
+    |pages|::finish(@state, request, status, false)
 }

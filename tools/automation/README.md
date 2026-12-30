@@ -552,7 +552,9 @@ show mixed results and queue ordering.
 Use a direct numeric HTTPS profile for [response-driven navigation](../../docs/origin.md#keep-a-connection-while-choosing-the-next-url).
 The caller keeps the same private transport pool while inspecting the
 first result. Submit one group at a time and await it before the callback
-returns. A server may close the connection between groups.
+returns. Add an explicit `http3Source` address for HTTP/3. Each approved
+group continues on the same QUIC connection. A server may close the
+connection between groups. A GOAWAY ends reuse and no request is replayed.
 
 ```js
 await withOrigin({backend: 'native', origin, peer, caFile}, async browser => {

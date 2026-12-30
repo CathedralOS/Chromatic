@@ -119,7 +119,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/c89d9e70c02ce0d2f538c111a9bbeb0a373183df/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/080e1938fb5bbcb386a6e982462d03dc5dedc4af/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. Only a secure answer containing the original granted peer
@@ -246,7 +246,7 @@ request was never sent.
 
 ## Keep a connection while choosing the next URL
 
-With direct numeric HTTPS, use [withPagePool](../tools/automation/README.md#choose-the-next-batch-from-a-response)
+With direct numeric HTTPS or HTTP/3, use [withPagePool](../tools/automation/README.md#choose-the-next-batch-from-a-response)
 when a document determines which pages come next. The callback has
 exclusive use of the profile. Await each submission, inspect the results
 and close each rendered page when finished. Ordinary profile commands
@@ -254,17 +254,21 @@ become available again when the callback returns successfully. A saved
 pool cannot submit later. An uncaught callback error, an outstanding
 submission at return or an aborted worker ends the origin session.
 
-The [worker](../targets/origin/pool.omg) keeps one private HTTP/1.1 or
-HTTP/2 pool. The same ordered-page limits and grant checks apply to
-each group. A refused or interrupted group ends reuse. A successful
+The [TCP worker](../targets/origin/pool.omg) keeps a private HTTP/1.1 or
+HTTP/2 pool. With an explicit `http3Source`, the
+[QUIC worker](../targets/origin_quic/batch.omg) keeps one authenticated
+HTTP/3 connection. Stream numbers continue across submissions. A GOAWAY
+preserves completed pages and skips any outstanding tail. Each call
+uses the same credential and HSTS profile, with no new origin grants.
+The same ordered-page limits and grant checks apply to each group. A refused or interrupted group ends reuse. A successful
 group can include a page unsuitable for rendering. The host has a
 35-second watchdog over the callback. The worker checks a shared
 30-second deadline starting at the first group and including time
 spent waiting for the next one. Each URL consumes profile budget.
 This method is unavailable with linked styles, a transfer or CORS grant,
-a shared socket, CONNECT, DNSSEC or QUIC.
+a shared socket, CONNECT or DNSSEC.
 
-The first command uses word 65531 followed by the batch count and
+The [shared channel](../targets/navigation/pool.omg) uses word 65531 followed by the batch count and
 ordinary URL frames. After each group of response frames, byte 1
 accepts another count and byte 0 ends the pool. Send count zero for
 normal release and wait for byte 0 before resuming ordinary commands.
@@ -400,7 +404,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/c89d9e70c02ce0d2f538c111a9bbeb0a373183df/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/080e1938fb5bbcb386a6e982462d03dc5dedc4af/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
