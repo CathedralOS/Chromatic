@@ -10,6 +10,8 @@ assert.ok(peer === '::1' || peer === '127.0.0.1');
 if (transport === 'quic') grant.http3Source = peer;
 
 if (mode === 'invalid') {
+  await assert.rejects(withOrigin({...grant, transfer: {url: origin + '/data', method: 'GET'}}, assert.fail),
+    /Incompatible transfer grant/);
   for (const invalid of [null, undefined, {}, {...dnssec, extra: true}, {...dnssec, peer: 'localhost'},
     {...dnssec, peer: 'fe80::1%2'}, {...dnssec, port: 65536}, {...dnssec, port: 0}, {...dnssec, port: '853'},
     {...dnssec, identity: 'resolver:853'}, {...dnssec, identity: '127.0.0.1'}, {...dnssec, identity: 'Resolver.test'},

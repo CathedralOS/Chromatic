@@ -63,6 +63,12 @@ class Peer(BaseHTTPRequestHandler):
 
 
 class Transfer(unittest.TestCase):
+    executable = ORIGIN
+    source = ()
+
+    def worker(self):
+        return [self.executable, self.origin, "127.0.0.1", self.ca, "omit", *self.source, "transfer"]
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -88,7 +94,7 @@ class Transfer(unittest.TestCase):
     def check(self, mode, method="GET", *, cookie=None):
         self.server.requests.clear()
         self.server.uploads.clear()
-        command = ["node", "tests/origin_transfer.mjs", self.origin, self.ca, method, mode]
+        command = ["node", "tests/origin_transfer.mjs", self.origin, self.ca, method, mode, *self.source]
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT) as child:
             try:
                 first = None
@@ -108,23 +114,23 @@ class Transfer(unittest.TestCase):
         if mode in ("bad-source", "overflow"):
             self.assertLessEqual(len(requests), 2)
             return
-        self.assertEqual(len(requests), 3 if cookie else 2)
+        self.assertEqual(len(requests), 3 if cookie is not None else 2)
         self.assertEqual(requests[1][:2], (method, "/" + mode + "?exact"))
-        self.assertEqual(requests[1][2]["Cookie"], "id=source")
+        self.assertEqual(requests[1][2]["Cookie"], None if mode == "omit" else "id=source")
         if method != "GET":
             self.assertEqual(requests[1][2]["Origin"], self.origin)
             self.assertEqual(requests[1][2]["Content-Type"], "application/octet-stream")
             self.assertEqual(self.server.uploads, [PAYLOAD])
-        if cookie:
+        if cookie is not None:
             self.assertEqual(requests[-1][:2], ("GET", "/check"))
-            self.assertEqual(requests[-1][2]["Cookie"], "id=" + cookie)
+            self.assertEqual(requests[-1][2]["Cookie"], "id=" + cookie if cookie else None)
 
     def test_native_grant(self):
         def setup(address, method, length):
             url = address.encode()
             return len(url).to_bytes(4) + url + bytes([method]) + length.to_bytes(4)
         target = self.origin + "/resource"
-        direct = [ORIGIN, self.origin, "127.0.0.1", self.ca, "omit", "transfer"]
+        direct = self.worker()
         for data in [setup(target, 0, 0), setup(target, 1, 5), setup(target, 2, 0), setup(target, 3, 16777217),
                      setup(target + "#frag", 1, 0), setup(target + "/../other", 2, 3),
                      setup("https://other.test/resource", 1, 0), setup(target, 2, 4)[:-1]]:
@@ -141,7 +147,7 @@ class Transfer(unittest.TestCase):
             address = (self.origin + path).encode()
             return len(address).to_bytes(4) + address
         transfer = (65532).to_bytes(4)
-        command = [ORIGIN, self.origin, "127.0.0.1", self.ca, "omit", "transfer"]
+        command = self.worker()
         for acknowledgment, status in [(0, 64), (2, 74)]:
             launcher, worker = socket.socketpair()
             with launcher, worker:
@@ -178,6 +184,7 @@ class Transfer(unittest.TestCase):
     def test_upload(self):
         self.check("roundtrip", "POST", cookie="updated")
         self.check("roundtrip", "PUT", cookie="updated")
+        self.check("omit", "POST", cookie="")
 
     def test_callback_lifetime(self):
         for mode in ("head", "cancel"):

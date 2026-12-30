@@ -1,3 +1,5 @@
+use {chromatic_navigation}/transfer.omg as binary;
+use transfer.omg;
 use batch.omg;
 // Both QUIC workers consume the same independent numeric grant and the
 // same framed requests. Only the validating entry may contact a resolver.
@@ -24,6 +26,8 @@ data Grant {
     ca_length: u64;
     credentials: u8;
     styles: bool8;
+    transfer: bool8;
+    permission: |binary|::Permission;
     peer: |race|::Candidate;
     source: [u8; 16];
     width: u64;
@@ -43,8 +47,10 @@ machine main()
     mutable grant: Grant;
     mutable worker: Worker;
     let status: i32 = authorize(@mutable grant, 5);
+    let origin_length: u64 = grant.origin_length;
     let result: i32 = match {
         status != 0 -> status,
+        origin_length >= 268 || (grant.transfer && !(blocks? |binary|::authorize(@mutable grant.permission, @grant.origin[..origin_length]))) -> 64,
         !start(@mutable worker, grant.styles) -> 74,
         _ -> blocks? run(@mutable worker, @grant, 0)
     };
@@ -77,7 +83,12 @@ machine authorize(
         |args|::ArgumentRead::Ok { length } -> length == 6 && @sheets[..6] == "styles",
         _ -> false
     };
-    let complete: bool8 = match grant.styles {
+    // Only the direct numeric worker may spend one binary grant.
+    grant.transfer = match option {
+        |args|::ArgumentRead::Ok { length } -> source_index == 5 && length == 8 && @sheets[..8] == "transfer",
+        _ -> false
+    };
+    let complete: bool8 = match grant.styles || grant.transfer {
         true -> |args|::ProcessArgumentReader::read_argument(source_index +| 2, @mutable sheets[..]) in |args|::ArgumentRead::End,
         false -> option in |args|::ArgumentRead::End
     };
@@ -155,9 +166,10 @@ machine run(
     let origin_length: u64 = grant.origin_length;
     let ca_length: u64 = grant.ca_length;
     let width: u64 = grant.width;
-    let batch_status: i32 = match step == |exchange|::BATCH {
-        true -> blocks? |batch|::run(worker, grant),
-        false -> 0
+    let command: i32 = match {
+        step == |exchange|::BATCH && !grant.transfer -> blocks? |batch|::run(worker, grant),
+        step == |exchange|::TRANSFER && grant.transfer && worker.request.loaded && !worker.request.transferred -> blocks? |transfer|::run(worker, grant),
+        _ -> 64
     };
     let outcome: u8 = match {
         origin_length >= 268 || ca_length >= 4096 || width > 16 -> 64,
@@ -198,8 +210,8 @@ machine run(
     transition {
         step >= 0 -> step,
         origin_length >= 268 || ca_length >= 4096 || width > 16 -> 64,
-        step == |exchange|::BATCH && batch_status != 0 -> batch_status,
-        step == |exchange|::BATCH -> blocks? run(worker, grant, 0),
+        (step == |exchange|::TRANSFER || step == |exchange|::BATCH) && command != 0 -> command,
+        step == |exchange|::TRANSFER || step == |exchange|::BATCH -> blocks? run(worker, grant, 0),
         step == |exchange|::FETCH -> blocks? run(worker, grant, outcome),
         _ -> 74
     }

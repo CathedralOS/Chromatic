@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {withOrigin} from '../tools/automation/origin.mjs';
 
-const [origin, caFile, method, mode] = process.argv.slice(2);
+const [origin, caFile, method, mode, http3Source] = process.argv.slice(2);
 const controller = new AbortController();
 const url = origin + '/' + mode + '?exact';
 const transfer = {url, method};
@@ -18,14 +18,14 @@ if (method !== 'GET') {
     return Uint8Array.from({length: size}, (_, position) => (offset + position) % 251);
   };
 }
-const options = {backend: 'native', credentials: 'same-origin', origin, peer: '127.0.0.1',
-  caFile, transfer, signal: controller.signal};
+const options = {backend: 'native', credentials: mode === 'omit' ? 'omit' : 'same-origin', origin, peer: '127.0.0.1',
+  caFile, http3Source, transfer, signal: controller.signal};
 if (mode === 'live') {
   for (const change of [{url: url + '#frag'}, {method: 'DELETE'}, {length: 1}, {url: 'https://other.test/'},
     {method: 'PUT', provide: null, length: 1}, {method: 'POST', length: 16777217, provide() {}}]) {
     await assert.rejects(withOrigin({...options, transfer: {...transfer, ...change}}, assert.fail), /grant|source/);
   }
-  for (const change of [{stylesheets: true}, {http3Source: '127.0.0.1'}, {serverEvents: true}, {webSockets: true},
+  for (const change of [{stylesheets: true}, {http3Source: '::1'}, {serverEvents: true}, {webSockets: true},
     {cors: {url: 'https://other.test/', peer: '127.0.0.1', allowOptions: false}}]) {
     await assert.rejects(withOrigin({...options, ...change}, assert.fail), /grant/);
   }
@@ -34,6 +34,7 @@ if (mode === 'live') {
 const session = withOrigin(options, async browser => {
   assert.equal(browser.navigatePages, undefined);
   assert.equal(browser.fetchCors, undefined);
+  assert.equal(browser.withPagePool, undefined);
   await assert.rejects(browser.withTransfer(url, assert.fail), /Visit a page/);
   const page = await browser.openURL(origin + '/seed');
   await assert.rejects(browser.withTransfer(url + '&wrong', assert.fail), /Invalid transfer/);
@@ -66,7 +67,7 @@ const session = withOrigin(options, async browser => {
     }
     return 'finished';
   });
-  if (['live', 'compressed', 'roundtrip', 'cancel', 'head'].includes(mode)) {
+  if (['live', 'roundtrip', 'omit', 'cancel', 'head'].includes(mode) || (!http3Source && mode === 'compressed')) {
     assert.equal(await request, 'finished');
     assert.equal(provided, method === 'GET' ? 0 : 131091);
     if (mode === 'cancel') assert.ok(received > 0 && received <= 2048);
