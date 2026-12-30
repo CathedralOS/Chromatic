@@ -129,7 +129,7 @@ class Transfer(unittest.TestCase):
         self.assertEqual(requests[1][:2], (method, "/" + mode + "?exact"))
         self.assertEqual(requests[1][2]["Cookie"], None if mode == "omit" else "id=source")
         if self.source:
-            coding = "gzip, deflate, br" if mode.startswith("decode-") else "identity"
+            coding = "gzip, deflate, br, zstd" if mode.startswith("decode-") else "identity"
             self.assertEqual(requests[1][2].get_all("Accept-Encoding"), [coding])
         if method != "GET":
             self.assertEqual(requests[1][2]["Origin"], self.origin)
