@@ -239,3 +239,22 @@ test('native editing is bounded and rejected operations leave snapshots unchange
     assert.deepEqual(await other.snapshot(), initial);
   });
 });
+
+test('native replacement retires its process and leaves no state on the next document', async t => {
+  const children = [];
+  const record = message => children.push(message.process);
+  subscribe('child_process', record);
+  t.after(() => unsubscribe('child_process', record));
+  await withBrowser({backend}, async ({open}) => {
+    const page = await open(fixture('navy'));
+    await assert.rejects(page.replaceContent('x'.repeat(1024 * 1024 + 1)), /exceeds/);
+    assert.equal(firstPixel(await page.screenshot()), '000080');
+    assert.equal(children.length, 1);
+    await page.replaceContent(fixture('red'));
+    assert.equal(firstPixel(await page.screenshot()), 'ff0000');
+    assert.equal(children.length, 2);
+    assert.equal(children[0].exitCode, 0);
+    assert.equal(children[1].exitCode, null);
+  });
+  assert.ok(children[1].signalCode || children[1].exitCode === 0);
+});

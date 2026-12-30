@@ -1,5 +1,6 @@
 // Bounded automation of trusted, offline fixtures. The callback never gets
 // a debugger connection or an interface for executing page-provided code.
+import {openPage} from './page.mjs';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {withNative} from './native.mjs';
@@ -13,14 +14,14 @@ export async function withBrowser({backend}, run) {
     const assertActive = () => {
       if (!active) throw new Error('Browser session ended');
     };
+    async function create(html) {
+      assertActive();
+      if (typeof html !== 'string') throw new TypeError('Expected a static HTML string');
+      return documentSession(await createPage(html));
+    }
     try {
       return await run({
-        backend, version, revision,
-        async open(html) {
-          assertActive();
-          if (typeof html !== 'string') throw new TypeError('Expected a static HTML string');
-          return documentSession(await createPage(html), assertActive);
-        },
+        backend, version, revision, open: html => openPage(create, assertActive, html),
       });
     } finally {
       active = false;
@@ -43,21 +44,10 @@ async function pressKey(page, code) {
   await page('Input.dispatchKeyEvent', {...event, type: 'keyUp'});
 }
 
-function documentSession({page, close}, assertActive) {
+function documentSession({page, close}) {
   const scope = randomUUID();
-  let closed = false;
   let previous;
   let live = new Map();
-  let queue = Promise.resolve();
-  const enqueue = task => {
-    const result = queue.then(async () => {
-      assertActive();
-      if (closed) throw new Error('Closed document');
-      return task();
-    });
-    queue = result.catch(() => {});
-    return result;
-  };
 
   async function snapshot() {
     if (!previous) await page('Accessibility.enable');
@@ -120,26 +110,25 @@ function documentSession({page, close}, assertActive) {
   }
 
   return {
-    snapshot: () => enqueue(snapshot),
-    click: handle => enqueue(() => act(handle, 'click')),
-    press: (handle, code) => enqueue(() => {
+    snapshot,
+    click: handle => act(handle, 'click'),
+    press(handle, code) {
       if (!keys.has(code)) throw new TypeError('Unsupported key');
       return act(handle, 'press', code);
-    }),
-    insertText: (handle, text) => enqueue(() => {
+    },
+    insertText(handle, text) {
       if (typeof text !== 'string') throw new TypeError('Expected text');
       return act(handle, 'insertText', text);
-    }),
-    screenshot: () => enqueue(async () => {
+    },
+    async screenshot() {
       const {data} = await page('Page.captureScreenshot', {format: 'png'});
       return Buffer.from(data, 'base64');
-    }),
-    close: () => enqueue(async () => {
-      closed = true;
+    },
+    async close() {
       live.clear();
       previous = undefined;
       await close();
-    }),
+    },
   };
 }
 

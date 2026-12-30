@@ -4,6 +4,18 @@ Choose `native` or `chromium` explicitly with Node 24 on Linux. Both support
 `open`, `screenshot` and `close` on trusted static fixtures. A backend error
 propagates to the caller. No operation retries with the other backend.
 
+## Replace a static document
+
+Both backends support `await page.replaceContent(html)`. Commands run
+in call order. Each successful replacement creates a fresh isolated
+document even when the HTML is identical. Take a new snapshot for new
+handles. Old handles fail, and `delta` rejects snapshots across the change.
+If the new fixture cannot open, the old page remains usable. A failure
+while closing the old document invalidates the page.
+
+This operation takes HTML directly. It does not fetch a URL, preserve
+storage or create a navigation history entry.
+
 ## Native screenshots
 
 Build [Chromatic](../../README.md) first. Run from the repository root.

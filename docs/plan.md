@@ -153,7 +153,12 @@ retains its own value and byte caret. A prefilled input starts at offset
 zero and restores the last caret when focus returns. A 17-action replay
 matches Chromium's textbox and checkbox states and deltas after each
 step. Native editing still lacks selection, grapheme navigation, IME and
-event listeners. Next, exercise handle revocation across document changes.
+event listeners.
+
+The [shared page queue](../tools/automation/page.mjs) replaces a static
+fixture with a fresh isolated context. Both backends revoke prior handles
+and reject cross-document deltas, including when reloading identical
+HTML. URL navigation, history and origin-scoped persistence remain open.
 Grow the rendering
 suite with stylesheet cascade, more box types, shaped text and WPT
 reference pairs. Measure stage time and peak storage independently.
@@ -172,7 +177,10 @@ and merged as `36b25accec7a`. Validation used the reviewed head
 tests passed. At Chromatic `205f521` the compiler passed 346 tree cases,
 six native paint tests, eight protocol tests and nine native driver tests.
 The [projected field loan](https://github.com/CathedralOS/Omega/issues/30235)
-is tracked separately.
+is tracked separately. [Omega #30249](https://github.com/CathedralOS/Omega/issues/30249)
+tracks a call using a slice selected from a literal, a field and a
+parameter. The control serializer currently passes the selected slice
+to a helper directly in each match arm.
 
 ## Integration
 
