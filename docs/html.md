@@ -27,7 +27,7 @@ Use `tokens rcdata textarea`, `tokens rawtext style` or `tokens script script` t
 
 The default `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](../tests/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
 
-The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The system page allocator grows the name buffer on demand. Its capacity is reused across tags and released when the stream ends. Exit 71 indicates a name storage failure. The exact duplicate check scans previous names and may take quadratic time on tags with many distinct names. Address this before accepting untrusted input. Discard the entire trace on any nonzero exit. Use the separate `tree` command for automatic text state changes.
+The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The [name set](../source/subsystems/html/tokenizer/names.omg) reuses its buffers across tags and releases them when the stream ends. Exit 71 indicates a name storage failure. Discard the entire trace on any nonzero exit. Use the separate `tree` command for automatic text state changes.
 
 The html5lib runner verifies the SHA-256 digest of each of the 13 HTML tokenizer suites in the [inventory](inventory.json) and caches them under `build/`. Each fixture runs once per initial state. The runner compares tokens and ordered parse error codes, excluding source locations, and checks the fixture, initial-state and unsupported counts per suite.
 
@@ -48,6 +48,42 @@ The `tags` command feeds tokenizer events to an Omega tag assembler. It starts i
 One reusable buffer holds the current tag, including attribute values. Storage grows with the largest tag seen. Exit 71 reports an allocation failure. As with `tokens`, discard the diagnostic stream on any nonzero exit.
 
 The corpus check compares tag records against all 6,700 representable Data-state cases. Of these, 447 cases expect 453 tags in total. The rest must emit no records. The four unpaired-surrogate cases remain unsupported.
+
+### Duplicate attribute cost
+
+A [compressed trie](../source/subsystems/html/tokenizer/radix.omg) indexes
+terminated, folded names starting at the second attribute. An edge labels
+a range of stored bytes. Each sibling starts with a distinct byte, so at
+most 256 edge visits precede each advance. Including the terminator keeps
+proper prefixes distinct. Lookup work scales with the bytes in the candidate.
+A tag with N distinct names (N ≥ 1) needs at most 2N − 1 four-word edges.
+Rejected keys release their byte range for reuse. Their values still
+produce parse errors.
+
+To compare two Linux x86-64 builds, build revision `5469817` in a separate
+worktree, then pass its binary and the new binary to the [benchmark](../tests/benchmarks/attributes.py).
+Omit `--mappings` to run without strace.
+
+```sh
+python3 tests/benchmarks/attributes.py --mappings build/before/build/chromatic build/chromatic
+```
+
+These local medians cover three new `tags` processes per input on a single
+Xeon Platinum 8573C logical CPU with the pinned Omega compiler. Each run
+checks every output byte. Separate traces count concurrent mapped bytes,
+including overlapping buffers during growth. This excludes the initial
+process image and stack and does not measure resident memory.
+
+| Names | Previous ms | Indexed ms | Previous peak KiB | Indexed peak KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 8,192 distinct short | 522.85 | 10.82 | 320 | 1,024 |
+| 4,096 sharing 32 bytes | 463.74 | 12.38 | 640 | 896 |
+| 8,192 sharing 32 bytes | 1,903.07 | 31.58 | 1,280 | 1,792 |
+| 8,192 cycling through 20 | 5.46 | 8.95 | 8 | 12 |
+
+The additional index costs memory and can slow duplicate-heavy inputs.
+These observations cover synthetic tags only. The separate tree dump
+sort and document resource limits still need work.
 
 ## Native document trees
 

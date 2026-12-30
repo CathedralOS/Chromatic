@@ -1,0 +1,118 @@
+// Compressed trie over terminated keys. Each edge labels a nonempty
+// range in the committed bytes. Siblings have distinct first bytes,
+// so advancing one byte requires at most 256 edge visits.
+public data Edge [copy] {
+    start: u64;
+    stop: u64;
+    child: u64;
+    sibling: u64;
+}
+
+// IDs start at one, zero denotes an absent link. A split leaves the
+// prefix in place and makes the old and new suffixes its children.
+public data Decision [copy] {
+    case Duplicate;
+    case Append(after: u64, start: u64);
+    case Split(id: u64, cut: u64, start: u64);
+    case Invalid;
+}
+
+machine common(
+    label: @[u8],
+    key: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= label.length, cursor <= key.length
+    ensures result <= label.length, result <= key.length
+    terminates by label.length - cursor
+    reaches none
+{
+    transition {
+        cursor == label.length || cursor == key.length -> cursor,
+        label[cursor] != key[cursor] -> cursor,
+        _ -> common(label, key, cursor + 1)
+    }
+}
+
+data Step [copy] {
+    target: u64;
+    cursor: u64;
+    decision: Decision;
+}
+
+machine done(
+    decision: Decision
+) -> Step
+    reaches none
+{
+    Step { target: 0, cursor: 0, decision: decision }
+}
+
+machine visit(
+    id: u64,
+    cursor: u64
+) -> Step
+    reaches none
+{
+    Step { target: id, cursor: cursor, decision: Decision::Invalid }
+}
+
+machine probe(
+    edge: Edge,
+    bytes: @[u8],
+    boundary: u64,
+    cursor: u64,
+    id: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match {
+        cursor >= bytes.length || edge.start >= edge.stop || edge.stop > boundary || boundary > cursor -> done(Decision::Invalid),
+        bytes[edge.start] != bytes[cursor] && edge.sibling == 0 -> done(Decision::Append { after: id, start: cursor }),
+        bytes[edge.start] != bytes[cursor] -> visit(edge.sibling, cursor),
+        _ -> {
+            let length: u64 = common(@bytes[edge.start..edge.stop], @bytes[cursor..], 1);
+            let cut: u64 = edge.start + length;
+            let next: u64 = cursor + length;
+            match {
+                next == bytes.length && cut == edge.stop -> done(Decision::Duplicate),
+                next == bytes.length -> done(Decision::Invalid),
+                cut < edge.stop -> done(Decision::Split { id: id, cut: cut, start: next }),
+                _ -> visit(edge.child, next)
+            }
+        }
+    };
+    step
+}
+
+machine walk(
+    edges: @[Edge],
+    bytes: @[u8],
+    boundary: u64,
+    cursor: u64,
+    id: u64,
+    remaining: u64
+) -> Decision
+    terminates by remaining
+    reaches none
+{
+    let step: Step = match {
+        id == 0 || id > edges.length -> done(Decision::Invalid),
+        _ -> probe(edges[id - 1], bytes, boundary, cursor, id)
+    };
+    transition {
+        step.target == 0 -> step.decision,
+        remaining == 0 -> Decision::Invalid,
+        _ -> walk(edges, bytes, boundary, step.cursor, step.target, remaining - 1)
+    }
+}
+
+public machine lookup(
+    edges: @[Edge],
+    bytes: @[u8],
+    start: u64
+) -> Decision
+    reaches none
+{
+    walk(edges, bytes, start, start, 1, edges.length)
+}

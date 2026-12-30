@@ -95,8 +95,10 @@ on demand for parsed elements. The next independent steps are
 4. Before exposing DOM node handles, verify that a discarded document's
    handles cannot address a new tree.
 
-Before exposing this path to untrusted pages, bound duplicate attribute lookup
-cost on wide tags and measure allocations on adversarial input sizes.
+The tokenizer now [indexes attribute names](html.md#duplicate-attribute-cost).
+Before exposing this path to untrusted pages, bound document and tag storage,
+measure duplicate-heavy inputs on real pages and replace the diagnostic
+tree dump's quadratic attribute sort.
 
 ## Document encoding
 

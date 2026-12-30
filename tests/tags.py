@@ -77,6 +77,31 @@ class TagTests(unittest.TestCase):
         self.assertEqual(list(records[0][2].items()), [
             ('xlink:href', 'first'), ('xml:lang', 'en'), ('href', 'other')])
 
+    def test_prefixes_splits_and_tag_reset(self):
+        # Split an internal edge that already has a sibling and children.
+        # Include a terminal edge, distinct UTF-8 continuations, and a
+        # replacement character which also arrives as a raw NUL.
+        source = (
+            "<p abcd=1 x=2 abce=3 ab=4 a=5 abc=6 abcde=7 abç=8 abé=9 "
+            "ab�=10 AB\0=lost ABCD=lost X=lost Abc=lost ABCE=lost abcdE=lost "
+            "AB=lost A=lost abç=lost abé=lost><p abcd=next ab=last>"
+        ).encode()
+        expected = ["abcd", "x", "abce", "ab", "a", "abc", "abcde", "abç", "abé", "ab�"]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                first, second = tags(source, psi=psi)
+                self.assertEqual(list(first[2].items()),
+                                 [(key, str(i)) for i, key in enumerate(expected, 1)])
+                self.assertEqual(second, ["StartTag", "p", {"abcd": "next", "ab": "last"}])
+
+    def test_wide_tag(self):
+        keys = ["x" * 32 + f"{i:04x}" for i in range(8192)]
+        fields = [f"{key}={i}" for i, key in enumerate(keys)]
+        fields.extend(f"{key.upper()}=lost" for key in reversed(keys))
+        record, = tags(("<p " + " ".join(fields) + ">").encode())
+        self.assertEqual(list(record[2].items()),
+                         [(key, str(i)) for i, key in enumerate(keys)])
+
     def test_only_committed_tags(self):
         self.assertEqual(tags(b"text<!-- <p> -->&#60;b>"), [])
         for tail in (b"<", b"</", b"</div", b"<a", b"<a x", b"<a x='pending", b"<a x=1 /"):

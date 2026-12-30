@@ -1,62 +1,177 @@
-use {system}/virtual_memory/dynamic_buffer.omg;
+use subsystems/html/tokenizer/radix.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
 use {system}/virtual_memory/virtual_memory.omg;
 
-// One tag owns the buffer. Committed names are NUL-terminated and the
-// in-progress name occupies the remaining suffix. The tokenizer performs
-// ASCII case folding and replaces U+0000 before passing bytes here.
+// One tag at a time. The tokenizer folds ASCII and replaces U+0000
+// before insertion. Include the terminator in comparisons so a name
+// and its proper prefixes always diverge before either key runs out.
+public data Set [linear] {
+    bytes: |buffer|::DynamicBuffer<u8>;
+    edges: |buffer|::DynamicBuffer<|radix|::Edge>;
+}
+
+public data Allocation {
+    case Ready(set: Set);
+    case Failed;
+}
+
 public data Result [copy] {
     case Accepted;
     case Duplicate;
     case Failed;
 }
 
+public machine allocate(
+) -> Allocation
+    reaches |virtual_memory|::OsPageMemory
+{
+    let result: Allocation = match |buffer|::allocate::<u8>(0) {
+        |buffer|::CreateOutcome::Failed -> Allocation::Failed,
+        |buffer|::CreateOutcome::Ok { buffer as bytes } -> {
+            match |buffer|::allocate::<|radix|::Edge>(0) {
+                |buffer|::CreateOutcome::Failed -> {
+                    |buffer|::release::<u8>(move bytes);
+                    Allocation::Failed
+                },
+                |buffer|::CreateOutcome::Ok { buffer as edges } -> Allocation::Ready { set: Set { bytes: move bytes, edges: move edges } }
+            }
+        }
+    };
+    result
+}
+
+public machine release(
+    names: Set
+)
+    reaches |virtual_memory|::OsPageMemory
+{
+    let { bytes, edges } = move names;
+    |buffer|::release::<|radix|::Edge>(move edges);
+    |buffer|::release::<u8>(move bytes);
+}
+
+public machine clear(
+    names: @mutable Set
+)
+    reaches none
+{
+    |buffer|::clear::<u8>(@mutable names.bytes);
+    |buffer|::clear::<|radix|::Edge>(@mutable names.edges);
+}
+
+public machine position(
+    names: @Set
+) -> u64
+    reaches none
+{
+    names.bytes.length
+}
+
 public machine add_byte(
-    names: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
+    names: @mutable Set,
     byte: u8
 ) -> bool8
     reaches |virtual_memory|::OsPageMemory
 {
     transition byte == 0 {
         true -> false,
-        false -> |dynamic_buffer|::push_in_place::<u8>(names, byte)
+        false -> |buffer|::push_in_place::<u8>(@mutable names.bytes, byte)
     }
 }
 
-machine matches_committed(
-    committed: @[u8],
-    candidate: @[u8],
-    begin: u64,
-    cursor: u64
+machine leaf(
+    names: @mutable Set,
+    start: u64,
+    stop: u64
 ) -> bool8
-    requires begin <= cursor, cursor <= committed.length
-    terminates by committed.length - cursor
+    reaches |virtual_memory|::OsPageMemory
+{
+    |buffer|::push_in_place::<|radix|::Edge>(@mutable names.edges, |radix|::Edge { start: start, stop: stop, child: 0, sibling: 0 })
+}
+
+// For a sibling append, cut is zero. A split always keeps at least
+// one byte of the original edge, so its cut is strictly positive.
+machine link(
+    edges: @mutable [|radix|::Edge],
+    id: u64,
+    cut: u64
+) -> Result
     reaches none
 {
-    transition {
-        cursor == committed.length -> false,
-        candidate.length >= committed.length - begin -> false,
-        committed[cursor] != 0 -> matches_committed(committed, candidate, begin, cursor + 1),
-        @committed[begin..cursor] == candidate -> true,
-        _ -> matches_committed(committed, candidate, cursor + 1, cursor + 1)
-    }
+    let result: Result = match {
+        id == 0 || id >= edges.length -> Result::Failed,
+        cut == 0 -> {
+            edges[id - 1].sibling = edges.length;
+            Result::Accepted
+        },
+        _ -> {
+            edges[id - 1].stop = cut;
+            edges[id - 1].child = edges.length;
+            Result::Accepted
+        }
+    };
+    result
 }
 
-public machine finish(
-    names: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
+// Read the old edge by value before growing storage. Publish links
+// only after every allocation succeeds. A failure aborts the stream.
+machine insert(
+    names: @mutable Set,
+    id: u64,
+    cut: u64,
     start: u64
 ) -> Result
     reaches |virtual_memory|::OsPageMemory
 {
-    let bytes: @[u8] = |dynamic_buffer|::as_slice::<u8>(names);
-    let decision: Result = match {
+    let edges: @[|radix|::Edge] = |buffer|::as_slice::<|radix|::Edge>(@names.edges);
+    let stop: u64 = names.bytes.length;
+    let result: Result = match {
+        id == 0 || id > edges.length || start >= stop -> Result::Failed,
+        _ -> {
+            let old: |radix|::Edge = edges[id - 1];
+            let added: bool8 = leaf(names, start, stop);
+            let tail: |radix|::Edge = |radix|::Edge {
+                start: cut,
+                stop: old.stop,
+                child: old.child,
+                sibling: names.edges.length
+            };
+            match {
+                !added -> Result::Failed,
+                cut != 0 && !|buffer|::push_in_place::<|radix|::Edge>(@mutable names.edges, tail) -> Result::Failed,
+                _ -> link(|buffer|::as_mut_slice::<|radix|::Edge>(@mutable names.edges), id, cut)
+            }
+        }
+    };
+    result
+}
+
+public machine finish(
+    names: @mutable Set,
+    start: u64
+) -> Result
+    reaches |virtual_memory|::OsPageMemory
+{
+    let bytes: @[u8] = |buffer|::as_slice::<u8>(@names.bytes);
+    let result: Result = match {
         start >= bytes.length -> Result::Failed,
         start != 0 && bytes[start - 1] != 0 -> Result::Failed,
-        matches_committed(@bytes[..start], @bytes[start..], 0, 0) -> {
-            |dynamic_buffer|::truncate::<u8>(names, start);
-            Result::Duplicate
-        },
-        |dynamic_buffer|::push_in_place::<u8>(names, 0) -> Result::Accepted,
-        _ -> Result::Failed
+        !|buffer|::push_in_place::<u8>(@mutable names.bytes, 0) -> Result::Failed,
+        // A single attribute needs no index. Seed it on the second.
+        start == 0 -> Result::Accepted,
+        names.edges.length == 0 && !leaf(names, 0, start) -> Result::Failed,
+        _ -> {
+            let decision: |radix|::Decision = |radix|::lookup(|buffer|::as_slice::<|radix|::Edge>(@names.edges), |buffer|::as_slice::<u8>(@names.bytes), start);
+            match decision {
+                |radix|::Decision::Invalid -> Result::Failed,
+                |radix|::Decision::Duplicate -> {
+                    |buffer|::truncate::<u8>(@mutable names.bytes, start);
+                    Result::Duplicate
+                },
+                |radix|::Decision::Append { after, start as cursor } -> insert(names, after, 0, cursor),
+                |radix|::Decision::Split { id, cut, start as cursor } -> insert(names, id, cut, cursor)
+            }
+        }
     };
-    decision
+    result
 }
