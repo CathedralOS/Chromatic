@@ -1,0 +1,133 @@
+use subsystems/css/complex.omg;
+use subsystems/css/selectors.omg;
+use subsystems/dom/tree.omg;
+
+// Match child chains from right to left. A chain is anchored at one
+// candidate. On success continue above its leftmost matched element.
+data Chain [copy] {
+    case Hit(parent: u64, remaining: u64);
+    case Miss;
+    case Invalid;
+}
+
+machine chain(
+    store: @|tree|::Store,
+    input: @[u8],
+    parts: @[|complex|::Part],
+    id: u64
+) -> Chain
+    terminates by parts.length
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let result: Chain = match {
+        id == 0 -> Chain::Miss,
+        parts.length == 0 || id >= nodes.length -> Chain::Invalid,
+        _ -> {
+            let last: u64 = parts.length - 1;
+            let part: |complex|::Part = parts[last];
+            let node: |tree|::Node = nodes[id];
+            match {
+                part.start >= part.stop || part.stop > input.length -> Chain::Invalid,
+                !(node.kind in |tree|::Kind::Element) || !(node.space in |tree|::Space::Html) -> Chain::Invalid,
+                node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Chain::Invalid,
+                _ -> {
+                    let rank: u64 = |selectors|::match_in_mode(
+                        store.mode,
+                        @input[part.start..part.stop],
+                        @bytes[node.start..node.name_end],
+                        @bytes[node.name_end + 1..node.stop]
+                    );
+                    match {
+                        rank == 0 -> Chain::Invalid,
+                        rank == 1 -> Chain::Miss,
+                        part.link in |complex|::Link::Child -> chain(store, input, @parts[..last], node.parent),
+                        _ -> Chain::Hit { parent: node.parent, remaining: last }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Retry a whole chain one ancestor higher after a miss. After a hit,
+// the nearest matching chain leaves the largest possible set of ancestors
+// for the next one. This avoids branching over all combinations.
+machine path(
+    store: @|tree|::Store,
+    input: @[u8],
+    parts: @[|complex|::Part],
+    id: u64,
+    anchored: bool8,
+    visits: u64
+) -> u64
+    terminates by visits
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let result: u64 = match {
+        parts.length == 0 -> 2,
+        id == 0 -> 1,
+        visits == 0 || id >= nodes.length -> 0,
+        _ ->
+            match chain(store, input, parts, id) {
+                Chain::Invalid -> 0,
+                Chain::Miss ->
+                    match anchored {
+                        true -> 1,
+                        false -> path(store, input, parts, nodes[id].parent, false, visits - 1)
+                    },
+                Chain::Hit { parent, remaining } ->
+                    match {
+                        remaining >= parts.length -> 0,
+                        _ -> path(store, input, @parts[..remaining], parent, false, visits - 1)
+                    }
+            }
+    };
+    result
+}
+
+machine first(
+    parts: @[|complex|::Part],
+    i: u64
+) -> u64
+    terminates by i
+    reaches none
+{
+    transition {
+        i == 0 || i >= parts.length || (parts[i].link in |complex|::Link::Start) -> i,
+        _ -> first(parts, i - 1)
+    }
+}
+
+// A document query needs a single boolean per element. Return 2 for any
+// match, 1 for no match and 0 for malformed input. No cascade ranking.
+public machine matches(
+    store: @|tree|::Store,
+    input: @[u8],
+    parts: @[|complex|::Part],
+    id: u64
+) -> u64
+    terminates by parts.length
+    reaches none
+{
+    let result: u64 = match {
+        parts.length == 0 -> 1,
+        _ -> {
+            let start: u64 = first(parts, parts.length - 1);
+            match {
+                start >= parts.length || !(parts[start].link in |complex|::Link::Start) -> 0,
+                _ -> {
+                    let hit: u64 = path(store, input, @parts[start..], id, true, |tree|::nodes(store).length);
+                    match hit == 1 {
+                        true -> matches(store, input, @parts[..start], id),
+                        false -> hit
+                    }
+                }
+            }
+        }
+    };
+    result
+}
