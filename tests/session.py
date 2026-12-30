@@ -67,6 +67,15 @@ class SessionTests(unittest.TestCase):
                              timeout=10, check=True)
                 self.assertEqual(result.stdout, READY + UNSUPPORTED * 2)
 
+    def test_control_records(self):
+        source = '<input aria-label="A &amp; B" value="雪"><input checked type=checkbox>'.encode()
+        result = run(COMMAND, input=opening(source) + b"SPSQ", stdout=PIPE, timeout=5, check=True)
+        label, value = b"A & B", "雪".encode()
+        first = pack(">IBII", 4, 0, len(label), len(value)) + label + value
+        second = pack(">IBII", 5, 3, 0, 0)
+        response = pack(">BI", 0, len(first + second)) + first + second
+        self.assertEqual(result.stdout, READY + response + UNSUPPORTED + response)
+
     def test_opening_errors(self):
         for data in (b"", bytes(1), bytes(2), bytes(3), pack(">I", 1),
                      pack(">I", 4097) + b" " * 4096, pack(">I", 1048577), b"\xff" * 4):

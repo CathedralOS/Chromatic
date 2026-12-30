@@ -32,10 +32,34 @@ run in order with a ten-second deadline per operation. Unexpected exits
 fail subsequent captures. The driver never restarts a document.
 
 Use the [native block subset](../../README.md#native-block-geometry).
-Unsupported layout fails at capture. Native snapshots, clicks, typing and
-key presses currently reject. Closing a document releases the process.
+Unsupported layout fails at capture. Native clicks, typing and key presses
+currently reject. Closing a document releases the process.
 Ending the callback cancels remaining sessions and waits for process exit.
 This transport has no sandbox for untrusted HTML.
+
+## Native control snapshots
+
+```js
+await withBrowser({backend: 'native'}, async ({open}) => {
+  const page = await open('<input aria-label="Task"><input type=checkbox checked>');
+  const snapshot = await page.snapshot();
+  console.log(snapshot.projection, snapshot.nodes);
+  await page.close();
+});
+```
+
+Native snapshots identify their limited projection as `form-controls`.
+They include textboxes and checkboxes in document order with flat
+`aria-label` names. Each record has a document-scoped handle that stays
+stable on repeat reads. `delta` accepts two snapshots of the same document.
+Control records match the corresponding Chromium fields in the comparison
+suite. They exclude the root, generic containers and static text.
+
+Use static `input` elements with type text or checkbox. Simple wrappers
+include `main`, `div` and `form`. Styles, other naming rules, hidden or
+inert controls and unsupported elements reject the whole snapshot.
+Control snapshots and block screenshots have separate input restrictions.
+An unsupported command result leaves the session available.
 
 ## Chromium interactions
 
@@ -110,7 +134,13 @@ from the repository root. All multi-byte integers use big-endian byte order.
 3. Send ASCII `P` for each screenshot. Read a header, then exactly the
    advertised number of PNG bytes. Status 65 with no payload means unsupported
    layout. The document stays open. A successful frame has status zero.
-4. Send ASCII `Q` or close stdin to release the document. No response follows.
+4. Send ASCII `S` for a control snapshot. The same header applies. A
+   successful payload contains zero or more records with a four-byte
+   DOM index, a flags byte, four-byte name and value lengths, then the
+   two UTF-8 strings. The low four bits indicate checkbox, checked,
+   disabled and read-only, respectively. Each index belongs to this
+   process only. The public API replaces it with an opaque handle.
+5. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

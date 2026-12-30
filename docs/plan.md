@@ -131,9 +131,13 @@ Two observations at scale one are covered by regression tests.
 
 The [agent API](../tools/automation/README.md) exposes screenshots on
 both backends. Each native session now keeps a parsed document alive
-across captures. A process exit invalidates the page. Next, add native
-semantic snapshots, stable scoped handles and input. Compare shared
-workflows and exercise revocation across navigations. Grow the rendering
+across captures. A process exit invalidates the page. The initial native
+form-control snapshot uses document-scoped handles and matches 13
+textbox and checkbox records in eight fixtures against the corresponding
+subset of Chromium's AX tree. A disabled text input with readonly set
+reports disabled with the AX readonly field false. Next, measure input
+geometry and actionability before adding targeted native input. Compare
+shared workflows and exercise revocation across navigations. Grow the rendering
 suite with stylesheet cascade, more box types, shaped text and WPT
 reference pairs. Measure stage time and peak storage independently.
 

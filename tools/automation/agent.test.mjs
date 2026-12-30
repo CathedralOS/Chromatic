@@ -169,3 +169,34 @@ test('both backends support the same offline screenshot lifecycle', async () => 
     await assert.rejects(page.screenshot(), /session ended/);
   }
 });
+
+test('native control records match the textbox and checkbox subset of pinned AX', async () => {
+  const inputs = [
+    '<input aria-label="Task"><input type="checkbox" aria-label="Done">',
+    '<input value="  two words  " readonly><input type=checkbox checked disabled>',
+    '<input type=TeXT name=comment aria-label="A &amp; B" value="雪 🌍">',
+    '<input disabled readonly value="z"><input aria-label="y" value="">',
+    '<form><input type=checkbox value=yes checked=false><input type=text disabled></form>',
+    '<!doctype html><meta charset="utf-8"><title>Title</title><main><div><input></div></main>',
+    '<input aria-label=first aria-label=second value=one value=two>',
+    '<input aria-label="Duplicated"><input aria-label="Duplicated">',
+  ];
+  async function project(backend) {
+    return withBrowser({backend}, async browser => {
+      if (backend === 'chromium') assert.equal(browser.revision, '@' + inventory.upstream.chromium.commit);
+      const documents = [];
+      for (const source of inputs) {
+        const page = await browser.open(source);
+        const {nodes} = await page.snapshot();
+        const controls = backend === 'native' ? nodes :
+          nodes.filter(n => n.role === 'checkbox' || n.role === 'textbox');
+        documents.push(controls.map(({handle, ...record}) => record));
+        await page.close();
+      }
+      return documents;
+    });
+  }
+  const expected = await project('chromium');
+  assert.equal(expected.flat().length, 13);
+  assert.deepEqual(await project('native'), expected);
+});
