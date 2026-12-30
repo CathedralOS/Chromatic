@@ -41,8 +41,8 @@ def invoke(data, *args):
                    capture_output=True, timeout=15)
 
 
-def decoded(label, data):
-    reply = invoke(data, "decode", label)
+def decoded(label, data, *, raw=False):
+    reply = invoke(data, "decode-raw" if raw else "decode", label)
     reply.check_returncode()
     return reply.stdout.decode("utf-8")
 
@@ -67,8 +67,51 @@ def single_byte_tables():
     return tables
 
 
+def gb_cases():
+    # Extract only data from the pinned scripts. Each direct case is a
+    # separate stream because EOF is part of the decoder contract.
+    pins = UPSTREAM["wpt"]
+    direct = wpt_file(pins["gb_decodes"]).decode()
+    ranges = wpt_file(pins["gb_ranges"]).decode()
+    gbk = wpt_file(pins["gb_pointers"]).decode()
+
+    def scalar_string(text):
+        # JSON supports four-digit escapes. Replace braced supplementary
+        # scalars before parsing the quoted literal.
+        return json.loads(re.sub(r"\\u\{([0-9a-fA-F]{5,6})\}",
+                                 lambda m: chr(int(m[1], 16)), text))
+
+    calls = re.findall(r'^decode\(\s*\[([0-9a-fA-FxX,\s]+)\],\s*("[^"]*")', direct, re.M)
+    vectors = [(bytes(int(token, 0) for token in row.split(',')), scalar_string(text))
+               for row, text in calls]
+    endpoints = []
+    for pointer, text in re.findall(r'^\s*\[(\d+), ("[^"]*")\],?$', ranges, re.M):
+        n = int(pointer)
+        data = bytes([n // 12600 + 129, n // 1260 % 10 + 48, n // 10 % 126 + 129, n % 10 + 48])
+        endpoints.append((data, scalar_string(text)))
+
+    def numbers(name):
+        row, = re.findall(rf"^const {name} = \[([0-9a-fA-FxX,\s]+)\];", gbk, re.M)
+        return [int(token, 0) for token in row.split(',')]
+
+    pairs = []
+    for pointer, point in zip(numbers("gbkPointers"), numbers("codePoints"), strict=True):
+        lead, trail = divmod(pointer, 190)
+        pairs.append((bytes([lead + 129, trail + (64 if trail < 63 else 65)]), chr(point)))
+    for name, cases in (("gb_decodes", vectors), ("gb_ranges", endpoints), ("gb_pointers", pairs)):
+        if len(cases) != pins[name]["cases"]:
+            raise ValueError(f"Unexpected WPT case count for {name}")
+    for label in ("gb18030", "gbk"):
+        for data, text in vectors + endpoints:
+            yield label, data, text
+    for data, text in pairs:
+        yield "gbk", data, text
+
+
 def label_probes():
     return {
+        "gb18030": "€A",
+        "gbk": "€A",
         "utf-8": BAD + "A",
         "utf-16be": chr(0x8041),
         "utf-16le": chr(0x4180),
@@ -100,12 +143,29 @@ class EncodingTests(unittest.TestCase):
                     result = invoke(b"\x80A", "decode", label)
                     self.assertEqual((result.returncode, result.stdout), (64, b""))
                 continue
+            if codec in ("gbk", "gb18030"):
+                with self.subTest(label=label, sequence="four bytes"):
+                    self.assertEqual(decoded(label, bytes.fromhex("94 39 fc 36")), "😀")
             variants = [label, label.upper()]
             for ws in " \t\n\f\r":
                 variants.extend([ws + label, label + ws, ws + label + ws])
             for value in variants:
                 with self.subTest(label=value):
                     self.assertEqual(decoded(value, b"\x80A"), probes[codec])
+
+    def test_codec_and_document_signatures(self):
+        for label in ("gbk", "gb18030"):
+            self.assertEqual(decoded(label, b"\xfe\xff"), "")
+            self.assertEqual(decoded(label, b"\xfe\xff", raw=True), BAD)
+        self.assertEqual(decoded("utf-8", b"\xef\xbb\xbf", raw=True), "\ufeff")
+        self.assertEqual(decoded("utf-16le", b"\xff\xfe", raw=True), "\ufeff")
+        self.assertEqual(decoded("windows-1252", b"\xef\xbb\xbf", raw=True), "ï»¿")
+        self.assertEqual(invoke(b"abc", "decode-raw", "utf-32").returncode, 64)
+
+    def test_gb_decoders(self):
+        for label, data, text in gb_cases():
+            with self.subTest(label=label, data=data.hex()):
+                self.assertEqual(decoded(label, data, raw=True), text)
 
     def test_single_byte_indexes(self):
         for codec, text in single_byte_tables().items():
@@ -139,7 +199,7 @@ class EncodingTests(unittest.TestCase):
         self.assertEqual(decoded("windows-1252", b"\x80" * 65536), "€" * 65536)
         self.assertEqual(decoded("x-user-defined", b"\xff" * 65536), "\uf7ff" * 65536)
         self.assertEqual(decoded("iso-8859-3", b"\xa5" * 65536), BAD * 65536)
-        for mode in ("decode", "png"):
+        for mode in ("decode", "decode-raw", "png"):
             result = invoke(b"x" * 65537, mode, "utf-8")
             self.assertEqual((result.returncode, result.stdout), (64, b""))
 
