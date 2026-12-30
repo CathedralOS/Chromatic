@@ -15,7 +15,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [targets/fixture](../targets/fixture) | Shared fixture policy, integrity checks and stylesheet discovery. No network services. |
 | [targets/hosted](../targets/hosted) | HTTPS over TCP through Network, including HTTP/2 stylesheet requests. |
 | [targets/input](../targets/input) | Unicode caret boundaries, editor checks and an optional offline browser session. Strings receives no process services. |
-| [targets/javascript](../targets/javascript) | Optional Unicode identifier package. Strings supplies UTF-8 decoding and identifier properties with no process services. |
+| [targets/javascript](../targets/javascript) | Optional Unicode target. Strings supplies UTF-8 decoding, identifier properties and exact Unicode property value aliases with no process services. |
 | [targets/navigation](../targets/navigation) | Shared request framing, redirect policy, same-origin styles and admission to the renderer. No network services. |
 | [targets/origin](../targets/origin) | [Live HTTPS pages](origin.md) over TCP scoped to one origin, a numeric peer and a trust bundle. |
 | [targets/origin_quic](../targets/origin_quic) | [Live HTTP/3](origin.md#live-http3) with explicit local and peer addresses and a separate UDP provider. |
@@ -98,8 +98,8 @@ The [JavaScript scanner](javascript.md) borrows decoded UTF-8 and
 returns token spans and diagnostics. The parser owns lexical goals and
 strictness. The engine needs no process services or sibling checkout.
 The optional [Unicode target](../targets/javascript/) binds Strings
-providers for names and numeric lookahead. Keep Unicode tables in Strings
-and language rules in [the engine](../source/subsystems/javascript/).
+providers for names, lexical lookahead and property escapes. Keep Unicode
+tables in Strings and language rules in [the engine](../source/subsystems/javascript/).
 The scanner gives no authority to run page scripts.
 
 The CSS [compound matcher](../source/subsystems/css/selectors.omg) is shared

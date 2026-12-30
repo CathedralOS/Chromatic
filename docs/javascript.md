@@ -72,10 +72,19 @@ checks [Pattern](https://tc39.es/ecma262/#prod-Pattern) under the
 legacy, Unicode (`u`) or UnicodeSets (`v`) mode selected by the flags.
 It recognizes literal characters, dots, alternatives, capturing and
 noncapturing groups, anchors, word boundaries, character class escapes
-such as `\d`,
-control escapes and escaped syntax characters. The quantifiers `?`,
-`*`, `+`, `{n}`, `{n,}` and `{n,m}` may have one lazy suffix. Quantifying
-an assertion or repeating a quantifier is an error.
+such as `\d`, control escapes and escaped syntax characters. The quantifiers `?`,
+`*`, `+`, `{n}`, `{n,}` and `{n,m}` may have one lazy suffix.
+Repeating a quantifier is an error.
+
+The [group reader](../source/subsystems/javascript/parser/regexp/groups.omg)
+distinguishes positive and negative lookahead and lookbehind from
+capturing groups and scoped modifiers. Under [Annex B](https://tc39.es/ecma262/#sec-regular-expressions-patterns),
+only legacy lookahead can take a quantifier. For example, `/(?=a)?/`
+is valid, while `/(?=a)?/u` and `/(?<=a)?/` are invalid.
+A stack records the group depths of up to 64 open assertions that
+cannot take quantifiers. An additional nested assertion of that kind
+returns Unsupported. Ordinary groups and legacy lookaheads consume
+no slots.
 
 The [counted repetition parser](../source/subsystems/javascript/parser/regexp/repetitions.omg)
 compares decimal bounds after stripping leading zeros. It compares
@@ -125,7 +134,7 @@ against a property.
 The parser counts open groups and tracks whether a quantifier can follow.
 An unmatched closing parenthesis points to itself. An unclosed group
 points to the closing slash. Defer bracket classes, named
-groups, lookarounds, backreferences and mode-specific
+groups, backreferences and mode-specific
 escapes. No matcher runs during parsing.
 
 ## Numeric literals

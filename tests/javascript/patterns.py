@@ -13,6 +13,14 @@ def cases():
     for flags, assertion, suffix in product(('', 'u', 'v'), ('^', '$', r'\b', r'\B'), quantifiers):
         yield 'assertion', f'/{assertion}{suffix}/{flags}', bool(suffix)
 
+    # Nested groups and assertions close independently. Only a legacy
+    # lookahead allows a trailing quantifier under Annex B.
+    prefixes = ('?=', '?!', '?<=', '?<!')
+    bodies = ('', '(?:x|y)+', '(?=z)', '(?<!q)')
+    for flag, prefix, body, suffix in product(('', 'u', 'v'), prefixes, bodies, quantifiers):
+        legacy_lookahead = not flag and prefix in ('?=', '?!')
+        yield 'lookaround', f'/({prefix}{body}){suffix}/{flag}', bool(suffix) and not legacy_lookahead
+
     repeated = sorted({a + b for a, b in product(quantifiers[1:], repeat=2)})
     lazy = {q + '?' for q in ('?', '+', '*', '{1}', '{0,}', '{3,5}')}
     for suffix in repeated:
