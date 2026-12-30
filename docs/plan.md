@@ -333,6 +333,9 @@ and check the UTF-8 limit after whitespace normalization.
 
 Agents can query a static document and use a document-scoped element
 handle to [read its text and attributes](../tools/automation/README.md#query-document-elements).
+Both backends support `page.query()` for the first match and `page.queryAll()`
+for up to 256 matches. The native first-match path stores one hit and
+continues checking the remaining tree for unsupported elements.
 The [DOM implementation](../source/subsystems/dom/text_content.omg)
 visits connected descendants in tree order. [Attribute lookup](../source/subsystems/dom/attributes.omg)
 uses the same membership check and returns a span in the original DOM

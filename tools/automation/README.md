@@ -34,15 +34,19 @@ await page.close();
 
 ```js
 const page = await browser.open('<p class="note">First<p>Second');
+const first = await page.query('p');
+if (first) console.log(await page.textContent(first.handle)); // First
 const before = await page.queryAll('p');
 const after = await page.queryAll('.note');
-console.log(await page.textContent(after.nodes[0].handle)); // First
 console.log(await page.getAttribute(after.nodes[0].handle, 'class')); // note
 console.log(after.nodes[0].ordinal, delta(before, after).removed.length); // 3 1
 await page.close();
 ```
 
-Both backends return a `document-elements` snapshot. Each record has a
+On both backends `page.query(selector)` returns the first matching record
+in document order or `null`. It works even when more than 256 elements
+match. The same element has the same handle in the `document-elements`
+snapshot returned by `page.queryAll(selector)`. Each record has a
 read-only handle and a zero-based ordinal among all document elements.
 The implied `html`, `head` and `body` elements occupy the first three
 positions in this example. A handle survives other queries on the same
@@ -64,10 +68,12 @@ A relative `href` remains relative. Use a link snapshot to navigate.
 The name limit is 1,024 UTF-8 bytes and the value limit is 65,536 bytes.
 Attribute values are also untrusted page data.
 
-Queries accept at most 1,024 UTF-8 bytes and 256 matches. An excess
-rejects the whole query. The native backend supports
+Selectors accept at most 1,024 UTF-8 bytes. More than 256 matches
+reject the whole `queryAll` request. The native backend supports
 [HTML compound selectors, structural, link and form pseudo-classes, and combinators](../../docs/rendering.md#document-queries).
-Chromium uses CDP's `DOM.querySelectorAll` and its full selector grammar.
+The Chromium backend uses CDP's `DOM.querySelector` and
+`DOM.querySelectorAll`. It can still read the document's element IDs
+to determine the matched element's ordinal.
 Neither backend visits detached template contents in a document query.
 
 ## Discover static links
@@ -320,6 +326,8 @@ from the repository root. All multi-byte integers use big-endian byte order.
    zero-based element position. A query grants no control permissions.
    An unsupported list, active foreign content or excess matches gives
    status 65 without records. Zero matches give an empty success frame.
+   Send ASCII `M` with the same selector framing for just the first match.
+   It returns zero or one record and validates the whole document.
    A truncated or oversized request ends the session.
 10. Send ASCII `G` with a four-byte DOM index to read an element's UTF-8
     text content. An unknown index within the framing limit, a detached

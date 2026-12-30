@@ -112,13 +112,19 @@ async function openSession(documents, assertActive, html, executable, profile, l
     if (response.length) throw new Error('Unexpected input response');
   }
 
+  function find(selector, first) {
+    return timed(async () => {
+      const payload = await exchange(queryRequest(selector, first));
+      if (!payload) throw new Error('Unsupported native selector, document or query limit');
+      const rows = decodeMatches(payload);
+      return first ? queries.first(rows) : queries.project(rows);
+    });
+  }
+
   const page = {
     title: () => timed(async () => decodeText(await exchange('I'), 'Document title')),
-    queryAll: selector => timed(async () => {
-      const payload = await exchange(queryRequest(selector));
-      if (!payload) throw new Error('Unsupported native selector, document or query limit');
-      return queries.project(decodeMatches(payload));
-    }),
+    query: selector => find(selector, true),
+    queryAll: selector => find(selector, false),
     textContent: handle => timed(async () => {
       const id = queries.resolve(handle);
       return decodeText(await exchange(textRequest(id)));

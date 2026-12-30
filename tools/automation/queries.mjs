@@ -48,11 +48,11 @@ function validate(selector) {
   if (Buffer.byteLength(selector) > 1024) throw new RangeError('Selector exceeds 1024 bytes');
 }
 
-export function queryRequest(selector) {
+export function queryRequest(selector, first = false) {
   validate(selector);
   const length = Buffer.byteLength(selector);
   const request = Buffer.alloc(5 + length);
-  request[0] = 70; // F
+  request[0] = first ? 77 : 70; // M for the first match, F for all
   request.writeUInt32BE(length, 1);
   request.write(selector, 5);
   return request;
@@ -91,11 +91,15 @@ export function querySnapshots(backend) {
     });
     return {backend, projection: 'document-elements', scope, nodes};
   }
+  function first(rows) {
+    if (rows.length > 1) throw new Error('Invalid first match frame');
+    return rows.length ? project(rows).nodes[0] : null;
+  }
   function resolve(handle) {
     if (!ids.has(handle)) throw new Error('Unknown or stale element handle');
     return ids.get(handle);
   }
-  return {project, resolve, clear() { handles.clear(); ids.clear(); }};
+  return {project, first, resolve, clear() { handles.clear(); ids.clear(); }};
 }
 
 // A fresh DOM.getDocument invalidates CDP frontend IDs. Acquire it once
@@ -120,6 +124,15 @@ export function chromiumQueries(page) {
     }
     if (typeof result.value !== 'string') throw new Error('Invalid document title');
     return result.value;
+  }
+  async function query(selector) {
+    validate(selector);
+    nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
+    const {nodeId: id} = await page('DOM.querySelector', {nodeId, selector});
+    if (id === 0) return null;
+    const ordinal = selector === '*' ? 0 :
+      (await page('DOM.querySelectorAll', {nodeId, selector: '*'})).nodeIds.indexOf(id);
+    return snapshots.first([{id, ordinal}]);
   }
   async function queryAll(selector) {
     validate(selector);
@@ -163,5 +176,5 @@ export function chromiumQueries(page) {
     validateName(name);
     return read(handle, name);
   }
-  return {title, queryAll, textContent: handle => read(handle, null), getAttribute, clear: snapshots.clear};
+  return {title, query, queryAll, textContent: handle => read(handle, null), getAttribute, clear: snapshots.clear};
 }

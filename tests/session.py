@@ -60,6 +60,22 @@ class SessionTests(unittest.TestCase):
                      timeout=5, check=True)
         self.assertEqual(result.stdout, READY + b"\0" + expected + READY + b"\0" + expected)
 
+    def test_first_match(self):
+        source = opening(b'<table><div id=Q></div></table>' + b'<br>' * 257)
+        def first(selector):
+            return b'M' + opening(selector)
+        commands = (first(b'table, div') + first(b'#absent') + first(b'*, [') +
+                    b'F' + opening(b'br') + first(b'br') + b'Q')
+        reply = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(reply.stdout, READY + b'\0' + opening(pack('>II', 5, 3)) + READY +
+                         UNSUPPORTED * 2 + b'\0' + opening(pack('>II', 6, 5)))
+        reply = run(COMMAND, input=opening(b'<p><svg/>') + first(b'p') + b'IQ',
+                    stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(reply.stdout, READY + UNSUPPORTED + READY)
+        for invalid in (b'', pack('>I', 3) + b'PQ', pack('>I', 1025)):
+            result = run(COMMAND, input=source + b'M' + invalid, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_element_text(self):
         source = opening(b"<div>A<span>B</span>C</div>D")
         def get(node):
