@@ -57,6 +57,14 @@ grant({...http3, transfer: {...transfer.transfer, decode: true}}, 'quic', [http3
 function address(setup) {
   return setup.toString('utf8', 4, 4 + setup.readUInt32BE(0));
 }
+const fallback = {...http3, http3Fallback: 'tcp'};
+const selected = grant(fallback, 'quicSelection', [http3.http3Source, 'quic-first']);
+assert(selected.tcpFallback && !selected.allowProfileSocket && !selected.allowProfileEvents);
+for (const denied of [styles, pageCache, stream, transfer, sites, doq, dnssec, profile, events,
+  {credentials: 'same-origin'}, {http3Source: undefined}, {http3AlternativePort: 444},
+  {http3Fallback: true}, {http3Fallback: 'system'}, {http3Fallback: undefined}]) {
+  assert.throws(() => authorizeOrigin({...direct, ...fallback, ...denied}), TypeError);
+}
 const quicSocket = {...profile, ...http3, profileSocketTransport: 'h3'};
 const extended = grant(quicSocket, 'quic', [http3.http3Source, 'profile-h3']);
 assert(extended.extendedSocket && extended.allowProfileSocket && !extended.allowProfileEvents);

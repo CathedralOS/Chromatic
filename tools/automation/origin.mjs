@@ -19,7 +19,8 @@ const validated = fileURLToPath(new URL('../../build/targets/origin_dnssec/chrom
 const quic = fileURLToPath(new URL('../../build/targets/origin_quic/chromatic_origin_quic', import.meta.url));
 const quicConfirmed = fileURLToPath(new URL('../../build/targets/origin_quic_doq/chromatic_origin_quic_doq', import.meta.url));
 const quicValidated = fileURLToPath(new URL('../../build/targets/origin_quic_dnssec/chromatic_origin_quic_dnssec', import.meta.url));
-const workers = {https, validated, quic, quicConfirmed, quicValidated};
+const quicSelection = fileURLToPath(new URL('../../build/targets/origin_selection/chromatic_origin_selection', import.meta.url));
+const workers = {https, validated, quic, quicSelection, quicConfirmed, quicValidated};
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function attachments(bytes) {
@@ -114,6 +115,9 @@ export async function withOrigin(options, run) {
     }
   }
 
+  // Lock the reported family on the first accepted page. A selected
+  // TCP connection can negotiate either HTTP/1.1 or HTTP/2 on later hops.
+  let quicSelected = grant.tcpFallback ? undefined : http3;
   async function request(url, id, reload) {
     const bytes = Buffer.from(url);
     const result = await guarded(async () => {
@@ -130,7 +134,10 @@ export async function withOrigin(options, run) {
       return read(length);
     });
     if (!result) throw new Error('Origin navigation refused or failed');
-    return decode(origin, result, id, stylesheets, http3, pageCache, sites);
+    const usingQuic = quicSelected ?? (result[0] === 3);
+    const page = decode(origin, result, id, stylesheets, usingQuic, pageCache, sites);
+    quicSelected = usingQuic;
+    return page;
   }
 
   async function observe(url, reload) {

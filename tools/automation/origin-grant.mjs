@@ -175,6 +175,12 @@ export function authorizeOrigin(options) {
   if (doq && (!http3 || resolver || alternate || sites || stylesheets || cors || transfer)) {
     throw new TypeError('Incompatible DoQ grant');
   }
+  const tcpFallback = options.http3Fallback === 'tcp';
+  if ('http3Fallback' in options && (!tcpFallback || !http3 || credentials !== 'omit' ||
+      resolver || doq || alternate || sites || stylesheets || pageCache || shared || subscription ||
+      webSockets || serverEvents || cors || transfer || tunnel)) {
+    throw new TypeError('Invalid HTTP/3 fallback grant');
+  }
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
   if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');
@@ -187,6 +193,7 @@ export function authorizeOrigin(options) {
   if (doq) args.push(...doq);
   if (http3) {
     args.push(http3Source);
+    if (tcpFallback) args.push('quic-first');
     if (alternate) args.push('alt=' + http3AlternativePort);
   }
   if (sites) args.push(...sites.args);
@@ -205,18 +212,18 @@ export function authorizeOrigin(options) {
   else if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
   else if (stylesheets && !tunnel && !sites && !pageCache) args.push('styles');
 
-  const worker = doq ? 'quicConfirmed' : http3 ? (resolver ? 'quicValidated' : 'quic') : (resolver ? 'validated' : 'https');
+  const worker = tcpFallback ? 'quicSelection' : doq ? 'quicConfirmed' : http3 ? (resolver ? 'quicValidated' : 'quic') : (resolver ? 'validated' : 'https');
   const protocol = pageCache ? (stylesheets ? 'CHC2' : 'CHC1') : (stylesheets ? 'CHO2' : 'CHO1');
   const setup = shared || subscription ? startupField(subscription ? profileEventSource : profileSocket)
     : cors?.setup ?? transfer?.setup ?? sheet?.setup;
 
   // Pools require direct transport. Ordered batches can use an explicit
   // proxy, while signed profiles revalidate authority between page loads.
-  const independentPages = !doq && !sites && !alternate && !pageCache && !transfer && !cors &&
+  const independentPages = !tcpFallback && !doq && !sites && !alternate && !pageCache && !transfer && !cors &&
     !shared && !subscription && !stylesheets;
   return Object.freeze({
     worker, args: Object.freeze(args), setup, protocol, signal,
-    origin, peer, caFile, http3, sites, pageCache, stylesheets, cors, transfer,
+    origin, peer, caFile, http3, tcpFallback, sites, pageCache, stylesheets, cors, transfer,
     serverEvents, webSockets, webSocketProtocol, webSocketDeflate, extendedSocket,
     allowProfileSocket: shared, allowProfileEvents: subscription,
     allowPagePool: independentPages && !tunnel, allowOrderedPages: independentPages && !resolver,
