@@ -97,13 +97,22 @@ public machine render(
     |styles|::with_sheets(|output|::Output::Png, @document.tree, entries)
 }
 
+public data Asset [copy] {
+    address: [u8; 4096];
+    length: u64;
+    pin: [u8; 32];
+}
+
 public data Resources {
+    asset: Asset;
+    external: bool8;
     rows: [Resource; 8];
     count: u64;
     refused: bool8;
 }
 
 public data Resource {
+    anonymous: bool8;
     node: u64;
     metadata: |sri|::Metadata;
     href: [u8; 4363];
@@ -112,12 +121,21 @@ public data Resource {
 
 machine resolve(
     link: @Resource,
+    asset: @Asset,
     base: @|url|::Target,
     grant: @[u8],
     address: @mutable [u8; 4363]
 ) -> u64 {
     let size: u64 = match {
         link.node == 0 || link.length == 0 || link.length > 4096 -> 0,
+        link.anonymous ->
+            match asset.length > 0 && asset.length <= 4096 && asset.length == link.length && |slice|::bytes_equal(
+                    @asset.address[..asset.length],
+                    @link.href[..link.length]
+                ) && |sri|::pinned(@link.metadata, @asset.pin[..]) && |slice|::copy_bytes_range(@link.href[..], @mutable address[..], 0, 0, link.length) {
+                true -> link.length,
+                false -> 0
+            },
         _ -> {
             let target: |url|::Target = |url|::redirect(base, @link.href[..link.length]);
             let origin_length: u64 = target.origin_length;
@@ -184,7 +202,7 @@ machine visit(
     ok
 }
 
-// Resolve active and inactive sheets against the same origin grant.
+// Check both active and inactive sheets against the selected grants.
 // Only active sheets may add a job. The caller waits for the full traversal.
 machine inspect_link(
     links: @mutable Resources,
@@ -205,7 +223,7 @@ machine inspect_link(
             mutable address: [u8; 4363];
             let parsed: bool8 = select_link(@mutable link, node_id, attrs, live);
             let size: u64 = match parsed {
-                true -> resolve(@link, base, grant, @mutable address),
+                true -> resolve(@link, @links.asset, base, grant, @mutable address),
                 false -> 0
             };
             match {
@@ -222,7 +240,9 @@ machine inspect_link(
                     links.refused = true;
                     true
                 },
+                active && (links.external || (link.anonymous && sheet_index > 0)) -> false,
                 active && sheet_index < 8 -> {
+                    links.external = link.anonymous;
                     link.href = address;
                     link.length = size;
                     links.rows[sheet_index] = move link;
@@ -252,7 +272,8 @@ machine permitted_fields(
         true -> |fields|::separator(attrs, key_end + 1),
         false -> attrs.length
     };
-    let supported: bool8 = key == "rel" || key == "href" || key == "integrity" || (live && (key == "media" || key == "type" || key == "disabled"));
+    let supported: bool8 = key == "rel" || key == "href" || key == "integrity" || (live && (key == "media" || key == "type" || key == "disabled"
+        || key == "crossorigin"));
     transition {
         offset == attrs.length -> true,
         !supported || value_end < offset || value_end >= attrs.length -> false,
@@ -271,10 +292,14 @@ machine select_link(
     let href_start: u64 = |fields|::value(attrs, "href", 0);
     let href_end: u64 = |fields|::separator(attrs, href_start);
     let href_length: u64 = href_end - href_start;
+    let cross_start: u64 = |fields|::value(attrs, "crossorigin", 0);
+    let cross_end: u64 = |fields|::separator(attrs, cross_start);
+    link.anonymous = cross_start < attrs.length;
     let integrity_start: u64 = |fields|::value(attrs, "integrity", 0);
     let integrity_end: u64 = |fields|::separator(attrs, integrity_start);
     let integrity_length: u64 = integrity_end - integrity_start;
     let allowed: bool8 = match {
+        link.anonymous && (cross_start >= cross_end || cross_end >= attrs.length || @attrs[cross_start..cross_end] != "anonymous") -> false,
         href_length == 0 || href_length > 4096 || !permitted_fields(attrs, 0, live) -> false,
         integrity_start == attrs.length -> true,
         integrity_end < attrs.length && integrity_length <= 1024 -> |sri|::prepare(@attrs[integrity_start..integrity_end], @mutable link.metadata),

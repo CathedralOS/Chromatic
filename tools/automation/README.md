@@ -826,6 +826,22 @@ in the same four slots. Reload then validates every linked sheet.
 Each miss opens a separate connection and runs in document order.
 The default uncached group retains concurrent transfers.
 
+To separate one pinned asset from the document server, choose
+[the exact URL, numeric peer and SHA-256 pin](../../docs/origin.md#one-stylesheet-on-a-separate-origin)
+from a trusted release manifest. The link needs `crossorigin="anonymous"`
+and that same `integrity` value. The worker verifies the bytes on each use.
+
+```js
+await withOrigin({
+  backend: 'native', origin, peer, caFile, stylesheets: true, pageCache: true,
+  stylesheetAsset: {url: manifest.cssURL, peer: manifest.cssAddress, integrity: manifest.cssIntegrity},
+}, async browser => {
+  const page = await browser.openURL(origin + '/status');
+  await page.navigateURL(origin + '/status');
+  await page.close();
+});
+```
+
 An alternative port cannot participate. The cache can reuse a decoded
 response with `Vary: Accept-Encoding` when the coding preference
 matches. Other selectors and wildcards bypass reuse.

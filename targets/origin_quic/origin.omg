@@ -1,4 +1,7 @@
 use {chromatic_navigation}/ranges.omg;
+use {network_hosted_cors}/stylesheet.omg;
+use {network_hosted_cors}/stream.omg;
+use {network_hosted_cors}/browser.omg as sharing;
 use {network_hosted_cors}/permit.omg;
 use {network_hosted_cors}/refresh.omg;
 use {network_hosted_cors}/refresh_redirects.omg as conditional;
@@ -13,6 +16,7 @@ use destinations.omg;
 // explicit DNSSEC and DoQ entry points take a resolver configuration.
 use {chromatic_navigation}/exchange.omg;
 use {chromatic_navigation}/grants.omg;
+use {chromatic_navigation}/asset.omg;
 use {network_http3_browser}/session.omg as h3;
 use {network_http3_browser}/cached.omg;
 use {network_http3_browser}/document.omg;
@@ -37,6 +41,8 @@ data Grant {
     credentials: u8;
     styles: bool8;
     page_cache: bool8;
+    asset_enabled: bool8;
+    asset: |asset|::Permission;
     sites: bool8;
     alternative: u16;
     cors: |cross|::Delivery;
@@ -56,6 +62,7 @@ data Worker {
     validator: |refresh|::Entry;
     chain: |conditional|::Entry;
     cursor: |ranges|::Cursor;
+    stylesheet: |stylesheet|::Entry;
     request: |exchange|::Request;
     remaining: u64;
     step: i32;
@@ -74,16 +81,21 @@ machine main()
         status != 0 -> status,
         grant.sites -> blocks? |destinations|::run(@grant, @mutable worker.request),
         origin_length >= 268 || (grant.transfer && !(blocks? |binary|::authorize(@mutable grant.permission, @grant.origin[..origin_length]))) -> 64,
+        grant.asset_enabled && !(blocks? |asset|::authorize(@mutable grant.asset, @grant.origin[..origin_length], grant.peer.family)) -> 64,
         grant.decoded && grant.permission.method != |http|::GET -> 64,
         grant.cors != |cross|::Delivery::None && !(blocks? |cross|::authorize::<|follow|::Routes, |follow|::add>(@mutable grant.cross, @mutable grant.redirects, @grant.origin[..origin_length], grant.cors, grant.peer.family)) ->
             64,
         !start(@mutable worker, grant.styles) -> 74,
-        _ -> blocks? run(@mutable worker, @grant, 0)
+        _ -> {
+            |asset|::bind(@mutable worker.request.batch.discovery, @grant.asset);
+            blocks? run(@mutable worker, @grant, 0)
+        }
     };
     |ranges|::revoke(@mutable worker.cursor);
     |permit|::revoke(@mutable worker.preflight);
     |refresh|::revoke(@mutable worker.validator);
     |conditional|::revoke(@mutable worker.chain);
+    |stylesheet|::revoke(@mutable worker.stylesheet);
     |h3|::revoke(@mutable worker.app);
     |proc|::ProcessExit::exit_process(result)
 }
@@ -122,7 +134,12 @@ machine authorize(
             source_index == 5 && grant.credentials == |browser|::OMIT && (site_cache || site_styles || (length == 5 && @option_bytes[..5] == "sites")),
         _ -> false
     };
-    let cached_styles: bool8 = match option {
+    grant.asset_enabled = match option {
+        |args|::ArgumentRead::Ok { length } ->
+            source_index == 5 && grant.credentials == |browser|::OMIT && length == 12 && @option_bytes[..12] == "asset-styles",
+        _ -> false
+    };
+    let cached_styles: bool8 = grant.asset_enabled || match option {
         |args|::ArgumentRead::Ok { length } ->
             grant.credentials == |browser|::OMIT && length == 13 && ((source_index == 5 && @option_bytes[..13] == "cached-styles") || (source_index == 10
                 && @option_bytes[..13] == "signed-styles")),
@@ -259,6 +276,46 @@ machine run(
     };
     let outcome: u8 = match {
         origin_length >= 268 || ca_length >= 4096 || width > 16 -> 64,
+        cached_sheets && |asset|::selected(@worker.request.batch.discovery) -> {
+            let address_length: u64 = worker.request.batch.jobs[0].size;
+            match grant.asset_enabled && sheet_count == 1 && address_length <= 4363 {
+                false -> |nav|::REFUSED,
+                true -> {
+                    let target: |asset|::Destination = |asset|::split(@grant.asset);
+                    let asset_grant: |stream|::Grant = |stream|::Grant {
+                        partition: 1,
+                        source: @grant.origin[..origin_length],
+                        destination: target.origin,
+                        path: target.path,
+                        peer: grant.asset.peer,
+                        trust_file: @grant.ca[..ca_length],
+                        allow_options: false
+                    };
+                    let asset_request: |stylesheet|::Request = |stylesheet|::Request {
+                        address: @worker.request.batch.jobs[0].address[..address_length],
+                        pin: target.pin,
+                        reload: worker.request.reload
+                    };
+                    let budget: |stream|::Limits = |stream|::Limits {
+                        max_encoded: |asset|::MAX_ENCODED,
+                        max_decoded: |asset|::MAX_DECODED,
+                        header_ms: |asset|::HEADER_MS,
+                        idle_ms: |asset|::IDLE_MS,
+                        total_ms: |asset|::TOTAL_MS
+                    };
+                    let result: |stylesheet|::Result = blocks? |stylesheet|::get_from_quic::<|asset|::verified>(
+                        @mutable worker.app.app,
+                        @asset_grant,
+                        @grant.source[..width],
+                        @asset_request,
+                        budget,
+                        @mutable worker.stylesheet,
+                        @mutable worker.request.batch.jobs[0].bytes[..]
+                    );
+                    |asset|::attach(@mutable worker.request.batch.jobs[0], result.outcome == |sharing|::OK, result.length)
+                }
+            }
+        },
         cached_sheets ->
             blocks? |cached|::resources(
                 @mutable worker.app,

@@ -373,6 +373,10 @@ class Quic(unittest.TestCase):
                     for path, tag, cookie in EXPECTED]
         self.check_cache("page_cache", observed)
 
+    def test_stylesheet_asset(self):
+        import stylesheet_asset
+        stylesheet_asset.check(self, True)
+
     def test_cached_styles(self):
         from cached_styles import EXPECTED
         self.check_cache("cached_styles", [(*entry, None) for entry in EXPECTED])

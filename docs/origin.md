@@ -667,6 +667,48 @@ the hosted and QUIC targets, run `python3 tests/origin.py Origin.test_cached_sty
 and `python3 tests/quic.py Quic.test_cached_styles` five times each.
 The interval ends before rendering and screenshots.
 
+### One stylesheet on a separate origin
+
+Select `stylesheetAsset: {url, peer, integrity}` on a direct numeric
+grant with `stylesheets: true`, `pageCache: true` and credentials omitted.
+It works over TCP or HTTP/3. Choose the permission before navigation.
+For example, a status dashboard can serve its versioned CSS from a
+different hostname. The permission grants no top-level navigation.
+
+* `url` is one canonical absolute HTTPS URL, including any exact query.
+  Use a different DNS origin and no fragment, up to 4096 bytes.
+* `peer` is an independent numeric address. The page and asset use the
+  same trust bundle. HTTP/3 requires the selected local address family.
+* `integrity` is exactly `sha256-` followed by the canonical padded
+  base64 of the expected digest of the **decoded** CSS.
+
+Use the absolute URL literally in the document with
+`crossorigin="anonymous"` and that exact integrity token. It must be
+the only active stylesheet if selected. A mixed batch, duplicate
+attribute, changed path or query, or mismatched metadata fails before
+any child request. A page containing only ordinary same-origin sheets
+still uses the original batch. No new fetch command is exposed.
+
+The worker requires an explicit sharing response naming the exact
+page origin, HTTP 200 and one `Content-Type: text/css` without
+parameters. It sends one anonymous GET without cookies, validators,
+OPTIONS or redirect handling. Encoded and decoded size are capped
+separately at 65,536 bytes. Header and idle budgets are three seconds
+each with a five-second total. A digest failure leaves the current
+document visible.
+
+One separate in-memory slot holds the body within the current session.
+Every hit rechecks authorization, metadata and integrity. The maximum
+age is 600 seconds and requires explicit max-age. Only Origin and
+Accept-Encoding can select variants. Unsupported caching policy,
+Set-Cookie and no-store prevent reuse. Reload or expiry issues a new
+full GET. Start a new session when rotating the trust bundle or pin.
+
+The direct worker option `asset-styles` consumes three length-prefixed
+fields before CHC2. Send URL, numeric address and 32 raw digest bytes
+in order. See the [two-origin peer](../tests/stylesheet_asset.py) and
+[consumer](../tests/stylesheet_asset.mjs).
+
 ## Local protocol and tests
 
 The [adapter](../tools/automation/origin.mjs) passes origin, peer, CA path
