@@ -25,14 +25,17 @@ JS
 node --test tools/automation/native.test.mjs
 ```
 
-The native adapter holds up to 1 MiB of UTF-8 HTML per document. A screenshot
-starts a fresh Omega process running `build/chromatic png` with a 10-second
-timeout and empty PATH. The revision identifies the binary by SHA-256.
+Each native `open(html)` accepts up to 1 MiB of UTF-8 and starts one
+`build/chromatic session` process with empty PATH. The revision identifies
+the executable by SHA-256. The process retains one parsed DOM. Requests
+run in order with a ten-second deadline per operation. Unexpected exits
+fail subsequent captures. The driver never restarts a document.
+
 Use the [native block subset](../../README.md#native-block-geometry).
 Unsupported layout fails at capture. Native snapshots, clicks, typing and
-key presses currently reject. Closing a document clears the stored input.
-Ending the callback also cancels active processes. This temporary CLI
-transport has no persistent DOM or sandbox for untrusted HTML.
+key presses currently reject. Closing a document releases the process.
+Ending the callback cancels remaining sessions and waits for process exit.
+This transport has no sandbox for untrusted HTML.
 
 ## Chromium interactions
 

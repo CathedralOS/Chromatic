@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {subscribe, unsubscribe} from 'node:diagnostics_channel';
 import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 import {inflateSync} from 'node:zlib';
@@ -68,4 +69,44 @@ test('exceptional callback cleans up queued native work', async () => {
   }), /callback failed/);
   await assert.rejects(pending, /session ended/);
   await assert.rejects(page.screenshot(), /session ended/);
+});
+
+// Observe actual child lifetimes without exposing internals on the page.
+test('one native process per document persists across captures and is reaped', async t => {
+  const children = [];
+  const record = message => children.push(message.process);
+  subscribe('child_process', record);
+  t.after(() => unsubscribe('child_process', record));
+  const running = () => children.filter(p => p.exitCode === null && p.signalCode === null);
+  await withBrowser({backend}, async ({open}) => {
+    const a = await open(fixture('teal'));
+    assert.equal(running().length, 1);
+    const b = await open(fixture('red'));
+    assert.equal(running().length, 2);
+    const [one, two, three] = await Promise.all([a.screenshot(), a.screenshot(), b.screenshot()]);
+    assert.deepEqual(one, two);
+    assert.equal(firstPixel(three), 'ff0000');
+    assert.equal(children.length, 2);
+    assert.equal(running().length, 2);
+    await b.close();
+    assert.equal(children[1].exitCode, 0);
+    assert.equal(running()[0], children[0]);
+  });
+  assert.equal(running().length, 0);
+});
+
+test('unexpected native process exit revokes the page without restarting it', async t => {
+  const children = [];
+  const record = message => children.push(message.process);
+  subscribe('child_process', record);
+  t.after(() => unsubscribe('child_process', record));
+  await withBrowser({backend}, async ({open}) => {
+    const page = await open(fixture('navy'));
+    assert.equal(children.length, 1);
+    assert.equal(children[0].spawnargs[1], 'session');
+    children[0].kill();
+    await assert.rejects(page.screenshot());
+    await assert.rejects(page.screenshot());
+    assert.equal(children.length, 1);
+  });
 });
