@@ -1,0 +1,82 @@
+use subsystems/dom/attributes.omg;
+use subsystems/dom/identifiers.omg;
+use subsystems/dom/tree.omg;
+
+// Cache first-ID lookups, including misses and non-form elements. Each
+// distinct nonempty target costs at most one active document walk.
+public data Reference [copy] {
+    start: u64;
+    stop: u64;
+    form: u64;
+}
+
+public data Owner [copy] {
+    case Resolved(form: u64, position: u64);
+    case Unsupported;
+}
+
+machine resolve(
+    store: @|tree|::Store,
+    refs: @mutable [Reference],
+    start: u64,
+    stop: u64
+) -> Owner
+    terminates by refs.length
+    reaches none
+{
+    let bytes: @[u8] = |tree|::bytes(store);
+    let result: Owner = match {
+        start >= stop || stop > bytes.length || refs.length == 0 -> Owner::Unsupported,
+        _ -> {
+            let a: u64 = refs[0].start;
+            let b: u64 = refs[0].stop;
+            match {
+                a > b || b > bytes.length -> Owner::Unsupported,
+                b == 0 -> {
+                    let found: |identifiers|::Match = |identifiers|::first(store, @bytes[start..stop]);
+                    match found {
+                        |identifiers|::Match::Invalid -> Owner::Unsupported,
+                        |identifiers|::Match::Missing -> {
+                            refs[0] = Reference { start: start, stop: stop, form: 0 };
+                            Owner::Resolved { form: 0, position: start }
+                        },
+                        |identifiers|::Match::Found { id } -> {
+                            let owner: u64 = match |tree|::named(store, id, "form") {
+                                true -> id,
+                                false -> 0
+                            };
+                            refs[0] = Reference { start: start, stop: stop, form: owner };
+                            Owner::Resolved { form: owner, position: start }
+                        }
+                    }
+                },
+                @bytes[a..b] == @bytes[start..stop] -> Owner::Resolved { form: refs[0].form, position: start },
+                _ -> resolve(store, @mutable refs[1..], start, stop)
+            }
+        }
+    };
+    result
+}
+
+// An explicit empty or unresolved target cancels ancestor association.
+public machine lookup(
+    store: @|tree|::Store,
+    refs: @mutable [Reference],
+    bytes: @[u8],
+    offset: u64,
+    ancestor: u64
+) -> Owner
+    requires offset <= bytes.length
+    reaches none
+{
+    let result: Owner = match |attributes|::lookup(bytes, "form", offset) {
+        |attributes|::Lookup::Absent -> Owner::Resolved { form: ancestor, position: 0 },
+        |attributes|::Lookup::Value { start, stop } ->
+            match {
+                start == stop -> Owner::Resolved { form: 0, position: start },
+                _ -> resolve(store, refs, start, stop)
+            },
+        _ -> Owner::Unsupported
+    };
+    result
+}

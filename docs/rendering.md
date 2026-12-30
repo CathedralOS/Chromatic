@@ -264,16 +264,34 @@ when available and otherwise uses markup. A query never enables input.
 
 * A checkbox follows live input. `[checked]` still tests attribute presence.
 * Checked radios with empty or absent names remain independent. For a
-  nonempty case-sensitive name and the same ancestor form (or no form),
-  the last marked radio wins. At most 256 distinct such groups with a
-  checked member are supported. An explicit `form` attribute on a named
-  checked radio rejects the query. Parser-only form associations in
-  malformed documents remain open.
+  nonempty case-sensitive name and the same form owner (or no owner),
+  the last marked radio in the group wins. The query tracks up to 256
+  groups with a checked member.
 * A single-select uses the last explicitly selected option. Without
   one, a display size of one selects the first option outside disabled
   groups that is itself enabled. A disabled select can still have a
   selected option. Multiple selects and standalone options retain
   individual `selected` attributes.
+
+The [form owner](../source/subsystems/html/forms/owner.omg) defaults
+to the nearest ancestor form. An explicit `form` attribute uses the
+[first matching ID](../source/subsystems/dom/identifiers.omg) in active
+document order. An empty or missing target or a first match of the wrong
+type means no owner. A query caches up to 64 distinct nonempty targets
+including misses. Exceeding either limit rejects the whole query.
+
+The parser can place a late input before a table. Collect connected
+elements and ancestry in document order, replay the marked inputs in
+insertion order, then return results in document order. This lets the
+later radio win even when it is the first of the two in the final tree.
+
+Two further insertion details follow pinned Chromium. Until a referenced form
+appears, its radio competes with other unowned radios. Moving into a form
+cannot restore lost checkedness. Inside an ancestor form, `name` and
+`checked` preceding `form` in the tag can clear an earlier radio before
+the owner changes. The comparison covers all 24 attribute orders with
+and without an ancestor. Associations established only by the parser in
+malformed trees remain open.
 
 Radio and option interaction, script changes and form resets remain open.
 
