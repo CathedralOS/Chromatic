@@ -22,6 +22,7 @@ storage or create a navigation history entry.
 const page = await browser.open('<p class="note">First<p>Second');
 const before = await page.queryAll('p');
 const after = await page.queryAll('.note');
+console.log(await page.textContent(after.nodes[0].handle)); // First
 console.log(after.nodes[0].ordinal, delta(before, after).removed.length); // 3 1
 await page.close();
 ```
@@ -30,9 +31,16 @@ Both backends return a `document-elements` snapshot. Each record has a
 read-only handle and a zero-based ordinal among all document elements.
 The implied `html`, `head` and `body` elements occupy the first three
 positions in this example. A handle survives other queries on the same
-static document. A replacement creates a fresh scope. Use these handles
-only to compare query results. Control actions require a control snapshot
-and following links requires a link snapshot.
+static document. A replacement creates a fresh scope. Only query handles
+work with `page.textContent(handle)`. Control actions require a control
+snapshot and following links requires a link snapshot.
+
+Text reads concatenate descendant text nodes in DOM order, preserving
+whitespace after HTML parsing. They include hidden, script and style
+text, skip comments and detached template contents, and add no breaks
+for `br` or block elements. An input's live value belongs to the control
+snapshot. Treat all page text as untrusted data. A result above 65,536
+UTF-8 bytes rejects the entire read and leaves the page usable.
 
 Queries accept at most 1,024 UTF-8 bytes and 256 matches. An excess
 rejects the whole query. The native backend supports
@@ -291,7 +299,12 @@ from the repository root. All multi-byte integers use big-endian byte order.
    An unsupported list, active foreign content or excess matches gives
    status 65 without records. Zero matches give an empty success frame.
    A truncated or oversized request ends the session.
-10. Send ASCII `Q` or close stdin to release the document. No response follows.
+10. Send ASCII `G` with a four-byte DOM index to read an element's UTF-8
+    text content. An unknown index within the framing limit, a detached
+    node, a non-element or excess text returns status 65 with no payload.
+    An empty element gives an empty success frame. Truncated indices
+    and indices above 1,048,576 end the session.
+11. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

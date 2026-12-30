@@ -43,6 +43,28 @@ class SessionTests(unittest.TestCase):
                      timeout=5, check=True)
         self.assertEqual(result.stdout, READY + b"\0" + expected + READY + b"\0" + expected)
 
+    def test_element_text(self):
+        source = opening(b"<div>A<span>B</span>C</div>D")
+        def get(node):
+            return b"G" + pack(">I", node)
+        commands = get(0) + get(5) + get(1048576) + get(6) + get(4)
+        result = run(COMMAND, input=source + commands + b"Q", stdout=PIPE,
+                     timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED * 3 +
+                         b"\0" + opening(b"B") + b"\0" + opening(b"ABC"))
+        for invalid in [get(4)[:length] for length in range(1, 5)] + [get(1048577), get(0xffffffff)]:
+            result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
+    def test_element_text_rejects_detached_nodes(self):
+        source = opening(b"<div><template><b>hidden</b></template>live</div>")
+        # 5 is the template host, 6 its fragment, 7 the detached b.
+        commands = b"".join(b"G" + pack(">I", i) for i in (7, 6, 5, 4))
+        result = run(COMMAND, input=source + commands + b"Q", stdout=PIPE,
+                     timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED * 2 + READY +
+                         b"\0" + opening(b"live"))
+
     def test_find_does_not_activate_controls(self):
         source = opening(b"<input type=checkbox>")
         search = b"F" + opening(b"input")

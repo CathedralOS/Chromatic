@@ -310,6 +310,13 @@ textbox and checkbox records in ten fixtures against the corresponding
 subset of Chromium's AX tree. A disabled text input with readonly set
 reports disabled with the AX readonly field false.
 
+Agents can query a static document and use a document-scoped element
+handle to [read its text](../tools/automation/README.md#query-document-elements).
+The [DOM implementation](../source/subsystems/dom/text_content.omg)
+visits connected descendants in tree order. Tests on both backends cover
+hidden and inert content, UTF-8 response limits and stale handles.
+Rendered text, dynamic mutation and accessible names have separate semantics.
+
 The [static link projection](../source/subsystems/accessibility/anchors.omg)
 reads decoded names and hrefs from the native DOM. Agent tests compare ten
 link records across six static documents with pinned Chromium. Walk the

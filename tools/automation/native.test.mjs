@@ -378,3 +378,16 @@ test('query frames reject malformed records and recover after valid refusals', a
     await page.close();
   });
 });
+
+test('element text bindings and frame decoding fail closed', async () => {
+  const {textRequest, decodeText, querySnapshots} = await import('./queries.mjs');
+  const map = querySnapshots('native');
+  const [{handle}] = map.project([{id: 258, ordinal: 0}]).nodes;
+  assert.deepEqual([...textRequest(map.resolve(handle))], [71, 0, 0, 1, 2]);
+  assert.equal(decodeText(Buffer.alloc(0)), '');
+  assert.equal(decodeText(Buffer.from('\uFEFF')), '\uFEFF');
+  assert.throws(() => decodeText(Buffer.of(0xff)), TypeError);
+  assert.throws(() => decodeText(Buffer.alloc(65537)), RangeError);
+  map.clear();
+  assert.throws(() => map.resolve(handle), /stale/);
+});

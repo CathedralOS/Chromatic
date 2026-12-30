@@ -135,6 +135,7 @@ function documentSession({page, close}) {
 
   return {
     queryAll: queries.queryAll,
+    textContent: queries.textContent,
     links: async () => links.project(accessibilityLinks(await tree())),
     snapshot,
     click: handle => act(handle, 'click'),
