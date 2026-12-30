@@ -583,9 +583,11 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/8a0884735154104b5172ddb0c054bf840a31ceda)
+Check out [Network](https://github.com/CathedralOS/Network/commit/c43552368b46f3154a64c63c4f693c993e9a3f3e)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
-beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl and OpenSSL 3.
+beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
+and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
+`python3-h2`) for an independent HTTP/2 peer.
 Run `python3 tools/verify.py hosted` for the recorded profile. It checks
 that both siblings are clean Git checkouts at the exact revisions before
 building and running the following commands. This check detects revision
@@ -666,11 +668,29 @@ An optional `integrity` attribute may accompany these two attributes in
 any order. Before sending any stylesheet request, check all metadata,
 check the link count against the digest count and
 resolve every href against the final document URL. Reject any forbidden
-origin at this stage. Load sheets serially. Each must have status 200,
+origin at this stage. The `stylesheet` mode loads sheets serially. Each must have status 200,
 exactly text/css and its own matching digest. A failed check stops further
 requests. Each verified sheet joins the cascade at its link's position.
 CSS bytes never pass through the HTML tokenizer. A caller should bound the
 whole run as shown above, including all redirects.
+
+Use `parallel` in place of `stylesheet` to authorize concurrent GETs to the
+same origin. All initial requests can reach the peer before any stylesheet
+pin is checked. Choose this only when the resources are independent and
+you permit that disclosure. Requests share one cookie snapshot. Apply
+response cookie changes in document order. Follow allowed redirects
+individually after the batch, checking the grant again at each hop.
+These requests bypass the resource cache. A failed check produces no PNG.
+The profile allows up to 128 KiB encoded and 64 KiB decoded per sheet.
+The initial group and each redirected fetch have a ten-second deadline.
+Set an external deadline for the entire render.
+
+With HTTP/2 the provider can multiplex the initial requests. The hosted
+test waits for both stylesheet requests on one connection before sending
+gzip responses in reverse order. It checks pixels against inline CSS and
+checks that a failed caller pin withholds the entire image. HTTP/1.1
+connections are also allowed.
+
 For a link with `integrity="sha384-…"`, supply the standard padded
 base64 digest of the decoded stylesheet. Generate it locally with
 `openssl dgst -sha384 -binary style.css | openssl base64 -A`. This strict
