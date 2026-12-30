@@ -104,6 +104,19 @@ class DocumentQueries(unittest.TestCase):
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
 
+    def test_typed_siblings(self):
+        names = ('i', 'b', 'x-a')
+        groups = []
+        for tags in product(names, repeat=4):
+            siblings = 'gap<!--c-->'.join(f'<{tag}></{tag}>' for tag in tags)
+            groups.append('<section>' + siblings + '</section>')
+        queries = [f'section > {tag}:{position}-of-type'
+                   for tag in ('*', *names) for position in ('first', 'last', 'only')]
+        queries.extend(['i:first-of-type + b', 'b:last-of-type ~ x-a:only-of-type',
+                        ':first-child:only-of-type', 'i:first-of-type:last-of-type',
+                        'b:first-of-type, x-a:last-of-type', 'section:only-of-type'])
+        self.compare([{"html": "<!doctype html>" + "".join(groups), "selectors": queries}])
+
     def test_control_products(self):
         # Compare the whole ordered result set for all 64 combinations
         # of six independent boolean attributes in a single document.

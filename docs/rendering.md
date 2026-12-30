@@ -141,6 +141,15 @@ checks `:first-child`, `:last-child` and `:only-child` against element
 siblings in the parsed tree. For example, `main > i:only-child` still
 matches the `i` in `<main>before<i></i>after</main>`.
 
+The [typed sibling selectors](https://drafts.csswg.org/selectors-4/#typed-child-index)
+`:first-of-type`, `:last-of-type` and `:only-of-type` compare HTML local
+names. In `<main><i></i><b></b><i class=x></i></main>`, the `b` is the
+only element of its type. The last `i` matches `.x:last-of-type`. The
+earlier `i` prevents `.x:first-of-type` even though it has no class.
+Each compound requests only the directions it needs. A walk ends at the
+first same-name sibling or the parent boundary. Many distinct names under
+one parent can still require quadratic work across a whole query.
+
 The `:empty` query follows pinned Chromium. A child element or any nonempty
 text node prevents a match, including whitespace-only text. Comments,
 processing instructions and detached template contents do not. The
@@ -189,7 +198,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 150 | 0 | 43 | 5 |
+| Native | 193 | 158 | 0 | 35 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh
