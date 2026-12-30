@@ -15,10 +15,19 @@ leaves that state intact. Layout and snapshots read the same rows. The initial s
 inputs with simple wrappers.
 The projection resolves names after reading the entire input tag, so
 attribute order cannot change the role or its name. Within this subset
-the first nonblank `aria-label` or `title` wins. Textboxes then try
+a nonblank `aria-label` wins. Next comes a wrapping label, then a
+nonblank `title`. Textboxes then try
 `placeholder` followed by `aria-placeholder`, skipping empty strings.
 Checkboxes ignore both. The HTML `name` attribute never supplies this
 name. Editing the live value leaves the name and handle intact.
+
+A [wrapping label](../source/subsystems/accessibility/wrapping_label.omg)
+can contain one direct input and up to one text node before or after
+it. For example, `<label> Name <input title="Fallback"></label>` gives
+the field the name `Name`. Leading and trailing ASCII whitespace in
+label text is removed. Even an empty label takes precedence over
+title and placeholder. These snapshots keep the input handle. They
+confer no new geometry or action support.
 
 The [control name formatter](../source/subsystems/accessibility/control_names.omg)
 collapses each run of ASCII whitespace to one space, preserving a space at
@@ -34,9 +43,10 @@ reads retain the decoded attribute bytes. Text field values keep tabs
 and spaces.
 
 The [pinned AX comparison](../tests/automation/agent/controls.mjs)
-checks 52 records across 13 documents. A separate [action test](../tests/automation/agent/names.mjs)
+checks 64 records across 17 documents. A separate [action test](../tests/automation/agent/names.mjs)
 checks names after filling a field and activating a checkbox.
-Unsupported markup and associated labels reject the projection. Passing this
+Explicit `for` associations, multiple children beyond that subset and
+unsupported markup reject the projection. Passing this
 check says nothing about visibility, focus or actionability.
 
 ```sh

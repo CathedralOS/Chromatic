@@ -178,6 +178,25 @@ test('decoder rejects malformed control records without changing prior handles',
   assert.deepEqual(decode(valid), snap);
 });
 
+test('ambiguous and unsupported labels reject the entire projection', async () => {
+  await withBrowser({backend}, async ({open}) => {
+    for (const source of [
+      '<label for=x>Name</label><input id=x>',
+      '<label for=x>Name<input id=x></label>',
+      '<label>Name<input><input></label>',
+      '<label>A<input>B</label>',
+      '<label><div>Nested<input></div></label>',
+      '<label hidden>Hidden<input></label>',
+      '<label>Unassociated</label>',
+    ]) {
+      const page = await open('<input>' + source);
+      await assert.rejects(page.snapshot(), /control projection/);
+      assert.ok(await page.query('input'));
+      await page.close();
+    }
+  });
+});
+
 test('activation rejects out-of-scope, disabled, wrapped and unsupported controls', async () => {
   const checkbox = '<input type=checkbox>';
   await withBrowser({backend}, async ({open}) => {
@@ -195,7 +214,8 @@ test('activation rejects out-of-scope, disabled, wrapped and unsupported control
     const stable = await page.snapshot();
     assert.ok(stable.nodes[1].disabled);
     assert.ok(stable.nodes.every(node => !node.focused && node.checked !== 'true'));
-    for (const html of [checkbox.repeat(40), '<div>' + checkbox + '</div>']) {
+    for (const html of [checkbox.repeat(40), '<div>' + checkbox + '</div>',
+                        '<label>' + checkbox + ' Agree</label>']) {
       const unsupported = await open(html);
       const original = await unsupported.snapshot();
       const handle = original.nodes[0].handle;

@@ -185,6 +185,15 @@ test('native control records match the textbox and checkbox subset of pinned AX'
     '<input aria-label="Duplicated"><input aria-label="Duplicated">',
     '<input aria-label="Shown"><template><input aria-label="Hidden"></template>' +
       '<input type=checkbox aria-label="After">',
+    '<label>  A &amp;\tB  <input title=T placeholder=P></label>' +
+      '<label><input title=T value=V>   After \n</label><label>雪<input readonly></label>',
+    '<label> First <input aria-label=" Override "></label>' +
+      '<label> Second <input aria-label=" " title=T></label><label><input> A&nbsp; B </label>',
+    '<label><input title=T></label><label> <input placeholder=P></label>' +
+      '<label><input aria-placeholder=H>\t\n</label>',
+    '<label> Agree <input type=checkbox checked></label>' +
+      '<label><input type=checkbox disabled> Decline </label>' +
+      '<label> Hidden name <input type=checkbox aria-label=Choice></label>',
     '<input aria-label="  A \t B  " value=" a  b "><input type=checkbox title="One&#13;Two">' +
       '<input aria-label="\t&#11;" title="  Fallback"><input placeholder="A&#13;\nB">' +
       '<input aria-placeholder="A&#13;\nB"><input placeholder="\n&#13;" aria-placeholder=" Hint ">' +
@@ -215,6 +224,10 @@ test('native control records match the textbox and checkbox subset of pinned AX'
   const expected = await project('chromium');
   assert.deepEqual(expected.find(records => records.length === 12).map(record => record.name),
     ['A', 'A', 'T', 'P', 'P', 'H', '', 'T', '', 'A & B', 'T', '雪']);
+  assert.deepEqual(expected.slice(-6, -2).map(records => records.map(record => record.name)), [
+    ['A & B', 'After', '雪'], [' Override ', 'Second', 'A\u00a0 B'],
+    ['', '', ''], ['Agree', 'Decline', 'Choice'],
+  ]);
   assert.deepEqual(expected.at(-2).map(record => record.name),
     [' A B ', 'One Two', ' Fallback', 'AB', 'A B', ' Hint ', '  ', '  ', '  ',
       ' a b ', 'a\u000bb', 'a b', 'Linebreak', 'a b', '', '\x01PSQ']);
