@@ -26,7 +26,9 @@ def main():
             data = fixture(n, distinct)
             selectors = [":first-child[hidden]", ":only-of-type[hidden]"]
             if args.positions:
-                selectors.extend([f":nth-last-child({n + 1})", ":nth-last-of-type(1)[hidden]"])
+                selectors.extend([f":nth-last-child({n + 1})", ":nth-last-of-type(1)[hidden]",
+                                  f":nth-last-child({n + 1}):nth-of-type(1)"])
+            controls = {}
             for selector in selectors:
                 for binary in args.binaries:
                     command = [binary.resolve(), "query", selector]
@@ -37,6 +39,10 @@ def main():
                     if args.mappings:
                         trace = ["strace", "-qq", "-e", "mmap,munmap", *command]
                         report.update(mappings(measure(trace, data, b"3\n")[1], False))
+                        # All queries parse the same document and return one hit.
+                        # The first query needs no numeric or typed positions.
+                        control = controls.setdefault(binary, report["total_mapped_bytes"])
+                        report["extra_mapped_bytes"] = report["total_mapped_bytes"] - control
                     print(json.dumps(report), flush=True)
 
 

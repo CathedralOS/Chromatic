@@ -25,7 +25,8 @@ public data Status [copy] {
 machine visit(
     store: @|tree|::Store,
     selector: @[u8],
-    positions: @[|ranks|::Row],
+    positions: @[|ranks|::ChildRow],
+    types: @[|ranks|::TypeRow],
     parts: @[|complex|::Part],
     results: @mutable |buffer|::DynamicBuffer<Hit>,
     limit: u64,
@@ -48,22 +49,24 @@ machine visit(
             let node: |tree|::Node = nodes[id];
             let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
             match {
-                !(node.kind in |tree|::Kind::Element) -> visit(store, selector, positions, parts, results, limit, first_only, next, ordinal, remaining - 1),
+                !(node.kind in |tree|::Kind::Element) ->
+                    visit(store, selector, positions, types, parts, results, limit, first_only, next, ordinal, remaining - 1),
                 !(node.space in |tree|::Space::Html) -> Status::Unsupported,
                 node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Status::InvalidTree,
                 // Keep validating the active document after a first hit.
                 // A later foreign element still invalidates the response.
-                first_only && results.length != 0 -> visit(store, selector, positions, parts, results, limit, first_only, next, ordinal + 1, remaining - 1),
+                first_only && results.length != 0 ->
+                    visit(store, selector, positions, types, parts, results, limit, first_only, next, ordinal + 1, remaining - 1),
                 _ -> {
                     let rank: u64 = match parts.length == 0 {
                         true -> |selectors|::match_in_mode(store.mode, selector, @bytes[node.start..node.name_end], @bytes[node.name_end + 1..node.stop]),
-                        false -> |relationships|::matches(store, selector, positions, parts, id)
+                        false -> |relationships|::matches(store, selector, positions, types, parts, id)
                     };
                     match {
                         rank == 0 -> Status::Unsupported,
                         rank > 1 && results.length >= limit -> Status::Limit,
                         rank > 1 && !|buffer|::push_in_place::<Hit>(results, Hit { id: id, ordinal: ordinal }) -> Status::Exhausted,
-                        _ -> visit(store, selector, positions, parts, results, limit, first_only, next, ordinal + 1, remaining - 1)
+                        _ -> visit(store, selector, positions, types, parts, results, limit, first_only, next, ordinal + 1, remaining - 1)
                     }
                 }
             }
@@ -72,21 +75,42 @@ machine visit(
     status
 }
 
-machine needs_index(
+data Sizes [copy] {
+    children: u64;
+    types: u64;
+}
+
+machine sizes(
     parts: @[|complex|::Part],
-    typed_only: bool8
-) -> bool8
+    count: u64,
+    needed: Sizes
+) -> Sizes
     terminates by parts.length
     reaches none
 {
-    transition {
-        parts.length == 0 -> false,
-        parts[0].needs.earlier_type || parts[0].needs.later_type -> true,
-        !typed_only && parts[0].needs.position -> true,
-        _ -> needs_index(@parts[1..], typed_only)
-    }
+    mutable next: Sizes = needed;
+    let result: Sizes = match {
+        parts.length == 0 || (needed.children != 0 && needed.types != 0) -> needed,
+        _ -> {
+            match parts[0].needs.position {
+                true -> {
+                    next.children = count;
+                },
+                false -> {}
+            };
+            match parts[0].needs.earlier_type || parts[0].needs.later_type {
+                true -> {
+                    next.types = count;
+                },
+                false -> {}
+            };
+            sizes(@parts[1..], count, next)
+        }
+    };
+    result
 }
 
+// Zero length creates an empty owner without mapping any pages.
 machine indexed(
     store: @|tree|::Store,
     selector: @[u8],
@@ -95,23 +119,48 @@ machine indexed(
     limit: u64,
     first_only: bool8,
     first: |traversal|::Position,
-    count: u64
+    count: u64,
+    needed: Sizes
 ) -> Status
     requires count > 0
     reaches |virtual_memory|::OsPageMemory
 {
-    let status: Status = match |buffer|::allocate_zeroed::<|ranks|::Row>(count) {
+    let status: Status = match |buffer|::allocate_zeroed::<|ranks|::ChildRow>(needed.children) {
         |buffer|::CreateOutcome::Failed -> Status::Exhausted,
         |buffer|::CreateOutcome::Ok { buffer as owned } -> {
-            mutable scratch: |buffer|::DynamicBuffer<|ranks|::Row> = move owned;
-            let result: Status = match |ranks|::build(store, needs_index(parts, true), |buffer|::as_mut_slice::<|ranks|::Row>(@mutable scratch)) {
-                |ranks|::Result::Invalid -> Status::InvalidTree,
-                |ranks|::Result::Unsupported -> Status::Unsupported,
-                |ranks|::Result::Ready ->
-                    visit(store, selector, |buffer|::as_slice::<|ranks|::Row>(@scratch), parts, results, limit, first_only, first, 0, count - 1)
+            mutable children: |buffer|::DynamicBuffer<|ranks|::ChildRow> = move owned;
+            let outcome: Status = match |buffer|::allocate_zeroed::<|ranks|::TypeRow>(needed.types) {
+                |buffer|::CreateOutcome::Failed -> Status::Exhausted,
+                |buffer|::CreateOutcome::Ok { buffer as acquired } -> {
+                    mutable types: |buffer|::DynamicBuffer<|ranks|::TypeRow> = move acquired;
+                    let result: Status = match |ranks|::build(
+                            store,
+                            |buffer|::as_mut_slice::<|ranks|::ChildRow>(@mutable children),
+                            |buffer|::as_mut_slice::<|ranks|::TypeRow>(@mutable types)
+                        ) {
+                        |ranks|::Result::Invalid -> Status::InvalidTree,
+                        |ranks|::Result::Unsupported -> Status::Unsupported,
+                        |ranks|::Result::Ready ->
+                            visit(
+                                store,
+                                selector,
+                                |buffer|::as_slice::<|ranks|::ChildRow>(@children),
+                                |buffer|::as_slice::<|ranks|::TypeRow>(@types),
+                                parts,
+                                results,
+                                limit,
+                                first_only,
+                                first,
+                                0,
+                                count - 1
+                            )
+                    };
+                    |buffer|::release::<|ranks|::TypeRow>(move types);
+                    result
+                }
             };
-            |buffer|::release::<|ranks|::Row>(move scratch);
-            result
+            |buffer|::release::<|ranks|::ChildRow>(move children);
+            outcome
         }
     };
     status
@@ -131,13 +180,14 @@ machine collect(
     |buffer|::clear::<Hit>(results);
     let nodes: @[|tree|::Node] = |tree|::nodes(store);
     // The 1024-byte session and CLI limit admits at most 512 compounds.
-    mutable empty: [|ranks|::Row; 1];
+    mutable empty: [|ranks|::ChildRow; 1];
+    mutable no_types: [|ranks|::TypeRow; 1];
     mutable parts: [|complex|::Part; 512];
     let first: |traversal|::Position = |traversal|::document(nodes);
     let status: Status = match {
         nodes.length == 0 || first.failed -> Status::InvalidTree,
         |selectors|::match_in_mode(store.mode, selector, "html", "") != 0 ->
-            visit(store, selector, @empty[..0], @parts[..0], results, limit, first_only, first, 0, nodes.length - 1),
+            visit(store, selector, @empty[..0], @no_types[..0], @parts[..0], results, limit, first_only, first, 0, nodes.length - 1),
         _ ->
             match |complex|::parse(selector, @mutable parts[..]) {
                 |complex|::Parse::Unsupported -> Status::Unsupported,
@@ -145,8 +195,14 @@ machine collect(
                 |complex|::Parse::Ready { count } ->
                     match {
                         count == 0 || count > parts.length -> Status::Unsupported,
-                        needs_index(@parts[..count], false) -> indexed(store, selector, @parts[..count], results, limit, first_only, first, nodes.length),
-                        _ -> visit(store, selector, @empty[..0], @parts[..count], results, limit, first_only, first, 0, nodes.length - 1)
+                        _ -> {
+                            let needed: Sizes = sizes(@parts[..count], nodes.length, Sizes { children: 0, types: 0 });
+                            match needed.children != 0 || needed.types != 0 {
+                                true -> indexed(store, selector, @parts[..count], results, limit, first_only, first, nodes.length, needed),
+                                false ->
+                                    visit(store, selector, @empty[..0], @no_types[..0], @parts[..count], results, limit, first_only, first, 0, nodes.length - 1)
+                            }
+                        }
                     }
             }
     };
