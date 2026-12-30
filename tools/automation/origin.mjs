@@ -155,8 +155,8 @@ export async function withOrigin(options, run) {
       /[\0-\x20#]/.test(profileSocket) || URL.parse(profileSocket)?.href !== profileSocket)) {
     throw new TypeError('Invalid profile socket grant');
   }
-  const cors = 'cors' in options ? authorizeCors(origin, options.cors, numeric, http3Source) : undefined;
-  if (cors && (tunnel || resolver || shared || subscription || stylesheets || serverEvents || webSockets)) {
+  const cors = 'cors' in options ? authorizeCors(origin, options.cors, numeric, http3Source, Boolean(resolver)) : undefined;
+  if (cors && (tunnel || (resolver && cors.mode !== 'cors-stream') || shared || subscription || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible CORS grant');
   }
   const transfer = 'transfer' in options ? authorizeTransfer(origin, options.transfer, http3) : undefined;
@@ -197,7 +197,7 @@ export async function withOrigin(options, run) {
   }
   if (sites) args.push(...sites.args);
   else if (pageCache) args.push('page-cache');
-  if (cors) args.push(cors.mode);
+  if (cors) args.push(resolver ? 'signed-cors' : cors.mode);
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');

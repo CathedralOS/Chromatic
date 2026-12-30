@@ -194,7 +194,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/821cdab121375b17daef88b9b4095ef784072f6f/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/a2d300dd70ebdcb22c3cfb588d9bfcc2a079bef6/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -223,6 +223,32 @@ A second TLS peer withholds its reply after reading a complete DNS
 question. Both browser transports interrupt a pending navigation and
 a pool submission on IPv4 and IPv6. The tests check resolver closure
 and a passive origin socket for any TCP connection or QUIC datagram.
+
+### Read a second signed origin
+
+A page with a separate API can use [streamed CORS](#stream-a-shared-response)
+on either signed transport. Give the launcher the same `dnssec` settings
+and an exact `cors` grant with `stream: true`. The API has its own
+numeric peer, TLS identity and URL. The page may use same-origin
+credentials. The API never receives them. This option permits GET and
+explicit OPTIONS only. Leave stylesheets, redirects on the API request,
+preflight caching, byte ranges, events and PUT disabled.
+
+A successful page visit retains the signed address expiry. Before each
+read, the worker requires that page grant to be live and validates
+the API peer through a fresh DNSSEC lookup using the approved resolver.
+A page with zero TTL can load but cannot authorize a subsequent read.
+A changed or unsigned API address never reaches TLS. Revisit the page
+to refresh an expired grant. There is no renewal or transport fallback
+during a read.
+
+One 30-second budget covers validation, preflight and decoded body
+delivery. Both signed lifetimes cap that budget, including elapsed
+lookup time. A failed or cancelled lookup cannot expose a response.
+The [dashboard test](../tests/signed_dashboard.py) uses a separately
+signed graph API, filters headers and verifies the page cookie stays
+private. It also pauses its local resolver during the second lookup
+and holds a preflight past the API expiry.
 
 ### Validated QUIC
 
@@ -458,6 +484,12 @@ exposed CRLF header lines and up to 65,536 body bytes. A refused read
 has envelope status 1 and zero payload. Invalid command scope or framing
 ends the session.
 
+For a [signed API read](#read-a-second-signed-origin), use startup
+argument `signed-cors` on the DNSSEC worker. Append it after the resolver
+arguments and any HTTP/3 interface. Use the same four fields and
+runtime word as `cors-stream`. The worker rejects ungranted preflight
+and invalid header bytes before DNS contact.
+
 For `cors-follow`, append a four-byte big-endian count from 1 to 5.
 Each entry has three length-prefixed fields in order. Send the exact
 canonical HTTPS URL, numeric peer and a single raw OPTIONS byte (0 or
@@ -547,7 +579,8 @@ drops unread events and completes a pending read.
 The [TCP worker](../targets/origin/cors.omg) and [HTTP/3 worker](../targets/origin_quic/cors.omg)
 allow a trusted application to read or [write once](#write-once) to one exact resource on a second
 HTTPS origin. Configure it on a direct numeric profile with ordinary,
-unstyled navigation. The workers share the [startup grant and response
+unstyled navigation. Plain streamed GET can also use a
+[signed profile](#read-a-second-signed-origin). The workers share the [startup grant and response
 framing](../targets/navigation/cors.omg).
 The [launcher](../tools/automation/cors.mjs) snapshots the fixed `cors`
 grant at startup. Never derive this grant from page content.
@@ -582,7 +615,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/821cdab121375b17daef88b9b4095ef784072f6f/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/a2d300dd70ebdcb22c3cfb588d9bfcc2a079bef6/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

@@ -11,6 +11,7 @@ import time
 import unittest
 
 import origin
+from signed_dashboard import SignedDashboard
 
 
 ZONE = """$ORIGIN signed.example.net.
@@ -19,6 +20,7 @@ $TTL 300
 @ IN NS ns
 ns IN A 192.0.2.1
 app IN CNAME edge
+graph IN A 127.0.0.1
 short 2 IN CNAME edge
 zero 0 IN A 127.0.0.1
 edge IN A 127.0.0.1
@@ -51,7 +53,7 @@ auth-zone:
 """
 
 
-class SignedZone:
+class SignedZone(SignedDashboard):
     transport = 'https'
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -89,6 +91,7 @@ class SignedZone:
         with self.log.open("wb") as log:
             server = subprocess.Popen([shutil.which("unbound") or "/usr/sbin/unbound", "-d", "-c", "unbound.conf"],
                                       cwd=self.directory, stdout=log, stderr=log)
+        self.forwarder = server
         self.addCleanup(server.wait, 5)
         self.addCleanup(server.kill)
         for _ in range(100):
@@ -257,7 +260,7 @@ class Validated(SignedZone, unittest.TestCase):
         worker = origin.ROOT / "build/targets/origin_dnssec/chromatic_origin_dnssec"
         grant = [f"https://app.signed.example.net:{self.port}", self.peer, self.app_ca, "omit", self.peer,
                  str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor]
-        for mode in ("cors-put", "sites", "site-styles"):
+        for mode in ("cors-put", "cors-stream", "cors-follow", "signed-cors", "sites", "site-styles"):
             result = subprocess.run([worker, *grant, mode], input=bytes(4), timeout=4, capture_output=True)
             self.assertEqual((result.returncode, result.stdout), (64, b""))
         for argument_index, value in [(3, "socket"), (4, "localhost"), (4, "127.1"), (4, "::"), (5, "0"), (5, "65536"),

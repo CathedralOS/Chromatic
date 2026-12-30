@@ -16,45 +16,84 @@ use {chromatic_navigation}/grants.omg;
 use {network_racing}/race.omg;
 use {omega}/language/core/process/process_exit.omg as proc;
 use worker.omg;
+use {chromatic_navigation}/cors.omg as cross;
+use {network_hosted_cors}/follow.omg;
+use {network_hosted_cors}/permit.omg;
+use cors.omg;
+
+data Settings {
+    resolver: |grants|::Resolver;
+    resource: |cross|::Permission;
+}
+
+data Profile {
+    browser: |browser|::Browser;
+    page: |secure|::Visit;
+}
 
 machine main()
     blocks?
     terminates?
 {
     mutable grant: |worker|::Grant;
-    mutable resolver: |grants|::Resolver;
+    mutable settings: Settings;
+    mutable empty: |follow|::Routes;
     let status: i32 = |worker|::authorize(@mutable grant, 10);
+    let source_length: u64 = grant.origin_length;
     let result: i32 = match {
         status != 0 -> status,
-        grant.socket || grant.events || grant.stream != |worker|::ProfileStream::None || !|grants|::configure(@mutable resolver, @grant.ca, grant.ca_length) ->
+        grant.socket || grant.events || grant.stream != |worker|::ProfileStream::None || source_length >= 268 || !|grants|::configure(@mutable settings.resolver, @grant.ca, grant.ca_length) ->
             64,
-        _ -> blocks? |worker|::run::<|grants|::Resolver,
-        |browser|::Browser, Validated>(@resolver, @grant)
+        grant.cors != |cross|::Delivery::None && (grant.cors != |cross|::Delivery::Stream || !(blocks? |cross|::authorized_read::<|follow|::Routes, |follow|::add>(@mutable settings.resource, @mutable empty, @grant.origin[..source_length], 0))) ->
+            64,
+        _ -> blocks? |worker|::run::<Settings,
+        Profile, Validated>(@settings, @grant)
     };
     |proc|::ProcessExit::exit_process(result)
 }
 
-Validated satisfies |worker|::Transport<|grants|::Resolver, |browser|::Browser> {
+Validated satisfies |worker|::Transport<Settings, Profile> {
     machine revoke(
-        profile: @mutable |browser|::Browser
+        profile: @mutable Profile
     ) {
-        |browser|::revoke(profile)
+        profile.page = |secure|::Visit { .. };
+        |browser|::revoke(@mutable profile.browser)
     }
 
     machine profile_command(
-        settings: @|grants|::Resolver,
-        app: @mutable |browser|::Browser,
+        settings: @Settings,
+        profile: @mutable Profile,
         grant: @|worker|::Grant
     ) -> i32
         blocks?
         terminates?
     {
-        64
+        let origin_length: u64 = settings.resource.origin_length;
+        let identity_length: u64 = settings.resolver.identity_length;
+        mutable channel: |grants|::Channel;
+        let code: i32 = match {
+            grant.cors != |cross|::Delivery::Stream || origin_length >= 268 || identity_length >= 254 -> 64,
+            _ -> {
+                let lease: |secure|::Lease = blocks? |secure|::check_peer::<|grants|::Channel, |grants|::Monitor::active>(
+                    @profile.page,
+                    @settings.resource.address[..origin_length],
+                    settings.resource.peer,
+                    @settings.resolver.settings,
+                    @settings.resolver.identity[..identity_length],
+                    |cross|::TOTAL_MS,
+                    @mutable channel
+                );
+                mutable empty: |follow|::Routes;
+                mutable fresh: |permit|::Cache;
+                blocks? |cors|::read(@settings.resource, @empty, @mutable profile.browser, @mutable fresh, grant, |secure|::remaining_ms(@lease))
+            }
+        };
+        code
     }
 
     machine submit(
-        resolver: @|grants|::Resolver,
-        app: @mutable |browser|::Browser,
+        settings: @Settings,
+        profile: @mutable Profile,
         grant: @|worker|::Grant,
         operation: |worker|::Operation,
         request: @mutable |exchange|::Request
@@ -63,14 +102,15 @@ Validated satisfies |worker|::Transport<|grants|::Resolver, |browser|::Browser> 
         blocks?
         terminates?
     {
+        profile.page = |secure|::Visit { .. };
         let sheets: u64 = |exchange|::count(request);
         let outcome: u8 = match operation {
-            |worker|::Operation::Page -> blocks? resolve(resolver, app, grant, false, @mutable request.jobs[..]),
-            |worker|::Operation::Pool { count, maximum } -> blocks? pool(resolver, app, grant, request, count, maximum),
+            |worker|::Operation::Page -> blocks? resolve(@settings.resolver, profile, grant, false, @mutable request.jobs[..]),
+            |worker|::Operation::Pool { count, maximum } -> blocks? pool(@settings.resolver, @mutable profile.browser, grant, request, count, maximum),
             |worker|::Operation::Ordered -> |nav|::REFUSED,
             |worker|::Operation::Sheets ->
                 match sheets > 0 && sheets <= 8 {
-                    true -> blocks? resolve(resolver, app, grant, true, @mutable request.batch.jobs[..sheets]),
+                    true -> blocks? resolve(@settings.resolver, profile, grant, true, @mutable request.batch.jobs[..sheets]),
                     false -> |nav|::REFUSED
                 }
         };
@@ -126,7 +166,7 @@ machine pool(
 
 machine resolve(
     resolver: @|grants|::Resolver,
-    app: @mutable |browser|::Browser,
+    profile: @mutable Profile,
     grant: @|worker|::Grant,
     resources: bool8,
     jobs: @mutable [|nav|::Resource]
@@ -147,7 +187,7 @@ machine resolve(
         _ -> {
             let visit: |secure|::Visit = blocks? |secure|::watch::<|grants|::Channel, |grants|::Monitor::active>(
                 mode,
-                app,
+                @mutable profile.browser,
                 grant.credentials,
                 1,
                 @grant.origin[..origin_length],
@@ -158,6 +198,12 @@ machine resolve(
                 jobs,
                 @mutable channel
             );
+            match !resources && visit.outcome == |nav|::OK {
+                true -> {
+                    profile.page = visit;
+                },
+                false -> {}
+            };
             visit.outcome
         }
     };
