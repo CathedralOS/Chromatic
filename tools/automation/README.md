@@ -56,6 +56,23 @@ and `page.getAttributeNS(handle, namespace, local)`.
 Control actions require a control
 snapshot and following links requires a link snapshot.
 
+Use `await page.matches(handle, selector)` to check an element you
+already have. This returns a boolean even when more than 256 elements
+match the selector. It accepts a current document-element handle.
+An unknown, stale or control handle rejects the request. Invalid
+selectors also reject. A valid selector that misses returns `false`.
+
+```js
+const item = await page.getElementById('save');
+if (item && await page.matches(item.handle, 'form > button:scope:enabled')) {
+  console.log('The save button is enabled');
+}
+```
+
+`:scope` refers to the supplied element. `:root` refers to the document
+element and `:target` follows the current fragment. A match gives no
+guarantee of visibility or actionability.
+
 CSS queries can cross SVG and MathML boundaries in an HTML document.
 Use the exact foreign name, for example
 `await page.query('svg > linearGradient')`. Use `svg[viewBox]` to check
@@ -423,6 +440,11 @@ from the repository root. All multi-byte integers use big-endian byte order.
    status 65 without records. Zero matches give an empty success frame.
    Send ASCII `M` with the same selector framing for just the first match.
    It returns zero or one record and validates the whole document.
+   For `matches`, send lowercase ASCII `m`, a four-byte DOM index and
+   the same selector field. Success contains the indexed element's
+   record for a match or no records for a miss. A disconnected or
+   non-element index within the framing limit returns status 65.
+   The native session consumes the selector before refusing that ID.
    A truncated or oversized request ends the session.
 10. Send ASCII `G` with a four-byte DOM index to read an element's UTF-8
     text content. An unknown index within the framing limit, a detached

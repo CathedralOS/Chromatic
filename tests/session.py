@@ -128,6 +128,20 @@ class SessionTests(unittest.TestCase):
             result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))
 
+    def test_matches_element(self):
+        source = opening(b'<main id=m><p></p><i></i></main>' + b'<br>' * 257)
+        def matches(node, selector):
+            return b'm' + pack('>I', node) + opening(selector)
+        subject = b'\0' + opening(pack('>II', 6, 5))
+        commands = (matches(6, b':root > body > main > p + :scope') + matches(6, b':scope > i') +
+                    matches(6, b'*') + matches(0, b'*') + matches(1048576, b'xyz') +
+                    matches(6, b'*, [') + matches(6, b'') + matches(6, b'i') + b'IQ')
+        reply = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(reply.stdout, READY + subject + READY + subject + UNSUPPORTED * 4 + subject + READY)
+        for partial in (b'', b'\0\0', pack('>I', 1048577), pack('>II', 6, 1025), pack('>II', 6, 3) + b'IQ'):
+            result = run(COMMAND, input=source + b'm' + partial, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_first_match(self):
         source = opening(b'<table><div id=Q></div></table>' + b'<br>' * 257)
         def first(selector):

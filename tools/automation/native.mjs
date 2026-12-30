@@ -5,7 +5,7 @@ import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {
-  idRequest, classRequest, tagRequest, tagNSRequest, queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
+  idRequest, classRequest, tagRequest, tagNSRequest, queryRequest, matchRequest, decodeMatches, textRequest, decodeText, attributeRequest, attributeNSRequest,
   decodeAttribute, querySnapshots,
 } from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
@@ -149,6 +149,14 @@ async function openSession(documents, assertActive, html, executable, profile, l
     getElementsByTagNameNS: (namespace, local) => timed(() => collect(tagNSRequest(namespace, local))),
     query: selector => find(selector, true),
     queryAll: selector => find(selector, false),
+    matches: (handle, selector) => timed(async () => {
+      const id = queries.resolve(handle);
+      const payload = await exchange(matchRequest(id, selector));
+      if (!payload) throw new Error('Unsupported native selector or element');
+      const rows = decodeMatches(payload);
+      if (rows.length > 1 || (rows.length && rows[0].id !== id)) throw new Error('Invalid element match');
+      return rows.length === 1;
+    }),
     textContent: handle => timed(async () => {
       const id = queries.resolve(handle);
       return decodeText(await exchange(textRequest(id)));

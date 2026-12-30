@@ -87,6 +87,11 @@ export function queryRequest(selector, first = false) {
   return field(first ? 77 : 70, selector); // M for the first match, F for all
 }
 
+export function matchRequest(id, selector) {
+  validate(selector);
+  return fieldsRequest(109, id, [selector]); // m
+}
+
 export function idRequest(key) {
   return field(89, key); // Y
 }
@@ -260,6 +265,22 @@ export function chromiumQueries(page) {
     const order = new Map(all.map((id, ordinal) => [id, ordinal]));
     return snapshots.project(nodeIds.map(id => ({id, ordinal: order.get(id)})));
   }
+  async function matches(handle, selector) {
+    validate(selector);
+    const {object} = await page('DOM.resolveNode', {nodeId: snapshots.resolve(handle)});
+    try {
+      // An input named "matches" can shadow the method on a form.
+      const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
+        objectId: object.objectId,
+        functionDeclaration: 'function (selector) { return Element.prototype.matches.call(this, selector); }',
+        arguments: [{value: selector}], returnByValue: true,
+      });
+      if (exceptionDetails || typeof result.value !== 'boolean') throw new Error('Could not match selector');
+      return result.value;
+    } finally {
+      await page('Runtime.releaseObject', {objectId: object.objectId});
+    }
+  }
   async function read(handle, attribute, namespace = null) {
     const {object} = await page('DOM.resolveNode', {nodeId: snapshots.resolve(handle)});
     try {
@@ -301,7 +322,7 @@ export function chromiumQueries(page) {
     return read(handle, local, namespaceValue(namespace));
   }
   return {
-    title, getElementById, getElementsByClassName, getElementsByTagName, getElementsByTagNameNS, query, queryAll,
+    title, getElementById, getElementsByClassName, getElementsByTagName, getElementsByTagNameNS, query, queryAll, matches,
     textContent: handle => read(handle, null),
     getAttribute, getAttributeNS, clear: snapshots.clear,
   };
