@@ -598,7 +598,7 @@ node --test tests/automation/*.test.mjs
 ## Native session protocol
 
 The experimental `build/chromatic session` command accepts one trusted static
-document on stdin and retains its DOM until close. Run `python3 tests/session.py -v`
+document on stdin and retains its DOM until close. Run `python3 -m tests.automation.session -v`
 from the repository root. All multi-byte integers use big-endian byte order.
 
 1. Send a four-byte unsigned length followed by exactly that many bytes

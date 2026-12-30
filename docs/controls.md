@@ -72,7 +72,7 @@ The projection accepts `required` on text and checkbox inputs. Use
 values. These are independent checks. A disabled required control can
 match the first selector and never the second. The DOM retains the
 original `value` and `checked` attributes for attribute queries.
-The [session tests](../tests/session.py) cover prefilled values,
+The [session tests](../tests/automation/session/controls.py) cover prefilled values,
 deletion, a rejected newline and an accepted space.
 
 The [HTML value sanitizer](../source/subsystems/html/forms/single_line.omg)
