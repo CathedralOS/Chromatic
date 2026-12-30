@@ -8,6 +8,7 @@ import {isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {withNative} from './native.mjs';
 import {networkJournal} from './events.mjs';
+import {socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 
 const executable = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
@@ -57,8 +58,8 @@ function decode(origin, bytes, id, styled) {
   return {html, navigation, linked};
 }
 
-export async function withOrigin({backend, origin, peer, caFile, credentials = 'omit', stylesheets = false, signal}, run) {
-  if (typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
+export async function withOrigin({backend, origin, peer, caFile, credentials = 'omit', stylesheets = false, webSockets = false, signal}, run) {
+  if (typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
       !text(peer, 63) || !isIP(peer) || peer.includes('%') ||
       !text(caFile, 4095) || !isAbsolute(caFile) || !['omit', 'same-origin'].includes(credentials)) {
     throw new TypeError('Invalid origin grant');
@@ -70,6 +71,7 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
   signal?.throwIfAborted();
   const child = spawn(executable, [origin, peer, caFile, credentials, ...(stylesheets ? ['styles'] : [])],
     {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
+  const sockets = webSockets && socketGroup(executable, origin, peer, caFile);
   const read = reader(child.stdout);
   const journal = networkJournal();
   let serial = 0;
@@ -78,6 +80,7 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
   const exited = new Promise(resolve => child.once('close', resolve));
   function stop() {
     failed = true;
+    if (sockets) sockets.abort();
     child.kill('SIGKILL');
   }
   signal?.addEventListener('abort', stop, {once: true});
@@ -150,12 +153,13 @@ export async function withOrigin({backend, origin, peer, caFile, credentials = '
     await guarded(async () => {
       if (!(await read(4)).equals(Buffer.from(stylesheets ? 'CHO2' : 'CHO1'))) throw new Error();
     });
-    return await withNative(run, undefined, undefined, {load, revision, events: journal.subscribe});
+    return await withNative(run, undefined, undefined, {load, revision, events: journal.subscribe, withSocket: sockets && sockets.withSocket});
   } finally {
     active = false;
     signal?.removeEventListener('abort', stop);
     if (!failed && child.stdin.writable) child.stdin.end(Buffer.alloc(4));
     const timer = setTimeout(stop, 500);
+    if (sockets) await sockets.shutdown();
     await exited;
     clearTimeout(timer);
     await queue;

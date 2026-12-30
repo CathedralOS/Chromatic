@@ -6,7 +6,8 @@ const grant = {backend: 'native', origin, peer, caFile};
 assert.match(origin, /^https:\/\/browser\.invalid:\d+$/);
 assert.ok(['127.0.0.1', '::1'].includes(peer));
 if (mode === 'styled' || mode === 'styled-h2') grant.stylesheets = true;
-if (mode === 'pages' || mode === 'styled') grant.credentials = 'same-origin';
+if (mode === 'socket') grant.webSockets = true;
+if (mode === 'socket' || mode === 'pages' || mode === 'styled') grant.credentials = 'same-origin';
 
 const controller = new AbortController();
 grant.signal = controller.signal;
@@ -17,6 +18,57 @@ await withOrigin(grant, async browser => {
   const offline = await browser.open('');
   assert.equal(offline.navigateURL, undefined);
   await offline.close();
+  if (mode === 'socket') {
+    const target = origin.replace('https:', 'wss:');
+    const page = await browser.openURL(origin + '/doc');
+    for (const path of ['ws://other.invalid/chat', 'wss://other.invalid/chat', target + '/#no']) {
+      await assert.rejects(browser.withSocket(path, () => {}), /Invalid/);
+    }
+    let closed;
+    const result = await browser.withSocket(target + '/chat?cursor=1', async chat => {
+      closed = chat;
+      assert.equal(await chat.receive(), 'hello 🌍');
+      const first = chat.receive();
+      await assert.rejects(chat.receive(), /pending/);
+      await assert.rejects(chat.send(Buffer.alloc(16385)), /16 KiB/);
+      await assert.rejects(chat.send('\ud800'), /text or bytes/);
+      const written = chat.send('café');
+      await assert.rejects(chat.send('interleaved'), /pending/);
+      await written;
+      assert.equal(await first, 'café');
+      await page.reload();
+      for (const message of [Buffer.from([0, 255, 1]), Buffer.alloc(16384, 120), '']) {
+        await chat.send(message);
+        assert.deepEqual(await chat.receive(), message);
+      }
+      return 42;
+    });
+    assert.equal(result, 42);
+    await assert.rejects(closed.send('late'), /ended/);
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let live = 0;
+    const sessions = Array.from({length: 4}, () => browser.withSocket(target + '/concurrent', async socket => {
+      assert.equal(await socket.receive(), 'ready');
+      if (++live === 4) started.resolve();
+      await release.promise;
+    }));
+    const settled = Promise.all(sessions);
+    await Promise.race([started.promise, settled]);
+    await assert.rejects(browser.withSocket(target + '/fifth', () => {}), /connection limit/);
+    release.resolve();
+    await settled;
+    await assert.rejects(browser.withSocket(target + '/idle', async chat => {
+      assert.equal(await chat.receive(), 'ready');
+      const pending = assert.rejects(chat.receive(), /stopped/);
+      controller.abort();
+      await pending;
+    }), /stopped/);
+    assert.equal((await page.snapshot()).nodes[0].name, 'Done');
+    await page.close();
+    return;
+  }
+  assert.equal(browser.withSocket, undefined);
   if (mode === 'plain') {
     const page = await browser.openURL(origin + '/layout');
     assert.equal((await page.navigation()).stylesheets, undefined);
@@ -145,7 +197,7 @@ await withOrigin(grant, async browser => {
 await assert.rejects(old.openURL(origin + '/end'), /ended/);
 if (mode === 'pages') {
   await withOrigin(grant, async browser => (await browser.openURL(origin + '/docs/new-profile')).close());
-  for (const change of [{origin: origin + '/'}, {peer: 'localhost'}, {credentials: 'include'}]) {
+  for (const change of [{origin: origin + '/'}, {peer: 'localhost'}, {credentials: 'include'}, {webSockets: 1}]) {
     await assert.rejects(withOrigin({...grant, ...change}, () => assert.fail()), /grant/);
   }
 }

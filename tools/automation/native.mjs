@@ -187,6 +187,10 @@ export async function withNative(run, fixtures, profile, origin) {
       ...(origin && {
         transportRevision: origin.revision,
         networkEvents: origin.events,
+        ...(origin.withSocket && {withSocket: (url, fn) => {
+          assertActive();
+          return origin.withSocket(url, fn);
+        }}),
         openURL: async url => {
           assertActive();
           const {html, navigation, linked} = await origin.load(url);
