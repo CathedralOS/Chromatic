@@ -412,6 +412,21 @@ class DocumentQueries(unittest.TestCase):
                                                   ('', ' i'))]
         self.compare([{"html": html, "selectors": queries}])
 
+    def test_relative_selectors(self):
+        html = ('<!doctype html><main lang=en><div id=a></div>gap<!--c--><div class=x>'
+                '<div><i title=") > ,"></i></div><input type=checkbox checked></div>'
+                '<div><i></i><i></i></div><template><p></p></template>'
+                '<svg><a href="ok"/></svg><math><mi>x</mi></math></main>')
+        arms = ['i', '.x', ':is(div, i)', ':nth-child(2)', ':last-of-type',
+                ':checked', ':link', '[title=") > ,"]', ':lang(en)', 'p']
+        selectors = [f'{head}:has({axis}{arm})'
+                     for head, axis, arm in product(('*', 'div'), ('', '> ', '+ ', '~ '), arms)]
+        selectors += ['main:has(i) > div:has(> i)', 'div:not(:has(i))', 'div:has(+ div) ~ div:has(i)',
+                      ':is(div:has(input), svg:has(a))', 'div:has(i), div:has(+ template)',
+                      r'div:\68 as( > /**/ i )', 'div:has(> i).x', 'main:HAS(> svg) > math:has(mi)']
+        self.assertEqual(len(set(selectors)), 88)
+        self.compare([{"html": html, "selectors": selectors}])
+
     def test_combinator_products(self):
         # All four relationships at each of three boundaries. Include
         # repeated candidates where the nearest partial match fails.

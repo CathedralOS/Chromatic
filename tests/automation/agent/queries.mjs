@@ -50,12 +50,16 @@ test('checked queries observe live input without rewriting HTML', async () => {
       const page = await browser.open('<input type=checkbox aria-label="Done">');
       assert.equal(await page.query(':checked'), null);
       const input = await page.query('input');
+      const body = await page.query('body');
+      assert.equal(await page.query('body:has(> :checked)'), null);
       const box = find(await page.snapshot(), 'checkbox', 'Done');
       await assert.rejects(page.matches(box.handle, ':checked'), /stale|Unknown/);
       assert.equal(await page.matches(input.handle, ':checked'), false);
       await page.click(box.handle);
       assert.equal(await page.matches(input.handle, 'input:scope:checked'), true);
       assert.deepEqual(await page.query(':checked'), input);
+      assert.deepEqual(await page.query('body:has(> :checked)'), body);
+      assert.deepEqual(await page.closest(input.handle, ':has(> :scope:checked)'), body);
       assert.deepEqual((await page.queryAll('input:checked')).nodes, [input]);
       assert.equal(await page.getAttribute(input.handle, 'checked'), null);
       assert.equal(find(await page.snapshot(), 'checkbox', 'Done').checked, 'true');
@@ -63,6 +67,7 @@ test('checked queries observe live input without rewriting HTML', async () => {
       assert.equal(await page.matches(input.handle, ':checked'), false);
       assert.equal(await page.query(':checked'), null);
       assert.deepEqual(await page.query('input:not(:checked)'), input);
+      assert.equal(await page.query('body:has(:checked)'), null);
       assert.equal(find(await page.snapshot(), 'checkbox', 'Done').checked, 'false');
       await page.close();
     });
@@ -287,6 +292,31 @@ test('closest checks the subject first and keeps scope while climbing', async ()
       assert.deepEqual(await page.closest(leaf.handle, 'form'), form);
       await page.replaceContent(html);
       await assert.rejects(page.closest(leaf.handle, '*'), /stale/);
+      await page.close();
+    });
+  }
+});
+
+test('relative selectors retain the original scope and the full active tree', async () => {
+  const html = '<!doctype html><main><div id=a></div>gap<!--c--><div id=b><p id=leaf></p></div>' +
+    '<template><p></p></template><svg><a href="ok"/></svg></main>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const first = await page.query('#a');
+      const parent = await page.query('#b');
+      const leaf = await page.query('#leaf');
+      assert.deepEqual(await page.closest(leaf.handle, ':has(> :scope)'), parent);
+      assert.deepEqual(await page.closest(leaf.handle, 'main:has(:scope)'), await page.query('main'));
+      assert.equal(await page.matches(parent.handle, 'div:has(:scope)'), false);
+      assert.equal(await page.matches(first.handle, 'div:has(+ #b)'), true);
+      assert.deepEqual(await page.queryWithin(parent.handle, 'main:has(> #a) > :scope > p'), leaf);
+      assert.equal(await page.query('template:has(p)'), null);
+      await page.setFragment('b');
+      assert.deepEqual(await page.query('div:has(~ :target)'), first);
+      assert.deepEqual(await page.query('svg:has(> :link)'), await page.query('svg'));
+      await assert.rejects(page.query('*, div:has(:has(p))'));
+      assert.deepEqual(await page.query('div:has(p)'), parent);
       await page.close();
     });
   }

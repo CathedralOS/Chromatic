@@ -629,6 +629,18 @@ class SelectorQueries(unittest.TestCase):
         for op in ('~=', '^=', '$=', '*='):
             self.assertEqual(query(source, f'[data-key{op}""]'), [])
 
+    def test_relative_limits(self):
+        # The last index bit belongs to the only matching selector.
+        selectors = [':has(z)'] * 63 + ['body:has(p)']
+        self.assertEqual(query('<p>', ','.join(selectors)), [2])
+        for invalid in [':has()', ':has(> )', ':has(::after)', ':has(:has(i))',
+                        ':has(div:unknown)', ':has(p, div)', ':has(div > i)',
+                        ':has(p):has(div)', ':has(p))', ':has(+ i', ','.join(selectors + [':has(i)'])]:
+            with self.subTest(selector=invalid):
+                result = run([ROOT / "build/chromatic", "query", "*, " + invalid], input=b"<p>",
+                             cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+
     def test_query_rejection_is_atomic(self):
         for args, html, code in [
             ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
