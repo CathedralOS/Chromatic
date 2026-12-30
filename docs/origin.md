@@ -171,7 +171,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/3e29b7c4fbd382ae8b1d970314e2b79079bd10a8/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/9d35a84f48cf7e4e56d31cd31f8dd97953c8cc36/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -425,7 +425,7 @@ marks a skipped tail. Status 3 includes redirects in this command. The
 hops on success. A malformed count, oversized URL or truncated tail ends
 the worker.
 
-For `cors`, `cors-stream`, `cors-permit`, `cors-events` or `cors-put` startup,
+For `cors`, `cors-stream`, `cors-permit`, `cors-events`, `cors-range` or `cors-put` startup,
 send four length-prefixed fields before the CHO1
 greeting. They contain the URL, numeric peer, one raw byte granting
 OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
@@ -441,12 +441,20 @@ at startup. At runtime follow word 65,533 with one length-prefixed
 nonempty body within the maximum. A second command, truncated body
 or invalid size ends the worker before another preflight can begin.
 
-For `cors-stream`, `cors-permit` and `cors-put`, each frame has a one-byte tag and a two-byte
+For `cors-range`, leave X-Requested-With empty. Append the inclusive
+first and last offsets as two unsigned eight-byte big-endian integers,
+then a four-byte big-endian part size. The [worker](../targets/navigation/ranges.omg)
+validates the [interval limits](#resume-a-byte-range) and requires
+OPTIONS permission 1 if multiple parts are possible. Command 65,533
+requests the next part and carries no offset or validator.
+
+For `cors-stream`, `cors-permit`, `cors-range` and `cors-put`, each frame has a one-byte tag and a two-byte
 big-endian payload length. Tag 1 carries the four-byte status and up to
 8,192 filtered CRLF bytes. Tag 2 carries 1 to 2,048 decoded bytes. Reply
 to each of these frames with one raw byte, 1 to continue or 0 to stop.
 Empty terminal frames signal complete (4), failure (5) or cancelled
-(6). A refusal sends only the failure frame. An invalid or missing
+(6). Only a range response may end with tag 7. This commits one
+part and permits a continuation. A refusal sends only the failure frame. An invalid or missing
 acknowledgement terminates the worker.
 
 Select `cors-permit` only with OPTIONS permission 1 and a nonempty
@@ -522,6 +530,7 @@ grant at startup. Never derive this grant from page content.
 | `allowOptions` | Explicit boolean permission for an OPTIONS preflight when required |
 | `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
 | `stream` | Optional literal `true` selects acknowledged streaming in place of the buffered call. |
+| `range` | Optional `{first, last, partSize}` grants [ordered byte ranges](#resume-a-byte-range). Omit all other optional fields. |
 | `putLimit` | Optional integer from 1 to 65,536 grants [one PUT](#write-once). Requires `allowOptions: true` and excludes all read options. |
 | `events` | Optional literal `true` selects [anonymous EventSource](#receive-cross-origin-events). Omit `stream` and `requestedWith`. Set `allowOptions` to false. |
 
@@ -543,7 +552,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/3e29b7c4fbd382ae8b1d970314e2b79079bd10a8/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/9d35a84f48cf7e4e56d31cd31f8dd97953c8cc36/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -605,6 +614,38 @@ before the callback. A failure, cancellation or end of the worker
 clears the entry. The monotonic lifetime starts before OPTIONS and
 follows Access-Control-Max-Age, capped at two hours. An absent field
 allows five seconds and zero disables reuse. No response is cached.
+
+### Resume a byte range
+
+Set `cors.range` to a trusted window of inclusive byte offsets and a
+maximum part size. Supply nonnegative safe integer offsets in ascending
+order, including equal endpoints for one byte. Authorize at most
+268,435,456 bytes. Set `partSize` to 1 through 16,777,216 bytes with
+at most 1,023 parts. Each part uses one of the profile's remaining
+operations. Grant OPTIONS if the interval spans multiple parts.
+
+After a source visit use `browser.withCorsRange(url, callback)` once
+per part. Both direct transports deliver the same filtered headers and
+async byte iterator as [streaming](#stream-a-shared-response), with
+independent limits per call. The first GET sends a single Range without
+preflight. It requests identity coding and a shared 206. The server
+must expose Content-Range and a strong ASCII ETag. Each continuation
+uses fresh OPTIONS permission for If-Range. The worker supplies the
+prior validator and next offset. Only the approved URL can be used.
+
+The returned object contains the callback's `value`, `complete` for
+the current part and `more` for another authorized part. Only commit
+bytes after a complete result. A final interval may end early at the
+representation size. Support ends at the last authorized byte even
+when more data exists. Returning early cancels the sequence. A new
+navigation after the first part, a failed exchange or a closed worker
+also revokes the continuation.
+
+A full 200, unsatisfied 416, multipart body, coding change, missing
+or mismatched validator, changed complete size or loss of sharing
+prevents delivery of that response. A truncated body can fail after
+delivering a prefix. The worker never restarts or requests an alternate
+representation automatically.
 
 ### Write once
 

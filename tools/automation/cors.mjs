@@ -1,10 +1,27 @@
 import {types} from 'node:util';
 import {consumeBody} from './transfer.mjs';
 
+function rangeFrame(range, allowOptions) {
+  const keys = ['first', 'last', 'partSize'];
+  if (!range || typeof range !== 'object' || Array.isArray(range) ||
+      Reflect.ownKeys(range).length !== keys.length || !keys.every(key => Object.hasOwn(range, key))) {
+    throw new TypeError('Invalid CORS range grant');
+  }
+  const {first, last, partSize} = range;
+  if (![first, last, partSize].every(Number.isSafeInteger) || first < 0 || last < first ||
+      last - first >= 268435456 || partSize < 1 || partSize > 16777216 || last - first >= partSize * 1023 ||
+      (!allowOptions && last - first >= partSize)) throw new TypeError('Invalid CORS range grant');
+  const bounds = Buffer.alloc(20);
+  bounds.writeBigUInt64BE(BigInt(first));
+  bounds.writeBigUInt64BE(BigInt(last), 8);
+  bounds.writeUInt32BE(partSize, 16);
+  return bounds;
+}
+
 // The destination is a trusted setup input. Copy the complete grant ahead
 // of any asynchronous operation. Runtime reads only send a control word.
 export function authorizeCors(source, grant, numeric) {
-  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events', 'preflightCache', 'putLimit'];
+  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream', 'events', 'preflightCache', 'putLimit', 'range'];
   if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
       Reflect.ownKeys(grant).some(key => !fields.includes(key)) ||
       !fields.slice(0, 3).every(key => Object.hasOwn(grant, key))) throw new TypeError('Invalid CORS grant');
@@ -26,6 +43,10 @@ export function authorizeCors(source, grant, numeric) {
       !allowOptions || stream || cached || events || Object.hasOwn(grant, 'requestedWith'))) {
     throw new TypeError('Invalid CORS PUT grant');
   }
+  const range = Object.hasOwn(grant, 'range');
+  if (range && (put || stream || cached || events || Object.hasOwn(grant, 'requestedWith'))) {
+    throw new TypeError('Invalid CORS range grant');
+  }
   const target = typeof url === 'string' && url.length <= 4363 && URL.parse(url);
   if (!target || target.protocol !== 'https:' || target.origin === source || target.href !== url ||
       !url.startsWith(target.origin + '/') || url.includes('#') || !numeric(peer) ||
@@ -40,7 +61,10 @@ export function authorizeCors(source, grant, numeric) {
     return [length, bytes];
   });
   let mode = 'cors';
-  if (put) {
+  if (range) {
+    mode = 'cors-range';
+    frames.push(rangeFrame(grant.range, allowOptions));
+  } else if (put) {
     mode = 'cors-put';
     const maximum = Buffer.alloc(4);
     maximum.writeUInt32BE(putLimit);
@@ -94,7 +118,7 @@ export function putCommand(bytes, maximum) {
 
 // A refusal has no status or fields. Only a valid head enters the
 // callback scope. After that, a failure may follow a decoded prefix.
-export async function corsSession(read, send, run, command = Buffer.of(0, 0, 255, 253)) {
+export async function corsSession(read, send, run, command = Buffer.of(0, 0, 255, 253), range = false) {
   send(command);
   const header = await read(3);
   const length = header.readUInt16BE(1);
@@ -104,5 +128,8 @@ export async function corsSession(read, send, run, command = Buffer.of(0, 0, 255
   const status = metadata.readUInt32BE();
   if (status < 200 || status > 599 || (status >= 300 && status < 400)) throw new Error('Invalid CORS status');
   const headers = filteredHeaders(metadata.subarray(4));
-  return {value: await consumeBody(read, send, {status, headers}, run)};
+  if (range && status !== 206) throw new Error('Invalid partial response');
+  const progress = range ? {complete: false, more: false} : undefined;
+  const value = await consumeBody(read, send, {status, headers}, run, progress);
+  return Object.freeze({value, ...progress});
 }

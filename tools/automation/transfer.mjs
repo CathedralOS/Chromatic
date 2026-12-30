@@ -65,7 +65,7 @@ export async function transferSession(read, send, grant, run) {
 
 // One outstanding frame for either a transfer or a shared CORS response.
 // Only the transport-specific reader can validate and publish the head.
-export async function consumeBody(read, send, metadata, run) {
+export async function consumeBody(read, send, metadata, run, progress) {
   let pending = false;
   let finished = false;
   let revoked = false;
@@ -81,7 +81,14 @@ export async function consumeBody(read, send, metadata, run) {
       send(Buffer.of(Number(accept)));
       const {tag, bytes} = await frame(read);
       if (revoked) throw new Error('Transfer scope ended');
-      if (tag === (accept ? 4 : 6) && !bytes.length) {
+      // Only the range reader can accept a continuation. It is emitted
+      // after the worker verifies all bytes and retains the validator.
+      const more = progress && accept && tag === 7;
+      if ((more || tag === (accept ? 4 : 6)) && !bytes.length) {
+        if (progress) {
+          progress.complete = accept;
+          progress.more = more;
+        }
         finished = true;
         return {done: true};
       }
