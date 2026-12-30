@@ -11,7 +11,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [source/subsystems](../source/subsystems) | Browser algorithms and data structures. Keep policy decisions and effects explicit at their boundaries. |
 | [source/application](../source/application) | Offline process entry, diagnostic output, session protocol, style and paint orchestration. |
 | [source/tests](../source/tests) | White-box checks requiring private engine declarations. |
-| [targets/encoding](../targets/encoding) | Labelled document input and byte order mark policy. Strings receives no process services. |
+| [targets/encoding](../targets/encoding) | Label resolution, decoder selection and byte order mark policy. Strings receives no process services. |
 | [targets/fixture](../targets/fixture) | Shared fixture policy, integrity checks and stylesheet discovery. No network services. |
 | [targets/hosted](../targets/hosted) | HTTPS over TCP through Network, including HTTP/2 stylesheet requests. |
 | [targets/navigation](../targets/navigation) | Shared request framing, redirect policy, same-origin styles and admission to the renderer. No network services. |

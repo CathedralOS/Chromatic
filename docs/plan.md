@@ -133,15 +133,16 @@ for deeply nested trees.
 
 ## Document encoding
 
-The [labelled fixture target](encoding.md) uses the Strings registry for
+The [encoding fixture target](encoding.md) uses the Strings registry for
 194 of 228 web labels across 34 encodings. GBK and gb18030 share the
 web decoder. Check the five remaining multibyte decoders against independent
 byte fixtures before admitting their labels.
 The [HTML prescan](encoding.md#html-byte-prescan) returns candidate spans
-within the first 1,024 bytes. Connect it to the optional target with
-independent transport, declaration and fallback fixtures. Handle
-UTF-16 declarations and x-user-defined according to the HTML-specific rules.
-Preserve the original bytes for restarts and bound the decoded document.
+within the first 1,024 bytes. The optional target resolves these against
+Strings and tests signature, transport, declaration and fallback precedence.
+Next, pass encoding confidence to the parser, keep the original bytes for
+a bounded restart and check the seven late html5lib declarations. Bound the
+decoded document and discard all provisional parser output on restart.
 Keep the authenticated response digest over the original response body.
 
 ## First style steps

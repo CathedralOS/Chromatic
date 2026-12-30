@@ -29,7 +29,7 @@ native tests against the system ICU 76.1 library with matching data
 three. The separate [hosted](hosted.md) and
 [QUIC](hosted.md#http3-loopback-fixtures) profiles exercise network-enabled
 HTTPS fixtures. The [encoding profile](encoding.md)
-decodes labelled HTML with the optional Strings package. The separate
+checks the HTML prescan and decodes fixtures with the optional Strings package. The separate
 [shaping profile](shaping.md) exercises a Linux x86-64 native
 HarfBuzz boundary with pinned DejaVu Sans. Run `python3 tools/verify.py shaping`
 with the documented system libraries. Add the pinned Chromium installation

@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from paint import invoke as paint
-from corpus import ROOT, UPSTREAM, wpt_file
+from corpus import ROOT, UPSTREAM, pinned_file, wpt_file
 
 EXE = ROOT / "build/targets/encoding/encoded_document"
 BAD = "\ufffd"
@@ -194,12 +194,77 @@ class EncodingTests(unittest.TestCase):
             with self.subTest(label=label, size=len(data), prefix=data[:8]):
                 self.assertEqual(decoded(label, data), single_byte_tables()["windows-1252"] if expected is None else expected)
 
+    def sniff(self, data, fallback="windows-1252"):
+        result = invoke(data, "sniff", fallback)
+        result.check_returncode()
+        return result.stdout.decode("ascii").lower()
+
+    def test_meta_labels(self):
+        remap = {"utf-16le": "utf-8", "utf-16be": "utf-8", "x-user-defined": "windows-1252"}
+        for label, codec in web_labels():
+            with self.subTest(label=label):
+                data = f'<meta charset="{label}"><meta charset=gbk>'.encode()
+                self.assertEqual(self.sniff(data), remap.get(codec, codec))
+                if codec not in label_probes():
+                    # An unavailable codec still wins over later declarations.
+                    for mode in ("html", "html-png"):
+                        result = invoke(data, mode, "utf8")
+                        self.assertEqual((result.returncode, result.stdout), (65, b""))
+        for unknown in ("cp437", "utf-32", "iso-8859-1-strict", "utf8\v", "", "unknown"):
+            with self.subTest(unknown=unknown):
+                data = f'<meta charset="{unknown}"><meta charset=gbk>'.encode()
+                self.assertEqual(self.sniff(data), "gbk")
+
+    def test_html_precedence(self):
+        html = b"<meta charset=windows-1252>\x80"
+        self.assertEqual(self.sniff(b"\xef\xbb\xbf" + html), "utf-8")
+        self.assertEqual(self.sniff(html, "utf8"), "windows-1252")
+        self.assertEqual(self.sniff(b"plain", "gbk"), "gbk")
+        self.assertEqual(self.sniff(b"<?xml encoding='utf-16'?>"), "utf-8")
+        self.assertEqual(self.sniff(b"<?xml encoding='x-user-defined'?>"), "x-user-defined")
+        self.assertEqual(self.sniff(b"<?xml encoding='gbk'?><meta charset=bogus>"), "gbk")
+        self.assertEqual(self.sniff(b"<?xml encoding='gbk'?><meta charset=utf8>"), "utf-8")
+        self.assertEqual(decoded("utf8", html), "<meta charset=windows-1252>" + BAD)
+        for prefix in (b"", b"\xef\xbb\xbf", b"\xef\xbb\xbf" * 2):
+            with self.subTest(prefix=prefix):
+                result = invoke(prefix + html, "html", "utf8")
+                result.check_returncode()
+                self.assertEqual(result.stdout.decode(), decoded("windows-1252", prefix + html))
+        for codec in ("utf-16le", "utf-16be"):
+            text = "<?xml encoding='utf8'?>é"
+            data = text.encode(codec)
+            self.assertEqual(self.sniff(data), codec)
+            result = invoke(data, "html", "windows-1252")
+            result.check_returncode()
+            self.assertEqual(result.stdout.decode(), text)
+        data = b"<meta charset=gbk>" + bytes.fromhex("94 39 fc 36")
+        self.assertEqual(invoke(data, "html", "utf8").stdout.decode(), "<meta charset=gbk>😀")
+
+    def test_html5lib_prescan(self):
+        # html5lib expects the final encoding after possible parser restarts.
+        # Compare the complete mismatch set, including both encoding names.
+        differences = []
+        for entry in UPSTREAM["html5lib"]["encoding"]:
+            header, *records = pinned_file("html5lib", entry).split(b"#data\n")
+            self.assertEqual(header, b"")
+            self.assertEqual(len(records), entry["cases"])
+            for number, record in enumerate(records, 1):
+                data, label = record.split(b"\n#encoding\n")
+                expected = label.strip().decode("ascii").lower()
+                actual = self.sniff(data)
+                if actual != expected:
+                    differences.append((entry["path"], number, expected, actual))
+        self.assertEqual(differences, [
+            ("encoding/tests1.dat", n, "iso-8859-2", "windows-1252")
+            for n in range(48, 55)
+        ])
+
     def test_size(self):
         self.assertEqual(decoded("UtF-8", b"\x80" * 65536), BAD * 65536)
         self.assertEqual(decoded("windows-1252", b"\x80" * 65536), "€" * 65536)
         self.assertEqual(decoded("x-user-defined", b"\xff" * 65536), "\uf7ff" * 65536)
         self.assertEqual(decoded("iso-8859-3", b"\xa5" * 65536), BAD * 65536)
-        for mode in ("decode", "decode-raw", "png"):
+        for mode in ("decode", "decode-raw", "png", "html", "html-png", "sniff"):
             result = invoke(b"x" * 65537, mode, "utf-8")
             self.assertEqual((result.returncode, result.stdout), (64, b""))
 
@@ -224,6 +289,10 @@ class EncodingTests(unittest.TestCase):
                 reply = invoke(data, "png", label)
                 reply.check_returncode()
                 self.assertTrue(reply.stdout == reference.stdout)
+        declared = html.replace("<body", "<meta charset=windows-1252><body")
+        result = invoke(declared.encode("cp1252"), "html-png", "utf8")
+        result.check_returncode()
+        self.assertTrue(result.stdout == reference.stdout)
         result = invoke(b"<div>", "png", "utf-8")
         self.assertEqual((result.returncode, result.stdout), (65, b""))
 
