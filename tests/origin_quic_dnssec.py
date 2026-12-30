@@ -81,7 +81,7 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
         worker = ROOT / "build/targets/origin_quic_dnssec/chromatic_origin_quic_dnssec"
         args = [worker, f"https://app.signed.example.net:{self.port}", self.peer, self.app_ca, "omit", self.peer,
                 str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor, self.peer]
-        for mode in ["transfer", "cors-put"]:
+        for mode in ["transfer", "cors-put", "sites", "site-styles"]:
             refused = subprocess.run([*args, mode], input=bytes(4), timeout=4, capture_output=True)
             self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         self.launch("invalid")

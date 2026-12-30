@@ -1,0 +1,82 @@
+// Only the direct, credential-free worker accepts more than one
+// destination. Each page authorizes at most its own linked stylesheets.
+use origin.omg;
+use {chromatic_navigation}/grants.omg;
+use {chromatic_navigation}/exchange.omg;
+use {chromatic_navigation}/styles.omg as css;
+use {network_http3_browser}/sites.omg;
+
+machine configure(
+    profile: @mutable |sites|::Profile,
+    local: @[u8],
+    site_index: u64
+) -> bool8
+    requires site_index >= 1 && site_index <= 8
+    terminates by 8u64 - site_index
+{
+    let entry: |grants|::Site = |grants|::site(5 + site_index * 2, site_index);
+    let size: u64 = entry.length;
+    let valid: bool8 = site_index < 8 && size > 0 && size < 268 && |sites|::add(profile, @entry.origin[..size], local, entry.peer);
+    transition {
+        entry.ended -> site_index > 1,
+        site_index >= 8 || !valid -> false,
+        _ -> configure(profile, local, site_index + 1)
+    }
+}
+
+machine pages(
+    profile: @mutable |sites|::Profile,
+    ca: @[u8],
+    request: @mutable |exchange|::Request,
+    budget: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let command: i32 = blocks? |exchange|::read(request, budget);
+    let result: i32 = match {
+        command != |exchange|::FETCH || budget == 0 -> 64,
+        _ -> {
+            let capacity: u64 = match request.styles {
+                true -> 8,
+                false -> 0
+            };
+            let status: u8 = blocks? |sites|::load::<|css|::Discovery, |origin|::Links>(
+                profile,
+                1,
+                ca,
+                @mutable request.jobs[0],
+                @mutable request.batch.discovery,
+                @mutable request.batch.jobs[..capacity]
+            );
+            |exchange|::settled(request, status)
+        }
+    };
+    transition {
+        command == 0 -> 0,
+        result != 0 || budget == 0 -> result,
+        _ -> blocks? pages(profile, ca, request, budget - 1)
+    }
+}
+
+machine run(
+    grant: @|origin|::Grant,
+    request: @mutable |exchange|::Request
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable profile: |sites|::Profile;
+    let size: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+    let width: u64 = grant.width;
+    let status: i32 = match {
+        size >= 268 || ca_length >= 4096 || width > 16 -> 64,
+        !|sites|::add(@mutable profile, @grant.origin[..size], @grant.source[..width], grant.peer) || !configure(@mutable profile, @grant.source[..width], 1) ->
+            77,
+        |exchange|::begin(request, grant.styles) != 0 -> 74,
+        _ -> blocks? pages(@mutable profile, @grant.ca[..ca_length], request, 1024)
+    };
+    |sites|::revoke(@mutable profile);
+    status
+}

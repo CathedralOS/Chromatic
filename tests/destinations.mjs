@@ -40,3 +40,29 @@ await withOrigin(grant, async browser => {
   assert.equal((await page.navigation()).requestURL, landing);
   await page.close();
 });
+
+const styles = {...grant, pageCache: false, stylesheets: true,
+  navigationOrigins: [{origin: next, peer: '::1'}]};
+for (const change of [{credentials: 'same-origin'}, {pageCache: true}, {webSockets: true},
+                      {http3Source: peer}, {serverEvents: true}]) {
+  await assert.rejects(withOrigin({...styles, ...change}, assert.fail), /grant/);
+}
+await withOrigin(styles, async browser => {
+  assert.equal(browser.navigatePages, undefined);
+  assert.equal(browser.withPagePool, undefined);
+  const page = await browser.openURL(origin + '/inline');
+  const expected = await page.screenshot();
+  const visit = await page.navigateURL(origin + '/styled');
+  const landing = next + '/linked';
+  assert.equal(visit.requestURL, landing);
+  assert.equal(visit.redirects, 1);
+  assert.equal(visit.stylesheets, 1);
+  assert.equal(visit.cacheStatus, undefined);
+  assert.deepEqual(await page.screenshot(), expected);
+  await assert.rejects(page.navigateURL(next + '/other-site'), /refused/);
+  assert.deepEqual(await page.history(), {index: 1, urls: [origin + '/inline', landing]});
+  assert.deepEqual(await page.screenshot(), expected);
+  assert.equal((await page.reload()).stylesheets, 1);
+  assert.equal((await page.back()).stylesheets, 0);
+  await page.close();
+});
