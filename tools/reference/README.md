@@ -77,3 +77,14 @@ The [pixel adapter](pixels.mjs) accepts the same batch input and returns
 base64 PNGs for the viewport at device scale one. It uses a fresh offline
 context per fixture. Run `python3 -m tests.rendering.paint_blink -v` with Pillow
 13.0.0 to compare every decoded RGB sample with the Omega output.
+
+## Script syntax
+
+The [Script adapter](scripts.mjs) reads a JSON array of up to 10,000
+trusted source strings and at most 32 MiB of serialized input. It uses
+`Runtime.compileScript` with persistence disabled on an empty offline
+page. No expression is evaluated. CDP exception handles are released
+after reading the error class. Output preserves input order and records
+the Chromium version and revision. A null entry means compilation
+succeeded. Exclude modules before using this adapter. See the
+[Test262 runner](../../docs/verification.md#test262-script-parsing).

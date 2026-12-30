@@ -171,6 +171,35 @@ One [using declaration test](https://github.com/tc39/test262/blob/3bdf15a6e251c4
 lacks the dot before `js`. Its metadata specifies both script modes.
 Indexing all non-fixture files under `test/` keeps both variants visible.
 
+## Test262 Script parsing
+
+Run `python3 tools/verify.py test262-reference` with the index prerequisites
+and pinned Chromium. The [runner](../tests/javascript/compile.py) rebuilds
+the index, checks individual source digests and sends decoded text to the
+[compile adapter](../tools/reference/scripts.mjs). Strict variants get a
+leading `"use strict"` directive. Sloppy and raw sources retain their
+original bytes, including any leading U+FEFF. No harness or source runs.
+
+| Pinned input | Total | Agreed | Disagreed | Skipped | Unrun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Parse and early error negatives | 8,965 | 8,742 | 18 | 0 | 205 |
+| Script acceptance controls | 230 | 230 | 0 | 0 | 0 |
+
+The 205 unrun negatives need Module parsing. Controls cover every other
+Script variant under `language/comments`, `annexB/language/comments`,
+`language/white-space` and `language/line-terminators`. A runtime negative
+in those directories must compile. Its runtime result remains unknown.
+The [inventory](inventory.json) records exact changes as path, mode,
+expected exception class and observed class. A null class means acceptance.
+Both new and resolved differences require review.
+
+Chromium accepted eight strict-mode uses of a call as an assignment
+or update target and ten escaped spellings in resource declarations.
+The [assignment target rules](https://tc39.es/ecma262/#sec-static-semantics-assignmenttargettype)
+and [grammar notation](https://tc39.es/ecma262/#sec-grammar-notation)
+guide the native implementation. Keep the original Test262 expectations.
+These parse observations do not change the execution baseline.
+
 ## Independent Firefox comparison
 
 The optional `gecko-reference` profile compares native document queries
