@@ -400,12 +400,18 @@ build/tests/statements/statements_tests </dev/null
 omega run --profile statements tests/omega/javascript/build.omg </dev/null
 ```
 
-Run the [regular expression cases](../tests/omega/javascript/patterns.omg) with the `patterns` profile.
+The [pattern tests](../tests/omega/javascript/regexp/patterns.omg) check
+groups, assertions and quantifiers. The [escape tests](../tests/omega/javascript/regexp/escapes.omg)
+cover property values and their interaction with the pattern mode.
 
 ```sh
 omega build --build-dir build/tests/patterns --profile patterns tests/omega/javascript/build.omg </dev/null
 build/tests/patterns/patterns_tests </dev/null
 omega run --profile patterns tests/omega/javascript/build.omg </dev/null
+
+omega build --build-dir build/tests/pattern_escapes --profile pattern_escapes tests/omega/javascript/build.omg </dev/null
+build/tests/pattern_escapes/pattern_escapes_tests </dev/null
+omega run --profile pattern_escapes tests/omega/javascript/build.omg </dev/null
 ```
 
 Run scanner integration checks with the `syntax` profile.

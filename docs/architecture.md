@@ -89,10 +89,14 @@ number of visits by the node count. Only the
 detached contents.
 
 The [JavaScript test plan](../tests/omega/javascript/build.omg) owns the
-lexical, syntax, parser, expression and corpus probe profiles. Imports within this
+scanner, parser and corpus probe profiles. Imports within this
 package start at `tests/omega/javascript/`. Keep its test programs out
 of the parent build so that parser changes can be checked independently
 of other test programs. Only the probes receive input and output services.
+[Regular expression tests](../tests/omega/javascript/regexp/) separate
+literal scanning from pattern recognition. Pattern and escape checks
+use separate profiles so every failure code fits in a process exit byte.
+Keep zero for success.
 
 The [JavaScript scanner](javascript.md) borrows decoded UTF-8 and
 returns token spans and diagnostics. The parser owns lexical goals and
