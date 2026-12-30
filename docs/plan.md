@@ -95,10 +95,11 @@ on demand for parsed elements. The next independent steps are
 4. Before exposing DOM node handles, verify that a discarded document's
    handles cannot address a new tree.
 
-The tokenizer now [indexes attribute names](html.md#duplicate-attribute-cost).
+The tokenizer [indexes attribute names](html.md#duplicate-attribute-cost).
+[Tree diagnostics](html.md#sorting-tree-diagnostics) sort temporary offsets.
 Before exposing this path to untrusted pages, bound document and tag storage,
-measure duplicate-heavy inputs on real pages and replace the diagnostic
-tree dump's quadratic attribute sort.
+measure duplicate-heavy inputs on real pages and bound diagnostic output
+for deeply nested trees.
 
 ## Document encoding
 

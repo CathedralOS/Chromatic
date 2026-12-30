@@ -438,6 +438,16 @@ class DocumentTests(unittest.TestCase):
 |   <body>""")
         self.assertIn('|   "' + " " * 128 + '"\n', tree("<head></head>" + " <meta>" * 128))
 
+    def test_wide_attribute_order_and_scratch_reuse(self):
+        keys = ["x" * 32 + f"{i:04x}" for i in reversed(range(4096))]
+        fields = " ".join(f"{key}={i}" for i, key in enumerate(keys))
+        html = f"<input {fields}><input><input z=last b=middle a=first><input single>"
+        lines = ["| <input>"]
+        lines.extend(f'|   {keys[i]}="{i}"' for i in reversed(range(len(keys))))
+        lines.extend(["| <input>", "| <input>", '|   a="first"', '|   b="middle"',
+                      '|   z="last"', "| <input>", '|   single=""'])
+        self.assertEqual(tree({"context": "div", "html": html}), "\n".join(lines))
+
     def test_utf16_attribute_order(self):
         self.assertEqual(tree("<input \ue000=1 🌍=2 a=3>"),
                          SHELL + '\n|     <input>\n|       a="3"\n|       🌍="2"\n|       \ue000="1"')

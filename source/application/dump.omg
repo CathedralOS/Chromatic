@@ -1,3 +1,5 @@
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
 use application/attribute_order.omg as order;
 use subsystems/dom/qualified.omg;
 use subsystems/dom/traversal.omg;
@@ -46,32 +48,31 @@ machine attribute_name(
     code
 }
 
-// Spend the exact byte length of each emitted pair. A repeated key or
-// truncated record cannot exhaust this budget and is a storage error.
+// Require strictly increasing keys. A repeated name is a storage error.
 machine attributes(
     owner: |tree|::Space,
     attrs: @[u8],
     depth: u64,
-    lower: |order|::Pair,
-    remaining: u64
+    pairs: @[|order|::Pair],
+    cursor: u64
 ) -> i32
-    terminates by remaining
+    requires cursor <= pairs.length
+    terminates by pairs.length - cursor
     reaches |process|::StandardOutput
 {
     let status: i32 = match {
-        remaining == 0 -> 0,
-        lower.start > lower.mid || lower.mid > attrs.length -> 70,
+        cursor == pairs.length -> 0,
         _ -> {
-            let pair: |order|::Pair = |order|::choose(owner, attrs, 0, @attrs[lower.start..lower.mid], |order|::Pair { start: 0, mid: 0, stop: 0 });
+            let pair: |order|::Pair = pairs[cursor];
             match {
                 pair.start >= pair.mid || pair.mid >= pair.stop || pair.stop >= attrs.length -> 70,
-                pair.stop - pair.start >= remaining -> 70,
+                cursor > 0 && !|order|::less(owner, attrs, pairs[cursor - 1], pair) -> 70,
                 indent(depth) != 0 -> 74,
                 attribute_name(owner, @attrs[pair.start..pair.mid]) != 0 -> 74,
                 |trace|::write("=\"") != 0 -> 74,
                 |trace|::write(@attrs[pair.mid + 1..pair.stop]) != 0 -> 74,
                 |trace|::write("\"\n") != 0 -> 74,
-                _ -> attributes(owner, attrs, depth, pair, remaining - (pair.stop - pair.start) - 1)
+                _ -> attributes(owner, attrs, depth, pairs, cursor + 1)
             }
         }
     };
@@ -139,12 +140,13 @@ machine doctype(
 }
 
 machine record(
+    scratch: @mutable |buffer|::DynamicBuffer<|order|::Pair>,
     node: |tree|::Node,
     bytes: @[u8],
     depth: u64
 ) -> i32
     requires depth < 18446744073709551615
-    reaches |process|::StandardOutput
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
     let code: i32 = match {
         node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> 70,
@@ -171,7 +173,11 @@ machine record(
                         element(node.space, name) != 0 -> 74,
                         _ -> {
                             let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
-                            attributes(node.space, attrs, depth + 1, |order|::Pair { start: 0, mid: 0, stop: 0 }, attrs.length)
+                            let ready: i32 = |order|::prepare(node.space, attrs, scratch);
+                            match ready {
+                                0 -> attributes(node.space, attrs, depth + 1, |buffer|::as_slice::<|order|::Pair>(scratch), 0),
+                                _ -> ready
+                            }
                         }
                     }
                 }
@@ -185,6 +191,7 @@ machine record(
 // step on the detached root and continue at the document. Every allocated
 // node must occur exactly once across the two disjoint traversals.
 machine walk(
+    scratch: @mutable |buffer|::DynamicBuffer<|order|::Pair>,
     nodes: @[|tree|::Node],
     bytes: @[u8],
     pos: |traversal|::Position,
@@ -193,29 +200,52 @@ machine walk(
     remaining: u64
 ) -> i32
     terminates by remaining
-    reaches |process|::StandardOutput
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
     let status: i32 = match {
         pos.failed -> 70,
         pos.index == 0 && !emit && remaining != 0 && nodes.length != 0 -> {
             let start: |traversal|::Position = |traversal|::Position { index: nodes[0].first, depth: 0, failed: false };
-            walk(nodes, bytes, start, 0, true, remaining - 1)
+            walk(scratch, nodes, bytes, start, 0, true, remaining - 1)
         },
         pos.index == 0 && remaining == 0 && emit -> 0,
         pos.index == 0 || pos.index >= nodes.length || remaining == 0 || pos.depth >= nodes.length -> 70,
         _ -> {
             let node: |tree|::Node = nodes[pos.index];
             let code: i32 = match emit {
-                true -> record(node, bytes, pos.depth),
+                true -> record(scratch, node, bytes, pos.depth),
                 false -> 0
             };
             match {
                 code != 0 -> code,
-                _ -> walk(nodes, bytes, |traversal|::next(nodes, pos, root), root, emit, remaining - 1)
+                _ -> walk(scratch, nodes, bytes, |traversal|::next(nodes, pos, root), root, emit, remaining - 1)
             }
         }
     };
     status
+}
+
+// Share one offset buffer across every element in the traversal.
+machine dump(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    pos: |traversal|::Position,
+    root: u64,
+    emit: bool8,
+    remaining: u64
+) -> i32
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let code: i32 = match |buffer|::allocate::<|order|::Pair>(0) {
+        |buffer|::CreateOutcome::Failed -> 71,
+        |buffer|::CreateOutcome::Ok { buffer as owned } -> {
+            mutable scratch: |buffer|::DynamicBuffer<|order|::Pair> = move owned;
+            let status: i32 = walk(@mutable scratch, nodes, bytes, pos, root, emit, remaining);
+            |buffer|::release::<|order|::Pair>(move scratch);
+            status
+        }
+    };
+    code
 }
 
 public machine document(
@@ -223,7 +253,7 @@ public machine document(
     bytes: @[u8],
     retired: u64
 ) -> i32
-    reaches |process|::StandardOutput
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
     let code: i32 = match {
         nodes.length == 0 || retired >= nodes.length -> 70,
@@ -238,7 +268,7 @@ public machine document(
                 (nodes[retired].first == 0) != (nodes[retired].last == 0) -> 70,
                 nodes[retired].first >= nodes.length -> 70,
                 nodes[retired].first != 0 && (nodes[nodes[retired].first].parent != retired || nodes[nodes[retired].first].previous != 0) -> 70,
-                _ -> walk(nodes, bytes, |traversal|::Position { index: nodes[retired].first, depth: 0, failed: false }, retired, retired == 0, nodes.length - 1)
+                _ -> dump(nodes, bytes, |traversal|::Position { index: nodes[retired].first, depth: 0, failed: false }, retired, retired == 0, nodes.length - 1)
             }
         }
     };
@@ -252,7 +282,7 @@ public machine fragment(
     bytes: @[u8],
     root: u64
 ) -> i32
-    reaches |process|::StandardOutput
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
     let code: i32 = match {
         nodes.length < 2 || root == 0 || root >= nodes.length -> 70,
@@ -261,7 +291,7 @@ public machine fragment(
         (nodes[root].first == 0) != (nodes[root].last == 0) || nodes[root].first >= nodes.length -> 70,
         nodes[root].first != 0 && (nodes[nodes[root].first].parent != root || nodes[nodes[root].first].previous != 0) -> 70,
         nodes[root].first == 0 && nodes.length == 2 -> |trace|::write("\n"),
-        _ -> walk(nodes, bytes, |traversal|::Position { index: nodes[root].first, depth: 0, failed: false }, root, true, nodes.length - 2)
+        _ -> dump(nodes, bytes, |traversal|::Position { index: nodes[root].first, depth: 0, failed: false }, root, true, nodes.length - 2)
     };
     code
 }

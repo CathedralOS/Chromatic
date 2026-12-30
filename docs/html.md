@@ -82,8 +82,7 @@ process image and stack and does not measure resident memory.
 | 8,192 cycling through 20 | 5.46 | 8.95 | 8 | 12 |
 
 The additional index costs memory and can slow duplicate-heavy inputs.
-These observations cover synthetic tags only. The separate tree dump
-sort and document resource limits still need work.
+These observations cover synthetic tags only. Document resource limits still need work.
 
 ## Native document trees
 
@@ -132,7 +131,36 @@ Both backends run 425 whole documents and 188 fragments with scripting disabled.
 
 Five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. The sixth is an `input` tag in a detached `select` in `tests_innerHTML_1.dat`. See the [case analysis](plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
 
-This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Template contents remain incomplete. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. The parser selects the document mode from the first eligible declaration. Sorting attributes for the dump takes quadratic time on wide tags and indentation grows with depth.
+This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Template contents remain incomplete. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. The parser selects the document mode from the first eligible declaration. Indentation grows with depth.
+
+### Sorting tree diagnostics
+
+The [dump](../source/application/dump.omg) walks attributes once to collect
+key and value offsets. It reuses one buffer across elements. A heap sort
+orders N keys in O(N log N) comparisons, retaining the original DOM order.
+Long common prefixes still cost bytes per comparison. The writer checks
+strictly increasing keys and rejects malformed records with status 70.
+Allocation failures return 71.
+
+Use the [attribute benchmark](../tests/benchmarks/attributes.py) with
+`--tree` to reverse each input and verify the complete sorted div fragment.
+The following comparison uses `5b85738` as the previous build.
+
+```sh
+python3 tests/benchmarks/attributes.py --tree --mappings build/before/build/chromatic build/chromatic
+```
+
+| Names | Previous ms | Heap sort ms | Previous peak KiB | Heap sort peak KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 8,192 distinct short | 11,275 | 97 | 1,036 | 1,272 |
+| 4,096 sharing 32 bytes | 2,999 | 67 | 940 | 1,128 |
+| 8,192 sharing 32 bytes | 9,439 | 221 | 1,868 | 2,248 |
+| 8,192 cycling through 20 | 18 | 24 | 24 | 28 |
+
+These three-run medians include parsing and output. They use the same
+mapping method as the tag measurements above. Other builds shared the
+machine, so treat timings as exploratory. The 20-key case pays extra
+storage and showed no speedup.
 
 ## Foreign attributes
 

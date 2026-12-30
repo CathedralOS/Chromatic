@@ -1,4 +1,4 @@
-"""Compare native tags processes on synthetic attributes (Linux x86-64)."""
+"""Compare native tags and tree processes on synthetic attributes (Linux x86-64)."""
 import argparse
 import json
 from pathlib import Path
@@ -8,13 +8,18 @@ from subprocess import PIPE, run
 from time import perf_counter_ns
 
 
-def fixture(pattern, size):
+def fixture(pattern, size, tree):
     formats = {
         "plain": lambda i: f"attr-{i:05d}",
         "shared": lambda i: "x" * 32 + f"{i:04x}",
         "repeat": lambda i: f"v{i % 20:05d}",
     }
     keys = [formats[pattern](i).encode() for i in range(size)]
+    if tree:
+        keys.reverse()
+        data = b"<p " + b" ".join(keys) + b">"
+        lines = b"".join(b'|   ' + key + b'=""\n' for key in sorted(set(keys)))
+        return data, b"| <p>\n" + lines
     data = b"<p " + b" ".join(keys) + b">"
     fields = b"".join(key + b"\0\0" for key in dict.fromkeys(keys))
     return data, b"sp\0" + fields + b"\0"
@@ -53,15 +58,17 @@ def mappings(trace):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="+", type=Path)
+    parser.add_argument("--tree", action="store_true", help="reverse the input and check a div fragment dump")
     parser.add_argument("--mappings", action="store_true", help="collect a separate strace per sample size")
     args = parser.parse_args()
+    mode = ["tree", "div"] if args.tree else ["tags"]
     for pattern in ("plain", "shared", "repeat"):
         for size in (512, 1024, 2048, 4096, 8192):
-            data, expected = fixture(pattern, size)
+            data, expected = fixture(pattern, size, args.tree)
             for binary in args.binaries:
-                command = [binary.resolve(), "tags"]
+                command = [binary.resolve(), *mode]
                 times = [measure(command, data, expected)[0] for _ in range(3)]
-                report = {"binary": str(binary), "pattern": pattern, "attributes": size,
+                report = {"binary": str(binary), "mode": mode[0], "pattern": pattern, "attributes": size,
                           "input_bytes": len(data), "ms": times, "median_ms": median(times)}
                 if args.mappings:
                     trace = ["strace", "-qq", "-e", "mmap,munmap", *command]
