@@ -32,6 +32,7 @@ def checks():
         ("stack", "stack_tests", "./build/stack/stack_tests"),
         ("accessibility", "semantics_tests", "build/accessibility/semantics"),
         ("control-row", "control_row_tests", "build/control-row/control_row"),
+        ("params", "params_tests", "build/params/params_tests"),
         ("ipv6", "ipv6_tests", "build/ipv6/ipv6_tests"),
         ("ipv4", "ipv4_tests", "build/ipv4/ipv4_tests"),
         ("authority", "authority_tests", "build/authority/authority_tests"),
