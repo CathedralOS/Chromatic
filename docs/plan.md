@@ -764,8 +764,10 @@ consumes parser-supplied expression spans. The [template scanner](javascript.md#
 tracks substitution boundaries and invalid escapes. The [regular expression scanner](javascript.md#regular-expression-literals)
 finds delimiters and checks flags. The [value decoder](javascript.md#utf-16-string-values)
 writes UTF-16 code units for quoted strings and individual template parts.
-Continue with Pattern grammar and statement parsing. Connect
-directives once the parser can decide automatic semicolon insertion.
+The [Script parser](javascript.md#script-recognition) recognizes a
+subset of expressions, declarations and directive prologues. Continue
+with expression precedence, automatic semicolon insertion beyond EOF,
+nested statements and Pattern grammar.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has run zero. The
