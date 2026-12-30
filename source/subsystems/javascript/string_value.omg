@@ -1,0 +1,201 @@
+use subsystems/javascript/source_text.omg as text;
+use subsystems/javascript/strings.omg as quoted;
+use subsystems/javascript/escapes.omg;
+use subsystems/javascript/trivia.omg;
+
+// StringValue is a sequence of UTF-16 code units. Preserve isolated
+// surrogate escapes, including a pair written as two separate escapes.
+public data Status [copy] {
+    case Ready;
+    case Invalid;
+    case Unsupported;
+    case Full;
+}
+
+public data Result [copy] {
+    status: Status;
+    written: u64;
+    next: u64;
+}
+
+data Unit [copy] {
+    status: Status;
+    value: u32;
+    next: u64;
+    skip: bool8;
+}
+
+machine raw<const Read: |text|::Decode>(
+    input: @[u8],
+    i: u64
+) -> Unit
+    requires i < input.length
+    ensures i <= result.next, result.next <= input.length
+    reaches none
+{
+    let point: |text|::Point = |text|::read::<Read>(input, i);
+    let status: Status = match point.status {
+        |text|::Status::Ready -> Status::Ready,
+        |text|::Status::Invalid -> Status::Invalid,
+        |text|::Status::Unsupported -> Status::Unsupported
+    };
+    Unit {
+        status: status,
+        value: point.value,
+        next: point.next,
+        skip: false
+    }
+}
+
+// Legacy octal escapes are at most three digits with a leading
+// 0..3 and at most two with a leading 4..7. Leave 8 and 9 untouched.
+machine octal(
+    input: @[u8],
+    i: u64
+) -> Unit
+    requires i < input.length, input[i] >= 48, input[i] <= 55
+    ensures i < result.next, result.next <= input.length
+    reaches none
+{
+    let first: u32 = (input[i] - 48) as u32;
+    let result: Unit = match {
+        i + 1 == input.length || input[i + 1] < 48 || input[i + 1] > 55 -> Unit {
+                status: Status::Ready,
+                value: first,
+                next: i + 1,
+                skip: false
+            },
+        _ -> {
+            let pair: u32 = first * 8 + (input[i + 1] - 48) as u32;
+            match {
+                first <= 3 && i + 2 < input.length && input[i + 2] >= 48 && input[i + 2] <= 55 ->
+                    Unit {
+                        status: Status::Ready,
+                        value: pair * 8 + (input[i + 2] - 48) as u32,
+                        next: i + 3,
+                        skip: false
+                    },
+                _ -> Unit { status: Status::Ready, value: pair, next: i + 2, skip: false }
+            }
+        }
+    };
+    result
+}
+
+machine escaped<const Read: |text|::Decode>(
+    input: @[u8],
+    slash: u64
+) -> Unit
+    requires slash < input.length, slash + 1 < input.length
+    ensures slash <= result.next, result.next <= input.length
+    reaches none
+{
+    let i: u64 = slash + 1;
+    let byte: u8 = input[i];
+    let result: Unit = match {
+        byte == 120 || byte == 117 -> {
+            let escape: |escapes|::Escape = match byte == 117 {
+                true -> |escapes|::unicode(input, slash),
+                false -> |escapes|::hexadecimal(input, slash)
+            };
+            let status: Status = match escape.valid {
+                true -> Status::Ready,
+                false -> Status::Invalid
+            };
+            Unit {
+                status: status,
+                value: escape.value,
+                next: escape.next,
+                skip: false
+            }
+        },
+        byte >= 48 && byte <= 55 -> octal(input, i),
+        byte == 13 && i + 1 < input.length && input[i + 1] == 10 -> Unit { status: Status::Ready, value: 0, next: i + 2, skip: true },
+        byte == 10 || byte == 13 -> Unit { status: Status::Ready, value: 0, next: i + 1, skip: true },
+        byte >= 128 && input.length - i >= 3 && |trivia|::line_at(input, i) -> Unit { status: Status::Ready, value: 0, next: i + 3, skip: true },
+        byte >= 128 -> raw::<Read>(input, i),
+        _ -> {
+            let value: u32 = match byte {
+                98 -> 8,
+                102 -> 12,
+                110 -> 10,
+                114 -> 13,
+                116 -> 9,
+                118 -> 11,
+                _ -> byte as u32
+            };
+            Unit {
+                status: Status::Ready,
+                value: value,
+                next: i + 1,
+                skip: false
+            }
+        }
+    };
+    result
+}
+
+machine copy_units<const Read: |text|::Decode>(
+    input: @[u8],
+    i: u64,
+    output: @mutable [u16],
+    count: u64
+) -> Result
+    requires i <= input.length, count <= output.length
+    ensures result.written <= output.length, result.next <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let result: Result = match i == input.length {
+        true -> Result { status: Status::Ready, written: count, next: i },
+        false -> {
+            let unit: Unit = match input[i] == 92 && i + 1 < input.length {
+                true -> escaped::<Read>(input, i),
+                false -> raw::<Read>(input, i)
+            };
+            match {
+                !(unit.status in Status::Ready) -> Result { status: unit.status, written: count, next: i },
+                unit.next == i || unit.value > 0x10ffff -> Result { status: Status::Invalid, written: count, next: i },
+                unit.skip -> copy_units::<Read>(input, unit.next, output, count),
+                count == output.length || (unit.value >= 0x10000 && output.length - count < 2) -> Result { status: Status::Full, written: count, next: i },
+                unit.value < 0x10000 -> {
+                    output[count] = unit.value as u16;
+                    copy_units::<Read>(input, unit.next, output, count + 1)
+                },
+                _ -> {
+                    let pair: u32 = unit.value - 0x10000;
+                    output[count] = (0xd800u32 + (pair >> 10u32)) as u16;
+                    output[count + 1] = (0xdc00u32 + (pair & 1023u32)) as u16;
+                    copy_units::<Read>(input, unit.next, output, count + 2)
+                }
+            }
+        }
+    };
+    result
+}
+
+// Accept exactly one quoted token. A non-ready result describes a
+// prefix for diagnostics only. No scalar is split on output exhaustion.
+public machine decode<const Read: |text|::Decode>(
+    input: @[u8],
+    strict: bool8,
+    output: @mutable [u16]
+) -> Result
+    ensures result.written <= output.length, result.next <= input.length
+    reaches none
+{
+    let token: |quoted|::Literal = |quoted|::scan(input, 0, strict);
+    let result: Result = match {
+        input.length < 2 || !(token.status in |quoted|::Status::Ready) || token.next != input.length ->
+            Result { status: Status::Invalid, written: 0, next: token.next },
+        _ -> {
+            let row: Result = copy_units::<Read>(@input[..input.length - 1], 1, output, 0);
+            let next: u64 = match row.status in Status::Ready {
+                true -> input.length,
+                false -> row.next
+            };
+            Result { status: row.status, written: row.written, next: next }
+        }
+    };
+    result
+}
