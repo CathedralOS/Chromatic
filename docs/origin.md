@@ -50,10 +50,37 @@ from a response. A successful replacement invalidates prior handles.
 computed after receipt. Treat URLs, digests and page contents as private.
 
 The prototype uses the existing static HTML backend. It does not execute
-scripts, submit forms or fetch subresources. It opens a fresh HTTP pool
+scripts or submit forms. Subresource loading is off by default. It opens a fresh HTTP pool
 per hop. Limits include 1,024 navigations per profile, 4,363 URL bytes,
 256 KiB encoded and 64 KiB decoded per response, five seconds per hop
 and a 35-second transport watchdog per navigation once dequeued.
+
+## Linked stylesheets
+
+Set `stylesheets: true` in the grant to load up to eight linked stylesheets
+per document. This opts into the strict [fixture link profile](hosted.md#linked-stylesheet-fixture).
+Supply a standards-mode HTML document without foreign elements or a base
+tag. Every link must have only `rel="stylesheet"`, `href` and optional
+`integrity` attributes. The origin process resolves all links against the
+final document URL and checks the entire list before starting any CSS
+requests. A bad destination anywhere in the list stops the batch.
+
+One concurrent group uses the same peer, trust, origin and credentials
+policy as the document. Each sheet must return 200, UTF-8 and exactly
+`text/css` or `text/css; charset=utf-8` within the same byte limits as
+HTML. Redirects for CSS fail. The group has five seconds and the navigation
+watchdog extends to 40 seconds. If integrity metadata is present, the
+strongest supported digest must match the decoded sheet. Without a pin
+the caller trusts the origin for the content. There are no recursive
+loads, images, fonts or scripts.
+
+Only a successful group reaches the offline renderer. That process checks
+the link node identifiers against its own parse and applies sheets in
+document order, interleaved with inline styles. It retains the bytes for
+subsequent screenshots. Local content replacement drops the attachments.
+Navigation metadata includes the number of linked `stylesheets`. The
+digest and response event byte count still cover only HTML. Event timing
+includes the group. History revisits fetch the page and its links again.
 
 ## Local protocol and tests
 
@@ -67,10 +94,19 @@ one byte each for HTTP version and redirect count, four bytes of URL
 length, the final ASCII request URL and the remaining HTML bytes.
 Malformed or truncated framing terminates the channel.
 
+The optional fifth argument `styles` selects CHO2. Success now includes a
+four-byte HTML length before the HTML and a four-byte stylesheet count
+after it. Each attachment has a four-byte node ID and four-byte length
+followed by decoded CSS bytes. All integers are big-endian. The renderer's
+`linked` command takes the length-prefixed HTML and one to eight attachments
+including the count. A zero count selects a normal offline session instead.
+
 [Peer tests](../tests/origin.py) verify SNI, authority, wrong-name
 rejection before HTTP, path-scoped cookies, fresh profiles, gzip,
 redirects, stale links, MIME and UTF-8 failures, IPv6, HTTP/2 HSTS
 upgrade with a Unicode path, and socket closure on active cancellation.
+The HTTP/2 stylesheet test waits for both CSS requests on one connection,
+answers in reverse order and compares screenshots to an inline reference.
 The cancellation test waits for the peer to receive a request before
 aborting it and checks the next queued request never reaches the peer.
 

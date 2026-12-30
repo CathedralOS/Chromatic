@@ -1,3 +1,4 @@
+use styles.omg as css;
 // One origin, one explicitly chosen numeric peer, one private browser profile.
 // Document URLs and responses stay on the pipes. No pinless fixture fallback.
 use {chromatic_engine}/application/frame.omg;
@@ -29,8 +30,15 @@ machine main()
         m == 11 && @mode[..11] == "same-origin" -> |browser|::SAME_ORIGIN,
         _ -> 255
     };
-    let result: i32 = match g > 0 && g < 268 && p > 0 && p < 64 && c > 0 && c < 4096 && ca[0] == 47 && credentials != 255 {
-        true -> blocks? open(@grant[..g], @ip[..p], @ca[..c], credentials),
+    mutable sheets: [u8; 16];
+    let opt: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(5, @mutable sheets[..]);
+    let styles: bool8 = match opt {
+        |args|::ArgumentRead::Ok { length } -> length == 6 && @sheets[..6] == "styles",
+        _ -> false
+    };
+    let result: i32 = match (styles || (opt in |args|::ArgumentRead::End)) && g > 0 && g < 268 && p > 0 && p < 64 && c > 0 && c < 4096 && ca[0] == 47
+            && credentials != 255 {
+        true -> blocks? open(@grant[..g], @ip[..p], @ca[..c], credentials, styles),
         false -> 64
     };
     |proc|::ProcessExit::exit_process(result)
@@ -51,7 +59,8 @@ machine open(
     grant: @[u8],
     ip: @[u8],
     ca: @[u8],
-    credentials: u8
+    credentials: u8,
+    styles: bool8
 ) -> i32
     blocks?
     terminates?
@@ -78,8 +87,9 @@ machine open(
     mutable jobs: [|nav|::Resource; 1];
     let result: i32 = match {
         !|pinning|::allowed(route, grant) -> 77,
-        |trace|::write("CHO1") != 0 -> 74,
-        _ -> blocks? session(@mutable state, @mutable jobs, route, grant, ca, credentials, 1024)
+        styles && |trace|::write("CHO2") != 0 -> 74,
+        !styles && |trace|::write("CHO1") != 0 -> 74,
+        _ -> blocks? session(@mutable state, @mutable jobs, route, grant, ca, credentials, styles, 1024)
     };
     |browser|::revoke(@mutable state);
     result
@@ -92,6 +102,7 @@ machine session(
     grant: @[u8],
     ca: @[u8],
     credentials: u8,
+    styles: bool8,
     budget: u64
 ) -> i32
     blocks?
@@ -110,12 +121,12 @@ machine session(
             jobs[0].size = n;
             jobs[0].max_encoded = 262144;
             jobs[0].max_decoded = 65536;
-            blocks? visit(state, jobs, route, grant, ca, credentials, 0)
+            blocks? visit(state, jobs, route, grant, ca, credentials, styles, 0)
         }
     };
     transition {
         result != 0 || n == 0 || budget == 0 -> result,
-        _ -> blocks? session(state, jobs, route, grant, ca, credentials, budget - 1)
+        _ -> blocks? session(state, jobs, route, grant, ca, credentials, styles, budget - 1)
     }
 }
 
@@ -126,6 +137,7 @@ machine visit(
     grant: @[u8],
     ca: @[u8],
     credentials: u8,
+    styles: bool8,
     hops: u64
 ) -> i32
     blocks?
@@ -146,16 +158,25 @@ machine visit(
     jobs[0].size = next;
     transition {
         status == |nav|::REFUSED || outcome == |nav|::REFUSED -> |frame|::header(1, 0),
-        moved && valid && hops < 5 -> blocks? visit(state, jobs, route, grant, ca, credentials, hops + 1),
+        moved && valid && hops < 5 -> blocks? visit(state, jobs, route, grant, ca, credentials, styles, hops + 1),
         !valid || status != |nav|::OK || outcome != |nav|::OK || hops > 5 -> |frame|::header(2, 0),
-        _ -> emit(@jobs[0], hops)
+        _ -> blocks? emit(state, route, grant, ca, credentials, styles, @jobs[0], hops)
     }
 }
 
 machine emit(
+    state: @mutable |browser|::Browser,
+    route: |pinning|::Destination,
+    grant: @[u8],
+    ca: @[u8],
+    credentials: u8,
+    styles: bool8,
     job: @|nav|::Resource,
     hops: u64
-) -> i32 {
+) -> i32
+    blocks?
+    terminates?
+{
     let n: u64 = job.size;
     let length: u64 = job.page.length;
     let media: u64 = job.page.media.length;
@@ -165,9 +186,19 @@ machine emit(
         2 -> 2,
         _ -> 0
     };
+    mutable batch: |css|::Batch;
+    let ready: bool8 = !styles || (html && job.page.status == 200 && length <= 65536 && version != 0 && blocks? |css|::load(
+        state,
+        route,
+        grant,
+        ca,
+        credentials,
+        job,
+        @mutable batch
+    ));
     let result: i32 = match {
-        !html || job.page.status != 200 || length > 65536 || n > 4363 || version == 0 || hops > 5 -> |frame|::header(3, 0),
-        |frame|::header(0, 6 +| n +| length) != 0 -> 74,
+        !ready || !html || job.page.status != 200 || length > 65536 || n > 4363 || version == 0 || hops > 5 -> |frame|::header(3, 0),
+        |frame|::header(0, 6 +| n +| length +| batch.extra) != 0 -> 74,
         _ -> {
             let metadata: [u8; 6] = [
                 version,
@@ -177,7 +208,8 @@ machine emit(
                 ((n >> 8) & 255) as u8,
                 (n & 255) as u8
             ];
-            match |trace|::write(@metadata[..]) == 0 && |trace|::write(@job.address[..n]) == 0 && (length == 0 || |trace|::write(@job.bytes[..length]) == 0) {
+            match |trace|::write(@metadata[..]) == 0 && |trace|::write(@job.address[..n]) == 0 && (!styles || |css|::word(length)) && (length == 0
+                    || |trace|::write(@job.bytes[..length]) == 0) && (!styles || |css|::send(@batch)) {
                 true -> 0,
                 false -> 74
             }

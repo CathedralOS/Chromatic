@@ -1,8 +1,8 @@
 // A page slot outlives one static document. Each replacement uses the
 // selected backend's usual isolated open path. Never pass old bindings to
 // the new document or resolve a queued operation before its predecessor.
-export async function openPage(create, assertActive, html, loader, navigation = null, live = false) {
-  let current = await create(html);
+export async function openPage(create, assertActive, html, loader, navigation = null, live = false, linked) {
+  let current = await create(html, linked);
   let queue = Promise.resolve();
   const entries = live ? [navigation.requestURL] : [];
   let cursor = entries.length - 1;
@@ -19,8 +19,8 @@ export async function openPage(create, assertActive, html, loader, navigation = 
 
   // Keep the previous document and metadata until load and creation
   // both succeed. A teardown failure invalidates both bindings.
-  async function replace(previous, source, info) {
-    const replacement = await create(source);
+  async function replace(previous, source, info, sheets) {
+    const replacement = await create(source, sheets);
     current = null;
     try {
       await previous.close();
@@ -35,7 +35,7 @@ export async function openPage(create, assertActive, html, loader, navigation = 
 
   async function navigate(previous, name, destination) {
     const next = await loader(name, destination);
-    await replace(previous, next.html, next.navigation);
+    await replace(previous, next.html, next.navigation, next.linked);
     if (live) {
       entries.length = cursor + 1;
       entries.push(navigation.requestURL);
@@ -51,7 +51,7 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     const index = cursor + delta;
     if (index < 0 || index >= entries.length) throw new Error('No history entry');
     const next = await loader(entries[index]);
-    await replace(previous, next.html, next.navigation);
+    await replace(previous, next.html, next.navigation, next.linked);
     entries[index] = navigation.requestURL;
     cursor = index;
     return navigation;

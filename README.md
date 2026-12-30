@@ -5,7 +5,9 @@ parses trusted HTML fixtures, applies a subset of CSS, lays out blocks and
 renders PNG screenshots. Agents can inspect links and controls, edit text,
 activate checkboxes and compare snapshots within a document.
 
-The native browser works offline. It does not run page JavaScript or support
+The native browser works offline by default. An optional Linux
+[trusted origin session](docs/origin.md) can follow HTTPS links and
+fetch same-origin stylesheets. It does not run page JavaScript or support
 general web browsing. Desktop browsing is a longer-term goal. The comparison
 tools launch a pinned Chromium build only when selected explicitly.
 

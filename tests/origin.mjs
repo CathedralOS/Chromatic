@@ -5,7 +5,8 @@ const [origin, peer, caFile, mode] = process.argv.slice(2);
 const grant = {backend: 'native', origin, peer, caFile};
 assert.match(origin, /^https:\/\/browser\.invalid:\d+$/);
 assert.ok(['127.0.0.1', '::1'].includes(peer));
-if (mode === 'pages') grant.credentials = 'same-origin';
+if (mode === 'styled' || mode === 'styled-h2') grant.stylesheets = true;
+if (mode === 'pages' || mode === 'styled') grant.credentials = 'same-origin';
 
 const controller = new AbortController();
 grant.signal = controller.signal;
@@ -16,6 +17,33 @@ await withOrigin(grant, async browser => {
   const offline = await browser.open('');
   assert.equal(offline.navigateURL, undefined);
   await offline.close();
+  if (mode === 'plain') {
+    const page = await browser.openURL(origin + '/layout');
+    assert.equal((await page.navigation()).stylesheets, undefined);
+    await page.close();
+    return;
+  }
+  if (grant.stylesheets) {
+    const page = await browser.openURL(origin + '/layout');
+    const before = await page.navigation();
+    assert.equal(before.stylesheets, 2);
+    const inline = await browser.open('<!doctype html><style>body{background-color:navy}div{height:40px;background-color:gold}</style>' +
+      '<style>div{background-color:lime}</style><style>div{height:20px;background-color:blue}</style><body><div></div>');
+    const expected = await inline.screenshot();
+    assert.ok(expected.length > 0);
+    assert.deepEqual(await page.screenshot(), expected);
+    assert.deepEqual(await page.screenshot(), expected);
+    if (mode === 'styled') for (const path of ['/cross', '/tampered', '/css-type', '/css-limit', '/sheet-away', '/many']) {
+      await assert.rejects(page.navigateURL(origin + path), /refused/);
+      assert.equal(await page.navigation(), before);
+    }
+    assert.deepEqual(await page.screenshot(), expected);
+    await page.replaceContent('<!doctype html><body><div></div>');
+    assert.notDeepEqual(await page.screenshot(), expected);
+    await page.close();
+    await inline.close();
+    return;
+  }
   if (mode === 'history') {
     const events = browser.networkEvents();
     const page = await browser.openURL(origin + '/start');

@@ -26,8 +26,8 @@ async function fingerprint(executable) {
 }
 
 
-async function openSession(documents, assertActive, html, executable, profile) {
-  const child = spawn(executable, ['session'], {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
+async function openSession(documents, assertActive, html, executable, profile, linked) {
+  const child = spawn(executable, [linked ? 'linked' : 'session'], {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const read = reader(child.stdout);
   const links = linkSnapshots('native');
   const snapshots = controlSnapshots();
@@ -153,7 +153,7 @@ async function openSession(documents, assertActive, html, executable, profile) {
     if (profile) profile.bytes.copy(request);
     request.writeUInt32BE(length, prefix);
     request.write(html, prefix + 4);
-    const ready = await timed(() => exchange(request));
+    const ready = await timed(() => exchange(linked ? Buffer.concat([request, linked]) : request));
     if (ready?.length !== 0) throw new Error('Native document did not open');
     return page;
   } catch (error) {
@@ -170,14 +170,14 @@ export async function withNative(run, fixtures, profile, origin) {
   function assertActive() {
     if (!active) throw new Error('Browser session ended');
   }
-  async function create(html) {
+  async function create(html, linked) {
     assertActive();
     if (typeof html !== 'string') throw new TypeError('Expected a static HTML string');
     if (profile) checkDocument(html);
     if (Buffer.byteLength(html) > maxInput) throw new RangeError('Native fixture exceeds 1 MiB');
     if (await fingerprint(executable) !== revision) throw new Error('Native executable changed');
     assertActive();
-    return openSession(documents, assertActive, html, executable, profile);
+    return openSession(documents, assertActive, html, executable, profile, linked);
   }
   try {
     return await run({
@@ -189,8 +189,8 @@ export async function withNative(run, fixtures, profile, origin) {
         networkEvents: origin.events,
         openURL: async url => {
           assertActive();
-          const {html, navigation} = await origin.load(url);
-          return openPage(create, assertActive, html, origin.load, navigation, true);
+          const {html, navigation, linked} = await origin.load(url);
+          return openPage(create, assertActive, html, origin.load, navigation, true, linked);
         },
       }),
       ...(fixtures && {
