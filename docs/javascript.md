@@ -437,8 +437,8 @@ Use [expression](../source/subsystems/javascript/parser/expression/lower.omg)
 for one expression with an optional trailing semicolon. It validates the
 entire Script first, then reads tokens again to build a tree. It supports
 identifier references, `this`, numeric and quoted literals, booleans,
-`null`, parentheses, unary prefixes and binary operators. It leaves calls,
-property access, assignments, conditionals and multiple statements to
+`null`, parentheses, unary prefixes, binary and conditional operators.
+It leaves calls, property access, assignments and multiple statements to
 future work. The standalone scanner determines identifier coverage.
 
 Provide decoded source bytes and a mutable slice of
@@ -455,6 +455,13 @@ the final child ends at `i - 1`. For a binary operator the left child
 ends at `nodes[i - 1].first - 1`. A whole subtree is contiguous, which
 lets consumers skip a short-circuited operand. Exponentiation associates
 to the right. Parentheses control grouping without adding nodes.
+
+A conditional stores the span of `?` and has three children in source
+order. For `a ? b : c ? d : e` the postorder is `a b c d e ? ?`.
+Reading `:` finishes the middle arm of the nearest open question at
+that parenthesis depth. A conditional inside either arm completes
+before the outer operator. Follow the subtree starts backward twice
+from the last child to locate the test in constant time.
 
 Run the [tree checks](../tests/omega/javascript/expressions/tree.omg)
 for precedence, equal-level associativity, exact byte spans, syntax
@@ -545,6 +552,12 @@ returns one without looking up a name. `0 || missing` reports
 `Unsupported` at the identifier. `true || -2 ** 2` reports `Invalid`
 because a syntax error in a skipped operand still invalidates the source.
 A skipped call remains unsupported during tree construction.
+
+For `test ? yes : no`, the evaluator converts the test to a Boolean,
+releases its temporary string storage and enters just the selected arm.
+For example, `'a' + ('x' ? 'b' : 'unused')` fits in two UTF-16 slots
+because the selected string replaces `'x'`. A skipped subtree still
+uses tree nodes, but consumes no evaluation frames or string slots.
 
 [Literal conversion](../source/subsystems/javascript/runtime/literal.omg)
 supports booleans, null and selected Number literals. Numeric separators

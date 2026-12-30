@@ -7,6 +7,7 @@ public data Form [copy] {
     case Atom;
     case Prefix;
     case Binary;
+    case Conditional;
 }
 
 public data Node [copy] {
@@ -16,8 +17,25 @@ public data Node [copy] {
     first: u64;
 }
 
+// A colon changes its question marker into a three-child operator.
+// Only the question mark supplies a source span.
+public data Operator [copy] {
+    case Group;
+    case Question;
+    case Conditional;
+    case Ordinary(level: u8);
+}
+
+public data Boundary [copy] {
+    case End;
+    case Close;
+    case Question;
+    case Colon;
+    case Binary(level: u8);
+}
+
 data Pending [copy] {
-    level: u8;
+    kind: Operator;
     start: u64;
     stop: u64;
 }
@@ -48,10 +66,9 @@ public machine atom(
     ok
 }
 
-// Level zero marks an open parenthesis.
 public machine push(
     state: @mutable Builder,
-    level: u8,
+    op: Operator,
     start: u64,
     stop: u64
 ) -> bool8
@@ -60,7 +77,7 @@ public machine push(
     let depth: u64 = state.depth;
     let ok: bool8 = match depth < state.pending.length {
         true -> {
-            state.pending[depth] = Pending { level: level, start: start, stop: stop };
+            state.pending[depth] = Pending { kind: op, start: start, stop: stop };
             state.depth = depth + 1;
             true
         },
@@ -76,21 +93,36 @@ machine emit(
 ) -> bool8
     reaches none
 {
+    let unary: bool8 = match op.kind {
+        Operator::Ordinary { level } -> level == |operators|::UNARY,
+        _ -> false
+    };
     let ok: bool8 = match {
         n == 0 || n >= nodes.length -> false,
         _ -> {
             let right: u64 = nodes[n - 1].first;
             match {
                 right >= n -> false,
-                op.level == |operators|::UNARY -> {
+                unary -> {
                     nodes[n] = Node { form: Form::Prefix, start: op.start, stop: op.stop, first: right };
                     true
                 },
                 right == 0 -> false,
                 _ -> {
                     let first: u64 = nodes[right - 1].first;
-                    nodes[n] = Node { form: Form::Binary, start: op.start, stop: op.stop, first: first };
-                    true
+                    match {
+                        first >= right -> false,
+                        !(op.kind in Operator::Conditional) -> {
+                            nodes[n] = Node { form: Form::Binary, start: op.start, stop: op.stop, first: first };
+                            true
+                        },
+                        first == 0 -> false,
+                        _ -> {
+                            let test: u64 = nodes[first - 1].first;
+                            nodes[n] = Node { form: Form::Conditional, start: op.start, stop: op.stop, first: test };
+                            true
+                        }
+                    }
                 }
             }
         }
@@ -98,13 +130,30 @@ machine emit(
     ok
 }
 
-// A closing parenthesis consumes its marker. End of input drains the
-// entire stack. Each successful reduction appends one node.
+// Both arms can contain a conditional. Delay emitting a completed
+// conditional until a delimiter ends its alternate arm. Ordinary
+// operators bind more tightly than either conditional marker.
+machine waits(
+    op: Operator,
+    incoming: Boundary
+) -> bool8
+    reaches none
+{
+    let hold: bool8 = match op {
+        Operator::Conditional -> (incoming in Boundary::Binary) || (incoming in Boundary::Question),
+        Operator::Ordinary { level } -> match incoming {
+            Boundary::Binary { level as next } -> level < next || (level == next && next == |operators|::POWER),
+            _ -> false
+        },
+        _ -> false
+    };
+    hold
+}
+
 public machine reduce(
     state: @mutable Builder,
     nodes: @mutable [Node],
-    incoming: u8,
-    closing: bool8,
+    incoming: Boundary,
     remaining: u64
 ) -> bool8
     terminates by remaining
@@ -112,27 +161,33 @@ public machine reduce(
 {
     let depth: u64 = state.depth;
     let n: u64 = state.count;
+    let operand: bool8 = (incoming in Boundary::Binary) || (incoming in Boundary::Question);
     let ok: bool8 = match {
-        depth == 0 -> !closing,
+        depth == 0 -> operand || (incoming in Boundary::End),
         remaining == 0 || depth > state.pending.length -> false,
         _ -> {
             let top: Pending = state.pending[depth - 1];
             match {
-                top.level == 0 -> {
-                    match closing {
-                        true -> {
-                            state.depth = depth - 1;
-                        },
-                        false -> {}
-                    };
-                    closing || incoming > 0
+                top.kind in Operator::Group -> match incoming {
+                    Boundary::Close -> {
+                        state.depth = depth - 1;
+                        true
+                    },
+                    _ -> operand
                 },
-                top.level < incoming || (top.level == incoming && incoming == |operators|::POWER) -> true,
+                top.kind in Operator::Question -> match incoming {
+                    Boundary::Colon -> {
+                        state.pending[depth - 1].kind = Operator::Conditional;
+                        true
+                    },
+                    _ -> operand
+                },
+                waits(top.kind, incoming) -> true,
                 n >= nodes.length || !emit(nodes, n, top) -> false,
                 _ -> {
                     state.count = n + 1;
                     state.depth = depth - 1;
-                    reduce(state, nodes, incoming, closing, remaining - 1)
+                    reduce(state, nodes, incoming, remaining - 1)
                 }
             }
         }

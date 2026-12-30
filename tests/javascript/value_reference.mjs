@@ -146,6 +146,22 @@ for (const branch of [
   rows.push(['concat', "'a' + ((" + branch + ") + 'z')"]);
 }
 
+// Cross every falsy primitive in this subset with truthy controls.
+// Put the nested operator in each arm and in the test position.
+const conditions = [
+  'null', 'void 0', 'false', '0', '-0', '0 / 0', "''",
+  'true', '1', '-1', '1 / 0', '5e-324', "'0'", "'\\0'",
+];
+for (const a of conditions) {
+  rows.push(['conditional', a + " ? -0 : '\\ud800'"]);
+  rows.push(['conditional', "'a' + (" + a + " ? 'b' : 'c') + 'd'"]);
+  for (const b of conditions) {
+    rows.push(['conditional', a + ' ? ' + b + ' ? 1 : 2 : 3']);
+    rows.push(['conditional', a + ' ? 1 : ' + b + ' ? 2 : 3']);
+    rows.push(['conditional', '(' + a + ' ? ' + b + ' : true) ? 1 : 2']);
+  }
+}
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);
