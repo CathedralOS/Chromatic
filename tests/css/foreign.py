@@ -119,3 +119,26 @@ def required_controls():
         ':required:not(:optional)',
     ]
     return [{"html": "<!doctype html>" + html, "selectors": selectors} for html in documents]
+
+
+def constraint_validation():
+    documents = [
+        '<form><fieldset><input required><input value=ok required></fieldset></form>',
+        '<form novalidate><fieldset disabled><legend><input required></legend><input required></fieldset></form>',
+        '<fieldset><input required disabled><textarea required readonly></textarea><input required readonly></fieldset>',
+        '<form><input type=checkbox required><input type=checkbox checked required><input type=hidden required></form>',
+        '<form><select required><option value="">pick<option>ok</select><select required><option>ok</select></form>',
+        '<select required><optgroup><option value="">pick</optgroup></select><select required><option>  </select>',
+        '<select required multiple><option></select><select required multiple><option selected value=""></select>',
+        '<select required size=2><option selected value=""></select><select required></select>',
+        '<input required form=f><form id=f></form><form><fieldset><input form=none required></fieldset></form>',
+        '<form><textarea required> </textarea><textarea required></textarea><input type=text required value="&#13;&#10;"></form>',
+        '<form><button></button><button type=button></button><input type=submit><input type=reset><input type=image></form>',
+        '<form><svg><input required=""/><foreignObject><fieldset><input required></fieldset></foreignObject></svg></form>',
+        '<form><datalist><input required></datalist><input required value=ok><template><input required></template></form>',
+        '<form><fieldset><fieldset><input required></fieldset></fieldset><fieldset></fieldset></form>',
+    ]
+    selectors = ['*', ':valid', ':invalid', 'form:invalid', 'fieldset:invalid',
+                 'input:required:invalid', ':valid:disabled', 'select:valid', ':enabled:invalid',
+                 ':not(:valid,:invalid)', 'form:has(:invalid)', 'fieldset > :invalid']
+    return [{"html": "<!doctype html>" + html, "selectors": selectors} for html in documents]
