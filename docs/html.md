@@ -158,13 +158,37 @@ Run `python3 tests/trees.py --backend native` for strict conformance. Any mismat
 | doctype01.dat | 37 | 37 | 0 | 37 | 0 |
 | tests9.dat | 27 | 27 | 0 | 27 | 0 |
 | tests10.dat | 54 | 54 | 0 | 54 | 0 |
-| **Total** | **613** | **613** | **0** | **607** | **0** |
+| template.dat | 127 | 127 | 0 | 125 | 0 |
+| **Total** | **740** | **740** | **0** | **732** | **0** |
 
-Both backends run 425 whole documents and 188 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](inventory.json) lists the 34 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
+Both backends run 548 whole documents and 192 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](inventory.json) lists the 35 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
 
-Five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. The sixth is an `input` tag in a detached `select` in `tests_innerHTML_1.dat`. See the [case analysis](plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
+Five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. The sixth is an `input` tag in a detached `select` in `tests_innerHTML_1.dat`. Two more involve [form handling in detached template contexts](plan.md#template-contents). See the [case analysis](plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
 
-This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. Template contents remain incomplete. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. The parser selects the document mode from the first eligible declaration. Indentation grows with depth.
+This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. The parser selects the document mode from the first eligible declaration. Indentation grows with depth.
+
+### Template contents
+
+The [template parser](../source/subsystems/html/parser/templates.omg) saves
+the enclosing mode and host ID for each open HTML template and adds a
+formatting marker. A nested template can select its own table mode. Fostered text
+stays inside the nearest fragment when the enclosing table is outside it.
+Closing the template restores the previous mode and clears formatting
+through the most recent marker. If that marker belongs to an unclosed
+object, earlier formatting can be reconstructed outside the template.
+A detached `template` context starts in template mode with no host on the
+stack. It returns only the fragment's children.
+
+```sh
+printf '<template><tr><td>one</template><p>two' | build/chromatic tree
+printf '<tr><td>cell' | build/chromatic tree template
+python3 tests/trees.py --backend native --suite template.dat
+python3 tests/trees.py --backend chromium --suite template.dat --check-baseline
+```
+
+This covers static tree construction. Separate owner documents, cloning,
+adoption across documents, declarative shadow roots and script activation
+after insertion remain open.
 
 ### Sorting tree diagnostics
 
@@ -245,7 +269,7 @@ One [focused comparison](../tests/blink.py) starts with NUL followed by
 Chromatic and Python html5lib 1.1 enter quirks mode, so the DOCTYPE arrives
 too late and the table is a child of the paragraph. Pinned Chromium drops
 the NUL early enough to honor the DOCTYPE and makes the table a sibling.
-This separate probe is outside the 613-case WPT tree inventory.
+This separate probe is outside the 740-case WPT tree inventory.
 
 The in-body table rule closes an open paragraph in both standards modes.
 In quirks mode the paragraph stays open. [Stylesheets and block layout](rendering.md#embedded-stylesheets)

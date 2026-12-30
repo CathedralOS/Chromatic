@@ -1,0 +1,91 @@
+use subsystems/html/parser/fragment.omg;
+use subsystems/html/parser/insertion.omg;
+use subsystems/html/parser/storage.omg;
+use subsystems/html/parser/formatting.omg;
+use subsystems/html/parser/open_elements.omg as open;
+use subsystems/html/parser/elements.omg;
+use subsystems/dom/tree.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+
+// The form pointer rules also apply to a detached template context,
+// even after the first start tag has changed its insertion mode.
+public machine parsing_contents(
+    doc: @|storage|::Storage,
+    context: @|fragment|::State
+) -> bool8
+    reaches none
+{
+    doc.templates.length != 0 || (context.kind in |fragment|::Context::Template)
+}
+
+// WHATWG HTML, the "in template" insertion mode. Text, comments,
+// metadata and nested templates leave the pending choice intact.
+public machine select_mode(
+    mode: |insertion|::Mode,
+    name: @[u8]
+) -> |insertion|::Mode
+    reaches none
+{
+    let result: |insertion|::Mode = match {
+        !(mode in |insertion|::Mode::Template) || name == "template" || |elements|::metadata(name) -> mode,
+        name == "caption" || name == "colgroup" || name == "tbody" || name == "tfoot" || name == "thead" -> |insertion|::Mode::Table,
+        name == "col" -> |insertion|::Mode::Columns,
+        name == "tr" -> |insertion|::Mode::Section,
+        name == "td" || name == "th" -> |insertion|::Mode::Row,
+        _ -> |insertion|::Mode::Body
+    };
+    result
+}
+
+public machine start(
+    doc: @mutable |storage|::Storage,
+    context: @mutable |fragment|::State,
+    parent: u64,
+    fields: @[u8]
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let target: u64 = |insertion|::target (@doc.tree, parent);
+    let host: u64 = |tree|::append(@mutable doc.tree, target, |tree|::Kind::Element, fields, 8);
+    let frame: |insertion|::Frame = |insertion|::Frame { host: host, previous: context.mode };
+    let ok: bool8 = match {
+        host == 0 || |tree|::create_contents(@mutable doc.tree, host) == 0 -> false,
+        !|open|::push(@mutable doc.stack, host) || !|formatting|::marker(@mutable doc.active) -> false,
+        !|buffer|::push_in_place::<|insertion|::Frame>(@mutable doc.templates, frame) -> false,
+        _ -> {
+            context.mode = |insertion|::Mode::Template;
+            true
+        }
+    };
+    ok
+}
+
+public machine close(
+    doc: @mutable |storage|::Storage,
+    context: @mutable |fragment|::State
+) -> bool8
+    reaches none
+{
+    let frames: @[|insertion|::Frame] = |buffer|::as_slice::<|insertion|::Frame>(@doc.templates);
+    let ok: bool8 = match frames.length == 0 {
+        true -> true,
+        false -> {
+            let keep: u64 = frames.length - 1;
+            let frame: |insertion|::Frame = frames[keep];
+            let depth: u64 = |open|::find(@doc.stack, frame.host);
+            match {
+                depth == 0 || !|open|::keep(@mutable doc.stack, depth - 1) -> false,
+                _ -> {
+                    // Only the last marker, which may belong to an unclosed
+                    // cell or object. Earlier entries can be reconstructed.
+                    |formatting|::clear_marker(@mutable doc.active);
+                    |buffer|::truncate::<|insertion|::Frame>(@mutable doc.templates, keep);
+                    context.mode = frame.previous;
+                    true
+                }
+            }
+        }
+    };
+    ok
+}

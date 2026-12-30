@@ -13,6 +13,7 @@ function dumpTree(fragment, context) {
       root = this.createElement(context);
     }
     root.innerHTML = fragment;
+    if (context === 'template') root = root.content;
   }
   const lines = [];
   const spaces = new Map([
@@ -68,7 +69,7 @@ function dumpTree(fragment, context) {
 }
 
 const contexts = new Set([
-  'body', 'html', 'frameset', 'select', 'div', 'textarea', 'title', 'style', 'xmp', 'script', 'plaintext',
+  'body', 'html', 'frameset', 'select', 'template', 'div', 'textarea', 'title', 'style', 'xmp', 'script', 'plaintext',
   'table', 'caption', 'colgroup', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th',
   'svg svg', 'svg path', 'svg desc', 'svg title', 'svg foreignObject',
   'math math', 'math mfenced', 'math malignmark', 'math annotation-xml',
