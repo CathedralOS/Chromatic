@@ -12,6 +12,8 @@ import tempfile
 import time
 import unittest
 
+import origin_transfer
+
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "build/targets/quic/chromatic_quic"
 OFFLINE = ROOT / "build/chromatic"
@@ -42,6 +44,49 @@ def stop(peer):
     except subprocess.TimeoutExpired:
         peer.kill()
         peer.wait()
+
+
+class QuicTransfers(origin_transfer.Transfer):
+    """Drive the same binary channel and byte witness over nginx QUIC."""
+    executable = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
+    source = ("127.0.0.1",)
+
+    def setUp(self):
+        super().setUp()
+        base = self.ca.parent
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        config = (ROOT / "tests/origin_quic_transfer.conf").read_text()
+        (base / "nginx.conf").write_text(config.replace("PORT", str(port)).replace("UPSTREAM", str(self.server.server_port)))
+        self.origin = f"https://stream.test:{port}"
+        peer = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", str(base) + "/",
+                                 "-c", "nginx.conf", "-e", "stderr"])
+        self.addCleanup(stop, peer)
+        time.sleep(0.3)
+        self.assertIsNone(peer.poll())
+
+    def tearDown(self):
+        lines = (self.ca.parent / "seen.log").read_text().splitlines()
+        for line in lines:
+            self.assertTrue(line.startswith("h3 stream.test "), line)
+            self.assertNotIn("/replay", line)
+            self.assertNotIn("/blocked", line)
+
+    def test_native_grant(self):
+        super().test_native_grant()
+        self.assertEqual((self.ca.parent / "seen.log").read_text(), "")
+
+    def test_delivery(self):
+        self.check("live", cookie="updated")
+        # This profile requires identity coding, even from a verified peer.
+        self.check("compressed")
+
+    def test_no_replay(self):
+        super().test_no_replay()
+        lines = (self.ca.parent / "seen.log").read_text().splitlines()
+        for path in ("move", "retry"):
+            self.assertEqual(lines.count(f"h3 stream.test POST /{path}?exact id=source"), 1)
 
 
 class Quic(unittest.TestCase):
@@ -150,15 +195,18 @@ class Quic(unittest.TestCase):
                         ("/reject/truncated", "gzip"), ("/index.html", "-")]
             ordered = [f"/index.html?ordered={page_index}" for page_index in range(8)]
             expected += [("/begin", "-"), ("/halt", "-"), ("/retire", "-")]
-            expected += [(url, "-") for url in ordered]
+            refills = ["/begin?pool"] + [f"/index.html?refill={page_index}" for page_index in range(10)]
+            expected += [(url, "-") for url in ordered + refills]
+            expected += [("/index.html?release", "-"), ("/index.html?after", "-"), ("/retire?pool", "-"),
+                         ("/index.html?interrupt", "-")]
 
             def row(path, coding):
-                cookie = "-" if path in ("/start", "/begin", "/retire") else "session=known"
+                cookie = "-" if path in ("/start", "/begin", "/retire", "/begin?pool", "/retire?pool", "/index.html?interrupt") else "session=known"
                 return f"{path} h3 fixture.test {cookie} [gzip, deflate, br] [{coding}]"
             rows = [line.rsplit(" ", 1) for line in observed]
             self.assertCountEqual([request for request, port in rows], [row(*case) for case in expected])
             pooled = {"/docs/page.html", "/first.css?q", "/last.css"}
-            for group in (pooled, ordered, {"/begin", "/halt"}):
+            for group in (pooled, ordered, refills, {"/begin", "/halt"}):
                 self.assertEqual(len({port for request, port in rows if request.split()[0] in group}), 1)
 
     def test_ordered_pipe(self):
@@ -182,6 +230,9 @@ class Quic(unittest.TestCase):
                                   capture_output=True, timeout=10)
         self.assertEqual(disabled.returncode, 64)
         self.assertEqual(disabled.stdout, b"CHO2")
+        for body in (word(0), word(9), word(1) + word(0), word(2) + first):
+            result = subprocess.run(command, input=word(65531) + body, capture_output=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout), (64, b"CHO1"))
         self.assertNotIn(b"[:method:", log.read_bytes()[start:])
 
     def test_live_origins(self):

@@ -176,16 +176,26 @@ combinations each, with 256/256 matches. Attribute equality agrees on
 case-insensitive flag. All six attribute operators agree on 120/120
 queries spanning ten operands and both flag settings. Quoted escapes and
 line continuations agree on 20/20 queries. Escaped type, class and ID
-names agree on 48/48 queries across two document modes. The form state
+names agree on 48/48 queries across two document modes. Typed sibling
+comparisons agree on 18/18 lists over all 81 four-element sequences of
+three tag names interleaved with text and comments. The form state
 comparison matched 16/16 ordered lists over all 64 combinations of six
 boolean attributes in one document. The comparison checks
 the ordered element positions, including empty attributes, duplicate IDs,
 foster parenting, inert templates and retired bodies. Active SVG and MathML remain open.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
-193 static HTML document queries and five additional setup cases. Native
-matches 150 and rejects 43. Chromium matches all 193 static cases. Next
-expand coverage of attribute escapes, type indexing and functional pseudo-classes.
+193 static HTML document queries and five additional setup cases. For
+both first-match and ordered queries native matches 184 and rejects 9.
+Chromium matches all 193. Each backend rejects all 34 invalid cases on
+both operations. Typed and untyped child positions agree on 378/378
+additional queries, including negative strides and foster parenting.
+Language selection matches 228/228 local Blink comparisons over 12
+documents with explicit, inherited and default languages.
+The [sibling index](rendering.md#typed-sibling-cost) skips sorting for
+untyped positions. Independent scratch tables limit each query to the
+positions its compounds require. Next expand coverage of functional
+pseudo-classes and measure mixed queries on small documents.
 
 The `style` diagnostic resolves attached elements in preorder, including nodes
 whose parent has a later allocation index. A separate row per node stores
@@ -333,6 +343,9 @@ and check the UTF-8 limit after whitespace normalization.
 
 Agents can query a static document and use a document-scoped element
 handle to [read its text and attributes](../tools/automation/README.md#query-document-elements).
+Both backends support `page.query()` for the first match and `page.queryAll()`
+for up to 256 matches. The native first-match path stores one hit and
+continues checking the remaining tree for unsupported elements.
 The [DOM implementation](../source/subsystems/dom/text_content.omg)
 visits connected descendants in tree order. [Attribute lookup](../source/subsystems/dom/attributes.omg)
 uses the same membership check and returns a span in the original DOM
@@ -402,7 +415,7 @@ Measure stage time and peak storage independently.
 
 ## URL parsing
 
-The [URL runner](../tests/urls.py) compares 987 cases from the pinned
+The [URL runner](../tests/url/constructors.py) compares 987 cases from the pinned
 `url/resources/urltestdata.json` including 682 successes and 305 expected
 rejections. Compare all supplied constructor fields, including the 468
 origin and nine query parameter expectations. Preserve null bases,
@@ -529,7 +542,7 @@ the path preserves that drive. The serialized file origin is `null`.
 
 Against `file://host/C:/dir/name`, `/x` keeps the host and drive,
 `D|/x` replaces the drive, and `//D:/x` replaces the entire authority.
-The [file matrix](../tests/file_urls.py) compares 1,200 absolute inputs
+The [file matrix](../tests/url/file_urls.py) compares 1,200 absolute inputs
 and 9,240 references with bases against Node offline. The native backend
 matches all 10,440 distinct pairs, including 644 rejections. These
 generated pairs have their own denominator outside WPT.
@@ -546,7 +559,7 @@ request URLs or open file paths.
 
 ### Internationalized domain names
 
-The [IDNA runner](../tests/idna.py) compares URL construction using
+The [IDNA runner](../tests/url/idna.py) compares URL construction using
 three additional pinned WPT resources. It checks host, hostname, pathname
 and href on success, and requires a syntax failure for a null expectation.
 It does not test setters or DOM elements. Of 2,783 objects, 2,782 are

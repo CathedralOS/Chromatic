@@ -1,137 +1,13 @@
-// The startup grant fixes the method, exact URL, upload size and profile.
-// The trusted application controls the binary source and consumes each
-// decoded span before the next span can be delivered.
+use {chromatic_navigation}/transfer.omg as binary;
 use {network_hosted_http}/fetch.omg as http;
 use {network_hosted_http}/pinning.omg;
 use {network_navigation}/browser.omg;
 use {network_navigation}/stream.omg;
 use {network_navigation}/session.omg as nav;
-use {network_url}/target.omg as url;
-use {chromatic_engine}/application/frame.omg;
-use {omega}/language/core/collections/slice.omg;
 use worker.omg;
-use channel.omg;
-
-data Permission {
-    address: [u8; 4363];
-    length: u64;
-    method: u8;
-    upload: u64;
-}
-
-machine authorize(
-    permission: @mutable Permission,
-    origin: @[u8]
-) -> bool8
-    blocks?
-{
-    let length: u64 = match blocks? |frame|::read_field(@mutable permission.address[..]) {
-        |frame|::Integer::Ready { size } -> size,
-        _ -> 0
-    };
-    mutable parameters: [u8; 5];
-    let valid: bool8 = length > origin.length && length <= 4363 && blocks? |frame|::read_exact(@mutable parameters[..], 0) == 0;
-    permission.length = length;
-    permission.method = parameters[0];
-    permission.upload = ((parameters[1] as u64) << 24u64) | ((parameters[2] as u64) << 16u64) | ((parameters[3] as u64) << 8u64) | (parameters[4] as u64);
-    let read: bool8 = permission.method == |http|::GET && permission.upload == 0;
-    let write: bool8 = (permission.method == |http|::POST || permission.method == |http|::PUT) && permission.upload > 0 && permission.upload <= 16777216;
-    let allowed: bool8 = match valid && (read || write) && length <= 4363 && origin.length < length {
-        false -> false,
-        true -> {
-            let target: |url|::Target = |url|::prepare(@permission.address[..length]);
-            let origin_length: u64 = target.origin_length;
-            let path_length: u64 = target.path_length;
-            target.status == |url|::OK && target.tls && origin_length <= 267 && path_length > 0 && path_length <= 4096 && |slice|::bytes_equal(
-                origin,
-                @target.origin[..origin_length]
-            ) && |slice|::bytes_equal(origin, @permission.address[..origin.length]) && |slice|::bytes_equal(
-                @target.path[..path_length],
-                @permission.address[origin.length..length]
-            )
-        }
-    };
-    allowed
-}
-
-data Channel {
-    failed: bool8;
-    cancelled: bool8;
-}
-
-// pollfd for descriptor zero with POLLIN. A timeout, truncated reply or
-// failed write ends the worker so no tail can become a later command.
-machine read_exact(
-    output: @mutable [u8],
-    offset: u64,
-    attempts: u64
-) -> bool8
-    terminates by attempts
-{
-    mutable pollfd: [i32; 2] = [0, 1];
-    mutable part: [u8; 16387];
-    let count: i64 = match offset < output.length && output.length <= 8192 && attempts > 0 && |worker|::Input::poll(@mutable pollfd, 1, 5000) == 1 {
-        true -> |channel|::Local::recv(0, @mutable part, output.length - offset, 0x40),
-        false -> 0
-    };
-    let copied: bool8 = count > 0 && count <= 8192 && |slice|::copy_bytes_range(@part[..], output, 0, offset, count as u64);
-    transition {
-        offset == output.length -> true,
-        attempts == 0 || !copied -> false,
-        _ -> read_exact(output, offset +| (count as u64), attempts - 1)
-    }
-}
-
-machine provide(
-    input: @mutable Channel,
-    offset: u64,
-    window: @mutable [u8]
-) -> u64 {
-    mutable request: [u8; 8];
-    |frame|::word(@mutable request[..4], offset);
-    |frame|::word(@mutable request[4..], window.length);
-    mutable size: [u8; 2];
-    let ready: bool8 = |channel|::emit(3, @request[..]) && read_exact(@mutable size[..], 0, 4);
-    let length: u64 = ((size[0] as u64) << 8u64) | (size[1] as u64);
-    input.cancelled = ready && length == 0;
-    input.failed = !ready || length > window.length || !read_exact(@mutable window[..length], 0, 16);
-    transition input.failed {
-        true -> 0,
-        false -> length
-    }
-}
-
-machine metadata(
-    status: u32,
-    media: @|http|::Header
-) -> bool8 {
-    mutable bytes: [u8; 2052];
-    |frame|::word(@mutable bytes[..4], status as u64);
-    let length: u64 = match media.present {
-        true -> media.length,
-        false -> 0
-    };
-    length <= 2048 && |slice|::copy_bytes_range(@media.bytes[..], @mutable bytes[..], 0, 4, length) && |channel|::emit(1, @bytes[..4 + length])
-}
-
-machine publish(
-    output: @mutable Channel,
-    status: u32,
-    media: @|http|::Header,
-    bytes: @[u8]
-) -> bool8 {
-    let sent: bool8 = match bytes.length == 0 {
-        true -> metadata(status, media),
-        false -> |channel|::emit(2, bytes)
-    };
-    mutable ack: [u8; 1];
-    output.failed = !sent || !read_exact(@mutable ack[..], 0, 1) || ack[0] > 1;
-    output.cancelled = !output.failed && ack[0] == 0;
-    !output.failed && !output.cancelled
-}
 
 machine run(
-    permission: @Permission,
+    permission: @|binary|::Permission,
     app: @mutable |browser|::Browser,
     grant: @|worker|::Grant,
     route: |pinning|::Destination
@@ -142,8 +18,8 @@ machine run(
     let length: u64 = permission.length;
     let origin_length: u64 = grant.origin_length;
     let ca_length: u64 = grant.ca_length;
-    mutable input: Channel;
-    mutable output: Channel;
+    mutable input: |binary|::Channel;
+    mutable output: |binary|::Channel;
     let options: |http|::Transfer = |http|::Transfer {
         method: permission.method,
         media: match permission.method == |http|::GET {
@@ -159,7 +35,7 @@ machine run(
     let code: i32 = match {
         origin_length >= 268 || origin_length >= length || length > 4363 || ca_length >= 4096 -> 64,
         _ -> {
-            let response: |stream|::Result = blocks? |stream|::transfer::<Channel, Channel, provide, publish>(
+            let response: |stream|::Result = blocks? |stream|::transfer::<|binary|::Channel, |binary|::Channel, |binary|::provide, |binary|::publish>(
                 app,
                 grant.credentials,
                 route,
@@ -174,15 +50,7 @@ machine run(
                 @mutable input,
                 @mutable output
             );
-            let tag: u8 = match {
-                input.cancelled || output.cancelled -> 6,
-                response.outcome == |nav|::OK && response.transport == |http|::OK -> 4,
-                _ -> 5
-            };
-            match !input.failed && !output.failed && |channel|::emit(tag, "") {
-                true -> 0,
-                false -> 74
-            }
+            |binary|::finish(@input, @output, response.outcome == |nav|::OK && response.transport == |http|::OK)
         }
     };
     code

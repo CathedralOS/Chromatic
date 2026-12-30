@@ -22,6 +22,8 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [targets/url](../targets/url) | URL corpus protocol, optional ICU provider and internationalized URL applications. Pure URL algorithms live in the engine. |
 | [tests/omega](../tests/omega) | Standalone subsystem checks against the engine package. Each profile chooses one test program and its required services. |
 | [tests](../tests) | Integration tests, pinned corpus runners and differential checks. |
+| [tests/css](../tests/css) | Pinned selector fixtures and agent probes for first and ordered matches. |
+| [tests/url](../tests/url) | URL constructor, file and IDNA comparisons. Shared transport validates native frames and reference results. |
 | [tools/automation](../tools/automation) | Agent-facing browser API with explicit backend selection and scoped handles. |
 | [tools/reference](../tools/reference) | Offline Chromium fixtures and differential probes. |
 
@@ -36,7 +38,8 @@ tests or optional packages. When moving a module, update its imports
 and [inventory](inventory.json) references together. The verifier checks
 local file paths in unit fields such as `source`, `traversal` and
 `resolver`. The `chromium` field refers to the upstream checkout.
-Run `python3 tools/verify.py all --list` to check the current tree and
+The catalogue also checks Python script and module entry points without
+importing test code. Run `python3 tools/verify.py all --list` to check the current tree and
 `python3 tests/verification/packages.py -v` to exercise the checks.
 
 The application layer assembles engine subsystems into streams, sessions and render operations. Consumers
@@ -67,7 +70,10 @@ by stylesheets and [document queries](../source/subsystems/css/query.omg).
 Keep the token scanner and relationship walks in
 [CSS matching](../source/subsystems/css/matching/). They read DOM nodes
 without acquiring storage or process services. Queries own the temporary
-compound spans. Stylesheet rules retain their own selector offsets.
+compound spans and two optional scratch tables. Numeric child positions
+need one child row per DOM slot. Typed positions need a separate type
+row per slot. When both are requested, a single traversal populates both
+tables. Stylesheet rules retain their own selector offsets.
 
 Shared web primitives belong in [Infra](../source/subsystems/infra/ascii.omg).
 For example, the HTML tokenizer receives normalized newlines, while a

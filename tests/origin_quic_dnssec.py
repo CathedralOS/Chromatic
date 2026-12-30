@@ -47,8 +47,8 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
         self.assertEqual([line[0] for line in lines[:2]], ["/start", "/docs/page.html"])
         self.assertCountEqual([line[0] for line in lines[2:4]], ["/first.css?q", "/last.css"])
         self.assertEqual([line[0] for line in lines[4:]], ["/reject/truncated"])
-        for index, line in enumerate(lines):
-            self.assertEqual(line[1:4], ["h3", "app.signed.example.net", "session=known" if index else "-"])
+        for request_index, line in enumerate(lines):
+            self.assertEqual(line[1:4], ["h3", "app.signed.example.net", "session=known" if request_index else "-"])
         questions = self.log.read_text()
         # Two page hops, one multiplexed group and the malformed response.
         self.assertEqual(questions.count(f" app.signed.example.net. {family} IN"), 4)
@@ -60,6 +60,17 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
     def test_ipv6(self):
         self.check_page("::1", "AAAA")
 
+    def test_page_pools(self):
+        self.serve()
+        self.check_pools()
+        lines = [line.split() for line in self.observed.read_text().splitlines()]
+        self.assertEqual([line[:4] for line in lines], [
+            ["/begin", "h3", "app.signed.example.net", "-"],
+            ["/docs/page.html", "h3", "app.signed.example.net", "session=known"],
+            ["/begin", "h3", "short.signed.example.net", "-"],
+            ["/begin", "h3", "short.signed.example.net", "-"]])
+        self.assertEqual(lines[0][-1], lines[1][-1])
+
     def test_cancel(self):
         self.serve()
         self.cancel_during_lookup()
@@ -67,6 +78,11 @@ class ValidatedQuic(SignedZone, unittest.TestCase):
 
     def test_refusals(self):
         self.serve()
+        worker = ROOT / "build/targets/origin_quic_dnssec/chromatic_origin_quic_dnssec"
+        args = [worker, f"https://app.signed.example.net:{self.port}", self.peer, self.app_ca, "omit", self.peer,
+                str(self.dns_port), "resolver.fixture.test", self.resolver_ca, self.anchor, self.peer, "transfer"]
+        refused = subprocess.run(args, input=bytes(4), timeout=4, capture_output=True)
+        self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         self.launch("invalid")
         self.launch("refuse", resolver_ca=self.app_ca)
         self.launch("refuse", identity="wrong.invalid")

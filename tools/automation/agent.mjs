@@ -135,6 +135,7 @@ function documentSession({page, close}) {
 
   return {
     title: queries.title,
+    query: queries.query,
     queryAll: queries.queryAll,
     textContent: queries.textContent,
     getAttribute: queries.getAttribute,

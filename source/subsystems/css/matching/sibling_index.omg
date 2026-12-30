@@ -1,0 +1,330 @@
+use subsystems/dom/tree.omg;
+use subsystems/dom/traversal.omg;
+
+// Independently optional, zeroed tables indexed by DOM slot. A mixed
+// query fills both in one traversal. Slot zero is the document parent
+// in the child table and the merge sentinel in the type table.
+public data ChildRow [copy] {
+    child: u64;
+    children: u64;
+}
+
+public data TypeRow [copy] {
+    next: u64;
+    type_rank: u64;
+    type_from_end: u64;
+}
+
+public data Result [copy] {
+    case Ready;
+    case Invalid;
+    case Unsupported;
+}
+
+data Order [copy] {
+    case Before;
+    case Same;
+    case After;
+    case Invalid;
+}
+
+machine compare(
+    a: @[u8],
+    b: @[u8],
+    i: u64
+) -> Order
+    requires i <= a.length, i <= b.length
+    terminates by a.length - i
+    reaches none
+{
+    transition {
+        a.length < b.length -> Order::Before,
+        a.length > b.length -> Order::After,
+        i == a.length || i == b.length -> Order::Same,
+        a[i] < b[i] -> Order::Before,
+        a[i] > b[i] -> Order::After,
+        _ -> compare(a, b, i + 1)
+    }
+}
+
+// All indexed elements are HTML. Group by parent and exact local name.
+// A stable merge keeps tree order even for foster-parented elements.
+machine order(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    left: u64,
+    right: u64
+) -> Order
+    reaches none
+{
+    let result: Order = match {
+        left >= nodes.length || right >= nodes.length -> Order::Invalid,
+        _ -> {
+            let a: |tree|::Node = nodes[left];
+            let b: |tree|::Node = nodes[right];
+            match {
+                a.parent < b.parent -> Order::Before,
+                a.parent > b.parent -> Order::After,
+                a.start >= a.name_end || a.name_end > bytes.length -> Order::Invalid,
+                b.start >= b.name_end || b.name_end > bytes.length -> Order::Invalid,
+                _ -> compare(@bytes[a.start..a.name_end], @bytes[b.start..b.name_end], 0)
+            }
+        }
+    };
+    result
+}
+
+// Merge two nonempty runs, keeping the older run on the left.
+// Only the temporary links change. Zero signals an invalid run.
+machine merge(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [TypeRow],
+    left: u64,
+    right: u64,
+    tail: u64,
+    remaining: u64
+) -> u64
+    terminates by remaining
+    reaches none
+{
+    let result: u64 = match {
+        tail >= rows.length || left >= rows.length || right >= rows.length || rows.length == 0 -> 0,
+        left == 0 || right == 0 -> {
+            rows[tail].next = match left == 0 {
+                true -> right,
+                false -> left
+            };
+            rows[0].next
+        },
+        remaining == 0 -> 0,
+        _ ->
+            match order(nodes, bytes, left, right) {
+                Order::Invalid -> 0,
+                Order::After -> {
+                    let next: u64 = rows[right].next;
+                    rows[tail].next = right;
+                    merge(nodes, bytes, rows, left, next, right, remaining - 1)
+                },
+                _ -> {
+                    let next: u64 = rows[left].next;
+                    rows[tail].next = left;
+                    merge(nodes, bytes, rows, next, right, left, remaining - 1)
+                }
+            }
+    };
+    result
+}
+
+// One pending run of 2^level elements at each occupied level.
+machine insert(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [TypeRow],
+    runs: @mutable [u64],
+    level: u64,
+    head: u64
+) -> bool8
+    requires level <= runs.length
+    terminates by runs.length - level
+    reaches none
+{
+    let ok: bool8 = match {
+        head == 0 || level == runs.length -> false,
+        runs[level] == 0 -> {
+            runs[level] = head;
+            true
+        },
+        _ -> {
+            let joined: u64 = merge(nodes, bytes, rows, runs[level], head, 0, rows.length);
+            runs[level] = 0;
+            insert(nodes, bytes, rows, runs, level + 1, joined)
+        }
+    };
+    ok
+}
+
+// Once a group ends its size is known. Walk just that group a second
+// time to fill reverse positions. Each sorted row is visited twice.
+machine reverse_positions(
+    rows: @mutable [TypeRow],
+    id: u64,
+    count: u64
+) -> bool8
+    terminates by count
+    reaches none
+{
+    let valid: bool8 = match {
+        count == 0 -> true,
+        id == 0 || id >= rows.length -> false,
+        _ -> {
+            let next: u64 = rows[id].next;
+            rows[id].type_from_end = count;
+            reverse_positions(rows, next, count - 1)
+        }
+    };
+    valid
+}
+
+machine mark(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [TypeRow],
+    id: u64,
+    head: u64,
+    rank: u64,
+    remaining: u64
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let result: Result = match {
+        id == 0 -> Result::Ready,
+        remaining == 0 || id >= rows.length || rank >= rows.length -> Result::Invalid,
+        _ -> {
+            let next: u64 = rows[id].next;
+            let relation: Order = match next == 0 {
+                true -> Order::Before,
+                false -> order(nodes, bytes, id, next)
+            };
+            rows[id].type_rank = rank;
+            match {
+                relation in Order::Same -> mark(nodes, bytes, rows, next, head, rank + 1, remaining - 1),
+                !(relation in Order::Before) -> Result::Invalid,
+                !reverse_positions(rows, head, rank) -> Result::Invalid,
+                _ -> mark(nodes, bytes, rows, next, next, 1, remaining - 1)
+            }
+        }
+    };
+    result
+}
+
+machine finish(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rows: @mutable [TypeRow],
+    runs: @[u64],
+    level: u64,
+    head: u64
+) -> Result
+    requires level <= runs.length
+    terminates by runs.length - level
+    reaches none
+{
+    let result: Result = match {
+        level == runs.length -> mark(nodes, bytes, rows, head, head, 1, rows.length),
+        runs[level] == 0 -> finish(nodes, bytes, rows, runs, level + 1, head),
+        head == 0 -> finish(nodes, bytes, rows, runs, level + 1, runs[level]),
+        _ -> {
+            let joined: u64 = merge(nodes, bytes, rows, runs[level], head, 0, rows.length);
+            match joined == 0 {
+                true -> Result::Invalid,
+                false -> finish(nodes, bytes, rows, runs, level + 1, joined)
+            }
+        }
+    };
+    result
+}
+
+// Zero is unvisited. A valid one-based rank is strictly less than the
+// table length because slot zero belongs to the document. Use that
+// exclusive bound to mark visited nodes until an element gets its rank.
+// Non-elements keep the mark. Either table can detect a repeated visit.
+machine enter(
+    children: @mutable [ChildRow],
+    rows: @mutable [TypeRow],
+    id: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = match {
+        rows.length != 0 ->
+            match {
+                id >= rows.length || rows[id].type_rank != 0 -> false,
+                _ -> {
+                    rows[id].type_rank = rows.length;
+                    true
+                }
+            },
+        id >= children.length || children[id].child != 0 -> false,
+        _ -> {
+            children[id].child = children.length;
+            true
+        }
+    };
+    valid
+}
+
+machine count_child(
+    children: @mutable [ChildRow],
+    parent: u64,
+    id: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = match {
+        children.length == 0 -> true,
+        parent >= children.length || id >= children.length -> false,
+        children[parent].children >= children.length - 1 -> false,
+        _ -> {
+            let rank: u64 = children[parent].children + 1;
+            children[parent].children = rank;
+            children[id].child = rank;
+            true
+        }
+    };
+    valid
+}
+
+machine gather(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    children: @mutable [ChildRow],
+    rows: @mutable [TypeRow],
+    runs: @mutable [u64],
+    pos: |traversal|::Position,
+    remaining: u64
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let id: u64 = pos.index;
+    let result: Result = match {
+        pos.failed -> Result::Invalid,
+        id == 0 && rows.length == 0 -> Result::Ready,
+        id == 0 -> finish(nodes, bytes, rows, runs, 0, 0),
+        remaining == 0 || id >= nodes.length || !enter(children, rows, id) -> Result::Invalid,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
+            match {
+                !(node.kind in |tree|::Kind::Element) -> gather(nodes, bytes, children, rows, runs, next, remaining - 1),
+                !(node.space in |tree|::Space::Html) -> Result::Unsupported,
+                node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Result::Invalid,
+                node.parent >= nodes.length || node.parent == id -> Result::Invalid,
+                !count_child(children, node.parent, id) -> Result::Invalid,
+                rows.length != 0 && !insert(nodes, bytes, rows, runs, 0, id) -> Result::Invalid,
+                _ -> gather(nodes, bytes, children, rows, runs, next, remaining - 1)
+            }
+        }
+    };
+    result
+}
+
+public machine build(
+    store: @|tree|::Store,
+    children: @mutable [ChildRow],
+    rows: @mutable [TypeRow]
+) -> Result
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    mutable runs: [u64; 64];
+    let result: Result = match {
+        nodes.length == 0 || (children.length == 0 && rows.length == 0) -> Result::Invalid,
+        children.length != 0 && children.length != nodes.length -> Result::Invalid,
+        rows.length != 0 && rows.length != nodes.length -> Result::Invalid,
+        _ -> gather(nodes, |tree|::bytes(store), children, rows, @mutable runs[..], |traversal|::document(nodes), nodes.length - 1)
+    };
+    result
+}

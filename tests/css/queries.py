@@ -1,0 +1,345 @@
+"""Native and Psi checks for the document query diagnostic."""
+from subprocess import PIPE, run
+import unittest
+
+from ..corpus import ROOT
+
+
+def query(source, selector, *, psi=False):
+    command = ["omega", "run", "build.omg", "--"] if psi else [ROOT / "build/chromatic"]
+    result = run([*command, "query", selector], cwd=ROOT, input=source.encode(),
+                 stdout=PIPE, timeout=90 if psi else 10, check=True)
+    if result.stdout and not result.stdout.endswith(b"\n"):
+        raise ValueError("query diagnostic missing final LF")
+    return [int(line) for line in result.stdout.splitlines()]
+
+
+class SelectorQueries(unittest.TestCase):
+    def test_query_modes(self):
+        source = '<div id=AnChOr class="one NEXT"><span class=Next></span>'
+        strict = '<!doctype html>'
+        limited = '<!doctype html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN">'
+        for prefix in (strict, limited):
+            self.assertEqual(query(prefix + source, 'DIV#anchor.next, span.NEXT'), [])
+            self.assertEqual(query(prefix + source, 'DIV#AnChOr.NEXT, span.Next'), [3, 4])
+        for psi in (False, True):
+            self.assertEqual(query(source, 'DIV#anchor.next, span.NEXT', psi=psi), [3, 4])
+
+    def test_query_document_order(self):
+        source = ('<body><!-- start --><table><div id=d class=x></div><td class=x>'
+                  '<template><svg/><span class=x></template></table><p class=x>')
+        self.assertEqual(query(source, 'td, #d, .x, div'), [3, 7, 9])
+        self.assertEqual(query(source, 'template'), [8])
+        self.assertEqual(query(source, '*'), list(range(10)))
+        self.assertEqual(query('<p><frameset>', 'body, p, frameset'), [2])
+        self.assertEqual(query('<div id=x><div id=x>', '#x'), [3, 4])
+
+    def test_query_ancestors(self):
+        source = '<main><div><div><i id=one></i></div></div><i id=two>'
+        self.assertEqual(query(source, 'main > div i'), [6])
+        self.assertEqual(query(source, 'main > div > i'), [])
+        self.assertEqual(query(source, 'main i, main > i, #one'), [6, 7])
+        self.assertEqual(query(source, 'main/**/ > /**/div [ id ]'), [6])
+        self.assertEqual(query('<div><span>', 'div span'), [4])
+        self.assertEqual(query('<p>', '* ' * 512), [])
+        for selector in ('main >', 'main/**/div', 'main > > div', 'main > , div',
+                         'main div, > p', 'main div /*', 'main [ id /**/', 'main, div ++ i', 'main ~ + div', 'i ~', 'i + /*'):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', selector], input=source.encode(),
+                             cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
+    def test_query_siblings(self):
+        source = ('<main><b></b>gap<!--c--><?pi x?><i></i><i></i><em></em>'
+                  '<template><i></i></template><em></em></main><em></em>')
+        self.assertEqual(query(source, 'b + i'), [5])
+        self.assertEqual(query(source, 'main > b + i ~ em'), [7, 9])
+        self.assertEqual(query(source, 'b + i + em'), [])
+        self.assertEqual(query(source, 'i + em, i ~ em'), [7, 9])
+        self.assertEqual(query(source, 'i+template+em'), [])
+        self.assertEqual(query(source, 'em/**/ + template + em'), [9])
+        self.assertEqual(query(source, 'main + em'), [10])
+        self.assertEqual(query('<div><span>', 'div + span'), [])
+
+    def test_form_state(self):
+        source = ('<fieldset disabled><input><legend><input><fieldset disabled>'
+                  '<legend><input></legend><input></fieldset></legend><legend><input></legend>')
+        self.assertEqual(query(source, ':enabled'), [6, 9])
+        self.assertEqual(query(source, ':disabled'), [3, 4, 7, 10, 12])
+        self.assertEqual(query(source, 'legend:disabled, legend:enabled'), [])
+        source = ('<fieldset disabled><option></option><optgroup><option></optgroup>'
+                  '<button></button><output disabled></output></fieldset>')
+        self.assertEqual(query(source, ':enabled'), [4, 5, 6])
+        self.assertEqual(query(source, ':disabled'), [3, 7])
+        self.assertEqual(query('<div disabled><a href disabled><input readonly type=hidden>', ':enabled'), [5])
+        self.assertEqual(query('<select disabled><option><optgroup><option></select>',
+                               ':disabled'), [3, 4, 5, 6])
+
+    def test_language(self):
+        html = ('<!doctype html><html lang="en-US"><body><main><p></p>'
+                '<p lang="FR-ca"><i></i></p><p lang=""><i></i></p>'
+                '<p xml:lang=fr></p><p lang=english></p><p lang=en-us-conf></p></main>')
+        self.assertEqual(query(html, 'p:lang(en)'), [4, 9, 11])
+        self.assertEqual(query(html, 'p:LANG( eN-Us )'), [4, 9, 11])
+        self.assertEqual(query(html, 'p:lang(fr):lang(FR-ca) > i:lang(fr)'), [6])
+        self.assertEqual(query(html, 'p:lang(en) + p:lang(fr)'), [5])
+        self.assertEqual(query(html, 'p:lang(en) i, p:lang(english)'), [10])
+        self.assertEqual(query(html, 'p:lang(fr-CA) + p > i:lang(en)'), [])
+        for value in ('', 'en-US-', 'en--US', 'en-123456789', ' en ', 'en_uk'):
+            self.assertEqual(query(f'<div lang=en><p lang="{value}">', 'p:lang(en)'), [])
+
+    def test_language_pragma(self):
+        en = '<meta http-equiv=Content-Language content=en-US>'
+        fr = '<meta content=fr http-equiv=content-language>'
+        self.assertEqual(query(en + '<body><p>', 'p:lang(en)'), [4])
+        self.assertEqual(query(en + fr + '<p>', 'p:lang(fr)'), [5])
+        self.assertEqual(query(fr + '<body>' + en + '<p>', 'p:lang(en-us)'), [5])
+        self.assertEqual(query(en + '<template>' + fr + '</template><p>', 'p:lang(fr)'), [])
+        self.assertEqual(query('<html lang="">' + en + '<p>', 'p:lang(en)'), [])
+        self.assertEqual(query(fr + '<meta http-equiv=content-language><p>', 'p:lang(fr)'), [5])
+
+    def test_link_state(self):
+        source = ('<link href="#frag"><main><a name="target"></a><a href></a>'
+                  '<area href="#test" nohref><a href="http://["></a>'
+                  '<div href></div><area><a href="#frag"></a></main>')
+        self.assertEqual(query(source, '[href]'), [2, 6, 7, 8, 9, 11])
+        self.assertEqual(query(source, ':link'), [6, 7, 8, 11])
+        self.assertEqual(query(source, ':any-link'), [6, 7, 8, 11])
+        self.assertEqual(query(source, ':visited'), [])
+        self.assertEqual(query(source, 'a:link + area:any-link'), [7])
+        self.assertEqual(query(source, 'main > :LINK, :visited'), [6, 7, 8, 11])
+
+    def test_empty(self):
+        source = ('<main><p></p><p> </p><p>\t\n</p><p><!--x--><?pi abc?></p>'
+                  '<p><i></i></p><template><i></i></template></main>')
+        self.assertEqual(query(source, ':empty'), [1, 4, 7, 9, 10])
+        self.assertEqual(query(source, 'p:EMPTY'), [4, 7])
+        self.assertEqual(query(source, 'p:empty + p > :only-child:empty'), [9])
+        self.assertEqual(query(source, 'template:empty'), [10])
+        self.assertEqual(query('<p><!--x-->' + '<!--x-->' * 512 + ' ', 'p:empty'), [])
+
+    def test_structural_queries(self):
+        source = ('<!--c--><main>before<i></i>text<b>gap<!--c--><i></i></b>'
+                  '<!--c--><template><i></i></template>after</main>')
+        self.assertEqual(query(source, ':ROOT:scope:only-child'), [0])
+        self.assertEqual(query(source, ':root > :last-child > main:only-child'), [3])
+        self.assertEqual(query(source, 'main > i:first-child + b i:only-child'), [6])
+        self.assertEqual(query(source, 'main > :first-child, main > :last-child'), [4, 7])
+        self.assertEqual(query(source, 'i:only-child'), [6])
+        self.assertEqual(query(source, 'template > :first-child'), [])
+        self.assertEqual(query(source, ':scope/**/ > head:first-child'), [1])
+
+    def test_pseudo_elements(self):
+        source = '<!doctype html><main><p>text</p><b></b></main>'
+        for prefix in (':', '::'):
+            for name in ('before', 'AFTER', 'First-Line', 'first-letter'):
+                selector = 'main > p' + prefix + name + '/**/'
+                self.assertEqual(query(source, selector), [])
+                self.assertEqual(query(source, f'{selector}, b, ::before, p'), [4, 5])
+
+    def test_child_positions(self):
+        html = '<!doctype html><main>' + 'text<!--gap-->'.join(
+            f'<{t}></{t}>' for t in ('i', 'b', 'i', 'i', 'b', 'i', 'i')) + '</main>'
+        for formula, positions in [
+            ('2n - 1', [1, 3, 5, 7]), ('even', [2, 4, 6]), (' ODD ', [1, 3, 5, 7]),
+            ('+N', list(range(1, 8))), ('-n+3', [1, 2, 3]), ('-2n + 6', [2, 4, 6]),
+            ('3n-5', [1, 4, 7]), ('0n+3', [3]), ('-0n + 4', [4]), ('0002N', [2, 4, 6]),
+            ('+003', [3]), ('-5', []), ('0', []), ('-n-2', []), ('-n', []),
+            ('2147483647n-2147483646', [1]), ('-2147483647n + 5', [5]),
+            ('2n/**/+/**/3', [3, 5, 7]), ('n- 2', list(range(1, 8))),
+        ]:
+            with self.subTest(formula=formula):
+                self.assertEqual(query(html, f'main > :nth-child({formula})'),
+                                 [3 + pos for pos in positions])
+                self.assertEqual(query(html, f'main > :nth-last-child({formula})'),
+                                 [11 - pos for pos in reversed(positions)])
+        self.assertEqual(query(html, ':root:nth-child(1):nth-last-child(1)'), [0])
+        self.assertEqual(query(html, 'i:nth-child(3):nth-last-child(5) + i'), [7])
+        self.assertEqual(query(html, 'main > :nth-child(2n):first-of-type'), [5])
+        self.assertEqual(query('<main>' + '<b></b>' * 4097, 'b:nth-last-child(4097)'), [4])
+
+    def test_invalid_child_positions(self):
+        for formula in ('', '2 n', '+ 1', '- n', '2/**/n', '++n', 'n + +1', 'n 1',
+                        'n--2', 'n-', 'n+1.0', 'n+1 2', 'even+1', 'oddly', 'n, 2',
+                        '2n + (1)', '2n of i', '2147483648', 'n+2147483648',
+                        '999999999999999999999999999999999999999n'):
+            with self.subTest(formula=formula):
+                selector = f'*, b:nth-child({formula})'
+                result = run([ROOT / "build/chromatic", "query", selector], input=b'<b>',
+                             cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
+    def test_typed_siblings(self):
+        html = ('<!doctype html><main><I></i>gap<!--c--><b></b><i class=x></i>'
+                '<em><i></i></em><x-É></x-É><x-é></x-é></main>')
+        self.assertEqual(query(html, ':root:only-of-type'), [0])
+        self.assertEqual(query(html, 'main > i:FIRST-of-Type'), [4])
+        self.assertEqual(query(html, 'i:last-of-type'), [6, 8])
+        self.assertEqual(query(html, 'i:only-of-type'), [8])
+        self.assertEqual(query(html, '.x:first-of-type'), [])
+        self.assertEqual(query(html, 'main > :only-of-type'), [5, 7, 9, 10])
+        self.assertEqual(query(html, 'i:first-of-type ~ i:last-of-type + em:only-of-type'), [7])
+        self.assertEqual(query('<div><template><p></p></template><p>', 'p:only-of-type'), [5])
+        self.assertEqual(query('<p></p>' + '<b></b>' * 512 + '<P>', 'p:last-of-type'), [516])
+
+    def test_type_positions(self):
+        html = '<main><i></i><b></b><i class=x></i><i></i>text<b></b><i></i></main>'
+        self.assertEqual(query(html, 'main > :nth-of-type(2)'), [6, 8])
+        self.assertEqual(query(html, 'main > :nth-last-of-type(2)'), [5, 7])
+        self.assertEqual(query(html, 'i.x:nth-of-type(2):nth-child(3)'), [6])
+        self.assertEqual(query(html, 'i.x:nth-of-type(1)'), [])
+        self.assertEqual(query(html, 'i:nth-of-type(-n+3):nth-last-of-type(odd)'), [6])
+        self.assertEqual(query(html, 'i:nth-of-type(2n) + i:nth-last-of-type(2)'), [7])
+        self.assertEqual(query(html, ':root:nth-of-type(1):nth-last-of-type(1)'), [0])
+        self.assertEqual(query('<main>' + '<b></b>' * 4097, 'b:nth-last-of-type(4097)'), [4])
+
+    def test_type_groups_in_tree_order(self):
+        # Cross binary merge boundaries, with shared prefixes and interleaved
+        # children. The DOM can allocate siblings out of tree order.
+        for count in (1, 2, 3, 7, 8, 9, 255, 256, 257, 4095, 4096, 4097):
+            tags = [f'x-shared-{(n * 73) % 263}' for n in range(count)]
+            html = '<main>' + '<!--gap-->'.join(f'<{tag}><i></i></{tag}>' for tag in tags) + '</main>'
+            first, last = {}, {}
+            for n, tag in enumerate(tags):
+                first.setdefault(tag, 4 + 2 * n)
+                last[tag] = 4 + 2 * n
+            with self.subTest(count=count):
+                self.assertEqual(query(html, 'main > :first-of-type'), sorted(first.values()))
+                self.assertEqual(query(html, 'main > :last-of-type'), sorted(last.values()))
+                self.assertEqual(query(html, 'main > :only-of-type'),
+                                 sorted(pos for tag, pos in first.items() if last[tag] == pos))
+                self.assertEqual(query(html, 'main > :nth-of-type(3)'),
+                                 [4 + 2 * n for n in range(526, min(count, 789))])
+                self.assertEqual(query(html, 'main > :nth-last-of-type(2)'),
+                                 [4 + 2 * n for n in range(max(0, count - 526), count - 263)])
+                self.assertEqual(query(html, 'main > :last-of-type > i:only-of-type'),
+                                 sorted(pos + 1 for pos in last.values()))
+        fostered = '<table><div></div><tr><td><div></div></table><div>'
+        self.assertEqual(query(fostered, 'body > div:first-of-type + table:only-of-type'), [4])
+        self.assertEqual(query(fostered, 'body > div:last-of-type'), [9])
+
+    def test_utf8_identifiers(self):
+        source = ('<div id=Ω class="Éco -猫" DATA-中文=中文></div>'
+                  '<p class="éco 🚀"></p><span class="e&#769;co">')
+        self.assertEqual(query(source, 'body > #Ω.Éco.-猫[DATA-中文=中文]'), [3])
+        self.assertEqual(query(source, '#ω'), [])
+        self.assertEqual(query(source, '.éco'), [4])
+        self.assertEqual(query(source, '.🚀 + .e\u0301co'), [5])
+        self.assertEqual(query(source, '[class~=ÉCO i]'), [3])
+        for selector in (b'*, #\x80', b'.\xc3', b'[x=\xed\xa0\x80]'):
+            result = run([ROOT / "build/chromatic", "query", selector], input=source.encode(),
+                         cwd=ROOT, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+
+    def test_attribute_presence(self):
+        source = '<a HREF data-a class=x>1</a><a href="">2</a><a>3</a>'
+        self.assertEqual(query(source, "a[ HreF ]"), [3, 4])
+        self.assertEqual(query(source, "[data-a].x[href]"), [3])
+        self.assertEqual(query(source, "[missing]"), [])
+        self.assertEqual(query("<p>", "*, [hidden]"), [0, 1, 2, 3])
+
+    def test_attribute_equality(self):
+        source = '<div id=X class=Y title="A] ,>~+/* B" data-name="café"></div><p title="">'
+        self.assertEqual(query(source, "body > div[title='A] ,>~+/* B']"), [3])
+        self.assertEqual(query(source, "div[data-name='CAFé' i]"), [3])
+        self.assertEqual(query(source, "[data-name='CAFÉ' i]"), [])
+        self.assertEqual(query(source, '[title=""]'), [4])
+        self.assertEqual(query(source, '[class=y], [id=x], [missing=""]'), [])
+        self.assertEqual(query(source, 'div[id /**/ =x i]'), [3])
+        self.assertEqual(query('<p>', '*, [hidden=yes]'), [0, 1, 2, 3])
+        for selector in ('*, [x=]', '[id="x" ii]', '[id=0]', '[x="line\nbreak"]',
+                         '[title="unterminated]', r'[data-name="caf\"]'):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', selector], input=source.encode(),
+                             cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
+    def test_escaped_names(self):
+        html = ('<!doctype html><div id="10" class="x:y a+b a,b x[1]"><i class="a.b"></i></div>'
+                '<p id="a b" class="�"><b></b></p><p id="a>b" class="🚀">')
+        for selector, expected in [
+            (r'#\31 0', [3]), (r'.x\:y', [3]), (r'.a\+b, #a\>b', [3, 7]),
+            (r'.a\,b > .a\.b', [4]), (r'.x\[1\] + p', [5]), (r'#a\ b', [5]),
+            (r'#a\20 b > b', [6]), (r'.\0  b', [6]), (r'.\0 b', []),
+            (r'd\69 v > \69', [4]), (r'.\1F680', [7]), ('.\\', [5]),
+            (r'\.x', []), (r'#\0000310', [3]), (r'.\🚀', [7]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(html, selector), expected)
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            self.assertEqual(query(html, '#\\31' + newline + '0'), [3])
+            result = run([ROOT / 'build/chromatic', 'query', '*, #a\\' + newline + 'b'],
+                         cwd=ROOT, input=html.encode(), stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b''))
+        # A terminal escape can add two bytes to a type name.
+        longest = 'x' + r'\0' * 511 + '\\'
+        self.assertEqual(len(longest), 1024)
+        self.assertEqual(query('<x' + '�' * 512 + '>', longest), [3])
+
+    def test_attribute_escapes(self):
+        source = ('<p title="a&quot;] ,+b" data-v="café"></p><p title="🚀" data-v="ab"></p>'
+                  '<p title="�" data-v="&#92;"></p><p title="a b">')
+        for selector, expected in [
+            (r'[title="a\"] ,+b"]', [3]),
+            (r'[data-v="caf\e9"]', [3]),
+            (r'[data-v$="\0000E9"] + p', [4]),
+            (r'[title="\1f680"]', [4]),
+            (r'[title="\0"]', [5]),
+            (r'[title="\dfff"]', [5]),
+            (r'[title="\110000"]', [5]),
+            (r'[data-v="\\"]', [5]),
+            (r'[title="\61  b"]', [6]),
+            (r'[data-v="\000061b"]', [4]),
+            (r'[data-v="\61b"]', []),
+            (r'[data-v^="\cA"]', []),
+            (r'[title="\🚀"]', [4]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(source, selector), expected)
+        for newline in ('\r\n', '\r', '\n', '\f'):
+            self.assertEqual(query(source, '[data-v="a\\' + newline + 'b"]'), [4])
+            self.assertEqual(query(source, '[data-v="\\61' + newline + 'b"]'), [4])
+
+        # A maximum-length CLI selector can expand each two-byte escape.
+        selector = '[x="' + r'\0' * 509 + '"]'
+        self.assertEqual(len(selector), 1024)
+        self.assertEqual(query('<p x="' + '�' * 509 + '">', selector), [3])
+
+    def test_attribute_operators(self):
+        source = ('<div class="ABC&#12;xyz" data-key="ab-cd"></div>'
+                  '<p data-key="ab"></p><p data-key="-ab"></p><p data-key=""><p>')
+        self.assertEqual(query(source, 'body > [class~=abc i][class~=xyz]'), [3])
+        self.assertEqual(query(source, '[data-key|=ab]'), [3, 4])
+        self.assertEqual(query(source, '[data-key|=""]'), [5, 6])
+        self.assertEqual(query(source, '[data-key^=ab][data-key$=CD i]'), [3])
+        self.assertEqual(query(source, '[data-key*="b-"]'), [3])
+        self.assertEqual(query(source, '[data-key*="ab"]'), [3, 4, 5])
+        for op in ('~=', '^=', '$=', '*='):
+            self.assertEqual(query(source, f'[data-key{op}""]'), [])
+
+    def test_query_rejection_is_atomic(self):
+        for args, html, code in [
+            ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
+            ([""], b"", 65), (["*, [hidden==yes]"], b"<p>", 65),
+            (["*, [x~ =y]"], b"<p>", 65), (["[x^=]"], b"<p>", 65),
+            ([":scope, :only-child()"], b"<p>", 65), ([":first-child-x"], b"<p>", 65),
+            (["*, :first-of-type()"], b"<p>", 65), ([":only-of-type-x"], b"<p>", 65),
+            ([": :last-child"], b"<p>", 65), ([":root, ::root"], b"<p>", 65),
+            (["*, p::after.x"], b"<p>", 65), (["*, p:after::before"], b"<p>", 65),
+            (["*, p::after i"], b"<p>", 65), (["*, ::before/**/>p"], b"<p>", 65),
+            (["*, ::before()"], b"<p>", 65), (["*, :::before"], b"<p>", 65),
+            (["*, ::after-x"], b"<p>", 65), (["*, ::first-child"], b"<p>", 65),
+            (["*, :lang()"], b"<p>", 65), (["*, :lang(en,fr)"], b"<p>", 65),
+            (["*, :lang(en-)"], b"<p>", 65), (["*, :lang(*)"], b"<p>", 65),
+            (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
+            (["html"], b"<body><math></math>", 65),
+            ([":only-of-type"], b"<div></div><svg/>", 65),
+        ]:
+            with self.subTest(args=args):
+                result = run([ROOT / "build/chromatic", "query", *args], input=html,
+                             cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (code, b""))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -34,15 +34,19 @@ await page.close();
 
 ```js
 const page = await browser.open('<p class="note">First<p>Second');
+const first = await page.query('p');
+if (first) console.log(await page.textContent(first.handle)); // First
 const before = await page.queryAll('p');
 const after = await page.queryAll('.note');
-console.log(await page.textContent(after.nodes[0].handle)); // First
 console.log(await page.getAttribute(after.nodes[0].handle, 'class')); // note
 console.log(after.nodes[0].ordinal, delta(before, after).removed.length); // 3 1
 await page.close();
 ```
 
-Both backends return a `document-elements` snapshot. Each record has a
+On both backends `page.query(selector)` returns the first matching record
+in document order or `null`. It works even when more than 256 elements
+match. The same element has the same handle in the `document-elements`
+snapshot returned by `page.queryAll(selector)`. Each record has a
 read-only handle and a zero-based ordinal among all document elements.
 The implied `html`, `head` and `body` elements occupy the first three
 positions in this example. A handle survives other queries on the same
@@ -64,10 +68,12 @@ A relative `href` remains relative. Use a link snapshot to navigate.
 The name limit is 1,024 UTF-8 bytes and the value limit is 65,536 bytes.
 Attribute values are also untrusted page data.
 
-Queries accept at most 1,024 UTF-8 bytes and 256 matches. An excess
-rejects the whole query. The native backend supports
+Selectors accept at most 1,024 UTF-8 bytes. More than 256 matches
+reject the whole `queryAll` request. The native backend supports
 [HTML compound selectors, structural, link and form pseudo-classes, and combinators](../../docs/rendering.md#document-queries).
-Chromium uses CDP's `DOM.querySelectorAll` and its full selector grammar.
+The Chromium backend uses CDP's `DOM.querySelector` and
+`DOM.querySelectorAll`. It can still read the document's element IDs
+to determine the matched element's ordinal.
 Neither backend visits detached template contents in a document query.
 
 ## Discover static links
@@ -320,6 +326,8 @@ from the repository root. All multi-byte integers use big-endian byte order.
    zero-based element position. A query grants no control permissions.
    An unsupported list, active foreign content or excess matches gives
    status 65 without records. Zero matches give an empty success frame.
+   Send ASCII `M` with the same selector framing for just the first match.
+   It returns zero or one record and validates the whole document.
    A truncated or oversized request ends the session.
 10. Send ASCII `G` with a four-byte DOM index to read an element's UTF-8
     text content. An unknown index within the framing limit, a detached
@@ -539,6 +547,37 @@ navigation. The [HTTPS tests](../../tests/origin.py) check connection reuse,
 proxy grants and cookies. The [HTTP/3 tests](../../tests/origin_quic.mjs)
 show mixed results and queue ordering.
 
+### Choose the next batch from a response
+
+Use a direct numeric HTTPS profile for [response-driven navigation](../../docs/origin.md#keep-a-connection-while-choosing-the-next-url).
+The caller keeps the same private transport pool while inspecting the
+first result. Submit one group at a time and await it before the callback
+returns. Add an explicit `http3Source` address for HTTP/3. Each approved
+group continues on the same QUIC connection. A server may close the
+connection between groups. A GOAWAY ends reuse and no request is replayed.
+An optional [DNSSEC grant](../../docs/origin.md#dnssec) validates the
+peer before the first group on either transport. Zero TTL refuses reuse.
+Expiry during a callback ends the pool before another request is sent.
+A new pool must repeat validation.
+
+```js
+await withOrigin({backend: 'native', origin, peer, caFile}, async browser => {
+  await browser.withPagePool(async pool => {
+    const [first] = await pool.navigatePages([origin + '/catalog/start']);
+    if (first.status !== 'ok') return;
+    const {requestURL} = await first.page.navigation();
+    await first.page.close();
+    const next = new URL('details', requestURL);
+    const [detail] = await pool.navigatePages([next.href]);
+    if (detail.status === 'ok') await detail.page.close();
+  });
+});
+```
+
+The profile is exclusive until the callback settles. A stopped or denied
+group ends the pool. Use the same [entry statuses](#open-ordered-pages)
+as ordinary batches. An uncaught callback error terminates the worker.
+
 ### Read a cross-origin resource
 
 Grant one independent [CORS destination](../../docs/origin.md#anonymous-cors-reads)
@@ -565,7 +604,9 @@ redirects reject the promise. Only the startup URL can be requested.
 
 Select [one transfer](../../docs/origin.md#single-use-binary-transfers)
 at startup. The application owns the exact URL, method and any upload.
-A read can consume decoded chunks as they arrive.
+A read can consume decoded chunks as they arrive. To use HTTP/3, add
+the explicit `http3Source` address to the options. The HTTP/3 transfer
+requires an identity response and uses the source page’s QUIC profile.
 
 ```js
 import {withOrigin} from './tools/automation/origin.mjs';

@@ -109,8 +109,8 @@ omega build --build-dir build/tests/query --profile query tests/omega/build.omg 
 build/tests/query/query_tests </dev/null
 omega run --profile query tests/omega/build.omg </dev/null
 printf '<div id=Start><p class=note>' | build/chromatic query '.note, #start'
-python3 tests/styles.py -v
-python3 tests/style_blink.py -v
+python3 -m tests.css.queries -v
+python3 -m tests.css.query_blink -v
 ```
 
 The example prints 3 and 4 on separate lines. The implied `html`, `head`
@@ -140,6 +140,55 @@ element. The [structural matcher](../source/subsystems/css/matching/structural.o
 checks `:first-child`, `:last-child` and `:only-child` against element
 siblings in the parsed tree. For example, `main > i:only-child` still
 matches the `i` in `<main>before<i></i>after</main>`.
+
+For `:nth-child()` and `:nth-last-child()`, the [sibling index](../source/subsystems/css/matching/sibling_index.omg)
+counts attached elements under each parent in a single traversal. An
+element's reverse position is the parent count minus its forward position
+plus one. A query with only untyped positions skips the name sort.
+The [formula matcher](../source/subsystems/css/matching/nth.omg) checks
+[An+B](https://drafts.csswg.org/css-syntax-3/#anb-microsyntax) using
+division remainders. For example, `li:nth-child(-2n + 5)` matches list
+items in child positions 1, 3 and 5, counting all element siblings.
+The current subset accepts odd, even, signed integers and unescaped
+formulas with a closing parenthesis and magnitudes through 2,147,483,647.
+Filtered lists such as `:nth-child(2 of .active)` remain unsupported.
+
+The [typed sibling selectors](https://drafts.csswg.org/selectors-4/#typed-child-index)
+`:first-of-type`, `:last-of-type` and `:only-of-type` compare HTML local
+names. In `<main><i></i><b></b><i class=x></i></main>`, the `b` is the
+only element of its type. The last `i` matches `.x:last-of-type`. The
+earlier `i` prevents `.x:first-of-type` even though it has no class.
+The same rule applies to `:nth-of-type()` and `:nth-last-of-type()`.
+In this example, `.x:nth-of-type(2)` matches the second `i`.
+The formula counts all earlier siblings of that type, regardless of class.
+
+A query that needs these tests builds a [type index](../source/subsystems/css/matching/sibling_index.omg)
+once. A stable merge groups attached elements by parent and exact local
+name in O(n log n) comparisons. Equal keys retain tree order, even if
+the parser moved elements. A forward pass assigns one-based positions.
+When a group ends, a second walk assigns reverse positions just within
+that group. The two passes together visit each row twice. Each candidate
+can now read either position in constant time. The query releases its
+scratch rows on every exit.
+
+The [language matcher](../source/subsystems/css/matching/lang.omg)
+accepts one unescaped basic range. For example, `:lang(en)` matches
+`EN-us` and excludes `english`. Pinned Chromium requires a complete
+subtag prefix, so `:lang(en-US)` misses `en-Latn-US`. Extended language
+filtering, quoted ranges, wildcards and lists remain open.
+
+The [DOM lookup](../source/subsystems/dom/language.omg) starts at the
+subject. It stops at the nearest HTML `lang`, including an empty value.
+A literal `xml:lang` attribute in HTML has no XML namespace. Without a
+declaration on the ancestor chain the parser's last applicable
+`<meta http-equiv=content-language content=...>` supplies a default.
+Template contents and fragment parsing do not set this default.
+The static backend has no response language header. The query follows
+Blink for malformed values and tests the entire pragma value. In
+particular, `content=" en "` and `content="en fr"` both miss `:lang(en)`.
+These are regression fixtures for the difference from HTML's
+[first-token processing](https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-language).
+A query can walk the ancestor chain for each candidate.
 
 The `:empty` query follows pinned Chromium. A child element or any nonempty
 text node prevents a match, including whitespace-only text. Comments,
@@ -171,14 +220,79 @@ only the paragraph needs its children inspected. The adjacent combinator
 locates the preceding element independently. Embedded stylesheets still
 accept only compound selector lists without pseudo-classes.
 
+The four [legacy pseudo-elements](https://drafts.csswg.org/selectors-4/#pseudo-elements)
+`::before`, `::after`, `::first-line` and `::first-letter` also accept
+one colon. They must end a selector in this subset. A document query can
+return only elements, so `p::before` has no hits and `p::before, b`
+returns the same elements as `b`. The parser validates the full list
+before matching. An invalid continuation such as `b, p::before > i`
+rejects the entire query. This adds no generated content to layout.
+
+### Typed sibling cost
+
+The original index sample below compared `5f89985` with `b662ee2`.
+Build both separately and pass the older binary first. Run both
+on the same CPU with the same Omega compiler. The optional mapping check
+requires Linux and `strace`.
+
+```sh
+python3 tests/benchmarks/typed_siblings.py --mappings /path/to/previous build/chromatic
+```
+
+For `:only-of-type[hidden]`, these are median milliseconds over three
+fresh processes per case, including startup, HTML parsing and output.
+Each process must return only ordinal 3. This sample used Omega
+`7a7089a` on a shared Linux x86-64 host pinned to one logical CPU.
+
+| Siblings | Distinct names | Previous | Indexed |
+| ---: | ---: | ---: | ---: |
+| 1,025 | 1,025 | 24.52 | 3.01 |
+| 2,049 | 2,049 | 93.94 | 4.83 |
+| 4,097 | 4,097 | 347.74 | 10.84 |
+| 4,097 | 5 | 9.49 | 8.98 |
+
+The typed queries added one mapping. At 257 and 513 siblings peak live
+mappings grew by 4 KiB. At 4,097 the peak across parsing and querying
+remained 831,488 bytes. All mappings were released. The `:first-child[hidden]`
+control added no mappings and took 9.10 and 9.39 ms respectively with
+4,097 distinct names. Small timing differences are sensitive to host load.
+
+To compare position storage, use the same script with the binary from
+`e10625a` first. The harness checks reverse child, reverse typed and mixed
+queries as well as the two controls. Every query must return ordinal 3.
+
+```sh
+python3 tests/benchmarks/typed_siblings.py --positions --mappings /path/to/e10625a build/chromatic
+```
+
+The `extra_mapped_bytes` field subtracts the cumulative mapped bytes of
+the `:first-child[hidden]` control on the same input. It measures the
+additional mapping requests independently of the process peak. With
+4,097 distinct names the process peak stayed at 831,488 bytes during
+parsing for every variant. The later scratch allocations changed as follows.
+
+| Positions requested | Previous bytes | Separate tables, bytes | Extra mappings |
+| --- | ---: | ---: | ---: |
+| Child | 212,992 | 81,920 | 1 |
+| Typed | 212,992 | 114,688 | 1 |
+| Both | 212,992 | 196,608 | 2 |
+
+A mixed query now requests two mappings. On the 257-sibling fixture,
+minimum allocation sizes raised combined scratch space from 16 to 32 KiB.
+It was unchanged at 513, 1,025 and 2,049 siblings. All 100 mapping
+traces across both binaries, five sizes and two name distributions
+balanced. These sizes describe the Linux page allocator used in this run.
+
 ### Static WPT selector cases
 
-The [runner](../tests/selector_corpus.py) reads WPT's
+The [runner](../tests/css/selectors.py) reads WPT's
 [`validSelectors`](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/dom/nodes/selectors.js)
-as data. It loads the original HTML content fixture once and calls
-`queryAll` followed by `getAttribute(handle, "id")` on each hit. The
-[agent probe](../tests/selector_corpus.mjs) compares results through the
-same public API on both backends. Every expected ID must appear in order.
+and `invalidSelectors` as data. The [agent probe](../tests/css/selectors.mjs)
+loads the HTML fixture once and runs both public operations on each row.
+It compares `query` with the first expected ID or an empty result, and
+`queryAll` with the complete ordered list. IDs come from
+`getAttribute(handle, "id")`. The first handle and ordinal must agree
+across the two operations.
 
 Of 207 rows, 198 apply to HTML document queries. Five require setup that
 the static fixture omits. Rows 12 and 157–159 depend on namespace mutations
@@ -187,14 +301,22 @@ Numbers are one-based before filtering. The remaining 193 rows measure
 static ordered results. They do not exercise the JS bindings, element
 contexts, detached roots, error types or NodeList lifetime.
 
-| Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 150 | 0 | 43 | 5 |
-| Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
+| Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Native | `query` | 193 | 184 | 0 | 9 | 5 |
+| Native | `queryAll` | 193 | 184 | 0 | 9 | 5 |
+| Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
+| Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
+
+Each operation also rejects 34 of 34 invalid selectors on both backends.
+This checks the agent API's refusal and recovery. The native protocol
+reports unsupported syntax and invalid syntax together. The CDP probe
+checks the DOM command error. Neither verifies the JavaScript exception
+class. A successful lookup after the invalid rows checks recovery.
 
 ```sh
-python3 tests/selector_corpus.py --backend native --check-baseline
-python3 tests/selector_corpus.py --backend chromium
+python3 -m tests.css.selectors --backend native --check-baseline
+python3 -m tests.css.selectors --backend chromium
 ```
 
 The strict command fails on any unsupported static query or wrong result.

@@ -1,0 +1,65 @@
+// Only the worker can extend a connection. A zero count releases it.
+// A marker after each group tells the client whether it can continue.
+use {chromatic_engine}/application/trace.omg;
+use exchange.omg;
+use batch.omg as frames;
+use {network_navigation}/session.omg as nav;
+use {network_hosted_http}/rounds.omg;
+
+public data State {
+    origin: [u8; 268];
+    origin_length: u64;
+    pending: u64;
+    charged: u64;
+    failed: bool8;
+}
+
+public machine refill(
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    completed: u64,
+    remaining: u64
+) -> |rounds|::Decision
+    blocks?
+    terminates?
+{
+    let origin_length: u64 = state.origin_length;
+    let more: [u8; 1] = [1];
+    state.pending = 0;
+    let sent: bool8 = origin_length < 268 && |frames|::send_slots(slots, @state.origin[..origin_length], completed, |nav|::OK, false) == 0 && |trace|::write(@more[..]) == 0;
+    let count: u64 = match sent {
+        true -> blocks? |frames|::word(),
+        false -> 9
+    };
+    let decision: |rounds|::Decision = match {
+        count == 0 -> |rounds|::Decision::Finish,
+        count <= 8 && count <= remaining && blocks? |frames|::targets(slots, count, 0) -> {
+            state.pending = count;
+            state.charged = state.charged +| count;
+            |rounds|::Decision::Submit { count: count }
+        },
+        _ -> {
+            state.failed = true;
+            |rounds|::Decision::Cancel
+        }
+    };
+    decision
+}
+
+public machine finish(
+    state: @State,
+    request: @mutable |exchange|::Request,
+    status: u8,
+    retired: bool8
+) -> u8 {
+    let origin_length: u64 = state.origin_length;
+    request.pool_charge = state.charged;
+    let terminal: [u8; 1] = [0];
+    let code: u8 = match {
+        state.failed || origin_length >= 268 -> 74,
+        state.pending > 0 && |frames|::send(request, @state.origin[..origin_length], state.pending, status, retired) != 0 -> 74,
+        |trace|::write(@terminal[..]) != 0 -> 74,
+        _ -> 0
+    };
+    code
+}

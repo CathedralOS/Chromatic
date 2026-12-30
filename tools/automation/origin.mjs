@@ -13,7 +13,7 @@ import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 import {authorizeTransfer, transferSession} from './transfer.mjs';
 import {authorizeCors, readCors} from './cors.mjs';
-import {encodePages, readPages} from './batch.mjs';
+import {encodePages, readPages, pagePool} from './batch.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
 const validated = fileURLToPath(new URL('../../build/targets/origin_dnssec/chromatic_origin_dnssec', import.meta.url));
@@ -123,7 +123,7 @@ export async function withOrigin(options, run) {
     throw new TypeError('Incompatible CORS grant');
   }
   const transfer = 'transfer' in options ? authorizeTransfer(origin, options.transfer) : undefined;
-  if (transfer && (cors || tunnel || http3 || resolver || shared || stylesheets || serverEvents || webSockets)) {
+  if (transfer && (cors || tunnel || resolver || shared || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible transfer grant');
   }
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
@@ -135,7 +135,6 @@ export async function withOrigin(options, run) {
   const args = [origin, tunnel ? connectProxy : peer, caFile, credentials];
   if (tunnel) args.push('proxy');
   if (cors) args.push('cors');
-  if (transfer) args.push('transfer');
   if (resolver) args.push(...resolver);
   const env = {PATH: ''};
   if (http3) {
@@ -143,6 +142,7 @@ export async function withOrigin(options, run) {
     // Only the explicitly selected native QUIC provider needs this path.
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
+  if (transfer) args.push('transfer');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
   else if (stylesheets) args.push('styles');
   const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
@@ -233,33 +233,49 @@ export async function withOrigin(options, run) {
   const load = url => enqueue(() => observe(url));
 
   function loadPages(urls) {
-    const {count, bytes} = encodePages(urls, text);
-    return enqueue(async () => {
-      if (!active || failed) throw new Error('Origin session ended');
-      const start = performance.now();
-      const ids = Array.from({length: count}, () => ++serial);
-      for (const id of ids) journal.emit({kind: 'start', id});
-      let entries;
-      try {
-        entries = await guarded(() => {
-          child.stdin.write(bytes);
-          return readPages(read, ids, (body, id) => decode(origin, body, id, false, http3));
-        });
-      } finally {
-        const durationMs = performance.now() - start;
-        for (const [pageIndex, id] of ids.entries()) {
-          const result = entries?.[pageIndex].result;
-          if (result) {
-            visited = true;
-            const {version, redirects} = result.navigation;
-            journal.emit({kind: 'response', id, version, redirects, bytes: Buffer.byteLength(result.html), durationMs});
-          } else {
-            journal.emit({kind: signal?.aborted ? 'abort' : 'failure', id, durationMs});
-          }
+    const command = encodePages(urls, text);
+    return enqueue(() => submitPages(command));
+  }
+
+  async function submitPages({count, bytes}) {
+    if (!active || failed) throw new Error('Origin session ended');
+    const start = performance.now();
+    const ids = Array.from({length: count}, () => ++serial);
+    for (const id of ids) journal.emit({kind: 'start', id});
+    let entries;
+    try {
+      entries = await guarded(() => {
+        child.stdin.write(bytes);
+        return readPages(read, ids, (body, id) => decode(origin, body, id, false, http3));
+      });
+    } finally {
+      const durationMs = performance.now() - start;
+      for (const [pageIndex, id] of ids.entries()) {
+        const result = entries?.[pageIndex].result;
+        if (result) {
+          visited = true;
+          const {version, redirects} = result.navigation;
+          journal.emit({kind: 'response', id, version, redirects, bytes: Buffer.byteLength(result.html), durationMs});
+        } else {
+          journal.emit({kind: signal?.aborted ? 'abort' : 'failure', id, durationMs});
         }
       }
-      return entries;
-    });
+    }
+    return entries;
+  }
+
+  async function withPagePool(render, callback) {
+    if (exclusive) throw new Error('Profile operation is active');
+    exclusive = true;
+    try {
+      await queue;
+      return await guarded(() => Promise.race([
+        pagePool(text, submitPages, read, bytes => child.stdin.write(bytes), render, callback),
+        exited.then(() => { throw new Error('Origin session ended'); }),
+      ]));
+    } finally {
+      exclusive = false;
+    }
   }
 
   // A grant is consumed before the first byte can reach the server.
@@ -337,6 +353,7 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
+      withPagePool: !tunnel && !transfer && !cors && !shared && !stylesheets && withPagePool,
       loadPages: !transfer && !cors && !shared && !resolver && !stylesheets && loadPages,
       fetchCors: cors && fetchCors,
       withTransfer: transfer && withTransfer,

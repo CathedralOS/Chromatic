@@ -360,9 +360,11 @@ test('live history evicts old URLs, preserves position after rejection and clear
 test('query frames reject malformed records and recover after valid refusals', async () => {
   const {decodeMatches, querySnapshots, queryRequest} = await import('./queries.mjs');
   assert.deepEqual([...queryRequest('#Q')], [70, 0, 0, 0, 2, 35, 81]);
+  assert.deepEqual([...queryRequest('#Q', true)], [77, 0, 0, 0, 2, 35, 81]);
   assert.throws(() => decodeMatches(Buffer.alloc(7)), /frame/);
   assert.throws(() => decodeMatches(Buffer.alloc(2056)), /frame/);
   const bindings = querySnapshots(backend);
+  assert.throws(() => bindings.first([{id: 1, ordinal: 0}, {id: 2, ordinal: 1}]), /frame/);
   for (const rows of [
     [{id: 0, ordinal: 1}], [{id: 1, ordinal: -1}],
     [{id: 1, ordinal: 1}, {id: 1, ordinal: 2}],
@@ -377,6 +379,7 @@ test('query frames reject malformed records and recover after valid refusals', a
     assert.deepEqual((await page.queryAll('span')).nodes.map(n => n.ordinal), [4]);
     await page.replaceContent('<p><svg/>');
     await assert.rejects(page.queryAll('p'), /Unsupported native/);
+    await assert.rejects(page.query('p'), /Unsupported native/);
     await page.close();
   });
 });

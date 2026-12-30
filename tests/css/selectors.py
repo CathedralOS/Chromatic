@@ -1,4 +1,4 @@
-"""Static HTML Document.querySelectorAll cases from WPT dom/nodes/selectors.js.
+"""Static HTML Document.querySelector and querySelectorAll cases from WPT dom/nodes/selectors.js.
 
 WPT contributors, BSD-3-Clause. See LICENSE.md in the pinned revision.
 Read data fields only. Never evaluate upstream JavaScript.
@@ -8,16 +8,15 @@ import json
 import re
 from subprocess import PIPE, run
 
-from corpus import INVENTORY, ROOT, UPSTREAM, wpt_file
+from ..corpus import INVENTORY, ROOT, UPSTREAM, wpt_file
 
 
 SUITE = UPSTREAM["wpt"]["document_selectors"]
 BASELINE = next(unit["baseline"] for unit in INVENTORY["units"] if unit["id"] == "compare.selector_corpus")
 
 
-def cases():
+def cases(source):
     """Use one-based validSelectors row numbers, before filtering by API or context."""
-    source = wpt_file(SUITE["data"]).decode()
     body = source.split("var validSelectors = [\n", 1)[1].split("\n];", 1)[0]
     rows = re.findall(r"^  \{name: .*?\},?\s*$", body, re.M | re.S)
     if len(rows) != SUITE["rows"]:
@@ -46,10 +45,18 @@ def cases():
     return selected
 
 
-def observe(backend, selected):
+def invalid_cases(source):
+    body = source.split("var invalidSelectors = [\n", 1)[1].split("\n];", 1)[0]
+    rows = body.splitlines()
+    if len(rows) != SUITE["invalid_rows"]:
+        raise ValueError("unexpected invalidSelectors framing")
+    return [json.loads(row.split("selector:", 1)[1].strip().removesuffix("},")) for row in rows]
+
+
+def observe(backend, selected, invalid):
     request = {"backend": backend, "html": wpt_file(SUITE["document"]).decode(),
-               "selectors": [selector for selector, _ in selected.values()]}
-    result = run(["node", "tests/selector_corpus.mjs"], cwd=ROOT, timeout=90,
+               "selectors": [selector for selector, _ in selected.values()], "invalid": invalid}
+    result = run(["node", "tests/css/selectors.mjs"], cwd=ROOT, timeout=90,
                  input=json.dumps(request).encode(), stdout=PIPE, check=True)
     data = json.loads(result.stdout)
     if data["backend"] != backend:
@@ -58,17 +65,15 @@ def observe(backend, selected):
         pin = UPSTREAM["chromium"]
         if data["revision"] != "@" + pin["commit"] or data["version"].split("/")[1] != pin["version"]:
             raise ValueError("unexpected Chromium build")
-    return data["rows"]
+    return data["rows"], data["refusals"]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("native", "chromium"), required=True)
-    parser.add_argument("--check-baseline", action="store_true")
-    args = parser.parse_args()
-    selected = cases()
+def compare(selected, rows, method, baseline):
     passed, unsupported, failures = [], [], []
-    for (case, (selector, expected)), ids in zip(selected.items(), observe(args.backend, selected), strict=True):
+    for (case, (selector, expected)), row in zip(selected.items(), rows, strict=True):
+        ids = row[method]
+        if method == "first":
+            expected = expected[:1]
         if ids is None:
             unsupported.append(case)
         elif ids == expected:
@@ -77,16 +82,35 @@ def main():
             failures.append({"case": case, "selector": selector, "expected": expected, "actual": ids})
     counts = {"total": len(selected), "passed": len(passed), "unsupported": len(unsupported),
               "failed": len(failures)}
-    print(json.dumps({"backend": args.backend, "document_cases": SUITE["document_cases"],
-                      "unrun_setup": SUITE["setup_required"], **counts,
-                      "unsupported_rows": unsupported, "failures": failures}))
-    if failures:
-        return 1
-    if not args.check_baseline:
-        return int(bool(unsupported))
-    if args.backend == "native":
+    report = {**counts, "unsupported_rows": unsupported, "failures": failures}
+    if "passed_rows" in baseline:
         counts["passed_rows"] = passed
-    return int(counts != BASELINE[args.backend])
+    return report, counts == baseline
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("native", "chromium"), required=True)
+    parser.add_argument("--check-baseline", action="store_true")
+    args = parser.parse_args()
+    source = wpt_file(SUITE["data"]).decode()
+    selected, invalid = cases(source), invalid_cases(source)
+    rows, refusals = observe(args.backend, selected, invalid)
+    report = {"backend": args.backend, "document_cases": SUITE["document_cases"],
+              "unrun_setup": SUITE["setup_required"]}
+    failed = False
+    for method in ("first", "all"):
+        result, matches = compare(selected, rows, method, BASELINE[args.backend])
+        accepted = [i for i, (_, row) in enumerate(zip(invalid, refusals, strict=True), 1)
+                    if row[method] is not True]
+        result["invalid"] = {"total": len(invalid), "rejected": len(invalid) - len(accepted),
+                             "accepted_rows": accepted}
+        report[method] = result
+        coverage_ok = matches if args.check_baseline else not result["unsupported"]
+        if accepted or result["failed"] or not coverage_ok:
+            failed = True
+    print(json.dumps(report))
+    return int(failed)
 
 
 if __name__ == "__main__":
