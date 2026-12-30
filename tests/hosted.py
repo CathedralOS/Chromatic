@@ -20,6 +20,20 @@ LINKS = (b'<nav><a href="controls">Form</a><a href="page">Bad pin</a>'
          b'<a href="/controls?extra">Extra</a><a href="//127.0.0.1:1/forbidden">Away</a>'
          b'<a href="/controls#heading">Fragment</a></nav>')
 PIN = sha256(HTML).hexdigest()
+CSS = b'body{background-color:navy}div{height:40px;background-color:gold}'
+LINK = b'<link rel=stylesheet href="../assets/site.css?test#part">'
+STYLED = (b'<!doctype html><style>body{background-color:red}</style>' + LINK +
+          b'<style>div{background-color:lime}</style><body><div></div>')
+SHEETS = {
+    "/docs/index": STYLED,
+    "/docs/base": STYLED.replace(LINK, b'<base href="/">' + LINK),
+    "/docs/two": STYLED.replace(LINK, LINK + LINK),
+    "/docs/external": STYLED.replace(LINK, b'<link href="https://127.0.0.1:1/style" rel=stylesheet>'),
+    "/docs/print": STYLED.replace(b'rel=stylesheet', b'rel=stylesheet media=print'),
+    "/docs/text": STYLED.replace(LINK, b'<link href="/text" rel=stylesheet>'),
+    "/docs/comment": STYLED.replace(LINK, b'<!--' + LINK + b'-->'),
+}
+CSS_PIN = sha256(CSS).hexdigest()
 INVALID = b"<body>\xff"
 OVERSIZE = b" " * (256 * 1024 + 1)
 
@@ -29,6 +43,7 @@ class Peer(BaseHTTPRequestHandler):
         self.server.seen.append(self.path)
         location = {
             "/sub/start": "/index",
+            "/styled": "/docs/index#fragment",
             "/from/start": "../page?q=1#section",
             "/away": "https://127.0.0.1:1/forbidden",
             "/loop": "/loop",
@@ -40,9 +55,17 @@ class Peer(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        body = {"/invalid": INVALID, "/oversize": OVERSIZE, "/controls": CONTROLS,
-                "/index": LINKS}.get(self.path, HTML)
+        if self.path == "/assets/site.css?test":
+            self.send_response(200 if self.headers.get("Cookie") == "sheet=ok" else 403)
+            self.send_header("Content-Type", "text/css")
+            self.send_header("Content-Length", str(len(CSS)))
+            self.end_headers()
+            self.wfile.write(CSS)
+            return
+        body = {**SHEETS, "/index": LINKS, "/invalid": INVALID, "/oversize": OVERSIZE, "/controls": CONTROLS}.get(self.path, HTML)
         self.send_response(404 if self.path == "/missing" else 200)
+        if self.path in SHEETS:
+            self.send_header("Set-Cookie", "sheet=ok; Secure; HttpOnly; Path=/assets")
         self.send_header("Content-Type", "text/plain" if self.path == "/text" else "text/html")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -89,6 +112,32 @@ class Navigation(unittest.TestCase):
         if code:
             self.assertEqual(result.stdout, b"")
         return result.stdout
+
+    def test_linked_stylesheet_and_order(self):
+        inline = STYLED.replace(LINK, b'<style>' + CSS + b'</style>')
+        expected = subprocess.check_output([OFFLINE, "png"], input=inline, timeout=15)
+        unstyled = subprocess.check_output([OFFLINE, "png"], input=STYLED.replace(LINK, b""), timeout=15)
+        self.assertNotEqual(expected, unstyled)
+        image = self.navigate(self.origin + "/styled", 0, ["/styled", "/docs/index", "/assets/site.css?test"],
+                              sha256(STYLED).hexdigest(), args=("stylesheet", CSS_PIN))
+        self.assertEqual(image, expected)
+        self.navigate(self.origin + "/docs/index", 65, ["/docs/index"], sha256(STYLED).hexdigest())
+
+    def test_linked_stylesheet_refusal(self):
+        mode = ("stylesheet", CSS_PIN)
+        start = "/docs/index"
+        self.navigate(self.origin + start, 64, [], args=("stylesheet",))
+        self.navigate(self.origin + start, 64, [], args=(*mode, "extra"))
+        self.navigate(self.origin + start, 65, [start], "0" * 64, args=mode)
+        self.navigate(self.origin + start, 65, [start, "/assets/site.css?test"],
+                      sha256(STYLED).hexdigest(), args=("stylesheet", "0" * 64))
+        for path, data in SHEETS.items():
+            if path == start:
+                continue
+            with self.subTest(path=path):
+                requested = [path, "/text"] if path == "/docs/text" else [path]
+                self.navigate(self.origin + path, 77 if path == "/docs/external" else 65,
+                              requested, sha256(data).hexdigest(), args=mode)
 
     def test_redirect_and_pixels(self):
         offline = subprocess.check_output([OFFLINE, "png"], input=HTML, timeout=15)
