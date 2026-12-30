@@ -188,7 +188,16 @@ from the repository root. All multi-byte integers use big-endian byte order.
    Backspace, Delete and Space. `T` requires a further four-byte byte
    count and exactly that many UTF-8 bytes. A length above 4096 or a
    truncated request terminates the session.
-8. Send ASCII `Q` or close stdin to release the document. No response follows.
+8. Send `J` with a four-byte base URL byte length followed by the UTF-8
+   base. Zero means absolute links only. A truncated request or length
+   above 8192 ends the session. A successful payload contains up to 256
+   records in document order, each with three four-byte fields for DOM
+   index, name length and href length, followed by the UTF-8 name and
+   serialized URL. Only credential-free HTTP(S) bases and destinations
+   are supported. Unsupported documents, names, URLs or limits (8192
+   bytes of URL scratch space per buffer and a 2 MiB response) return
+   status 65 with no records. Link IDs cannot activate controls.
+9. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

@@ -1,0 +1,130 @@
+use source/subsystems/dom/tree.omg;
+use source/subsystems/dom/fields.omg;
+use source/subsystems/accessibility/labels.omg;
+
+// Offsets refer to decoded DOM bytes. A zero href_end denotes absence,
+// distinct from an explicitly empty URL reference.
+public data Link [copy] {
+    name_start: u64;
+    name_end: u64;
+    href_start: u64;
+    href_end: u64;
+}
+
+public data Kind [copy] {
+    case Skip;
+    case Anchor;
+    case Unsupported;
+}
+
+machine attribute(
+    link: @mutable Link,
+    tag: @[u8],
+    key: @[u8],
+    bytes: @[u8],
+    start: u64,
+    stop: u64
+) -> bool8
+    requires start <= stop, stop <= bytes.length
+    reaches none
+{
+    let ok: bool8 = match {
+        key == "id" || key == "class" -> true,
+        tag == "meta" && key == "charset" -> |labels|::keyword(@bytes[start..stop], "utf-8", 0),
+        tag != "a" -> false,
+        key == "href" -> {
+            link.href_start = start;
+            link.href_end = stop;
+            true
+        },
+        key == "aria-label" -> {
+            link.name_start = start;
+            link.name_end = stop;
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine attributes(
+    link: @mutable Link,
+    tag: @[u8],
+    bytes: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let mid: u64 = |fields|::separator(bytes, cursor);
+    let ok: bool8 = match {
+        cursor == bytes.length -> true,
+        mid == cursor || mid == bytes.length -> false,
+        _ -> {
+            let stop: u64 = |fields|::separator(bytes, mid + 1);
+            match {
+                stop == bytes.length -> false,
+                !attribute(link, tag, @bytes[cursor..mid], bytes, mid + 1, stop) -> false,
+                _ -> attributes(link, tag, bytes, stop + 1)
+            }
+        }
+    };
+    ok
+}
+
+// Require one text child and an already flat name. Do not infer names
+// from descendants whose whitespace or visibility would depend on layout.
+machine anchor(
+    link: @mutable Link,
+    text: |tree|::Node,
+    bytes: @[u8]
+) -> Kind
+    reaches none
+{
+    match link.name_end == 0 {
+        true -> {
+            link.name_start = text.start;
+            link.name_end = text.stop;
+        },
+        false -> {}
+    };
+    let start: u64 = link.name_start;
+    let stop: u64 = link.name_end;
+    let result: Kind = match {
+        !(text.kind in |tree|::Kind::Text) || text.first != 0 || text.next != 0 -> Kind::Unsupported,
+        link.href_end == 0 || start >= stop || stop > bytes.length -> Kind::Unsupported,
+        !|labels|::verbatim(@bytes[start..stop], true, 0) -> Kind::Unsupported,
+        _ -> Kind::Anchor
+    };
+    result
+}
+
+public machine classify(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    link: @mutable Link
+) -> Kind
+    requires id < nodes.length
+    reaches none
+{
+    let node: |tree|::Node = nodes[id];
+    let result: Kind = match {
+        node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> Kind::Unsupported,
+        node.kind in |tree|::Kind::Document -> Kind::Unsupported,
+        !(node.kind in |tree|::Kind::Element) -> Kind::Skip,
+        !(node.space in |tree|::Space::Html) || node.name_end == node.stop || bytes[node.name_end] != 0 -> Kind::Unsupported,
+        _ -> {
+            let tag: @[u8] = @bytes[node.start..node.name_end];
+            match {
+                !attributes(link, tag, @bytes[..node.stop], node.name_end + 1) -> Kind::Unsupported,
+                tag == "a" && node.first != 0 && node.first < nodes.length -> anchor(link, nodes[node.first], bytes),
+                tag == "html" || tag == "head" || tag == "body" || tag == "title" || tag == "meta" -> Kind::Skip,
+                tag == "main" || tag == "nav" || tag == "div" || tag == "section" || tag == "span" || tag == "p" -> Kind::Skip,
+                _ -> Kind::Unsupported
+            }
+        }
+    };
+    result
+}
