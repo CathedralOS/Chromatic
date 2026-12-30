@@ -49,6 +49,9 @@ grant({...dnssec, ...pageCache}, 'validated', [...signedArgs, 'signed-cache'], '
 grant({...dnssec, ...http3, ...styles, ...pageCache}, 'quicValidated', [...signedQuic, 'signed-styles'], 'CHC2');
 grant({...sites, ...pageCache}, 'https', ['sites', site.origin, site.peer], 'CHC1');
 grant({...sites, ...styles}, 'https', ['site-styles', site.origin, site.peer], 'CHO2');
+const cachedSites = {...sites, ...styles, ...pageCache};
+grant(cachedSites, 'https', ['site-cache-css', site.origin, site.peer], 'CHC2');
+grant({...cachedSites, ...http3}, 'quic', [http3.http3Source, 'site-cache-css', site.origin, site.peer], 'CHC2');
 grant({...sites, ...pageCache, ...http3}, 'quic', [http3.http3Source, 'site-cache', site.origin, site.peer], 'CHC1');
 grant({...dnssec, ...stream}, 'validated', [...signedArgs, 'signed-cors']);
 grant({...dnssec, ...http3, cors: {...stream.cors, revalidate: true}}, 'quicValidated', [...signedQuic, 'signed-refresh']);
@@ -115,7 +118,8 @@ for (const invalid of [
   {...styled, stylesheetAsset: {...stylesheetAsset, integrity: 'sha256-' + 'A'.repeat(42) + 'B='}},
   {peer: 'localhost'}, {caFile: 'ca.pem'}, {origin: direct.origin + '/'}, {http3Source: '::1'},
   {dnssec: {...dnssec.dnssec, anchorFile: undefined}}, {...doq, ...http3, ...dnssec}, doq,
-  {...dnssec, ...proxy}, {...http3, ...proxy}, {...dnssec, ...sites}, {...sites, ...pageCache, ...styles},
+  {...dnssec, ...proxy}, {...http3, ...proxy}, {...dnssec, ...sites}, {...cachedSites, ...dnssec},
+  {...cachedSites, ...proxy}, {...cachedSites, ...http3, ...doq}, {...cachedSites, ...http3, ...conditional},
   {...http3, ...doq, ...pageCache}, {...dnssec, ...pageCache, credentials: 'same-origin'},
   {...quicSocket, ...doq}, {...quicSocket, ...dnssec}, {...quicSocket, ...sites}, {...quicSocket, ...stream},
   {...quicSocket, ...transfer}, {...quicSocket, http3AlternativePort: 4433}, {...quicSocket, http3Source: undefined},

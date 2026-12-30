@@ -99,7 +99,7 @@ Fragments do not distinguish entries. Nothing survives the session.
 Both transports accept the optional anonymous navigation grants below.
 Only the active origin keeps stored responses. The QUIC cache uses
 one source interface, with no Alt-Svc, DNS or TCP fallback. A
-single-origin grant can also [cache linked stylesheets](#cache-linked-stylesheets).
+direct grant can also [cache linked stylesheets](#cache-linked-stylesheets).
 The [signed cache](#validated-cache) checks DNSSEC on every read.
 The cache excludes proxies, DoQ, page groups and optional origin services.
 
@@ -133,13 +133,12 @@ and numeric peer. Each entry authorizes **all paths** on that origin.
 The entire list shares one CA file. Only grant trusted content, including
 all destinations reached by following links.
 
-* For [TCP](../targets/origin/destinations.omg) choose exactly one
-  option. With `pageCache: true`, switching origins drops cached pages,
-  even if a later hop fails. With `stylesheets: true`, bypass the cache
-  and discover the sheets on the final document's connection pool.
-  Discovery and transfer share the final hop's five-second deadline.
-* For [QUIC](../targets/origin_quic/destinations.omg) supply `http3Source`
-  and choose `pageCache: true`, `stylesheets: true` or neither.
+* For [TCP](../targets/origin/destinations.omg) enable `pageCache`,
+  `stylesheets` or both. With just `stylesheets: true`, the final
+  document and its sheets share a connection pool. Discovery and
+  transfer share the final hop's five-second deadline.
+* For [QUIC](../targets/origin_quic/destinations.omg) supply `http3Source`.
+  Enable either flag, both or neither.
   Every peer must match the source address family. Each network hop
   uses a new connection. Alt-Svc, DNS resolution and TCP fallback are
   disabled.
@@ -154,6 +153,19 @@ on the final document's own origin. A top-level grant for another
 origin never authorizes its sheets. An invalid URL in the group
 prevents every stylesheet request.
 
+Combine `pageCache: true` with `stylesheets: true` to keep up to
+four responses at the active origin. Each successful final HTML hop
+must match the selected grant before discovery. Child lookups run
+in order under a separate five-second budget. Reload requests
+validation for the final document and the sheets it still references.
+These permissions cannot be combined with `stylesheetAsset`.
+The [paired check](../tests/site_sheets.mjs) visits the same page and
+sheet paths on two origins. The [peers](../tests/site_sheets.py)
+check every request, including validator values and all 17 contacts.
+Run `python3 tests/origin.py Origin.test_cached_site_sheets` for TLS,
+`python3 tests/site_sheets.py` for HTTP/2 and
+`python3 tests/quic.py Quic.test_cached_site_sheets` for HTTP/3.
+
 Both processes take a snapshot at startup. The worker checks each typed
 URL, link and redirect, then the adapter checks the reported final origin.
 The initial URL must use HTTPS. A redirect must resolve to HTTPS after
@@ -164,7 +176,8 @@ remain unavailable. See the [examples](../tools/automation/README.md#follow-link
 On the private command line, append `sites` and the extra origin and peer
 pairs after the usual credentials (TCP) or source address (QUIC).
 The `sites` mode includes caching on TCP. On QUIC use `site-cache`
-instead to opt in. For stylesheet discovery use `site-styles`. The workers
+instead to opt in. For stylesheet discovery use `site-styles` without
+caching or `site-cache-css` with caching. The workers
 share the [pair parser](../targets/navigation/grants.omg). Only the
 cached forms accept reload flags. Both reject commands for other services.
 The [QUIC peer](../tests/destinations_quic.conf) serves two names on
@@ -244,7 +257,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/98621af57f23cddb71d6dfbfeb5e6d7e37a35a52/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/0d00087d61931a0a615702097e04b84de020b55b/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -652,8 +665,9 @@ links again.
 ### Cache linked stylesheets
 
 For repeated visits, set both `stylesheets: true` and `pageCache: true`
-on a direct numeric grant. Choose one origin with no
-`navigationOrigins`. The same options work on HTTP/3 with `http3Source`.
+on a direct numeric grant. The same options work on HTTP/3 with
+`http3Source`. With [extra top-level grants](#additional-navigation-origins),
+only the active origin keeps entries.
 
 The worker checks the entire list before the first child lookup. It
 reads sheets in document order, sharing the four cache slots with
@@ -695,6 +709,42 @@ Tests enforce contacts and rendered results. To repeat after building
 the hosted and QUIC targets, run `python3 tests/origin.py Origin.test_cached_styles`
 and `python3 tests/quic.py Quic.test_cached_styles` five times each.
 The interval ends before rendering and screenshots.
+
+### Reusing styles across pages
+
+The [dashboard fixture](../tests/cache_journey.py) serves two pages with
+`Cache-Control: no-store` for their HTML. Both reference four shared
+sheets. The last one always needs validation. The activity page inserts
+a fifth sheet ahead of them. While the browser reads an authorized group
+in document order, Network protects entries needed later in the group.
+If every slot is needed later, the new sheet renders without entering the
+cache. Each pending read must still pass the normal security and expiry
+checks. A cookie change can still invalidate the entire cache.
+
+Each cell counts requests seen by nginx. HTTP/1.1, HTTP/2 and HTTP/3
+produced identical counts and validators on the local direct grants.
+The [automation client](../tests/cache_journey.mjs) compares each
+screenshot with an inline rendering and checks URL history.
+
+| Consumer | Dashboard | Activity | Back | Forward | Reload | Full replies | 304 replies |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Chromatic with Network c25c40e | 5 | 6 | 2 | 6 | 6 | 24 | 1 |
+| Chromatic with pending entries protected | 5 | 3 | 2 | 3 | 6 | 12 | 7 |
+| Chromium 156.0.8078.79 over HTTP/2 | 5 | 3 | 2 | 2 | — | 9 | 3 |
+
+[Chromium](../tests/cache_reference.py) loads the four URLs in order
+in one same-origin frame, avoiding a back/forward snapshot. It has room
+for the fifth sheet and repeats no explicit reload. Its totals exclude
+the local test harness. The comparison checks the chart height on each
+visit. Neither consumer sends credentials or contacts a public service.
+
+After building both direct workers and the engine, run
+`python3 tests/cache_journey.py -v` with OpenSSL and an nginx build
+supporting HTTP/2 and HTTP/3. The QUIC suite also runs its own row.
+For the optional live reference, run `python3 tests/cache_reference.py -v`
+with Chromium and Node. It uses a temporary profile, numeric loopback,
+a freshly generated TLS key pin and a CDP pipe. The regular static
+reference runner stays offline.
 
 ### Private stylesheets
 
@@ -988,7 +1038,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/98621af57f23cddb71d6dfbfeb5e6d7e37a35a52/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/0d00087d61931a0a615702097e04b84de020b55b/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

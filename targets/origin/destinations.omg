@@ -1,5 +1,5 @@
-// Top-level pages only. Additional peers come exclusively from startup
-// arguments. No page, redirect or pipe command can extend the grant.
+// Only top-level pages can switch between peers authorized at startup.
+// Children stay on the origin selected by the last successful hop.
 use worker.omg;
 use links.omg;
 use {chromatic_navigation}/styles.omg as css;
@@ -7,6 +7,9 @@ use {chromatic_navigation}/grants.omg;
 use {chromatic_navigation}/exchange.omg;
 use {network_navigation}/sites.omg;
 use {network_hosted_http}/pinning.omg;
+use {network_navigation}/session.omg as nav;
+use {network_navigation}/origins.omg;
+use {network_navigation}/cached.omg;
 
 machine configure(
     profile: @mutable |sites|::Profile,
@@ -26,6 +29,34 @@ machine configure(
     }
 }
 
+machine sheets(
+    profile: @mutable |sites|::Profile,
+    ca: @[u8],
+    request: @mutable |exchange|::Request
+) -> u8
+    blocks?
+    terminates?
+{
+    let site: |origins|::Pair = blocks? |exchange|::site_sheets(request, @profile.sites, profile.count, profile.active);
+    let length: u64 = site.length;
+    let count: u64 = |exchange|::count(request);
+    transition {
+        !profile.sealed || length == 0 || length > 267 || count > 8 -> |nav|::REFUSED,
+        count == 0 -> |nav|::OK,
+        _ ->
+            blocks? |cached|::resources(
+                @mutable profile.app,
+                site.route,
+                1,
+                @site.origin[..length],
+                ca,
+                5000,
+                request.reload,
+                @mutable request.batch.jobs[..count]
+            )
+    }
+}
+
 machine pages(
     profile: @mutable |sites|::Profile,
     ca: @[u8],
@@ -39,12 +70,16 @@ machine pages(
     let result: i32 = match {
         command != |exchange|::FETCH || budget == 0 -> 64,
         _ -> {
-            let status: u8 = match request.styles {
+            let status: u8 = match request.styles && !request.page_cache {
                 true -> blocks? |sites|::load::<|css|::Discovery,
                 |links|::Links>(profile, 1, ca, @mutable request.jobs[..], @mutable request.batch.discovery, @mutable request.batch.jobs[..]), false ->
                     blocks? |sites|::get(profile, 1, ca, request.reload, @mutable request.jobs[0])
             };
-            |exchange|::settled(request, status)
+            let outcome: u8 = match status == |nav|::OK && request.page_cache && request.styles {
+                true -> blocks? sheets(profile, ca, request),
+                false -> status
+            };
+            |exchange|::settled(request, outcome)
         }
     };
     transition {

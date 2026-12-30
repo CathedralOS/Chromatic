@@ -12,7 +12,9 @@ export function boundedText(value, limit) {
 
 function navigationGrants(origin, peers, http3Source, stylesheets, pageCache) {
   const approved = new Set([origin]);
-  const args = [stylesheets ? 'site-styles' : (http3Source && pageCache ? 'site-cache' : 'sites')];
+  const mode = stylesheets ? (pageCache ? 'site-cache-css' : 'site-styles')
+    : (http3Source && pageCache ? 'site-cache' : 'sites');
+  const args = [mode];
   if (!Array.isArray(peers) || peers.length < 1 || peers.length > 7) throw new TypeError('Invalid navigation grants');
   const count = peers.length;
   for (let siteIndex = 0; siteIndex < count; siteIndex++) {
@@ -153,12 +155,11 @@ export function authorizeOrigin(options) {
   if (typeof pageCache !== 'boolean' || (pageCache && (tunnel || serverEvents || webSockets ||
       (http3 && (http3AlternativePort !== undefined || 'doq' in options)) ||
       (resolver && credentials !== 'omit') ||
-      (stylesheets && 'navigationOrigins' in options) ||
       shared || subscription || cors || transfer))) {
     throw new TypeError('Invalid page cache grant');
   }
   const asset = 'stylesheetAsset' in options;
-  if (asset && (!pageCache || !stylesheets || resolver || credentials !== 'omit')) throw new TypeError('Invalid stylesheet asset grant');
+  if (asset && (!pageCache || !stylesheets || 'navigationOrigins' in options || resolver || credentials !== 'omit')) throw new TypeError('Invalid stylesheet asset grant');
   const sheet = asset ? stylesheetAsset(origin, http3Source, options.stylesheetAsset) : undefined;
   const alternate = http3AlternativePort !== undefined;
   const sites = 'navigationOrigins' in options
