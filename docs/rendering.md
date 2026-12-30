@@ -159,6 +159,15 @@ For a paragraph directly inside `main`, `main > :scope` matches and
 A valid miss returns zero hits. A detached, missing or non-element ID
 is rejected. An invalid list publishes no partial result.
 
+For [Element.closest](https://dom.spec.whatwg.org/#dom-element-closest),
+the [candidate matcher](../source/subsystems/css/matching/candidates.omg)
+walks from the connected element toward the root. Each step evaluates
+the entire selector list. The nearest match wins regardless of list
+order. A winning ancestor gets its document ordinal from one additional
+preorder walk. The engine reuses the selector plan, live state and
+sibling indexes throughout the search. `:scope` stays fixed at the
+starting element even after the search reaches a parent.
+
 The same engine implements [scoped descendant queries](https://dom.spec.whatwg.org/#scope-match-a-selectors-string).
 It locates the connected parent in document order and continues with its
 children. The parent's descendants keep their original document ordinals.

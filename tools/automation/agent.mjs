@@ -157,6 +157,7 @@ function documentSession({page, close}) {
     queryWithin: queries.queryWithin,
     queryAllWithin: queries.queryAllWithin,
     matches: queries.matches,
+    closest: queries.closest,
     textContent: queries.textContent,
     getAttribute: queries.getAttribute,
     getAttributeNS: queries.getAttributeNS,

@@ -73,6 +73,14 @@ if (item && await page.matches(item.handle, 'form > button:scope:enabled')) {
 element and `:target` follows the current fragment. A match gives no
 guarantee of visibility or actionability.
 
+Use `page.closest(handle, selector)` for the nearest match starting at
+the element itself, then its parent and each further ancestor. It
+returns a document-element record or `null`. For example, after
+finding a nested input, `await page.closest(input.handle, 'form')`
+returns its nearest ancestor form. A control's explicit `form`
+attribute can name a different owner. The search keeps `:scope`
+bound to the original element.
+
 Use `page.queryWithin(handle, selector)` for the first matching descendant
 or `page.queryAllWithin(handle, selector)` for a snapshot of up to 256
 matching descendants. Both keep the same handles and zero-based document
@@ -467,6 +475,8 @@ from the repository root. All multi-byte integers use big-endian byte order.
    With the same index and selector framing, lowercase ASCII `q` and
    `f` search descendants. They use the first and all result formats
    of `M` and `F` respectively. The parent is excluded from results.
+   Lowercase ASCII `l` (108) uses that same framing for `closest`.
+   It returns at most one record, which may be the supplied element.
    A truncated or oversized request ends the session.
 10. Send ASCII `G` with a four-byte DOM index to read an element's UTF-8
     text content. An unknown index within the framing limit, a detached

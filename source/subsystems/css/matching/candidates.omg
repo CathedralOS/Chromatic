@@ -1,0 +1,97 @@
+use subsystems/css/matching/complex.omg;
+use subsystems/css/matching/relationships.omg;
+use subsystems/css/matching/structural.omg;
+use subsystems/css/matching/sibling_index.omg as ranks;
+use subsystems/css/selectors.omg;
+use subsystems/dom/elements.omg;
+use subsystems/dom/traversal.omg;
+use subsystems/dom/tree.omg;
+use subsystems/html/forms/state.omg as forms;
+
+public data Result [copy] {
+    case Found(hit: |elements|::Hit);
+    case Miss;
+    case Unsupported;
+    case Invalid;
+}
+
+// A forward scan knows the candidate's ordinal. Only a winning ancestor
+// needs a second tree walk to recover its document position.
+machine found(
+    nodes: @[|tree|::Node],
+    id: u64,
+    ordinal: u64
+) -> Result
+    reaches none
+{
+    let result: Result = match ordinal < nodes.length {
+        true -> Result::Found { hit: |elements|::Hit { id: id, ordinal: ordinal } },
+        false -> {
+            let located: |traversal|::Location = |traversal|::locate_element(nodes, id);
+            match located.position.failed || located.position.index != id {
+                true -> Result::Invalid,
+                false -> Result::Found { hit: |elements|::Hit { id: id, ordinal: located.ordinal } }
+            }
+        }
+    };
+    result
+}
+
+// Reuse the same validated selector, sibling indexes and live control
+// state throughout an inclusive ancestor search. Failed candidates do
+// not allocate or trigger another selector parse.
+public machine evaluate(
+    store: @|tree|::Store,
+    selector: @[u8],
+    positions: @[|ranks|::ChildRow],
+    types: @[|ranks|::TypeRow],
+    choices: @[|forms|::Entry],
+    anchors: |structural|::Anchors,
+    parts: @[|complex|::Part],
+    id: u64,
+    ordinal: u64,
+    climb: bool8,
+    remaining: u64
+) -> Result
+    terminates by remaining
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let result: Result = match {
+        id == 0 || remaining == 0 || id >= nodes.length -> Result::Invalid,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            match {
+                !(node.kind in |tree|::Kind::Element) -> Result::Invalid,
+                node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 -> Result::Invalid,
+                _ -> {
+                    let rank: u64 = match parts.length == 0 {
+                        true -> {
+                            mutable ignored: |structural|::Needs;
+                            mutable direct: |structural|::Context;
+                            direct.space = node.space;
+                            |selectors|::match_at(
+                                @mutable ignored,
+                                direct,
+                                "",
+                                store.mode,
+                                selector,
+                                @bytes[node.start..node.name_end],
+                                @bytes[node.name_end + 1..node.stop]
+                            )
+                        },
+                        false -> |relationships|::matches(store, selector, positions, types, choices, anchors, parts, id)
+                    };
+                    match {
+                        rank == 0 -> Result::Unsupported,
+                        rank > 1 -> found(nodes, id, ordinal),
+                        !climb || node.parent == 0 -> Result::Miss,
+                        _ -> evaluate(store, selector, positions, types, choices, anchors, parts, node.parent, nodes.length, true, remaining - 1)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
