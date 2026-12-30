@@ -193,6 +193,25 @@ class Site(BaseHTTPRequestHandler):
                 target = self.server.source + "/check"
         self.reply(302, b"private hop", headers + [("Location", target), ("X-Share", "intermediate")])
 
+    def versioned(self):
+        _, stage, mode = self.path.split("/")
+        endpoint = "redirect" if mode == "redirect" else "steady"
+        destination = f"/dashboard/{endpoint}?exact"
+        initial = stage == "current"
+        fields = [("ETag", '"intermediate"'), ("Access-Control-Expose-Headers", "ETag")]
+        if initial or mode != "hidden":
+            fields.append(("Access-Control-Allow-Origin", self.server.source))
+        if mode == "early":
+            self.reply(200, b"not a dashboard", fields)
+        elif mode == "spoof":
+            self.reply(304, b"", fields)
+        else:
+            if initial and mode != "skip":
+                destination = f"/version/{mode}"
+            elif mode == "changed":
+                destination += "2"
+            self.reply(301 if initial else 307, b"", fields + [("Location", destination)])
+
     def dashboard(self):
         scenario = self.path.split("/")[-1].split("?")[0]
         validator = self.headers["If-None-Match"]
@@ -227,6 +246,9 @@ class Site(BaseHTTPRequestHandler):
         if not self.server.source:
             self.reply(200, b"<p>Source</p>", [("Content-Type", "text/html"),
                        ("Set-Cookie", "id=private; Path=/; Domain=cors.test; Secure; HttpOnly")])
+            return
+        if self.path.startswith(("/current/", "/version/")):
+            self.versioned()
             return
         if self.path.startswith("/dashboard/"):
             self.dashboard()
@@ -702,6 +724,31 @@ class Cors(unittest.TestCase):
                         for name in ("Authorization", "Proxy-Authorization", "Cookie", "Referer"):
                             self.assertIsNone(headers[name])
 
+    def test_final_validator(self):
+        run = subprocess.run(["node", "tests/origin_final_validator.mjs", self.source, self.ca, self.destination,
+                              self.next_origin, *self.interface], cwd=ROOT, capture_output=True, timeout=35)
+        self.assertEqual((run.returncode, run.stdout), (0, b""), run.stderr[-1200:])
+        expected = []
+        for mode in ("current", "redirect", "early", "skip", "hidden", "changed", "spoof"):
+            chain = [("GET", "/current/" + mode, None)]
+            if mode not in ("early", "skip", "spoof"):
+                chain.append(("GET", "/version/" + mode, None))
+            expected.extend(chain)
+            if mode in ("current", "redirect"):
+                final = "/dashboard/" + ("redirect" if mode == "redirect" else "steady") + "?exact"
+                expected.extend([("GET", final, None), *chain, ("OPTIONS", final, None), ("GET", final, '"r1"')])
+                if mode == "current":
+                    expected.extend([*chain, ("GET", final, None)])
+        self.assertEqual([(method, path, headers["If-None-Match"]) for method, path, headers in self.api.requests], expected)
+        self.assertEqual(self.relay.requests + self.relay.names, [])
+        self.assertEqual([(path, headers["Cookie"]) for _, path, headers in self.page.requests],
+                         [("/seed", None), ("/check", "id=private")] * 7)
+        for method, _, headers in self.api.requests:
+            self.assertEqual(headers["Origin"], self.source)
+            self.assertEqual(headers["Access-Control-Request-Headers"], "if-none-match" if method == "OPTIONS" else None)
+            for name in ("Cookie", "Authorization", "X-Requested-With"):
+                self.assertIsNone(headers[name])
+
     def test_native_redirect_grants(self):
         first = (self.destination + "/jump").encode()
         target = (self.next_origin + "/final").encode()
@@ -718,6 +765,12 @@ class Cors(unittest.TestCase):
         for suffix in malformed:
             run = subprocess.run([self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, "cors-follow"],
                                  input=header + suffix, capture_output=True, timeout=5)
+            self.assertEqual((run.returncode, run.stdout), (64, b""))
+        conditional = field(first) + field(b"127.0.0.2") + field(bytes(1)) + field(b"")
+        missing = field((self.destination + "/final").encode()) + peer + field(bytes(1))
+        for suffix in (count + valid, count + missing):
+            run = subprocess.run([self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface,
+                                  "cors-follow-tag"], input=conditional + suffix, capture_output=True, timeout=5)
             self.assertEqual((run.returncode, run.stdout), (64, b""))
         for server in (self.page, self.api, self.relay):
             self.assertEqual(server.names, [])

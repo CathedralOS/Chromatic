@@ -35,7 +35,7 @@ function field(bytes) {
   return [length, bytes];
 }
 
-function redirectFrames(source, initial, redirects, requestedWith, numeric, http3Source) {
+function redirectFrames(source, initial, redirects, requestedWith, numeric, http3Source, requiredOrigin) {
   const count = Array.isArray(redirects) ? redirects.length : 0;
   if (!Number.isInteger(count) || count < 1 || count > 5) {
     throw new TypeError('Invalid CORS redirect grant');
@@ -49,7 +49,10 @@ function redirectFrames(source, initial, redirects, requestedWith, numeric, http
       throw new TypeError('Invalid CORS redirect grant');
     }
     const {url, peer, allowOptions} = entry;
-    targetURL(source, url, peer, allowOptions, numeric, http3Source);
+    const target = targetURL(source, url, peer, allowOptions, numeric, http3Source);
+    if (requiredOrigin && (target.origin !== requiredOrigin || (routeIndex + 1 === count && !allowOptions))) {
+      throw new TypeError('Invalid conditional CORS redirect grant');
+    }
     if (visited.has(url) || (requestedWith && !allowOptions)) throw new TypeError('Invalid CORS redirect grant');
     visited.add(url);
     frames.push(...field(Buffer.from(url)), ...field(Buffer.from(peer)), ...field(Buffer.of(Number(allowOptions))));
@@ -77,8 +80,9 @@ export function authorizeCors(source, grant, numeric, http3Source, signed) {
     throw new TypeError('Invalid CORS preflight cache grant');
   }
   const revalidate = Object.hasOwn(grant, 'revalidate');
-  if (revalidate && (grant.revalidate !== true || !stream || !allowOptions || cached ||
-      Object.hasOwn(grant, 'requestedWith') || Object.hasOwn(grant, 'redirects'))) {
+  const follows = Object.hasOwn(grant, 'redirects');
+  if (revalidate && (grant.revalidate !== true || !stream || cached || Object.hasOwn(grant, 'requestedWith') ||
+      (follows ? signed : !allowOptions))) {
     throw new TypeError('Invalid CORS revalidation grant');
   }
   const put = Object.hasOwn(grant, 'putLimit');
@@ -98,10 +102,11 @@ export function authorizeCors(source, grant, numeric, http3Source, signed) {
   const fieldsToSend = [Buffer.from(url), Buffer.from(peer), Buffer.of(Number(allowOptions)), Buffer.from(requestedWith)];
   const frames = fieldsToSend.flatMap(field);
   let mode = 'cors';
-  if (Object.hasOwn(grant, 'redirects')) {
+  if (follows) {
     if (!stream || cached || (requestedWith && !allowOptions)) throw new TypeError('Invalid CORS redirect grant');
-    mode = 'cors-follow';
-    frames.push(...redirectFrames(source, url, grant.redirects, requestedWith, numeric, http3Source));
+    mode = revalidate ? 'cors-follow-tag' : 'cors-follow';
+    frames.push(...redirectFrames(source, url, grant.redirects, requestedWith, numeric, http3Source,
+      revalidate ? target.origin : undefined));
   } else if (range) {
     mode = 'cors-range';
     frames.push(rangeFrame(grant.range, allowOptions));
@@ -114,7 +119,7 @@ export function authorizeCors(source, grant, numeric, http3Source, signed) {
   else if (cached) mode = 'cors-permit';
   else if (revalidate) mode = 'cors-refresh';
   else if (stream) mode = 'cors-stream';
-  return Object.freeze({url, peer, setup: Buffer.concat(frames), stream, events, mode, putLimit, destination: target.origin});
+  return Object.freeze({url, peer, setup: Buffer.concat(frames), stream, events, mode, putLimit, revalidate, destination: target.origin});
 }
 
 export async function readCors(read) {
@@ -169,7 +174,7 @@ export async function corsSession(read, send, run, command = Buffer.of(0, 0, 255
   const metadata = await read(length);
   const status = metadata.readUInt32BE();
   const range = mode === 'cors-range';
-  const validated = mode === 'cors-refresh' && status === 304;
+  const validated = (mode === 'cors-refresh' || mode === 'cors-follow-tag') && status === 304;
   if (status < 200 || status > 599 || (status >= 300 && status < 400 && !validated)) throw new Error('Invalid CORS status');
   const headers = filteredHeaders(metadata.subarray(4));
   if (range && status !== 206) throw new Error('Invalid partial response');

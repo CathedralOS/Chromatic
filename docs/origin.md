@@ -195,7 +195,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/9bbf1bf527698df021f3efe6e4abe3fd54c8597f/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/51a326d7ef51a88394107f4251bc880bfa368a67/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -532,11 +532,12 @@ marks a skipped tail. Status 3 includes redirects in this command. The
 hops on success. A malformed count, oversized URL or truncated tail ends
 the worker.
 
-For `cors`, `cors-stream`, `cors-follow`, `cors-permit`, `cors-refresh`, `cors-events`, `cors-range` or `cors-put` startup,
+For `cors`, `cors-stream`, `cors-follow`, `cors-follow-tag`, `cors-permit`, `cors-refresh`, `cors-events`, `cors-range` or `cors-put` startup,
 send four length-prefixed fields before the CHO1
 greeting. They contain the URL, numeric peer, one raw byte granting
 OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
-word 65,533 has no arguments for reads except in `cors-refresh` mode.
+word 65,533 takes an action for `cors-refresh` and `cors-follow-tag`.
+Other GET reads use the control word alone.
 A buffered reply begins with four-byte
 status and header length values, followed by at most 8,192 bytes of
 exposed CRLF header lines and up to 65,536 body bytes. A refused read
@@ -550,11 +551,11 @@ four fields and runtime commands as `cors-stream` or `cors-refresh`,
 respectively. The worker rejects ungranted preflight
 and invalid header bytes before DNS contact.
 
-For `cors-follow`, append a four-byte big-endian count from 1 to 5.
+For `cors-follow` and `cors-follow-tag`, append a four-byte big-endian count from 1 to 5.
 Each entry has three length-prefixed fields in order. Send the exact
 canonical HTTPS URL, numeric peer and a single raw OPTIONS byte (0 or
 1). The launcher supplies the entire list once, before the greeting.
-Command 65,533 starts a GET at the initial URL.
+A read starts at the initial URL.
 
 For `cors-put`, use OPTIONS permission 1 and an empty X-Requested-With
 field. Append a four-byte big-endian maximum body size from 1 to 65,536
@@ -569,7 +570,7 @@ validates the [interval limits](#resume-a-byte-range) and requires
 OPTIONS permission 1 if multiple parts are possible. Command 65,533
 requests the next part and carries no offset or validator.
 
-For `cors-stream`, `cors-follow`, `cors-permit`, `cors-refresh`, `cors-range` and `cors-put`, each frame has a one-byte tag and a two-byte
+For `cors-stream`, `cors-follow`, `cors-follow-tag`, `cors-permit`, `cors-refresh`, `cors-range` and `cors-put`, each frame has a one-byte tag and a two-byte
 big-endian payload length. Tag 1 carries the four-byte status and up to
 8,192 filtered CRLF bytes. Tag 2 carries 1 to 2,048 decoded bytes. Reply
 to each of these frames with one raw byte, 1 to continue or 0 to stop.
@@ -579,8 +580,10 @@ part and permits a continuation. A refusal sends only the failure frame. An inva
 acknowledgement terminates the worker.
 
 Select `cors-refresh` only with OPTIONS permission 1 and an empty
-X-Requested-With field. Append one four-byte big-endian action to the
-65533 command in this mode only. Action 1 reads the API. A valid 304
+X-Requested-With field. For `cors-follow-tag`, leave X-Requested-With
+empty and grant OPTIONS on the last URL. The initial URL and all
+redirects must have the same API origin. In both modes append one
+four-byte big-endian action to command 65,533. Action 1 reads the API. A valid 304
 sends tag 1 then, after acknowledgement, tag 4. Returning 0 after the
 header cancels the read and forgets the validator. Action 2 forgets it
 without any peer contact and replies with tag 4. Any other action stops
@@ -661,7 +664,7 @@ grant at startup. Never derive this grant from page content.
 | `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
 | `stream` | Optional literal `true` selects acknowledged streaming in place of the buffered call. |
 | `preflightCache` | Optional literal `true` selects [preflight reuse](#reuse-a-preflight) for streamed GET with `requestedWith` and OPTIONS permission. |
-| `revalidate` | Optional literal `true` selects [conditional GET](#revalidate-a-shared-result). Requires `stream: true`, `allowOptions: true` and no other optional fields. |
+| `revalidate` | Optional literal `true` selects [conditional GET](#revalidate-a-shared-result). Requires `stream: true` and OPTIONS permission on the resource being validated. Can combine with [same-origin API redirects](#revalidate-the-final-resource) on direct numeric profiles. |
 | `redirects` | Optional list of [one to five exact GET grants](#authorize-a-redirect-chain), each with `url`, `peer` and `allowOptions`. Requires `stream: true`. |
 | `range` | Optional `{first, last, partSize}` grants [ordered byte ranges](#resume-a-byte-range). Omit all other optional fields. |
 | `putLimit` | Optional integer from 1 to 65,536 grants [one PUT](#write-once). Requires `allowOptions: true` and excludes all read options. |
@@ -685,7 +688,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/9bbf1bf527698df021f3efe6e4abe3fd54c8597f/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/51a326d7ef51a88394107f4251bc880bfa368a67/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -800,6 +803,24 @@ to clear the worker state without contacting the API. The next read
 starts unconditionally. The URL must match the grant exactly.
 The [dashboard tests](../tests/origin_refresh.mjs) check both TCP and
 HTTP/3 with a separate page cookie and a compressed API response.
+
+### Revalidate the final resource
+
+For a versioned API on a direct numeric profile, grant both
+`revalidate: true` and an ordered `redirects` list. Every URL must
+share the **API** origin, including its port. Each requires a separate
+numeric peer grant. Grant OPTIONS on the last URL and omit
+`requestedWith`. The page origin remains distinct throughout.
+This mode is unavailable with DNSSEC or DNS over QUIC.
+
+Use the initial URL for both `withCorsStream` and `clearCorsValidator`.
+Each read starts again at that URL. Every intermediate GET must pass
+sharing and redirect to the next exact URL. An early success, changed
+query or unapproved redirect fails before any callback. Intermediate
+requests never carry validators. Only the final resource can receive
+an If-None-Match after OPTIONS, under the same total deadline. A
+redirect from that URL also fails. The [peer tests](../tests/origin_final_validator.mjs)
+cover both TCP and HTTP/3.
 
 ### Resume a byte range
 
