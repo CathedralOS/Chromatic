@@ -81,7 +81,9 @@ compares decimal bounds after stripping leading zeros. It compares
 lengths first and then digits, so counts larger than a machine word
 retain their exact order. A reversed range points to the opening
 brace. An incomplete brace form may be a literal in legacy mode.
-Defer it until that mode distinction is available.
+Defer it until that mode distinction is available. See the
+[syntax comparison](verification.md#regular-expression-syntax-comparison)
+for large bounds where both reference browsers diverge.
 
 It counts open groups and tracks whether a quantifier can follow.
 An unmatched closing parenthesis points to itself. An unclosed group
