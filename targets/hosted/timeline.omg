@@ -1,0 +1,124 @@
+// Keep a private record per verified hop. Emit only after the final pin.
+use {network_hosted_http}/fetch.omg;
+use {chromatic_engine}/application/frame.omg;
+use {chromatic_engine}/application/trace.omg;
+use {omega}/language/core/collections/slice.omg;
+
+data Page {
+    body: [u8; 262144];
+}
+data Chain {
+    enabled: bool8;
+    used: u64;
+    hops: [Hop; 6];
+}
+data Hop {
+    version: u32;
+    tls: u32;
+    status: u32;
+    decoded: u64;
+    timing: |fetch|::Timing;
+}
+
+Collect satisfies |fetch|::Consumer<Page> {
+    machine receive(
+        page: @mutable Page,
+        response: @|fetch|::Response,
+        headers: @|fetch|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        bytes.length == 0 || |slice|::copy_bytes_range(bytes, @mutable page.body[..], 0, response.length, bytes.length)
+    }
+}
+
+machine load(
+    chain: @mutable Chain,
+    grant: @[u8],
+    origin: @[u8],
+    target: @[u8],
+    ca: @[u8],
+    page: @mutable Page
+) -> |fetch|::Response
+    blocks?
+    terminates?
+{
+    let i: u64 = chain.used;
+    let response: |fetch|::Response = match {
+        !chain.enabled -> blocks? |fetch|::get(grant, origin, target, ca, 5, @mutable page.body[..]),
+        i >= 6 -> |fetch|::Response { outcome: |fetch|::LIMIT, .. },
+        _ -> {
+            let options: |fetch|::Transfer = |fetch|::Transfer {
+                method: |fetch|::GET,
+                media: 0,
+                header_ms: 5000,
+                idle_ms: 5000,
+                total_ms: 10000,
+                max_encoded: 1048576,
+                max_decoded: 262144
+            };
+            mutable timing: |fetch|::Timing;
+            let r: |fetch|::Response = blocks? |fetch|::observe::<Page, Collect>(grant, |fetch|::GET, origin, target, ca, @options, "", page, @mutable timing);
+            chain.hops[i] = Hop {
+                version: r.version,
+                tls: r.tls,
+                status: r.status,
+                decoded: r.length,
+                timing: timing
+            };
+            chain.used = i + 1;
+            r
+        }
+    };
+    response
+}
+
+machine interval(
+    start: u64,
+    end: u64
+) -> i32 {
+    transition {
+        start == 0 || end < start -> |frame|::header(0, 0),
+        _ -> |frame|::header(1, end -| start)
+    }
+}
+
+machine write(
+    chain: @Chain,
+    redirects: u64
+) -> i32 {
+    let valid: bool8 = chain.used > 0 && chain.used <= 6 && chain.used == redirects +| 1;
+    let ok: bool8 = valid && chain.used <= 6 && |trace|::write("CHN1") == 0 && |frame|::header(chain.used as u8, 55) == 0;
+    transition ok {
+        true -> rows(chain, 0),
+        false -> 74
+    }
+}
+
+machine rows(
+    chain: @Chain,
+    i: u64
+) -> i32
+    terminates by 6u64 -| i
+{
+    let good: bool8 = i < chain.used && i < 6 && row(@chain.hops[i]);
+    transition {
+        i == chain.used -> 0,
+        i >= 6 || !good -> 74,
+        _ -> rows(chain, i + 1)
+    }
+}
+
+machine row(
+    hop: @Hop
+) -> bool8 {
+    let m: @|fetch|::Timing = @hop.timing;
+    m.complete && m.available && hop.version <= 2 && hop.tls > 0 && hop.tls <= 255 && |frame|::header(hop.version as u8, hop.status as u64) == 0
+        && |frame|::header(hop.tls as u8, hop.decoded) == 0 && |frame|::header(0, m.request_header_bytes_sent) == 0 && |frame|::header(
+        0,
+        m.response_header_bytes_received
+    ) == 0 && |frame|::header(0, m.response_body_bytes_received) == 0 && interval(m.fetch_start, m.response_end) == 0 && interval(m.dns_start, m.dns_end) == 0
+        && interval(m.connect_start, m.tls_start) == 0 && interval(m.tls_start, m.connect_end) == 0 && interval(m.request_start, m.response_start) == 0
+        && interval(m.response_start, m.response_end) == 0
+}
