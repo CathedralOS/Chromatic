@@ -388,7 +388,9 @@ live input state and rejection of stale and control handles.
 For a known parent, `queryWithin` and `queryAllWithin` return matching
 descendants with the same handles and ordinals as page-wide queries.
 `closest` tests the element itself before its ancestors. A match does
-not grant input or navigation permissions.
+not grant input or navigation permissions. The pinned WPT closest
+fixture passes 27/29 cases on native and 29/29 on Chromium. The open
+cases require form validation and relative selectors inside `:has()`.
 For mixed HTML, SVG and MathML documents, [tag lookup](../source/subsystems/dom/elements.omg)
 supports qualified names and namespace lookups. Class lookup also
 uses the same element records and document order. Only full quirks

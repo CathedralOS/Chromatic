@@ -1,4 +1,4 @@
-"""HTML document and element queries and Element.matches cases from WPT dom/nodes.
+"""HTML queries, matches and closest cases from WPT dom/nodes.
 
 WPT contributors, BSD-3-Clause. See LICENSE.md in the pinned revision.
 Read data fields only. Never evaluate upstream JavaScript.
@@ -130,6 +130,32 @@ def compare_elements(backend, source, invalid):
         counts == BASELINE["matches"] and not failures and not accepted)
 
 
+def compare_closest(backend):
+    pin = UPSTREAM["wpt"]["closest"]
+    html = wpt_file(pin).decode()
+    # Only plain string literals from the pinned do_test calls are supported.
+    pattern = re.compile(r"""  do_test\((?:"([^"\\]+)"|'([^'\\]+)') *, "(\w+)" *, +"(\w*)"\);""")
+    checks = []
+    for line in html.splitlines():
+        if line.lstrip().startswith("do_test("):
+            match = pattern.fullmatch(line)
+            if not match:
+                raise ValueError("unexpected closest literal")
+            checks.append({"selector": match[1] or match[2], "id": match[3], "expected": match[4]})
+    if len(checks) != pin["rows"]:
+        raise ValueError("unexpected Element.closest denominator")
+    data = run_backend(backend, "matches", {"backend": backend, "html": html, "closest": checks})
+    failures, unsupported = [], []
+    for i, (case, value) in enumerate(zip(checks, data["observations"], strict=True), 1):
+        if value is None:
+            unsupported.append(i)
+        elif value is not True:
+            failures.append({"row": i, **case, "actual": value})
+    counts = {"total": len(checks), "passed": len(checks) - len(unsupported) - len(failures),
+              "failed": len(failures), "unsupported_rows": unsupported}
+    return {**counts, "failures": failures}, counts == BASELINE["closest"][backend] and not failures
+
+
 def svg_results(rows):
     if rows.keys() != SVG.keys():
         raise ValueError("unexpected SVG selector cases")
@@ -198,9 +224,10 @@ def main():
     report, failed = check_queries(args.backend, source, invalid, args.check_baseline)
     report["backend"] = args.backend
     report["matches"], elements_ok = compare_elements(args.backend, source, invalid)
+    report["closest"], closest_ok = compare_closest(args.backend)
     report["within"], within_failed = check_queries(args.backend, source, invalid, args.check_baseline, within=True)
     print(json.dumps(report))
-    return int(failed or not elements_ok or within_failed)
+    return int(failed or not elements_ok or not closest_ok or within_failed)
 
 
 if __name__ == "__main__":
