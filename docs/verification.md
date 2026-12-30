@@ -64,6 +64,8 @@ The [native and Psi query suite](../tests/css/queries.py) runs with
 [local Chromium comparisons](../tests/css/query_blink.py).
 The [static selector comparison](rendering.md#static-wpt-selector-cases)
 reports unsupported rows separately from cases needing extra setup.
+The [pin verification](verification/73c1f5b/README.md) records focused
+checks on Chromatic `60fef72`, including the network and encoding profiles.
 The [combined Omega 91593256 run](verification/085de5a/README.md)
 passed all 121 commands on the Chromatic `18684b7` snapshot. Its evidence
 separates command outcomes from case counts and known divergences.

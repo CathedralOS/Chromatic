@@ -664,7 +664,10 @@ merged as `91593256d64b` and addressed the
 [affine disposal regression](https://github.com/CathedralOS/Omega/issues/30286)
 encountered during adoption agency compilation. Keep the compiler and
 its bundled library at the same revision during downstream verification.
-The [inventory](inventory.json) records the default pin separately.
+The [inventory](inventory.json) now pins that revision. See the
+[combined run](verification/085de5a/README.md) and
+[downstream verification](verification/73c1f5b/README.md) for the two
+evaluated trees, reproduction steps and remaining differences.
 
 ## Integration
 
