@@ -93,7 +93,7 @@ def checks():
     yield "shaping-reference", "python3 tests/wrap_blink.py"
     yield "encoding", "omega build --build-dir build/targets/encoding targets/encoding/build.omg </dev/null"
     yield "encoding", "python3 tests/encoding.py -v"
-    yield "encoding-reference", "python3 tests/encoding_blink.py"
+    yield "encoding-reference", "python3 tests/encoding_blink.py --check-baseline"
     yield "hosted", "omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null"
     yield "hosted", "python3 tests/hosted.py -v"
     yield "hosted", "omega build --build-dir build/targets/origin targets/origin/build.omg </dev/null"
