@@ -48,8 +48,9 @@ and the runner continues. Any failed or unrun command fails the run.
 Report totals count commands. Read the logs for case counts, known
 reference differences and unsupported inputs. Matching a recorded
 baseline can include known failures, such as the five Chromium tree cases.
-See the [first full inventory run](docs/verification-e05713d.md) for
-revision-specific results and exclusions.
+See the [first full inventory run](docs/verification-e05713d.md) and the
+[57-command run at 966be24](docs/verification-966be24.md) for results,
+exclusions and screenshot measurements at those revisions.
 
 ## Native URL components
 
