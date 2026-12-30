@@ -9,6 +9,10 @@ import {fileURLToPath} from 'node:url';
 const executable = fileURLToPath(new URL('../../build/chromatic', import.meta.url));
 const maxInput = 1024 * 1024;
 const maxPayload = 2 * 1024 * 1024;
+const keys = new Map([
+  ['Home', 'H'], ['End', 'E'], ['ArrowLeft', 'L'], ['ArrowRight', 'R'],
+  ['Backspace', 'A'], ['Delete', 'D'], ['Space', 'K'],
+]);
 const signature = Buffer.from('89504e470d0a1a0a', 'hex');
 
 async function fingerprint() {
@@ -101,17 +105,25 @@ async function openSession(documents, assertActive, html) {
     }
   }
 
-  async function activate(handle, command) {
-    const request = Buffer.alloc(5);
+  async function act(handle, command, text) {
+    const target = snapshots.resolve(handle);
+    if (command === 'C' && target.role !== 'checkbox') throw new Error('Expected a checkbox');
+    if (target.role === 'checkbox' && command !== 'C' && command !== 'K') {
+      throw new Error('Expected a text field');
+    }
+    if (target.readonly) throw new Error('Read-only target');
+    const size = command === 'T' ? Buffer.byteLength(text) : 0;
+    if (size > 4096) throw new RangeError('Text exceeds 4096 bytes');
+    const request = Buffer.alloc(command === 'T' ? 9 + size : 5);
     request[0] = command.charCodeAt(0);
-    request.writeUInt32BE(snapshots.checkbox(handle), 1);
+    request.writeUInt32BE(target.id, 1);
+    if (command === 'T') {
+      request.writeUInt32BE(size, 5);
+      request.write(text, 9);
+    }
     const response = await exchange(request);
-    if (!response) throw new Error('Unsupported native control geometry');
-    if (response.length) throw new Error('Unexpected activation response');
-  }
-
-  function unsupported() {
-    return enqueue(() => { throw new Error('Unsupported native operation'); });
+    if (!response) throw new Error('Unsupported native control geometry or edit');
+    if (response.length) throw new Error('Unexpected input response');
   }
 
   const page = {
@@ -120,12 +132,15 @@ async function openSession(documents, assertActive, html) {
       if (!payload) throw new Error('Unsupported native control projection');
       return snapshots.decode(payload);
     }),
-    click: handle => enqueue(() => activate(handle, 'C')),
+    click: handle => enqueue(() => act(handle, 'C')),
     press: (handle, code) => enqueue(() => {
-      if (code !== 'Space') throw new TypeError('Unsupported key');
-      return activate(handle, 'K');
+      if (!keys.has(code)) throw new TypeError('Unsupported key');
+      return act(handle, keys.get(code));
     }),
-    insertText: unsupported,
+    insertText: (handle, text) => enqueue(() => {
+      if (typeof text !== 'string' || !text.isWellFormed()) throw new TypeError('Expected well-formed text');
+      return act(handle, 'T', text);
+    }),
     screenshot: () => enqueue(async () => {
       const png = await exchange('P');
       if (!png) throw new Error('Unsupported native layout');

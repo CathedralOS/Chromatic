@@ -91,6 +91,44 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(1) + UNSUPPORTED
                          + READY + snapshot(19) + READY + snapshot(17))
 
+    def test_text_commands(self):
+        source = b"<input value=abc><input readonly>"
+        field = pack(">I", 4)
+
+        def insert(data, index=4):
+            return b"T" + pack(">II", index, len(data)) + data
+
+        # A rejected command consumes the whole payload even if its target
+        # is invalid. No control byte inside text can become another request.
+        bad = (insert(b"QPST", 5) + insert(b"SQQ", 999) + insert(b"x\x00P")
+               + insert(b"\xf4\x90\x80\x80") + insert(b"line\nbreak"))
+        keys = b"R" + field + insert(b"x") + b"A" + field + b"E" + field
+        request = opening(source) + insert(b"Q") + b"S" + bad + keys + insert("雪".encode()) + b"SQ"
+
+        def snapshot(flags, value):
+            text = pack(">IBII", 4, flags, 0, len(value)) + value
+            locked = pack(">IBII", 5, 8, 0, 0)
+            return pack(">BI", 0, len(text + locked)) + text + locked
+
+        result = run(COMMAND, input=request, stdout=PIPE, timeout=10, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0, b"abc") +
+                         UNSUPPORTED * 5 + READY * 5 + snapshot(16, "abc雪".encode()))
+
+    def test_long_edit_session(self):
+        field = pack(">I", 4)
+        edit = b"T" + field + pack(">I", 1) + b"aA" + field
+        packet = opening(b"<input>") + b"S" + edit * 5000 + b"SQ"
+        result = run(COMMAND, input=packet, stdout=PIPE, timeout=30, check=True)
+        initial = pack(">BIIBII", 0, 13, 4, 0, 0, 0)
+        focused = pack(">BIIBII", 0, 13, 4, 16, 0, 0)
+        self.assertEqual(result.stdout, READY + initial + READY * 10000 + focused)
+
+    def test_malformed_text_frame(self):
+        for suffix in (b"T", b"T" + bytes(5), b"T" + pack(">II", 4, 2) + b"a",
+                       b"T" + pack(">II", 4, 4097)):
+            result = run(COMMAND, input=opening(b"<input>") + suffix, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_opening_errors(self):
         for data in (b"", bytes(1), bytes(2), bytes(3), pack(">I", 1),
                      pack(">I", 4097) + b" " * 4096, pack(">I", 1048577), b"\xff" * 4):

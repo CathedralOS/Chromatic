@@ -55,7 +55,7 @@ test('unsupported native content and input fail explicitly', async () => {
     await assert.rejects(text.snapshot(), /Unsupported native control projection/);
     await assert.rejects(text.press('invalid', 'Enter'), /Unsupported key/);
     await assert.rejects(text.click('invalid'), /stale handle/);
-    await assert.rejects(text.insertText('invalid', 'x'), /Unsupported native operation/);
+    await assert.rejects(text.insertText('invalid', 'x'), /stale handle/);
     await text.close();
     const large = await open('<!doctype html><!--' + 'a'.repeat(250_000) + '-->');
     assert.equal(firstPixel(await large.screenshot()), 'ffffff');
@@ -205,5 +205,37 @@ test('activation rejects out-of-scope, disabled, wrapped and unsupported control
     }
     await page.close();
     await assert.rejects(page.click(enabled.handle), /Closed document/);
+  });
+});
+
+test('native editing is bounded and rejected operations leave snapshots unchanged', async () => {
+  await withBrowser({backend}, async ({open}) => {
+    const page = await open('<input readonly><input disabled><input type=checkbox><input>');
+    const before = await page.snapshot();
+    const [locked, disabled, box, field] = before.nodes.map(n => n.handle);
+    await assert.rejects(page.insertText(locked, 'x'), /Read-only/);
+    await assert.rejects(page.press(locked, 'End'), /Read-only/);
+    await assert.rejects(page.insertText(disabled, 'x'), /Disabled/);
+    await assert.rejects(page.insertText(box, 'x'), /Expected a text/);
+    await assert.rejects(page.press(box, 'Backspace'), /Expected a text/);
+    await assert.rejects(page.insertText(field, null), /well-formed/);
+    await assert.rejects(page.insertText(field, '\ud800'), /well-formed/);
+    await assert.rejects(page.insertText(field, 'abc\r\nQ'), /Unsupported/);
+    await assert.rejects(page.insertText(field, 'Q\0S'), /Unsupported/);
+    await assert.rejects(page.insertText(field, '雪'.repeat(1366)), /4096/);
+    assert.deepEqual(await page.snapshot(), before);
+    const value = 'x'.repeat(4096);
+    await page.insertText(field, value);
+    await assert.rejects(page.insertText(field, 'a'), /Unsupported/);
+    assert.equal((await page.snapshot()).nodes[3].value, value);
+    await page.press(field, 'Backspace');
+    await page.insertText(field, 'b');
+    assert.equal((await page.snapshot()).nodes[3].value, value.slice(1) + 'b');
+    const other = await open('<input value="é🌍">');
+    const initial = await other.snapshot();
+    for (const key of ['ArrowRight', 'ArrowLeft', 'Delete', 'Backspace']) {
+      await assert.rejects(other.press(initial.nodes[0].handle, key), /Unsupported/);
+    }
+    assert.deepEqual(await other.snapshot(), initial);
   });
 });
