@@ -558,6 +558,11 @@ to require signed address validation before any UDP traffic. This
 combination uses the [validated QUIC worker](../../docs/origin.md#validated-quic),
 built by `python3 tools/verify.py quic-dnssec`.
 
+For individual numeric HTTP/3 page loads, you can grant an additional
+UDP port with `http3AlternativePort: 8443`. This requires a fresh
+matching [Alt-Svc offer](../../docs/origin.md#live-http3) on the
+original peer. A 421 retires that route and fails the current load.
+
 Pass `stylesheets: true` to `withOrigin` for [linked CSS](../../docs/origin.md#linked-stylesheets).
 In that mode, `(await page.navigation()).stylesheets` reports the count
 and a failed stylesheet load rejects the whole navigation. Omit the option

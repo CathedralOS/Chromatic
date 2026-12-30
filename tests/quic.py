@@ -219,6 +219,55 @@ class Quic(unittest.TestCase):
             self.assertEqual(result.stdout, b"")
         return result.stdout
 
+    def test_alternative_grant(self):
+        worker = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
+        origin = self.origins["ipv4"]
+        granted_port = origin.rsplit(":", 1)[1]
+        for invalid in ("alt=", "alt=0", "alt=00443", "alt=65536", "alt=4x", "alt=+443", "alt=" + granted_port):
+            with self.subTest(option=invalid):
+                result = subprocess.run([worker, origin, "127.0.0.1", self.ca, "omit", "127.0.0.1", invalid],
+                                        input=b"", capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 77 if invalid == "alt=" + granted_port else 64)
+                self.assertFalse(result.stdout)
+
+    def test_alternative(self):
+        config = (ROOT / "tests/origin_alternative.conf").read_text()
+        for family, address in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]:
+            with self.subTest(address=address), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                for name in ("cert.pem", "key.pem"):
+                    (base / name).write_bytes((self.ca.parent / name).read_bytes())
+                with (socket.socket(family, socket.SOCK_DGRAM) as origin,
+                      socket.socket(family, socket.SOCK_DGRAM) as alternate):
+                    origin.bind((address, 0))
+                    alternate.bind((address, 0))
+                    port = origin.getsockname()[1]
+                    other = alternate.getsockname()[1]
+                authority = f"fixture.test:{port}"
+                listener = address if family == socket.AF_INET else f"[{address}]"
+                (base / "nginx.conf").write_text(config.replace("ADDRESS", listener)
+                                                 .replace("PRIMARY", str(port)).replace("ALTERNATE", str(other)))
+                peer = subprocess.Popen([os.environ.get("NGINX_BIN", "nginx"), "-p", folder + "/",
+                                         "-c", "nginx.conf", "-e", "stderr"])
+                try:
+                    time.sleep(0.3)
+                    self.assertIsNone(peer.poll())
+                    result = subprocess.run(["node", "tests/origin_alternative.mjs", "https://" + authority,
+                                             address, self.ca, str(other)], cwd=ROOT, capture_output=True, timeout=40)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                finally:
+                    stop(peer)
+                paths = ["/seed", "/page", "/age", "/page", "/seed", "/clear", "/page", "/seed", "/wrong", "/page"]
+                expected = []
+                for request_index, path in enumerate(paths):
+                    selected = path in ("/clear", "/wrong")
+                    service = other if selected else port
+                    alt_used = f"fixture.test:{other}" if selected else "-"
+                    cookie = "-" if request_index in (0, 2, 3, 4) else "user=valid"
+                    status = 421 if path == "/wrong" else 200
+                    expected.append(f"{service} h3 fixture.test fixture.test {path} {status} {alt_used} {cookie}")
+                self.assertEqual((base / "seen.log").read_text().splitlines(), expected)
+
     def test_coded_browser_responses(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)

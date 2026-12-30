@@ -171,7 +171,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/12703066c87f7afc456db1ebaba05e3f0985f379/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/9669050a33fe2d7c7766209dbb2a59a15a4d6832/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -233,9 +233,26 @@ Pass `http3Source` to `withOrigin` to select the separate
 [QUIC executable](../targets/origin_quic/origin.omg). Supply a numeric
 local address in the same family as the numeric peer. The service binds
 that source and contacts the granted origin port over UDP. It checks the
-original DNS name for TLS and HTTP authority. No TCP fallback, alternate
-port selection or secure WebSocket mode is enabled. To use WSS, create
-a separate HTTPS session with its own grant.
+original DNS name for TLS and HTTP authority. No TCP fallback or secure
+WebSocket mode is enabled. To use WSS, create a separate HTTPS session
+with its own grant.
+
+To authorize one additional UDP port on that same numeric peer, set
+`http3AlternativePort` to a different integer from 1 through 65535.
+The ordinary worker accepts `alt=PORT` as its final option using canonical
+decimal. This option is limited to individual page navigations with no
+DNSSEC, stylesheets, CORS, uploads, page batches or pooling. The first
+request uses the origin. Only a matching, authenticated, unexpired
+same-host Alt-Svc advertisement can select the extra port. Each new
+GET checks the hint and its Age again. Alt-Used identifies the chosen
+service. The URL, cookie scope and TLS name retain the origin identity.
+
+An alternate 421 retires the hint and fails that navigation. Its cookies,
+body and replacement advertisement are discarded. A later command may use
+the origin again. Nothing automatically retries the request. The
+[IPv4 and IPv6 test](../tests/origin_alternative.mjs) compares the
+ordered server logs including cookies, SNI, Alt-Used, active port, clear,
+stale Age and a 421 without replay.
 
 **Trust differs by provider.** The QUIC CA file extends quiche's roots.
 The HTTPS provider replaces the default trust database. Each session
@@ -518,7 +535,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/12703066c87f7afc456db1ebaba05e3f0985f379/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/9669050a33fe2d7c7766209dbb2a59a15a4d6832/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

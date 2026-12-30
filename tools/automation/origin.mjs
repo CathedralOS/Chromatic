@@ -121,7 +121,7 @@ function resolverArguments(config) {
 
 export async function withOrigin(options, run) {
   const {backend, origin, peer, connectProxy, caFile, credentials = 'omit', stylesheets = false, pageCache = false,
-    webSockets = false, webSocketProtocol, webSocketDeflate = false, serverEvents = false, profileSocket, profileEventSource, http3Source, signal} = options;
+    webSockets = false, webSocketProtocol, webSocketDeflate = false, serverEvents = false, profileSocket, profileEventSource, http3Source, http3AlternativePort, signal} = options;
   if (typeof webSocketDeflate !== 'boolean' || (webSocketDeflate &&
       (webSockets !== true || credentials !== 'omit' || profileSocket !== undefined))) {
     throw new TypeError('Invalid WebSocket compression grant');
@@ -169,6 +169,11 @@ export async function withOrigin(options, run) {
   }
   const sites = 'navigationOrigins' in options ? navigationGrants(origin, options.navigationOrigins) : undefined;
   if (sites && (!pageCache || credentials !== 'omit')) throw new TypeError('Incompatible navigation grant');
+  const alternate = http3AlternativePort !== undefined;
+  if (alternate && (!http3 || resolver || cors || transfer || stylesheets || !Number.isInteger(http3AlternativePort) ||
+      http3AlternativePort < 1 || http3AlternativePort > 65535 || http3AlternativePort === Number(URL.parse(origin)?.port || 443))) {
+    throw new TypeError('Invalid HTTP/3 alternative grant');
+  }
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
@@ -181,6 +186,7 @@ export async function withOrigin(options, run) {
   const env = {PATH: ''};
   if (http3) {
     args.push(http3Source);
+    if (alternate) args.push('alt=' + http3AlternativePort);
     // Only the explicitly selected native QUIC provider needs this path.
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
@@ -440,8 +446,8 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      withPagePool: !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
-      loadPages: !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
+      withPagePool: !alternate && !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
+      loadPages: !alternate && !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
       fetchCors: cors && !cors.stream && !cors.events && fetchCors,
       withCorsStream: cors?.stream && withCorsReader,
       withCorsEvents: cors?.events && withCorsReader,
