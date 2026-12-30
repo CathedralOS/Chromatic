@@ -115,8 +115,14 @@ stay distinct. In a non-strict script `07.x` starts with `07` and a
 property dot, while `08.1` is one decimal token. Signs belong to
 operators except inside an exponent. Preserve the original span for
 conversion. Do not use the suffix flag or advance past an error.
-A backslash or unclassified non-ASCII byte after the literal requires
-identifier handling. The scanner reports that boundary as unsupported.
+At the token boundary, reject a decimal digit or an `IdentifierStart`.
+The check examines a single raw or escaped character. A missing Unicode
+property produces `Unsupported`. Call the optional
+[numeric adapter](../targets/javascript/numbers.omg) to resolve it
+through Strings. In `1π` and `1\u03c0` both spellings of π start an
+identifier. Both invalidate the number. A raw combining mark can only
+continue an identifier, so it remains for the next token. The rest
+of the source can still be malformed.
 
 The [Unicode escape reader](../source/subsystems/javascript/escapes.omg)
 expects the offset of the initial backslash. It reads either four hex
