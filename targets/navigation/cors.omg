@@ -1,4 +1,4 @@
-// The trusted launcher binds one exact URL and numeric peer at startup.
+// The launcher binds an exact URL and peer, plus optional redirect grants.
 // Commands carry no authorities, header values or credentials.
 use {chromatic_engine}/application/frame.omg;
 use {chromatic_engine}/application/trace.omg;
@@ -21,6 +21,7 @@ public data Delivery [copy] {
     # 5 case CachedStream;
     # 6 case Put;
     # 7 case Range;
+    # 8 case Follow;
 }
 
 public machine delivery(
@@ -33,6 +34,7 @@ public machine delivery(
         option == "cors-permit" -> Delivery::CachedStream,
         option == "cors-put" -> Delivery::Put,
         option == "cors-range" -> Delivery::Range,
+        option == "cors-follow" -> Delivery::Follow,
         _ -> Delivery::None
     }
 }
@@ -41,6 +43,7 @@ public machine streaming(
     mode: Delivery
 ) -> bool8 {
     mode == Delivery::Stream || mode == Delivery::CachedStream || mode == Delivery::Events || mode == Delivery::Put || mode == Delivery::Range
+        || mode == Delivery::Follow
 }
 
 // Consume the only write before reading its body. This flag belongs
@@ -83,10 +86,64 @@ machine field(
     length
 }
 
-public machine authorize(
-    permission: @mutable Permission,
+public data Append<State> = machine(routes: @mutable State, address: @[u8], peer: |race|::Candidate, allow_options: bool8) -> bool8;
+
+// No runtime command may change this ordered list. Read and validate
+// every URL, numeric peer and OPTIONS grant before opening the page.
+machine redirects<State, const Add: Append<State>>(
+    permission: @Permission,
+    routes: @mutable State,
     source: @[u8],
-    mode: Delivery
+    family: u8,
+    remaining: u64
+) -> bool8
+    requires remaining <= 5
+    blocks?
+    terminates by remaining
+{
+    mutable address: [u8; 4363];
+    mutable peer: [u8; 63];
+    mutable option: [u8; 1];
+    let size: u64 = match remaining > 0 {
+        true -> blocks? field(@mutable address[..]),
+        false -> 0
+    };
+    let first_length: u64 = permission.length;
+    let peer_length: u64 = match size > 0 && size <= 4363 && first_length <= 4363 && !|slice|::bytes_equal(
+            @address[..size],
+            @permission.address[..first_length]
+        ) {
+        true -> blocks? field(@mutable peer[..]),
+        false -> 0
+    };
+    let option_length: u64 = match peer_length > 0 && peer_length <= 63 {
+        true -> blocks? field(@mutable option[..]),
+        false -> 0
+    };
+    let stored: bool8 = match size <= 4363 && peer_length <= 63 && option_length == 1 && option[0] <= 1 && (option[0] == 1 || permission.header_length == 0) {
+        false -> false,
+        true -> {
+            let target: |url|::Target = |url|::prepare(@address[..size]);
+            let origin_length: u64 = target.origin_length;
+            let endpoint: |race|::Candidate = |grants|::endpoint(@peer[..peer_length], target.port, 8 - remaining);
+            (family == 0 || endpoint.family == family) && origin_length <= 267 && !|slice|::bytes_equal(source, @target.origin[..origin_length])
+                && Add(routes, @address[..size], endpoint, option[0] == 1)
+        }
+    };
+    transition {
+        remaining == 0 -> true,
+        !stored -> false,
+        _ -> blocks? redirects::<State,
+        Add>(permission, routes, source, family, remaining - 1)
+    }
+}
+
+public machine authorize<State, const Add: Append<State>>(
+    permission: @mutable Permission,
+    routes: @mutable State,
+    source: @[u8],
+    mode: Delivery,
+    family: u8
 ) -> bool8
     blocks?
 {
@@ -137,7 +194,18 @@ public machine authorize(
             ) && !|slice|::bytes_equal(source, @target.origin[..origin_length]) && |pinning|::allowed(route, @target.origin[..origin_length])
         }
     };
-    allowed
+    let ready: bool8 = allowed && (family == 0 || family == permission.peer.family);
+    let result: bool8 = match ready && mode == Delivery::Follow {
+        false -> ready,
+        true -> {
+            let count: u64 = match blocks? |frame|::read_word(@mutable bytes[..], 0) {
+                |frame|::Integer::Ready { size } -> size,
+                _ -> 0
+            };
+            count > 0 && count <= 5 && (header_length == 0 || permission.options) && blocks? redirects::<State, Add>(permission, routes, source, family, count)
+        }
+    };
+    result
 }
 
 // Invalid or truncated input ends the worker before OPTIONS. No

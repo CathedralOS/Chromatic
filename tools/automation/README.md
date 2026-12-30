@@ -858,6 +858,26 @@ await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser 
 });
 ```
 
+To [allow selected redirects](../../docs/origin.md#authorize-a-redirect-chain)
+for that same streamed read, list the exact HTTPS URLs and numeric
+peers in traversal order. Continue calling `withCorsStream` with the
+initial URL. A shorter chain may finish without using all entries.
+
+```js
+const cors = {
+  url: apiURL, peer: apiPeer, allowOptions: false, stream: true,
+  redirects: [
+    {url: downloadURL, peer: downloadPeer, allowOptions: false},
+    {url: mirrorURL, peer: mirrorPeer, allowOptions: false},
+  ],
+};
+```
+
+Supply one to five entries. Redirect responses must pass CORS, and
+only the final response reaches your callback. No credentials travel
+with these requests. If you add `requestedWith`, every listed peer
+receives it and needs an OPTIONS grant. Omit `preflightCache` in this mode.
+
 When the peer requires X-Requested-With, choose an explicit author value
 and grant OPTIONS. To [reuse a preflight](../../docs/origin.md#reuse-a-preflight)
 for repeated calls inside the same worker, supply this grant at startup.

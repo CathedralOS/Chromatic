@@ -194,7 +194,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/bae82d4a8bd0232c4a455826d8ad18f005c12ef5/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/821cdab121375b17daef88b9b4095ef784072f6f/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -448,7 +448,7 @@ marks a skipped tail. Status 3 includes redirects in this command. The
 hops on success. A malformed count, oversized URL or truncated tail ends
 the worker.
 
-For `cors`, `cors-stream`, `cors-permit`, `cors-events`, `cors-range` or `cors-put` startup,
+For `cors`, `cors-stream`, `cors-follow`, `cors-permit`, `cors-events`, `cors-range` or `cors-put` startup,
 send four length-prefixed fields before the CHO1
 greeting. They contain the URL, numeric peer, one raw byte granting
 OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
@@ -457,6 +457,12 @@ status and header length values, followed by at most 8,192 bytes of
 exposed CRLF header lines and up to 65,536 body bytes. A refused read
 has envelope status 1 and zero payload. Invalid command scope or framing
 ends the session.
+
+For `cors-follow`, append a four-byte big-endian count from 1 to 5.
+Each entry has three length-prefixed fields in order. Send the exact
+canonical HTTPS URL, numeric peer and a single raw OPTIONS byte (0 or
+1). The launcher supplies the entire list once, before the greeting.
+Command 65,533 starts a GET at the initial URL.
 
 For `cors-put`, use OPTIONS permission 1 and an empty X-Requested-With
 field. Append a four-byte big-endian maximum body size from 1 to 65,536
@@ -471,7 +477,7 @@ validates the [interval limits](#resume-a-byte-range) and requires
 OPTIONS permission 1 if multiple parts are possible. Command 65,533
 requests the next part and carries no offset or validator.
 
-For `cors-stream`, `cors-permit`, `cors-range` and `cors-put`, each frame has a one-byte tag and a two-byte
+For `cors-stream`, `cors-follow`, `cors-permit`, `cors-range` and `cors-put`, each frame has a one-byte tag and a two-byte
 big-endian payload length. Tag 1 carries the four-byte status and up to
 8,192 filtered CRLF bytes. Tag 2 carries 1 to 2,048 decoded bytes. Reply
 to each of these frames with one raw byte, 1 to continue or 0 to stop.
@@ -553,6 +559,7 @@ grant at startup. Never derive this grant from page content.
 | `allowOptions` | Explicit boolean permission for an OPTIONS preflight when required |
 | `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
 | `stream` | Optional literal `true` selects acknowledged streaming in place of the buffered call. |
+| `redirects` | Optional list of [one to five exact GET grants](#authorize-a-redirect-chain), each with `url`, `peer` and `allowOptions`. Requires `stream: true`. |
 | `range` | Optional `{first, last, partSize}` grants [ordered byte ranges](#resume-a-byte-range). Omit all other optional fields. |
 | `putLimit` | Optional integer from 1 to 65,536 grants [one PUT](#write-once). Requires `allowOptions: true` and excludes all read options. |
 | `events` | Optional literal `true` selects [anonymous EventSource](#receive-cross-origin-events). Omit `stream` and `requestedWith`. Set `allowOptions` to false. |
@@ -575,13 +582,13 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/bae82d4a8bd0232c4a455826d8ad18f005c12ef5/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/821cdab121375b17daef88b9b4095ef784072f6f/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
 without credentials. A malformed Allow-Methods or Allow-Headers list
 stops the request after OPTIONS, even if the list starts with the
-requested method or field. Redirects are refused. Neither response
+requested method or field. Buffered reads refuse redirects. Neither response
 updates the source jar, HSTS rules or cache.
 
 The result contains the HTTP `status`, ordered `headers` pairs with
@@ -620,6 +627,32 @@ cancels the read and drains its terminal frame, leaving the profile
 available. An uncaught callback error, aborted signal or interrupted
 body closes the private profile. The peer test withholds the tail
 until the consumer confirms its first span.
+
+### Authorize a redirect chain
+
+The default rejects redirects. To allow selected GET redirects, give
+the launcher a [list of destinations](../tools/automation/README.md#read-a-cross-origin-resource)
+in `cors.redirects` with `stream: true`. Each entry grants one
+`url`, `peer` and `allowOptions`. All URLs must differ from one another
+and from the initial URL. No URL can share the page origin. HTTP/3
+peers must match the local interface's address family throughout.
+Preflight caching, ranges, EventSource and PUT are separate modes.
+
+Only a shared GET with status 301, 302, 303, 307 or 308 can advance.
+A single ASCII Location of 1 to 2,048 bytes must resolve to the next
+approved HTTPS URL, including path and query. The worker can finish
+early. It cannot skip entries, revisit a URL or follow an OPTIONS
+redirect. Every hop checks its own peer certificate and CORS response.
+Credentials stay out of every request. If you grant `requestedWith`,
+its value goes to every destination, so use a public value and permit
+OPTIONS for all of them. Each URL gets a fresh preflight when required.
+The first change between remote origins sets `Origin: null` on that
+and all subsequent requests, including preflights.
+
+The same 30-second total applies to the whole chain. A redirect
+exposes neither fields nor body bytes. Only the final permitted
+response reaches the callback. Aborting the profile during a hop
+stops the chain before any subsequent request.
 
 ### Reuse a preflight
 

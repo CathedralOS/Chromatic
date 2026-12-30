@@ -1,4 +1,4 @@
-"""Two independently pinned TLS destinations on one cookie domain."""
+"""Independently pinned TLS destinations on one cookie domain."""
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -69,6 +69,11 @@ class Site(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.server.requests.append((self.command, self.path, self.headers))
+        if self.path == "/jump/preflight":
+            self.reply(307, b"", [("Location", self.server.relay + "/middle/preflight"),
+                                  ("Access-Control-Allow-Origin", self.server.source),
+                                  ("Access-Control-Allow-Headers", "X-Requested-With")])
+            return
         if self.path.startswith("/range-"):
             fields = "X-Other" if self.path == "/range-denied?exact" else "If-Range"
             self.reply(204, b"", [("Access-Control-Allow-Origin", self.server.source),
@@ -164,11 +169,33 @@ class Site(BaseHTTPRequestHandler):
             fields.append(("Content-Encoding", "gzip"))
         self.reply(206, bytes(offset % 256 for offset in range(first, last + 1)), fields)
 
+    def redirect_response(self):
+        if self.path == "/middle/abort":
+            self.watch_close(3)
+            return
+        allowed = "https://wrong.invalid" if self.path in ("/jump/denied", "/middle/private") else self.server.source
+        headers = [("Access-Control-Allow-Origin", allowed), ("Access-Control-Expose-Headers", "X-Share, Set-Cookie"),
+                   ("Set-Cookie", "id=leaked; Domain=cors.test; Path=/; Secure"), ("X-Secret", "hidden")]
+        if self.path == "/final":
+            self.reply(200, gzip.compress(b"shared payload"), headers + [("Content-Encoding", "gzip"), ("X-Share", "final")])
+            return
+        target = "/final"
+        if self.path.startswith("/jump/"):
+            target = self.server.relay + "/middle/" + self.path.split("/")[-1]
+            if self.path == "/jump/forbidden":
+                target += "?never"
+            if self.path == "/jump/source":
+                target = self.server.source + "/check"
+        self.reply(302, b"private hop", headers + [("Location", target), ("X-Share", "intermediate")])
+
     def do_GET(self):
         self.server.requests.append((self.command, self.path, self.headers))
         if not self.server.source:
             self.reply(200, b"<p>Source</p>", [("Content-Type", "text/html"),
                        ("Set-Cookie", "id=private; Path=/; Domain=cors.test; Secure; HttpOnly")])
+            return
+        if self.path.startswith(("/jump/", "/middle/")) or self.path == "/final":
+            self.redirect_response()
             return
         if self.path.startswith("/range-"):
             self.selected()
@@ -221,12 +248,14 @@ class Cors(unittest.TestCase):
         key = Path(directory.name) / "key.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
                         "-nodes", "-subj", "/CN=page.cors.test", "-addext",
-                        "subjectAltName=DNS:page.cors.test,DNS:api.cors.test", "-days", "1",
+                        "subjectAltName=DNS:page.cors.test,DNS:api.cors.test,DNS:relay.cors.test", "-days", "1",
                         "-keyout", key, "-out", self.ca], check=True, timeout=10)
         self.page = self.serve("127.0.0.1", "", key)
         self.source = f"https://page.cors.test:{self.page.server_port}"
         self.api = self.serve("127.0.0.2", self.source, key)
         self.api.uploads = []
+        self.relay = self.serve("127.0.0.3", "null", key)
+        self.next_origin = f"https://relay.cors.test:{self.relay.server_port}"
         self.destination = f"https://api.cors.test:{self.api.server_port}"
 
     def serve(self, peer, source, key):
@@ -541,6 +570,73 @@ class Cors(unittest.TestCase):
             self.assertEqual(child.wait(5), 64)
         self.assertEqual([method for method, _, _ in self.api.requests], ["OPTIONS", "PUT"])
         self.assertEqual(self.api.uploads, [b"abc"])
+
+    def test_redirects(self):
+        for mode in ("shared", "forbidden", "source", "denied", "private", "preflight", "abort"):
+            with self.subTest(mode=mode):
+                for server in (self.page, self.api, self.relay):
+                    server.requests.clear()
+                    server.names.clear()
+                self.api.relay = self.next_origin
+                command = ["node", "tests/origin_redirects.mjs", self.source, self.ca,
+                           self.destination, self.next_origin, mode, *self.interface]
+                with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, cwd=ROOT) as child:
+                    try:
+                        if mode == "abort":
+                            self.assertTrue(self.relay.waiting.wait(10))
+                        stdout, stderr = child.communicate(input=b"stop" if mode == "abort" else b"", timeout=15)
+                        self.assertEqual((child.returncode, stdout), (0, b""), stderr[-1600:])
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                if mode == "abort" and not self.interface:
+                    self.assertTrue(self.relay.closed.wait(2))
+                page_calls = [("/seed", None)]
+                if mode != "abort":
+                    page_calls.append(("/check", "id=private"))
+                self.assertEqual([(path, headers["Cookie"]) for _, path, headers in self.page.requests], page_calls)
+                first = [("OPTIONS", "/jump/" + mode)]
+                if mode != "preflight":
+                    first.append(("GET", "/jump/" + mode))
+                later = []
+                if mode in ("shared", "private", "abort"):
+                    later.extend([("OPTIONS", "/middle/" + mode), ("GET", "/middle/" + mode)])
+                if mode == "shared":
+                    later.extend([("OPTIONS", "/final"), ("GET", "/final")])
+                for server, origin, expected, marker in [(self.api, self.destination, first, self.source),
+                                                         (self.relay, self.next_origin, later, "null")]:
+                    self.assertEqual([(method, path) for method, path, _ in server.requests], expected)
+                    self.assertEqual(server.names, [origin[8:].split(":")[0]] * len(expected))
+                    for method, _, headers in server.requests:
+                        self.assertEqual(headers["Host"], origin[8:])
+                        self.assertEqual(headers["Origin"], marker)
+                        self.assertEqual(headers["X-Requested-With"], "Chromatic" if method == "GET" else None)
+                        self.assertEqual(headers["Access-Control-Request-Headers"],
+                                         "x-requested-with" if method == "OPTIONS" else None)
+                        for name in ("Authorization", "Proxy-Authorization", "Cookie", "Referer"):
+                            self.assertIsNone(headers[name])
+
+    def test_native_redirect_grants(self):
+        first = (self.destination + "/jump").encode()
+        target = (self.next_origin + "/final").encode()
+        header = field(first) + field(b"127.0.0.2") + field(b"\x01") + field(b"Chromatic")
+        count = (1).to_bytes(4)
+        peer = field(b"127.0.0.3")
+        valid = field(target) + peer + field(b"\x01")
+        malformed = [bytes(4), (6).to_bytes(4), count + valid[:-1], (2).to_bytes(4) + valid + valid,
+                     count + field(first) + peer + field(b"\x01"),
+                     count + field((self.source + "/check").encode()) + peer + field(b"\x01"),
+                     count + field(target) + peer + field(b"\x00")]
+        if self.interface:
+            malformed.append(count + field(target) + field(b"::1") + field(b"\x01"))
+        for suffix in malformed:
+            run = subprocess.run([self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, "cors-follow"],
+                                 input=header + suffix, capture_output=True, timeout=5)
+            self.assertEqual((run.returncode, run.stdout), (64, b""))
+        for server in (self.page, self.api, self.relay):
+            self.assertEqual(server.names, [])
+            self.assertEqual(server.requests, [])
 
     def test_native_scope(self):
         command = (65533).to_bytes(4)
