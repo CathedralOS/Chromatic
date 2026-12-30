@@ -447,8 +447,10 @@ The supported line fits four default text fields. Each edited field
 retains its own value and byte caret. A prefilled input starts at offset
 zero and restores the last caret when focus returns. A 17-action replay
 matches Chromium's textbox and checkbox states and deltas after each
-step. Native editing still lacks selection, grapheme navigation, IME and
-event listeners.
+step. For [required text and checkbox controls](controls.md), both
+backends recheck validity after typing, clearing or toggling. A rejected
+native edit preserves the previous validity. Native editing still lacks
+selection, grapheme navigation, IME and event listeners.
 
 The [shared page queue](../tools/automation/page.mjs) replaces a static
 fixture with a fresh isolated context. Both backends revoke prior handles

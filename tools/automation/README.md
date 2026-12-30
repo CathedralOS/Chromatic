@@ -359,6 +359,12 @@ value. Space inserts a space. The maximum edited value is 4096 bytes.
 CR, LF, NUL and malformed text are rejected. Use the next snapshot to
 verify changes.
 
+Both backends support `required` on these controls. Use
+`page.queryAll('input:invalid')` to find controls that still need a
+value. A successful insertion or checkbox activation updates the next
+query immediately. Clearing a required textbox makes it invalid again.
+The DOM attribute `[value]` still reflects the initial HTML.
+
 ## Chromium interactions
 
 Use sandboxed Chromium. Run this example from the repository root.
