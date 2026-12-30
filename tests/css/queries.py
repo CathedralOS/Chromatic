@@ -232,6 +232,31 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<html lang="">' + en + '<p>', 'p:lang(en)'), [])
         self.assertEqual(query(fr + '<meta http-equiv=content-language><p>', 'p:lang(fr)'), [5])
 
+    def test_validation(self):
+        html = ('<!doctype html><input required form=f><form id=f><fieldset>'
+                '<input type=checkbox required checked><input required readonly>'
+                '<select required><option value="">choose<option selected>ok</select>'
+                '</fieldset></form>')
+        self.assertEqual(query(html, ':invalid'), [3, 4])
+        self.assertEqual(query(html, ':valid'), [5, 6, 8])
+        self.assertEqual(query(html, 'form:has(:invalid)'), [])
+        self.assertEqual(query(html, 'form:invalid > fieldset:valid'), [5])
+        self.assertEqual(query('<form><input type=checkbox required readonly>', ':valid'), [3])
+        self.assertEqual(query('<input value="&#13;" required>', 'input:invalid'), [3])
+        self.assertEqual(query('<select required><option value="">a</select>', ':invalid'), [3])
+        self.assertEqual(query('<select required><option>  x  </select>', ':valid'), [3])
+        self.assertEqual(query('<select required><option value=x disabled><option value="">b', ':valid'), [3])
+        self.assertEqual(query('<input type=unknown required>', ':invalid'), [3])
+
+    def test_unsupported_validation(self):
+        for attrs in ('type=email', 'type=radio', 'type=date', 'pattern=x', 'type=number'):
+            source = '<input required><input ' + attrs + '>'
+            for selector in ('*, :valid', 'input:invalid', 'body:has(:invalid)'):
+                with self.subTest(attrs=attrs, selector=selector):
+                    result = run([ROOT / "build/chromatic", "query", selector], input=source.encode(),
+                                 cwd=ROOT, stdout=PIPE, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (65, b""))
+
     def test_required_controls(self):
         html = ('<!doctype html><form><input required=false disabled><input type=hidden required>'
                 '<button></button><input type=" button "><select required></select>'

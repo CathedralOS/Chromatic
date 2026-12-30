@@ -5,7 +5,7 @@ import unittest
 
 from ..corpus import ROOT, UPSTREAM
 from .queries import query
-from .foreign import mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links, required_controls
+from .foreign import constraint_validation, mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links, required_controls
 from ..rendering.reference import capture
 
 
@@ -158,6 +158,18 @@ class DocumentQueries(unittest.TestCase):
                     ':not(:root) > :not(:only-of-type)', 'p:NOT( div )', 'p:not(:visited)']
         self.compare([{"html": prefix + html, "selectors": queries}
                       for prefix in ('', '<!doctype html>')])
+
+    def test_constraint_validation(self):
+        fixtures = constraint_validation()
+        self.assertEqual(sum(len(f["selectors"]) for f in fixtures), 168)
+        # Image buttons participate under HTML. Chromium excludes this one.
+        pairs = {
+            ':valid': ([3, 4, 6, 8], [3, 4, 6]),
+            ':not(:valid,:invalid)': ([0, 1, 2, 5, 7], [0, 1, 2, 5, 7, 8]),
+        }
+        self.assertTrue(pairs.keys() <= set(fixtures[10]["selectors"]))
+        self.compare(fixtures[:10] + fixtures[11:])
+        self.compare([fixtures[10]], differences=pairs)
 
     def test_required_controls(self):
         # Chromium includes inputs outside required's applicability and

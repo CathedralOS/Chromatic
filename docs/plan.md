@@ -198,6 +198,9 @@ radio group ownership and the first legend of a disabled fieldset.
 For `:required` and `:optional`, native agrees with Firefox on 48/48
 and with Chromium on 38/48. The [ten differences](rendering.md#document-queries)
 involve controls to which the required attribute does not apply.
+The [constraint validation fixtures](rendering.md#document-queries)
+agree with Chromium on 166/168 queries and Firefox on 164/168.
+Full constraint validation and user validity remain open.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
@@ -392,8 +395,8 @@ For a known parent, `queryWithin` and `queryAllWithin` return matching
 descendants with the same handles and ordinals as page-wide queries.
 `closest` tests the element itself before its ancestors. A match does
 not grant input or navigation permissions. The pinned WPT closest
-fixture passes 28/29 cases on native and 29/29 on Chromium. Row 25
-requires form validation for `:invalid`. Native handles lists of
+fixture passes 29/29 cases on both backends. Row 25 checks a
+fieldset with an invalid descendant. Native handles lists of
 relative chains inside `:has()` across all four combinators. It agrees
 with Chromium on all 88 single-step queries, 264 chain and list queries
 and 196 queries with multiple predicates. In particular,

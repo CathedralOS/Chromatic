@@ -7,7 +7,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 from ..corpus import INVENTORY, UPSTREAM
-from .foreign import mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links, required_controls
+from .foreign import constraint_validation, mixed_attributes, mixed_controls, mixed_elements, mixed_language, mixed_links, required_controls
 from .queries import query
 
 
@@ -40,6 +40,7 @@ def main():
         raise ValueError("Playwright version drift")
     unit = next(unit for unit in INVENTORY["units"] if unit["id"] == "compare.gecko_selectors")
     cases = mixed_elements() + mixed_attributes() + mixed_language() + mixed_links() + mixed_controls() + required_controls()
+    cases.extend(constraint_validation())
     failures = []
     total = 0
     with sync_playwright() as manager:

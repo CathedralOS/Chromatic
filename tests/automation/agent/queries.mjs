@@ -326,3 +326,25 @@ test('relative selectors retain the original scope and the full active tree', as
     });
   }
 });
+
+test('validity follows the form owner and fieldset ancestors independently', async () => {
+  const html = '<!doctype html><form id=other></form><form id=outer><fieldset>' +
+    '<input required form=other><select required><option selected>ok</option></select></fieldset></form>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const input = await page.query('input');
+      const select = await page.query('select');
+      const fieldset = await page.query('fieldset');
+      const owner = await page.getElementById('other');
+      const ancestor = await page.getElementById('outer');
+      assert.deepEqual(await page.query('form:invalid'), owner);
+      assert.deepEqual(await page.query('form:valid:has(:invalid)'), ancestor);
+      assert.deepEqual(await page.closest(select.handle, ':invalid'), fieldset);
+      assert.deepEqual(await page.closest(input.handle, ':invalid'), input);
+      assert.equal(await page.matches(ancestor.handle, ':invalid'), false);
+      assert.deepEqual((await page.queryAllWithin(ancestor.handle, ':invalid')).nodes, [fieldset, input]);
+      await page.close();
+    });
+  }
+});
