@@ -765,6 +765,12 @@ The [page cache](../../docs/origin.md#private-page-cache) is opt-in on
 a direct numeric HTTPS grant. The server controls freshness. Reload
 always contacts the peer and can use a conditional GET. Add
 `http3Source` for HTTP/3. The cache keeps only the active origin.
+For a single anonymous origin, add `stylesheets: true` to
+[cache linked sheets](../../docs/origin.md#cache-linked-stylesheets)
+in the same four slots. Reload then validates every linked sheet.
+Each miss opens a separate connection and runs in document order.
+The default uncached group retains concurrent transfers.
+
 An alternative port cannot participate. The cache can reuse a decoded
 response with `Vary: Accept-Encoding` when the coding preference
 matches. Other selectors and wildcards bypass reuse.

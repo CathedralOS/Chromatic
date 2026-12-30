@@ -14,6 +14,7 @@ use destinations.omg;
 use {chromatic_navigation}/exchange.omg;
 use {chromatic_navigation}/grants.omg;
 use {network_http3_browser}/session.omg as h3;
+use {network_http3_browser}/cached.omg;
 use {network_http3_browser}/document.omg;
 use {network_http3}/dependent.omg;
 use {network_http3}/fetch.omg as http;
@@ -121,13 +122,18 @@ machine authorize(
             source_index == 5 && grant.credentials == |browser|::OMIT && (site_cache || site_styles || (length == 5 && @option_bytes[..5] == "sites")),
         _ -> false
     };
-    grant.styles = match option {
+    let cached_styles: bool8 = match option {
+        |args|::ArgumentRead::Ok { length } ->
+            source_index == 5 && grant.credentials == |browser|::OMIT && length == 13 && @option_bytes[..13] == "cached-styles",
+        _ -> false
+    };
+    grant.styles = cached_styles || match option {
         |args|::ArgumentRead::Ok { length } -> (grant.sites && site_styles) || (length == 6 && @option_bytes[..6] == "styles"),
         _ -> false
     };
-    // CHC1 requires the direct numeric worker. Signed and confirmed
+    // CHC1 and CHC2 require the direct numeric worker. Signed and confirmed
     // routes must never answer from a cache outside their lease.
-    grant.page_cache = (grant.sites && site_cache) || match option {
+    grant.page_cache = cached_styles || (grant.sites && site_cache) || match option {
         |args|::ArgumentRead::Ok { length } -> source_index == 5 && length == 10 && @option_bytes[..10] == "page-cache",
         _ -> false
     };
@@ -236,6 +242,8 @@ machine run(
     let origin_length: u64 = grant.origin_length;
     let ca_length: u64 = grant.ca_length;
     let width: u64 = grant.width;
+    let sheet_count: u64 = |exchange|::count(@worker.request);
+    let cached_sheets: bool8 = step == |exchange|::SHEETS && grant.page_cache && grant.styles && sheet_count > 0 && sheet_count <= 8;
     let ordered: bool8 = step == |exchange|::BATCH || step == |exchange|::POOL;
     let special: bool8 = ordered || step == |exchange|::TRANSFER || step == |exchange|::CORS;
     let command: i32 = match {
@@ -248,6 +256,18 @@ machine run(
     };
     let outcome: u8 = match {
         origin_length >= 268 || ca_length >= 4096 || width > 16 -> 64,
+        cached_sheets ->
+            blocks? |cached|::resources(
+                @mutable worker.app,
+                1,
+                @grant.origin[..origin_length],
+                @grant.ca[..ca_length],
+                @grant.source[..width],
+                grant.peer,
+                5000,
+                worker.request.reload,
+                @mutable worker.request.batch.jobs[..sheet_count]
+            ),
         step == |exchange|::FETCH && grant.page_cache -> {
             let result: |h3|::Result = blocks? |h3|::cached_page(
                 @mutable worker.app,
@@ -304,6 +324,7 @@ machine run(
     transition {
         step >= 0 -> step,
         origin_length >= 268 || ca_length >= 4096 || width > 16 -> 64,
+        cached_sheets -> blocks? run(worker, grant, outcome),
         grant.page_cache && step != |exchange|::FETCH -> 64,
         special && command != 0 -> command,
         special -> blocks? run(worker, grant, 0),

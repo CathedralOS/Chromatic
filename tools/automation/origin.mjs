@@ -168,7 +168,8 @@ export async function withOrigin(options, run) {
   }
   if (typeof pageCache !== 'boolean' || (pageCache && (resolver || tunnel || serverEvents || webSockets ||
       (http3 && (http3AlternativePort !== undefined || 'doq' in options)) ||
-      shared || subscription || stylesheets || cors || transfer))) {
+      (stylesheets && (credentials !== 'omit' || 'navigationOrigins' in options)) ||
+      shared || subscription || cors || transfer))) {
     throw new TypeError('Invalid page cache grant');
   }
   const alternate = http3AlternativePort !== undefined;
@@ -205,7 +206,7 @@ export async function withOrigin(options, run) {
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
   if (sites) args.push(...sites.args);
-  else if (pageCache) args.push('page-cache');
+  else if (pageCache) args.push(stylesheets ? 'cached-styles' : 'page-cache');
   if (cors) {
     const signed = cors.mode === 'cors-refresh' ? 'signed-refresh' : 'signed-cors';
     args.push(resolver ? signed : cors.mode);
@@ -213,7 +214,7 @@ export async function withOrigin(options, run) {
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
-  else if (stylesheets && !tunnel && !sites) args.push('styles');
+  else if (stylesheets && !tunnel && !sites && !pageCache) args.push('styles');
   const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
   const streams = serverEvents && eventSources(executable, origin, peer, caFile);
   const sockets = webSockets && socketGroup(executable, origin, peer, caFile, webSocketProtocol, webSocketDeflate);
@@ -489,7 +490,8 @@ export async function withOrigin(options, run) {
         size.writeUInt32BE(bytes.length);
         child.stdin.write(Buffer.concat([size, bytes]));
       }
-      if (!(await read(4)).equals(Buffer.from(pageCache ? 'CHC1' : stylesheets ? 'CHO2' : 'CHO1'))) throw new Error();
+      const protocol = pageCache ? (stylesheets ? 'CHC2' : 'CHC1') : (stylesheets ? 'CHO2' : 'CHO1');
+      if (!(await read(4)).equals(Buffer.from(protocol))) throw new Error();
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,

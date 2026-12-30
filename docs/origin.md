@@ -75,8 +75,10 @@ Fragments do not distinguish entries. Nothing survives the session.
 
 Both transports accept the optional anonymous navigation grants below.
 Only the active origin keeps stored responses. The QUIC cache uses
-one source interface, with no Alt-Svc, DNS or TCP fallback. Neither form combines with a proxy, DNSSEC, DoQ,
-linked sheets, page groups or optional origin services.
+one source interface, with no Alt-Svc, DNS or TCP fallback. An
+anonymous single-origin grant can also [cache linked stylesheets](#cache-linked-stylesheets).
+The cache excludes proxies, DNSSEC, DoQ, page groups and optional
+origin services.
 
 `page.navigation()` and each successful journal response include
 `cacheStatus` for the final hop. A fresh hit reports the HTTP version
@@ -219,7 +221,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/22d6e92118e9f574aa0d0e1f1dbbcf731dfc29db/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/57793bc7a1881b235bf4cbe2b3cb18d86e7b685a/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -511,8 +513,8 @@ connection hints fail before the first sheet request. The separate
 [digest-pinned fixtures](hosted.md#linked-stylesheet-fixture) still
 require every link to select a stylesheet.
 
-One concurrent group uses the same peer, trust, origin and credentials
-policy as the document. Each sheet must return 200, UTF-8 and a
+By default one concurrent group uses the same peer, trust, origin
+and credentials policy as the document. Each sheet must return 200, UTF-8 and a
 `text/css` Content-Type under the same charset and byte limits as HTML.
 Redirects for CSS fail. With a numeric HTTPS grant, the page and
 its sheets share one pool and one five-second deadline, including link
@@ -531,7 +533,48 @@ document order, interleaved with inline styles. It retains the bytes for
 subsequent screenshots. Local content replacement drops the attachments.
 Navigation metadata includes the number of linked `stylesheets`. The
 digest and response event byte count still cover only HTML. Event timing
-includes the group. History revisits fetch the page and its links again.
+includes the group. History revisits normally fetch the page and its
+links again.
+
+### Cache linked stylesheets
+
+For repeated visits, set both `stylesheets: true` and `pageCache: true`
+on an anonymous direct numeric grant. Choose one origin with no
+`navigationOrigins`. The same options work on HTTP/3 with `http3Source`.
+
+The worker checks the entire list before the first child lookup. It
+reads sheets in document order, sharing the four cache slots with
+the page. Every hit still passes byte, MIME, UTF-8 and integrity
+checks. The journal's `cacheStatus` describes HTML only. A fresh
+document can reference an expired sheet. Reload requests validation
+of the document and every sheet it still references. Failure preserves
+the last displayed document. Earlier reads can already have updated
+the cache. A session abort also stops pending and queued work.
+
+Misses and conditional reads open one connection per resource. Keep
+the default concurrent option for a cold page, especially if its working
+set exceeds four entries. Cached sheets get a separate five-second
+group budget with checks around each read. A TCP provider call can
+overrun this budget before returning. The launcher keeps its 40-second
+watchdog over the whole navigation.
+
+The [measurement](../tests/cached_styles.mjs) opens a document with two
+gzip-compressed sheets, revisits it and reloads it. The peer logs require
+three 200 responses, zero requests for the fresh visit, and three 304
+responses. These are sample median navigation event durations in ms
+from five loopback runs per transport while compiler jobs were active.
+
+| Peer | Cold | Fresh | Conditional reload |
+| --- | ---: | ---: | ---: |
+| Python HTTP/1.1 on IPv4 | 169.5 | 1.8 | 35.9 |
+| nginx HTTP/3 on IPv4 | 29.8 | 4.8 | 34.3 |
+| nginx HTTP/3 on IPv6 | 34.2 | 5.4 | 11.6 |
+
+These timings depend on host load, TLS initialization and peer software.
+Tests enforce contacts and rendered results. To repeat after building
+the hosted and QUIC targets, run `python3 tests/origin.py Origin.test_cached_styles`
+and `python3 tests/quic.py Quic.test_cached_styles` five times each.
+The interval ends before rendering and screenshots.
 
 ## Local protocol and tests
 
@@ -556,6 +599,11 @@ two-byte big-endian URL length. Other workers keep their original
 framing. The [same navigation sequence](../tests/page_cache.mjs)
 runs against [HTTP/1.1](../tests/page_cache.py) and [HTTP/3](../tests/origin_quic_cache.conf).
 Both peers record each network request, validator and cookie.
+
+The anonymous direct `cached-styles` startup option announces CHC2.
+It uses CHC1 reload and cache fields and appends the same stylesheet
+attachments as CHO2. The worker refuses extra modes and credentialed
+profiles before opening the channel.
 
 The numeric QUIC worker in CHO1 accepts command word 65,534 followed
 by a four-byte count and that many ordinary URL frames. The [shared
@@ -722,7 +770,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/22d6e92118e9f574aa0d0e1f1dbbcf731dfc29db/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/57793bc7a1881b235bf4cbe2b3cb18d86e7b685a/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and

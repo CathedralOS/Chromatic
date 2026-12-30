@@ -351,6 +351,10 @@ class Quic(unittest.TestCase):
         worker = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
         address = "127.0.0.1"
         args = [worker, self.origins["ipv4"], address, self.ca, "omit", address, "page-cache"]
+        for credentials, extra in [("same-origin", []), ("omit", ["styles"])]:
+            refused = subprocess.run([*args[:4], credentials, address, "cached-styles", *extra],
+                                     input=b"", capture_output=True, timeout=5)
+            self.assertEqual((refused.returncode, refused.stdout), (64, b""))
         for option in ("styles", "sites", "alt=443", "transfer", "cors-stream"):
             with self.subTest(option=option):
                 result = subprocess.run([*args, option], input=b"", capture_output=True, timeout=5)
@@ -362,6 +366,16 @@ class Quic(unittest.TestCase):
 
     def test_pinned_cache(self):
         from page_cache import EXPECTED
+        observed = [(path, 304 if tag and path != "/replace" else 200, tag, cookie)
+                    for path, tag, cookie in EXPECTED]
+        self.check_cache("page_cache", observed)
+
+    def test_cached_styles(self):
+        from cached_styles import EXPECTED
+        self.check_cache("cached_styles", [(*entry, None) for entry in EXPECTED])
+
+    def check_cache(self, script, expected):
+        import cached_styles
         config = (ROOT / "tests/origin_quic_cache.conf").read_text()
         for family, address in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]:
             with self.subTest(address=address), tempfile.TemporaryDirectory() as folder:
@@ -370,6 +384,7 @@ class Quic(unittest.TestCase):
                     (base / name).write_bytes((self.ca.parent / name).read_bytes())
                 (base / "public").mkdir()
                 (base / "public/item").write_bytes(gzip.compress(b"<p>visitor</p>"))
+                cached_styles.install(base / "public")
                 with socket.socket(family, socket.SOCK_DGRAM) as listener:
                     listener.bind((address, 0))
                     port = listener.getsockname()[1]
@@ -381,16 +396,18 @@ class Quic(unittest.TestCase):
                 try:
                     time.sleep(0.3)
                     self.assertIsNone(peer.poll())
-                    result = subprocess.run(["node", "tests/page_cache.mjs", "https://" + authority, address,
+                    result = subprocess.run(["node", f"tests/{script}.mjs", "https://" + authority, address,
                                              self.ca, address], cwd=ROOT, timeout=35, capture_output=True)
                 finally:
                     stop(peer)
                 seen = (base / "seen.log").read_text().splitlines()
                 self.assertEqual(result.returncode, 0, (result.stderr[-1500:], seen))
                 self.assertEqual(seen, [
-                    f"h3 fixture.test {authority} GET {path} {304 if tag and path != '/replace' else 200} [{tag or ''}] [{cookie or ''}] [] [] [gzip, deflate, br]"
-                    for path, tag, cookie in EXPECTED
+                    f"h3 fixture.test {authority} GET {path} {status} [{tag or ''}] [{cookie or ''}] [] [] [gzip, deflate, br]"
+                    for path, status, tag, cookie in expected
                 ])
+                if script == "cached_styles":
+                    print("HTTP/3 page and sheets (ms)", address, result.stdout.decode().strip())
 
     def test_alternative_grant(self):
         worker = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
