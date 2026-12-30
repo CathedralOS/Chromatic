@@ -8,15 +8,9 @@ use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/memory/unsafe.omg as trust;
 use {omega}/language/core/authority/process_authority.omg as io;
 
-use worker.omg;
+use {chromatic_navigation}/socket_pipe.omg as pipe;
 use {network_navigation}/browser.omg;
 use {network_wss_browser}/session.omg as secure;
-
-data State {
-    input: [u8; 16387];
-    used: u64;
-    confirm: bool8;
-}
 
 // Keep the application profile inside its original process. Only a
 // clean close can return the pipe to navigation command framing.
@@ -30,8 +24,18 @@ machine upgrade(
     blocks?
     terminates?
 {
-    mutable bridge: State;
-    let result: |ws|::Result = blocks? |secure|::interactive_to::<State, Bridge::step>(app, credentials, 1, peer, address, address, ca, 300000, @mutable bridge);
+    mutable bridge: |pipe|::State;
+    let result: |ws|::Result = blocks? |secure|::interactive_to::<|pipe|::State, Bridge::step>(
+        app,
+        credentials,
+        1,
+        peer,
+        address,
+        address,
+        ca,
+        300000,
+        @mutable bridge
+    );
     let ok: bool8 = result.outcome == |ws|::OK && bridge.used == 3 && bridge.input[0] == |ws|::CLOSE && |channel|::emit(4, "");
     transition ok {
         true -> 0,
@@ -97,17 +101,18 @@ machine connect(
 {
     mutable wss: [u8; 265];
     mutable address: [u8; 4606];
-    mutable state: State;
+    mutable state: |pipe|::State;
     let result: i32 = match {
         url_length == 0 || url_length > 4606 || grant.length <= 8 || grant.length > 267 || @grant[..8] != "https://" -> 64,
         !|slice|::copy_bytes_range("wss://", @mutable wss[..], 0, 0, 6) || !|slice|::copy_bytes_range(grant, @mutable wss[..], 8, 6, grant.length - 8) -> 64,
         blocks? |frame|::read_exact(@mutable address[..url_length], 0) != 0 -> 64,
         _ -> {
             let session: |ws|::Result = match {
-                deflate -> blocks? |ws|::deflate_to::<State,
+                deflate -> blocks? |ws|::deflate_to::<|pipe|::State,
                 Bridge::step>(endpoint, @wss[..grant.length - 2], @address[..url_length], ca, 300000, protocol, @mutable state), protocol.length == 0 ->
-                    blocks? |ws|::interactive_to::<State,
-                Bridge::step>(endpoint, @wss[..grant.length - 2], @address[..url_length], ca, 300000, @mutable state), _ -> blocks? |ws|::protocol_to::<State,
+                    blocks? |ws|::interactive_to::<|pipe|::State,
+                Bridge::step>(endpoint, @wss[..grant.length - 2], @address[..url_length], ca, 300000, @mutable state), _ ->
+                    blocks? |ws|::protocol_to::<|pipe|::State,
                 Bridge::step>(endpoint, @wss[..grant.length - 2], @address[..url_length], ca, 300000, protocol, @mutable state)
             };
             match session.outcome {
@@ -121,9 +126,9 @@ machine connect(
     result
 }
 
-Bridge satisfies |ws|::Interactive<State> {
+Bridge satisfies |ws|::Interactive<|pipe|::State> {
     machine step(
-        state: @mutable State,
+        state: @mutable |pipe|::State,
         event: u8,
         bytes: @[u8],
         reply: @mutable |ws|::Action
@@ -131,72 +136,11 @@ Bridge satisfies |ws|::Interactive<State> {
         reaches |trust|::ForeignCodeExecution + |io|::StandardInput + |io|::StandardOutput
     {
         // Acknowledge only after the previous send was accepted by Network.
-        let ok: bool8 = (!state.confirm || |channel|::emit(3, "")) && (event == |ws|::TICK || |channel|::emit(event, bytes));
-        state.confirm = false;
+        let ok: bool8 = |pipe|::confirm_send(state) && (event == |ws|::TICK || |channel|::emit(event, bytes));
         reply.kind = match ok {
-            true -> poll_input(state, reply, 16384),
+            true -> |pipe|::poll_input(state, @mutable reply.bytes[..], 16384),
             false -> |ws|::CANCEL
         };
+        reply.length = state.length;
     }
-}
-
-machine extent(
-    state: @State
-) -> u64 {
-    3u64 + ((state.input[1] as u64) << 8u64) + (state.input[2] as u64)
-}
-
-machine poll_input(
-    state: @mutable State,
-    reply: @mutable |ws|::Action,
-    limit: u64
-) -> u8 {
-    // One pollfd on Linux x86-64. fd 0, events POLLIN, revents 0.
-    mutable fds: [i32; 2] = [0, 1];
-    mutable part: [u8; 16387];
-    let end: u64 = match state.used < 3 {
-        true -> 3,
-        false -> extent(state)
-    };
-    let available: i32 = |worker|::Input::poll(@mutable fds, 1, 0);
-    let result: u8 = match {
-        end > 16387 || end > limit +| 3 || state.used >= end -> |ws|::CANCEL,
-        available == 0 -> |ws|::WAIT,
-        available != 1 -> |ws|::CANCEL,
-        _ -> {
-            let received_length: i64 = |channel|::receive(@mutable part, end - state.used);
-            match {
-                received_length <= 0 || received_length > 16387 -> |ws|::CANCEL,
-                !|slice|::copy_bytes_range(@part[..], @mutable state.input[..], 0, state.used, received_length as u64) -> |ws|::CANCEL,
-                _ -> {
-                    state.used = state.used +| (received_length as u64);
-                    consume(state, reply)
-                }
-            }
-        }
-    };
-    result
-}
-
-machine consume(
-    state: @mutable State,
-    reply: @mutable |ws|::Action
-) -> u8 {
-    let end: u64 = extent(state);
-    let kind: u8 = state.input[0];
-    let result: u8 = match {
-        state.used < 3 -> |ws|::WAIT,
-        end < 3 || end > 16387 || state.used > end -> |ws|::CANCEL,
-        kind == |ws|::CLOSE && end == 3 -> |ws|::CLOSE,
-        kind != |ws|::TEXT && kind != |ws|::BINARY -> |ws|::CANCEL,
-        state.used < end -> |ws|::WAIT,
-        !|slice|::copy_bytes_range(@state.input[..], @mutable reply.bytes[..], 3, 0, end - 3) -> |ws|::CANCEL,
-        _ -> {
-            state.used = 0;
-            state.confirm = true;
-            reply.length = end - 3;
-            kind
-        }
-    };
-    result
 }

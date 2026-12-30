@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/fce5f21aa251a194c516fcbc0c8640e967558120)
+Check out [Network](https://github.com/CathedralOS/Network/commit/ea27b030a79e754282342ddd104b348a16abd68c)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl,
 libbrotli1, libzstd1 and OpenSSL 3. Install the zstd CLI to generate
@@ -213,7 +213,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/fce5f21aa251a194c516fcbc0c8640e967558120/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/ea27b030a79e754282342ddd104b348a16abd68c/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.
@@ -239,6 +239,17 @@ bytes. No redirects, cookies, alternate services, ambient credentials,
 JavaScript fetching or arbitrary web browsing are supported here. This
 target uses the same restricted layout renderer as the hosted fixtures.
 Neither the ordinary hosted profile nor the offline executable loads quiche.
+
+### HTTP/3 profile socket tests
+
+Run `python3 tools/verify.py quic-socket` with the same quiche and browser
+dependencies, Node 24, OpenSSL and Python with aioquic 1.2 and wsproto 1.2.
+The [peer](../tests/socket_http3.py) serves pages and a WebSocket over
+IPv4 and IPv6 loopback. It constrains stream credit to 256 bytes, checks
+the exact CONNECT headers and verifies that a later navigation uses a new
+connection. The [same callback](../tests/extended_socket.mjs) runs against
+HTTP/2 in the hosted suite. No external server or nginx is needed for the
+socket tests.
 
 ### Inspect HTTP/3 fixture timing
 

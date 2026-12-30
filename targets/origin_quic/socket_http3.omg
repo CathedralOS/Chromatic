@@ -1,0 +1,98 @@
+// Use only the active anonymous page profile. Each grant opens one
+// RFC 9220 stream on a fresh connection to the original numeric peer.
+use {network_http3}/websocket/application.omg as app;
+use {network_http3}/fetch.omg;
+use {network_http3_browser}/websocket.omg as secure;
+use {network_http3_browser}/session.omg as h3;
+use {chromatic_navigation}/channel.omg;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {chromatic_navigation}/socket_pipe.omg as socket;
+
+data Session {
+    bridge: |socket|::State;
+    closed: bool8;
+}
+
+machine run(
+    profile: @mutable |h3|::Session,
+    grant: @|socket|::Grant,
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable session: Session;
+    let length: u64 = grant.length;
+    let status: i32 = match {
+        length == 0 || length > 4361 -> 64,
+        _ -> {
+            let address: @[u8] = @grant.address[..length];
+            let result: |app|::Result = blocks? |secure|::interactive::<Session, Bridge::react>(
+                profile,
+                1,
+                address,
+                address,
+                source,
+                peer,
+                ca,
+                300000,
+                @mutable session
+            );
+            match result.outcome == |fetch|::OK && result.opened && result.closed && session.closed && |channel|::emit(4, "") {
+                true -> 0,
+                false -> 74
+            }
+        }
+    };
+    status
+}
+
+Bridge satisfies |app|::Interactive<Session> {
+    machine react(
+        state: @mutable Session,
+        notice: |app|::Notice,
+        message: @[u8],
+        reply: @mutable [u8]
+    ) -> |app|::Command
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput + |io|::StandardOutput
+    {
+        // Only acknowledge a send on the next provider turn.
+        let sent: bool8 = |socket|::confirm_send(@mutable state.bridge);
+        let allowed: bool8 = sent && !state.closed && message.length <= 4096;
+        let accepted: bool8 = allowed && match notice {
+            |app|::Notice::Opened -> |channel|::emit(|socket|::OPEN, ""),
+            |app|::Notice::Text -> |channel|::emit(|socket|::TEXT, message),
+            |app|::Notice::Binary -> |channel|::emit(|socket|::BINARY, message),
+            |app|::Notice::Poll -> true,
+            |app|::Notice::Closed { code } -> {
+                state.closed = |socket|::clean_close(@state.bridge, code);
+                state.closed
+            }
+        };
+        transition {
+            !accepted -> |app|::Command::Cancel,
+            state.closed -> |app|::Command::Wait,
+            _ -> command(@mutable state.bridge, reply)
+        }
+    }
+}
+
+machine command(
+    state: @mutable |socket|::State,
+    reply: @mutable [u8]
+) -> |app|::Command {
+    let kind: u8 = |socket|::poll_input(state, reply, 4096);
+    let length: u64 = state.length;
+    let result: |app|::Command = match {
+        kind == |socket|::WAIT -> |app|::Command::Wait,
+        kind == |socket|::CLOSE -> |app|::Command::Close,
+        length > 4096 -> |app|::Command::Cancel,
+        kind == |socket|::TEXT -> |app|::Command::Text { length: length },
+        kind == |socket|::BINARY -> |app|::Command::Binary { length: length },
+        _ -> |app|::Command::Cancel
+    };
+    result
+}

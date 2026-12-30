@@ -129,11 +129,14 @@ export function authorizeOrigin(options) {
   }
   const shared = profileSocket !== undefined;
   const http2Socket = options.profileSocketTransport === 'h2';
-  if ('profileSocketTransport' in options && (!http2Socket || !shared || credentials !== 'omit' ||
-      webSockets || serverEvents || stylesheets)) {
-    throw new TypeError('Invalid HTTP/2 profile socket grant');
+  const http3Socket = options.profileSocketTransport === 'h3';
+  const extendedSocket = http2Socket || http3Socket;
+  if ('profileSocketTransport' in options && (!extendedSocket || !shared || credentials !== 'omit' ||
+      webSockets || serverEvents || stylesheets || http3 !== http3Socket ||
+      http3AlternativePort !== undefined || 'doq' in options)) {
+    throw new TypeError('Invalid extended profile socket grant');
   }
-  if (shared && (http3 || resolver || !boundedText(profileSocket, 4361) ||
+  if (shared && (http3 !== http3Socket || resolver || !boundedText(profileSocket, 4361) ||
       !profileSocket.startsWith('wss://' + origin.slice(8) + '/') ||
       /[\0-\x20#]/.test(profileSocket) || URL.parse(profileSocket)?.href !== profileSocket)) {
     throw new TypeError('Invalid profile socket grant');
@@ -197,7 +200,8 @@ export function authorizeOrigin(options) {
   }
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
-  if (http2Socket) args.push('profile-h2');
+  if (http3Socket) args.push('profile-h3');
+  else if (http2Socket) args.push('profile-h2');
   else if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
   else if (stylesheets && !tunnel && !sites && !pageCache) args.push('styles');
 
@@ -213,7 +217,7 @@ export function authorizeOrigin(options) {
   return Object.freeze({
     worker, args: Object.freeze(args), setup, protocol, signal,
     origin, peer, caFile, http3, sites, pageCache, stylesheets, cors, transfer,
-    serverEvents, webSockets, webSocketProtocol, webSocketDeflate, http2Socket,
+    serverEvents, webSockets, webSocketProtocol, webSocketDeflate, extendedSocket,
     allowProfileSocket: shared, allowProfileEvents: subscription,
     allowPagePool: independentPages && !tunnel, allowOrderedPages: independentPages && !resolver,
   });

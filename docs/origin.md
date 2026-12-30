@@ -244,7 +244,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/fce5f21aa251a194c516fcbc0c8640e967558120/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/ea27b030a79e754282342ddd104b348a16abd68c/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -425,9 +425,9 @@ Pass `http3Source` to `withOrigin` to select the separate
 [QUIC executable](../targets/origin_quic/origin.omg). Supply a numeric
 local address in the same family as the numeric peer. The service binds
 that source and contacts the granted origin port over UDP. It checks the
-original DNS name for TLS and HTTP authority. No TCP fallback or secure
-WebSocket mode is enabled. To use WSS, create a separate HTTPS session
-with its own grant.
+original DNS name for TLS and HTTP authority. The ordinary grant enables neither
+TCP fallback nor WebSockets. For a shared anonymous WebSocket, use the
+separate [HTTP/3 socket permission](#http3-profile-sockets).
 
 To authorize one additional UDP port on that same numeric peer, set
 `http3AlternativePort` to a different integer from 1 through 65535.
@@ -950,7 +950,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/fce5f21aa251a194c516fcbc0c8640e967558120/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/ea27b030a79e754282342ddd104b348a16abd68c/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -1359,6 +1359,29 @@ and 256 outbound masks including control frames. There is no compression
 or subprotocol. The provider has a five-minute deadline. Blocking callbacks
 or local I/O can delay releasing it. Only a clean close with code 1000
 returns the channel to the page. Abort the origin to stop a waiting receive.
+
+### HTTP/3 profile sockets
+
+Use `profileSocketTransport: 'h3'` with a fixed `profileSocket`,
+`credentials: 'omit'` and a numeric `http3Source` of the same address
+family as `peer`. The direct worker accepts `profile-h3` after the source
+address. The same address field and command word apply. Visit a page
+successfully before calling `browser.withProfileSocket`. The grant
+excludes other socket modes, linked styles, caches, proxies, alternate
+ports, resolver workers, transfers, CORS and event streams.
+
+Each operation spends one command and opens a fresh QUIC connection to
+the approved IP and HTTPS port. It checks the original trust file and
+origin, requires ALPN `h3` and waits for the server to permit extended
+CONNECT. Stream zero carries RFC 9220 messages. No cookies, compression,
+subprotocols, redirects or transport retries are allowed. A missing
+setting, failed callback, abort or bad reply ends the profile.
+
+The 4,096-byte message limit applies across fragments. Network permits
+4,096 delivered messages and 4,096 outgoing frames including controls.
+The provider checks a five-minute deadline. Only a local close confirmed
+by the server with code 1000 restores the navigation channel. See the
+[loopback test](hosted.md#http3-profile-socket-tests).
 
 ## Secure WebSockets
 

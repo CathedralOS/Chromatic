@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import {withOrigin} from '../tools/automation/origin.mjs';
 
-const [origin, peer, caFile, mode] = process.argv.slice(2);
+const [origin, peer, caFile, mode, transport = 'h2'] = process.argv.slice(2);
+const quic = transport === 'h3';
+const version = quic ? 3 : 2;
 const controller = new AbortController();
 const grant = {
   backend: 'native', origin, peer, caFile, signal: controller.signal,
-  profileSocket: 'wss://' + origin.slice(8) + '/chat?id=1', profileSocketTransport: 'h2',
+  profileSocket: 'wss://' + origin.slice(8) + '/chat?id=1', profileSocketTransport: transport,
+  ...(quic ? {http3Source: peer} : {}),
 };
 
 for (const invalid of [
-  {credentials: 'same-origin'}, {profileSocket: undefined}, {profileSocketTransport: 'h3'},
+  {credentials: 'same-origin'}, {profileSocket: undefined}, {profileSocketTransport: quic ? 'h2' : 'h3'},
   {profileSocket: 'wss://wrong.invalid/chat'}, {stylesheets: true}, {webSockets: true},
-  {webSocketDeflate: true}, {pageCache: true}, {serverEvents: true}, {http3Source: peer},
+  {webSocketDeflate: true}, {pageCache: true}, {serverEvents: true}, {http3Source: quic ? undefined : peer},
 ]) {
   await assert.rejects(withOrigin({...grant, ...invalid}, assert.fail), /grant/);
 }
@@ -21,7 +24,7 @@ await withOrigin(grant, async browser => {
   assert.equal(browser.navigatePages, undefined);
   await assert.rejects(browser.withProfileSocket(assert.fail), /Visit a page/);
   const page = await browser.openURL(origin + '/seed');
-  assert.equal((await page.navigation()).version, 2);
+  assert.equal((await page.navigation()).version, version);
   if (mode === 'echo') {
     let expired;
     const result = await browser.withProfileSocket(async socket => {
@@ -40,7 +43,7 @@ await withOrigin(grant, async browser => {
     });
     assert.equal(result, 12);
     await assert.rejects(expired.send('late'), /session ended/);
-    assert.equal((await page.navigateURL(origin + '/check')).version, 2);
+    assert.equal((await page.navigateURL(origin + '/check')).version, version);
   } else {
     let opened = false;
     await assert.rejects(browser.withProfileSocket(async socket => {
