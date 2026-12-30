@@ -78,7 +78,7 @@ def native(inputs, font):
         yield boxes
 
 
-def rejected(font):
+def rejected(font, mode='boxes'):
     bad = ['<div>Hello', '<div style="font:20px/20px Ahem">A',
            '<div style="font:16px/20px DejaVuSans">A', '<div dir=rtl>A',
            '<div style="color:#1238">A', '<div>A<section>B</section>',
@@ -86,25 +86,25 @@ def rejected(font):
            '<div>' + 'a' * 257, '<div>A</div>' * 17, '<div></div>' * 256]
     for index, tail in enumerate(bad):
         source = ('<!doctype html>' if index == 0 else PREFIX) + tail
-        invoke(font + source.encode(), 65)
-    for args in [(), ('other',), ('boxes', 'extra')]:
+        invoke(font + source.encode(), 65, (mode,))
+    for args in [(), ('other',), (mode, 'extra')]:
         invoke(b'', 64, args)
-    invoke(font[:-1], 64)
-    invoke(font, 64)
-    invoke(font + b' ' * 65537, 64)
-    invoke(bytes(len(font)) + b'<!doctype html><div>', 66)
+    invoke(font[:-1], 64, (mode,))
+    invoke(font, 64, (mode,))
+    invoke(font + b' ' * 65537, 64, (mode,))
+    invoke(bytes(len(font)) + b'<!doctype html><div>', 66, (mode,))
     return len(bad) + 7
 
 
-def chromium(inputs):
+def chromium(inputs, *, pixels=False):
     result = run(['node', 'tools/reference/latin.mjs'], cwd=ROOT,
-                 input=json.dumps({'inputs': inputs}).encode(), stdout=PIPE, timeout=75, check=True)
+                 input=json.dumps({'inputs': inputs, 'pixels': pixels}).encode(), stdout=PIPE, timeout=75, check=True)
     response = json.loads(result.stdout)
     pin = UPSTREAM['chromium']
     if (response['backend'] != 'chromium' or response['revision'] != '@' + pin['commit']
             or response['version'].split('/')[1] != pin['version']):
         raise ValueError('Unexpected Chromium revision')
-    return [row['boxes'] for row in response['cases']]
+    return response['cases']
 
 
 def check(backend):
@@ -117,7 +117,7 @@ def check(backend):
         rows = native(sources, font)
         negatives = rejected(font)
     else:
-        rows = chromium(sources)
+        rows = [row['boxes'] for row in chromium(sources)]
     failed = []
     count = 0
     for name, boxes in zip(CASES, rows, strict=True):

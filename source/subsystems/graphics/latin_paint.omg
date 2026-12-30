@@ -1,0 +1,203 @@
+use source/subsystems/layout/latin.omg;
+use source/subsystems/layout/blocks.omg;
+use source/subsystems/css/computed.omg;
+use source/subsystems/css/declarations.omg;
+use source/subsystems/text/outlines.omg;
+use source/subsystems/text/scan.omg;
+use source/subsystems/graphics/ink.omg;
+
+// Bounds of the control hull, in design units. Quadratic segments
+// cannot extend outside this hull, including at implied midpoints.
+data Bounds [copy] {
+    left: i32;
+    right: i32;
+    low: i32;
+    high: i32;
+}
+
+machine bounds(
+    outline: @|outlines|::Outline,
+    i: u64,
+    box: Bounds
+) -> Bounds
+    requires i <= outline.count, outline.count <= 1024
+    terminates by outline.count - i
+    reaches none
+{
+    let result: Bounds = match i == outline.count {
+        true -> box,
+        false -> {
+            let x: i32 = outline.x[i];
+            let y: i32 = outline.y[i];
+            bounds(
+                outline,
+                i + 1,
+                Bounds {
+                    left: match x < box.left {
+                        true -> x,
+                        false -> box.left
+                    },
+                    right: match x > box.right {
+                        true -> x,
+                        false -> box.right
+                    },
+                    low: match y < box.low {
+                        true -> y,
+                        false -> box.low
+                    },
+                    high: match y > box.high {
+                        true -> y,
+                        false -> box.high
+                    }
+                }
+            )
+        }
+    };
+    result
+}
+
+machine floor_pixel(
+    position: i64
+) -> i64
+    requires position >= -50000000000, position <= 50000000000
+    ensures result >= -100000000, result <= 100000000
+    reaches none
+{
+    transition position < 0 {
+        true -> (position - 511) / 512,
+        false -> position / 512
+    }
+}
+
+// Preserve the origin modulo 1px in the tile. Only the tile's upper
+// left corner is aligned to the pixel grid. One font unit is 5/512px.
+machine stamp(
+    outline: @|outlines|::Outline,
+    x: i64,
+    y: i64,
+    color: u32,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64
+) -> bool8
+    requires x >= -30000000000, x <= 30000000000, y >= -30000000000, y <= 30000000000, outline.count > 0, outline.count <= 1024, width <= 4096, height <= 4096
+    reaches none
+{
+    let hull: Bounds = bounds(outline, 1, Bounds { left: outline.x[0], right: outline.x[0], low: outline.y[0], high: outline.y[0] });
+    let left: i64 = floor_pixel(x + 5 * (hull.left as i64));
+    let top: i64 = floor_pixel(y - 5 * (hull.high as i64));
+    let right: i64 = floor_pixel(x + 5 * (hull.right as i64) + 511);
+    let bottom: i64 = floor_pixel(y - 5 * (hull.low as i64) + 511);
+    let dx: i64 = x - left * 512;
+    let dy: i64 = y - top * 512;
+    let ok: bool8 = match {
+        left >= (width as i64) || top >= (height as i64) || right <= 0 || bottom <= 0 -> true,
+        left >= right || top >= bottom -> true,
+        right - left > 40 || bottom - top > 32 -> false,
+        dx < -32768 || dx > 32767 || dy < -32768 || dy > 32767 -> false,
+        _ -> {
+            let w: u64 = (right - left) as u64;
+            let h: u64 = (bottom - top) as u64;
+            mutable mask: [u8; 1280];
+            match {
+                w > 40 || h > 32 -> false,
+                !|scan|::glyph(outline, dx as i32, dy as i32, w, h, @mutable mask[..w * h]) -> false,
+                _ -> |ink|::paint(pixels, width, height, color, @mask[..w * h], w, h, left, top)
+            }
+        }
+    };
+    ok
+}
+
+machine draw(
+    font: @[u8; 759720],
+    outline: @mutable |outlines|::Outline,
+    glyphs: @[|latin|::Placement],
+    box: |blocks|::Box,
+    color: u32,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    i: u64
+) -> bool8
+    requires i <= glyphs.length, width <= 4096, height <= 4096
+    terminates by glyphs.length - i
+    reaches none
+{
+    let ok: bool8 = match {
+        i == glyphs.length -> true,
+        box.x > 2147483647 || box.y > 2147483647 || glyphs[i].line >= 256 -> false,
+        !|outlines|::decode(@font[..], glyphs[i].id as u64, outline) -> false,
+        outline.count > 1024 -> false,
+        _ -> {
+            // The verified 20px face has a 17px baseline in the 20px
+            // line box. Convert upward-positive positioning to device y.
+            let x: i64 = (box.x as i64) * 8 + (glyphs[i].origin.x as i64);
+            let y: i64 = (box.y as i64) * 8 + ((glyphs[i].line as i64) * 20 + 17) * 512 - (glyphs[i].origin.y as i64);
+            match {
+                outline.count != 0 && !stamp(outline, x, y, color, pixels, width, height) -> false,
+                _ -> draw(font, outline, glyphs, box, color, pixels, width, height, i + 1)
+            }
+        }
+    };
+    ok
+}
+
+machine runs(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    glyphs: @[|latin|::Placement],
+    font: @[u8; 759720],
+    outline: @mutable |outlines|::Outline,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires styles.length == boxes.length, width <= 4096, height <= 4096
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> true,
+        id >= styles.length || remaining == 0 || !styles[id].visited -> false,
+        _ -> {
+            let box: |blocks|::Box = boxes[id];
+            let drawn: bool8 = match {
+                box.glyph_start > box.glyph_end || box.glyph_end > glyphs.length -> false,
+                box.glyph_start == box.glyph_end -> true,
+                !box.visible || !(styles[id].style.face in |declarations|::Face::DejaVuSans) -> false,
+                _ -> draw(font, outline, @glyphs[box.glyph_start..box.glyph_end], box, styles[id].style.foreground, pixels, width, height, 0)
+            };
+            match drawn {
+                false -> false,
+                true -> runs(styles, boxes, glyphs, font, outline, pixels, width, height, styles[id].next, remaining - 1)
+            }
+        }
+    };
+    ok
+}
+
+// Use the same verified font as layout, after painting backgrounds.
+// On failure discard the surface.
+public machine paint(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    page: @|latin|::Page,
+    font: @[u8; 759720],
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64
+) -> bool8
+    reaches none
+{
+    mutable outline: |outlines|::Outline;
+    let ok: bool8 = match {
+        styles.length == 0 || styles.length != boxes.length || page.count > 4096 -> false,
+        width == 0 || width > 4096 || height == 0 || height > 4096 -> false,
+        pixels.length != width * height * 3 -> false,
+        _ -> runs(styles, boxes, @page.entries[..page.count], font, @mutable outline, pixels, width, height, styles[0].next, styles.length - 1)
+    };
+    ok
+}

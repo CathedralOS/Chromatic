@@ -53,6 +53,9 @@ every unhinted glyph in the pinned font with fontTools 4.61.1.
 Run `python3 tools/verify.py outlines` for that optional comparison.
 Run `python3 tools/verify.py latin-reference` for [document layout](docs/latin.md)
 with the same verified face, or `python3 tools/verify.py latin` without Chromium.
+Use `python3 tools/verify.py latin-pixels-reference` for [Latin PNG output](docs/latin.md#painting)
+and the measured differences from Chromium. The `latin-pixels` profile
+checks the same native images against the Python renderer offline.
 The [coverage profile](docs/coverage.md) tests individual glyph masks
 against polygon and quadratic references with `python3 tools/verify.py coverage`.
 The pure decoders run under `native` and `all`. The catalogue checks all declared test commands, implementation paths and dependency edges

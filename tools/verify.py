@@ -79,6 +79,8 @@ def checks():
     yield "latin", "omega build --build-dir build/latin latin_document.omg </dev/null"
     yield "latin", "python3 tests/latin.py --backend native"
     yield "latin-reference", "python3 tests/latin.py --backend chromium"
+    yield "latin-pixels", "python3 tests/latin_pixels.py"
+    yield "latin-pixels-reference", "python3 tests/latin_blink.py"
     yield "shaping", "omega build --build-dir build/shaping shaping.omg </dev/null"
     yield "shaping", "python3 tests/shaping.py"
     yield "shaping-reference", "python3 tests/shaping_blink.py"
@@ -155,7 +157,10 @@ def check_hosted_dependencies(upstream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("native", "icu", "reference", "all", "hosted", "shaping", "shaping-reference", "outlines", "coverage", "latin", "latin-reference"))
+    parser.add_argument("suite", choices=(
+        "native", "icu", "reference", "all", "hosted", "shaping", "shaping-reference",
+        "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
+    ))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
     args = parser.parse_args()
     data = json.loads(INVENTORY.read_bytes())
@@ -163,7 +168,9 @@ def main():
     # The hosted executable gets separate network and filesystem
     # permissions. No general verification profile may launch it.
     selected = {args.suite}
-    if args.suite == "latin-reference":
+    if args.suite == "latin-pixels-reference":
+        selected.add("latin-pixels")
+    if args.suite == "latin-reference" or "latin-pixels" in selected:
         selected.add("latin")
     if args.suite == "shaping-reference":
         selected.add("shaping")
@@ -204,7 +211,9 @@ def main():
         report["outline_inputs"] = {name: pins[name] for name in ("DejaVuSans.ttf", "libcrypto.so.3")}
         report["fonttools"] = data["upstream"]["fonttools"]["version"]
 
-    if "coverage" in selected:
+    if "latin-pixels" in selected:
+        report["fonttools"] = data["upstream"]["fonttools"]["version"]
+    if selected & {"coverage", "latin-pixels"}:
         report["numpy"] = data["upstream"]["numpy"]["version"]
 
     def save():

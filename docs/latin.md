@@ -53,3 +53,57 @@ and Chromium match all 112. Each reference document loads the verified
 font from memory and checks actual custom font usage on its text blocks.
 The native suite also checks 21 rejections with empty output. These
 comparisons measure block geometry. Pixel comparisons are separate.
+
+## Painting
+
+Use the same input with `build/latin/latin_document png` for a native
+800 × 600 RGB8 PNG. No page can select another font file. The
+[Omega painter](../source/subsystems/graphics/latin_paint.omg) measures
+the control hull of each unhinted outline, rounds the tile bounds
+outward, keeps the fractional origin and applies the
+[coverage mask](coverage.md) after normal-flow backgrounds. It paints
+overflow up to the viewport edge. At this fixed size the baseline is
+17 CSS pixels from the top of the line. The CDP probe verifies this
+using an empty inline block and removes it before taking the screenshot.
+
+Run the first profile with the pinned fontTools and NumPy versions
+from the coverage comparison. The second adds Node, Pillow and the
+pinned Chromium build.
+
+```sh
+python3 tools/verify.py latin-pixels
+python3 tools/verify.py latin-pixels-reference
+```
+
+| Comparison against native | Documents exact | Differing pixels / total | Maximum channel difference |
+| --- | ---: | ---: | ---: |
+| Python polygon renderer | 19/19 | 0 / 9,120,000 | 0 |
+| Pinned Chromium | 1/19 | 20,879 / 9,120,000 | 206 |
+
+The [Python renderer](../tests/latin_pixels.py) uses explicit normalized
+lines, the same HarfBuzz through its C arrays, fontTools outlines and
+the polygon reference from the glyph tests. It checks all RGB bytes
+and 21 expected rejections. Its exact agreement covers this choice of
+shaping, sampling and compositing.
+
+The [browser comparison](../tests/latin_blink.py) records 18 failures.
+Only the blank document matches exactly. The verification command
+checks the full baseline, including digests of both sets of decoded
+pixels. Compare [the recorded cases](latin-differences.json) with
+`build/latin/differences.json` to investigate a change.
+
+### Single glyph reduction
+
+The reference check also reproduces this case outside the 19 documents.
+
+```html
+<!doctype html><div style="font:20px/20px DejaVuSans">I</div>
+```
+
+With black text on white, exactly 16 pixels differ. At y = 10 the
+native channel values at x = 10 and 11 are 96 and 116. Both reference
+pixels are white. In rows 11 through 24, x = 10 is black on both and
+x = 11 is 32 in Omega and 21 in Chromium. All other pixels are white.
+This isolates a vertical edge and coverage difference with no wrap,
+ligature, color or inter-glyph positioning involved. Hinting, sampling,
+subpixel placement and color transfer still need separate measurements.

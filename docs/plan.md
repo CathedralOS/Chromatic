@@ -200,7 +200,7 @@ matches all 466 line widths in 180 pinned comparisons on single-spaced
 words. Its output indexes the shaped glyphs. The [offline Latin target](latin.md)
 now connects DOM text and the cascade to shaping and line breaking.
 Native and Chromium match all 112 expected boxes across 19 fixtures.
-Font fallback, bidi and document text painting remain open.
+Font fallback and bidi remain open.
 
 The [whitespace collector](../source/subsystems/layout/collapse.omg)
 retains a DOM node and byte offset for each normalized byte. A collapsed
@@ -218,8 +218,13 @@ implied midpoints. All 6,308 masks match an independent polygon
 reference. Direct quadratic sampling differs on 483 of 8,074,240
 pixels with a peak alpha error of 8/255. Check these differences with
 `python3 tools/verify.py coverage`. The [tile compositor](../source/subsystems/graphics/ink.omg)
-clips signed origins to an RGB8 surface. Next, apply those masks in
-document paint order and measure the effects of subpixel positioning.
+clips signed origins to an RGB8 surface. The [Latin PNG path](latin.md#painting)
+matches all 9,120,000 RGB pixel positions in the Python polygon
+comparison. Against pinned Chromium 18 of 19 documents differ.
+The [single glyph reduction](latin.md#single-glyph-reduction) shows
+16 different pixels. Investigate vertical alignment and coverage
+separately. Expose the optional face to headless agents explicitly
+and keep ordinary sessions free of the native shaping dependency.
 
 The [agent API](../tools/automation/README.md) exposes screenshots on
 both backends. Each native session now keeps a parsed document alive
