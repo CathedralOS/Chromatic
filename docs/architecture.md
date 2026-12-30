@@ -125,6 +125,17 @@ surrogate value for string literals. Never combine two such escapes
 into an identifier character. An invalid result gives the first
 unexpected byte or the source end.
 
+The [identifier scanner](../source/subsystems/javascript/identifiers.omg)
+recognizes `IdentifierName`. For ASCII use `ascii`. For full Unicode,
+supply the UTF-8 decoder and identifier property lookup as compile-time
+arguments to `scan`. Both run without I/O. ECMAScript additions such as
+the dollar sign and join controls belong to the scanner. A missing
+property yields `Unsupported` even after an ASCII prefix. Never treat
+that prefix as a completed name. Only `Ready` gives a usable token.
+`Absent` means a different token may start here. `Invalid` reports the
+start of an illegal escape or malformed encoding. Keep the escape flag
+for later keyword and binding checks.
+
 The `lexical` profile runs these checks in one process.
 
 ```sh
