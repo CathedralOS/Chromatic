@@ -46,6 +46,8 @@ def checks():
         yield "native", f"python3 tests/{test}"
     for test in ("boxes", "styles", "sheets", "dom", "tags", "input", "tokens"):
         yield "native", f"python3 tests/{test}.py -v"
+    yield "reference", "python3 tests/urls.py --backend node"
+    yield "reference", "python3 tests/urls.py --backend chromium --check-baseline"
     yield "reference", "node --test tools/automation/*.test.mjs"
     yield "reference", "node --test tools/reference/*.test.mjs"
     yield "reference", "node --test tests/reference.mjs"

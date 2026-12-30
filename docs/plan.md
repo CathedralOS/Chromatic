@@ -188,6 +188,29 @@ with the longhand in the same cascade slot. Image layers remain unsupported.
 Pinned Chromium matches all ten native WPT images pixel for pixel. Add support for more box types and shaped text.
 Measure stage time and peak storage independently.
 
+## URL parsing
+
+The [URL runner](../tests/urls.py) compares 987 cases from the pinned
+`url/resources/urltestdata.json` including 682 successes and 305 expected
+rejections. Compare all supplied constructor fields, including the 468
+origin and nine query parameter expectations. Preserve null bases,
+embedded NULs and malformed escapes. Exclude the 146 comment strings.
+
+Node 24.22.3 with Ada 4.0.0 and ICU 78.3 matched 987 cases. Pinned Chromium
+matched 888 and failed 99 with zero unrun. The inventory records all
+failure numbers and the digest of their returned fields. Examples include
+case 115, where Chromium keeps a base path before a Windows drive letter,
+and case 279, where it accepts an ASCII space in a host and serializes it
+as `%20`. WPT and Node reject that host. Follow the
+[URL Standard](https://url.spec.whatwg.org/#forbidden-domain-code-point)
+when handling forbidden domain code points.
+
+Build an independent Omega URL record starting with absolute HTTP(S).
+Keep invalid syntax separate from unsupported behavior and resource
+limits. Then extend host parsing, relative resolution, credentials,
+non-special schemes and file paths. Separate opaque origin identity
+from the string `null`. Parsing alone grants no network authority.
+
 ## Compiler follow-up
 
 [Omega #30230](https://github.com/CathedralOS/Omega/pull/30230) fixed whole
