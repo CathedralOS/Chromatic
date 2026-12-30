@@ -1,0 +1,150 @@
+use subsystems/javascript/trivia.omg;
+use subsystems/javascript/punctuation.omg;
+use subsystems/javascript/numbers.omg;
+use subsystems/javascript/strings.omg as quoted;
+use subsystems/javascript/identifiers.omg as names;
+
+// One lexical input element after trivia. The parser chooses the
+// goal on every step and may rescan the same offset with a new goal.
+public data Kind [copy] {
+    case End;
+    case Invalid;
+    case Unsupported;
+    case Punctuation;
+    case Identifier(escaped: bool8);
+    case Private(escaped: bool8);
+    case Numeric(form: |numbers|::Kind, bigint: bool8);
+    case Quoted(escaped: bool8, legacy: bool8);
+}
+
+public data Token [copy] {
+    kind: Kind;
+    start: u64;
+    next: u64;
+    line: bool8;
+}
+
+// A name provider scans the start of the supplied suffix. Bounds and
+// progress are checked before translating the relative byte offset.
+public data NameReader = machine(input: @[u8]) -> |names|::Name;
+
+machine ascii(
+    input: @[u8]
+) -> |names|::Name
+    reaches none
+{
+    |names|::ascii(input, 0)
+}
+
+public machine scan(
+    input: @[u8],
+    offset: u64,
+    source: |trivia|::Goal,
+    goal: |punctuation|::Goal,
+    strict: bool8
+) -> Token
+    requires offset <= input.length
+    ensures offset <= result.start, result.start <= result.next, result.next <= input.length
+    reaches none
+{
+    scan_with::<ascii, |names|::ascii_initial>(input, offset, source, goal, strict)
+}
+
+public machine scan_with<const Read: NameReader, const Initial: |names|::Initial>(
+    input: @[u8],
+    offset: u64,
+    source: |trivia|::Goal,
+    goal: |punctuation|::Goal,
+    strict: bool8
+) -> Token
+    requires offset <= input.length
+    ensures offset <= result.start, result.start <= result.next, result.next <= input.length
+    reaches none
+{
+    let gap: |trivia|::Gap = |trivia|::skip(input, offset, source);
+    let start: u64 = gap.next;
+    let token: Token = match {
+        gap.unterminated -> Token {
+                kind: Kind::Invalid,
+                start: start,
+                next: start,
+                line: gap.line
+            },
+        start == input.length -> Token { kind: Kind::End, start: start, next: start, line: gap.line },
+        _ -> element::<Read,
+        Initial>(input, start, gap.line, goal, strict || (source in |trivia|::Goal::Module))
+    };
+    token
+}
+
+machine element<const Read: NameReader, const Initial: |names|::Initial>(
+    input: @[u8],
+    start: u64,
+    line: bool8,
+    goal: |punctuation|::Goal,
+    strict: bool8
+) -> Token
+    requires start < input.length
+    ensures result.start == start, start <= result.next, result.next <= input.length
+    reaches none
+{
+    let byte: u8 = input[start];
+    let end: u64 = |punctuation|::end(input, start, goal);
+    let token: Token = match {
+        end > start -> Token { kind: Kind::Punctuation, start: start, next: end, line: line },
+        // Slash and closing brace were deferred by the lexical goal.
+        byte == 47 || byte == 125 || byte == 96 -> Token {
+                kind: Kind::Unsupported,
+                start: start,
+                next: start,
+                line: line
+            },
+        byte == 34 || byte == 39 -> {
+            let text: |quoted|::Literal = |quoted|::scan(input, start, strict);
+            let kind: Kind = match (text.status in |quoted|::Status::Ready) && text.next > start {
+                true -> Kind::Quoted { escaped: text.escaped, legacy: text.legacy },
+                false -> Kind::Invalid
+            };
+            Token { kind: kind, start: start, next: text.next, line: line }
+        },
+        byte == 46 || (byte >= 48 && byte <= 57) -> {
+            let number: |numbers|::Literal = |numbers|::scan_with::<Initial>(input, start, strict);
+            let kind: Kind = match {
+                number.kind in |numbers|::Kind::Unsupported -> Kind::Unsupported,
+                number.kind in |numbers|::Kind::Invalid -> Kind::Invalid,
+                (number.kind in |numbers|::Kind::Absent) || number.next == start -> Kind::Invalid,
+                _ -> Kind::Numeric { form: number.kind, bigint: number.bigint }
+            };
+            Token { kind: kind, start: start, next: number.next, line: line }
+        },
+        byte == 35 -> name::<Read>(input, start, start + 1, line),
+        _ -> name::<Read>(input, start, start, line)
+    };
+    token
+}
+
+machine name<const Read: NameReader>(
+    input: @[u8],
+    start: u64,
+    first: u64,
+    line: bool8
+) -> Token
+    requires start <= first, first <= input.length
+    ensures result.start == start, start <= result.next, result.next <= input.length
+    reaches none
+{
+    let row: |names|::Name = Read(@input[first..]);
+    let token: Token = match row.next > input.length - first {
+        true -> Token { kind: Kind::Invalid, start: start, next: first, line: line },
+        false -> {
+            let kind: Kind = match {
+                row.status in |names|::Status::Unsupported -> Kind::Unsupported,
+                !(row.status in |names|::Status::Ready) || row.next == 0 -> Kind::Invalid,
+                start != first -> Kind::Private { escaped: row.escaped },
+                _ -> Kind::Identifier { escaped: row.escaped }
+            };
+            Token { kind: kind, start: start, next: first + row.next, line: line }
+        }
+    };
+    token
+}

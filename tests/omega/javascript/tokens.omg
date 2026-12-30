@@ -1,0 +1,131 @@
+use {chromatic_engine}/subsystems/javascript/tokens.omg as lex;
+use {chromatic_engine}/subsystems/javascript/punctuation.omg as punct;
+use {chromatic_engine}/subsystems/javascript/trivia.omg;
+use {chromatic_engine}/subsystems/javascript/numbers.omg;
+use {chromatic_engine}/subsystems/javascript/identifiers.omg as names;
+
+// Check span, flags and progress over a mixed stream. The parser
+// controls both the starting offset and the lexical goal each time.
+machine stream(
+    input: @[u8],
+    offset: u64,
+    step: u64
+) -> bool8
+    requires offset <= input.length
+    terminates by input.length - offset
+    reaches none
+{
+    let token: |lex|::Token = |lex|::scan(input, offset, |trivia|::Goal::Script, |punct|::Goal::Div, false);
+    let raw: @[u8] = @input[token.start..token.next];
+    let ok: bool8 = match token.kind {
+        |lex|::Kind::Identifier { escaped } -> step == 0 && raw == "a\\u0062" && escaped,
+        |lex|::Kind::Private { escaped } -> step == 2 && raw == "#if" && !escaped,
+        |lex|::Kind::Numeric { form, bigint } ->
+            (step == 4 && raw == ".3" && !bigint && (form in |numbers|::Kind::Decimal)) || (step == 6 && raw == "0x1n" && bigint && (form in |numbers|::Kind::Hex)),
+        |lex|::Kind::Quoted { escaped, legacy } -> step == 8 && raw == "'\\07'" && escaped && legacy,
+        |lex|::Kind::Punctuation -> (step == 1 && raw == ".") || (step == 3 && raw == "?") || (step == 5 && raw == ":") || (step == 7 && raw == ","),
+        |lex|::Kind::End -> step == 9 && token.start == input.length,
+        _ -> false
+    };
+    transition {
+        !ok || token.line != (step == 0 || step == 7 || step == 9) -> false,
+        step == 9 -> true,
+        token.next <= offset || step > 9 -> false,
+        _ -> stream(input, token.next, step + 1)
+    }
+}
+
+machine invalid(
+    input: @[u8],
+    expected: u64,
+    module_code: bool8,
+    strict: bool8
+) -> bool8
+    reaches none
+{
+    let source: |trivia|::Goal = match module_code {
+        true -> |trivia|::Goal::Module,
+        false -> |trivia|::Goal::Script
+    };
+    let token: |lex|::Token = |lex|::scan(input, 0, source, |punct|::Goal::Div, strict);
+    (token.kind in |lex|::Kind::Invalid) && token.next == expected
+}
+
+machine deferred(
+    input: @[u8],
+    goal: |punct|::Goal,
+    expected: u64
+) -> bool8
+    reaches none
+{
+    let token: |lex|::Token = |lex|::scan(input, 0, |trivia|::Goal::Script, goal, false);
+    (token.kind in |lex|::Kind::Unsupported) && token.next == expected
+}
+
+// Even a broken provider cannot make a ready zero-width token
+// or move the cursor past the end of its source.
+machine broken(
+    input: @[u8]
+) -> |names|::Name
+    reaches none
+{
+    let next: u64 = match input.length == 1 {
+        true -> 0,
+        false -> 50
+    };
+    |names|::Name { status: |names|::Status::Ready, next: next, escaped: false }
+}
+
+machine reject(
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let token: |lex|::Token = |lex|::scan_with::<broken, |names|::ascii_initial>(input, 0, |trivia|::Goal::Script, |punct|::Goal::Div, false);
+    token.kind in |lex|::Kind::Invalid
+}
+
+public machine tests(
+) -> i32
+    ensures result >= 0, result <= 23
+    reaches none
+{
+    let script: |trivia|::Goal = |trivia|::Goal::Script;
+    let div: |punct|::Goal = |punct|::Goal::Div;
+    let slash: |lex|::Token = |lex|::scan(" /=b", 0, script, div, false);
+    let brace: |lex|::Token = |lex|::scan("}", 0, script, |punct|::Goal::RegExp, false);
+    let empty: |lex|::Token = |lex|::scan("", 0, script, div, false);
+    let html: |lex|::Token = |lex|::scan("<!--x", 0, |trivia|::Goal::Module, div, false);
+    let private_name: |lex|::Token = |lex|::scan(" #\\u0061", 0, script, div, false);
+    let escaped: bool8 = match private_name.kind {
+        |lex|::Kind::Private { escaped as flag } -> flag,
+        _ -> false
+    };
+    let result: i32 = match {
+        !stream("#!example\na\\u0062.#if?.3:0x1n/*\n*/,'\\07' //x\r", 0, 0) -> 1,
+        !(slash.kind in |lex|::Kind::Punctuation) || slash.start != 1 || slash.next != 3 -> 2,
+        !(brace.kind in |lex|::Kind::Punctuation) || brace.next != 1 -> 3,
+        !(empty.kind in |lex|::Kind::End) || empty.line -> 4,
+        !(html.kind in |lex|::Kind::Punctuation) || html.next != 1 -> 5,
+        !escaped || private_name.start != 1 || private_name.next != 8 -> 6,
+        !invalid("  /*", 2, false, false) -> 7,
+        !invalid("  #", 3, false, false) -> 8,
+        !invalid("#1", 1, false, false) -> 9,
+        !invalid(" @", 1, false, false) -> 10,
+        !invalid(" 1x", 2, false, false) -> 11,
+        !invalid(" '\\8'", 2, false, true) -> 12,
+        !invalid(" '\\8'", 2, true, false) -> 13,
+        !invalid("a\\u0020", 1, false, false) -> 14,
+        !deferred(" /x/", |punct|::Goal::RegExp, 1) -> 15,
+        !deferred("/=", |punct|::Goal::RegExpOrTemplateTail, 0) -> 16,
+        !deferred(" }", |punct|::Goal::TemplateTail, 1) -> 17,
+        !deferred("}", |punct|::Goal::RegExpOrTemplateTail, 0) -> 18,
+        !deferred("\x60", div, 0) -> 19,
+        !deferred("a\xcf\x80", div, 1) -> 20,
+        !deferred("0\xcf\x80", div, 1) -> 21,
+        !reject("x") -> 22,
+        !reject(" #ab") -> 23,
+        _ -> 0
+    };
+    result
+}

@@ -769,8 +769,9 @@ preserves escape presence. The optional
 [Strings adapter](../targets/javascript/identifiers.omg) supplies
 Unicode properties. The [string scanner](../source/subsystems/javascript/strings.omg)
 tracks escapes for strict mode. The [word classifier](../source/subsystems/javascript/words.omg)
-handles context-sensitive binding names. Continue with token streams,
-directive prologues and UTF-16 string values. Keep malformed
+handles context-sensitive binding names. The [token reader](../source/subsystems/javascript/tokens.omg)
+combines the scanners under caller-selected lexical goals. Continue with
+directive prologues, templates, regular expressions and UTF-16 string values. Keep malformed
 input distinct from unsupported grammar and preserve raw spellings for
 strict-mode and escaped-keyword checks.
 
