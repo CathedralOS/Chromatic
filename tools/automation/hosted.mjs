@@ -7,7 +7,7 @@ import {isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {withNative} from './native.mjs';
 
-const executable = fileURLToPath(new URL('../../build/hosted/chromatic_hosted', import.meta.url));
+const executable = fileURLToPath(new URL('../../build/targets/hosted/chromatic_hosted', import.meta.url));
 const maximum = 14 + 8192 + 262144;
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 

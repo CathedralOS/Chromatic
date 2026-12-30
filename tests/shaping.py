@@ -91,7 +91,7 @@ def oracle(font_bytes, words):
 
 def invoke(font, text, code, *args):
     with TemporaryDirectory() as cwd:
-        process = run([ROOT / "build/shaping/shape", *args], cwd=cwd, input=font + text,
+        process = run([ROOT / "build/targets/shaping/shape", *args], cwd=cwd, input=font + text,
                       env={}, stdout=PIPE, timeout=10)
     if process.returncode != code or (code and process.stdout):
         raise ValueError(f"Input {text!r}, expected status {code}, got {process.returncode}, "

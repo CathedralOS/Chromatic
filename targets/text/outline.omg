@@ -1,0 +1,175 @@
+use {chromatic_engine}/application/frame.omg;
+use {chromatic_engine}/subsystems/text/outlines.omg;
+use pinned_font.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {chromatic_engine}/application/trace.omg;
+use {omega}/language/core/process/process_exit.omg;
+
+machine put(
+    out: @mutable [u8],
+    pos: u64,
+    value: u64
+)
+    requires pos <= out.length, out.length - pos >= 2, value <= 65535
+    reaches none
+{
+    out[pos] = (value / 256) as u8;
+    out[pos + 1] = (value % 256) as u8;
+}
+
+machine signed_bits(
+    value: i32
+) -> u64
+    requires value >= -32768, value <= 32767
+    ensures result <= 65535
+    reaches none
+{
+    transition value >= 0 {
+        true -> value as u64,
+        false -> (65536 + value) as u64
+    }
+}
+
+// Two counts, inclusive contour ends, then five bytes per point.
+// Coordinates are signed 16-bit big-endian. The final byte marks on-curve.
+machine points(
+    shape: @|outlines|::Outline,
+    output: @mutable [u8],
+    pos: u64,
+    i: u64
+) -> i32
+    requires i <= shape.count, shape.count <= 1024
+    terminates by shape.count - i
+    reaches |process|::StandardOutput
+{
+    let result: i32 = match {
+        pos > output.length -> 70,
+        i == shape.count -> |trace|::write(@output[..pos]),
+        output.length - pos < 5 -> 70,
+        _ -> {
+            let x: i32 = shape.x[i];
+            let y: i32 = shape.y[i];
+            match {
+                x < -32768 || x > 32767 || y < -32768 || y > 32767 -> 70,
+                _ -> {
+                    put(output, pos, signed_bits(x));
+                    put(output, pos + 2, signed_bits(y));
+                    output[pos + 4] = shape.flags[i] & 1u8;
+                    points(shape, output, pos + 5, i + 1)
+                }
+            }
+        }
+    };
+    result
+}
+
+machine contours(
+    shape: @|outlines|::Outline,
+    output: @mutable [u8],
+    pos: u64,
+    i: u64
+) -> i32
+    requires i <= shape.contours, shape.contours <= 64, shape.count <= 1024
+    terminates by shape.contours - i
+    reaches |process|::StandardOutput
+{
+    let result: i32 = match {
+        i == shape.contours -> points(shape, output, pos, 0),
+        pos > output.length || output.length - pos < 2 || shape.ends[i] > 65535 -> 70,
+        _ -> {
+            put(output, pos, shape.ends[i]);
+            contours(shape, output, pos + 2, i + 1)
+        }
+    };
+    result
+}
+
+machine emit(
+    font: @[u8],
+    shape: @mutable |outlines|::Outline,
+    bytes: @mutable [u8],
+    gid: u64
+) -> i32
+    requires bytes.length >= 4
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match {
+        !|outlines|::decode(font, gid, shape) -> 70,
+        shape.count > 1024 || shape.contours > 64 -> 70,
+        _ -> {
+            put(bytes, 0, shape.contours);
+            put(bytes, 2, shape.count);
+            contours(shape, bytes, 4, 0)
+        }
+    };
+    status
+}
+
+// Validate the complete index buffer before emitting a prefix.
+machine valid(
+    ids: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= ids.length
+    terminates by ids.length - pos
+    reaches none
+{
+    let ok: bool8 = match {
+        pos == ids.length -> true,
+        ids.length - pos < 2 -> false,
+        _ -> {
+            let gid: u64 = 256 * (ids[pos] as u64) + (ids[pos + 1] as u64);
+            match gid < 6253 {
+                true -> valid(ids, pos + 2),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine batch(
+    font: @[u8],
+    ids: @[u8],
+    pos: u64,
+    shape: @mutable |outlines|::Outline,
+    bytes: @mutable [u8]
+) -> i32
+    requires pos <= ids.length, bytes.length >= 4
+    terminates by ids.length - pos
+    reaches |process|::StandardOutput
+{
+    let status: i32 = match {
+        pos == ids.length -> 0,
+        ids.length - pos < 2 -> 64,
+        _ -> {
+            let gid: u64 = 256 * (ids[pos] as u64) + (ids[pos + 1] as u64);
+            let rc: i32 = emit(font, shape, bytes, gid);
+            match rc == 0 {
+                true -> batch(font, ids, pos + 2, shape, bytes),
+                false -> rc
+            }
+        }
+    };
+    status
+}
+
+machine entry_start()
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |pinned_font|::FontIntegrity
+{
+    mutable font: [u8; 759720];
+    mutable ids: [u8; 12507];
+    // 4 header bytes, 64 two-byte ends and 1024 five-byte points.
+    mutable bytes: [u8; 5252];
+    mutable outline: |outlines|::Outline;
+    let size: u64 = blocks? |frame|::read_bounded(@mutable font[..], 0);
+    let end: u64 = blocks? |frame|::read_bounded(@mutable ids[..], 0);
+    let status: i32 = match {
+        size != 759720 || end == 0 || end > 12506 || end % 2 != 0 -> 64,
+        !valid(@ids[..end], 0) -> 64,
+        !(blocks? |pinned_font|::verified(@font)) -> 66,
+        _ -> batch(@font[..], @ids[..end], 0, @mutable outline, @mutable bytes[..])
+    };
+    |process_exit|::ProcessExit::exit_process(status);
+}

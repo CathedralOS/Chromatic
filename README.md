@@ -19,7 +19,7 @@ The `preprocess` command reads UTF-8 on stdin and writes normalized bytes to std
 
 The test command uses Python 3.10+'s standard library, rebuilds the executable and compares five cases against expected bytes in native and Psi modes. It also runs all 363 nonempty sequences of up to five CR, LF and ordinary bytes and a 16 MiB stream through the native path.
 
-See the [development plan](docs/plan.md) and [dependency and test inventory](docs/inventory.json).
+See [package boundaries](docs/architecture.md), the [development plan](docs/plan.md) and [dependency and test inventory](docs/inventory.json).
 
 ## Verification on Linux
 
@@ -79,24 +79,24 @@ where available.
 ## Native URL components
 
 ```sh
-omega build --build-dir build/opaque opaque_tests.omg </dev/null
-build/opaque/opaque_tests </dev/null
-omega run opaque_tests.omg </dev/null
-omega build --build-dir build/params params_tests.omg </dev/null
-build/params/params_tests </dev/null
-omega run params_tests.omg </dev/null
-omega build --build-dir build/ipv6 ipv6_tests.omg </dev/null
-build/ipv6/ipv6_tests </dev/null
-omega run ipv6_tests.omg </dev/null
-omega build --build-dir build/ipv4 ipv4_tests.omg </dev/null
-build/ipv4/ipv4_tests </dev/null
-omega run ipv4_tests.omg </dev/null
-omega build --build-dir build/authority authority_tests.omg </dev/null
-build/authority/authority_tests </dev/null
-omega run authority_tests.omg </dev/null
-omega build --build-dir build/components component_tests.omg </dev/null
-build/components/component_tests </dev/null
-omega run component_tests.omg </dev/null
+omega build --build-dir build/tests/opaque --profile opaque tests/omega/build.omg </dev/null
+build/tests/opaque/opaque_tests </dev/null
+omega run --profile opaque tests/omega/build.omg </dev/null
+omega build --build-dir build/tests/params --profile params tests/omega/build.omg </dev/null
+build/tests/params/params_tests </dev/null
+omega run --profile params tests/omega/build.omg </dev/null
+omega build --build-dir build/tests/ipv6 --profile ipv6 tests/omega/build.omg </dev/null
+build/tests/ipv6/ipv6_tests </dev/null
+omega run --profile ipv6 tests/omega/build.omg </dev/null
+omega build --build-dir build/tests/ipv4 --profile ipv4 tests/omega/build.omg </dev/null
+build/tests/ipv4/ipv4_tests </dev/null
+omega run --profile ipv4 tests/omega/build.omg </dev/null
+omega build --build-dir build/tests/authority --profile authority tests/omega/build.omg </dev/null
+build/tests/authority/authority_tests </dev/null
+omega run --profile authority tests/omega/build.omg </dev/null
+omega build --build-dir build/tests/components --profile component tests/omega/build.omg </dev/null
+build/tests/components/component_tests </dev/null
+omega run --profile component tests/omega/build.omg </dev/null
 ```
 
 The [authority parser](source/subsystems/url/authority.omg) uses a caller
@@ -146,7 +146,7 @@ resolved URL to 4,096 bytes and reads batches smaller than 32 KiB.
 Exceeding capacity fails the test. Unsupported rows count as unrun.
 
 ```sh
-omega build --build-dir build/url url_tests.omg </dev/null
+omega build --build-dir build/targets/url targets/url/build.omg </dev/null
 python3 tests/url_runner.py -v
 python3 tests/urls.py --backend native --check-baseline
 python3 tests/urls.py --backend psi --check-baseline
@@ -188,14 +188,14 @@ python3 tests/idna.py --backend node --check-baseline
 python3 tests/idna.py --backend chromium --check-baseline
 ```
 
-The separate [native ICU constructor](source/subsystems/url/international.omg)
+The separate [native ICU constructor](targets/url/international.omg)
 uses the same offline fixtures and reporting. Select it explicitly on
 Linux x86-64 with ICU 76.1 and Unicode 16.0. The full `icu` profile above
 runs the provider checks and these commands. Without `--check-baseline`
 the IDNA comparison reports ten failures and exits unsuccessfully.
 
 ```sh
-omega build --build-dir build/url-icu url_icu_tests.omg </dev/null
+omega build --build-dir build/targets/url-icu --profile url_icu targets/url/build.omg </dev/null
 python3 tests/international.py -v
 python3 tests/urls.py --backend icu --check-baseline
 python3 tests/idna.py --backend icu --check-baseline
@@ -268,9 +268,9 @@ After building, try a trusted UTF-8 document and run the regression checks.
 printf '<title>A &amp; B</title><p>One<p>Two' | build/chromatic tree
 printf '<b>one<p>two</b>' | build/chromatic tree div
 printf '<lineargradient/><path/>' | build/chromatic tree 'svg path'
-omega build --build-dir build/stack stack_tests.omg </dev/null
-./build/stack/stack_tests </dev/null
-omega run stack_tests.omg </dev/null
+omega build --build-dir build/tests/stack --profile default tests/omega/build.omg </dev/null
+./build/tests/stack/stack_tests </dev/null
+omega run --profile default tests/omega/build.omg </dev/null
 python3 tests/dom.py -v
 python3 tests/tree_runner.py -v
 python3 tests/trees.py --backend native --check-baseline
@@ -316,15 +316,15 @@ Modern space-separated syntax, exponents, escapes, system colors and other
 functions remain open.
 
 ```sh
-omega build --build-dir build/rgb rgb_tests.omg </dev/null
-build/rgb/rgb_tests </dev/null
-omega run rgb_tests.omg </dev/null
+omega build --build-dir build/tests/rgb --profile rgb tests/omega/build.omg </dev/null
+build/tests/rgb/rgb_tests </dev/null
+omega run --profile rgb tests/omega/build.omg </dev/null
 ```
 
 The separate color and declaration suite uses the following commands.
 
 ```sh
-omega build --build-dir build/colors color_tests.omg </dev/null
+omega build --build-dir build/tests/colors --profile color tests/omega/build.omg </dev/null
 python3 tests/colors.py
 ```
 
@@ -355,9 +355,9 @@ and comments between complete tokens are supported. Combinators, namespaces,
 escapes and pseudo-classes remain open.
 
 ```sh
-omega build --build-dir build/selectors selector_tests.omg </dev/null
-build/selectors/selector_tests </dev/null
-omega run selector_tests.omg </dev/null
+omega build --build-dir build/tests/selectors --profile selector tests/omega/build.omg </dev/null
+build/tests/selectors/selector_tests </dev/null
+omega run --profile selector tests/omega/build.omg </dev/null
 ```
 
 ### Embedded stylesheets
@@ -482,9 +482,9 @@ fills, clipping and paint order independent of node IDs. Separate checks
 reject invalid dimensions, inconsistent buffers and malformed traversal links.
 
 ```sh
-omega build --build-dir build/raster raster_tests.omg </dev/null
-build/raster/raster_tests </dev/null
-omega run raster_tests.omg </dev/null
+omega build --build-dir build/tests/raster --profile raster tests/omega/build.omg </dev/null
+build/tests/raster/raster_tests </dev/null
+omega run --profile raster tests/omega/build.omg </dev/null
 ```
 
 ## WPT rendering pairs
@@ -511,7 +511,7 @@ inventory entries and checks their SHA-256 digests.
 ## PNG encoder
 
 ```sh
-omega build --build-dir build/png png_tests.omg </dev/null
+omega build --build-dir build/tests/png --profile png tests/omega/build.omg </dev/null
 python3 tests/encoder.py -v
 ```
 
@@ -548,9 +548,9 @@ whitespace normalization reject the projection. Passing this check says
 nothing about visibility, focus or actionability.
 
 ```sh
-omega build --build-dir build/accessibility semantics_tests.omg </dev/null
-build/accessibility/semantics </dev/null
-omega run semantics_tests.omg </dev/null
+omega build --build-dir build/tests/accessibility --profile semantics tests/omega/build.omg </dev/null
+build/tests/accessibility/semantics </dev/null
+omega run --profile semantics tests/omega/build.omg </dev/null
 ```
 
 The [single-line editor](source/subsystems/input/edit.omg) validates UTF-8,
@@ -560,9 +560,9 @@ motion and deletion require printable ASCII in the existing value until
 grapheme segmentation is available.
 
 ```sh
-omega build --build-dir build/edit edit_tests.omg </dev/null
-build/edit/edit_tests </dev/null
-omega run edit_tests.omg </dev/null
+omega build --build-dir build/tests/edit --profile edit tests/omega/build.omg </dev/null
+build/tests/edit/edit_tests </dev/null
+omega run --profile edit tests/omega/build.omg </dev/null
 ```
 
 ## Agent workflows
@@ -575,7 +575,7 @@ run `node --test tools/automation/*.test.mjs` to test both backends.
 
 ## Opt-in HTTPS fixture rendering
 
-The separate [hosted target](hosted.omg) exercises real HTTPS navigation
+The separate [hosted target](targets/hosted/build.omg) exercises real HTTPS navigation
 for **trusted test fixtures** on Linux x86-64. The default application still
 has no network dependency. This target gives native libraries process
 privileges, including filesystem and network access. Only use trusted local
@@ -592,7 +592,7 @@ drift. Use trusted worktrees and trusted system libraries.
 
 ```sh
 omega build build.omg </dev/null
-omega build --build-dir build/hosted hosted.omg </dev/null
+omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null
 python3 tests/hosted.py -v
 ```
 
@@ -610,7 +610,7 @@ SHA-256 of the expected decoded document. Obtain that digest independently
 from the trusted fixture before navigation.
 
 ```sh
-timeout 45 build/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" >page.png
+timeout 45 build/targets/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" >page.png
 ```
 
 For an offline consumer, append `document` as the final argument to
@@ -650,7 +650,7 @@ digest per stylesheet, in DOM order. Each digest covers the decoded UTF-8
 bytes of one resource. Repeat a digest for repeated links.
 
 ```sh
-timeout 75 build/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" stylesheet "$CSS_SHA256" "$SECOND_CSS_SHA256" >styled.png
+timeout 75 build/targets/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" stylesheet "$CSS_SHA256" "$SECOND_CSS_SHA256" >styled.png
 ```
 
 This mode uses Network's strict URL and IDNA handling and one fresh private

@@ -1,21 +1,21 @@
 # One Latin text run on Linux x86-64
 
-The optional `shaping.omg` diagnostic shapes one UTF-8 run in DejaVu Sans at 20 CSS pixels. It exercises the native HarfBuzz boundary independently of the renderer. Ordinary Chromatic builds and the pure glyph decoder need neither HarfBuzz nor the font. Existing Ahem tests continue to cover a separate layout and paint path.
+The optional `shaping` diagnostic shapes one UTF-8 run in DejaVu Sans at 20 CSS pixels. It exercises the native HarfBuzz boundary independently of the renderer. Ordinary Chromatic builds and the pure glyph decoder need neither HarfBuzz nor the font. Existing Ahem tests continue to cover a separate layout and paint path.
 
 ## Reproduce
 
 Use the repository's pinned Omega toolchain on Linux x86-64. The pure tests check signed offsets, exact and short capacities, malformed records, invalid UTF-8, glyph ranges and cluster boundaries. They run in native Omega and Psi.
 
 ```sh
-omega build --build-dir build/glyphs glyph_tests.omg </dev/null
-build/glyphs/glyph_tests </dev/null
-omega run glyph_tests.omg </dev/null
+omega build --build-dir build/tests/glyphs --profile glyph tests/omega/build.omg </dev/null
+build/tests/glyphs/glyph_tests </dev/null
+omega run --profile glyph tests/omega/build.omg </dev/null
 ```
 
 For the native provider, use the packages below in a trusted environment. The Python harness verifies all three files locally and passes only the pinned font to the reference API. No browser or network is needed. Use `python3 tools/verify.py shaping` to record both commands, the input pins and the native binary digest.
 
 ```sh
-omega build --build-dir build/shaping shaping.omg </dev/null
+omega build --build-dir build/targets/shaping --profile shaping targets/text/build.omg </dev/null
 python3 tests/shaping.py
 ```
 
@@ -70,7 +70,7 @@ The executable reads font bytes followed immediately by text through EOF. A succ
 
 ### Measuring a run
 
-Pass `measure` to `build/shaping/shape` with the same input to obtain
+Pass `measure` to `build/targets/shaping/shape` with the same input to obtain
 [Omega placement](../source/subsystems/layout/shaped.omg). The response
 starts with three big-endian unsigned 32-bit integers giving the count,
 advance in 1/512px and layout width in 1/64px. Each glyph contributes two
@@ -81,7 +81,7 @@ positions accumulated independently in Python.
 
 ### Breaking lines
 
-`build/shaping/shape wrap` expects a four-byte big-endian available
+`build/targets/shaping/shape wrap` expects a four-byte big-endian available
 width in 1/64px units, from 0 through 1,048,576, followed by the font
 and text. Each output line consists of four big-endian unsigned 32-bit
 words giving the first glyph index, exclusive end index, advance in

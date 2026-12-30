@@ -31,61 +31,63 @@ def checks():
     yield "native", "python3 tests/ahem_font.py"
     yield "native", "python3 tests/ahem.py --backend native"
     yield "native", "python3 tests/text.py -v"
-    for directory, plan, binary in (
-        ("stack", "stack_tests", "./build/stack/stack_tests"),
-        ("accessibility", "semantics_tests", "build/accessibility/semantics"),
-        ("control-row", "control_row_tests", "build/control-row/control_row"),
-        ("ahem-css", "ahem_css_tests", "build/ahem-css/ahem_css_tests"),
-        ("ink", "ink_tests", "build/ink/ink_tests"),
-        ("scan", "scan_tests", "build/scan/scan_tests"),
-        ("outline-unit", "outline_tests", "build/outline-unit/outline_tests"),
-        ("glyphs", "glyph_tests", "build/glyphs/glyph_tests"),
-        ("lines", "lines_tests", "build/lines/lines_tests"),
-        ("opaque", "opaque_tests", "build/opaque/opaque_tests"),
-        ("params", "params_tests", "build/params/params_tests"),
-        ("ipv6", "ipv6_tests", "build/ipv6/ipv6_tests"),
-        ("ipv4", "ipv4_tests", "build/ipv4/ipv4_tests"),
-        ("authority", "authority_tests", "build/authority/authority_tests"),
-        ("components", "component_tests", "build/components/component_tests"),
-        ("rgb", "rgb_tests", "build/rgb/rgb_tests"),
-        ("selectors", "selector_tests", "build/selectors/selector_tests"),
-        ("edit", "edit_tests", "build/edit/edit_tests"),
-        ("raster", "raster_tests", "build/raster/raster_tests"),
+    yield "native", "omega build --build-dir build/tests/outline-unit --profile outline source/build.omg </dev/null"
+    yield "native", "build/tests/outline-unit/outline_tests </dev/null"
+    yield "native", "omega run --profile outline source/build.omg </dev/null"
+    for directory, profile, binary in (
+        ("stack", "default", "./build/tests/stack/stack_tests"),
+        ("accessibility", "semantics", "build/tests/accessibility/semantics"),
+        ("control-row", "control_row", "build/tests/control-row/control_row"),
+        ("ahem-css", "ahem_css", "build/tests/ahem-css/ahem_css_tests"),
+        ("ink", "ink", "build/tests/ink/ink_tests"),
+        ("scan", "scan", "build/tests/scan/scan_tests"),
+        ("glyphs", "glyph", "build/tests/glyphs/glyph_tests"),
+        ("lines", "lines", "build/tests/lines/lines_tests"),
+        ("opaque", "opaque", "build/tests/opaque/opaque_tests"),
+        ("params", "params", "build/tests/params/params_tests"),
+        ("ipv6", "ipv6", "build/tests/ipv6/ipv6_tests"),
+        ("ipv4", "ipv4", "build/tests/ipv4/ipv4_tests"),
+        ("authority", "authority", "build/tests/authority/authority_tests"),
+        ("components", "component", "build/tests/components/component_tests"),
+        ("rgb", "rgb", "build/tests/rgb/rgb_tests"),
+        ("selectors", "selector", "build/tests/selectors/selector_tests"),
+        ("edit", "edit", "build/tests/edit/edit_tests"),
+        ("raster", "raster", "build/tests/raster/raster_tests"),
     ):
-        yield "native", f"omega build --build-dir build/{directory} {plan}.omg </dev/null"
+        yield "native", f"omega build --build-dir build/tests/{directory} --profile {profile} tests/omega/build.omg </dev/null"
         yield "native", f"{binary} </dev/null"
-        yield "native", f"omega run {plan}.omg </dev/null"
-    yield "native", "omega build --build-dir build/url url_tests.omg </dev/null"
+        yield "native", f"omega run --profile {profile} tests/omega/build.omg </dev/null"
+    yield "native", "omega build --build-dir build/targets/url targets/url/build.omg </dev/null"
     yield "native", "python3 tests/url_runner.py -v"
     for backend in ("native", "psi"):
         yield "native", f"python3 tests/urls.py --backend {backend} --check-baseline"
         yield "native", f"python3 tests/idna.py --backend {backend} --check-baseline"
-    for directory, plan, test in (("colors", "color_tests", "colors.py"),
-                                  ("png", "png_tests", "encoder.py -v")):
-        yield "native", f"omega build --build-dir build/{directory} {plan}.omg </dev/null"
+    for directory, profile, test in (("colors", "color", "colors.py"),
+                                     ("png", "png", "encoder.py -v")):
+        yield "native", f"omega build --build-dir build/tests/{directory} --profile {profile} tests/omega/build.omg </dev/null"
         yield "native", f"python3 tests/{test}"
     for test in ("boxes", "styles", "sheets", "dom", "tags", "input", "tokens"):
         yield "native", f"python3 tests/{test}.py -v"
-    yield "icu", "omega build --build-dir build/icu icu_tests.omg </dev/null"
-    yield "icu", "build/icu/icu_tests </dev/null"
-    yield "icu", "omega build --build-dir build/url-icu url_icu_tests.omg </dev/null"
+    yield "icu", "omega build --build-dir build/targets/icu --profile icu targets/url/build.omg </dev/null"
+    yield "icu", "build/targets/icu/icu_tests </dev/null"
+    yield "icu", "omega build --build-dir build/targets/url-icu --profile url_icu targets/url/build.omg </dev/null"
     yield "icu", "python3 tests/international.py -v"
     yield "icu", "python3 tests/urls.py --backend icu --check-baseline"
     yield "icu", "python3 tests/idna.py --backend icu --check-baseline"
-    yield "coverage", "omega build --build-dir build/coverage coverage.omg </dev/null"
+    yield "coverage", "omega build --build-dir build/targets/coverage --profile coverage targets/text/build.omg </dev/null"
     yield "coverage", "python3 tests/coverage.py"
-    yield "outlines", "omega build --build-dir build/outlines outlines.omg </dev/null"
+    yield "outlines", "omega build --build-dir build/targets/outlines --profile outlines targets/text/build.omg </dev/null"
     yield "outlines", "python3 tests/outlines.py"
-    yield "latin", "omega build --build-dir build/latin latin_document.omg </dev/null"
+    yield "latin", "omega build --build-dir build/targets/latin targets/text/build.omg </dev/null"
     yield "latin", "python3 tests/latin.py --backend native"
     yield "latin-reference", "python3 tests/latin.py --backend chromium"
     yield "latin-pixels", "python3 tests/latin_pixels.py"
     yield "latin-pixels-reference", "python3 tests/latin_blink.py"
-    yield "shaping", "omega build --build-dir build/shaping shaping.omg </dev/null"
+    yield "shaping", "omega build --build-dir build/targets/shaping --profile shaping targets/text/build.omg </dev/null"
     yield "shaping", "python3 tests/shaping.py"
     yield "shaping-reference", "python3 tests/shaping_blink.py"
     yield "shaping-reference", "python3 tests/wrap_blink.py"
-    yield "hosted", "omega build --build-dir build/hosted hosted.omg </dev/null"
+    yield "hosted", "omega build --build-dir build/targets/hosted targets/hosted/build.omg </dev/null"
     yield "hosted", "python3 tests/hosted.py -v"
     yield "reference", "python3 tests/ahem.py --backend chromium"
     yield "reference", "python3 tests/file_urls.py"
@@ -104,6 +106,14 @@ def checks():
 
 
 def validate(inventory):
+    # BuildPlan paths are package boundaries. Keep the public application
+    # entry stable and place new diagnostics under a target or test package.
+    roots = sorted(path.name for path in ROOT.glob("*.omg"))
+    if roots != ["build.omg"]:
+        raise ValueError(f"expected only build.omg at project root, found {roots}")
+    for package in ("source", "tests/omega", "targets/text", "targets/url", "targets/hosted"):
+        if not (ROOT / package / "build.omg").is_file():
+            raise ValueError(f"missing package entry for {package}")
     units = inventory["units"]
     dependencies = {unit["id"]: set(unit["requires"]) for unit in units}
     if not units or len(units) != len(dependencies):
@@ -144,7 +154,7 @@ def digest(path):
 
 
 def check_hosted_dependencies(upstream):
-    # Fixed sibling paths match hosted.omg. Never fetch a dependency or
+    # Fixed sibling paths match targets/hosted/build.omg. Never fetch a dependency or
     # choose a path from metadata. Check before running either build plan.
     for name in ("Network", "Cryptography"):
         path = ROOT.parent / name
@@ -241,13 +251,13 @@ def main():
         if step["group"] == "build" and code == 0:
             report["binary_sha256"] = digest(ROOT / "build/chromatic")
         if step["group"] == "latin" and step["argv"][:2] == ["omega", "build"] and code == 0:
-            report["latin_sha256"] = digest(ROOT / "build/latin/latin_document")
+            report["latin_sha256"] = digest(ROOT / "build/targets/latin/latin_document")
         if step["group"] == "shaping" and step["argv"][:2] == ["omega", "build"] and code == 0:
-            report["shaping_sha256"] = digest(ROOT / "build/shaping/shape")
+            report["shaping_sha256"] = digest(ROOT / "build/targets/shaping/shape")
         if step["group"] == "outlines" and step["argv"][:2] == ["omega", "build"] and code == 0:
-            report["outlines_sha256"] = digest(ROOT / "build/outlines/outline_probe")
+            report["outlines_sha256"] = digest(ROOT / "build/targets/outlines/outline_probe")
         if step["group"] == "coverage" and step["argv"][:2] == ["omega", "build"] and code == 0:
-            report["coverage_sha256"] = digest(ROOT / "build/coverage/coverage_probe")
+            report["coverage_sha256"] = digest(ROOT / "build/targets/coverage/coverage_probe")
         save()
         if code:
             print(f"Failed, see {log}", file=sys.stderr)

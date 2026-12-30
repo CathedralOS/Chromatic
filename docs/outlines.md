@@ -1,6 +1,6 @@
 # Pinned TrueType outlines on Linux x86-64
 
-The optional `outlines.omg` diagnostic decodes unhinted DejaVu Sans outlines in Omega. It preserves glyph order, signed design-unit coordinates, inclusive contour ends and the on-curve bit. Glyph selection, layout and rasterization remain separate.
+The optional `outlines` diagnostic decodes unhinted DejaVu Sans outlines in Omega. It preserves glyph order, signed design-unit coordinates, inclusive contour ends and the on-curve bit. Glyph selection, layout and rasterization remain separate.
 
 ## Reproduce
 
@@ -8,9 +8,9 @@ Run the synthetic cases in native Omega and Psi with the repository's pinned com
 
 ```sh
 export OMEGA_WORKERS=1
-omega build --build-dir build/outline-unit outline_tests.omg </dev/null
-build/outline-unit/outline_tests </dev/null
-omega run outline_tests.omg </dev/null
+omega build --build-dir build/tests/outline-unit --profile outline source/build.omg </dev/null
+build/tests/outline-unit/outline_tests </dev/null
+omega run --profile outline source/build.omg </dev/null
 ```
 
 The cases cover repeated flags, positive and negative deltas, byte and word translations, empty glyphs, malformed records, component cycles, unsupported transforms and capacity limits.
@@ -18,7 +18,7 @@ The cases cover repeated flags, positive and negative deltas, byte and word tran
 Run `python3 tools/verify.py outlines` for the full-font comparison and a recorded report. Use the local DejaVu Sans and OpenSSL files pinned in [shaping.md](shaping.md) and the Python package [fontTools 4.61.1](https://github.com/fonttools/fonttools/tree/4.61.1). The comparison requires that exact version. fontTools is a test dependency under the MIT license. Its distribution includes `LICENSE` and `LICENSE.external`. No font, library or generated outline data is vendored.
 
 ```sh
-omega build --build-dir build/outlines outlines.omg </dev/null
+omega build --build-dir build/targets/outlines --profile outlines targets/text/build.omg </dev/null
 python3 tests/outlines.py
 ```
 

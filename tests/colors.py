@@ -64,8 +64,8 @@ def main():
         payload.extend(data)
     if len(payload) >= 8192:
         raise ValueError("WPT color batch exceeds the harness limit")
-    failed = check("native", [ROOT / "build/colors/color_tests"], cases, payload)
-    failed += check("Psi", ["omega", "run", "color_tests.omg"], cases, payload)
+    failed = check("native", [ROOT / "build/tests/colors/color_tests"], cases, payload)
+    failed += check("Psi", ["omega", "run", "--profile", "color", "tests/omega/build.omg"], cases, payload)
     return int(bool(failed))
 
 

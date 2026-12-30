@@ -47,7 +47,7 @@ class International(unittest.TestCase):
 
     def test_framing_and_capacity(self):
         for data in (b"\0", b"\0\1\xff\xff", b"\0\0\0\1", bytes(32768)):
-            result = run([ROOT / "build/url-icu/url_icu"], input=data, stdout=PIPE, timeout=5)
+            result = run([ROOT / "build/targets/url-icu/url_icu"], input=data, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, b""))
         with self.assertRaisesRegex(ValueError, "capacity"):
             native("icu", [("https://faß/" + "x" * 4096, None)])

@@ -62,7 +62,7 @@ def expected(name):
 
 def invoke(payload, code=0, args=('boxes',)):
     with TemporaryDirectory() as cwd:
-        result = run([ROOT / 'build/latin/latin_document', *args], input=payload, cwd=cwd,
+        result = run([ROOT / 'build/targets/latin/latin_document', *args], input=payload, cwd=cwd,
                      env={}, stdout=PIPE, timeout=15)
     if result.returncode != code or (code and result.stdout):
         raise ValueError(f'Expected {code}, got {result.returncode} and {len(result.stdout)} bytes')

@@ -1,0 +1,53 @@
+# Package boundaries
+
+The repository root has one Omega entry, [build.omg](../build.omg).
+`omega build build.omg` produces the offline browser in `build/chromatic`.
+It also works without sibling source checkouts or installed browser libraries.
+The reusable package is [chromatic_engine](../source/build.omg).
+Executables import its public definitions through `{chromatic_engine}`.
+
+| Directory | Responsibility |
+| --- | --- |
+| [source/subsystems](../source/subsystems) | Browser algorithms and data structures. Keep policy decisions and effects explicit at their boundaries. |
+| [source/application](../source/application) | Offline process entry, fixture parsing, session protocol, style and paint orchestration. |
+| [source/tests](../source/tests) | White-box checks requiring private engine declarations. |
+| [targets/hosted](../targets/hosted) | HTTPS fixture policy, Network and Cryptography integration. This target alone grants network services. |
+| [targets/text](../targets/text) | Pinned face, HarfBuzz and integrity bindings, Latin layout and painting, font probes. Pure layout, outline decoding, scan conversion and compositing live in the engine. |
+| [targets/url](../targets/url) | URL corpus protocol, optional ICU provider and internationalized URL applications. Pure URL algorithms live in the engine. |
+| [tests/omega](../tests/omega) | Standalone subsystem checks against the engine package. Each profile chooses one test program and its required services. |
+| [tests](../tests) | Integration tests, pinned corpus runners and differential checks. |
+| [tools/automation](../tools/automation) | Agent-facing browser API with explicit backend selection and scoped handles. |
+| [tools/reference](../tools/reference) | Offline Chromium fixtures and differential probes. |
+
+## Adding a target or test
+
+Keep reusable code in the engine. The engine has no dependency on a
+consumer, reference browser or optional native provider. Keep provider
+bindings with the target that admits their services. Delegate only the
+services needed by that dependency. In particular, the hosted target
+passes network services to Network and passes no network services to
+the renderer.
+
+For another standalone test, add its source under the appropriate
+subsystem in `tests/omega/` and register a named profile in the same
+package. Use an engine-local test when a check needs private declarations.
+A new external dependency or authority boundary can justify a separate
+package in `targets/`. Use the existing package for another configuration
+of the same target. Register the verification commands in
+[the runner](../tools/verify.py) and [the inventory](inventory.json).
+
+Run commands from the repository root. For example, to inspect and run
+the standalone graphics checks for coverage compositing, use
+
+```sh
+omega build --list-profiles tests/omega/build.omg
+omega build --build-dir build/tests/ink --profile ink tests/omega/build.omg </dev/null
+build/tests/ink/ink_tests </dev/null
+omega run --profile ink tests/omega/build.omg </dev/null
+python3 tools/verify.py all --list
+```
+
+Generated test products live under `build/tests/`. Optional applications
+and probes use `build/targets/`. Each build directory belongs to one
+source entry. Historical verification reports preserve their original
+commands and apply to the commits listed in them.

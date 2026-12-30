@@ -1,6 +1,6 @@
 # Unhinted glyph coverage at 20 CSS pixels
 
-The optional `coverage.omg` target turns one [pinned TrueType outline](outlines.md) at a time into a clipped, row-major 8-bit alpha mask. The Omega scan converter makes no foreign calls. The native diagnostic uses the shared `FontIntegrity` capability and OpenSSL SHA-256 before decoding the font. The mask covers one glyph. Page layout, run compositing, hinting, gamma correction and browser pixel matching are outside this test.
+The optional `coverage` target turns one [pinned TrueType outline](outlines.md) at a time into a clipped, row-major 8-bit alpha mask. The Omega scan converter makes no foreign calls. The native diagnostic uses the shared `FontIntegrity` capability and OpenSSL SHA-256 before decoding the font. The mask covers one glyph. Page layout, run compositing, hinting, gamma correction and browser pixel matching are outside this test.
 
 ## Reproduce
 
@@ -10,15 +10,15 @@ The synthetic cases exercise nonzero winding, reversed contours, clipping, exact
 
 ```sh
 export OMEGA_WORKERS=1
-omega build --build-dir build/scan scan_tests.omg </dev/null
-build/scan/scan_tests </dev/null
-omega run scan_tests.omg </dev/null
+omega build --build-dir build/tests/scan --profile scan tests/omega/build.omg </dev/null
+build/tests/scan/scan_tests </dev/null
+omega run --profile scan tests/omega/build.omg </dev/null
 ```
 
 The complete comparison uses the Linux x86-64 toolchain and verified DejaVu Sans and libcrypto files from [shaping.md](shaping.md). It requires [fontTools 4.61.1](https://github.com/fonttools/fonttools/tree/4.61.1) under the MIT license and [NumPy 2.3.5](https://github.com/numpy/numpy/tree/v2.3.5) under the BSD 3-Clause license. Preserve each distribution's notices, including those for bundled components, if packaging these test dependencies.
 
 ```sh
-omega build --build-dir build/coverage coverage.omg </dev/null
+omega build --build-dir build/targets/coverage --profile coverage targets/text/build.omg </dev/null
 python3 tests/coverage.py
 ```
 
@@ -33,7 +33,7 @@ The Python reference asks fontTools to draw the original face into a pen that re
 
 The full face batch fits each glyph's bounding box into the tile. It includes 604,311 nonzero pixels. The second batch places 11 glyphs at five origins each, including the signed extremes, and includes 1,974 nonzero pixels. Seven malformed request or digest checks must reject without output.
 
-The harness writes `build/coverage/face.json` and `build/coverage/clip.json`. Each contains aggregate counts and every differing sample in case and row-major order. A SHA-256 digest pins the raw native masks. A second digest pins the compact JSON list of glyph IDs, origins, pixel locations and both alpha values. Equal totals alone cannot pass. Review any changed location against the source curve before updating a pin.
+The harness writes `build/targets/coverage/face.json` and `build/targets/coverage/clip.json`. Each contains aggregate counts and every differing sample in case and row-major order. A SHA-256 digest pins the raw native masks. A second digest pins the compact JSON list of glyph IDs, origins, pixel locations and both alpha values. Equal totals alone cannot pass. Review any changed location against the source curve before updating a pin.
 
 ## Algorithm and bounds
 
@@ -59,7 +59,7 @@ Invalid input leaves the surface untouched.
 Run the clipping and overlap checks independently of font decoding.
 
 ```sh
-omega build --build-dir build/ink ink_tests.omg </dev/null
-build/ink/ink_tests </dev/null
-omega run ink_tests.omg </dev/null
+omega build --build-dir build/tests/ink --profile ink tests/omega/build.omg </dev/null
+build/tests/ink/ink_tests </dev/null
+omega run --profile ink tests/omega/build.omg </dev/null
 ```
