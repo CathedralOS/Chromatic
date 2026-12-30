@@ -21,8 +21,8 @@ contract separately from the provisional `tokens` trace.
 
 The `tree` command feeds tags and character data directly into an Omega document
 store. Node indices are internal to one document. Text states, decoded references
-and failed end tag prefixes are covered in [DOM tests](../tests/dom.py).
-The [tree runner](../tests/trees.py) compares native and pinned Chromium results
+and failed end tag prefixes are covered in [DOM tests](../tests/html/dom.py).
+The [tree runner](../tests/html/trees.py) compares native and pinned Chromium results
 separately against WPT. Review each changed mismatch before updating the inventory.
 
 The parser now uses a form element pointer and removes an open form without
@@ -53,8 +53,8 @@ only the synthetic root is on the stack.
 
 Native passes all 918 selected WPT cases with scripts disabled. Pinned
 Chromium passes 909. Five failures are in `plain-text-unsafe.dat`.
-The [runner](../tests/trees.py) checks both the indices and the digest of
-the failing trees. The [Blink tests](../tests/blink.py) also check minimized
+The [runner](../tests/html/trees.py) checks both the indices and the digest of
+the failing trees. The [Blink tests](../tests/html/blink.py) also check minimized
 CDATA and RCDATA examples.
 
 | Case | HTML rule and native result | Pinned Chromium | Python html5lib 1.1 |
@@ -74,7 +74,7 @@ In `tests_innerHTML_1.dat` case 76, the fragment is `<input><option>`.
 The [in-body rule for input](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody)
 ignores the start tag when the fragment context is a select element.
 Chromatic and WPT have one option. Pinned Chromium includes the input.
-The [regression test](../tests/blink.py) also checks the token under a
+The [regression test](../tests/html/blink.py) also checks the token under a
 div inside the same context. In a full document the input rule can pop
 an open select and insert the input outside it.
 
@@ -92,7 +92,7 @@ A form end tag pops through the scoped form.
 | 120 | `<form><form>` | Nested forms | One form |
 | 124 | `<form><div></form>x` | Text follows the form | Text stays in the div |
 
-The [Blink regressions](../tests/blink.py) check each output separately.
+The [Blink regressions](../tests/html/blink.py) check each output separately.
 The independent check used parse5 8.0.0 with
 `defaultTreeAdapter.createElement('template', html.NS.HTML, [])` as the
 first argument to `parseFragment`, the fragment as the second and
@@ -103,7 +103,7 @@ first argument to `parseFragment`, the fragment as the second and
 [In head noscript](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inheadnoscript),
 a second `head` start tag is ignored. In `noscript01.dat` case 13 the
 following comment therefore belongs under `noscript`. Pinned Chromium
-places it directly under `head`. The [Blink regression](../tests/blink.py)
+places it directly under `head`. The [Blink regression](../tests/html/blink.py)
 checks both results for `<noscript><head><!--x-->`. With
 `{scriptingEnabled: false}`, parse5 8.0.0 agrees with WPT and Chromatic.
 An `html` start tag takes a different path in case 2. It adds missing
@@ -718,7 +718,7 @@ expects `build/url/url_tests`.
 
 ```sh
 omega build build.omg </dev/null
-python3 tests/trees.py --backend native
+python3 -m tests.html.trees --backend native
 python3 tests/session.py -v
 python3 tests/paint.py -v
 node_path="$(command -v node)"
@@ -774,7 +774,7 @@ with that Omega revision, then run
 python3 tests/session.py
 python3 tests/paint.py
 node --test tests/automation/native.test.mjs
-python3 tests/trees.py --backend native --check-baseline
+python3 -m tests.html.trees --backend native --check-baseline
 python3 -m tests.css.selectors --backend native --check-baseline
 ```
 

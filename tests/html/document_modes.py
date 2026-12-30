@@ -2,8 +2,8 @@
 from subprocess import PIPE, run
 import unittest
 
-from trees import tree
-from corpus import ROOT, UPSTREAM, wpt_file
+from .trees import tree
+from ..corpus import ROOT, UPSTREAM, wpt_file
 
 
 def mode(source):

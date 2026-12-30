@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 from subprocess import PIPE, run, SubprocessError
 
-from corpus import ROOT, INVENTORY, UPSTREAM, wpt_file
+from ..corpus import ROOT, INVENTORY, UPSTREAM, wpt_file
 
 CONTEXTS = UPSTREAM["wpt"]["tree"]["fragment_contexts"]
 
