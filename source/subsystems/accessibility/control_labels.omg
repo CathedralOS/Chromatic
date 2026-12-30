@@ -1,0 +1,149 @@
+use subsystems/dom/attributes.omg;
+use subsystems/dom/identifiers.omg;
+use subsystems/dom/input_state.omg;
+use subsystems/dom/tree.omg;
+use subsystems/infra/ascii.omg;
+
+// At most one direct input and one text node. Explicit labels can
+// also be empty. A missing node has index zero.
+data Children [copy] {
+    valid: bool8;
+    control: u64;
+    text: u64;
+}
+
+machine children(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    label: |tree|::Node
+) -> Children
+    reaches none
+{
+    let a: u64 = label.first;
+    let b: u64 = label.last;
+    mutable result: Children;
+    match {
+        a == 0 && b == 0 -> {
+            result.valid = true;
+        },
+        a == 0 || b == 0 || a >= nodes.length || b >= nodes.length -> {},
+        nodes[a].previous != 0 || nodes[b].next != 0 -> {},
+        a == b && (nodes[a].kind in |tree|::Kind::Text) -> {
+            result.valid = true;
+            result.text = a;
+        },
+        a == b && |tree|::html_named(nodes[a], bytes, "input") -> {
+            result.valid = true;
+            result.control = a;
+        },
+        nodes[a].next != b || nodes[b].previous != a -> {},
+        |tree|::html_named(nodes[a], bytes, "input") && (nodes[b].kind in |tree|::Kind::Text) -> {
+            result.valid = true;
+            result.control = a;
+            result.text = b;
+        },
+        |tree|::html_named(nodes[b], bytes, "input") && (nodes[a].kind in |tree|::Kind::Text) -> {
+            result.valid = true;
+            result.control = b;
+            result.text = a;
+        },
+        _ -> {}
+    };
+    result
+}
+
+data Span [copy] {
+    start: u64;
+    stop: u64;
+}
+
+// Text content comes from a rendered label. Trim the outer collapsible
+// spaces here. The snapshot formatter collapses the internal runs.
+machine trim(
+    bytes: @[u8],
+    start: u64,
+    stop: u64
+) -> Span
+    requires start <= stop, stop <= bytes.length
+    terminates by stop - start
+    reaches none
+{
+    let leading: bool8 = start < stop && |ascii|::space(bytes[start]);
+    let trailing: bool8 = start < stop && |ascii|::space(bytes[stop - 1]);
+    transition {
+        leading -> trim(bytes, start + 1, stop),
+        trailing -> trim(bytes, start, stop - 1),
+        _ -> Span { start: start, stop: stop }
+    }
+}
+
+// Resolve a nonempty for value against the first element with that
+// exact ID. A non-input match blocks any later duplicate input.
+machine target(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    label: |tree|::Node,
+    wrapped: u64
+) -> u64
+    reaches none
+{
+    let id: u64 = match {
+        label.name_end >= label.stop || label.stop > bytes.length -> nodes.length,
+        _ -> match |attributes|::lookup(@bytes[..label.stop], "for", label.name_end + 1) {
+            |attributes|::Lookup::Absent -> match wrapped == 0 {
+                true -> nodes.length,
+                false -> wrapped
+            },
+            |attributes|::Lookup::Value { start, stop } -> match {
+                start > stop || stop > bytes.length -> nodes.length,
+                _ -> match |identifiers|::first_in(nodes, bytes, @bytes[start..stop]) {
+                    |identifiers|::Match::Missing -> 0,
+                    |identifiers|::Match::Found { id as found,.. } -> found,
+                    |identifiers|::Match::Invalid -> nodes.length
+                }
+            },
+            _ -> nodes.length
+        }
+    };
+    id
+}
+
+// The row is the same whether the input has already been visited
+// or is still pending. Publish only after the entire projection passes.
+public machine associate(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    label: |tree|::Node,
+    rows: @mutable [|input_state|::Row]
+) -> bool8
+    requires rows.length == nodes.length
+    reaches none
+{
+    let parts: Children = children(nodes, bytes, label);
+    let text: u64 = parts.text;
+    let id: u64 = target(nodes, bytes, label, parts.control);
+    let ok: bool8 = match {
+        !parts.valid || id >= nodes.length || text >= nodes.length -> false,
+        parts.control != 0 && parts.control != id -> false,
+        id == 0 || !|tree|::html_named(nodes[id], bytes, "input") -> true,
+        rows[id].has_label -> false,
+        text != 0 && (nodes[text].start > nodes[text].stop || nodes[text].stop > bytes.length) -> false,
+        _ -> {
+            rows[id].has_label = true;
+            match rows[id].name_from_aria {
+                true -> {},
+                false -> {
+                    let span: Span = match text == 0 {
+                        true -> Span { start: 0, stop: 0 },
+                        false -> trim(bytes, nodes[text].start, nodes[text].stop)
+                    };
+                    rows[id].name_from_placeholder = false;
+                    rows[id].name_start = span.start;
+                    rows[id].name_end = span.stop;
+                }
+            };
+            true
+        }
+    };
+    ok
+}
