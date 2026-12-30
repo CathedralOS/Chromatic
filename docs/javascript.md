@@ -440,13 +440,18 @@ build/tests/parser/parser_tests </dev/null
 omega run --profile parser tests/omega/javascript/build.omg </dev/null
 ```
 
-Run the [operator and constructor cases](../tests/omega/javascript/expressions.omg)
-separately, including the nesting limit.
+Run the [operator and nesting cases](../tests/omega/javascript/expressions/operators.omg)
+and the [constructor and import cases](../tests/omega/javascript/expressions/calls.omg)
+as separate profiles. Each uses a nonzero exit status to identify a failing
+case. The `u8` status keeps these numbers within the process exit range.
 
 ```sh
 omega build --build-dir build/tests/expressions --profile expressions tests/omega/javascript/build.omg </dev/null
 build/tests/expressions/expressions_tests </dev/null
 omega run --profile expressions tests/omega/javascript/build.omg </dev/null
+omega build --build-dir build/tests/calls --profile calls tests/omega/javascript/build.omg </dev/null
+build/tests/calls/calls_tests </dev/null
+omega run --profile calls tests/omega/javascript/build.omg </dev/null
 ```
 
 Run the [statement cases](../tests/omega/javascript/statements.omg) with their own profile.
