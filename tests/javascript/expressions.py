@@ -14,6 +14,22 @@ def cases():
         yield 'left', f'(a {left} b) {right} c', False
         yield 'right', f'a {left} (b {right} c)', False
 
+    prefixes = ('+', '-', '!', '~', 'typeof', 'void')
+    for prefix, op in product(prefixes, binary):
+        # Exponentiation requires an UpdateExpression to the left.
+        yield 'prefix', f'{prefix} a {op} b', op == '**'
+        yield 'prefix', f'({prefix} a) {op} b', False
+        yield 'prefix', f'a {op} {prefix} b', False
+    for outer, inner in product(prefixes, repeat=2):
+        yield 'prefix', f'{outer} {inner} a ** b', True
+        yield 'prefix', f'a ** {outer} {inner} b', False
+    for prefix, target in product(prefixes, ('x', 'o.x', 'o[f()]', '(x)', 'f().x')):
+        yield 'prefix', f'{prefix} {target} = y', True
+        yield 'prefix', f'({prefix} {target}).x = y', False
+    for prefix, left, right in product(prefixes, ('??', '&&', '||'), ('??', '&&', '||')):
+        mixed = (left == '??') != (right == '??')
+        yield 'prefix', f'a {left} {prefix} b + x {right} c', mixed
+
     targets = ('x', '(x)', '((x))', 'a.b', 'a[b + c]', '(a[b])', '(a + b).x',
                'f().x', 'new C().x', '(x = y).z', '(x, y)[k]')
     restricted = ('eval', '(eval)', 'arguments', '(arguments)')
