@@ -170,6 +170,30 @@ to recognize raw UTF-8 and escaped names with Unicode 18 properties.
 It preserves source bytes and performs no normalization. See the
 [registered comparison](verification.md#unicode-identifier-names).
 
+Use the [token reader](../source/subsystems/javascript/tokens.omg)
+on the full decoded UTF-8 source. Pass zero or the previous token’s
+exclusive end, the Script or Module goal, the current lexical goal and
+the enclosing strictness. Module code is always strict. Each call skips
+trivia, records whether it crossed a line break and reads one token.
+Retain the source for raw bytes at `[start, next)`. For a private name
+the span includes its leading hash. Parser lookahead can rescan the
+same offset with a different goal.
+
+Stop on `End`, `Invalid` or `Unsupported`. The latter two use `next` as
+a diagnostic offset. Never advance past an unsupported regular expression,
+template or unresolved Unicode boundary as though it were punctuation.
+For `scan_with`, supply matching name and numeric lookahead providers.
+The name reader returns offsets relative to its suffix. The token reader
+checks range and forward progress before exposing them to the parser.
+
+Run the integration checks with the `syntax` profile.
+
+```sh
+omega build --build-dir build/tests/syntax --profile syntax tests/omega/build.omg </dev/null
+build/tests/syntax/syntax_tests </dev/null
+omega run --profile syntax tests/omega/build.omg </dev/null
+```
+
 The standalone `lexical` profile runs without the adapter.
 
 ```sh
