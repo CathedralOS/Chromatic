@@ -66,6 +66,9 @@ The [static selector comparison](rendering.md#static-wpt-selector-cases)
 reports unsupported rows separately from cases needing extra setup.
 The [pin verification](verification/73c1f5b/README.md) records focused
 checks on Chromatic `60fef72`, including the network and encoding profiles.
+The [124-command run at 6033387](verification/6033387/README.md)
+passed 123 commands. Two Psi cases in the DOM suite timed out and
+passed separately. The report preserves the original failure.
 The [combined Omega 91593256 run](verification/085de5a/README.md)
 passed all 121 commands on the Chromatic `18684b7` snapshot. Its evidence
 separates command outcomes from case counts and known divergences.
