@@ -808,8 +808,10 @@ Dynamic import syntax checks specifiers and options without loading modules.
 The [expression tree](javascript.md#expression-trees) records token spans
 and precedence for one expression with prefix and binary operators.
 The [primitive operations](javascript.md#primitive-operations) accept
-supplied numbers, booleans, null and undefined. Connect them to the tree
-in an isolated expression evaluator. Continue with remaining semicolon
+supplied numbers, booleans, null and undefined. The isolated
+[expression evaluator](javascript.md#standalone-evaluation) supports
+safe decimal integers, booleans, null and short-circuit evaluation.
+Compare primitive results across engines. Continue with remaining semicolon
 insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972

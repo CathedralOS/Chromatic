@@ -3,8 +3,9 @@
 The native [scanner](../source/subsystems/javascript/) reads decoded UTF-8
 without allocation or I/O. The caller owns the source and retains it
 for the lifetime of all byte spans. Page scripts remain disabled.
-These components recognize syntax. They neither construct a realm nor
-execute code.
+The scanner and parser recognize syntax. A separate
+[standalone evaluator](#standalone-evaluation) computes selected literal
+expressions without a JavaScript realm or access to a document.
 
 ## Reading tokens
 
@@ -489,6 +490,39 @@ browser process, network access or page script.
 omega build --build-dir build/tests/primitives --profile primitives tests/omega/javascript/build.omg </dev/null
 build/tests/primitives/primitives_tests </dev/null
 omega run --profile primitives tests/omega/javascript/build.omg </dev/null
+```
+
+## Standalone evaluation
+
+Call [evaluate](../source/subsystems/javascript/runtime/expression.omg)
+with decoded source and two mutable slices. The first holds tree nodes
+and the second holds pending operations. The caller can reuse both after
+the call, including after an error. A successful `Ready` result owns its
+value. No source bytes or scratch storage escape.
+
+The evaluator validates and lowers the complete expression before reading
+any values. It visits children left to right. For example, `1 || missing`
+returns one without looking up a name. `0 || missing` reports
+`Unsupported` at the identifier. `true || -2 ** 2` reports `Invalid`
+because a syntax error in a skipped operand still invalidates the source.
+A skipped call remains unsupported during tree construction.
+
+[Literal conversion](../source/subsystems/javascript/runtime/literal.omg)
+supports booleans, null and decimal integers through `9_007_199_254_740_991`.
+Numeric separators are allowed. Negation is a separate operation, so
+`1 / -0` gives negative infinity. Use `void 0` to produce Undefined.
+Identifiers including `undefined` need binding resolution. Strings, BigInt,
+fractions, exponents and nondecimal or legacy integer spellings are deferred.
+
+The traversal uses at most two transitions per node. `Limit` covers
+insufficient node or frame capacity and tree builder limits. The
+[evaluator tests](../tests/omega/javascript/runtime/evaluation.omg)
+check the storage boundaries and short circuits as well as results.
+
+```sh
+omega build --build-dir build/tests/evaluation --profile evaluation tests/omega/javascript/build.omg </dev/null
+build/tests/evaluation/evaluation_tests </dev/null
+omega run --profile evaluation tests/omega/javascript/build.omg </dev/null
 ```
 
 ## Verification
