@@ -337,10 +337,12 @@ conversion, rounding, BigInt arithmetic or Test262 execution.
 Use the [pinned Strings checkout](encoding.md) alongside Chromatic.
 Run `python3 tools/verify.py javascript-unicode` to compare six
 [name and token checks](../targets/javascript/tests/names.omg), three
-[string value checks](../targets/javascript/tests/values.omg) and two
+[string value checks](../targets/javascript/tests/values.omg) and four
 [Script checks](../targets/javascript/tests/scripts.omg) in native Omega
-and Psi. The latter cover twelve accepted Scripts, eleven exact syntax error
-offsets and one explicit unsupported outcome. The older `unicode-identifiers` command selects the same suite.
+and Psi. The Script checks cover 32 accepted Scripts, 30 exact syntax error
+offsets and one explicit unsupported outcome. They include property
+escapes in classes, raw UTF-8 ranges, UTF-16 surrogate order and invalid
+UTF-8. The older `unicode-identifiers` command selects the same suite.
 The value tests cover raw and escaped non-ASCII characters, surrogate
 pairs, isolated surrogate escapes, line separators, invalid UTF-8 and
 a one-unit output buffer. A template tail checks raw and cooked values

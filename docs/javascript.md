@@ -111,8 +111,15 @@ In legacy mode each surrogate is a separate UTF-16 unit. Annex B allows
 a shorthand set such as `\d` at either end of a range in legacy mode and
 treats the dash as literal. Unicode mode rejects that range. Under the `u` flag, property escapes
 use the same resolver inside and outside classes. A property can occur
-as a class member but cannot start or end a range. Defer raw non-ASCII
-class atoms and UnicodeSets classes.
+as a class member but cannot start or end a range. Defer UnicodeSets classes.
+
+The optional Strings parser decodes raw UTF-8 class members. In legacy
+mode a supplementary character contributes two UTF-16 units. The first
+can end one range and the second can start another. For example,
+`/[a-😀-z]/` has a reversed second range. Under `u`, the emoji ends the
+first range as a single code point and the next dash is literal. Both
+modes report the original byte position of an invalid range's dash.
+The standalone parser defers raw non-ASCII class members.
 
 The [counted repetition parser](../source/subsystems/javascript/parser/regexp/repetitions.omg)
 compares decimal bounds after stripping leading zeros. It compares
@@ -404,6 +411,8 @@ is invalid, while a destructuring declaration is unsupported. The default
 entry point uses the standalone scanner. Supply the same name and
 lookahead providers as the token reader to `parse_with` for Unicode names.
 Use `parse_with_properties` to supply an additional property resolver.
+Use `parse_with_unicode` to supply all three callbacks and the source
+decoder for raw class members.
 No result implies that the script was executed.
 
 ## Verification
