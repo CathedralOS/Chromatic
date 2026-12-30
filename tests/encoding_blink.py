@@ -4,7 +4,7 @@ import json
 from random import Random
 from subprocess import run
 
-from encoding import CASES, LABEL_PROBES, decoded, web_labels
+from encoding import CASES, decoded, label_probes, single_byte_tables, web_labels
 from corpus import ROOT
 
 rng = Random(0x1252)
@@ -13,13 +13,23 @@ for label in ("utf-8", "utf-16le", "utf-16be", "windows-1252"):
     for prefix in (b"", b"\xef\xbb\xbf", b"\xfe\xff", b"\xff\xfe"):
         for length in (0, 1, 256, 4095):
             inputs.append((label, prefix + rng.randbytes(length)))
+probes = label_probes()
+tables = single_byte_tables()
 for label, codec in web_labels():
-    if codec in LABEL_PROBES:
-        inputs.append(("\t" + label.upper() + "\r ", b"\x80A"))
+    if codec in probes:
+        data = bytes(range(256)) if codec in tables and codec != "windows-1252" else b"\x80A"
+        inputs.append(("\t" + label.upper() + "\r ", data))
+inputs.extend((codec, bytes(range(256))) for codec in tables)
 request = [[name, b64encode(data).decode("ascii")] for name, data in inputs]
-reply = run(["node", "tools/reference/encoding.mjs"], cwd=ROOT, check=True,
-            input=json.dumps(request).encode(), stdout=-1, timeout=60)
-expected = json.loads(reply.stdout)
+expected = []
+for start in range(0, len(request), 128):
+    batch = request[start:start + 128]
+    reply = run(["node", "tools/reference/encoding.mjs"], cwd=ROOT, check=True,
+                input=json.dumps(batch).encode(), stdout=-1, timeout=60)
+    results = json.loads(reply.stdout)
+    if len(results) != len(batch):
+        raise ValueError("Incomplete Chromium encoding batch")
+    expected.extend(results)
 for index, ((label, data), text) in enumerate(zip(inputs, expected, strict=True)):
     actual = decoded(label, data)
     if actual != text:

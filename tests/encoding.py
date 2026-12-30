@@ -47,22 +47,33 @@ def decoded(label, data):
     return reply.stdout.decode("utf-8")
 
 
-def windows_table():
-    # Extract one data array. Never evaluate the upstream JavaScript.
+def single_byte_tables():
+    # Read the 27 indexes as JSON data. Undefined slots signal one
+    # decoding error per byte. Logical Hebrew shares the visual index.
     source = wpt_file(UPSTREAM["wpt"]["single_byte"]).decode()
-    row, = re.findall(r'^  "windows-1252":(\[.*\]),$', source, re.M)
-    points = json.loads(row)
-    if len(points) != 128 or not all(type(p) is int for p in points):
-        raise ValueError("Expected the 128 high bytes of the Windows-1252 index")
-    return "".join(map(chr, [*range(128), *points]))
+    rows = re.findall(r'^  "([^"]+)":(\[.*\]),?$', source, re.M)
+    tables = {}
+    for name, row in rows:
+        points = json.loads(row)
+        if len(points) != 128 or not all(p is None or type(p) is int for p in points):
+            raise ValueError(f"Invalid single-byte index for {name}")
+        tables[name.lower()] = "".join(map(chr, range(128))) + "".join(
+            BAD if p is None else chr(p) for p in points)
+    if len(rows) != 27 or len(tables) != 27:
+        raise ValueError("Single-byte index inventory changed")
+    tables["iso-8859-8-i"] = tables["iso-8859-8"]
+    tables["x-user-defined"] = "".join(chr(b if b < 128 else 0xf780 + b - 128)
+                                        for b in range(256))
+    return tables
 
 
-LABEL_PROBES = {
-    "utf-8": BAD + "A",
-    "utf-16be": chr(0x8041),
-    "utf-16le": chr(0x4180),
-    "windows-1252": "€A",
-}
+def label_probes():
+    return {
+        "utf-8": BAD + "A",
+        "utf-16be": chr(0x8041),
+        "utf-16le": chr(0x4180),
+        **{codec: text[128] + "A" for codec, text in single_byte_tables().items()},
+    }
 
 
 def web_labels():
@@ -72,17 +83,19 @@ def web_labels():
     table, = re.findall(r"^const encodings_table =\s*(\[.*\])\s*;\s*\Z", source, re.S | re.M)
     codecs = [e for section in json.loads(table) for e in section["encodings"]]
     rows = [(label, e["name"].lower()) for e in codecs for label in e["labels"]]
+    probes = label_probes()
     if (len(codecs) != pin["encodings"] or len(rows) != pin["labels"]
             or len(dict(rows)) != len(rows)
-            or sum(codec in LABEL_PROBES for _, codec in rows) != pin["supported_labels"]):
+            or sum(codec in probes for _, codec in rows) != pin["supported_labels"]):
         raise ValueError("Encoding label inventory changed")
     return rows
 
 
 class EncodingTests(unittest.TestCase):
     def test_web_labels(self):
+        probes = label_probes()
         for label, codec in web_labels():
-            if codec not in LABEL_PROBES:
+            if codec not in probes:
                 with self.subTest(unsupported=label):
                     result = invoke(b"\x80A", "decode", label)
                     self.assertEqual((result.returncode, result.stdout), (64, b""))
@@ -92,7 +105,20 @@ class EncodingTests(unittest.TestCase):
                 variants.extend([ws + label, label + ws, ws + label + ws])
             for value in variants:
                 with self.subTest(label=value):
-                    self.assertEqual(decoded(value, b"\x80A"), LABEL_PROBES[codec])
+                    self.assertEqual(decoded(value, b"\x80A"), probes[codec])
+
+    def test_single_byte_indexes(self):
+        for codec, text in single_byte_tables().items():
+            with self.subTest(codec=codec):
+                self.assertEqual(decoded(codec, bytes(range(256))), text)
+
+    def test_non_web_labels(self):
+        for label in ("437", "cp437", "ibm437", "utf-32", "utf32be", "utf32le",
+                      "utf-32be", "utf-32le", "latin1-strict", "iso-8859-1-strict",
+                      " \vISO-8859-2", "KOI8-R\v ", "x-user-defined\v"):
+            with self.subTest(label=label):
+                result = invoke(b"\xef\xbb\xbfOK", "decode", label)
+                self.assertEqual((result.returncode, result.stdout), (64, b""))
 
     def test_label_boundaries(self):
         for value in (" \n\t", "utf 8", "utf-8\v", "\u00a0latin1", "utf-8\uFEFF",
@@ -106,11 +132,13 @@ class EncodingTests(unittest.TestCase):
     def test_decoders(self):
         for label, data, expected in CASES:
             with self.subTest(label=label, size=len(data), prefix=data[:8]):
-                self.assertEqual(decoded(label, data), windows_table() if expected is None else expected)
+                self.assertEqual(decoded(label, data), single_byte_tables()["windows-1252"] if expected is None else expected)
 
     def test_size(self):
         self.assertEqual(decoded("UtF-8", b"\x80" * 65536), BAD * 65536)
         self.assertEqual(decoded("windows-1252", b"\x80" * 65536), "€" * 65536)
+        self.assertEqual(decoded("x-user-defined", b"\xff" * 65536), "\uf7ff" * 65536)
+        self.assertEqual(decoded("iso-8859-3", b"\xa5" * 65536), BAD * 65536)
         for mode in ("decode", "png"):
             result = invoke(b"x" * 65537, mode, "utf-8")
             self.assertEqual((result.returncode, result.stdout), (64, b""))
@@ -129,6 +157,7 @@ class EncodingTests(unittest.TestCase):
         self.assertTrue(reference.stdout.startswith(b"\x89PNG"))
         for label, data in (("windows-1252", html.encode("cp1252")),
                             (" ISO-8859-1 ", html.encode("cp1252")),
+                            ("ISO-8859-15", html.encode("iso8859-15")),
                             ("utf-16be", html.encode("utf-16-be")),
                             ("utf-8", b"\xff\xfe" + html.encode("utf-16-le"))):
             with self.subTest(label=label):

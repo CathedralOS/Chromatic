@@ -25,19 +25,26 @@ An independent Psi smoke test uses
 printf '\200\201' | omega run targets/encoding/build.omg -- decode windows-1252
 ```
 
-The two input bytes decode to U+20AC and U+0081. The engine's
-[label resolver](../source/subsystems/encoding/labels.omg) implements the
-[Encoding Standard](https://encoding.spec.whatwg.org/#concept-encoding-get)
-for the four decoders here. It trims leading and trailing ASCII whitespace
-and ignores ASCII case. Vertical tab and nonbreaking space are significant.
-The command accepts at most 1,024 label bytes, including whitespace.
+The two input bytes decode to U+20AC and U+0081. The
+[document adapter](../targets/encoding/document.omg) uses the pinned
+Strings registry for [web encoding labels](https://encoding.spec.whatwg.org/#concept-encoding-get).
+It accepts 184 labels for 32 decoders. It ignores ASCII case and leading
+and trailing Infra ASCII whitespace. Vertical tab and nonbreaking space
+are significant. A label can contain up to 1,024 bytes including whitespace.
+The core browser and its accessibility checks continue to work without
+Strings. Their [label checks](../source/subsystems/encoding/labels.omg)
+remain independent of this optional target.
 
-| Decoder | Label count | Examples |
-| --- | ---: | --- |
-| Windows-1252 | 17 | `windows-1252`, `ascii`, `iso-8859-1`, `latin1` |
-| UTF-8 | 6 | `utf-8`, `utf8` |
-| UTF-16LE | 7 | `utf-16le`, `utf-16`, `unicode` |
-| UTF-16BE | 2 | `utf-16be`, `unicodefffe` |
+| Family | Decoders | Labels |
+| --- | ---: | ---: |
+| UTF-8, UTF-16LE and UTF-16BE | 3 | 15 |
+| Windows-1252 including `ascii`, `iso-8859-1` and `latin1` | 1 | 17 |
+| Other indexed single-byte encodings, including both Hebrew variants | 27 | 151 |
+| `x-user-defined` | 1 | 1 |
+
+The 44 remaining web labels name seven multibyte encodings and the
+replacement encoding. The adapter also rejects the library's ten extended
+labels for CP437, UTF-32 and strict Latin-1.
 
 An unknown or unsupported explicit label fails before decoding, even for
 input with a byte order mark. The [adapter](../targets/encoding/document.omg)
@@ -55,16 +62,19 @@ Successful decoding alone does not guarantee a renderable document.
 
 ## Evidence
 
-* [Native tests](../tests/encoding.py) check all 256 single-byte inputs
-  against ASCII and the pinned WPT Windows-1252 index. The runner extracts
-  JSON data from checksum-verified WPT resources without running the
-  JavaScript harness. Of 228 labels for 40 encodings, 32 supported labels
-  each have 17 spelling and whitespace cases. The other 196 must fail
-  explicitly. Tests also cover empty input, size boundaries, invalid
+* [Native tests](../tests/encoding.py) check all 256 bytes for each of 29
+  single-byte decoders. The runner reads JSON data from 27 checksum-verified
+  WPT indexes without executing JavaScript. ISO-8859-8-I shares the
+  ISO-8859-8 index. `x-user-defined` maps its high bytes to U+F780 through
+  U+F7FF. Undefined index entries produce one U+FFFD per byte.
+* The WPT label table covers 228 labels for 40 encodings. Each of 184
+  supported labels has 17 spelling and whitespace variants. The remaining
+  44 must fail explicitly. Tests cover empty input, size boundaries, invalid
   labels, BOM precedence and PNG equivalence with the UTF-8 path.
-* [Differential tests](../tests/encoding_blink.py) run 21 directed cases
-  plus 64 deterministic byte sequences and 32 mixed-whitespace uppercase
-  labels, for 117 comparisons. The [offline page](../tools/reference/encoding.mjs)
-  selects the effective encoding by signature, then uses Chromium's
-  `TextDecoder` to consume the signature and decode the original bytes.
-  This comparison covers scalar output. HTML encoding discovery remains open.
+* [Differential tests](../tests/encoding_blink.py) run 21 directed cases,
+  64 deterministic byte sequences, 184 mixed-whitespace uppercase labels
+  and 29 full byte ranges for 298 comparisons. The
+  [offline page](../tools/reference/encoding.mjs) selects the effective
+  encoding by signature, then uses Chromium's `TextDecoder` to consume the
+  signature and decode the original bytes. This comparison covers scalar
+  output. HTML encoding discovery remains open.
