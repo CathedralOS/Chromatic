@@ -370,3 +370,25 @@ await withOrigin({backend: 'native', origin, peer, caFile}, async browser => {
 Use `page.navigateURL(url)` for a new absolute URL. An abort signal
 passed as `signal` to withOrigin ends network access for all its pages.
 Cached snapshots and local page actions may still be used until teardown.
+
+A live page also supports `back()`, `forward()`, `reload()` and
+`history()`. To observe an attempt without logging its URL, subscribe
+before calling `openURL`. See [event limits](../../docs/origin.md#history-and-network-events).
+
+```js
+const events = browser.networkEvents();
+try {
+  const page = await browser.openURL(origin + '/');
+  const {id} = await page.navigation();
+  for await (const event of events) {
+    if (event.missed) throw new Error('Incomplete network event history');
+    if (event.id === id && event.kind === 'response') {
+      console.log(event.version, event.bytes, event.durationMs);
+      break;
+    }
+  }
+  await page.close();
+} finally {
+  await events.return();
+}
+```

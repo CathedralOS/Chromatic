@@ -45,7 +45,7 @@ Only a complete HTTP/1.1 or HTTP/2 200 response of type `text/html` or
 These MIME spellings are exact. On rejection the old document and its
 handles survive. Network may have already processed cookies or HSTS
 from a response. A successful replacement invalidates prior handles.
-`navigation()` returns the final request URL, redirect count, HTTP version
+`navigation()` returns a session-local ID, final request URL, redirect count, HTTP version
 (1 or 2) and the observed SHA-256 of the decoded bytes. That digest is
 computed after receipt. Treat URLs, digests and page contents as private.
 
@@ -73,3 +73,29 @@ redirects, stale links, MIME and UTF-8 failures, IPv6, HTTP/2 HSTS
 upgrade with a Unicode path, and socket closure on active cancellation.
 The cancellation test waits for the peer to receive a request before
 aborting it and checks the next queued request never reaches the peer.
+
+## History and network events
+
+Each page retains up to 64 final request URLs, including the current one.
+`await page.history()` returns a frozen snapshot with `index` and `urls`.
+`back()`, `forward()` and `reload()` issue a fresh GET through the same
+checks. They replace the selected URL with the new final destination on
+success. Failed requests leave the history position unchanged. A new
+navigation after back discards the forward entries. Local replacement
+clears the list. There is no saved DOM, scroll, form or response cache.
+History may contain sensitive query parameters.
+
+Use `const events = browser.networkEvents()` before opening the first URL.
+One async reader per session receives navigation attempts across all
+pages. Each start has an `id` scoped to the session. Terminal events are
+`response`, `failure` or `abort` with the same ID and elapsed `durationMs`.
+Response events include the final HTTP version, redirects and decoded
+byte count. Match the ID to the document's navigation result. A response
+records delivery to the adapter. Opening the document can still fail.
+Events omit URLs, payloads, hashes, headers and credentials.
+
+Only a dequeued, well-formed request begins a measurement. Events cover
+the whole redirect chain. Up to 128 events wait for the reader. A slow
+reader loses the oldest events and sees the loss count as `missed` on
+the next event. Call `await events.return()` to unsubscribe. Session exit
+drops unread events and completes a pending read.

@@ -4,6 +4,8 @@
 export async function openPage(create, assertActive, html, loader, navigation = null, live = false) {
   let current = await create(html);
   let queue = Promise.resolve();
+  const entries = live ? [navigation.requestURL] : [];
+  let cursor = entries.length - 1;
 
   function enqueue(task) {
     const result = queue.then(() => {
@@ -34,6 +36,24 @@ export async function openPage(create, assertActive, html, loader, navigation = 
   async function navigate(previous, name, destination) {
     const next = await loader(name, destination);
     await replace(previous, next.html, next.navigation);
+    if (live) {
+      entries.length = cursor + 1;
+      entries.push(navigation.requestURL);
+      if (entries.length > 64) entries.shift();
+      cursor = entries.length - 1;
+    }
+    return navigation;
+  }
+
+  // Refetch the final URL under today's grant and session policy. Do not
+  // retain response bodies, DOM state, handles or prior credentials.
+  async function travel(previous, delta) {
+    const index = cursor + delta;
+    if (index < 0 || index >= entries.length) throw new Error('No history entry');
+    const next = await loader(entries[index]);
+    await replace(previous, next.html, next.navigation);
+    entries[index] = navigation.requestURL;
+    cursor = index;
     return navigation;
   }
 
@@ -44,8 +64,16 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     press: (handle, code) => enqueue(doc => doc.press(handle, code)),
     insertText: (handle, text) => enqueue(doc => doc.insertText(handle, text)),
     screenshot: () => enqueue(doc => doc.screenshot()),
-    replaceContent: html => enqueue(previous => replace(previous, html, null)),
+    replaceContent: html => enqueue(async previous => {
+      await replace(previous, html, null);
+      entries.length = 0;
+      cursor = -1;
+    }),
     ...(live && {
+      history: () => enqueue(() => Object.freeze({index: cursor, urls: Object.freeze([...entries])})),
+      back: () => enqueue(previous => travel(previous, -1)),
+      forward: () => enqueue(previous => travel(previous, 1)),
+      reload: () => enqueue(previous => travel(previous, 0)),
       navigation: () => enqueue(() => navigation),
       navigateURL: url => enqueue(previous => navigate(previous, url)),
       follow: handle => enqueue(previous => {
@@ -63,6 +91,8 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     }),
     close: () => enqueue(doc => {
       current = null;
+      navigation = null;
+      entries.length = 0;
       return doc.close();
     }),
   };

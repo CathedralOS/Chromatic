@@ -304,7 +304,7 @@ request sequence, including the rejected digest. Optional [per-hop timing](hoste
 adds HTTP status, version, byte counts and timing to verified navigation
 results. [Trusted origin sessions](origin.md) support live HTTPS links,
 private cookies, HSTS and cancellation for a single numeric peer. Live
-event subscriptions, unrestricted browsing, history and persistent storage
+network events and per-page history are available. Unrestricted browsing and persistent storage
 remain open.
 The [WPT image runner](../tests/reftests.py) starts with three infrastructure
 pairs. The first differs by exactly 100 pixels with maximum channel delta

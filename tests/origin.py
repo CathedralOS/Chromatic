@@ -167,6 +167,14 @@ class Origin(unittest.TestCase):
             work.result(timeout=10)
         self.assertEqual([p for p, _, _ in self.seen], ["/secure", "/caf%C3%A9?q=%E9%9B%AA"])
 
+    def test_history(self):
+        self.serve("127.0.0.1")
+        self.run_agent("history")
+        self.assertEqual([p for p, _, _ in self.seen], [
+            "/start", "/docs/index", "/form", "/docs/index", "/form", "/form",
+            "/docs/index", "/plain", "/next",
+        ])
+
     def test_limits(self):
         self.serve("127.0.0.1")
         self.run_agent("limits")
