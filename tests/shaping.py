@@ -99,16 +99,21 @@ def native(font, text, code=0):
     return list(struct.iter_unpack(">IIiiii", process.stdout))
 
 
-def check():
-    verified(HB)
-    verified(CRYPTO)
-    font = verified(FONT)
+def corpus():
     words = [*EXPECTED, "A V", "a\u0323\u0301", "cafÉ", "fi", "Hello, 123!", "Áw",
              "p\u0303", "ß", "A'B", "a" * 256, "é" * 128, "".join(map(chr, range(32, 127))),
              "".join(chr(k) for k in range(192, 256) if k not in (215, 247))]
     rng = Random(17)
     alphabet = " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZÄéüß"
     words.extend("".join(rng.choice(alphabet) for _ in range(rng.randint(1, 120))) for _ in range(50))
+    return words
+
+
+def check():
+    verified(HB)
+    verified(CRYPTO)
+    font = verified(FONT)
+    words = corpus()
     for word, expected in zip(words, oracle(font, words), strict=True):
         observed = native(font, word.encode())
         if observed != expected or (word in EXPECTED and observed != EXPECTED[word]):

@@ -191,8 +191,10 @@ The [explicit HarfBuzz target](shaping.md) shapes one LTR Latin run
 at 20px. Run `python3 tools/verify.py shaping` on the pinned system.
 The diagnostic covers 69 runs against direct C arrays, including six
 fixed regression vectors, plus 14 rejection cases. This uses one library
-through two interfaces. Compare geometry against pinned Blink before
-integrating with layout. Font fallback, bidi and rasterization remain open.
+through two interfaces. A separate `shaping-reference` profile matches
+all 69 canvas, range and max-content widths plus the per-run glyph
+counts against pinned Chromium. Preserve 1/512px precision through the
+run and round the total up once to the 1/64px layout grid. Font fallback, bidi and rasterization remain open.
 
 The [agent API](../tools/automation/README.md) exposes screenshots on
 both backends. Each native session now keeps a parsed document alive

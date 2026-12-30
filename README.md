@@ -46,7 +46,9 @@ three. Only the separate [hosted profile](#opt-in-https-fixture-rendering)
 runs the network-enabled HTTPS fixture target. The separate
 [shaping profile](docs/shaping.md) exercises a Linux x86-64 native
 HarfBuzz boundary with pinned DejaVu Sans. Run `python3 tools/verify.py shaping`
-with the documented system libraries. The pure glyph decoder runs under
+with the documented system libraries. Add the pinned Chromium installation
+and use `python3 tools/verify.py shaping-reference` to compare text widths
+and glyph counts. The pure glyph decoder runs under
 `native` and `all`. The catalogue checks all declared test commands, implementation paths and dependency edges
 before execution. Each run creates a private directory under `build/` with
 individual logs and a `report.json` updated after each command. A failed
