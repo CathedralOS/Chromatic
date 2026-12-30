@@ -45,9 +45,9 @@ function attachments(bytes) {
   return count ? bytes : undefined;
 }
 
-function navigationGrants(origin, peers, http3Source, stylesheets) {
+function navigationGrants(origin, peers, http3Source, stylesheets, pageCache) {
   const approved = new Set([origin]);
-  const args = [stylesheets ? 'site-styles' : 'sites'];
+  const args = [stylesheets ? 'site-styles' : (http3Source && pageCache ? 'site-cache' : 'sites')];
   if (!Array.isArray(peers) || peers.length < 1 || peers.length > 7) throw new TypeError('Invalid navigation grants');
   const count = peers.length;
   for (let siteIndex = 0; siteIndex < count; siteIndex++) {
@@ -166,13 +166,14 @@ export async function withOrigin(options, run) {
   if (transfer && (cors || tunnel || resolver || shared || subscription || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible transfer grant');
   }
-  if (typeof pageCache !== 'boolean' || (pageCache && (http3 || resolver || tunnel || serverEvents || webSockets ||
+  if (typeof pageCache !== 'boolean' || (pageCache && (resolver || tunnel || serverEvents || webSockets ||
+      (http3 && (http3AlternativePort !== undefined || 'doq' in options)) ||
       shared || subscription || stylesheets || cors || transfer))) {
     throw new TypeError('Invalid page cache grant');
   }
   const alternate = http3AlternativePort !== undefined;
   const sites = 'navigationOrigins' in options
-    ? navigationGrants(origin, options.navigationOrigins, http3Source, stylesheets)
+    ? navigationGrants(origin, options.navigationOrigins, http3Source, stylesheets, pageCache)
     : undefined;
   if (sites && (credentials !== 'omit' || (!pageCache && !http3 && !stylesheets) || resolver || alternate ||
       cors || transfer || shared || subscription || webSockets || serverEvents || tunnel)) {

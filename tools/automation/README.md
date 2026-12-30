@@ -703,7 +703,9 @@ try {
 
 The [page cache](../../docs/origin.md#private-page-cache) is opt-in on
 a direct numeric HTTPS grant. The server controls freshness. Reload
-always contacts the peer and can use a conditional GET.
+always contacts the peer and can use a conditional GET. Add
+`http3Source` for HTTP/3. The cache keeps only the active origin.
+An alternative port cannot participate.
 
 ```js
 import {withOrigin} from './tools/automation/origin.mjs';
@@ -737,7 +739,8 @@ await withOrigin({
 
 To load sheets over TCP, replace `pageCache: true` with
 `stylesheets: true` above. For HTTP/3 grant a local source address in
-the same family as every peer and leave the page cache disabled.
+the same family as every peer. Keep `pageCache: true` for cached
+navigation or replace it with `stylesheets: true` for linked sheets.
 On either transport only the final document's own origin may serve
 sheets. The grant never extends to cross-origin subresources.
 

@@ -3,6 +3,15 @@ import gzip
 from http.server import BaseHTTPRequestHandler
 
 
+EXPECTED = [
+    ("/item", None, None), ("/item", '"item"', None),
+    ("/item?q=1", None, None), ("/item?q=1", '"item"', None),
+    ("/private", None, None), ("/private", None, None),
+    ("/sign-in", None, None), ("/item", None, "login=yes"),
+    ("/item", None, "login=yes"), ("/item", None, None),
+]
+
+
 class CachePeer(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import {withOrigin} from '../tools/automation/origin.mjs';
 
-const [origin, peer, caFile] = process.argv.slice(2);
-const grant = {backend: 'native', origin, peer, caFile, credentials: 'same-origin', pageCache: true};
+const [origin, peer, caFile, http3Source] = process.argv.slice(2);
+const grant = {backend: 'native', origin, peer, caFile, credentials: 'same-origin', pageCache: true, http3Source};
 for (const change of [{pageCache: 1}, {stylesheets: true}, {serverEvents: true}, {webSockets: true},
-                      {http3Source: peer}, {profileEventSource: origin + '/events'}]) {
+                      {http3AlternativePort: 443}, {profileEventSource: origin + '/events'}]) {
   await assert.rejects(withOrigin({...grant, ...change}, () => assert.fail()), /grant/);
 }
 
@@ -17,7 +17,7 @@ await withOrigin(grant, async browser => {
   async function check(expected) {
     const info = await page.navigation();
     assert.equal(info.cacheStatus, expected);
-    assert.equal(info.version, 1);
+    assert.equal(info.version, http3Source ? 3 : 1);
     assert.equal((await events.next()).value.kind, 'start');
     const response = (await events.next()).value;
     assert.equal(response.kind, 'response');
