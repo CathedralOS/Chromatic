@@ -55,6 +55,13 @@ number of visits by the node count. Only the
 [tree diagnostic](../source/application/dump.omg) explicitly walks
 detached contents.
 
+The CSS [compound matcher](../source/subsystems/css/selectors.omg) is shared
+by stylesheets and [document queries](../source/subsystems/css/query.omg).
+Keep the token scanner and relationship walks in
+[CSS matching](../source/subsystems/css/matching/). They read DOM nodes
+without acquiring storage or process services. Queries own the temporary
+compound spans. Stylesheet rules retain their own selector offsets.
+
 Shared web primitives belong in [Infra](../source/subsystems/infra/ascii.omg).
 For example, the HTML tokenizer receives normalized newlines, while a
 decoded attribute can contain CR. Both use the Infra definition of ASCII
