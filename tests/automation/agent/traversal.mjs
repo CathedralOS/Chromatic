@@ -56,3 +56,59 @@ export async function checkTraversal(options) {
     await focused(null);
   });
 }
+
+export async function checkTabIndex(options) {
+  await withBrowser(options, async browser => {
+    // DOM order and keyboard order differ. Two controls tie for second
+    // priority and one disabled control shares the first priority.
+    const page = await browser.open(
+      '<input aria-label="Default" value="abc">' +
+      '<input aria-label="A" type=checkbox tabindex=" +02x">' +
+      '<input aria-label="Negative" type=checkbox tabindex="-1">' +
+      '<input aria-label="First" readonly tabindex="1">' +
+      '<input aria-label="Skip" disabled type=checkbox tabindex="1">' +
+      '<input aria-label="B" type=checkbox tabindex=2>' +
+      '<input aria-label="Zero" type=checkbox tabindex="-0">' +
+      '<input aria-label="Last" type=checkbox tabindex="2147483646">' +
+      '<input aria-label="Overflow" type=checkbox tabindex="2147483648">');
+    const before = await page.snapshot();
+    const handles = new Map(before.nodes.filter(n => ['textbox', 'checkbox'].includes(n.role))
+      .map(n => [n.name, n.handle]));
+    const nodes = (await page.queryAll('input')).nodes;
+    const names = ['Default', 'A', 'Negative', 'First', 'Skip', 'B', 'Zero', 'Last', 'Overflow'];
+    assert.deepEqual([...handles.keys()], names);
+    const expected = ['First', 'A', 'B', 'Last', 'Default', 'Zero', 'Overflow'];
+    for (const [key, order] of [['Tab', expected], ['Shift+Tab', [...expected].reverse()]]) {
+      for (let i = 1; i < order.length; i++) {
+        await page.press(handles.get(order[i - 1]), key);
+        assert.deepEqual(await page.query(':focus-visible'), nodes[names.indexOf(order[i])]);
+      }
+    }
+    assert.deepEqual(await page.selection(handles.get('Default')), {start: 0, end: 3});
+    // A negative index allows explicit focus. The next key then searches
+    // in document order, including positive indices.
+    await page.focus(handles.get('Negative'));
+    assert.deepEqual(await page.query(':focus'), nodes[2]);
+    await page.press(handles.get('Negative'), 'Tab');
+    assert.deepEqual(await page.query(':focus'), nodes[3]);
+    await page.press(handles.get('Negative'), 'Shift+Tab');
+    assert.deepEqual(await page.query(':focus'), nodes[1]);
+    await assert.rejects(page.press(handles.get('Skip'), 'Tab'), /Disabled/);
+    const after = await page.snapshot();
+    assert.deepEqual(after.nodes.map(n => n.handle), before.nodes.map(n => n.handle));
+    assert.equal(find(after, 'checkbox', 'A').focused, true);
+    assert.equal(find(after, 'checkbox', 'Negative').checked, 'false');
+    assert.equal(await page.getAttribute(nodes[1].handle, 'tabindex'), ' +02x');
+
+    // Reduced divergence. Both engines visit the largest positive index
+    // forward. Pinned Chromium skips it when leaving the zero group in
+    // reverse. Native follows HTML ordering and the Firefox 153 result.
+    await page.replaceContent('<input id=a tabindex=2><input id=b tabindex=2147483647><input id=c>');
+    const fields = (await page.snapshot()).nodes.filter(node => node.role === 'textbox');
+    const [a, b] = (await page.queryAll('input')).nodes;
+    await page.press(fields[0].handle, 'Tab');
+    assert.deepEqual(await page.query(':focus'), b);
+    await page.press(fields[2].handle, 'Shift+Tab');
+    assert.deepEqual(await page.query(':focus'), options.backend === 'chromium' ? a : b);
+  });
+}

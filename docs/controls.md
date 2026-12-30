@@ -97,17 +97,38 @@ omega run --profile edit tests/omega/build.omg </dev/null
 
 [Traversal](../source/subsystems/input/focus_order.omg) starts at the
 requested control and walks the projected input chain in document order.
-Only default tab order in one unstyled row is supported. The projection
-rejects `tabindex`. Layout must validate the entire line. Disabled controls
+Layout must validate the entire unstyled line. Disabled controls
 are skipped. Read-only fields participate and remain protected from edits.
 Entering a checkbox gives it keyboard focus without toggling it.
+
+The [input tab index parser](../source/subsystems/html/navigation/tab_index.omg)
+accepts leading ASCII space, an optional sign and an initial decimal digit
+sequence. Missing digits or signed 32-bit overflow give the default zero.
+Positive indices come first in ascending order, then zero and omitted
+indices. Document order breaks ties. A negative index excludes an input
+from that sequence. From an explicitly focused negative input, search in
+document order for the next eligible control. Neither operation reorders
+the DOM or accessibility records.
+
+The three-field fixture `<input id=a tabindex=2><input id=b tabindex=2147483647><input id=c>`
+isolates a disagreement. Tab from `a` reaches `b` everywhere. Shift+Tab
+from `c` reaches `a` on pinned Chromium and `b` on native and
+[pinned Firefox](../tests/reference/focus.py). Native preserves
+[HTML tab order](https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute)
+for the largest positive index. The test records both outcomes so a
+change in Chromium prompts review. Run `python3 -m tests.reference.focus -v`
+with the Firefox pin for this boundary and its two neighbors.
 
 Entering a text input selects the full live value, including on a return
 visit after editing. The same 4,096-byte limit applies. An unsupported
 destination leaves the previous focus and selection intact. At either
 edge the native session clears focus. It has no browser UI focus cycle.
 
-The [shared test](../tests/automation/agent/traversal.mjs) checks both
+The [wire test](../tests/automation/session/traversal.py) checks 750
+requests over all 125 combinations of three inputs with five possible
+states each (disabled, negative, zero, one or two). It compares a
+separately sorted list with the one-pass native search. The
+[shared test](../tests/automation/agent/traversal.mjs) checks both
 directions, the first exit at each edge, focus selectors, accessibility
 records and replacement text on both backends. On the pinned Linux build,
 repeated targeted key presses at an edge can eventually return from

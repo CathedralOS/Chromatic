@@ -1,4 +1,4 @@
-import {checkTraversal} from '../agent/traversal.mjs';
+import {checkTabIndex, checkTraversal} from '../agent/traversal.mjs';
 import {checkRanges, checkSelection} from '../agent/selection.mjs';
 import {checkFill} from '../agent/fill.mjs';
 import assert from 'node:assert/strict';
@@ -49,3 +49,4 @@ test('selectText preserves and replaces Unicode fields', () => checkSelection(op
 test('selectText validates and replaces Unicode ranges', () => checkRanges(options));
 
 test('Tab and Shift+Tab traverse unicode controls', () => checkTraversal(options));
+test('tabindex orders unicode controls without changing DOM order', () => checkTabIndex(options));
