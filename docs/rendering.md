@@ -392,7 +392,7 @@ HTML excludes both, as do native and Firefox. The [differential tests](../tests/
 check the ordered positions in each engine, including negated,
 adjacent and enabled selectors.
 
-The [form state matcher](../source/subsystems/css/matching/controls.omg)
+The [form state matcher](../source/subsystems/html/forms/disabled.omg)
 supports `:enabled` and `:disabled` on HTML buttons, inputs, textareas,
 selects, fieldsets, options and option groups. A disabled fieldset
 exempts the subtree of its first legend child. Each outer fieldset
