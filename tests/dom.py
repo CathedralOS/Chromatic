@@ -261,6 +261,23 @@ class DocumentTests(unittest.TestCase):
 |           <td>
 |             "A"''')
 
+    def test_ignored_doctype_ends_table_text(self):
+        for declaration in ('<!doctype html>', '<!DOCTYPE>', '<!doctype x PUBLIC "id">'):
+            with self.subTest(declaration=declaration):
+                source = '<table>  ' + declaration + 'x</table>'
+                self.assertEqual(tree(source), SHELL + '''
+|     "x"
+|     <table>
+|       "  "''')
+                source = '<table>x' + declaration + '  </table>'
+                self.assertEqual(tree(source), SHELL + '''
+|     "x"
+|     <table>
+|       "  "''')
+
+    def test_ignored_doctype_after_pre(self):
+        self.assertEqual(tree('<pre><!doctype html>\nX'), SHELL + '\n|     <pre>\n|       "\nX"')
+
     def test_table_text(self):
         # A nonspace in the second input chunk changes where all preceding
         # spaces in the pending run belong. EOF must flush the final run.
