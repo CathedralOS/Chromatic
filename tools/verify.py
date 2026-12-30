@@ -114,6 +114,7 @@ def checks():
     yield "quic", "python3 tests/quic.py -v"
     yield "quic-dnssec", "omega build --build-dir build/targets/origin_quic_dnssec --profile dnssec targets/origin_quic/build.omg </dev/null"
     yield "quic-dnssec", "python3 tests/origin_quic_dnssec.py -v"
+    yield "gecko-reference", "python3 -m tests.css.query_gecko"
     yield "reference", "python3 -m tests.css.query_blink -v"
     yield "reference", "python3 -m tests.css.selectors --backend chromium --check-baseline"
     yield "reference", "python3 tests/ahem.py --backend chromium"
@@ -327,7 +328,7 @@ def check_dependencies(suite, upstream):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
-        "encoding", "encoding-reference",
+        "encoding", "encoding-reference", "gecko-reference",
         "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
     ))
@@ -347,7 +348,7 @@ def main():
         selected.add("shaping")
     if args.suite == "all":
         selected = {"build", "native", "icu", "reference"}
-    if selected & {"native", "reference", "hosted", "dnssec", "quic", "quic-dnssec", "encoding"}:
+    if selected & {"native", "reference", "gecko-reference", "hosted", "dnssec", "quic", "quic-dnssec", "encoding"}:
         selected.add("build")
     steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
              for group, command in checks() if group in selected]
@@ -372,6 +373,9 @@ def main():
         "pins": {name: record["commit"] for name, record in data["upstream"].items() if "commit" in record},
         "omega_sha256": digest(compiler), "steps": steps,
     }
+
+    if "gecko-reference" in selected:
+        report["gecko"] = data["upstream"]["gecko"]
 
     if selected & {"shaping", "latin"}:
         report["shaping_inputs"] = data["upstream"]["latin_shaping"]["sha256"]

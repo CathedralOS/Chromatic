@@ -5,24 +5,12 @@ import unittest
 
 from ..corpus import ROOT, UPSTREAM
 from .queries import query
+from .foreign import mixed_elements
 from ..rendering.reference import capture
 
 
 class DocumentQueries(unittest.TestCase):
     def test_foreign_elements(self):
-        html = ('<a>HTML</a><svg><a class=Blue></a><lineargradient/><a id=Two></a>'
-                '<foreignObject><div></div></foreignObject></svg><math><mi>x</mi>'
-                '<mi class=Blue>y</mi></math><template><svg/></template>')
-        selectors = [
-            '*', 'a', 'A', 'SVG', 'math', 'MI', 'lineargradient', 'linearGradient',
-            'LINEARGRADIENT', r'linear\47 radient', 'foreignObject', 'FOREIGNOBJECT',
-            'svg > A', '*|SVG', '|a', '*|a', '#two', '.blue', '.Blue', 'a#Two',
-            'svg + math', 'svg ~ template', 'math > MI:only-of-type', 'svg > :nth-child(odd)',
-            'a:nth-of-type(2)', 'a:nth-last-of-type(2)', 'svg:only-of-type', 'svg :is(a,div):empty',
-            'svg > a + lineargradient', 'math > mi:first-of-type', 'svg > a ~ #Two',
-            ':root > body > :where(SVG,MATH)', 'foreignobject > div:only-child', ':not(A, div)',
-            ':scope > body > svg :last-child', 'svg > :first-child + *', 'svg + math mi + mi',
-        ]
         # HTML 4.16.2 and Firefox 153 preserve foreign type case.
         # Pin *both* ordered results for every observed Chromium difference.
         differences = {
@@ -33,9 +21,10 @@ class DocumentQueries(unittest.TestCase):
             'foreignobject > div:only-child': ([], [9]),
             ':not(A, div)': ([0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13], [0, 1, 2, 4, 6, 8, 10, 11, 12, 13]),
         }
-        self.assertTrue(differences.keys() <= set(selectors))
-        self.compare([{"html": prefix + html, "selectors": selectors} for prefix in ("<!doctype html>", "")],
-                     differences=differences)
+        inputs = mixed_elements()
+        for item in inputs:
+            self.assertTrue(differences.keys() <= set(item["selectors"]))
+        self.compare(inputs, differences=differences)
 
     def test_documents(self):
         doctypes = ("", "<!doctype html>",
