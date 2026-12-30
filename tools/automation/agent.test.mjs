@@ -274,3 +274,44 @@ test('native and Chromium text edits preserve each caret and transfer focus', as
   assert.equal(expected.at(-1).nodes[1].value, '雪 🌍 cXtwoé');
   assert.deepEqual(await replay('native'), expected);
 });
+
+for (const backend of ['native', 'chromium']) {
+  test(backend + ' replaces static content in order and revokes the old scope', async () => {
+    let retained;
+    await withBrowser({backend}, async ({open}) => {
+      const html = '<input aria-label=Task><input type=checkbox aria-label=Done>';
+      const page = await open(html);
+      retained = page;
+      const initial = await page.snapshot();
+      const text = find(initial, 'textbox', 'Task');
+      const box = find(initial, 'checkbox', 'Done');
+      await page.insertText(text.handle, 'old');
+      await assert.rejects(page.replaceContent({}), /HTML string/);
+      assert.equal(find(await page.snapshot(), 'textbox', 'Task').value, 'old');
+
+      const clicked = page.click(box.handle);
+      const last = page.snapshot();
+      const replacing = page.replaceContent(html);
+      const next = page.snapshot();
+      const expired = assert.rejects(page.click(box.handle), /stale handle/);
+      await Promise.all([clicked, replacing, expired]);
+      assert.equal(find(await last, 'checkbox', 'Done').checked, 'true');
+      const fresh = await next;
+      assert.throws(() => delta(initial, fresh), /document scope/);
+      const second = find(fresh, 'checkbox', 'Done');
+      assert.notEqual(second.handle, box.handle);
+      assert.equal(second.checked, 'false');
+      assert.equal(find(fresh, 'textbox', 'Task').value ?? '', '');
+      await assert.rejects(page.insertText(text.handle, 'leaked'), /stale handle/);
+      await page.press(second.handle, 'Space');
+      assert.equal(find(await page.snapshot(), 'checkbox', 'Done').checked, 'true');
+
+      await page.replaceContent('<!doctype html><body style="background-color:teal">');
+      assert.equal((await page.screenshot()).readUInt32BE(16), 800);
+      await assert.rejects(page.press(second.handle, 'Space'), /stale handle/);
+      await page.close();
+      await assert.rejects(page.replaceContent(html), /Closed document/);
+    });
+    await assert.rejects(retained.replaceContent(''), /session ended/);
+  });
+}

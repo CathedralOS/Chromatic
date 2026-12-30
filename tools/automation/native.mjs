@@ -1,5 +1,6 @@
 // Trusted offline fixtures on Linux. The native process owns its DOM for
 // the entire page lifetime. Page bytes never become arguments or commands.
+import {openPage} from './page.mjs';
 import {controlSnapshots} from './controls.mjs';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -52,7 +53,6 @@ async function openSession(documents, assertActive, html) {
   }));
   let failure;
   let closed = false;
-  let queue = Promise.resolve();
   function fail(error) {
     failure ??= error;
     child.kill();
@@ -69,24 +69,20 @@ async function openSession(documents, assertActive, html) {
   }
   documents.add(stop);
 
-  function enqueue(task) {
-    const result = queue.then(async () => {
+  async function timed(task) {
+    assertActive();
+    if (closed) throw new Error('Closed document');
+    const timer = setTimeout(() => fail(new Error('Native operation timed out')), 10_000);
+    try {
+      const value = await task();
       assertActive();
-      if (closed) throw new Error('Closed document');
-      const timer = setTimeout(() => fail(new Error('Native operation timed out')), 10_000);
-      try {
-        const value = await task();
-        assertActive();
-        return value;
-      } catch (error) {
-        assertActive();
-        throw failure ?? error;
-      } finally {
-        clearTimeout(timer);
-      }
-    });
-    queue = result.catch(() => {});
-    return result;
+      return value;
+    } catch (error) {
+      assertActive();
+      throw failure ?? error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function exchange(request) {
@@ -127,21 +123,21 @@ async function openSession(documents, assertActive, html) {
   }
 
   const page = {
-    snapshot: () => enqueue(async () => {
+    snapshot: () => timed(async () => {
       const payload = await exchange('S');
       if (!payload) throw new Error('Unsupported native control projection');
       return snapshots.decode(payload);
     }),
-    click: handle => enqueue(() => act(handle, 'C')),
-    press: (handle, code) => enqueue(() => {
+    click: handle => timed(() => act(handle, 'C')),
+    press: (handle, code) => timed(() => {
       if (!keys.has(code)) throw new TypeError('Unsupported key');
       return act(handle, keys.get(code));
     }),
-    insertText: (handle, text) => enqueue(() => {
+    insertText: (handle, text) => timed(() => {
       if (typeof text !== 'string' || !text.isWellFormed()) throw new TypeError('Expected well-formed text');
       return act(handle, 'T', text);
     }),
-    screenshot: () => enqueue(async () => {
+    screenshot: () => timed(async () => {
       const png = await exchange('P');
       if (!png) throw new Error('Unsupported native layout');
       if (png.length < 33 || !png.subarray(0, 8).equals(signature) ||
@@ -150,7 +146,7 @@ async function openSession(documents, assertActive, html) {
       }
       return png;
     }),
-    close: () => enqueue(async () => {
+    close: () => timed(async () => {
       closed = true;
       child.stdin.end('Q');
       const status = await exited;
@@ -164,7 +160,7 @@ async function openSession(documents, assertActive, html) {
     const request = Buffer.allocUnsafe(4 + length);
     request.writeUInt32BE(length);
     request.write(html, 4);
-    const ready = await enqueue(() => exchange(request));
+    const ready = await timed(() => exchange(request));
     if (ready?.length !== 0) throw new Error('Native document did not open');
     return page;
   } catch (error) {
@@ -180,7 +176,7 @@ export async function withNative(run) {
   function assertActive() {
     if (!active) throw new Error('Browser session ended');
   }
-  async function open(html) {
+  async function create(html) {
     assertActive();
     if (typeof html !== 'string') throw new TypeError('Expected a static HTML string');
     if (Buffer.byteLength(html) > maxInput) throw new RangeError('Native fixture exceeds 1 MiB');
@@ -189,7 +185,10 @@ export async function withNative(run) {
     return openSession(documents, assertActive, html);
   }
   try {
-    return await run({backend: 'native', version: 'Chromatic/experimental', revision, open});
+    return await run({
+      backend: 'native', version: 'Chromatic/experimental', revision,
+      open: html => openPage(create, assertActive, html),
+    });
   } finally {
     active = false;
     await Promise.all([...documents].map(stop => stop()));
