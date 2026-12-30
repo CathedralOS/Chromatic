@@ -185,8 +185,10 @@ the ordered element positions, including empty attributes, duplicate IDs,
 foster parenting, inert templates and retired bodies. Active SVG and MathML remain open.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
-193 static HTML document queries and five additional setup cases. Native
-matches 158 and rejects 35. Chromium matches all 193 static cases. Next
+193 static HTML document queries and five additional setup cases. For
+both first-match and ordered queries native matches 158 and rejects 35.
+Chromium matches all 193. Each backend rejects all 34 invalid cases on
+both operations. Next
 expand coverage of attribute escapes and functional pseudo-classes. Measure
 wide sibling lists before adding positional indexes for `:nth-child()`
 and `:nth-of-type()`.
