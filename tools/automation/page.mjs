@@ -68,6 +68,11 @@ export async function openPage(create, assertActive, html, loader, navigation = 
         return doc.setFragment(text);
       }),
     }),
+    getElementById: key => enqueue(doc => {
+      if (typeof key !== 'string' || !key.isWellFormed()) throw new TypeError('Expected a well-formed ID');
+      if (Buffer.byteLength(key) > 1024) throw new RangeError('ID exceeds 1024 bytes');
+      return doc.getElementById(key);
+    }),
     query: selector => enqueue(doc => doc.query(selector)),
     queryAll: selector => enqueue(doc => doc.queryAll(selector)),
     textContent: handle => enqueue(doc => doc.textContent(handle)),

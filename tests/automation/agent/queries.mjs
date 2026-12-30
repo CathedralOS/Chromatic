@@ -220,3 +220,52 @@ test('attribute reads enforce the UTF-8 limit before publishing a value', async 
     });
   }
 });
+
+test('getElementById returns a literal, scoped first match across namespaces', async () => {
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      // Quirks CSS matching folds case. The DOM ID operation never does.
+      const key = '1. a"]#☃, *';
+      const large = 'é'.repeat(512);
+      const page = await browser.open('<body><template><p id=x></p></template>' +
+        '<a name=x></a><span id=X></span><!-- a --><table id=x><div id=x>first</div></table>' +
+        '<form name=getElementById></form><p id=\'' + key + '\'></p><b id=""></b>' +
+        '<i id="' + large + '"></i>' + '<br>'.repeat(257) + '<hr id=end>');
+      const [hit, first, all] = await Promise.all([
+        page.getElementById('x'), page.query('div'), page.queryAll('[id="x"]'),
+      ]);
+      assert.deepEqual(hit, first);
+      assert.deepEqual(hit, all.nodes[0]);
+      assert.equal(await page.textContent(hit.handle), 'first');
+      assert.deepEqual(await page.getElementById('X'), await page.query('span'));
+      assert.deepEqual(await page.getElementById(key), await page.query('p'));
+      assert.deepEqual(await page.getElementById(large), await page.query('i'));
+      assert.deepEqual(await page.getElementById('end'), await page.query('hr'));
+      for (const id of ['', 'missing', 'x\0', '#x', ' x ', '*']) {
+        assert.equal(await page.getElementById(id), null);
+      }
+      await assert.rejects(page.getElementById(0), /well-formed ID/);
+      await assert.rejects(page.getElementById('\ud800'), /well-formed ID/);
+      await assert.rejects(page.getElementById(large + 'a'), /1024/);
+      await assert.rejects(page.click(hit.handle), /handle/);
+      assert.deepEqual(await page.getElementById('x'), hit);
+      await page.replaceContent('<svg id=x viewBox="0 0 8 8"><a xlink:href="#x">text</a></svg>' +
+        '<math id=eq definitionURL="equation"></math><p id=y>after</p><p id=x>later</p>');
+      await assert.rejects(page.textContent(hit.handle), /stale/);
+      const svg = await page.getElementById('x');
+      assert.equal(svg.ordinal, 3);
+      assert.equal(await page.textContent(svg.handle), 'text');
+      assert.equal(await page.getAttribute(svg.handle, 'viewBox'), '0 0 8 8');
+      assert.equal(await page.getAttribute(svg.handle, 'viewbox'), null);
+      const math = await page.getElementById('eq');
+      assert.equal(math.ordinal, 5);
+      assert.equal(await page.getAttribute(math.handle, 'definitionURL'), 'equation');
+      assert.equal(await page.getAttribute(math.handle, 'definitionurl'), null);
+      const after = await page.getElementById('y');
+      assert.equal(after.ordinal, 6);
+      assert.equal(await page.getAttribute(after.handle, 'ID'), 'y');
+      await page.close();
+      await assert.rejects(page.getElementById('x'), /Closed document/);
+    });
+  }
+});

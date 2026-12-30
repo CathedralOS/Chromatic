@@ -50,11 +50,19 @@ function validate(selector) {
 
 export function queryRequest(selector, first = false) {
   validate(selector);
-  const length = Buffer.byteLength(selector);
+  return field(first ? 77 : 70, selector); // M for the first match, F for all
+}
+
+export function idRequest(key) {
+  return field(89, key); // Y
+}
+
+function field(command, value) {
+  const length = Buffer.byteLength(value);
   const request = Buffer.alloc(5 + length);
-  request[0] = first ? 77 : 70; // M for the first match, F for all
+  request[0] = command;
   request.writeUInt32BE(length, 1);
-  request.write(selector, 5);
+  request.write(value, 5);
   return request;
 }
 
@@ -125,14 +133,36 @@ export function chromiumQueries(page) {
     if (typeof result.value !== 'string') throw new Error('Invalid document title');
     return result.value;
   }
+  async function first(id) {
+    const all = await page('DOM.querySelectorAll', {nodeId, selector: '*'});
+    return snapshots.first([{id, ordinal: all.nodeIds.indexOf(id)}]);
+  }
+  async function getElementById(key) {
+    nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
+    const objectGroup = randomUUID();
+    try {
+      const {object} = await page('DOM.resolveNode', {nodeId, objectGroup});
+      // Avoid named properties and keep arbitrary IDs out of JS and CSS source.
+      const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
+        objectId: object.objectId, objectGroup,
+        functionDeclaration: 'function (id) { return Document.prototype.getElementById.call(this, id); }',
+        arguments: [{value: key}],
+      });
+      if (exceptionDetails) throw new Error('Could not read document ID');
+      if (result.subtype === 'null') return null;
+      if (!result.objectId) throw new Error('Invalid document ID result');
+      const {nodeId: id} = await page('DOM.requestNode', {objectId: result.objectId});
+      return first(id);
+    } finally {
+      await page('Runtime.releaseObjectGroup', {objectGroup});
+    }
+  }
   async function query(selector) {
     validate(selector);
     nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
     const {nodeId: id} = await page('DOM.querySelector', {nodeId, selector});
     if (id === 0) return null;
-    const ordinal = selector === '*' ? 0 :
-      (await page('DOM.querySelectorAll', {nodeId, selector: '*'})).nodeIds.indexOf(id);
-    return snapshots.first([{id, ordinal}]);
+    return selector === '*' ? snapshots.first([{id, ordinal: 0}]) : first(id);
   }
   async function queryAll(selector) {
     validate(selector);
@@ -176,5 +206,5 @@ export function chromiumQueries(page) {
     validateName(name);
     return read(handle, name);
   }
-  return {title, query, queryAll, textContent: handle => read(handle, null), getAttribute, clear: snapshots.clear};
+  return {title, getElementById, query, queryAll, textContent: handle => read(handle, null), getAttribute, clear: snapshots.clear};
 }

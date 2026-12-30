@@ -73,6 +73,22 @@ class SessionTests(unittest.TestCase):
             result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
             self.assertEqual((result.returncode, result.stdout), (65, READY))
 
+    def test_exact_id(self):
+        source = opening(b'<svg id=X viewbox="0 0 8 8"></svg><p id=x><i id=X>')
+        def by_id(key):
+            return b'Y' + opening(key)
+        def attribute(name):
+            return b'V' + pack('>I', 4) + opening(name)
+        commands = (by_id(b'') + by_id(b'X') + attribute(b'viewBox') + attribute(b'viewbox')
+                    + by_id(b'\xff') + by_id(b'x') + by_id(b'x\0') + b'Q')
+        reply = run(COMMAND, input=source + commands, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(reply.stdout, READY * 2 + b'\0' + opening(pack('>II', 4, 3)) +
+                         b'\0' + opening(b'\1' + b'0 0 8 8') + b'\0' + opening(b'\0') +
+                         UNSUPPORTED + b'\0' + opening(pack('>II', 5, 4)) + READY)
+        for invalid in (by_id(b'X')[:-1], b'Y' + pack('>I', 1025)):
+            result = run(COMMAND, input=source + invalid, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, READY))
+
     def test_first_match(self):
         source = opening(b'<table><div id=Q></div></table>' + b'<br>' * 257)
         def first(selector):

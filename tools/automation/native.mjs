@@ -5,7 +5,7 @@ import {openPage} from './page.mjs';
 import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {
-  queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, decodeAttribute, querySnapshots,
+  idRequest, queryRequest, decodeMatches, textRequest, decodeText, attributeRequest, decodeAttribute, querySnapshots,
 } from './queries.mjs';
 import {controlSnapshots} from './controls.mjs';
 import {spawn} from 'node:child_process';
@@ -131,6 +131,11 @@ async function openSession(documents, assertActive, html, executable, profile, l
       request.write(text, 5);
       const payload = await exchange(request);
       if (!payload || payload.length) throw new Error('Unsupported native fragment target');
+    }),
+    getElementById: key => timed(async () => {
+      const payload = await exchange(idRequest(key));
+      if (!payload) throw new Error('Unsupported native element ID');
+      return queries.first(decodeMatches(payload));
     }),
     query: selector => find(selector, true),
     queryAll: selector => find(selector, false),

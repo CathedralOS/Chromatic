@@ -262,10 +262,13 @@ The session keeps the DOM index, with zero for an absent target. A replacement s
 without a target. The [agent API](../tools/automation/README.md#select-an-offline-fragment)
 accepts decoded text. Both backends first look for the component-encoded
 spelling and then the decoded text. For each spelling the first exact ID
-takes precedence over any `a[name]`. Anchor names fold ASCII case in
+across HTML, SVG and MathML takes precedence over any HTML `a[name]`.
+An SVG anchor name never participates. HTML anchor names fold ASCII case in
 quirks mode. The [tree lookup](../source/subsystems/dom/identifiers.omg)
 skips detached content. See the [HTML fragment algorithm](https://html.spec.whatwg.org/multipage/browsing-the-web.html#find-a-potential-indicated-element).
-This covers element selection. Scrolling and history remain open.
+The resolver accepts mixed namespaces. The native CSS matcher still
+rejects queries on documents with active foreign elements. Scrolling
+and history remain open.
 
 ### Checkedness
 
