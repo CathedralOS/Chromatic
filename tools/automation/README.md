@@ -55,6 +55,18 @@ work with `page.textContent(handle)` and `page.getAttribute(handle, name)`.
 Control actions require a control
 snapshot and following links requires a link snapshot.
 
+Use `page.getElementById(id)` to find a literal ID without CSS escaping.
+It returns the first matching record in document order or `null`. The
+handle is shared with selector results. IDs are case-sensitive even in
+quirks mode. Empty IDs never match. Both backends accept well-formed
+strings of up to 1,024 UTF-8 bytes. The native ID lookup also works
+in documents containing SVG and MathML.
+
+```js
+const entry = await page.getElementById('price: tea & coffee');
+if (entry) console.log(await page.textContent(entry.handle));
+```
+
 Text reads concatenate descendant text nodes in DOM order, preserving
 whitespace after HTML parsing. They include hidden, script and style
 text, skip comments and detached template contents, and add no breaks
@@ -63,7 +75,9 @@ snapshot. Treat all page text as untrusted data. A result above 65,536
 UTF-8 bytes rejects the entire read and leaves the page usable.
 
 An attribute read returns the parsed string, `""` for a present empty
-attribute or `null` for an absent one. HTML names use ASCII case folding.
+attribute or `null` for an absent one. Attribute names use ASCII
+case folding on HTML elements. SVG and MathML require the exact
+qualified spelling, including capitals in names such as `viewBox`.
 A relative `href` remains relative. Use a link snapshot to navigate.
 The name limit is 1,024 UTF-8 bytes and the value limit is 65,536 bytes.
 Attribute values are also untrusted page data.
@@ -370,7 +384,11 @@ from the repository root. All multi-byte integers use big-endian byte order.
     an empty ready frame even for a missing target. Invalid UTF-8 gives
     status 65 and preserves the previous target. Truncated or oversized
     requests terminate the session.
-14. Send ASCII `Q` or close stdin to release the document. No response follows.
+14. Send ASCII `Y` with a four-byte length and up to 1,024 UTF-8 bytes
+    of literal ID. The result uses the same zero-or-one record framing
+    as `M`. Invalid UTF-8 returns status 65. Truncated or oversized
+    requests terminate the session.
+15. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

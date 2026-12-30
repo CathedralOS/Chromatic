@@ -148,6 +148,7 @@ function documentSession({page, close}) {
         throw new Error('Fragment did not preserve the offline document');
       }
     },
+    getElementById: queries.getElementById,
     query: queries.query,
     queryAll: queries.queryAll,
     textContent: queries.textContent,
