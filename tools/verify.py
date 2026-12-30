@@ -122,7 +122,7 @@ def checks():
     yield "input-unicode", "omega build --build-dir build/targets/input targets/input/build.omg </dev/null"
     yield "input-unicode", "python3 -m tests.automation.graphemes"
     yield "input-unicode", "omega build --build-dir build/targets/editor --profile editor --compare-tests targets/input/build.omg </dev/null"
-    yield "input-unicode", "omega build --build-dir build/targets/input-session targets/input/session.omg </dev/null"
+    yield "input-unicode", "omega build --build-dir build/targets/input-session targets/input/browser_build.omg </dev/null"
     yield "input-unicode", "node --test tests/automation/unicode/native.test.mjs"
     yield "input-unicode-reference", "node --test tests/automation/unicode/reference.test.mjs"
     yield "javascript-unicode", "omega build --build-dir build/targets/javascript --compare-tests targets/javascript/build.omg </dev/null"
