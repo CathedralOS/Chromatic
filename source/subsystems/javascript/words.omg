@@ -1,0 +1,126 @@
+use subsystems/javascript/escapes.omg;
+
+// Classify the StringValue of a complete, validated IdentifierName.
+// Keep the original span and escape flag for exact grammar terminals.
+// Member names after a dot do not use the binding restrictions below.
+public data Class [copy] {
+    case Other;
+    case Reserved;
+    case Strict;
+    case Await;
+    case Yield;
+    case RestrictedBinding;
+}
+
+machine plain(
+    name: @[u8]
+) -> Class
+    reaches none
+{
+    transition {
+        name.length < 2 || name.length > 10 -> Class::Other,
+        name == "await" -> Class::Await,
+        name == "yield" -> Class::Yield,
+        name == "eval" || name == "arguments" -> Class::RestrictedBinding,
+        name == "implements" || name == "interface" || name == "let" || name == "package" -> Class::Strict,
+        name == "private" || name == "protected" || name == "public" || name == "static" -> Class::Strict,
+        name == "break" || name == "case" || name == "catch" || name == "class" -> Class::Reserved,
+        name == "const" || name == "continue" || name == "debugger" || name == "default" -> Class::Reserved,
+        name == "delete" || name == "do" || name == "else" || name == "enum" -> Class::Reserved,
+        name == "export" || name == "extends" || name == "false" || name == "finally" -> Class::Reserved,
+        name == "for" || name == "function" || name == "if" || name == "import" -> Class::Reserved,
+        name == "in" || name == "instanceof" || name == "new" || name == "null" -> Class::Reserved,
+        name == "return" || name == "super" || name == "switch" || name == "this" -> Class::Reserved,
+        name == "throw" || name == "true" || name == "try" || name == "typeof" -> Class::Reserved,
+        name == "var" || name == "void" || name == "while" || name == "with" -> Class::Reserved,
+        _ -> Class::Other
+    }
+}
+
+// All relevant words are lowercase ASCII. Stop at the first other
+// scalar or once the longest candidate (instanceof or implements)
+// is exceeded, regardless of how long the source spelling is.
+machine decode(
+    raw: @[u8],
+    i: u64,
+    buffer: @mutable [u8],
+    size: u64
+) -> u64
+    requires i <= raw.length, size <= buffer.length
+    ensures result <= buffer.length
+    terminates by raw.length - i
+    reaches none
+{
+    let count: u64 = match {
+        i == raw.length -> size,
+        size == buffer.length -> 0,
+        raw[i] == 92 -> {
+            let code: |escapes|::Escape = |escapes|::unicode(raw, i);
+            match {
+                !code.valid || code.next == i || code.value < 97 || code.value > 122 -> 0,
+                _ -> {
+                    buffer[size] = code.value as u8;
+                    decode(raw, code.next, buffer, size + 1)
+                }
+            }
+        },
+        raw[i] < 97 || raw[i] > 122 -> 0,
+        _ -> {
+            buffer[size] = raw[i];
+            decode(raw, i + 1, buffer, size + 1)
+        }
+    };
+    count
+}
+
+public machine classify(
+    raw: @[u8],
+    escaped: bool8
+) -> Class
+    reaches none
+{
+    mutable buffer: [u8; 10];
+    let category: Class = match escaped {
+        false -> plain(raw),
+        true -> {
+            let size: u64 = decode(raw, 0, @mutable buffer[..], 0);
+            plain(@buffer[..size])
+        }
+    };
+    category
+}
+
+// The parser supplies strictness and the Yield and Await parameters.
+// A Module always reserves await, including inside nested functions.
+// Additional restrictions on declarations belong to the production.
+public data Context [copy] {
+    strict: bool8;
+    module_code: bool8;
+    yield_parameter: bool8;
+    await_parameter: bool8;
+}
+
+public machine identifier_reference(
+    word: Class,
+    context: Context
+) -> bool8
+    reaches none
+{
+    let strict: bool8 = context.strict || context.module_code;
+    transition word {
+        Class::Reserved -> false,
+        Class::Strict -> !strict,
+        Class::Yield -> !strict && !context.yield_parameter,
+        Class::Await -> !context.module_code && !context.await_parameter,
+        _ -> true
+    }
+}
+
+public machine binding_identifier(
+    word: Class,
+    context: Context
+) -> bool8
+    reaches none
+{
+    identifier_reference(word, context) && !((context.strict || context.module_code) && (word in Class::RestrictedBinding))
+}
