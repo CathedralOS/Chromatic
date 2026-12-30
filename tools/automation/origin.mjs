@@ -12,7 +12,7 @@ import {eventSources, profileEvents} from './event-source.mjs';
 import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 import {authorizeTransfer, transferSession} from './transfer.mjs';
-import {authorizeCors, readCors} from './cors.mjs';
+import {authorizeCors, corsSession, readCors} from './cors.mjs';
 import {encodePages, readPages, pagePool} from './batch.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
@@ -158,7 +158,7 @@ export async function withOrigin(options, run) {
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
   if (pageCache) args.push('page-cache');
-  if (cors) args.push('cors');
+  if (cors) args.push(cors.stream ? 'cors-stream' : 'cors');
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
   if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
@@ -305,6 +305,21 @@ export async function withOrigin(options, run) {
     if (url !== transfer.url || typeof callback !== 'function') throw new TypeError('Invalid transfer request');
     if (transferred || exclusive) throw new Error('Transfer grant already used');
     transferred = true;
+    return consume((receive, send) => transferSession(receive, send, transfer, callback));
+  }
+
+  async function withCorsStream(url, callback) {
+    if (!active || failed) throw new Error('Origin session ended');
+    if (!visited) throw new Error('Visit a page before a CORS request');
+    if (url !== cors.url) throw new TypeError('CORS URL outside grant');
+    if (typeof callback !== 'function') throw new TypeError('Expected a CORS callback');
+    if (exclusive) throw new Error('Profile operation is active');
+    const response = await consume((receive, send) => corsSession(receive, send, callback));
+    if (!response) throw new Error('CORS request failed');
+    return response.value;
+  }
+
+  async function consume(session) {
     exclusive = true;
     function checkScope() {
       if (!active || failed || !exclusive) throw new Error('Transfer scope ended');
@@ -321,7 +336,7 @@ export async function withOrigin(options, run) {
     try {
       await queue;
       return await guarded(() => Promise.race([
-        transferSession(receive, send, transfer, callback),
+        session(receive, send),
         exited.then(() => { throw new Error('Origin session ended'); }),
       ]));
     } finally {
@@ -393,7 +408,8 @@ export async function withOrigin(options, run) {
       load, revision, events: journal.subscribe,
       withPagePool: !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
       loadPages: !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
-      fetchCors: cors && fetchCors,
+      fetchCors: cors && !cors.stream && fetchCors,
+      withCorsStream: cors?.stream && withCorsStream,
       withTransfer: transfer && withTransfer,
       withProfileEvents: subscription && withProfileEvents,
       withProfileSocket: shared && withProfileSocket,

@@ -1,11 +1,15 @@
+import {consumeBody} from './transfer.mjs';
+
 // The destination is a trusted setup input. Copy the complete grant ahead
 // of any asynchronous operation. Runtime reads only send a control word.
 export function authorizeCors(source, grant, numeric) {
-  const fields = ['url', 'peer', 'allowOptions', 'requestedWith'];
+  const fields = ['url', 'peer', 'allowOptions', 'requestedWith', 'stream'];
   if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
       Reflect.ownKeys(grant).some(key => !fields.includes(key)) ||
       !fields.slice(0, 3).every(key => Object.hasOwn(grant, key))) throw new TypeError('Invalid CORS grant');
   const {url, peer, allowOptions} = grant;
+  const stream = Object.hasOwn(grant, 'stream');
+  if (stream && grant.stream !== true) throw new TypeError('Invalid CORS stream grant');
   const requestedWith = Object.hasOwn(grant, 'requestedWith') ? grant.requestedWith : '';
   const target = typeof url === 'string' && url.length <= 4363 && URL.parse(url);
   if (!target || target.protocol !== 'https:' || target.origin === source || target.href !== url ||
@@ -20,7 +24,7 @@ export function authorizeCors(source, grant, numeric) {
     length.writeUInt32BE(bytes.length);
     return [length, bytes];
   }));
-  return {url, peer, setup};
+  return Object.freeze({url, peer, setup, stream});
 }
 
 export async function readCors(read) {
@@ -34,7 +38,12 @@ export async function readCors(read) {
   const bodyLength = size - 8 - fieldLength;
   if (status < 200 || status > 599 || (status >= 300 && status < 400) ||
       fieldLength > 8192 || bodyLength < 0 || bodyLength > 65536) throw new Error('Invalid CORS metadata');
-  const lines = (await read(fieldLength)).toString('latin1').split('\r\n');
+  const headers = filteredHeaders(await read(fieldLength));
+  return Object.freeze({status, headers, body: Uint8Array.from(await read(bodyLength))});
+}
+
+function filteredHeaders(fields) {
+  const lines = fields.toString('latin1').split('\r\n');
   if (lines.pop() !== '' || lines.length > 64) throw new Error('Invalid CORS headers');
   const headers = lines.map(line => {
     const colon = line.indexOf(':');
@@ -42,5 +51,20 @@ export async function readCors(read) {
     if (colon <= 0 || name === 'set-cookie' || name === 'set-cookie2') throw new Error('Invalid CORS field');
     return Object.freeze([name, line.slice(colon + 1).trim()]);
   });
-  return Object.freeze({status, headers: Object.freeze(headers), body: Uint8Array.from(await read(bodyLength))});
+  return Object.freeze(headers);
+}
+
+// A refusal has no status or fields. Only a valid head enters the
+// callback scope. After that, a failure may follow a decoded prefix.
+export async function corsSession(read, send, run) {
+  send(Buffer.of(0, 0, 255, 253));
+  const header = await read(3);
+  const length = header.readUInt16BE(1);
+  if (header[0] === 5 && !length) return null;
+  if (header[0] !== 1 || length < 4 || length > 8196) throw new Error('Invalid CORS head');
+  const metadata = await read(length);
+  const status = metadata.readUInt32BE();
+  if (status < 200 || status > 599 || (status >= 300 && status < 400)) throw new Error('Invalid CORS status');
+  const headers = filteredHeaders(metadata.subarray(4));
+  return {value: await consumeBody(read, send, {status, headers}, run)};
 }

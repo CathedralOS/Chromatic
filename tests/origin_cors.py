@@ -3,6 +3,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Event, Thread
 import gzip
+import select
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -25,14 +27,44 @@ class Site(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if self.command == "GET" and self.path == "/stream-stop-head?exact":
+            # Keep the entire body pending. A stopped consumer must
+            # release its socket without waiting for an idle deadline.
+            self.watch_close(2)
+            return
+        if self.command == "GET" and self.path == "/stream-prefix?exact":
+            self.wfile.write(body[:65536])
+            if self.server.release.wait(5):
+                self.wfile.write(body[65536:])
+            else:
+                self.close_connection = True
+            return
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+            if self.path not in ("/stream-stop-data?exact", "/stream-error?exact", "/stream-abort?exact", "/stream-denied?exact"):
+                raise
+            self.close_connection = True
+
+    def watch_close(self, seconds):
+        self.close_connection = True
+        self.server.waiting.set()
+        self.connection.settimeout(seconds)
+        try:
+            if not self.connection.recv(1):
+                self.server.closed.set()
+        except (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError):
+            self.server.closed.set()
+        except TimeoutError:
+            # The UDP client can disappear before nginx learns of it.
+            pass
 
     def do_OPTIONS(self):
         self.server.requests.append((self.command, self.path, self.headers))
         methods = "GET, bad value" if self.path == "/bad-methods?exact" else "GET"
         fields = "X-Requested-With, bad value" if self.path == "/bad-fields?exact" else "X-Requested-With"
         headers = [("Access-Control-Allow-Origin", self.server.source), ("Access-Control-Allow-Methods", methods)]
-        if self.path != "/preflight?exact":
+        if self.path not in ("/preflight?exact", "/stream-preflight?exact"):
             headers.append(("Access-Control-Allow-Headers", fields))
         self.reply(204, b"", headers)
 
@@ -43,36 +75,32 @@ class Site(BaseHTTPRequestHandler):
                        ("Set-Cookie", "id=private; Path=/; Domain=cors.test; Secure; HttpOnly")])
             return
         if self.path == "/cancel?exact":
-            self.close_connection = True
-            self.server.waiting.set()
-            self.connection.settimeout(5)
-            try:
-                if not self.connection.recv(1):
-                    self.server.closed.set()
-            except (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError):
-                self.server.closed.set()
+            self.watch_close(5)
             return
-        status = 403 if self.path == "/simple?exact" else 200
+        status = 403 if self.path in ("/simple?exact", "/stream-simple?exact") else 200
         headers = [("Content-Type", "application/octet-stream"), ("X-Share", "first"), ("X-Share", "second"),
                    ("X-Private", "secret"), ("Set-Cookie", "id=overwritten; Path=/; Domain=cors.test; Secure"),
                    ("Set-Cookie2", "bad=1"), ("Access-Control-Expose-Headers", "X-Share, Set-Cookie, Set-Cookie2")]
-        if self.path == "/redirect?exact":
+        if self.path in ("/redirect?exact", "/stream-redirect?exact"):
             status = 302
             headers.append(("Location", self.server.source + "/leak"))
         if self.path == "/duplicate?exact":
             headers.append(("Access-Control-Allow-Origin", "*"))
-        allowed = "https://wrong.invalid" if self.path == "/denied?exact" else self.server.source
+        allowed = "https://wrong.invalid" if self.path in ("/denied?exact", "/stream-denied?exact") else self.server.source
         headers.append(("Access-Control-Allow-Origin", allowed))
         body = b"X" * 65537 if self.path in ("/large?exact", "/expansion?exact") else b"\0\xffA"
+        if self.path.startswith("/stream-") and self.path not in ("/stream-redirect?exact", "/stream-denied?exact"):
+            body = bytes(range(256)) * 513
         if self.path == "/deflate?exact":
             headers.append(("Content-Encoding", "deflate"))
             body = zlib.compress(body)
-        elif self.path in ("/gzip?exact", "/truncated?exact", "/trailing?exact", "/expansion?exact"):
+        elif self.path in ("/gzip?exact", "/truncated?exact", "/trailing?exact", "/expansion?exact",
+                           "/stream-gzip?exact", "/stream-trailing?exact"):
             headers.append(("Content-Encoding", "gzip"))
             body = gzip.compress(body)
             if self.path == "/truncated?exact":
                 body = body[:-1]
-            elif self.path == "/trailing?exact":
+            elif self.path in ("/trailing?exact", "/stream-trailing?exact"):
                 body += b"x"
         self.reply(status, body, headers)
 
@@ -102,6 +130,7 @@ class Cors(unittest.TestCase):
         server.requests = []
         server.source = source
         server.closed = Event()
+        server.release = Event()
         server.waiting = Event()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(self.ca, key)
@@ -119,7 +148,7 @@ class Cors(unittest.TestCase):
         self.page.requests.clear()
         path = "/" + mode + "?exact"
         url = self.destination + path
-        if mode == "identity":
+        if mode in ("identity", "stream-identity"):
             url = url.replace("api.cors.test", "wrong.cors.test")
         command = ["node", "tests/origin_cors.mjs", self.source, "127.0.0.1", self.ca, url, "127.0.0.2", mode, *self.interface]
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -127,13 +156,21 @@ class Cors(unittest.TestCase):
             try:
                 if mode == "cancel":
                     self.assertTrue(self.api.waiting.wait(8))
+                if mode == "stream-prefix":
+                    # The peer withholds most of the body until the script
+                    # confirms it has actually read a decoded span.
+                    self.assertTrue(select.select([child.stdout], [], [], 8)[0])
+                    self.assertEqual(child.stdout.read(1), b"!")
+                    self.api.release.set()
                 stdout, stderr = child.communicate(input=b"cancel" if mode == "cancel" else b"", timeout=12)
                 self.assertEqual((child.returncode, stdout), (0, b""), stderr[-1600:])
             finally:
                 if child.poll() is None:
                     child.kill()
+        if mode == "stream-stop-head" and not self.interface:
+            self.assertTrue(self.api.closed.wait(2))
         page_calls = [("/seed", None)]
-        if mode != "cancel":
+        if mode not in ("cancel", "stream-abort", "stream-error", "stream-trailing"):
             page_calls.append(("/check", "id=private"))
         self.assertEqual([(path, headers["Cookie"]) for _, path, headers in self.page.requests], page_calls)
         self.assertEqual([method for method, _, _ in self.api.requests], methods)
@@ -148,10 +185,10 @@ class Cors(unittest.TestCase):
                 self.assertEqual(headers["Access-Control-Request-Headers"].lower(), "x-requested-with")
                 self.assertIsNone(headers["X-Requested-With"])
             else:
-                self.assertEqual(headers["X-Requested-With"], None if mode == "simple" else "Chromatic")
-                if mode in ("gzip", "deflate", "truncated", "trailing", "expansion"):
+                self.assertEqual(headers["X-Requested-With"], None if mode in ("simple", "stream-simple") else "Chromatic")
+                if mode in ("gzip", "deflate", "truncated", "trailing", "expansion", "stream-gzip", "stream-trailing"):
                     self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br")
-        if mode == "identity":
+        if mode in ("identity", "stream-identity"):
             self.assertEqual(self.api.names, [] if self.interface else ["wrong.cors.test"])
         else:
             self.assertEqual(self.api.names, ["api.cors.test"] * len(methods))
@@ -179,6 +216,52 @@ class Cors(unittest.TestCase):
         self.check("cancel", ["OPTIONS", "GET"])
         self.assertTrue(self.api.closed.wait(2))
 
+    def test_streaming(self):
+        self.check("stream-no-options", [])
+        self.check("stream-identity", [])
+        self.check("stream-simple", ["GET"])
+        self.check("stream-preflight", ["OPTIONS"])
+        self.check("stream-redirect", ["OPTIONS", "GET"])
+        for mode in ("gzip", "prefix", "denied", "stop-head", "stop-data", "error", "abort", "trailing"):
+            with self.subTest(mode=mode):
+                self.check("stream-" + mode, ["OPTIONS", "GET"] * (2 if mode == "stop-data" else 1))
+
+    def test_stream_framing(self):
+        def field(value):
+            return len(value).to_bytes(4) + value
+
+        command = [self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, "cors-stream"]
+        setup = field((self.destination + "/allowed?exact").encode()) + field(b"127.0.0.2") + field(b"\0") + field(b"")
+        launcher, worker = socket.socketpair()
+        with launcher, worker:
+            launcher.settimeout(5)
+            with subprocess.Popen(command, stdin=worker, stdout=worker, stderr=subprocess.PIPE) as child:
+                worker.close()
+                try:
+                    with launcher.makefile("rb") as reader:
+                        launcher.sendall(setup)
+                        self.assertEqual(reader.read(4), b"CHO1")
+                        launcher.sendall(field((self.source + "/seed").encode()))
+                        self.assertEqual(reader.read(1), b"\0")
+                        size = int.from_bytes(reader.read(4))
+                        self.assertTrue(0 < size < 70000)
+                        self.assertEqual(len(reader.read(size)), size)
+                        launcher.sendall((65533).to_bytes(4))
+                        self.assertEqual(reader.read(1), b"\x01")
+                        metadata = reader.read(int.from_bytes(reader.read(2)))
+                        self.assertEqual(metadata[:4], (200).to_bytes(4))
+                        self.assertNotIn(b"secret", metadata)
+                        self.assertNotIn(b"overwritten", metadata)
+                        # Neither a second callback nor another operation
+                        # can follow a malformed acknowledgement.
+                        self.assertFalse(select.select([launcher], [], [], .1)[0])
+                        launcher.sendall(b"\x02" + (65533).to_bytes(4))
+                        self.assertEqual(child.wait(5), 74)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        self.assertEqual([(method, path) for method, path, _ in self.api.requests], [("GET", "/allowed?exact")])
+
     def test_native_scope(self):
         def field(value):
             return len(value).to_bytes(4) + value
@@ -190,10 +273,11 @@ class Cors(unittest.TestCase):
                                (field(address + b"#frag") + tail, b""),
                                (field(address) + tail[:-1], b""),
                                (field(address) + tail + command, b"CHO1")]:
-            run = subprocess.run([self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, "cors"],
-                                 input=data, capture_output=True, timeout=5)
-            self.assertNotEqual(run.returncode, 0)
-            self.assertEqual(run.stdout, expected)
+            for profile in ("cors", "cors-stream"):
+                run = subprocess.run([self.executable, self.source, "127.0.0.1", self.ca, "omit", *self.interface, profile],
+                                     input=data, capture_output=True, timeout=5)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, expected)
         self.assertEqual(self.page.names + self.api.names, [])
 
 

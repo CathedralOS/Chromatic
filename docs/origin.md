@@ -154,7 +154,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/8952876b855fb8a281b0c2a899a38ccbccced613/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/f0b273df12f0404c28125b2136f93331748dada4/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -387,14 +387,22 @@ marks a skipped tail. Status 3 includes redirects in this command. The
 hops on success. A malformed count, oversized URL or truncated tail ends
 the worker.
 
-For `cors` startup, send four length-prefixed fields before the CHO1
+For `cors` or `cors-stream` startup, send four length-prefixed fields before the CHO1
 greeting. They contain the URL, numeric peer, one raw byte granting
 OPTIONS (0 or 1) and the X-Requested-With value or empty bytes. Command
-word 65,533 has no arguments. A successful reply begins with four-byte
+word 65,533 has no arguments. A buffered reply begins with four-byte
 status and header length values, followed by at most 8,192 bytes of
 exposed CRLF header lines and up to 65,536 body bytes. A refused read
 has envelope status 1 and zero payload. Invalid command scope or framing
 ends the session.
+
+For `cors-stream`, each frame has a one-byte tag and a two-byte
+big-endian payload length. Tag 1 carries the four-byte status and up to
+8,192 filtered CRLF bytes. Tag 2 carries 1 to 2,048 decoded bytes. Reply
+to each of these frames with one raw byte, 1 to continue or 0 to stop.
+Empty terminal frames signal complete (4), failure (5) or cancelled
+(6). A refusal sends only the failure frame. An invalid or missing
+acknowledgement terminates the worker.
 
 The optional final argument `styles` selects CHO2. Success now includes a
 four-byte HTML length before the HTML and a four-byte stylesheet count
@@ -456,12 +464,13 @@ grant at startup. Never derive this grant from page content.
 | `peer` | The independent numeric IPv4 or IPv6 destination for that URL |
 | `allowOptions` | Explicit boolean permission for an OPTIONS preflight when required |
 | `requestedWith` | Optional X-Requested-With value of up to 256 printable ASCII bytes without surrounding spaces. A nonempty value requires preflight. |
+| `stream` | Optional literal `true` selects acknowledged streaming in place of the buffered call. |
 
 To use HTTP/3, add the same `http3Source` used for page navigation.
 Both peers must match its address family. The destination uses that
-interface with a fresh authenticated connection per method. Preflight
+interface with a fresh authenticated connection per method. Buffered preflight
 and GET share a five-second budget. OPTIONS requires identity coding.
-A shared GET can use gzip, zlib-wrapped deflate or Brotli. The HTTP/3
+A buffered GET can use gzip, zlib-wrapped deflate or Brotli. The HTTP/3
 worker limits both encoded and decoded bodies to 65,536 bytes. It
 returns decoded bytes with the original exposed response fields, so
 use `body.byteLength` for the decoded length. Truncated, trailing,
@@ -469,13 +478,13 @@ stacked or oversized encodings fail without returning any bytes. The
 worker never switches to TCP, DNS, a proxy or an alternate service.
 A cancelled UDP worker may leave the peer waiting until its own timeout.
 
-After a successful source visit, call `await browser.fetchCors(url)`.
+For a buffered read after a successful source visit, call `await browser.fetchCors(url)`.
 The URL must equal the startup string. The native command carries no
 new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/8952876b855fb8a281b0c2a899a38ccbccced613/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/f0b273df12f0404c28125b2136f93331748dada4/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -493,6 +502,33 @@ cross-origin response in page history or the navigation event journal.
 See the [automation example](../tools/automation/README.md#read-a-cross-origin-resource)
 and [two-peer isolation tests](../tests/origin_cors.py). The [QUIC suite](../tests/quic.py)
 repeats these cases through two independent nginx UDP listeners.
+
+### Stream a shared response
+
+Set `cors.stream` to `true` and call
+`browser.withCorsStream(url, async ({status, headers, body}) => …)` after
+the source visit. Both transports apply the same grant and sharing checks
+before the callback. A refusal yields a generic rejection without a
+callback. For permitted responses, status and filtered fields accompany
+an async iterator of decoded `Uint8Array` spans. This mode reserves the
+profile until the callback settles. Finish reading before reusing the
+profile. The iterator expires on return.
+
+Both transports accept identity, gzip, zlib-wrapped deflate and Brotli.
+The encoded and decoded GET bodies each have a 16 MiB limit. OPTIONS
+must finish first with identity coding and a 16 KiB limit. Header and
+idle waits each have a five-second budget. One 30-second total covers
+OPTIONS and GET, including time spent waiting for the consumer. The
+worker waits at most five seconds per acknowledgement. The launcher
+terminates a stalled worker after 35 seconds.
+
+Read through the end and await the operation before committing any
+result that requires a complete body. Malformed endings and timeouts
+can follow earlier delivery. Breaking iteration or returning early
+cancels the read and drains its terminal frame, leaving the profile
+available. An uncaught callback error, aborted signal or interrupted
+body closes the private profile. The peer test withholds the tail
+until the consumer confirms its first span.
 
 ## Single-use binary transfers
 

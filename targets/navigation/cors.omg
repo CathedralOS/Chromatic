@@ -4,9 +4,10 @@ use {chromatic_engine}/application/frame.omg;
 use {chromatic_engine}/application/trace.omg;
 use {network_url}/target.omg as url;
 use {network_hosted_http}/pinning.omg;
-use {network_hosted_cors}/browser.omg as sharing;
 use {omega}/language/core/collections/slice.omg;
 use grants.omg;
+use channel.omg;
+use transfer.omg;
 use {network_racing}/race.omg;
 
 public data Permission {
@@ -77,20 +78,51 @@ public machine authorize(
 // All policy and transport failures have the same empty reply. Only an
 // exposed response has a status, filtered header section or body bytes.
 public machine emit(
-    response: @|sharing|::Result,
-    body: @[u8]
+    allowed: bool8,
+    status: u32,
+    section: @[u8],
+    fields: u64,
+    body: @[u8],
+    length: u64
 ) -> i32 {
-    let fields: u64 = response.field_length;
-    let length: u64 = response.length;
     mutable metadata: [u8; 8];
-    |frame|::word(@mutable metadata[..4], response.status as u64);
+    |frame|::word(@mutable metadata[..4], status as u64);
     |frame|::word(@mutable metadata[4..], fields);
     let code: i32 = match {
-        response.outcome != |sharing|::OK || fields > 8192 || length > body.length || length > 65536 -> |frame|::header(1, 0),
+        !allowed || fields > section.length || fields > 8192 || length > body.length || length > 65536 -> |frame|::header(1, 0),
         |frame|::header(0, 8 +| fields +| length) != 0 || |trace|::write(@metadata[..]) != 0 -> 74,
-        fields > 0 && |trace|::write(@response.fields[..fields]) != 0 -> 74,
+        fields > 0 && |trace|::write(@section[..fields]) != 0 -> 74,
         length > 0 -> |trace|::write(@body[..length]),
         _ -> 0
     };
     code
+}
+
+public const MAX_ENCODED: u64 = 16777216;
+public const MAX_DECODED: u64 = 16777216;
+public const HEADER_MS: u32 = 5000;
+public const IDLE_MS: u32 = 5000;
+public const TOTAL_MS: u32 = 30000;
+
+// Only Network's successful sharing check can call this sink. A head
+// contains the status and filtered CRLF section. Body spans follow in
+// separate acknowledged frames and a terminal frame confirms completion.
+public machine publish(
+    output: @mutable |transfer|::Channel,
+    status: u32,
+    fields: @[u8],
+    bytes: @[u8]
+) -> bool8 {
+    let sent: bool8 = match bytes.length == 0 {
+        true -> {
+            mutable metadata: [u8; 8196];
+            |frame|::word(@mutable metadata[..4], status as u64);
+            fields.length <= 8192 && |slice|::copy_bytes_range(fields, @mutable metadata[..], 0, 4, fields.length) && |channel|::emit(
+                1,
+                @metadata[..4 + fields.length]
+            )
+        },
+        false -> |channel|::emit(2, bytes)
+    };
+    |transfer|::acknowledge(output, sent)
 }

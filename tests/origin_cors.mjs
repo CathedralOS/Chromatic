@@ -2,18 +2,20 @@ import assert from 'node:assert/strict';
 import {withOrigin} from '../tools/automation/origin.mjs';
 
 const [origin, peer, caFile, url, destinationPeer, mode, source] = process.argv.slice(2);
-const cors = {url, peer: destinationPeer, allowOptions: mode !== 'no-options'};
-if (mode !== 'simple') cors.requestedWith = 'Chromatic';
+const cors = {url, peer: destinationPeer, allowOptions: !['no-options', 'stream-no-options'].includes(mode)};
+const streaming = mode.startsWith('stream-');
+if (streaming) cors.stream = true;
+if (mode !== 'simple' && mode !== 'stream-simple') cors.requestedWith = 'Chromatic';
 const options = {backend: 'native', origin, peer, caFile, credentials: 'same-origin', cors};
 
 if (source) options.http3Source = source;
 
 if (mode === 'allowed') {
   for (const change of [{url: origin + '/docs'}, {url: url + '#other'}, {peer: 'localhost'}, {allowOptions: 1},
-    {credential: 'include'}, {requestedWith: 'x\r\nCookie: stolen'}, {requestedWith: 'a'.repeat(257)}]) {
+    {stream: false}, {stream: 1}, {credential: 'include'}, {requestedWith: 'x\r\nCookie: stolen'}, {requestedWith: 'a'.repeat(257)}]) {
     await assert.rejects(withOrigin({...options, cors: {...cors, ...change}}, assert.fail), /grant/);
   }
-  for (const change of [{stylesheets: true}, {serverEvents: true}, {webSockets: true}, {http3Source: '::1'},
+  for (const change of [{pageCache: true}, {stylesheets: true}, {serverEvents: true}, {webSockets: true}, {http3Source: '::1'},
     {profileSocket: 'wss://' + origin.slice(8) + '/chat'}, {connectProxy: 'http://127.0.0.1:80'}]) {
     await assert.rejects(withOrigin({...options, ...change}, assert.fail), /grant/);
   }
@@ -22,18 +24,88 @@ if (mode === 'allowed') {
   }
   await withOrigin({origin, peer, caFile, backend: 'native', http3Source: source}, browser => {
     assert.equal(browser.fetchCors, undefined);
+    assert.equal(browser.withCorsStream, undefined);
   });
 }
 
 const controller = new AbortController();
 options.signal = controller.signal;
+async function stream(browser, page) {
+  await assert.rejects(browser.withCorsStream(url + '&x', assert.fail), /outside grant/);
+  await assert.rejects(browser.withCorsStream(origin + '/seed', assert.fail), /outside grant/);
+  await assert.rejects(browser.withCorsStream(url, null), /callback/);
+  let calls = 0;
+  let delivered = 0;
+  let held;
+  const operation = browser.withCorsStream(url, async ({status, headers, body}) => {
+    calls++;
+    held = body;
+    assert.equal(status, mode === 'stream-simple' ? 403 : 200);
+    assert.deepEqual(headers.filter(([name]) => name === 'x-share'), [['x-share', 'first'], ['x-share', 'second']]);
+    assert.ok(headers.every(([name]) => ['content-type', 'content-length', 'x-share'].includes(name)));
+    assert.equal(headers.some(([name]) => name === 'content-type'), true);
+    assert.ok(Object.isFrozen(headers) && headers.every(Object.isFrozen));
+    await assert.rejects(browser.withCorsStream(url, assert.fail), /active/);
+    await assert.rejects(page.navigateURL(origin + '/busy'), /active/);
+    if (mode === 'stream-stop-head') return 'head';
+    for await (const part of body) {
+      assert.ok(part instanceof Uint8Array && part.length > 0 && part.length <= 2048);
+      if (!delivered && mode === 'stream-prefix') process.stdout.write('!');
+      for (const byte of part) assert.equal(byte, delivered++ % 256);
+      if (mode === 'stream-stop-data') break;
+      if (mode === 'stream-error') throw new Error('callback failed');
+      if (mode === 'stream-abort') controller.abort();
+    }
+    return delivered;
+  });
+  if (['stream-denied', 'stream-preflight', 'stream-identity', 'stream-no-options', 'stream-redirect'].includes(mode)) {
+    await assert.rejects(operation, {message: 'CORS request failed'});
+    assert.equal(calls, 0);
+  } else if (['stream-error', 'stream-abort', 'stream-trailing'].includes(mode)) {
+    await assert.rejects(operation, /failed|ended/);
+    assert.equal(calls, 1);
+    assert.ok(delivered > 0);
+    await assert.rejects(browser.withCorsStream(url, assert.fail), /ended/);
+    return;
+  } else {
+    const value = await operation;
+    assert.equal(calls, 1);
+    assert.equal(value, mode === 'stream-stop-head' ? 'head' : delivered);
+    if (mode === 'stream-stop-head') assert.equal(delivered, 0);
+    else if (mode === 'stream-stop-data') assert.ok(delivered > 0 && delivered <= 2048);
+    else assert.equal(delivered, 256 * 513);
+    await assert.rejects(held.next(), /scope ended/);
+  }
+  if (mode === 'stream-stop-data') {
+    // A normal iterator break drains the terminal frame. A later call
+    // needs its own preflight and cannot inherit an old iterator.
+    const status = await browser.withCorsStream(url, async response => {
+      await assert.rejects(held.next(), /scope ended/);
+      return response.status;
+    });
+    assert.equal(status, 200);
+  }
+  await page.navigateURL(origin + '/check');
+}
+
 const session = withOrigin(options, async browser => {
   assert.equal(browser.navigatePages, undefined);
   assert.equal(browser.withPagePool, undefined);
-  await assert.rejects(browser.fetchCors(url), /Visit a page/);
+  if (streaming) {
+    assert.equal(browser.fetchCors, undefined);
+    await assert.rejects(browser.withCorsStream(url, assert.fail), /Visit a page/);
+  } else {
+    assert.equal(browser.withCorsStream, undefined);
+    await assert.rejects(browser.fetchCors(url), /Visit a page/);
+  }
   const page = await browser.openURL(origin + '/seed');
   if (source) assert.equal((await page.navigation()).version, 3);
   await assert.rejects(browser.openURL(url));
+  if (streaming) {
+    await stream(browser, page);
+    await page.close();
+    return;
+  }
   await assert.rejects(browser.fetchCors(url + '&x'), /outside grant/);
   await assert.rejects(browser.fetchCors(origin + '/seed'), /outside grant/);
   if (mode === 'cancel') {
@@ -65,5 +137,6 @@ const session = withOrigin(options, async browser => {
 // Caller-owned configuration can change while the executable is being read.
 cors.url = origin + '/substitution';
 cors.peer = peer;
+cors.stream = !streaming;
 cors.allowOptions = !cors.allowOptions;
 await session;

@@ -60,6 +60,12 @@ async function upload(read, send, {length, provide}) {
 export async function transferSession(read, send, grant, run) {
   send(Buffer.of(0, 0, 255, 252));
   const metadata = await upload(read, send, grant);
+  return consumeBody(read, send, metadata, run);
+}
+
+// One outstanding frame for either a transfer or a shared CORS response.
+// Only the transport-specific reader can validate and publish the head.
+export async function consumeBody(read, send, metadata, run) {
   let pending = false;
   let finished = false;
   let revoked = false;
