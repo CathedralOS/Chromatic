@@ -168,9 +168,9 @@ def decode(payload, count):
 
 def native(backend, inputs):
     command = {
-        "native": [ROOT / "build/url/url_tests"],
-        "psi": ["omega", "run", "url_tests.omg"],
-        "icu": [ROOT / "build/url-icu/url_icu"],
+        "native": [ROOT / "build/targets/url/url_tests"],
+        "psi": ["omega", "run", "targets/url/build.omg"],
+        "icu": [ROOT / "build/targets/url-icu/url_icu"],
     }[backend]
     result = run(command, cwd=ROOT, input=frame(inputs), stdout=PIPE, check=True,
                  timeout=180 if backend == "psi" else 15)

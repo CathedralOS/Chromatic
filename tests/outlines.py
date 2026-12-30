@@ -15,7 +15,7 @@ from wpt import ROOT
 
 def native(font, indices, code=0):
     with TemporaryDirectory() as cwd:
-        process = run([ROOT / "build/outlines/outline_probe"], cwd=cwd, input=font + indices,
+        process = run([ROOT / "build/targets/outlines/outline_probe"], cwd=cwd, input=font + indices,
                       env={}, stdout=PIPE, timeout=20)
     if process.returncode != code or (code and process.stdout):
         raise ValueError(f"Expected status {code}, got {process.returncode}, {len(process.stdout)} output bytes")

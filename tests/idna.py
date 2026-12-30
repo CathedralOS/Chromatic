@@ -52,7 +52,7 @@ def fixtures(suite):
 
 
 def batches(pairs):
-    # tests/url.omg requires the entire framed input to be below 32 KiB.
+    # targets/url/url.omg requires the entire framed input to be below 32 KiB.
     batch = []
     size = 0
     for pair in pairs:

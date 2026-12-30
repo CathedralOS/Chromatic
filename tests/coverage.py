@@ -15,7 +15,7 @@ import numpy as np
 from shaping import CRYPTO, FONT, verified
 from wpt import ROOT
 
-BUILD = ROOT / "build/coverage"
+BUILD = ROOT / "build/targets/coverage"
 WIDTH, HEIGHT, RATE = 40, 32, 8
 
 
@@ -210,7 +210,7 @@ def compare(label, cases, face, payload):
                "differences": changes}
     (BUILD / f"{label}.json").write_text(json.dumps(details, indent=2) + "\n")
     if summary != BASELINES[label]:
-        raise ValueError(f"Changed {label} baseline {summary}, see build/coverage/{label}.json")
+        raise ValueError(f"Changed {label} baseline {summary}, see build/targets/coverage/{label}.json")
     print(f"{label} {len(cases)}/{len(cases)} polygon masks exact, "
           f"analytical curves differ on {summary['different_masks']} masks, "
           f"{len(changes)}/{masks.size} pixels, max delta {summary['max_delta']}/255")

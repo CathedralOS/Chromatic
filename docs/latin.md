@@ -18,7 +18,7 @@ python3 tools/verify.py latin-reference
 {
   cat /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
   printf '%s' '<!doctype html><div style="font:20px/20px DejaVuSans;width:80px">Hello world</div>'
-} | build/latin/latin_document boxes
+} | build/targets/latin/latin_document boxes
 ```
 
 The input is exactly 759,720 font bytes followed by 1–65,536 bytes of
@@ -56,9 +56,9 @@ comparisons measure block geometry. Pixel comparisons are separate.
 
 ## Painting
 
-Use the same input with `build/latin/latin_document png` for a native
+Use the same input with `build/targets/latin/latin_document png` for a native
 800 × 600 RGB8 PNG. No page can select another font file. The
-[Omega painter](../source/subsystems/graphics/latin_paint.omg) measures
+[Omega painter](../targets/text/latin_paint.omg) measures
 the control hull of each unhinted outline, rounds the tile bounds
 outward, keeps the fractional origin and applies the
 [coverage mask](coverage.md) after normal-flow backgrounds. It paints
@@ -90,7 +90,7 @@ The [browser comparison](../tests/latin_blink.py) records 18 failures.
 Only the blank document matches exactly. The verification command
 checks the full baseline, including digests of both sets of decoded
 pixels. Compare [the recorded cases](latin-differences.json) with
-`build/latin/differences.json` to investigate a change.
+`build/targets/latin/differences.json` to investigate a change.
 
 ### Single glyph reduction
 

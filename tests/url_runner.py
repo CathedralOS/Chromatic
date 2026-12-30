@@ -12,7 +12,7 @@ class URLBatch(unittest.TestCase):
         for payload in (b"x", b"xxx", pack(">HH", 65535, 65535),
                         pack(">HH", 2, 65535) + b"a", pack(">HH", 2, 5) + b"abc"):
             with self.subTest(payload=payload):
-                result = run([ROOT / "build/url/url_tests"], input=payload, stdout=PIPE, timeout=5)
+                result = run([ROOT / "build/targets/url/url_tests"], input=payload, stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
 
     def test_bad_response(self):

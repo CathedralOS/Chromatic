@@ -90,7 +90,7 @@ background. It resolves foreground first for `currentColor` and flags any
 unsupported or invalid declarations. Full CSS tokenization, property grammars,
 general shorthand expansion, custom properties, cascade layers and external sheets remain open.
 
-The [selector tests](../tests/selectors.omg) exercise 38 groups on native
+The [selector tests](../tests/omega/css/selectors.omg) exercise 38 groups on native
 and Psi. The matcher reserves zero for unsupported or malformed lists and
 one for valid lists with no match. Subtract two from a match to obtain the
 greatest matching specificity, packed as three bytes for ID, class and
@@ -183,7 +183,7 @@ Two observations at scale one are covered by regression tests.
 
 The [pure glyph decoder](../source/subsystems/text/glyphs.omg) accepts
 bounded numeric runs for DejaVu Sans. It keeps clusters in UTF-8 byte
-offsets and signed positions in 1/512 CSS pixels. Run `omega run glyph_tests.omg`
+offsets and signed positions in 1/512 CSS pixels. Run `omega run --profile glyph tests/omega/build.omg`
 and the corresponding native test in the [inventory](inventory.json)
 to check malformed records and atomic publication.
 
@@ -324,7 +324,7 @@ contains U+003C and U+0338, which compose to U+226E. Rejecting the first
 character in isolation gives the wrong result. Strict validation diagnostics
 remain open.
 
-The [ICU provider](../source/subsystems/url/icu.omg) uses a separate
+The [ICU provider](../targets/url/icu.omg) uses a separate
 Linux x86-64 native product. ICU supplies maintained Unicode mapping,
 normalization, bidi, joiner and Punycode algorithms. The caller supplies
 one scalar-valid UTF-8 domain after percent decoding. Use nontransitional
@@ -335,7 +335,7 @@ An exact buffer fit can omit the C string terminator. Use the reported
 length. Callers still have to reject forbidden domain bytes and run IPv4
 classification after mapping.
 
-The [six ELF bindings](../icu_bindings.omg) trust the Linux x86-64 C ABI,
+The [six ELF bindings](../targets/url/icu_bindings.omg) trust the Linux x86-64 C ABI,
 including the 16-byte UIDNAInfo layout from
 [ICU 76.1](https://github.com/unicode-org/icu/blob/8eca245c7484ac6cc179e3e5f7c1ea7680810f39/icu4c/source/common/unicode/uidna.h).
 The provider checks runtime, data and Unicode versions, owns each handle
@@ -419,7 +419,7 @@ generated pairs have their own denominator outside WPT.
 
 All 33 unrun pure constructor cases involve Unicode domains. Of these,
 18 expect a successful URL and 15 expect failure. The separate
-[ICU constructor](../source/subsystems/url/international.omg) matches
+[ICU constructor](../targets/url/international.omg) matches
 all 987 cases, including those 33. Its `parse`, `resolve` and
 `serialize_origin` machines use the same provider for the base, resolved
 authority and offline blob payload. Only a pending domain crosses this
@@ -516,7 +516,7 @@ python3 tests/session.py -v
 python3 tests/paint.py -v
 node_path="$(command -v node)"
 PATH="" "$node_path" --test tools/automation/native.test.mjs
-omega build --build-dir build/url url_tests.omg </dev/null
+omega build --build-dir build/targets/url targets/url/build.omg </dev/null
 python3 tests/url_runner.py -v
 python3 tests/urls.py --backend native --check-baseline
 python3 tests/urls.py --backend psi --check-baseline

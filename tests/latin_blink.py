@@ -57,7 +57,7 @@ def compare():
                    max_delta=max(row['max_delta'] for row in details.values()),
                    sum_delta=sum(row['sum_delta'] for row in details.values()),
                    details_sha256=sha256(json.dumps(details, sort_keys=True, separators=(',', ':')).encode()).hexdigest())
-    output = ROOT / 'build/latin/differences.json'
+    output = ROOT / 'build/targets/latin/differences.json'
     output.write_text(json.dumps(dict(summary=summary, cases=details), indent=2) + '\n')
     print(json.dumps(summary))
     return summary
@@ -67,4 +67,4 @@ if __name__ == '__main__':
     summary = compare()
     baseline = next(row['baseline'] for row in INVENTORY['units'] if row['id'] == 'compare.latin_pixels')
     if summary != baseline:
-        raise SystemExit('Latin pixel differences changed, inspect build/latin/differences.json')
+        raise SystemExit('Latin pixel differences changed, inspect build/targets/latin/differences.json')
