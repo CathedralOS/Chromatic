@@ -117,7 +117,15 @@ conversion. Do not use the suffix flag or advance past an error.
 A backslash or unclassified non-ASCII byte after the literal requires
 identifier handling. The scanner reports that boundary as unsupported.
 
-The `lexical` profile runs all three sets of checks in one process.
+The [Unicode escape reader](../source/subsystems/javascript/escapes.omg)
+expects the offset of the initial backslash. It reads either four hex
+digits after `\u` or a nonempty braced sequence up to U+10FFFF. Arbitrary
+leading zeros are valid inside braces. The result retains a UTF-16
+surrogate value for string literals. Never combine two such escapes
+into an identifier character. An invalid result gives the first
+unexpected byte or the source end.
+
+The `lexical` profile runs these checks in one process.
 
 ```sh
 omega build --build-dir build/tests/lexical --profile lexical tests/omega/build.omg </dev/null
