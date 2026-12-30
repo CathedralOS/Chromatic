@@ -32,9 +32,39 @@ class URLBatch(unittest.TestCase):
         valid, empty, base, invalid = native("native", [
             (source, None), (source, ""), ("/x", source), ("https://a b", None)])
         self.assertEqual(valid["href"], source + "/")
-        self.assertIsNone(empty)
-        self.assertIsNone(base)
+        self.assertEqual(empty, {"failure": True})
+        self.assertEqual(base["href"], "https://a/x")
         self.assertEqual(invalid, {"failure": True})
+
+    def test_relative(self):
+        base = "HTTPS://EXAMPLE.org:0443/x/y?q#f"
+        cases = [
+            ("", "https://example.org/x/y?q"),
+            (" # ", "https://example.org/x/y?q#"),
+            ("#g", "https://example.org/x/y?q#g"),
+            ("?", "https://example.org/x/y?"),
+            ("?next#new", "https://example.org/x/y?next#new"),
+            ("../a", "https://example.org/a"),
+            ("/a/%2e./b", "https://example.org/b"),
+            ("//A:80/b", "https://a:80/b"),
+            (r"/\A:443", "https://a/"),
+            ("HtTpS:z", "https://example.org/x/z"),
+            ("http:z", "http://z/"),
+            ("http://other", "http://other/"),
+            ("a/b:c", "https://example.org/x/a/b:c"),
+            ("./a:b", "https://example.org/x/a:b"),
+        ]
+        rows = native("native", [(v, base) for v, _ in cases])
+        for (value, href), row in zip(cases, rows, strict=True):
+            with self.subTest(value=value):
+                self.assertEqual(row["href"], href)
+
+    def test_relative_refusals(self):
+        rows = native("native", [
+            ("https://valid", "http://bad host"), ("//", "http://a"),
+            ("a:b", "http://a"), ("f+1.a-b:x", "http://a"), ("new", "file:///old"),
+        ])
+        self.assertEqual(rows, [{"failure": True}, {"failure": True}, None, None, None])
 
     def test_field_spans(self):
         source = " \0hTt\nps://ExAmple.org:00080/a/b/%2e%2E/雪?x='a'#b c"

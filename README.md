@@ -75,8 +75,11 @@ Both machines run without network authority.
 
 The [absolute URL record](source/subsystems/url/absolute.omg) indexes
 the canonical URL in an output buffer. The diagnostic accepts length-prefixed
-UTF-8 inputs, keeping a null base distinct from the empty string. It has
-4,096 bytes of scratch space per URL and reads batches smaller than 32 KiB.
+UTF-8 inputs. A null base selects absolute parsing. An explicit empty
+base fails even with an absolute input. A supported HTTP(S) base enables
+relative resolution, including scheme-relative URLs and query or fragment
+replacement. The diagnostic limits each input, base and intermediate
+resolved URL to 4,096 bytes and reads batches smaller than 32 KiB.
 Exceeding capacity fails the test. Unsupported rows count as unrun.
 
 ```sh

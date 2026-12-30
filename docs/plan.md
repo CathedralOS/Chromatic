@@ -206,15 +206,17 @@ as `%20`. WPT and Node reject that host. Follow the
 when handling forbidden domain code points.
 
 The [native record](../source/subsystems/url/absolute.omg) handles
-absolute HTTP(S) URLs with a subset of ASCII domains. It preserves empty
-query and fragment markers in the serialized URL. Native and Psi match
-93 valid and 47 invalid cases, with zero failures and 847 unrun. Of
-those, 842 use unsupported syntax or bases and five require query
+absolute and relative HTTP(S) URLs with a subset of ASCII domains. The
+[resolver](../source/subsystems/url/relative.omg) parses the base first,
+then selects the appropriate scheme, authority, directory, path or query
+prefix for the reference. It preserves empty query and fragment markers.
+Native and Psi match 173 valid and 58 invalid cases, with zero failures and
+756 unrun. Of those, 748 use unsupported syntax or bases and eight require query
 parameter serialization. The runner checks the digest of unrun indices
 so changes in coverage are visible. Invalid syntax, unsupported behavior
 and exhausted storage have separate outcomes.
 
-Next extend host parsing, relative resolution, credentials,
+Next extend host parsing, query serialization, credentials,
 non-special schemes and file paths. Separate opaque origin identity
 from the string `null`. Parsing alone grants no network authority.
 
