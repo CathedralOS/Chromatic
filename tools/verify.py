@@ -28,6 +28,7 @@ def checks():
     yield "test262-index", "python3 -m tests.javascript.test262"
     yield "test262-reference", "python3 -m tests.javascript.compile_tests -v"
     yield "test262-reference", "python3 -m tests.javascript.compile"
+    yield "parse-reductions", "python3 -m tests.javascript.reductions"
     yield "native", "python3 tests/verification/packages.py -v"
     yield "native", "python3 -m tests.verification.upstream -v"
     yield "native", "node --test tests/automation/native.test.mjs"
@@ -205,7 +206,7 @@ def check_dependencies(suite, upstream):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=(
-        "encoding", "encoding-reference", "gecko-reference", "test262-index", "test262-reference",
+        "encoding", "encoding-reference", "gecko-reference", "parse-reductions", "test262-index", "test262-reference",
         "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
     ))
@@ -253,7 +254,7 @@ def main():
         "omega_sha256": digest(compiler), "steps": steps,
     }
 
-    if "gecko-reference" in selected:
+    if selected & {"gecko-reference", "parse-reductions"}:
         report["gecko"] = data["upstream"]["gecko"]
 
     if selected & {"shaping", "latin"}:
