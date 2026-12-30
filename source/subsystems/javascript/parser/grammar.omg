@@ -8,6 +8,7 @@ public data Phase [copy] {
     case Bound;
     case Initializer;
     case Reference;
+    case LeadingLet;
     case Restricted;
     case Call;
     case Arguments;
@@ -104,6 +105,7 @@ machine primary(
                 statement && raw == "var" -> Action::Advance { phase: Phase::Binding },
                 raw == "true" || raw == "false" || raw == "null" || raw == "this" -> complete,
                 strict && (word in |words|::Class::RestrictedBinding) -> Action::Advance { phase: Phase::Restricted },
+                reference && statement && raw == "let" -> Action::Advance { phase: Phase::LeadingLet },
                 reference -> Action::Advance { phase: Phase::Reference },
                 _ -> Action::Unsupported
             }
@@ -138,27 +140,35 @@ machine target(
     reaches none
 {
     transition phase {
+        Phase::LeadingLet -> Action::Advance { phase: Phase::Initializer },
         Phase::Reference -> Action::Advance { phase: Phase::Initializer },
         Phase::Call -> Action::Unsupported,
         _ -> Action::Invalid
     }
 }
 
-// A completed argument resumes the same suffix grammar as a call
-// result. Until other delimiters are supported, a count of open calls
-// suffices. No argument list or syntax tree is allocated here.
+// A comma in a computed key is an expression separator even if an
+// enclosing call or variable declaration also accepts commas.
+public data Enclosure [copy] {
+    case Statement;
+    case Declaration;
+    case Call;
+    case Member;
+}
+
 public machine step(
     phase: Phase,
     token: |lex|::Token,
     raw: @[u8],
     strict: bool8,
-    depth: u64,
-    declaration: bool8
+    enclosure: Enclosure
 ) -> Action
     reaches none
 {
     let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";";
-    let complete: bool8 = (phase in Phase::Reference) || (phase in Phase::Restricted) || (phase in Phase::Call) || (phase in Phase::End) || (phase in Phase::StringStatement);
+    let call: bool8 = enclosure in Enclosure::Call;
+    let member: bool8 = enclosure in Enclosure::Member;
+    let complete: bool8 = (phase in Phase::Reference) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call) || (phase in Phase::End) || (phase in Phase::StringStatement);
     let action: Action = match {
         phase in Phase::Binding -> binding(token.kind, raw, strict),
         phase in Phase::Property ->
@@ -167,7 +177,13 @@ public machine step(
                 token.kind in |lex|::Kind::Private -> Action::Unsupported,
                 _ -> Action::Invalid
             },
-        depth > 0 && terminator -> Action::Invalid,
+        (call || member) && terminator -> Action::Invalid,
+        member && raw == ")" -> Action::Invalid,
+        raw == "]" ->
+            match member && complete {
+                true -> Action::Advance { phase: Phase::Reference },
+                false -> Action::Invalid
+            },
         phase in Phase::Arguments ->
             match {
                 raw == ")" -> Action::Advance { phase: Phase::Call },
@@ -179,19 +195,21 @@ public machine step(
         (phase in Phase::Bound) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
         complete && (token.kind in |lex|::Kind::Punctuation) && assignment(raw) -> target (phase),
         complete && (token.kind in |lex|::Kind::Template) -> template(token.kind, true),
+        (phase in Phase::LeadingLet) && raw == "[" -> Action::Unsupported,
+        complete && raw == "[" -> Action::Advance { phase: Phase::Initializer },
         complete && raw == "." -> Action::Advance { phase: Phase::Property },
         complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
-        // Only a comma outside a call can start another var binding.
+        // Only a top-level comma can start another var binding.
         // A comma expression also needs a new AssignmentExpression,
         // but never starts a directive or declaration.
         (complete || (phase in Phase::Bound)) && raw == "," ->
             match {
-                depth > 0 -> Action::Advance { phase: Phase::Arguments },
-                declaration -> Action::Advance { phase: Phase::Binding },
+                call -> Action::Advance { phase: Phase::Arguments },
+                enclosure in Enclosure::Declaration -> Action::Advance { phase: Phase::Binding },
                 _ -> Action::Advance { phase: Phase::Initializer }
             },
         (phase in Phase::Statement) && raw == "," -> Action::Invalid,
-        complete && depth > 0 && raw == ")" -> Action::Advance { phase: Phase::Call },
+        complete && call && raw == ")" -> Action::Advance { phase: Phase::Call },
         (phase in Phase::Statement) || (phase in Phase::Initializer) -> primary(token.kind, raw, token.start, phase in Phase::Statement, strict),
         _ -> Action::Unsupported
     };

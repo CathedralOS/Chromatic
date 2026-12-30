@@ -49,10 +49,12 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     i: u64,
     previous: |grammar|::Phase,
     depth: u64,
+    members: @mutable [u64],
+    used: u64,
     declaration: bool8,
     before: |directives|::Prologue
 ) -> Result
-    requires depth <= i, i <= input.length
+    requires depth <= i, i <= input.length, used <= members.length
     ensures result.next <= input.length
     terminates by input.length - i
     reaches none
@@ -62,7 +64,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
         false -> |punct|::Goal::Div
     };
     let look: |lex|::Token = |lex|::scan_with::<Read, Check>(input, i, |trivia|::Goal::Script, goal, before.strict);
-    let insert: bool8 = depth == 0 && |grammar|::separates(previous, look, @input[look.start..look.next]);
+    let insert: bool8 = depth == 0 && used == 0 && |grammar|::separates(previous, look, @input[look.start..look.next]);
     let phase: |grammar|::Phase = match insert {
         true -> |grammar|::Phase::Statement,
         false -> previous
@@ -70,6 +72,15 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     // A semicolon (explicit or inserted) ends the outer declaration.
     // Nested calls never replace this state.
     let binding_list: bool8 = declaration && !(phase in |grammar|::Phase::Statement);
+    // Only computed members need a stack slot. At their opening call
+    // depth the next closing delimiter must be a bracket. At a greater
+    // depth it must close an argument list.
+    let enclosure: |grammar|::Enclosure = match {
+        used > 0 && members[used - 1] == depth -> |grammar|::Enclosure::Member,
+        depth > 0 -> |grammar|::Enclosure::Call,
+        binding_list -> |grammar|::Enclosure::Declaration,
+        _ -> |grammar|::Enclosure::Statement
+    };
     let scope: |directives|::Prologue = match insert {
         true -> update(input, i, previous, |grammar|::Phase::Statement, before),
         false -> before
@@ -108,7 +119,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
             },
         token.kind in |lex|::Kind::Unsupported -> unsupported,
         _ ->
-            match |grammar|::step(phase, token, raw, scope.strict, depth, binding_list) {
+            match |grammar|::step(phase, token, raw, scope.strict, enclosure) {
                 |grammar|::Action::Unsupported -> unsupported,
                 |grammar|::Action::InvalidAt { offset } ->
                     match token.start <= offset && offset < token.next {
@@ -136,8 +147,18 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
                                         strict: state.strict
                                     },
                                 token.next == i || level > token.next -> unsupported,
-                                _ -> run::<Read,
-                                Check>(input, token.next, next, level, binding_list || (next in |grammar|::Phase::Binding), state)
+                                raw == "[" && used == members.length -> unsupported,
+                                _ -> {
+                                    let count: u64 = match {
+                                        raw == "[" && used < members.length -> {
+                                            members[used] = depth;
+                                            used + 1
+                                        },
+                                        raw == "]" && used > 0 -> used - 1,
+                                        _ -> used
+                                    };
+                                    run::<Read, Check>(input, token.next, next, level, members, count, binding_list || (next in |grammar|::Phase::Binding), state)
+                                }
                             }
                     }
                 }
@@ -152,7 +173,8 @@ public machine parse_with<const Read: |lex|::NameReader, const Check: |names|::L
     ensures result.next <= input.length
     reaches none
 {
-    run::<Read, Check>(input, 0, |grammar|::Phase::Statement, 0, false, |directives|::begin(false))
+    mutable members: [u64; 128];
+    run::<Read, Check>(input, 0, |grammar|::Phase::Statement, 0, @mutable members[..], 0, false, |directives|::begin(false))
 }
 
 public machine parse(
