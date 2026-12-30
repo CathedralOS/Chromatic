@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 OFFLINE = ROOT / "build/chromatic"
-HOSTED = ROOT / "build/hosted/chromatic_hosted"
+HOSTED = ROOT / "build/targets/hosted/chromatic_hosted"
 HTML = (b'<!doctype html>\r\n<body style="background-color:navy">'
         b'<div style="height:40px;background-color:gold"></div>')
 CONTROLS = b'<!doctype html><input type=checkbox aria-label="Done">'

@@ -1,0 +1,286 @@
+// Independently pinned stylesheets for a trusted HTTPS rendering fixture.
+// Verify the document before discovering any resource or sending its cookies.
+use {chromatic_engine}/application/main.omg as renderer;
+use {chromatic_engine}/application/styles.omg;
+use {chromatic_engine}/application/output.omg;
+use integrity.omg;
+use {chromatic_engine}/subsystems/html/parser/storage.omg;
+use {chromatic_engine}/subsystems/dom/tree.omg;
+use {chromatic_engine}/subsystems/dom/traversal.omg;
+use {chromatic_engine}/subsystems/dom/fields.omg;
+use {chromatic_engine}/subsystems/css/sheet.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {network_navigation}/session.omg as nav;
+use {network_url}/target.omg as url;
+use {omega}/language/core/collections/slice.omg;
+
+public data Pin {
+    bytes: [u8; 64];
+}
+
+public machine navigate(
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    html_pin: @[u8],
+    pins: @[Pin]
+) -> i32
+    blocks?
+{
+    mutable session: |nav|::Session;
+    mutable body: [u8; 65536];
+    let page: |nav|::Page = blocks? |nav|::get(@mutable session, 1, grant, address, ca, false, @mutable body[..]);
+    let code: i32 = match {
+        page.outcome == |nav|::REFUSED -> 77,
+        page.outcome != |nav|::OK -> 69,
+        page.status != 200 || page.length > 65536 || page.media.length != 9 || @page.media.bytes[..9] != "text/html" -> 65,
+        !|integrity|::verified(@body[..page.length], html_pin) -> 65,
+        _ ->
+            match |storage|::allocate() {
+                |storage|::Allocation::Failed -> 71,
+                |storage|::Allocation::Ready { storage as allocated } -> {
+                    mutable document: |storage|::Storage = move allocated;
+                    let parsed: i32 = |renderer|::parse_fixture(@mutable body[..page.length], @mutable document);
+                    let status: i32 = match parsed == 0 {
+                        false -> parsed,
+                        true -> blocks? attach(@mutable document, @mutable session, @page.target, grant, ca, pins)
+                    };
+                    |storage|::release(move document);
+                    status
+                }
+            }
+    };
+    code
+}
+
+machine attach(
+    document: @mutable |storage|::Storage,
+    session: @mutable |nav|::Session,
+    base: @|url|::Target,
+    grant: @[u8],
+    ca: @[u8],
+    pins: @[Pin]
+) -> i32
+    blocks?
+{
+    mutable links: Resources;
+    mutable entries: [|sheet|::Attachment; 8];
+    let nodes: @[|tree|::Node] = |tree|::nodes(@document.tree);
+    let valid: bool8 = nodes.length > 0 && visit(
+        nodes,
+        |tree|::bytes(@document.tree),
+        |traversal|::Position { index: nodes[0].first, depth: 0, failed: false },
+        @mutable links,
+        nodes.length
+    );
+    let count: u64 = links.count;
+    let code: i32 = match {
+        !valid || count == 0 || count != pins.length -> 65,
+        !authorize(@mutable links, base, grant, 0) -> 77,
+        _ -> blocks? fetch_all(document, session, grant, ca, pins, @links, @mutable entries, 0)
+    };
+    transition {
+        count > 8 -> 70,
+        code != 0 -> code,
+        _ -> render(document, @entries[..count])
+    }
+}
+
+machine render(
+    document: @|storage|::Storage,
+    entries: @[|sheet|::Attachment]
+) -> i32 {
+    |styles|::with_sheets(|output|::Output::Png, |tree|::nodes(@document.tree), |tree|::bytes(@document.tree), entries)
+}
+
+data Resources {
+    rows: [Resource; 8];
+    count: u64;
+}
+
+// Resolve and authorize every address before any stylesheet request.
+machine authorize(
+    links: @mutable Resources,
+    base: @|url|::Target,
+    grant: @[u8],
+    i: u64
+) -> bool8
+    terminates by 8u64 -| i
+{
+    mutable address: [u8; 4363];
+    let size: u64 = match i < 8 && i < links.count {
+        true -> resolve(@links.rows[i], base, grant, @mutable address),
+        false -> 0
+    };
+    match i < 8 && i < links.count {
+        true -> {
+            links.rows[i].href = address;
+            links.rows[i].length = size;
+        },
+        false -> {}
+    };
+    transition {
+        i == links.count -> true,
+        i >= 8 || size == 0 || size > 4363 -> false,
+        _ -> authorize(links, base, grant, i + 1)
+    }
+}
+
+machine fetch_all(
+    document: @mutable |storage|::Storage,
+    session: @mutable |nav|::Session,
+    grant: @[u8],
+    ca: @[u8],
+    pins: @[Pin],
+    links: @Resources,
+    entries: @mutable [|sheet|::Attachment; 8],
+    i: u64
+) -> i32
+    blocks?
+    terminates by 8u64 -| i
+{
+    let code: i32 = match {
+        i >= links.count || i >= 8 || i >= pins.length -> 70,
+        _ -> blocks? fetch_one(document, session, grant, ca, @pins[i].bytes[..], @links.rows[i], @mutable entries[i])
+    };
+    transition {
+        i == links.count -> 0,
+        code != 0 || i >= 8 -> code,
+        _ -> blocks? fetch_all(document, session, grant, ca, pins, links, entries, i + 1)
+    }
+}
+
+machine fetch_one(
+    document: @mutable |storage|::Storage,
+    session: @mutable |nav|::Session,
+    grant: @[u8],
+    ca: @[u8],
+    pin: @[u8],
+    link: @Resource,
+    entry: @mutable |sheet|::Attachment
+) -> i32
+    blocks?
+{
+    let size: u64 = link.length;
+    let code: i32 = match {
+        size == 0 || size > 4363 -> 77,
+        _ -> {
+            mutable css: [u8; 65536];
+            let result: |nav|::Page = blocks? |nav|::get(session, 1, grant, @link.href[..size], ca, false, @mutable css[..]);
+            let offset: u64 = document.tree.bytes.length;
+            match {
+                result.outcome == |nav|::REFUSED -> 77,
+                result.outcome != |nav|::OK -> 69,
+                result.status != 200 || result.length > 65536 || result.media.length != 8 || @result.media.bytes[..8] != "text/css" -> 65,
+                !|integrity|::verified(@css[..result.length], pin) -> 65,
+                !|buffer|::extend_bytes_in_place(@mutable document.tree.bytes, @css[..result.length]) -> 71,
+                _ -> {
+                    entry.node = link.node;
+                    entry.start = offset;
+                    entry.stop = document.tree.bytes.length;
+                    0
+                }
+            }
+        }
+    };
+    code
+}
+
+data Resource {
+    node: u64;
+    href: [u8; 4363];
+    length: u64;
+}
+
+machine resolve(
+    link: @Resource,
+    base: @|url|::Target,
+    grant: @[u8],
+    address: @mutable [u8; 4363]
+) -> u64 {
+    let size: u64 = match {
+        link.node == 0 || link.length == 0 || link.length > 4096 -> 0,
+        _ -> {
+            let target: |url|::Target = |url|::redirect(base, @link.href[..link.length]);
+            let n: u64 = target.origin_length;
+            let m: u64 = target.path_length;
+            match target.status == |url|::OK && target.tls && n <= 267 && m <= 4096 && |slice|::bytes_equal(@target.origin[..n], grant) && |slice|::copy_bytes_range(
+                    grant,
+                    @mutable address[..],
+                    0,
+                    0,
+                    n
+                ) && |slice|::copy_bytes_range(@target.path[..], @mutable address[..], 0, n, m) {
+                true -> n + m,
+                false -> 0
+            }
+        }
+    };
+    size
+}
+
+machine visit(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    pos: |traversal|::Position,
+    link: @mutable Resources,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let ok: bool8 = match {
+        pos.failed -> false,
+        pos.index == 0 -> true,
+        pos.index >= nodes.length || remaining == 0 -> false,
+        _ -> {
+            let node: |tree|::Node = nodes[pos.index];
+            let accepted: bool8 = match {
+                !(node.kind in |tree|::Kind::Element) -> true,
+                !(node.space in |tree|::Space::Html) -> false,
+                _ ->
+                    match node.start < node.name_end && node.name_end < node.stop && node.stop <= bytes.length {
+                        false -> false,
+                        true -> {
+                            let name: @[u8] = @bytes[node.start..node.name_end];
+                            let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
+                            match {
+                                name == "base" -> false,
+                                name != "link" -> true,
+                                link.count >= 8 -> false,
+                                _ -> {
+                                    let index: u64 = link.count;
+                                    let selected: bool8 = select_link(@mutable link.rows[index], pos.index, attrs);
+                                    link.count = index + 1;
+                                    selected
+                                }
+                            }
+                        }
+                    }
+            };
+            match accepted {
+                true -> visit(nodes, bytes, |traversal|::next(nodes, pos, 0), link, remaining - 1),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+// The strict profile has no alternate styles, media queries, preload,
+// cross-origin mode or nested imports. Accept just rel and href in either order.
+machine select_link(
+    link: @mutable Resource,
+    index: u64,
+    attrs: @[u8]
+) -> bool8 {
+    let r: u64 = |fields|::value(attrs, "rel", 0);
+    let end: u64 = |fields|::separator(attrs, r);
+    let h: u64 = |fields|::value(attrs, "href", 0);
+    let stop: u64 = |fields|::separator(attrs, h);
+    let n: u64 = stop - h;
+    let valid: bool8 = link.node == 0 && end < attrs.length && stop < attrs.length && @attrs[r..end] == "stylesheet" && n > 0 && n <= 4096 && attrs.length == n + 21
+        && |slice|::copy_bytes_range(attrs, @mutable link.href[..], h, 0, n);
+    link.node = index;
+    link.length = n;
+    valid
+}

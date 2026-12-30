@@ -52,7 +52,7 @@ def decode(png, width, height):
 
 
 def render(width, height, *, psi=False):
-    command = ["omega", "run", "png_tests.omg", "--"] if psi else [ROOT / "build/png/encoder"]
+    command = ["omega", "run", "--profile", "png", "tests/omega/build.omg", "--"] if psi else [ROOT / "build/tests/png/encoder"]
     return run(command, cwd=ROOT, input=struct.pack(">HH", width, height),
                stdout=PIPE, timeout=90, check=True).stdout
 

@@ -1,0 +1,84 @@
+use {chromatic_engine}/subsystems/url/origin.omg as origins;
+use international.omg;
+use icu.omg;
+use url.omg as framing;
+use {chromatic_engine}/subsystems/url/absolute.omg;
+use {chromatic_engine}/subsystems/url/authority.omg;
+use {chromatic_engine}/application/trace.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg;
+
+machine emit(
+    input: @[u8],
+    base: @[u8],
+    supplied: bool8
+) -> i32
+    blocks?
+    reaches |icu|::Idna + |process|::StandardOutput
+{
+    mutable work: [u8; 4096];
+    mutable output: [u8; 12296];
+    mutable joined: [u8; 4096];
+    let row: |absolute|::Record = match supplied {
+        true -> blocks? |international|::resolve(input, base, @mutable work[..], @mutable joined[..], @mutable output[..]),
+        false -> blocks? |international|::parse(input, @mutable work[..], @mutable output[..])
+    };
+    let status: i32 = match {
+        row.status in |authority|::Status::Invalid -> |trace|::write("I"),
+        row.status in |authority|::Status::Unsupported -> |trace|::write("U"),
+        row.status in |authority|::Status::Capacity -> |trace|::write("C"),
+        row.path_end > row.query_end || row.query_end > row.end || row.end > output.length -> 70,
+        !(row.status in |authority|::Status::Ready) -> 70,
+        _ -> {
+            let href: @[u8] = @output[..row.end];
+            mutable origin: [u8; 12296];
+            mutable scratch: [u8; 12296];
+            mutable inner: [u8; 12296];
+            let site: |origins|::Result = blocks? |international|::serialize_origin(row, href, @mutable scratch[..], @mutable inner[..], @mutable origin[..]);
+            |framing|::emit_record(row, href, site, @origin[..])
+        }
+    };
+    status
+}
+
+machine consume(
+    input: @[u8],
+    cursor: u64
+) -> i32
+    requires cursor <= input.length, input.length <= 32768
+    terminates by input.length - cursor
+    blocks?
+    reaches |icu|::Idna + |process|::StandardOutput
+{
+    let row: |framing|::Frame = |framing|::frame(input, cursor);
+    let status: i32 = match {
+        cursor == input.length -> 0,
+        row.start <= cursor || row.start > row.end || row.end > row.next || row.next > input.length -> 65,
+        _ -> {
+            let code: i32 = blocks? emit(@input[row.start..row.end], @input[row.end..row.next], row.supplied);
+            match code == 0 {
+                true -> blocks? consume(input, row.next),
+                false -> code
+            }
+        }
+    };
+    status
+}
+
+machine entry_start()
+    blocks?
+    reaches |icu|::Idna + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit
+{
+    mutable input: [u8; 32768];
+    let batch: |framing|::Batch = blocks? |framing|::read_batch(@mutable input[..], 0);
+    let code: i32 = match batch {
+        |framing|::Batch::Error { code } -> code,
+        |framing|::Batch::Data { size } -> {
+            match size <= input.length {
+                true -> blocks? consume(@input[..size], 0),
+                false -> 74
+            }
+        }
+    };
+    |process_exit|::ProcessExit::exit_process(code);
+}
