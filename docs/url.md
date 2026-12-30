@@ -71,22 +71,27 @@ replacement. The diagnostic limits each input, base and intermediate
 resolved URL to 4,096 bytes and reads batches smaller than 32 KiB.
 Exceeding capacity fails the test. Unsupported rows count as unrun.
 
+Run the [URL tests](../tests/url/) as Python modules from the repository
+root. The [transport](../tests/url/transport.py) checks each backend's
+response format and verifies Chromium's revision. The comparison modules
+own their fixtures, expected values and baseline checks.
+
 ```sh
 omega build --build-dir build/targets/url targets/url/build.omg </dev/null
-python3 tests/url_runner.py -v
-python3 tests/urls.py --backend native --check-baseline
-python3 tests/urls.py --backend psi --check-baseline
+python3 -m tests.url.protocol -v
+python3 -m tests.url.constructors --backend native --check-baseline
+python3 -m tests.url.constructors --backend psi --check-baseline
 ```
 
 ## URL constructor comparison
 
-Run `python3 tests/file_urls.py` after the URL build to compare 10,440
+Run `python3 -m tests.url.file_urls` after the URL build to compare 10,440
 file URL inputs against Node. It exercises drive replacement, dot
 segments, host inheritance and mixed separators without opening paths.
 
 ```sh
-python3 tests/urls.py --backend node
-python3 tests/urls.py --backend chromium --check-baseline
+python3 -m tests.url.constructors --backend node
+python3 -m tests.url.constructors --backend chromium --check-baseline
 ```
 
 Both runs compare URL constructor results independently with the pinned
@@ -101,17 +106,17 @@ records differences and the scope of the comparison.
 
 ### Internationalized domain names
 
-After the URL build, run the [IDNA comparison](../tests/idna.py) separately.
+After the URL build, run the [IDNA comparison](../tests/url/idna.py) separately.
 The constructor receives each input as a host in `https://…/x`. The
 [results](plan.md#internationalized-domain-names) include known
 reference differences, unsupported native cases and one upstream skip.
 Omit `--check-baseline` for a strict check of runnable cases.
 
 ```sh
-python3 tests/idna.py --backend native --check-baseline
-python3 tests/idna.py --backend psi --check-baseline
-python3 tests/idna.py --backend node --check-baseline
-python3 tests/idna.py --backend chromium --check-baseline
+python3 -m tests.url.idna --backend native --check-baseline
+python3 -m tests.url.idna --backend psi --check-baseline
+python3 -m tests.url.idna --backend node --check-baseline
+python3 -m tests.url.idna --backend chromium --check-baseline
 ```
 
 The separate [native ICU constructor](../targets/url/international.omg)
@@ -122,7 +127,7 @@ the IDNA comparison reports ten failures and exits unsuccessfully.
 
 ```sh
 omega build --build-dir build/targets/url-icu --profile url_icu targets/url/build.omg </dev/null
-python3 tests/international.py -v
-python3 tests/urls.py --backend icu --check-baseline
-python3 tests/idna.py --backend icu --check-baseline
+python3 -m tests.url.international -v
+python3 -m tests.url.constructors --backend icu --check-baseline
+python3 -m tests.url.idna --backend icu --check-baseline
 ```

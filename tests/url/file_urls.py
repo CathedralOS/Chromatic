@@ -2,8 +2,8 @@
 from itertools import product
 import json
 
-from urls import native, reference
-from corpus import INVENTORY
+from ..corpus import INVENTORY
+from .transport import native, reference
 
 
 def inputs():

@@ -7,8 +7,8 @@ import argparse
 from hashlib import sha256
 import json
 
-from urls import native, reference
-from corpus import INVENTORY, UPSTREAM, wpt_file
+from ..corpus import INVENTORY, UPSTREAM, wpt_file
+from .transport import native, reference
 
 
 def usv_string(text):
