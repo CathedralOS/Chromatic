@@ -230,6 +230,22 @@ The differential test compares plain text in an explicit HTML body with the same
 
 Processing instructions such as `<?pi>` emit a target and data. Invalid and reserved targets become comments. A known difference between stages is visible with `<?a x\0y>`, where `\0` denotes a NUL byte. The [HTML processing instruction data state](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-data-state) appends that byte to the token. Pinned Blink exposes U+FFFD in its DOM. The comparison checks both stages, including the same replacement at the native DOM boundary.
 
+## Native control semantics
+
+The [control projection](source/subsystems/accessibility/semantics.omg)
+walks a parsed tree in document order. It retains DOM IDs and spans into
+the document for flat `aria-label` names and literal values. The initial
+subset is limited to text and checkbox inputs with simple wrappers.
+Unsupported markup, other name sources and labels requiring ASCII
+whitespace normalization reject the projection. Passing this check says
+nothing about visibility, focus or actionability.
+
+```sh
+omega build --build-dir build/accessibility semantics_tests.omg </dev/null
+build/accessibility/semantics </dev/null
+omega run semantics_tests.omg </dev/null
+```
+
 ## Agent workflows
 
 The [offline agent examples](tools/automation/README.md) select a backend
