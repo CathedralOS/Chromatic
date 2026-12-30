@@ -161,13 +161,21 @@ Run `python3 tests/trees.py --backend native` for strict conformance. Any mismat
 | template.dat | 127 | 127 | 0 | 125 | 0 |
 | tests18.dat | 36 | 36 | 0 | 36 | 0 |
 | noscript01.dat | 18 | 18 | 0 | 17 | 0 |
-| **Total** | **794** | **794** | **0** | **785** | **0** |
+| processing-instructions.dat | 124 | 124 | 0 | 124 | 0 |
+| **Total** | **918** | **918** | **0** | **909** | **0** |
 
-Both backends run 602 whole documents and 192 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](inventory.json) lists the 35 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
+Both backends run 726 whole documents and 192 fragments with scripting disabled. Pass one context argument to `tree` for the child nodes of a detached element in standards mode. The [inventory](inventory.json) lists the 35 supported contexts. For example, `printf '<td>cell' | build/chromatic tree table` inserts a row group and row around the cell. An empty fragment yields a single LF. Other context arguments are rejected. The comparison checks tree structure and content. Parse error positions and counts remain untested.
 
 Five pinned Chromium failures involve NUL handling in `plain-text-unsafe.dat`. The sixth is an `input` tag in a detached `select` in `tests_innerHTML_1.dat`. Two more involve [form handling in detached template contexts](plan.md#template-contents). The ninth is a [repeated head tag inside noscript](plan.md#head-noscript-recovery). See the [case analysis](plan.md#nul-handling) for the independent checks and applicable HTML rules. Strict Chromium runs return nonzero while these differences persist.
 
 This is an experimental parser for trusted fixtures. Table structure includes implied column groups, row groups and rows. The parser buffers text in table modes until the next token or EOF. Whitespace alone stays inside the table. A run containing other characters moves before the nearest table, along with any leading whitespace. Frameset documents support nested frames, raw text in noframes and replacement of an eligible implicit body. The removed subtree stays allocated until document release. The parser reconstructs active inline formatting after implied ends. Misnested HTML formatting across blocks uses the adoption agency algorithm. Elements carry an HTML, SVG or MathML namespace. The parser adjusts SVG and MathML names, switches to HTML at integration points and recognizes CDATA in foreign elements. The tree retains the DOCTYPE name and both identifiers, including the distinction between absent and empty values. The parser selects the document mode from the first eligible declaration. Indentation grows with depth.
+
+The [pinned file format](https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/html/syntax/parsing/resources/README.md)
+specifies a single final LF. The pinned `processing-instructions.dat`
+has one extra blank line after the final body element in case 124.
+The inventory declares this exception. After checking the original
+file digest the runner consumes exactly that extra LF. It preserves
+blank lines in inputs and expected node data.
 
 ### Repeated document tags
 
@@ -299,7 +307,7 @@ One [focused comparison](../tests/blink.py) starts with NUL followed by
 Chromatic and Python html5lib 1.1 enter quirks mode, so the DOCTYPE arrives
 too late and the table is a child of the paragraph. Pinned Chromium drops
 the NUL early enough to honor the DOCTYPE and makes the table a sibling.
-This separate probe is outside the 794-case WPT tree inventory.
+This separate probe is outside the 918-case WPT tree inventory.
 
 The in-body table rule closes an open paragraph in both standards modes.
 In quirks mode the paragraph stays open. [Stylesheets and block layout](rendering.md#embedded-stylesheets)

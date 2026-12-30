@@ -24,6 +24,13 @@ def documents(data, suite):
     cases = []
     fragments = []
     script_off = []
+    # The pinned processing-instructions file has a final empty
+    # separator after its last node. Keep the exception file-specific
+    # and verify the original bytes before removing that one LF.
+    if suite.get("trailing_blank_line", False):
+        if not data.endswith(b"\n\n") or data.endswith(b"\n\n\n"):
+            raise ValueError(f"unexpected WPT file ending in {suite['path']}")
+        data = data[:-1]
     blocks = re.split(r"\n\n(?=#(?:description|data)\n)", data.decode().removesuffix("\n"))
     for index, block in enumerate(blocks, 1):
         if block.startswith("#description\n"):

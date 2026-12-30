@@ -114,6 +114,14 @@ class TreeRunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             trees.documents(DATA, suite)
 
+    def test_extra_terminal_separator_is_opt_in(self):
+        suite = {**SUITE, "trailing_blank_line": True}
+        self.assertEqual(trees.documents(DATA + b"\n", suite), trees.documents(DATA, SUITE))
+        self.assertEqual(trees.documents(DATA + b"\n", SUITE)[-1][-1], "| c\n")
+        for data in (DATA, DATA + b"\n\n"):
+            with self.assertRaises(ValueError):
+                trees.documents(data, suite)
+
     def test_inventory_drift(self):
         for changes in ({"cases": 0}, {"cases": 4}, {"fragments": []}, {"fragments": [1]}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
