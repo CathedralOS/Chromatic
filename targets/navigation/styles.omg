@@ -12,32 +12,43 @@ use {network_navigation}/session.omg as nav;
 
 use {network_internet}/utf8.omg;
 
-public data Batch {
+public data Discovery {
     links: |sheets|::Resources;
+}
+
+public data Batch {
+    discovery: Discovery;
     jobs: [|nav|::Resource; 8];
     extra: u64;
+}
+
+public machine count(
+    state: @Discovery
+) -> u64 {
+    state.links.count
 }
 
 public machine collect(
     grant: @[u8],
     job: @|nav|::Resource,
-    b: @mutable Batch
+    state: @mutable Discovery,
+    jobs: @mutable [|nav|::Resource]
 ) -> bool8
     blocks?
     terminates?
 {
-    b.links = |sheets|::Resources { .. };
-    let n: u64 = job.page.length;
-    let valid: bool8 = match n <= 65536 && text(@job.bytes[..n]) {
+    state.links = |sheets|::Resources { .. };
+    let byte_count: u64 = job.page.length;
+    let valid: bool8 = match byte_count <= 65536 && text(@job.bytes[..byte_count]) {
         true ->
             match |storage|::allocate() {
                 |storage|::Allocation::Failed -> false,
                 |storage|::Allocation::Ready { storage as allocated } -> {
                     mutable document: |storage|::Storage = move allocated;
                     mutable body: [u8; 65536] = job.bytes;
-                    let parsed: bool8 = |stream|::parse(@mutable body[..n], @mutable document) && |sheets|::collect(
+                    let parsed: bool8 = |stream|::parse(@mutable body[..byte_count], @mutable document) && |sheets|::collect(
                         @document,
-                        @mutable b.links,
+                        @mutable state.links,
                         @job.page.target,
                         grant
                     ) == 0;
@@ -47,9 +58,8 @@ public machine collect(
             },
         false -> false
     };
-    b.extra = 8;
-    let count: u64 = b.links.count;
-    valid && count <= 8 && prepare(b, 0)
+    let count: u64 = state.links.count;
+    valid && count <= 8 && count <= jobs.length && prepare(state, jobs, 0)
 }
 
 machine text(
@@ -63,63 +73,63 @@ machine text(
 machine scan(
     cursor: @mutable |utf8|::Cursor,
     bytes: @[u8],
-    i: u64
+    index: u64
 ) -> bool8
-    terminates by bytes.length -| i
+    terminates by bytes.length -| index
 {
-    let ok: bool8 = i < bytes.length && |utf8|::accept(cursor, bytes[i]);
+    let ok: bool8 = index < bytes.length && |utf8|::accept(cursor, bytes[index]);
     transition {
-        i >= bytes.length -> true,
+        index >= bytes.length -> true,
         !ok -> false,
-        _ -> scan(cursor, bytes, i + 1)
+        _ -> scan(cursor, bytes, index + 1)
     }
 }
 
 machine prepare(
-    b: @mutable Batch,
-    i: u64
+    state: @Discovery,
+    jobs: @mutable [|nav|::Resource],
+    index: u64
 ) -> bool8
-    terminates by 8u64 -| i
+    terminates by 8u64 -| index
 {
-    match i < 8 && i < b.links.count {
+    match index < 8 && index < jobs.length && index < state.links.count {
         true -> {
-            b.jobs[i].address = b.links.rows[i].href;
-            b.jobs[i].size = b.links.rows[i].length;
-            b.jobs[i].max_encoded = 262144;
-            b.jobs[i].max_decoded = 65536;
+            jobs[index].address = state.links.rows[index].href;
+            jobs[index].size = state.links.rows[index].length;
+            jobs[index].max_encoded = 262144;
+            jobs[index].max_decoded = 65536;
         },
         false -> {}
     };
     transition {
-        i == b.links.count -> true,
-        i >= 8 -> false,
-        _ -> prepare(b, i + 1)
+        index == state.links.count -> true,
+        index >= 8 -> false,
+        index >= jobs.length -> false,
+        _ -> prepare(state, jobs, index + 1)
     }
 }
 
 public machine verify(
-    b: @mutable Batch,
-    i: u64
+    batch: @mutable Batch,
+    index: u64
 ) -> bool8
-    terminates by 8u64 -| i
+    terminates by 8u64 -| index
 {
-    let valid: bool8 = match i < 8 && i < b.links.count {
+    let valid: bool8 = match index < 8 && index < batch.discovery.links.count {
         true -> {
-            let n: u64 = b.jobs[i].page.length;
-            let media: u64 = b.jobs[i].page.media.length;
-            let css: bool8 = (media == 8 && @b.jobs[i].page.media.bytes[..8] == "text/css") || (media == 23 && @b.jobs[i].page.media.bytes[..23] == "text/css; charset=utf-8");
-            b.extra = b.extra +| 8 +| n;
-            css && b.jobs[i].page.status == 200 && b.jobs[i].page.outcome == |nav|::OK && n <= 65536 && text(@b.jobs[i].bytes[..n]) && |sri|::permits(
-                @b.links.rows[i].metadata,
-                @b.jobs[i].bytes[..n]
-            )
+            let byte_count: u64 = batch.jobs[index].page.length;
+            let media: u64 = batch.jobs[index].page.media.length;
+            let css: bool8 = (media == 8 && @batch.jobs[index].page.media.bytes[..8] == "text/css") || (media == 23 && @batch.jobs[index].page.media.bytes[..23] == "text/css; charset=utf-8");
+            batch.extra = batch.extra +| 8 +| byte_count;
+            css && batch.jobs[index].page.status == 200 && batch.jobs[index].page.outcome == |nav|::OK && byte_count <= 65536 && text(@batch.jobs[index].bytes[..byte_count])
+                && |sri|::permits(@batch.discovery.links.rows[index].metadata, @batch.jobs[index].bytes[..byte_count])
         },
         false -> false
     };
     transition {
-        i == b.links.count -> true,
-        i >= 8 || !valid -> false,
-        _ -> verify(b, i + 1)
+        index == batch.discovery.links.count -> true,
+        index >= 8 || !valid -> false,
+        _ -> verify(batch, index + 1)
     }
 }
 
@@ -132,27 +142,27 @@ public machine word(
 }
 
 public machine send(
-    b: @Batch
+    batch: @Batch
 ) -> bool8 {
-    word(b.links.count) && rows(b, 0)
+    word(batch.discovery.links.count) && rows(batch, 0)
 }
 
 machine rows(
-    b: @Batch,
-    i: u64
+    batch: @Batch,
+    index: u64
 ) -> bool8
-    terminates by 8u64 -| i
+    terminates by 8u64 -| index
 {
-    let ok: bool8 = match i < 8 && i < b.links.count {
+    let ok: bool8 = match index < 8 && index < batch.discovery.links.count {
         true -> {
-            let n: u64 = b.jobs[i].page.length;
-            n <= 65536 && word(b.links.rows[i].node) && word(n) && (n == 0 || |trace|::write(@b.jobs[i].bytes[..n]) == 0)
+            let byte_count: u64 = batch.jobs[index].page.length;
+            byte_count <= 65536 && word(batch.discovery.links.rows[index].node) && word(byte_count) && (byte_count == 0 || |trace|::write(@batch.jobs[index].bytes[..byte_count]) == 0)
         },
         false -> false
     };
     transition {
-        i == b.links.count -> true,
-        i >= 8 || !ok -> false,
-        _ -> rows(b, i + 1)
+        index == batch.discovery.links.count -> true,
+        index >= 8 || !ok -> false,
+        _ -> rows(batch, index + 1)
     }
 }

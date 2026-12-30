@@ -30,6 +30,7 @@ SECOND = b'<link href="/assets/last" rel=stylesheet integrity="sha256-' + DIGEST
 LAYOUT = b'<!doctype html>' + LINK + b'<style>div{background-color:lime}</style>' + SECOND + b'<body><div></div>'
 SITES = {
     "/layout": LAYOUT,
+    "/bare": b"<!doctype html><p>No linked styles</p>",
     "/cross": LAYOUT.replace(b"/assets/last", b"https://other.invalid/last"),
     "/tampered": LAYOUT.replace(DIGEST, b64encode(sha256(FIRST).digest())),
     "/css-type": LAYOUT.replace(b"/assets/last", b"/assets/plain"),
@@ -70,9 +71,11 @@ class Peer(BaseHTTPRequestHandler):
             except (ConnectionResetError, BrokenPipeError):
                 self.server.closed.set()
             return
-        moved = self.path in ("/start", "/away", "/loop")
+        moved = self.path in ("/start", "/away", "/loop", "/sheet-start")
         self.send_response(302 if moved else 200)
         body = b'<input type=checkbox aria-label="Done">'
+        if self.path == "/sheet-start":
+            self.send_header("Location", "/layout")
         if self.path == "/start":
             self.send_header("Location", "/docs/index")
             self.send_header("Set-Cookie", "id=alpha; Path=/docs; Secure; HttpOnly")
@@ -229,9 +232,9 @@ class Origin(unittest.TestCase):
         self.seen = []
 
         def serve(listener):
-            for group in range(2):
+            for _ in range(1 if mode == "styled-h2" else 2):
                 pending = {}
-                grouped = mode == "styled-h2" and group == 1
+                streams = []
                 raw, _ = listener.accept()
                 raw.settimeout(6)
                 with self.context.wrap_socket(raw, server_side=True) as sock:
@@ -248,6 +251,8 @@ class Origin(unittest.TestCase):
                                 self.seen.append((headers[":path"], headers[":authority"], headers.get("cookie")))
                                 if mode == "styled-h2":
                                     path = headers[":path"]
+                                    streams.append(request.stream_id)
+                                    grouped = len(streams) > 1
                                     pending[path] = request.stream_id
                                     if grouped and len(pending) < 2:
                                         continue
@@ -257,11 +262,14 @@ class Origin(unittest.TestCase):
                                         conn.send_headers(pending[name], [(":status", "200"), ("content-type", media),
                                                                          ("set-cookie", "ignored=1; Secure")])
                                         conn.send_data(pending[name], SITES[name], end_stream=True)
+                                    pending.clear()
                                 else:
                                     conn.send_headers(request.stream_id, [(":status", "200"), ("content-type", "text/html"),
                                                        ("strict-transport-security", "max-age=600")])
                                     conn.send_data(request.stream_id, b"<p>Secure</p>", end_stream=True)
                         sock.sendall(conn.data_to_send())
+                    if mode == "styled-h2":
+                        self.assertEqual(streams, [1, 3, 5])
 
         with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
             listener.bind((self.peer, 0))
@@ -291,6 +299,8 @@ class Origin(unittest.TestCase):
         self.serve("127.0.0.1")
         self.run_agent("styled")
         paths = [p for p, _, _ in self.seen]
+        self.assertEqual(paths.pop(0), "/sheet-start")
+        self.assertEqual(paths.pop(), "/bare")
         self.assertEqual(paths[0], "/layout")
         self.assertCountEqual(paths[1:3], ["/assets/first", "/assets/last"])
         self.assertEqual(paths[3:5], ["/cross", "/tampered"])

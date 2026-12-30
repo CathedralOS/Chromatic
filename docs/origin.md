@@ -166,8 +166,12 @@ requests. A bad destination anywhere in the list stops the batch.
 One concurrent group uses the same peer, trust, origin and credentials
 policy as the document. Each sheet must return 200, UTF-8 and exactly
 `text/css` or `text/css; charset=utf-8` within the same byte limits as
-HTML. Redirects for CSS fail. The group has five seconds and the navigation
-watchdog extends to 40 seconds. If integrity metadata is present, the
+HTML. Redirects for CSS fail. With a numeric HTTPS grant, the page and
+its sheets share one pool and one five-second deadline, including link
+discovery. The peer can close a connection and force a new one. Each
+redirect starts a fresh pool. DNSSEC still validates each group before
+contact and starts a separate five-second budget for styles. The
+navigation watchdog extends to 40 seconds. If integrity metadata is present, the
 strongest supported digest must match the decoded sheet. Without a pin
 the caller trusts the origin for the content. There are no recursive
 loads, images, fonts or scripts.
@@ -205,8 +209,9 @@ including the count. A zero count selects a normal offline session instead.
 rejection before HTTP, path-scoped cookies, fresh profiles, gzip,
 redirects, stale links, MIME and UTF-8 failures, IPv6, HTTP/2 HSTS
 upgrade with a Unicode path, and socket closure on active cancellation.
-The HTTP/2 stylesheet test waits for both CSS requests on one connection,
-answers in reverse order and compares screenshots to an inline reference.
+The HTTP/2 stylesheet test requires the document on stream 1 and both
+CSS requests on streams 3 and 5 of that connection. It answers the sheets
+in reverse order and compares screenshots to an inline reference.
 The cancellation test waits for the peer to receive a request before
 aborting it and checks the next queued request never reaches the peer.
 

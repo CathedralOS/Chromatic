@@ -9,16 +9,18 @@ public data Request {
     jobs: [|nav|::Resource; 1];
     batch: |css|::Batch;
     styles: bool8;
+    // Numeric HTTPS already completed discovery before the page returns.
+    pooled: bool8;
     hops: u64;
 }
 public const SHEETS: i32 = -2;
 public const FETCH: i32 = -3;
 
 public machine begin(
-    r: @mutable Request,
+    request: @mutable Request,
     styles: bool8
 ) -> i32 {
-    r.styles = styles;
+    request.styles = styles;
     transition styles {
         true -> |trace|::write("CHO2"),
         false -> |trace|::write("CHO1")
@@ -26,26 +28,27 @@ public machine begin(
 }
 
 public machine read(
-    r: @mutable Request,
+    request: @mutable Request,
     budget: u64
 ) -> i32
     blocks?
     terminates?
 {
-    r.hops = 0;
+    request.hops = 0;
+    request.pooled = false;
     mutable bytes: [u8; 4];
-    let n: u64 = match blocks? |frame|::read_word(@mutable bytes[..], 0) {
+    let address_length: u64 = match blocks? |frame|::read_word(@mutable bytes[..], 0) {
         |frame|::Integer::Ready { size } -> size,
         _ -> 4364
     };
     let result: i32 = match {
-        n == 0 -> 0,
-        budget == 0 || n > 4363 -> 64,
-        blocks? |frame|::read_exact(@mutable r.jobs[0].address[..n], 0) != 0 -> 64,
+        address_length == 0 -> 0,
+        budget == 0 || address_length > 4363 -> 64,
+        blocks? |frame|::read_exact(@mutable request.jobs[0].address[..address_length], 0) != 0 -> 64,
         _ -> {
-            r.jobs[0].size = n;
-            r.jobs[0].max_encoded = 262144;
-            r.jobs[0].max_decoded = 65536;
+            request.jobs[0].size = address_length;
+            request.jobs[0].max_encoded = 262144;
+            request.jobs[0].max_decoded = 65536;
             FETCH
         }
     };
@@ -53,40 +56,46 @@ public machine read(
 }
 
 public machine page(
-    r: @mutable Request,
+    request: @mutable Request,
     grant: @[u8],
     status: u8
 ) -> i32
     blocks?
     terminates?
 {
-    let outcome: u8 = r.jobs[0].page.outcome;
-    let path: u64 = r.jobs[0].page.target.path_length;
+    request.batch.extra = match request.styles {
+        true -> 8,
+        false -> 0
+    };
+    let outcome: u8 = request.jobs[0].page.outcome;
+    let path: u64 = request.jobs[0].page.target.path_length;
     let next: u64 = grant.length +| path;
     let moved: bool8 = outcome == |nav|::REDIRECT && (status == |nav|::STOPPED || status == |nav|::REDIRECT);
     let valid: bool8 = (outcome == |nav|::OK || moved) && path > 0 && path <= 4096 && next <= 4363 && |slice|::copy_bytes_range(
         grant,
-        @mutable r.jobs[0].address[..],
+        @mutable request.jobs[0].address[..],
         0,
         0,
         grant.length
-    ) && |slice|::copy_bytes_range(@r.jobs[0].page.target.path[..], @mutable r.jobs[0].address[..], 0, grant.length, path);
-    r.jobs[0].size = next;
+    ) && |slice|::copy_bytes_range(@request.jobs[0].page.target.path[..], @mutable request.jobs[0].address[..], 0, grant.length, path);
+    request.jobs[0].size = next;
     let result: i32 = match {
         status == |nav|::REFUSED || outcome == |nav|::REFUSED -> |frame|::header(1, 0),
-        moved && valid && r.hops < 5 -> {
-            r.hops = r.hops +| 1;
+        moved && valid && request.hops < 5 -> {
+            request.hops = request.hops +| 1;
             FETCH
         },
+        request.pooled && status == |nav|::STOPPED && outcome == |nav|::OK -> |frame|::header(3, 0),
         !valid || status != |nav|::OK || outcome != |nav|::OK -> |frame|::header(2, 0),
-        !accepted(@r.jobs[0]) -> |frame|::header(3, 0),
-        !r.styles -> emit(@r.jobs[0], r.hops, false, @r.batch),
+        !accepted(@request.jobs[0]) -> |frame|::header(3, 0),
+        request.styles && request.pooled -> complete(request, status),
+        !request.styles -> emit(@request.jobs[0], request.hops, false, @request.batch),
         _ -> {
-            let ready: bool8 = blocks? |css|::collect(grant, @r.jobs[0], @mutable r.batch);
+            let ready: bool8 = blocks? |css|::collect(grant, @request.jobs[0], @mutable request.batch.discovery, @mutable request.batch.jobs[..]);
             match {
                 !ready -> |frame|::header(3, 0),
-                r.batch.links.count > 0 -> SHEETS,
-                _ -> emit(@r.jobs[0], r.hops, true, @r.batch)
+                request.batch.discovery.links.count > 0 -> SHEETS,
+                _ -> emit(@request.jobs[0], request.hops, true, @request.batch)
             }
         }
     };
@@ -94,17 +103,17 @@ public machine page(
 }
 
 public machine complete(
-    r: @mutable Request,
+    request: @mutable Request,
     status: u8
 ) -> i32 {
-    let ok: bool8 = status == |nav|::OK && |css|::verify(@mutable r.batch, 0);
+    let ok: bool8 = status == |nav|::OK && |css|::verify(@mutable request.batch, 0);
     transition ok {
-        true -> emit(@r.jobs[0], r.hops, true, @r.batch),
+        true -> emit(@request.jobs[0], request.hops, true, @request.batch),
         false -> |frame|::header(3, 0)
     }
 }
 
-machine accepted(
+public machine accepted(
     job: @|nav|::Resource
 ) -> bool8 {
     let media: u64 = job.page.media.length;
@@ -118,23 +127,23 @@ machine emit(
     styles: bool8,
     batch: @|css|::Batch
 ) -> i32 {
-    let n: u64 = job.size;
+    let address_length: u64 = job.size;
     let length: u64 = job.page.length;
     let version: u8 = (job.version & 255) as u8;
     let result: i32 = match {
-        length > 65536 || n > 4363 || hops > 5 -> |frame|::header(3, 0),
-        |frame|::header(0, 6 +| n +| length +| batch.extra) != 0 -> 74,
+        length > 65536 || address_length > 4363 || hops > 5 -> |frame|::header(3, 0),
+        |frame|::header(0, 6 +| address_length +| length +| batch.extra) != 0 -> 74,
         _ -> {
             let metadata: [u8; 6] = [
                 version,
                 hops as u8,
                 0,
                 0,
-                ((n >> 8) & 255) as u8,
-                (n & 255) as u8
+                ((address_length >> 8) & 255) as u8,
+                (address_length & 255) as u8
             ];
-            match |trace|::write(@metadata[..]) == 0 && |trace|::write(@job.address[..n]) == 0 && (!styles || |css|::word(length)) && (length == 0
-                    || |trace|::write(@job.bytes[..length]) == 0) && (!styles || |css|::send(batch)) {
+            match |trace|::write(@metadata[..]) == 0 && |trace|::write(@job.address[..address_length]) == 0 && (!styles || |css|::word(length))
+                    && (length == 0 || |trace|::write(@job.bytes[..length]) == 0) && (!styles || |css|::send(batch)) {
                 true -> 0,
                 false -> 74
             }
@@ -144,7 +153,7 @@ machine emit(
 }
 
 public machine count(
-    r: @Request
+    request: @Request
 ) -> u64 {
-    r.batch.links.count
+    request.batch.discovery.links.count
 }
