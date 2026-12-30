@@ -156,6 +156,22 @@ zero, `inherit`, `initial` and `unset`. Nonzero negative sizes, percentages,
 exponents and other units are rejected. Values above 33,554,428px saturate.
 The `style` command still prints only colors and declaration status.
 
+### Compound selectors
+
+The [selector matcher](source/subsystems/css/selectors.omg) takes a lowercase
+HTML element name and accepted DOM attributes. It checks every member of a
+comma-separated list, including nonmatching members. Each compound can
+combine a type or `*` with class and ID selectors. HTML type names ignore
+ASCII case. IDs and class tokens use exact case. Unescaped ASCII identifiers
+and comments between complete tokens are supported. Combinators, namespaces,
+escapes and pseudo-classes remain open.
+
+```sh
+omega build --build-dir build/selectors selector_tests.omg </dev/null
+build/selectors/selector_tests </dev/null
+omega run selector_tests.omg </dev/null
+```
+
 ### Inline document colors
 
 ```sh
