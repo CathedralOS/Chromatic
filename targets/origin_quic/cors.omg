@@ -1,6 +1,9 @@
 // Reuse only the granted local interface and trust file. The target
 // connection is independent of the first-party HTTP/3 session.
 use {chromatic_navigation}/cors.omg as frame;
+use {chromatic_navigation}/transfer.omg as binary;
+use {network_hosted_cors}/stream.omg;
+use {network_hosted_cors}/quic_stream.omg;
 use {network_hosted_cors}/quic.omg;
 use {network_hosted_cors}/browser.omg as sharing;
 use origin.omg;
@@ -10,6 +13,7 @@ machine run(
     grant: @|origin|::Grant
 ) -> i32
     blocks?
+    terminates?
 {
     let source_length: u64 = grant.origin_length;
     let ca_length: u64 = grant.ca_length;
@@ -17,31 +21,68 @@ machine run(
     let origin_length: u64 = grant.cross.origin_length;
     let length: u64 = grant.cross.length;
     let header_length: u64 = grant.cross.header_length;
-    mutable body: [u8; 65536];
     let code: i32 = match {
         source_length >= 268 || ca_length >= 4096 || width > 16 || origin_length >= length || length > 4363 || header_length > 256 || worker.remaining == 0 ->
             64,
         _ -> {
             worker.remaining = worker.remaining - 1;
             worker.step = 0;
-            let response: |sharing|::Result = blocks? |quic|::get_from(
-                @mutable worker.app.app,
-                @grant.source[..width],
-                grant.cross.peer,
-                1,
-                @grant.origin[..source_length],
-                @grant.cross.address[..origin_length],
-                @grant.cross.address[origin_length..length],
-                grant.cross.options,
-                @grant.cross.address[..length],
-                "",
-                "",
-                @grant.cross.requested_with[..header_length],
-                @grant.ca[..ca_length],
-                5000,
-                @mutable body[..]
-            );
-            |frame|::emit(@response, @body[..])
+            match grant.cors_stream {
+                true -> {
+                    let route: |stream|::Grant = |stream|::Grant {
+                        partition: 1,
+                        source: @grant.origin[..source_length],
+                        destination: @grant.cross.address[..origin_length],
+                        path: @grant.cross.address[origin_length..length],
+                        peer: grant.cross.peer,
+                        allow_options: grant.cross.options,
+                        trust_file: @grant.ca[..ca_length]
+                    };
+                    let request: |stream|::Request = |stream|::Request {
+                        address: @grant.cross.address[..length],
+                        accept: "",
+                        language: "",
+                        requested_with: @grant.cross.requested_with[..header_length]
+                    };
+                    mutable output: |binary|::Channel;
+                    let response: |sharing|::Result = blocks? |quic_stream|::get_from::<|binary|::Channel, |frame|::publish>(
+                        @mutable worker.app.app,
+                        @route,
+                        @grant.source[..width],
+                        @request,
+                        |stream|::Limits {
+                            max_encoded: |frame|::MAX_ENCODED,
+                            max_decoded: |frame|::MAX_DECODED,
+                            header_ms: |frame|::HEADER_MS,
+                            idle_ms: |frame|::IDLE_MS,
+                            total_ms: |frame|::TOTAL_MS
+                        },
+                        @mutable output
+                    );
+                    |binary|::finish_response(@output, response.outcome == |sharing|::OK)
+                },
+                false -> {
+                    mutable body: [u8; 65536];
+                    let response: |sharing|::Result = blocks? |quic|::get_from(
+                        @mutable worker.app.app,
+                        @grant.source[..width],
+                        grant.cross.peer,
+                        1,
+                        @grant.origin[..source_length],
+                        @grant.cross.address[..origin_length],
+                        @grant.cross.address[origin_length..length],
+                        grant.cross.options,
+                        @grant.cross.address[..length],
+                        "",
+                        "",
+                        @grant.cross.requested_with[..header_length],
+                        @grant.ca[..ca_length],
+                        5000,
+                        @mutable body[..]
+                    );
+                    |frame|::emit(response.outcome == |sharing|::OK, response.status, @response.fields[..], response.field_length, @body[..], response.length)
+                }
+            }
         }
     };
     code

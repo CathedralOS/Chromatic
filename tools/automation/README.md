@@ -714,6 +714,26 @@ transports support gzip, zlib-wrapped deflate and Brotli. Use
 describes the encoded representation. Read failures and redirects
 reject the promise. Only the startup URL can be requested.
 
+For a [streamed CORS response](../../docs/origin.md#stream-a-shared-response),
+choose `stream: true` at startup and use `withCorsStream`. A sharing
+failure skips the callback entirely. Each read acknowledges the previous
+span. Return early to cancel, or read to completion and await the
+operation before treating the body as complete.
+
+```js
+const cors = {url: apiURL, peer: apiPeer, allowOptions: false, stream: true};
+await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  const size = await browser.withCorsStream(apiURL, async ({body}) => {
+    let received = 0;
+    for await (const chunk of body) received += chunk.byteLength;
+    return received;
+  });
+  console.log(size);
+  await page.close();
+});
+```
+
 ### Stream a binary resource
 
 Select [one transfer](../../docs/origin.md#single-use-binary-transfers)

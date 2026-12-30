@@ -1,4 +1,6 @@
 use {chromatic_navigation}/cors.omg as frame;
+use {chromatic_navigation}/transfer.omg as binary;
+use {network_hosted_cors}/stream.omg;
 use {network_navigation}/browser.omg;
 use {network_hosted_http}/pinning.omg;
 use {network_hosted_cors}/browser.omg as sharing;
@@ -10,16 +12,49 @@ machine get(
     grant: @|worker|::Grant
 ) -> i32
     blocks?
+    terminates?
 {
     let source_length: u64 = grant.origin_length;
     let ca_length: u64 = grant.ca_length;
     let origin_length: u64 = permission.origin_length;
     let length: u64 = permission.length;
     let header_length: u64 = permission.header_length;
-    mutable body: [u8; 65536];
     let code: i32 = match {
         source_length >= 268 || ca_length >= 4096 || origin_length >= length || length > 4363 || header_length > 256 -> 64,
+        grant.cors_stream -> {
+            let route: |stream|::Grant = |stream|::Grant {
+                partition: 1,
+                source: @grant.origin[..source_length],
+                destination: @permission.address[..origin_length],
+                path: @permission.address[origin_length..length],
+                peer: permission.peer,
+                allow_options: permission.options,
+                trust_file: @grant.ca[..ca_length]
+            };
+            let request: |stream|::Request = |stream|::Request {
+                address: @permission.address[..length],
+                accept: "",
+                language: "",
+                requested_with: @permission.requested_with[..header_length]
+            };
+            mutable output: |binary|::Channel;
+            let response: |sharing|::Result = blocks? |stream|::get_from::<|binary|::Channel, |frame|::publish>(
+                app,
+                @route,
+                @request,
+                |stream|::Limits {
+                    max_encoded: |frame|::MAX_ENCODED,
+                    max_decoded: |frame|::MAX_DECODED,
+                    header_ms: |frame|::HEADER_MS,
+                    idle_ms: |frame|::IDLE_MS,
+                    total_ms: |frame|::TOTAL_MS
+                },
+                @mutable output
+            );
+            |binary|::finish_response(@output, response.outcome == |sharing|::OK)
+        },
         _ -> {
+            mutable body: [u8; 65536];
             let response: |sharing|::Result = blocks? |sharing|::get_from(
                 app,
                 |pinning|::Destination::Pinned { endpoint: permission.peer },
@@ -36,7 +71,7 @@ machine get(
                 5,
                 @mutable body[..]
             );
-            |frame|::emit(@response, @body[..])
+            |frame|::emit(response.outcome == |sharing|::OK, response.status, @response.fields[..], response.field_length, @body[..], response.length)
         }
     };
     code
