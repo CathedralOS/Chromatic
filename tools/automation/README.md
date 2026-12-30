@@ -70,7 +70,8 @@ node --test tools/automation/native.test.mjs
 
 Each default native `open(html)` accepts up to 1 MiB of UTF-8 and starts one
 `build/chromatic session` process with empty PATH. The revision identifies
-the executable by SHA-256. The process retains one parsed DOM. Requests
+the executable by SHA-256. The process [releases parser storage](../../docs/verification.md#native-session-storage)
+before signalling readiness and retains one parsed DOM. Requests
 run in order with a ten-second deadline per operation. Unexpected exits
 fail subsequent captures. The driver never restarts a document.
 

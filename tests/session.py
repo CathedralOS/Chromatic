@@ -110,6 +110,15 @@ class SessionTests(unittest.TestCase):
         response = b"\0" + opening(first + second)
         self.assertEqual(result.stdout, READY + UNSUPPORTED + response + UNSUPPORTED + response)
 
+    def test_link_after_parser_storage_release(self):
+        # Force the provisional tag buffer to grow before opening a page.
+        source = b"<a id='" + b"x" * 262144 + b"' href='https://h/'>Go</a>"
+        query = b"J" + opening(b"")
+        response = b"\0" + opening(pack(">III", 4, 2, 10) + b"Gohttps://h/")
+        result = run(COMMAND, input=opening(source) + query + query + b"Q",
+                     stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + response * 2)
+
     def test_empty_and_absolute_links(self):
         for source, base, href in (
             (b"<main>No links</main>", b"", None),

@@ -77,6 +77,38 @@ The differential test compares plain text in an explicit HTML body with the same
 
 Processing instructions such as `<?pi>` emit a target and data. Invalid and reserved targets become comments. A known difference between stages is visible with `<?a x\0y>`, where `\0` denotes a NUL byte. The [HTML processing instruction data state](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-data-state) appends that byte to the token. Pinned Blink exposes U+FFFD in its DOM. The comparison checks both stages, including the same replacement at the native DOM boundary.
 
+## Native session storage
+
+The default CLI finishes parsing and releases temporary name, tag, stack,
+formatting and table buffers before starting its session loop. The loop
+borrows the completed DOM. An in-memory renderer can likewise take the
+tree with `|storage|::finish` after parsing. The Latin and hosted targets
+manage their own lifetimes.
+
+The [attribute benchmark](../tests/benchmarks/attributes.py) sends one
+framed document and a quit command. It verifies the acknowledgement,
+records peak concurrent mapped bytes and counts mappings still live
+at the acknowledgement. It also checks that every mapped buffer is
+released before exit. Run on Linux x86-64 with strace and a previous
+build in a separate worktree.
+
+```sh
+python3 tests/benchmarks/attributes.py --session --mappings build/before/build/chromatic build/chromatic
+```
+
+The following observations use the pinned compiler with 8,192 attributes.
+They cover anonymous page allocations during the session, excluding the
+initial process image and stack. They do not estimate resident memory.
+
+| Attribute pattern | Earlier ready KiB | New ready KiB | Earlier peak KiB | New peak KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Short distinct names | 904 | 132 | 1,028 | 1,028 |
+| 32-byte prefix | 1,880 | 340 | 1,880 | 1,868 |
+| Cycling through 20 names | 40 | 24 | 40 | 24 |
+
+Retiring parser storage chiefly reduces retained memory. Wide input still
+needs a separate resource budget during parsing.
+
 ## Agent screenshot measurements
 
 Build Chromatic first, then run the [probe](../tests/measure.py) on Linux

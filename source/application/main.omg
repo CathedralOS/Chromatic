@@ -177,27 +177,16 @@ public machine entry_start()
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process_exit|::ProcessExit + |virtual_memory|::OsPageMemory
 {
     mutable state: Stream;
-    mutable buffer: [u8; 4096];
     state.operation = command(@mutable state);
-    let status: i32 = match |stream|::allocate() {
-        |stream|::Allocation::Failed -> 71,
-        |stream|::Allocation::Ready { scratch as owned } -> {
-            mutable scratch: |stream|::Scratch = move owned;
-            let code: i32 = match state.operation {
-                Command::Invalid -> 64,
-                _ -> blocks? run_stream(@mutable state, @mutable buffer[..], @mutable scratch)
-            };
-            |stream|::release(move scratch);
-            code
-        }
+    let status: i32 = match state.operation {
+        Command::Invalid -> 64,
+        _ -> blocks? run_stream(@mutable state)
     };
     |process_exit|::ProcessExit::exit_process(status);
 }
 
 machine run_stream(
-    state: @mutable Stream,
-    buffer: @mutable [u8],
-    scratch: @mutable |stream|::Scratch
+    state: @mutable Stream
 ) -> i32
     blocks?
     terminates?
@@ -207,8 +196,36 @@ machine run_stream(
         |storage|::Allocation::Failed -> 71,
         |storage|::Allocation::Ready { storage as allocated } -> {
             mutable document: |storage|::Storage = move allocated;
+            let result: i32 = blocks? read_stream(state, @mutable document);
+            // Sessions can outlive parsing by many commands. Keep only
+            // the completed DOM while serving them or rendering output.
+            let store: |tree|::Store = |storage|::finish(move document);
+            let code: i32 = match result == 0 && (state.operation in Command::Tree) {
+                true -> blocks? present(state, @store),
+                false -> result
+            };
+            |tree|::release(move store);
+            code
+        }
+    };
+    status
+}
+
+machine read_stream(
+    state: @mutable Stream,
+    document: @mutable |storage|::Storage
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    mutable buffer: [u8; 4096];
+    let status: i32 = match |stream|::allocate() {
+        |stream|::Allocation::Failed -> 71,
+        |stream|::Allocation::Ready { scratch as owned } -> {
+            mutable scratch: |stream|::Scratch = move owned;
             let initialized: bool8 = match state.operation {
-                Command::Tree -> |stream|::begin(@mutable state.html, @mutable document),
+                Command::Tree -> |stream|::begin(@mutable state.html, document),
                 _ -> true
             };
             let code: i32 = match {
@@ -218,16 +235,34 @@ machine run_stream(
                     match blocks? |frame|::read_word(@mutable header[..], 0) {
                         |frame|::Integer::Failed -> 74,
                         |frame|::Integer::Invalid -> 65,
-                        |frame|::Integer::Ready { size } -> blocks? pump(state, buffer, scratch, @mutable document, size)
+                        |frame|::Integer::Ready { size } -> blocks? pump(state, @mutable buffer[..], @mutable scratch, document, size)
                     }
                 },
-                _ -> blocks? pump(state, buffer, scratch, @mutable document, 0)
+                _ -> blocks? pump(state, @mutable buffer[..], @mutable scratch, document, 0)
             };
-            |storage|::release(move document);
+            |stream|::release(move scratch);
             code
         }
     };
     status
+}
+
+machine present(
+    state: @Stream,
+    store: @|tree|::Store
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let code: i32 = match {
+        state.output in |output|::Output::Mode -> |dump|::mode(store.mode),
+        state.output in |output|::Output::Session -> blocks? |session|::serve(store),
+        !(state.output in |output|::Output::Tree) -> |styles|::document(state.output, store),
+        |fragment|::active(@state.html.parser.builder.context) -> |dump|::fragment(|tree|::nodes(store), |tree|::bytes(store), state.html.parser.builder.html),
+        _ -> |dump|::document(|tree|::nodes(store), |tree|::bytes(store), state.html.parser.builder.retired_body)
+    };
+    code
 }
 
 machine pump(
@@ -254,14 +289,9 @@ machine pump(
                     deliver(state, scratch, event)
                 },
                 count == 0 -> {
-                    match {
-                        !|stream|::finish(@mutable state.html, document, scratch) -> 71,
-                        state.output in |output|::Output::Mode -> |dump|::mode(document.tree.mode),
-                        framed -> blocks? |session|::serve(@document.tree),
-                        !(state.output in |output|::Output::Tree) -> |styles|::document(state.output, @document.tree),
-                        |fragment|::active(@state.html.parser.builder.context) ->
-                            |dump|::fragment(|tree|::nodes(@document.tree), |tree|::bytes(@document.tree), state.html.parser.builder.html),
-                        _ -> |dump|::document(|tree|::nodes(@document.tree), |tree|::bytes(@document.tree), state.html.parser.builder.retired_body)
+                    match |stream|::finish(@mutable state.html, document, scratch) {
+                        true -> 0,
+                        false -> 71
                     }
                 },
                 count > buffer.length -> 74,
@@ -374,11 +404,12 @@ public machine render_png(
         |storage|::Allocation::Ready { storage as allocated } -> {
             mutable document: |storage|::Storage = move allocated;
             let parsed: bool8 = |stream|::parse(bytes, @mutable document);
+            let store: |tree|::Store = |storage|::finish(move document);
             let code: i32 = match parsed {
-                true -> |styles|::document(|output|::Output::Png, @document.tree),
+                true -> |styles|::document(|output|::Output::Png, @store),
                 false -> 71
             };
-            |storage|::release(move document);
+            |tree|::release(move store);
             code
         }
     };
