@@ -512,7 +512,15 @@ supports booleans, null and decimal integers through `9_007_199_254_740_991`.
 Numeric separators are allowed. Negation is a separate operation, so
 `1 / -0` gives negative infinity. Use `void 0` to produce Undefined.
 Identifiers including `undefined` need binding resolution. Strings, BigInt,
-fractions, exponents and nondecimal or legacy integer spellings are deferred.
+fractions and exponents are deferred.
+
+[Binary, octal and hexadecimal integers](../source/subsystems/javascript/runtime/radix.omg)
+can exceed 64 bits. Ignore leading zeros and separators. Keep the 53
+significant bits of a Number, the following rounding bit and whether any
+later bit is set. Round once to the nearest binary64 value, choosing the
+even significand at a tie. A carry at the top of the exponent range can
+produce infinity. The scanner decides which legacy integers are octal
+and which are decimal before conversion.
 
 The traversal uses at most two transitions per node. `Limit` covers
 insufficient node or frame capacity and tree builder limits. The

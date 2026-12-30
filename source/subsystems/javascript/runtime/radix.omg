@@ -1,0 +1,106 @@
+use subsystems/infra/ascii.omg;
+use subsystems/javascript/runtime/primitive.omg;
+use {omega}/language/core/float/float.omg as ieee;
+use {omega}/language/core/float/float_operations.omg;
+
+// Retain the first 53 significant bits, the rounding bit and whether
+// any later bit is set. Leading zeros consume none of this precision.
+data Magnitude [copy] {
+    bits: u64;
+    head: u64;
+    sticky: bool8;
+}
+
+machine append(
+    value: Magnitude,
+    digit: u32,
+    width: u32
+) -> Magnitude
+    requires width <= 4
+    terminates by width
+    reaches none
+{
+    let result: Magnitude = match {
+        width == 0 || value.bits > 1024 -> value,
+        _ -> {
+            let bit: u64 = ((digit >> (width - 1u32)) & 1u32) as u64;
+            mutable next: Magnitude = value;
+            match {
+                value.bits == 0 && bit == 0 -> {},
+                _ -> {
+                    next.bits = value.bits + 1;
+                    match value.head < 0x20000000000000u64 {
+                        true -> {
+                            next.head = (value.head << 1u64) | bit;
+                        },
+                        false -> {
+                            next.sticky = value.sticky || bit != 0;
+                        }
+                    };
+                }
+            };
+            append(next, digit, width - 1u32)
+        }
+    };
+    result
+}
+
+// For a b-bit integer the biased exponent is b + 1022. The high
+// significand bit contributes one to that field. A rounding carry
+// can cross a power of two or produce positive infinity.
+machine rounded(
+    value: Magnitude
+) -> f64
+    reaches none
+{
+    let result: f64 = match {
+        value.bits <= 53 -> |float_operations|::F64::from_u64(value.head),
+        value.bits > 1024 -> |ieee|::infinity::<f64>(),
+        _ -> {
+            let significand: u64 = (value.head >> 1u64) & 0x1fffffffffffffu64;
+            let increment: u64 = match (value.head & 1u64) != 0 && (value.sticky || (significand & 1u64) != 0) {
+                true -> 1,
+                false -> 0
+            };
+            let exponent: u64 = (value.bits + 1021) * 0x10000000000000u64;
+            |ieee|::from_bits(exponent + significand + increment)
+        }
+    };
+    result
+}
+
+machine accumulate(
+    digits: @[u8],
+    width: u32,
+    i: u64,
+    value: Magnitude
+) -> |primitive|::Value
+    requires width <= 4, i <= digits.length
+    terminates by digits.length - i
+    reaches none
+{
+    let result: |primitive|::Value = match {
+        i == digits.length || value.bits > 1024 -> |primitive|::Value::Number { number: rounded(value) },
+        digits[i] == 95 -> accumulate(digits, width, i + 1, value),
+        _ -> {
+            let digit: u32 = |ascii|::hex_digit(digits[i]);
+            match digit < (1u32 << width) {
+                true -> accumulate(digits, width, i + 1, append(value, digit, width)),
+                false -> |primitive|::Value::Unsupported
+            }
+        }
+    };
+    result
+}
+
+// Pass the complete validated digit span, without the radix prefix.
+public machine integer(
+    digits: @[u8],
+    width: u32
+) -> |primitive|::Value
+    requires width == 1 || width == 3 || width == 4
+    reaches none
+{
+    mutable zero: Magnitude;
+    accumulate(digits, width, 0, zero)
+}

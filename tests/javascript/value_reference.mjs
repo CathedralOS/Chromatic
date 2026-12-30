@@ -27,6 +27,27 @@ for (const a of operators) {
   }
 }
 
+// Use BigInt only to generate the Number spellings. Cover both tie
+// directions, carries, a distant sticky bit and the overflow midpoint.
+const magnitudes = new Set([0n, 1n, 7n, 8n, 15n, 16n, (1n << 53n) - 1n]);
+for (const power of [53n, 54n, 63n, 64n, 127n, 511n, 1023n]) {
+  const base = 1n << power;
+  const half = 1n << (power - 53n);
+  for (const delta of [0n, half - 1n, half, half + 1n, 3n * half, 3n * half + 1n, base - 1n]) {
+    magnitudes.add(base + delta);
+  }
+}
+const overflow = 1n << 1024n;
+for (const delta of [0n, 1n, (1n << 970n) - 1n, 1n << 970n, (1n << 970n) + 1n, 1n << 971n]) {
+  magnitudes.add(overflow - delta);
+}
+for (const [prefix, base] of [['0b', 2], ['0o', 8], ['0x', 16]]) {
+  for (const magnitude of magnitudes) rows.push(['radix', prefix + magnitude.toString(base)]);
+}
+for (const source of ['0B10_01', '0O7_7', '0Xf_F', '-0x00', '0b00001', '0o000012']) {
+  rows.push(['radix', source]);
+}
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);
