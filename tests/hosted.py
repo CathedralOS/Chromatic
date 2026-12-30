@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import socket
 import ssl
-from struct import pack
+from struct import pack, unpack_from
 import subprocess
 import tempfile
 from threading import Thread
@@ -68,6 +68,8 @@ class Peer(BaseHTTPRequestHandler):
             "/from/start": "../page?q=1#section",
             "/away": "https://127.0.0.1:1/forbidden",
             "/loop": "/loop",
+            **{f"/hop/{i}": f"/hop/{i + 1}" for i in range(1, 5)},
+            "/hop/5": "/packed",
             "/downgrade": "http://127.0.0.1:1/forbidden",
         }.get(self.path)
         if location:
@@ -88,6 +90,9 @@ class Peer(BaseHTTPRequestHandler):
         self.send_response(404 if self.path == "/missing" else 200)
         if self.path in SHEETS:
             self.send_header("Set-Cookie", "sheet=ok; Secure; HttpOnly; Path=/assets")
+        if self.path == "/packed":
+            body = gzip.compress(body, mtime=0)
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "text/plain" if self.path == "/text" else "text/html")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -324,9 +329,28 @@ class Navigation(unittest.TestCase):
                 self.assertEqual(response, b"CHD1" + pack(">BI", len(paths) - 1, len(request)) +
                                  request + pack(">BI", 0, len(HTML)) + HTML)
 
+    def test_full_timeline(self):
+        paths = [f"/hop/{i}" for i in range(1, 6)] + ["/packed"]
+        response = self.navigate(self.origin + paths[0], 0, paths, args=("timeline",))
+        self.assertEqual(response[:9], b"CHN1" + pack(">BI", 6, 55))
+        for i, status in enumerate([302] * 5 + [200]):
+            base = 9 + 55 * i
+            self.assertEqual(unpack_from(">BI", response, base), (0, status))
+            self.assertEqual(unpack_from(">I", response, base + 6)[0], len(HTML) if i == 5 else 0)
+            wire = len(gzip.compress(HTML, mtime=0)) if i == 5 else 0
+            self.assertEqual(unpack_from(">BI", response, base + 20), (0, wire))
+        url = (self.origin + "/packed").encode()
+        self.assertEqual(response[339:], b"CHD1" + pack(">BI", 5, len(url)) + url +
+                         pack(">BI", 0, len(HTML)) + HTML)
+        self.navigate(self.origin + "/loop", 65, ["/loop"] * 6, args=("timeline",))
+
     def test_document_mode_refusal(self):
         for args in (("unknown",), ("document", "extra"), ("documents",)):
             self.navigate(self.origin, 64, [], args=args)
+        self.navigate(self.origin, 64, [], args=("timeline", "extra"))
+        self.navigate(self.origin + "/page", 65, ["/page"], "0" * 64, args=("timeline",))
+        self.navigate(self.origin + "/away", 77, ["/away"], args=("timeline",))
+        self.navigate(self.origin + "/page", 69, [], ca=self.untrusted, args=("timeline",))
         mode = ("document",)
         self.navigate(self.origin + "/page", 65, ["/page"], "0" * 64, args=mode)
         self.navigate(self.origin + "/text", 65, ["/text"], args=mode)
@@ -339,7 +363,8 @@ class Navigation(unittest.TestCase):
         result = subprocess.run(["node", "tests/hosted.mjs", self.origin, self.cert, PIN,
                                  sha256(CONTROLS).hexdigest()], cwd=ROOT, stdout=subprocess.PIPE,
                                 input=b"", timeout=60, check=True)
-        self.assertEqual(self.seen, ["/controls", "/away", "/page", "/from/start", "/page?q=1",
+        self.assertEqual(self.seen, ["/from/start", "/page?q=1", "/page",
+                                    "/controls", "/away", "/page", "/from/start", "/page?q=1",
                                     "/controls"])
         offline = subprocess.check_output([OFFLINE, "png"], input=HTML, timeout=15)
         self.assertEqual(result.stdout, offline)

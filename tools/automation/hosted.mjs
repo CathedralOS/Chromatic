@@ -52,7 +52,50 @@ export function decodeDocument(bytes, origin, digest) {
   return {html, navigation: Object.freeze({requestURL, redirects, sha256: digest})};
 }
 
-export async function withHostedFixtures({backend, origin, caFile, fixtures}, run) {
+const recordSize = 55;
+const timelineMaximum = maximum + 9 + 6 * recordSize;
+
+export function decodeTimeline(bytes, origin, digest) {
+  if (bytes.length < 9 || bytes.length > timelineMaximum ||
+      !bytes.subarray(0, 4).equals(Buffer.from('CHN1')) || bytes.readUInt32BE(5) !== recordSize) {
+    throw new Error('Invalid native timeline header');
+  }
+  const count = bytes[4];
+  const start = 9 + recordSize * count;
+  if (count === 0 || count > 6 || start >= bytes.length) throw new Error('Invalid timeline length');
+  const document = bytes.subarray(start);
+  const {html, navigation} = decodeDocument(document, origin, digest);
+  if (navigation.redirects + 1 !== count) throw new Error('Unexpected timeline hop count');
+  const records = [];
+  for (let i = 0; i < count; i++) {
+    const base = 9 + i * recordSize;
+    const tag = field => bytes[base + field * 5];
+    const value = field => bytes.readUInt32BE(base + field * 5 + 1);
+    const elapsed = field => {
+      if (tag(field) === 1) return value(field);
+      if (tag(field) === 0 && value(field) === 0) return null;
+      throw new Error('Invalid timing field');
+    };
+    const final = i + 1 === count;
+    const status = value(0);
+    const decodedBytes = value(1);
+    if (tag(0) > 2 || tag(1) === 0 || tag(2) || tag(3) || tag(4) ||
+        decodedBytes > 262144 || (final ? status !== 200 || decodedBytes !== Buffer.byteLength(html)
+          : ![301, 302, 303, 307, 308].includes(status))) {
+      throw new Error('Invalid native timeline hop');
+    }
+    records.push(Object.freeze({
+      status, httpVersion: ['1.0', '1.1', '2'][tag(0)], tlsVersion: tag(1), decodedBytes,
+      requestHeaderBytes: value(2), responseHeaderBytes: value(3), responseBodyBytes: value(4),
+      totalUs: elapsed(5), dnsUs: elapsed(6), tcpUs: elapsed(7), tlsUs: elapsed(8),
+      firstByteUs: elapsed(9), downloadUs: elapsed(10),
+    }));
+  }
+  return {html, navigation: Object.freeze({...navigation, timeline: Object.freeze(records)})};
+}
+
+export async function withHostedFixtures({backend, origin, caFile, fixtures, timeline = false}, run) {
+  if (typeof timeline !== 'boolean') throw new TypeError('Expected a boolean timeline option');
   if (backend !== 'native') throw new TypeError('Select the native fixture transport explicitly');
   if (!argument(origin, 512) || !origin.startsWith('https://') ||
       !argument(caFile, 4095) || !isAbsolute(caFile)) throw new TypeError('Invalid fixture grant');
@@ -77,8 +120,8 @@ export async function withHostedFixtures({backend, origin, caFile, fixtures}, ru
     // Discard child diagnostics and command text, which may contain URLs.
     let child;
     const result = new Promise((resolve, reject) => {
-      child = execFile(executable, [origin, fixture.url, caFile, fixture.sha256, 'document'],
-        {encoding: 'buffer', env: {PATH: ''}, timeout: 45000, killSignal: 'SIGKILL', maxBuffer: maximum},
+      child = execFile(executable, [origin, fixture.url, caFile, fixture.sha256, timeline ? 'timeline' : 'document'],
+        {encoding: 'buffer', env: {PATH: ''}, timeout: 45000, killSignal: 'SIGKILL', maxBuffer: timeline ? timelineMaximum : maximum},
         (error, bytes) => {
           if (error) reject(new Error('Native HTTPS fixture load failed'));
           else resolve(bytes);
@@ -89,7 +132,7 @@ export async function withHostedFixtures({backend, origin, caFile, fixtures}, ru
     try {
       const bytes = await result;
       if (!active) throw new Error('Browser session ended');
-      return decodeDocument(bytes, origin, fixture.sha256);
+      return (timeline ? decodeTimeline : decodeDocument)(bytes, origin, fixture.sha256);
     } finally {
       jobs.delete(result);
     }

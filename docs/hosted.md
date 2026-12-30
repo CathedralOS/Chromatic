@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/24156b868d93b3ed713dc6abc623fc1561810aff)
+Check out [Network](https://github.com/CathedralOS/Network/commit/4bdd4841a48efe99d0557f9346a1add7e397fb06)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
@@ -72,6 +72,41 @@ protects the renderer input. It does not restrict IP ranges or replace
 certificate verification. The host provider has a five-second socket
 timeout. Supervise total time externally. The default PNG and document
 modes have no cookie jar, subresource fetching or script execution.
+
+### Per-hop timing
+
+Append `timeline` in place of `document` to obtain an ordered trace and
+the same verified document. This mode uses Network's streaming transport
+and ClockObservation. Each GET allows 5 seconds to headers, 5 seconds
+between reads and 10 seconds total. It permits 1 MiB of encoded body
+and 256 KiB after decoding. The parent automation deadline still applies.
+These limits can reject a document that the buffered mode accepts.
+
+The frame starts with ASCII `CHN1`, a one-byte count from 1 to 6 and a
+four-byte big-endian record size of 55. The records come first, in request
+order. One complete `CHD1` document follows. Require the hop count to be
+one more than its redirect count. Every record except the last must be a
+redirect. The last must be a 200 with the exact decoded document size.
+
+Each record contains eleven pairs of a one-byte tag and a four-byte
+unsigned big-endian value.
+
+| Pair | Tag | Value |
+| --- | --- | --- |
+| 1 | HTTP version 0, 1 or 2 for 1.0, 1.1 or 2 | HTTP status |
+| 2 | GTlsProtocolVersion | Decoded body bytes |
+| 3–5 | Zero | Request header, response header and response body bytes reported by libsoup |
+| 6–11 | One if present, zero if missing | Total, DNS, TCP to TLS start, TLS to connect end, request to response start and response to end, in microseconds |
+
+Missing intervals have value zero. A present interval can also be zero.
+These monotonic durations can overlap. Provider byte counts can include
+HTTP framing and omit TLS or link overhead. Protect timings, sizes and
+the final request URL. The records omit intermediate URLs and all header
+values. Discard all bytes on nonzero exit or invalid framing.
+
+The local five-redirect test checks every status, the compressed length,
+the decoded size and the exact final document. An additional redirect,
+a wrong pin, a cross-origin hop or a trust failure withholds the frame.
 
 ### Linked stylesheet fixture
 
@@ -152,7 +187,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/24156b868d93b3ed713dc6abc623fc1561810aff/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/4bdd4841a48efe99d0557f9346a1add7e397fb06/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.

@@ -306,6 +306,20 @@ handles. A successful load resets them. No history, live origin, cookies,
 script execution, subresource loads or storage are provided. The ordinary
 `withBrowser` entry point has no fixture transport.
 
+Set `timeline: true` in the options passed to `withHostedFixtures` to add a
+frozen `timeline` array to successful navigation results. Each item gives
+the HTTP version, TLS protocol code, status, decoded size, provider byte
+counts and phase durations in microseconds. Missing durations are null.
+The array follows request order and includes redirects. It is available
+after the verified page loads. Failed loads leave the prior result intact.
+See the [record format and additional limits](../../docs/hosted.md#per-hop-timing).
+
+```js
+const {timeline} = await page.navigation();
+const downloads = timeline.map(({status, decodedBytes, totalUs}) =>
+  ({status, decodedBytes, totalUs}));
+```
+
 For an index and form registered separately, the agent can choose a named
 destination and verify that the current document actually links to it.
 
