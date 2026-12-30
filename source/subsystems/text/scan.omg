@@ -1,0 +1,459 @@
+use source/subsystems/text/outlines.omg;
+
+// Device-space points in 1/1024 CSS pixels for original and implied
+// contour points, then 1/262144 CSS pixels for the polygon vertices.
+data Point [copy] {
+    x: i64;
+    y: i64;
+}
+
+// One horizontal strip in subpixel coordinates. Keep geometry relative
+// to the full tile so changing the strip size cannot move an edge.
+data Band [copy]
+    requires stride > 0, stride <= 320, top <= bottom, bottom <= 256
+{
+    stride: u64;
+    top: u64;
+    bottom: u64;
+}
+
+// Count every crossing on the first horizontal sample at or to its
+// right. Events left of the clip accumulate at zero, preserving winding.
+machine crossings(
+    events: @mutable [i16],
+    band: Band,
+    row: u64,
+    stop: u64,
+    a: Point,
+    dx: i64,
+    dy: i64,
+    direction: i16
+) -> bool8
+    requires band.top <= row, row <= stop, stop <= band.bottom, a.x >= -33554432, a.x <= 33554432, a.y >= -33554432, a.y <= 33554432, dx >= -67108864, dx <= 67108864, dy > 0, dy <= 67108864, direction >= -1, direction <= 1
+    terminates by stop - row
+    reaches none
+{
+    let ok: bool8 = match row == stop {
+        true -> true,
+        false -> {
+            let y: i64 = (row as i64) * 32768 + 16384;
+            let numerator: i64 = (a.x - 16384) * dy + (y - a.y) * dx;
+            let col: u64 = match numerator > 0 {
+                true -> (((numerator - 1) / (32768 * dy)) as u64) + 1,
+                false -> 0
+            };
+            let applied: bool8 = match col < band.stride {
+                false -> true,
+                true -> {
+                    let pos: u64 = (row - band.top) * band.stride + col;
+                    match {
+                        pos >= events.length -> false,
+                        events[pos] <= -32767 || events[pos] >= 32767 -> false,
+                        _ -> {
+                            events[pos] = events[pos] + direction;
+                            true
+                        }
+                    }
+                }
+            };
+            match applied {
+                true -> crossings(events, band, row + 1, stop, a, dx, dy, direction),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+// Top included, bottom excluded, horizontal edges contribute no events.
+machine first(
+    y: i64,
+    height: u64
+) -> u64
+    requires y >= -33554432, y <= 33554432, height <= 256
+    ensures result <= height
+    reaches none
+{
+    let row: u64 = match y <= 16384 {
+        true -> 0,
+        false -> (((y - 16385) / 32768) as u64) + 1
+    };
+    transition row < height {
+        true -> row,
+        false -> height
+    }
+}
+
+machine edge(
+    events: @mutable [i16],
+    band: Band,
+    p: Point,
+    q: Point
+) -> bool8
+    reaches none
+{
+    let down: bool8 = p.y < q.y;
+    let a: Point = match down {
+        true -> p,
+        false -> q
+    };
+    let b: Point = match down {
+        true -> q,
+        false -> p
+    };
+    let sign: i16 = match down {
+        true -> 1,
+        false -> -1
+    };
+    let ok: bool8 = match {
+        a.x < -33554432 || a.x > 33554432 || b.x < -33554432 || b.x > 33554432 -> false,
+        a.y < -33554432 || a.y > 33554432 || b.y < -33554432 || b.y > 33554432 -> false,
+        a.y >= b.y -> true,
+        _ -> {
+            let top: u64 = first(a.y, band.bottom);
+            let begin: u64 = match top < band.top {
+                true -> band.top,
+                false -> top
+            };
+            let end: u64 = first(b.y, band.bottom);
+            match begin < end {
+                false -> true,
+                true -> crossings(events, band, begin, end, a, b.x - a.x, b.y - a.y, sign)
+            }
+        }
+    };
+    ok
+}
+
+// Flatness error at most |a-2b+c|/(4*n*n) on each axis before
+// rounding. Use dyadic equal parameter steps to bound total work.
+machine steps(
+    d: i64
+) -> u64
+    ensures result > 0, result <= 256
+    reaches none
+{
+    transition {
+        d >= -2 && d <= 2 -> 2,
+        d >= -8 && d <= 8 -> 4,
+        d >= -32 && d <= 32 -> 8,
+        d >= -128 && d <= 128 -> 16,
+        d >= -512 && d <= 512 -> 32,
+        d >= -2048 && d <= 2048 -> 64,
+        d >= -8192 && d <= 8192 -> 128,
+        _ -> 256
+    }
+}
+
+machine component(
+    a: i64,
+    b: i64,
+    c: i64,
+    t: i64,
+    n: i64
+) -> i64
+    requires a >= -131072, a <= 131072, b >= -131072, b <= 131072, c >= -131072, c <= 131072, n > 0, n <= 256, t >= 0, t <= n
+    reaches none
+{
+    let u: i64 = n - t;
+    let value: i64 = (a * u * u + 2 * b * u * t + c * t * t) * 256;
+    value / (n * n)
+}
+
+machine curve(
+    events: @mutable [i16],
+    band: Band,
+    a: Point,
+    b: Point,
+    c: Point,
+    prev: Point,
+    i: u64,
+    n: u64
+) -> bool8
+    requires n > 0, n <= 256, i > 0, i <= n, a.x >= -131072, a.x <= 131072, b.x >= -131072, b.x <= 131072, c.x >= -131072, c.x <= 131072, a.y >= -131072, a.y <= 131072, b.y >= -131072, b.y <= 131072, c.y >= -131072, c.y <= 131072
+    terminates by n - i
+    reaches none
+{
+    let next: Point = Point {
+        x: component(a.x, b.x, c.x, i as i64, n as i64),
+        y: component(a.y, b.y, c.y, i as i64, n as i64)
+    };
+    let ok: bool8 = edge(events, band, prev, next);
+    let result: bool8 = match {
+        !ok -> false,
+        i == n -> true,
+        _ -> curve(events, band, a, b, c, next, i + 1, n)
+    };
+    result
+}
+
+machine point(
+    outline: @|outlines|::Outline,
+    i: u64,
+    x: i32,
+    y: i32
+) -> Point
+    requires i < 1024
+    reaches none
+{
+    Point {
+        x: (x as i64) * 2 + (outline.x[i] as i64) * 10,
+        y: (y as i64) * 2 - (outline.y[i] as i64) * 10
+    }
+}
+
+// Each off-curve point controls one segment. Include the closing
+// segment and form exact midpoints for adjacent off-curve points.
+machine segment(
+    events: @mutable [i16],
+    band: Band,
+    prev: Point,
+    p: Point,
+    next: Point,
+    prev_on: bool8,
+    on: bool8,
+    next_on: bool8
+) -> bool8
+    reaches none
+{
+    let low: i64 = (band.top as i64) * 128;
+    let high: i64 = (band.bottom as i64) * 128;
+    let ok: bool8 = match {
+        prev.x < -131072 || prev.x > 131072 || prev.y < -131072 || prev.y > 131072 -> false,
+        p.x < -131072 || p.x > 131072 || p.y < -131072 || p.y > 131072 -> false,
+        next.x < -131072 || next.x > 131072 || next.y < -131072 || next.y > 131072 -> false,
+        on && !next_on -> true,
+        on -> edge(events, band, Point { x: p.x * 256, y: p.y * 256 }, Point { x: next.x * 256, y: next.y * 256 }),
+        _ -> {
+            let a: Point = match prev_on {
+                true -> prev,
+                false -> Point { x: (prev.x + p.x) / 2, y: (prev.y + p.y) / 2 }
+            };
+            let c: Point = match next_on {
+                true -> next,
+                false -> Point { x: (next.x + p.x) / 2, y: (next.y + p.y) / 2 }
+            };
+            match {
+                a.x < -131072 || a.x > 131072 || a.y < -131072 || a.y > 131072 -> false,
+                c.x < -131072 || c.x > 131072 || c.y < -131072 || c.y > 131072 -> false,
+                // A quadratic stays within its control hull. Reject
+                // complete misses before performing any subdivision.
+                a.y < low && p.y < low && c.y < low -> true,
+                a.y >= high && p.y >= high && c.y >= high -> true,
+                _ -> {
+                    let nx: u64 = steps(a.x - 2 * p.x + c.x);
+                    let ny: u64 = steps(a.y - 2 * p.y + c.y);
+                    let n: u64 = match nx > ny {
+                        true -> nx,
+                        false -> ny
+                    };
+                    curve(events, band, a, p, c, Point { x: a.x * 256, y: a.y * 256 }, 1, n)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine contour(
+    events: @mutable [i16],
+    band: Band,
+    outline: @|outlines|::Outline,
+    x: i32,
+    y: i32,
+    begin: u64,
+    end: u64,
+    i: u64
+) -> bool8
+    requires begin <= i, i <= end, end < 1024
+    terminates by end - i
+    reaches none
+{
+    let left: u64 = match i == begin {
+        true -> end,
+        false -> i - 1
+    };
+    let right: u64 = match i == end {
+        true -> begin,
+        false -> i + 1
+    };
+    let ok: bool8 = segment(
+        events,
+        band,
+        point(outline, left, x, y),
+        point(outline, i, x, y),
+        point(outline, right, x, y),
+        (outline.flags[left] & 1u8) != 0,
+        (outline.flags[i] & 1u8) != 0,
+        (outline.flags[right] & 1u8) != 0
+    );
+    let result: bool8 = match {
+        !ok -> false,
+        i == end -> true,
+        _ -> contour(events, band, outline, x, y, begin, end, i + 1)
+    };
+    result
+}
+
+machine contours(
+    events: @mutable [i16],
+    band: Band,
+    outline: @|outlines|::Outline,
+    x: i32,
+    y: i32,
+    i: u64,
+    begin: u64
+) -> bool8
+    requires i <= outline.contours, outline.contours <= 64, outline.count <= 1024
+    terminates by outline.contours - i
+    reaches none
+{
+    let result: bool8 = match {
+        i == outline.contours -> begin == outline.count,
+        _ -> {
+            let end: u64 = outline.ends[i];
+            match {
+                end < begin || end >= outline.count -> false,
+                _ -> {
+                    let ok: bool8 = contour(events, band, outline, x, y, begin, end, begin);
+                    match ok {
+                        false -> false,
+                        true -> contours(events, band, outline, x, y, i + 1, end + 1)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Each subrow starts outside. Count nonzero winding at the centers of
+// 8x8 subpixels, then round the 64-sample coverage into linear A8.
+machine fill(
+    events: @[i16],
+    mask: @mutable [u8],
+    width: u64,
+    i: u64,
+    winding: i32
+) -> bool8
+    requires i <= events.length, width > 0, width <= 40
+    terminates by events.length - i
+    reaches none
+{
+    let ok: bool8 = match {
+        i == events.length -> true,
+        // At most 320 signed 16-bit deltas contribute to a sample.
+        winding < -10485760 || winding > 10485760 -> false,
+        _ -> {
+            let row: u64 = i / (width * 8);
+            let col: u64 = i % (width * 8);
+            let pos: u64 = (row / 8) * width + (col / 8);
+            let w: i32 = match col == 0 {
+                true -> events[i] as i32,
+                false -> winding + (events[i] as i32)
+            };
+            match pos < mask.length {
+                false -> false,
+                true -> {
+                    let old: u64 = match row % 8 == 0 && col % 8 == 0 {
+                        true -> 0,
+                        false -> mask[pos] as u64
+                    };
+                    let hits: u64 = match w != 0 {
+                        true -> old + 1,
+                        false -> old
+                    };
+                    match hits <= 64 {
+                        false -> false,
+                        true -> {
+                            mask[pos] = match row % 8 == 7 && col % 8 == 7 {
+                                true -> ((hits * 255 + 32) / 64) as u8,
+                                false -> hits as u8
+                            };
+                            fill(events, mask, width, i + 1, w)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Eight pixel rows per pass keep the crossing buffer at 40 KiB.
+// Each pass starts with a fresh zeroed array and writes a disjoint
+// strip of the caller's row-major mask.
+machine strip(
+    outline: @|outlines|::Outline,
+    x: i32,
+    y: i32,
+    width: u64,
+    top: u64,
+    rows: u64,
+    mask: @mutable [u8]
+) -> bool8
+    requires width > 0, width <= 40, top <= 32, rows > 0, rows <= 8, top + rows <= 32, outline.contours <= 64, outline.count <= 1024
+    reaches none
+{
+    mutable events: [i16; 20480];
+    let band: Band = Band { stride: width * 8, top: top * 8, bottom: (top + rows) * 8 };
+    let size: u64 = width * rows * 64;
+    let ready: bool8 = contours(@mutable events[..size], band, outline, x, y, 0, 0);
+    let ok: bool8 = match ready {
+        true -> fill(@events[..size], mask, width, 0, 0),
+        false -> false
+    };
+    ok
+}
+
+machine render(
+    outline: @|outlines|::Outline,
+    x: i32,
+    y: i32,
+    width: u64,
+    height: u64,
+    top: u64,
+    mask: @mutable [u8]
+) -> bool8
+    requires width > 0, width <= 40, height <= 32, top <= height, outline.contours <= 64, outline.count <= 1024
+    terminates by height - top
+    reaches none
+{
+    let rows: u64 = match height - top > 8 {
+        true -> 8,
+        false -> height - top
+    };
+    let ok: bool8 = match {
+        top == height -> true,
+        rows == 0 || rows > 8 || rows > height - top || (top + rows) * width > mask.length -> false,
+        _ -> {
+            let ready: bool8 = strip(outline, x, y, width, top, rows, @mutable mask[top * width..(top + rows) * width]);
+            match ready {
+                false -> false,
+                true -> render(outline, x, y, width, height, top + rows, mask)
+            }
+        }
+    };
+    ok
+}
+
+// One glyph at 20 CSS px. Input origin in 1/512 px from the tile's
+// upper left. Clip to the caller's exact row-major A8 region.
+// Use only the pinned face at this scale. Discard the mask on failure.
+public machine glyph(
+    outline: @|outlines|::Outline,
+    x: i32,
+    y: i32,
+    width: u64,
+    height: u64,
+    mask: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        width == 0 || width > 40 || height == 0 || height > 32 || outline.count > 1024 || outline.contours > 64 -> false,
+        mask.length != width * height -> false,
+        _ -> render(outline, x, y, width, height, 0, mask)
+    };
+    ok
+}

@@ -198,7 +198,7 @@ computes signed glyph origins relative to a common baseline. Preserve 1/512px pr
 run and round the total up once to the 1/64px layout grid. The [Latin line breaker](../source/subsystems/layout/wrap.omg)
 matches all 466 line widths in 180 pinned comparisons on single-spaced
 words. Its output indexes the shaped glyphs. Integration with DOM text,
-font fallback, bidi and rasterization remain open.
+font fallback, bidi and document text painting remain open.
 
 The [whitespace collector](../source/subsystems/layout/collapse.omg)
 retains a DOM node and byte offset for each normalized byte. A collapsed
@@ -211,8 +211,12 @@ The [unhinted outline decoder](outlines.md) matches fontTools on all
 6,253 glyphs of the pinned DejaVu Sans face. It reads quadratic contour
 data and translated components after the same integrity check as the
 shaping target. Run `python3 tools/verify.py outlines` for the full-font
-comparison. Next, retain exact implied midpoints and measure coverage
-error against an independent scan converter before painting document text.
+comparison. The [Omega scan converter](coverage.md) retains exact
+implied midpoints. All 6,308 masks match an independent polygon
+reference. Direct quadratic sampling differs on 483 of 8,074,240
+pixels with a peak alpha error of 8/255. Check these differences with
+`python3 tools/verify.py coverage`. Next, composite glyph masks in
+document paint order and measure the effects of subpixel positioning.
 
 The [agent API](../tools/automation/README.md) exposes screenshots on
 both backends. Each native session now keeps a parsed document alive
