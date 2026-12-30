@@ -31,6 +31,21 @@ class EmbeddedRules(unittest.TestCase):
             row("div", "#ff0000ff"), row("div", "#0000ffff"), row("div"),
         ])
 
+    def test_escaped_selector_delimiters(self):
+        source = DOCTYPE + r"""
+            <style>
+              [x='\61'] { color:red }
+              #a\{b.x\}y { color:blue }
+              [title='a\'},@/*'] { color:teal }
+              .b\,c { color:purple }
+            </style>
+            <div x=a></div><div id="a{b" class="x}y" x=a></div>
+            <div title="a'},@/*"></div><div class="b,c"></div><div>"""
+        self.assertEqual(styles(source)[-5:], [
+            row("div", "#ff0000ff"), row("div", "#0000ffff"),
+            row("div", "#008080ff"), row("div", "#800080ff"), row("div"),
+        ])
+
     def test_cascade(self):
         source = DOCTYPE + """
             <style>
@@ -108,7 +123,7 @@ class EmbeddedRules(unittest.TestCase):
             ":root{color:blue}", "p:first-child{color:blue}",
             "div,span:hover{color:red}", "body div{color:teal}", "#x>{color:blue}",
             "div{color:red}[x='unterminated]{color:blue}", "[x='line\nbreak']{color:red}",
-            r"[x='\61']{color:red}", "div{color:'red'}", "'div'{color:blue}",
+            r"[x='\']{color:red}", ".x\\\ny{color:teal}", r"div{color:\72 ed}", "div{color:'red'}", "'div'{color:blue}",
             "div{color:red}" * 1025,
         ]
         documents = [DOCTYPE + "<style>" + css + "</style><div>" for css in invalid]
