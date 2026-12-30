@@ -748,6 +748,34 @@ tracks a record field postcondition lost when recursion advances the
 lower bound. The JavaScript scanner carries the original token boundary
 separately from the opening slash and proves both bounds on every exit.
 
+[Omega #30435](https://github.com/CathedralOS/Omega/pull/30435) merged as
+`394420ed42c7`. A direct guard rejecting any of several malformed span
+bounds now preserves each false comparison on fallthrough. This fixes the
+original inlined namespace walk. The [current walk](../source/subsystems/dom/elements.omg)
+keeps its helper for compatibility with the pinned compiler. Moving the
+condition into an immutable Boolean local can still lose the bound
+([Omega #30487](https://github.com/CathedralOS/Omega/issues/30487)).
+
+The release compiler and matching library at that merged tree passed
+918/918 selected WPT trees with scripting disabled, 41 session tests,
+seven paint tests, 19 native automation tests and the CSS selector
+baseline at Chromatic `377498d`. To repeat the downstream check on
+Linux x86-64, follow the [quick start](../README.md#linux-x86-64-quick-start)
+with that Omega revision, then run
+
+```sh
+python3 tests/session.py
+python3 tests/paint.py
+node --test tests/automation/native.test.mjs
+python3 tests/trees.py --backend native --check-baseline
+python3 -m tests.css.selectors --backend native --check-baseline
+```
+
+This is a focused compiler check. A pin change still needs the broader
+build and dependency checks. [Omega #30490](https://github.com/CathedralOS/Omega/issues/30490)
+tracks 15 instruction selector diagnostics reported identically on
+the compiler PR and its base by the local rules checker.
+
 ## Integration
 
 Use the inventory to assign independently testable units. Agree on shared contracts before splitting work. Update status, dependencies, upstream paths, build instructions and tests alongside each implementation. Record license and attribution before importing third-party material. Review small PRs with independent checks and verify the merged revision. [Recheck upstream pins](verification.md#upstream-file-changes) periodically and report behavioral drift separately from local regressions.
