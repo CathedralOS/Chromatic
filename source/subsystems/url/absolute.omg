@@ -1,0 +1,107 @@
+use source/subsystems/url/authority.omg;
+use source/subsystems/url/components.omg;
+
+// Canonical bytes are in caller storage. Only Ready has readable spans.
+// The origin is [0..path], the host with port is [host..path], and the
+// final component boundaries retain '?' and '#' even for empty values.
+public data Record [copy] {
+    status: |authority|::Status;
+    host: u64;
+    host_end: u64;
+    path: u64;
+    path_end: u64;
+    query_end: u64;
+    end: u64;
+}
+
+machine put(
+    output: @mutable [u8],
+    cursor: u64,
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length, cursor <= output.length
+    ensures result <= output.length
+    terminates by input.length - i
+    reaches none
+{
+    let end: u64 = match {
+        i == input.length -> cursor,
+        cursor == output.length -> 0,
+        _ -> {
+            output[cursor] = input[i];
+            put(output, cursor + 1, input, i + 1)
+        }
+    };
+    end
+}
+
+machine suffix(
+    work: @[u8],
+    output: @mutable [u8],
+    record: @mutable Record,
+    parsed: |authority|::Authority
+) -> |authority|::Status
+    requires parsed.port <= parsed.path, parsed.path <= parsed.end, parsed.end <= work.length
+    reaches none
+{
+    let colon: u64 = record.host_end;
+    let path: u64 = match {
+        colon == 0 || colon >= output.length -> 0,
+        parsed.port == parsed.path -> colon,
+        _ -> {
+            output[colon] = 58;
+            put(output, colon + 1, @work[parsed.port..parsed.path], 0)
+        }
+    };
+    let status: |authority|::Status = match {
+        path == 0 || path >= output.length -> |authority|::Status::Capacity,
+        _ -> {
+            let parts: |components|::Parts = |components|::serialize(@work[parsed.path..parsed.end], @mutable output[path..]);
+            match {
+                !parts.ok || parts.path_end > parts.query_end || parts.query_end > parts.end || parts.end > output.length - path ->
+                    |authority|::Status::Capacity,
+                _ -> {
+                    record.path = path;
+                    record.path_end = path + parts.path_end;
+                    record.query_end = path + parts.query_end;
+                    record.end = path + parts.end;
+                    |authority|::Status::Ready
+                }
+            }
+        }
+    };
+    status
+}
+
+public machine parse(
+    input: @[u8],
+    work: @mutable [u8],
+    output: @mutable [u8]
+) -> Record
+    reaches none
+{
+    mutable record: Record;
+    let parsed: |authority|::Authority = |authority|::parse(input, work);
+    let status: |authority|::Status = match {
+        !(parsed.status in |authority|::Status::Ready) -> parsed.status,
+        parsed.host >= parsed.host_end || parsed.host_end > parsed.port || parsed.port > parsed.path || parsed.path > parsed.end || parsed.end > work.length ->
+            |authority|::Status::Unsupported,
+        _ -> {
+            let start: u64 = match parsed.secure {
+                true -> put(output, 0, "https://", 0),
+                false -> put(output, 0, "http://", 0)
+            };
+            match start == 0 || start > output.length {
+                true -> |authority|::Status::Capacity,
+                false -> {
+                    record.host = start;
+                    record.host_end = put(output, start, @work[parsed.host..parsed.host_end], 0);
+                    suffix(work, output, @mutable record, parsed)
+                }
+            }
+        }
+    };
+    record.status = status;
+    record
+}

@@ -42,6 +42,10 @@ def checks():
         yield "native", f"omega build --build-dir build/{directory} {plan}.omg </dev/null"
         yield "native", f"{binary} </dev/null"
         yield "native", f"omega run {plan}.omg </dev/null"
+    yield "native", "omega build --build-dir build/url url_tests.omg </dev/null"
+    yield "native", "python3 tests/url_runner.py -v"
+    for backend in ("native", "psi"):
+        yield "native", f"python3 tests/urls.py --backend {backend} --check-baseline"
     for directory, plan, test in (("colors", "color_tests", "colors.py"),
                                   ("png", "png_tests", "encoder.py -v")):
         yield "native", f"omega build --build-dir build/{directory} {plan}.omg </dev/null"
