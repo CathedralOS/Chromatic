@@ -179,7 +179,7 @@ def checks():
     yield "reference", "python3 -m tests.html.blink -v"
     yield "reference", "python3 -m tests.css.style_blink -v"
     yield "reference", "python3 -m tests.rendering.box_blink -v"
-    yield "reference", "python3 tests/control_bounds.py -v"
+    yield "reference", "python3 -m tests.automation.control_bounds -v"
     yield "reference", "python3 -m tests.rendering.paint_blink -v"
     yield "reference", "python3 -m tests.css.sheet_blink -v"
 
