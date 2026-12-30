@@ -437,7 +437,7 @@ Use [expression](../source/subsystems/javascript/parser/expression/lower.omg)
 for one expression with an optional trailing semicolon. It validates the
 entire Script first, then reads tokens again to build a tree. It supports
 identifier references, `this`, numeric and quoted literals, booleans,
-`null`, parentheses, unary prefixes, binary and conditional operators.
+`null`, parentheses, unary prefixes, binary operators, conditionals and commas.
 It leaves calls, property access, assignments and multiple statements to
 future work. The standalone scanner determines identifier coverage.
 
@@ -462,6 +462,14 @@ Reading `:` finishes the middle arm of the nearest open question at
 that parenthesis depth. A conditional inside either arm completes
 before the outer operator. Follow the subtree starts backward twice
 from the last child to locate the test in constant time.
+
+The [comma operator](https://tc39.es/ecma262/#sec-comma-operator) binds
+below the conditional. Both `a ? b : c, d` and `(a ? b : c), d` produce
+`a b c ? d ,`. A chain `a, b, c` groups from the left. The evaluator
+visits each operand in order, stopping on a failed evaluation. For
+`'a' + ('x', 'b')` it reclaims the temporary `'x'` before decoding `'b'`.
+Only the final operand supplies the result. Calls and declarations
+continue to use their own comma rules in Script recognition.
 
 Run the [tree checks](../tests/omega/javascript/expressions/tree.omg)
 for precedence, equal-level associativity, exact byte spans, syntax
