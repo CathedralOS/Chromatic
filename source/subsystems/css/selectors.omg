@@ -105,7 +105,7 @@ machine winner(
 data Frame [copy] {
     part: Compound;
     best: u64;
-    slotted: bool8;
+    mode: |pseudo|::Function;
 }
 
 // A terminal ::slotted() takes one compound and denotes a pseudo-element.
@@ -125,6 +125,24 @@ machine finish_slot(
         }
     };
     result
+}
+
+// The forgiving lists in :is and :where discard empty alternatives.
+// Unsupported nonempty input still rejects the whole diagnostic. Ignoring
+// syntax that could select a real element would make the result incomplete.
+machine alternative(
+    stack: @[Frame],
+    depth: u64,
+    part: Compound,
+    best: u64
+) -> u64
+    reaches none
+{
+    let score: u64 = match {
+        !part.present && depth != 0 && depth <= stack.length && (stack[depth - 1].mode in |pseudo|::Function::Any) -> best,
+        _ -> winner(part, best)
+    };
+    score
 }
 
 machine scan(
@@ -149,14 +167,14 @@ machine scan(
 {
     mutable current: Compound = part;
     let result: u64 = match {
-        i == input.length && depth == 1 && stack.length != 0 && stack[0].slotted -> finish_slot(needs, part, best),
+        i == input.length && depth == 1 && stack.length != 0 && (stack[0].mode in |pseudo|::Function::Slotted) -> finish_slot(needs, part, best),
         i == input.length && depth != 0 -> 0,
         i == input.length -> winner(part, best),
         input[i] == 41 -> {
-            let inner: u64 = winner(part, best);
+            let inner: u64 = alternative(@stack[..], depth, part, best);
             match {
                 depth == 0 || depth > stack.length || inner == 0 || needs.pseudo_element -> 0,
-                stack[depth - 1].slotted ->
+                stack[depth - 1].mode in |pseudo|::Function::Slotted ->
                     match |lex|::trivia(input, i + 1) == input.length {
                         true -> finish_slot(needs, part, best),
                         false -> 0
@@ -164,14 +182,15 @@ machine scan(
                 _ -> {
                     let outer: Frame = stack[depth - 1];
                     current = outer.part;
-                    current.mismatch = outer.part.mismatch || inner > 1;
+                    let negate: bool8 = outer.mode in |pseudo|::Function::Negation;
+                    current.mismatch = outer.part.mismatch || (negate == (inner > 1));
                     scan(stack, depth - 1, needs, context, language, input, name, attrs, id, classes, quirks, i + 1, current, outer.best)
                 }
             }
         },
-        input[i] == 44 && depth == 1 && stack.length != 0 && stack[0].slotted -> 0,
+        input[i] == 44 && depth == 1 && stack.length != 0 && (stack[0].mode in |pseudo|::Function::Slotted) -> 0,
         input[i] == 44 -> {
-            let score: u64 = winner(part, best);
+            let score: u64 = alternative(@stack[..], depth, part, best);
             mutable fresh: Compound;
             match score == 0 {
                 true -> 0,
@@ -197,26 +216,25 @@ machine scan(
                 false -> |pseudo|::evaluate(needs, input, context, language, name, attrs, i)
             };
             match step {
-                |pseudo|::Step::Slotted { next } ->
-                    match {
-                        next <= i || next > input.length || part.gap || depth != 0 || stack.length == 0 -> 0,
-                        _ -> {
-                            stack[0] = Frame { part: current, best: best, slotted: true };
-                            mutable fresh: Compound;
-                            scan(stack, 1, needs, context, language, input, name, attrs, id, classes, quirks, next, fresh, 1)
-                        }
-                    },
-                |pseudo|::Step::Negation { next } ->
-                    match {
-                        next <= i || next > input.length || part.gap || part.classes >= 255 || depth >= stack.length -> 0,
+                |pseudo|::Step::Enter { next, mode } -> {
+                    let allowed: bool8 = match {
+                        mode in |pseudo|::Function::Slotted -> depth == 0,
+                        part.classes >= 255 -> false,
                         _ -> {
                             current.present = true;
                             current.classes = part.classes + 1;
-                            stack[depth] = Frame { part: current, best: best, slotted: false };
+                            true
+                        }
+                    };
+                    match {
+                        !allowed || next <= i || next > input.length || part.gap || depth >= stack.length -> 0,
+                        _ -> {
+                            stack[depth] = Frame { part: current, best: best, mode: mode };
                             mutable fresh: Compound;
                             scan(stack, depth + 1, needs, context, language, input, name, attrs, id, classes, quirks, next, fresh, 1)
                         }
-                    },
+                    }
+                },
                 |pseudo|::Step::Predicate { test } ->
                     match {
                         test.next <= i || test.next > input.length || part.gap || part.classes >= 255 -> 0,

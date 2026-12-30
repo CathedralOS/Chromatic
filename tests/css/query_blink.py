@@ -102,6 +102,21 @@ class DocumentQueries(unittest.TestCase):
         selectors = ['main ' + tag + condition for tag, condition in product(types, filters)]
         self.compare([{"html": html, "selectors": selectors}])
 
+    def test_matches_any(self):
+        html = ('<main lang=en><p class=X></p><b data-k="),("></b><p id=y hidden></p>'
+                '<p></p><input type=checkbox checked><a href=x></a><i class="a)b"></i></main>')
+        args = ['p, b', '*', '.x, #y', ':lang(en):nth-last-child(2)', ':empty, [hidden]',
+                ':is(:first-child, #y)', ':where(.x, :nth-of-type(2)), :not(p)',
+                ':checked, :link', r'.a\)b, [data-k="),("]', '*|p, |b',
+                '', '/**/', ',,', ',p,, b,']
+        selectors = [f'{prefix}:{fn}({arg})'
+                     for prefix, fn, arg in product(('', 'main > ', 'p'), ('is', 'WHERE'), args)]
+        selectors += [r':\69 s(p, b)', r':whe\72 e(.x)', 'p:where(.x, #y):not(.x)',
+                      ':is(p, b) + :where(b, [hidden])', 'main > :not(:is(p, :where(a)))',
+                      '::slotted(:is(p, b))']
+        self.compare([{"html": prefix + html, "selectors": selectors}
+                      for prefix in ('', '<!doctype html>')])
+
     def test_negation(self):
         html = ('<main lang=en><p class=X></p><b data-k="),("></b><p id=y hidden></p>'
                 '<p></p><fieldset disabled><input><input disabled></fieldset>'

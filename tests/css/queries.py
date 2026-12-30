@@ -98,6 +98,35 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<select disabled><option><optgroup><option></select>',
                                ':disabled'), [3, 4, 5, 6])
 
+    def test_matches_any(self):
+        source = ('<!doctype html><main lang=en><p class=x></p><b></b>'
+                  '<p id=y hidden></p><p></p><a href=x></a></main>')
+        for fn in ('is', 'WHERE', r'\69 s', r'whe\72 e'):
+            for args, expected in [
+                ('p, b', [4, 5, 6, 7]), ('.x, [hidden], #y', [4, 6]),
+                (':not(p), :nth-of-type(2)', [5, 6, 8]), ('p:not([hidden])', [4, 7]),
+                (':is(.x, #y), :where(:any-link)', [4, 6, 8]),
+                (':lang(en):nth-last-child(2)', [7]), (', /**/, p,', [4, 6, 7]),
+                ('', []), ('/**/', []), (',,', []), ('|p, *|b', [5]),
+            ]:
+                selector = f'main > :{fn}({args})'
+                with self.subTest(selector=selector):
+                    self.assertEqual(query(source, selector), expected)
+        self.assertEqual(query(source, 'b:is(p, a), p:where(.x, #y):not(.x)'), [6])
+        self.assertEqual(query(source, ':is(p, b) + :where(b, [hidden])'), [5, 6])
+        self.assertEqual(query(source, 'main > :not(:is(p, :where(a)))'), [5])
+        self.assertEqual(query(source, ':is(' * 16 + 'p' + ')' * 16), [4, 6, 7])
+        self.assertEqual(query(source, '::slotted(:is(p, b))'), [])
+
+    def test_matches_any_limits(self):
+        for selector in (':is(p, div > i)', ':where(p, :unknown)', ':is(p, [x=])',
+                         ':where(p::before)', ':not(:is(.x),)',
+                         ':is(p', ':where(p))', '::is(p)', ':is(p,) b,', ':where(' * 17 + 'p' + ')' * 17):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', '*, ' + selector],
+                             input=b'<p>', cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_negation(self):
         html = ('<!doctype html><main lang=en><p class=x></p><div data-k="),("></div>'
                 '<p id=y hidden></p><p></p></main>')

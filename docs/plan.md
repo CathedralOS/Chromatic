@@ -193,7 +193,8 @@ invalid cases on both operations. Typed and untyped child positions agree on 378
 additional queries, including negative strides and foster parenting.
 Language selection matches 228/228 local Blink comparisons over 12
 documents with explicit, inherited and default languages. Negation
-agrees on 154/154 queries in quirks and standards modes. Attribute
+agrees on 154/154 queries in quirks and standards modes. Compound lists
+in `:is()` and `:where()` agree on 180/180 queries across both modes. Attribute
 selectors ending at EOF agree on 36/36 queries with complete tokens.
 On static HTML trees, namespace prefixes agree on 36/36 queries and
 escaped attribute names and unquoted operands agree on 24/24 queries.
