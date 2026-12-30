@@ -170,6 +170,10 @@ test('namespace reads use the expanded name on the original element', async () =
       }
       assert.equal(await page.getAttribute(form, 'ID'), 'h');
       assert.equal(await page.getAttribute(svg, 'xlink:href'), 'A&B');
+      assert.equal((await page.query('svg[viewBox][*|href="A&B"]')).handle, svg);
+      assert.equal((await page.query('form[xlink\\:href]')).handle, form);
+      assert.equal(await page.query('math[href]'), null);
+      assert.deepEqual((await page.queryAll('[*|href]')).nodes.map(n => n.handle), [svg, math]);
       for (const invalid of [false, undefined, '\ud800']) {
         await assert.rejects(page.getAttributeNS(svg, invalid, 'href'), /namespace/);
         await assert.rejects(page.getAttributeNS(svg, null, invalid), /name/);

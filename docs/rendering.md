@@ -226,7 +226,7 @@ combinations on a static HTML tree. The four WPT rows requiring
 namespace mutations remain separate.
 
 In HTML documents with attached SVG or MathML elements, native supports
-type, universal, class and ID selectors, combinators, logical functions,
+type, universal, class, ID and attribute selectors, combinators, logical functions,
 structural tests and fragment targets. Typed sibling positions group by
 both namespace and local name, even for identical spellings.
 
@@ -247,7 +247,21 @@ remaining 24. Firefox 153.0 (Playwright Python 1.62.0, Firefox build
 Use the [independent profile](verification.md#independent-firefox-comparison)
 to repeat this check.
 
-Attribute selectors, `:link`, `:any-link`, `:lang()`, checkedness and
+On SVG and MathML elements, use the exact attribute local name after
+HTML parsing, for example `[viewBox]` and `[definitionURL]`. The `i` flag
+folds ASCII in the value only. The [DOM lookup](../source/subsystems/dom/attributes.omg)
+distinguishes the null namespace in `[href]` or `[|href]` from the
+wildcard in `[*|href]`. For an SVG anchor with both `href="plain"` and
+`xlink:href="XL"`, `[*|href=XL]` matches in either attribute order.
+The selector `[href=XL]` misses. A literal colon in an HTML attribute
+such as `xlink:href` remains part of its unprefixed name.
+
+Firefox agrees on all 37 attribute queries and Chromium on 32. Chromium
+folds four foreign attribute names where native and Firefox require
+exact spelling. On `<a type="ABC">`, only Chromium misses `[|type=abc]`.
+All three match `[type=abc]` and miss `[*|type=abc]`.
+
+`:link`, `:any-link`, `:lang()`, checkedness and
 enabled or disabled state still require an HTML-only tree. A single such
 test anywhere in a selector list, including a nested argument, makes the
 native query ineligible on a mixed tree. A first-match request still
@@ -457,14 +471,15 @@ contexts, detached roots, error types or NodeList lifetime.
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 1 | 4 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 1 | 4 |
 
-Two separate WPT documents check selectors on SVG. Both backends
-pass both assertions. The probe loads each pinned HTML document with
+Three separate WPT documents check selectors on SVG. Both backends
+pass all three cases. The probe loads each pinned HTML document with
 scripts disabled and performs its checks through the agent API.
 
 | Fixture in WPT `dom/nodes/` | Check |
 | --- | --- |
 | `ParentNode-querySelector-svg-not-root.html` | `svg:not(:root)` returns the same element as the literal ID lookup. |
 | `ParentNode-querySelectorAll-svg-class.html` | `svg.test` returns exactly one match despite an HTML element with the same class. |
+| `ParentNode-querySelectors-namespaces.html` | First and all matches of <code>[*&#124;href]</code> identify the SVG element bearing an XLink attribute. |
 
 The report lists these fixtures under `svg` separately from the 198
 document cases. The [inventory](inventory.json) pins the source paths

@@ -16,3 +16,21 @@ def mixed_elements():
         ':scope > body > svg :last-child', 'svg > :first-child + *', 'svg + math mi + mi',
     ]
     return [{"html": prefix + html, "selectors": selectors} for prefix in ("<!doctype html>", "")]
+
+
+def mixed_attributes():
+    html = ('<!doctype html><a xlink:href="html" type="ABC" id="one"></a>'
+            '<svg viewBox="1" type="ABC" xmlns="http://www.w3.org/2000/svg">'
+            '<a xlink:href="XL" href="plain" xlink:title="hello" xml:lang="EN"></a>'
+            '<a href="plain" xlink:href="XL"></a><a xlink:href="XL" foo:bar="x" xlink:type="ABC"></a>'
+            '</svg><math type="ABC" definitionurl="test"><mi xml:lang="EN"></mi></math>')
+    selectors = [
+        '*', '[viewBox]', '[VIEWBOX]', '[type=abc]', '[type=abc i]', '[xmlns]', '[|xmlns]', '[*|xmlns]',
+        '[href]', '[|href]', '[*|href]', '[*|href="plain"]', '[*|href="XL"]', '[*|HREF="xl" i]',
+        '[href="XL"]', r'[xlink\:href]', r'[*|xlink\:href]', r'[foo\:bar]', '[*|bar]', '[lang]',
+        '[*|lang=en]', '[*|lang=EN]', '[title]', '[*|title]', '[*|type=abc]', '[*|type=ABC]',
+        '[definitionURL]', '[definitionurl]', '[definitionUrl]', '[|type=abc]', '[|lang=en]',
+        'svg > a:is([*|href]):not([href])', r'[*|href="\58 L"]', 'a[*|href$=L]', 'a[*|href^=pl]',
+        'svg > [*|href*=ai] + [*|type]', 'math > [*|lang|=en i]',
+    ]
+    return [{"html": html, "selectors": selectors}]

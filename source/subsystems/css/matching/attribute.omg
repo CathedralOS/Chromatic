@@ -1,11 +1,18 @@
+use subsystems/dom/tree.omg;
 use subsystems/css/matching/escapes.omg;
 use subsystems/css/matching/values.omg;
 use subsystems/css/matching/tokens.omg as lex;
 use subsystems/dom/attributes.omg;
 use subsystems/infra/ascii.omg;
 
-// HTML section 4.16.2, Case-sensitivity of selectors. Names here use
-// ASCII case folding regardless of element type and document mode.
+data Scope [copy] {
+    document: bool8;
+    owner: |tree|::Space;
+    any_namespace: bool8;
+}
+
+// HTML section 4.16.2. The attribute value defaults apply to HTML
+// elements alone. A wildcard namespace uses an explicit case flag.
 machine insensitive(
     name: @[u8]
 ) -> bool8
@@ -83,6 +90,8 @@ machine value(
 }
 
 machine compare(
+    scope: Scope,
+    cursor: u64,
     op: |values|::Operator,
     attrs: @[u8],
     name: @[u8],
@@ -90,19 +99,20 @@ machine compare(
     fold: bool8,
     next: u64
 ) -> |lex|::Test
+    requires cursor <= attrs.length
+    terminates by attrs.length - cursor
     reaches none
 {
     let invalid: |lex|::Test = |lex|::Test { next: 0, matched: false };
-    let result: |lex|::Test = match |attributes|::lookup(attrs, name, 0) {
-        |attributes|::Lookup::Absent -> |lex|::Test { next: next, matched: false },
+    let miss: |lex|::Test = |lex|::Test { next: next, matched: false };
+    let result: |lex|::Test = match |attributes|::lookup_local(attrs, name, cursor, scope.owner, scope.any_namespace) {
+        |attributes|::Lookup::Absent -> miss,
         |attributes|::Lookup::Value { start, stop } ->
             match {
-                start > stop || stop > attrs.length -> invalid,
-                _ -> {
-                    let actual: @[u8] = @attrs[start..stop];
-                    let hit: bool8 = |values|::matches(op, actual, expected, fold || insensitive(name));
-                    |lex|::Test { next: next, matched: hit }
-                }
+                start < cursor || start > stop || stop >= attrs.length -> invalid,
+                |values|::matches(op, @attrs[start..stop], expected, fold) -> |lex|::Test { next: next, matched: true },
+                !scope.any_namespace -> miss,
+                _ -> compare(scope, stop + 1, op, attrs, name, expected, fold, next)
             },
         _ -> invalid
     };
@@ -110,6 +120,7 @@ machine compare(
 }
 
 machine escaped(
+    scope: Scope,
     op: |values|::Operator,
     attrs: @[u8],
     name: @[u8],
@@ -126,7 +137,7 @@ machine escaped(
         |escapes|::Result::Invalid -> invalid,
         |escapes|::Result::Ready { size } ->
             match size <= output.bytes.length {
-                true -> compare(op, attrs, name, @output.bytes[..size], fold, next),
+                true -> compare(scope, 0, op, attrs, name, @output.bytes[..size], fold, next),
                 false -> invalid
             }
     };
@@ -151,7 +162,7 @@ machine after_bracket(
 }
 
 machine test_value(
-    document: bool8,
+    scope: Scope,
     op: |values|::Operator,
     input: @[u8],
     attrs: @[u8],
@@ -176,12 +187,13 @@ machine test_value(
                         true -> |lex|::trivia(input, flag + 1),
                         false -> flag
                     };
-                    let next: u64 = after_bracket(input, close, document);
+                    let next: u64 = after_bracket(input, close, scope.document);
+                    let ignore_case: bool8 = fold || ((scope.owner in |tree|::Space::Html) && !scope.any_namespace && insensitive(name));
                     match {
                         flag < token.next || close < flag || next == 0 -> invalid,
                         |escapes|::present(@input[token.start..token.stop], 0) ->
-                            escaped(op, attrs, name, @input[token.start..token.stop], token.start != start, fold, next),
-                        _ -> compare(op, attrs, name, @input[token.start..token.stop], fold, next)
+                            escaped(scope, op, attrs, name, @input[token.start..token.stop], token.start != start, ignore_case, next),
+                        _ -> compare(scope, 0, op, attrs, name, @input[token.start..token.stop], ignore_case, next)
                     }
                 }
             }
@@ -192,6 +204,7 @@ machine test_value(
 
 public machine evaluate(
     document: bool8,
+    owner: |tree|::Space,
     input: @[u8],
     attrs: @[u8],
     i: u64
@@ -201,11 +214,16 @@ public machine evaluate(
 {
     let invalid: |lex|::Test = |lex|::Test { next: 0, matched: false };
     let first: u64 = |lex|::trivia(input, i + 1);
-    // Attributes on parser-created HTML elements have a null namespace.
-    // Both *|name and |name can match. A later |= is a value operator.
+    // Only an unescaped * before the namespace separator selects
+    // every namespace. A later |= is a value operator.
     let start: u64 = match document && first > i && first < input.length {
         true -> |lex|::local_start(input, first),
         false -> first
+    };
+    let scope: Scope = Scope {
+        document: document,
+        owner: owner,
+        any_namespace: first < input.length && start > first && input[first] == 42
     };
     let result: |lex|::Test = match {
         input[i] != 91 || start <= i || start >= input.length -> invalid,
@@ -213,14 +231,14 @@ public machine evaluate(
             let end: u64 = |lex|::name_end(input, start);
             match {
                 end <= start || end > input.length -> invalid,
-                !|escapes|::present(@input[start..end], 0) -> operand(document, input, attrs, @input[start..end], end),
+                !|escapes|::present(@input[start..end], 0) -> operand(scope, input, attrs, @input[start..end], end),
                 _ -> {
                     mutable output: |escapes|::Buffer;
                     match |escapes|::decode(@input[start..end], @mutable output, false) {
                         |escapes|::Result::Invalid -> invalid,
                         |escapes|::Result::Ready { size } ->
                             match size <= output.bytes.length {
-                                true -> operand(document, input, attrs, @output.bytes[..size], end),
+                                true -> operand(scope, input, attrs, @output.bytes[..size], end),
                                 false -> invalid
                             }
                     }
@@ -234,7 +252,7 @@ public machine evaluate(
 // Keep the raw cursor independent of the decoded name. Escaped bars,
 // brackets and equals signs cannot start an operator or close a selector.
 machine operand(
-    document: bool8,
+    scope: Scope,
     input: @[u8],
     attrs: @[u8],
     name: @[u8],
@@ -245,24 +263,24 @@ machine operand(
 {
     let invalid: |lex|::Test = |lex|::Test { next: 0, matched: false };
     let op: u64 = |lex|::trivia(input, end);
-    let next: u64 = after_bracket(input, op, document);
+    let next: u64 = after_bracket(input, op, scope.document);
     let result: |lex|::Test = match {
         op < end -> invalid,
         next != 0 ->
-            match |attributes|::lookup(attrs, name, 0) {
+            match |attributes|::lookup_local(attrs, name, 0, scope.owner, scope.any_namespace) {
                 |attributes|::Lookup::Absent -> |lex|::Test { next: next, matched: false },
                 |attributes|::Lookup::Value { start as _, stop as _ } -> |lex|::Test { next: next, matched: true },
                 _ -> invalid
             },
         op >= input.length -> invalid,
-        input[op] == 61 -> test_value(document, |values|::Operator::Equal, input, attrs, name, op + 1),
+        input[op] == 61 -> test_value(scope, |values|::Operator::Equal, input, attrs, name, op + 1),
         input.length - op >= 2 && input[op + 1] == 61 ->
             match input[op] {
-                126 -> test_value(document, |values|::Operator::Word, input, attrs, name, op + 2),
-                124 -> test_value(document, |values|::Operator::Hyphen, input, attrs, name, op + 2),
-                94 -> test_value(document, |values|::Operator::Prefix, input, attrs, name, op + 2),
-                36 -> test_value(document, |values|::Operator::Suffix, input, attrs, name, op + 2),
-                42 -> test_value(document, |values|::Operator::Substring, input, attrs, name, op + 2),
+                126 -> test_value(scope, |values|::Operator::Word, input, attrs, name, op + 2),
+                124 -> test_value(scope, |values|::Operator::Hyphen, input, attrs, name, op + 2),
+                94 -> test_value(scope, |values|::Operator::Prefix, input, attrs, name, op + 2),
+                36 -> test_value(scope, |values|::Operator::Suffix, input, attrs, name, op + 2),
+                42 -> test_value(scope, |values|::Operator::Substring, input, attrs, name, op + 2),
                 _ -> invalid
             },
         _ -> invalid

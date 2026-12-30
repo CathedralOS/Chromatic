@@ -186,14 +186,16 @@ foster parenting, inert templates and retired bodies. Mixed HTML, SVG and MathML
 trees match Firefox 153.0 on 74/74 queries across standards and quirks
 modes. Pinned Chromium agrees on 50/74. The 24 [type name case
 differences](rendering.md#document-queries) are checked individually.
-Attribute, hyperlink, language and form-state tests
+A further 37 mixed attribute queries agree with Firefox on 37/37 and
+Chromium on 32/37. Each difference has pinned expected results.
+Hyperlink, language and form-state tests
 still require HTML-only trees.
 
 The [WPT selector matrix](rendering.md#static-wpt-selector-cases) counts
 193 static HTML document queries and five additional setup cases. For
 both first-match and ordered queries native and Chromium each match
 all 193. Row 113 passes on both after [fragment selection](rendering.md#fragment-targets).
-Four namespace mutation cases remain unrun. Two independent SVG
+Four namespace mutation cases remain unrun. Three independent SVG
 selector fixtures pass on both backends. Each backend rejects all 34
 invalid cases on both operations. Typed and untyped child positions agree on 378/378
 additional queries, including negative strides and foster parenting.
