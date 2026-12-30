@@ -116,9 +116,34 @@ for (const left of [
   }
 }
 
+// Preserve UTF-16 code units in the result, including NUL and lone
+// surrogates. No browser-provided value reaches the source generator.
+const strings = [
+  "''", "'0'", "'A'", "'AB'", "'a'", "'\\0'", "'\\x41'", "'\\u0041'",
+  "'\\ud800'", "'\\udfff'", "'\\u{1f600}'", "'\\ud83d\\ude00'", "'\\ue000'",
+];
+for (const left of strings) {
+  rows.push(['string', left], ['string', '!' + left], ['string', 'void ' + left]);
+  for (const right of strings) {
+    for (const op of ['==', '===', '!=', '!==', '<', '<=', '>', '>=', '&&', '||', '??']) {
+      rows.push(['string', [left, op, right].join(' ')]);
+    }
+  }
+  for (const other of ['null', '(void 0)', 'false', '0']) {
+    for (const op of ['===', '!==', '&&', '||', '??']) {
+      rows.push(['string', [left, op, other].join(' ')], ['string', [other, op, left].join(' ')]);
+    }
+  }
+}
+
 function encode(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value === 'boolean') return String(value);
+  if (typeof value === 'string') {
+    let hex = 's:';
+    for (let i = 0; i < value.length; ++i) hex += value.charCodeAt(i).toString(16).padStart(4, '0');
+    return hex;
+  }
   if (typeof value !== 'number') throw new TypeError('Unexpected expression type');
   if (Number.isNaN(value)) return 'NaN';
   const bits = new DataView(new ArrayBuffer(8));

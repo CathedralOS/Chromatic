@@ -469,9 +469,9 @@ omega run --profile expression_tree tests/omega/javascript/build.omg </dev/null
 ## Primitive operations
 
 The [runtime](../source/subsystems/javascript/runtime/primitive.omg)
-accepts supplied Number, Boolean, Null and Undefined values. It uses
+accepts supplied Number, Boolean, Null, Undefined and String values. It uses
 Omega binary64 arithmetic for `+`, `-`, `*` and `/`. The numeric comparisons
-and strict and loose equality operations cover these four types. Unary
+and strict and loose equality operations cover the four nonstring types. Unary
 `+` and `-` apply numeric conversion. Logical negation and `void` return
 a Boolean and Undefined respectively.
 
@@ -494,6 +494,15 @@ finite Numbers is at least 2³², so the low word is also zero. Only the
 low five bits of a shift count matter. The unsigned right shift returns
 an unsigned magnitude. For example, `-1 >>> 0` yields 4,294,967,295.
 
+A String value holds a half-open range of UTF-16 code units. Pass the
+same backing slice to `binary` for both operands. String comparisons
+use code unit order, including lone surrogates. For example,
+`'\u{1f600}' < '\ue000'` is true because the first unit is 0xd83d.
+Only an empty string is falsy. A string is always distinct from a
+different type under strict equality, and from null and undefined under
+loose equality. Concatenation and numeric string coercion remain
+unsupported.
+
 Check `keep_left` before evaluating the right operand of `&&`, `||`
 or `??`. A true result preserves the left value, including its type
 and zero sign. For example, `0 ?? 1` yields zero while `0 || 1` yields
@@ -514,10 +523,11 @@ omega run --profile primitives tests/omega/javascript/build.omg </dev/null
 ## Standalone evaluation
 
 Call [evaluate](../source/subsystems/javascript/runtime/expression.omg)
-with decoded source and two mutable slices. The first holds tree nodes
-and the second holds pending operations. The caller can reuse both after
-the call, including after an error. A successful `Ready` result owns its
-value. No source bytes or scratch storage escape.
+with decoded source and three mutable slices for tree nodes, pending
+operations and UTF-16 code units. Reuse the node and frame slices as
+soon as the call returns. For a String result, keep the unit slice
+unchanged until the last read of `units[start..stop]`. No value
+borrows the source. Discard scratch contents after any error.
 
 The evaluator validates and lowers the complete expression before reading
 any values. It visits children left to right. For example, `1 || missing`
@@ -530,8 +540,15 @@ A skipped call remains unsupported during tree construction.
 supports booleans, null and selected Number literals. Numeric separators
 are allowed. Negation is a separate operation, so
 `1 / -0` gives negative infinity. Use `void 0` to produce Undefined.
-Identifiers including `undefined` need binding resolution. Strings and
-BigInt are deferred.
+Identifiers including `undefined` need binding resolution. BigInt is deferred.
+
+The evaluator uses the [quoted literal decoder](#utf-16-string-values)
+for ASCII source and escapes. Raw non-ASCII string content requires a
+decoder provider and remains unsupported in standalone evaluation.
+String storage grows only for visited literals. The source byte length
+is a sufficient number of UTF-16 slots. Exhaustion reports `Limit`
+without publishing a partial value. For example, `1 || 'skip'` needs
+no string storage, while `'a' === 'b'` needs two slots.
 
 The [decimal fast path](../source/subsystems/javascript/runtime/decimal.omg)
 accumulates an integer coefficient up to 2⁵³, ignoring the decimal point

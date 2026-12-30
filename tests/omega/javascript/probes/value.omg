@@ -23,14 +23,53 @@ machine write(
     |trace|::write(@output[..])
 }
 
+// Tag 8 carries a unit count, then big-endian UTF-16. No UTF-8
+// conversion, since unpaired surrogates are observable values.
+machine encode(
+    units: @[u16],
+    bytes: @mutable [u8]
+) -> bool8
+    terminates by units.length
+    reaches none
+{
+    let ok: bool8 = match {
+        units.length == 0 -> bytes.length == 0,
+        bytes.length < 2 -> false,
+        _ -> {
+            bytes[0] = ((units[0] >> 8u16) & 255u16) as u8;
+            bytes[1] = (units[0] & 255u16) as u8;
+            encode(@units[1..], @mutable bytes[2..])
+        }
+    };
+    ok
+}
+
+machine string_result(
+    units: @[u16]
+) -> i32
+    requires units.length <= 8192
+    reaches |process|::StandardOutput
+{
+    mutable bytes: [u8; 16384];
+    let size: u64 = units.length * 2;
+    let status: i32 = match {
+        !encode(units, @mutable bytes[..size]) -> 70,
+        write(8, units.length) != 0 -> 74,
+        size == 0 -> 0,
+        _ -> |trace|::write(@bytes[..size])
+    };
+    status
+}
+
 machine report(
     source: @[u8]
 ) -> i32
     reaches |process|::StandardOutput
 {
     mutable nodes: [|tree|::Node; 256];
+    mutable units: [u16; 8192];
     mutable frames: [|expression|::Frame; 128];
-    let status: i32 = match |expression|::evaluate(source, @mutable nodes[..], @mutable frames[..]) {
+    let status: i32 = match |expression|::evaluate(source, @mutable nodes[..], @mutable frames[..], @mutable units[..]) {
         |expression|::Result::Invalid { offset } -> write(5, offset),
         |expression|::Result::Unsupported { offset } -> write(6, offset),
         |expression|::Result::Limit -> write(7, 0),
@@ -43,6 +82,10 @@ machine report(
                     true -> write(3, 0)
                 },
                 |primitive|::Value::Number { number } -> write(4, |ieee|::to_bits(number)),
+                |primitive|::Value::String { start, stop } -> match {
+                    start > stop || stop > units.length -> 70,
+                    _ -> string_result(@units[start..stop])
+                },
                 |primitive|::Value::Unsupported -> 70
             }
     };

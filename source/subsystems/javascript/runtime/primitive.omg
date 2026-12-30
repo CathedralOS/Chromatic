@@ -10,6 +10,8 @@ public data Value [copy] {
     case Null;
     case Boolean(flag: bool8);
     case Number(number: f64);
+    // A span in the evaluation's caller-owned UTF-16 buffer.
+    case String(start: u64, stop: u64);
 }
 
 machine truthy(
@@ -19,6 +21,7 @@ machine truthy(
 {
     transition value {
         Value::Boolean { flag } -> flag,
+        Value::String { start, stop } -> start < stop,
         Value::Number { number } -> number != 0.0f64 && number == number,
         _ -> false
     }
@@ -52,8 +55,9 @@ public machine prefix(
     let result: Value = match {
         value in Value::Unsupported -> Value::Unsupported,
         op == "void" -> Value::Undefined,
-        op == "~" -> Value::Number { number: |bitwise|::complement(numeric(value)) },
         op == "!" -> Value::Boolean { flag: !truthy(value) },
+        value in Value::String -> Value::Unsupported,
+        op == "~" -> Value::Number { number: |bitwise|::complement(numeric(value)) },
         op == "+" -> Value::Number { number: numeric(value) },
         op == "-" -> Value::Number { number: -numeric(value) },
         _ -> Value::Unsupported
@@ -106,10 +110,70 @@ public machine keep_left(
     keep
 }
 
+// Compare UTF-16 code units directly, including unpaired surrogates.
+// For a shared prefix the shorter string sorts first.
+machine order(
+    left: @[u16],
+    right: @[u16],
+    i: u64
+) -> i32
+    requires i <= left.length, i <= right.length
+    terminates by left.length - i
+    reaches none
+{
+    transition {
+        i == left.length && i == right.length -> 0,
+        i == left.length -> -1,
+        i == right.length -> 1,
+        left[i] < right[i] -> -1,
+        left[i] > right[i] -> 1,
+        _ -> order(left, right, i + 1)
+    }
+}
+
+machine compare_strings(
+    op: @[u8],
+    left: Value,
+    right: Value,
+    units: @[u16]
+) -> Value
+    reaches none
+{
+    let mixed: Value = match {
+        op == "===" -> Value::Boolean { flag: false },
+        op == "!==" -> Value::Boolean { flag: true },
+        (nullish(left) || nullish(right)) && (op == "==" || op == "!=") -> Value::Boolean { flag: op == "!=" },
+        _ -> Value::Unsupported
+    };
+    let result: Value = match left {
+        Value::String { start as a, stop as b } -> match right {
+            Value::String { start as c, stop as d } -> match {
+                a > b || b > units.length || c > d || d > units.length -> Value::Unsupported,
+                _ -> {
+                    let relation: i32 = order(@units[a..b], @units[c..d], 0);
+                    match {
+                        op == "==" || op == "===" -> Value::Boolean { flag: relation == 0 },
+                        op == "!=" || op == "!==" -> Value::Boolean { flag: relation != 0 },
+                        op == "<" -> Value::Boolean { flag: relation < 0 },
+                        op == ">" -> Value::Boolean { flag: relation > 0 },
+                        op == "<=" -> Value::Boolean { flag: relation <= 0 },
+                        op == ">=" -> Value::Boolean { flag: relation >= 0 },
+                        _ -> Value::Unsupported
+                    }
+                }
+            },
+            _ -> mixed
+        },
+        _ -> mixed
+    };
+    result
+}
+
 public machine binary(
     op: @[u8],
     left: Value,
-    right: Value
+    right: Value,
+    units: @[u16]
 ) -> Value
     reaches none
 {
@@ -118,6 +182,7 @@ public machine binary(
         keep_left(op, left) -> left,
         right in Value::Unsupported -> Value::Unsupported,
         op == "&&" || op == "||" || op == "??" -> right,
+        (left in Value::String) || (right in Value::String) -> compare_strings(op, left, right, units),
         op == "==" || op == "===" -> Value::Boolean { flag: equal(left, right, op == "===") },
         op == "!=" || op == "!==" -> Value::Boolean { flag: !equal(left, right, op == "!==") },
         _ -> {
