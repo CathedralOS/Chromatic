@@ -51,12 +51,16 @@ test('checked queries observe live input without rewriting HTML', async () => {
       assert.equal(await page.query(':checked'), null);
       const input = await page.query('input');
       const box = find(await page.snapshot(), 'checkbox', 'Done');
+      await assert.rejects(page.matches(box.handle, ':checked'), /stale|Unknown/);
+      assert.equal(await page.matches(input.handle, ':checked'), false);
       await page.click(box.handle);
+      assert.equal(await page.matches(input.handle, 'input:scope:checked'), true);
       assert.deepEqual(await page.query(':checked'), input);
       assert.deepEqual((await page.queryAll('input:checked')).nodes, [input]);
       assert.equal(await page.getAttribute(input.handle, 'checked'), null);
       assert.equal(find(await page.snapshot(), 'checkbox', 'Done').checked, 'true');
       await page.press(box.handle, 'Space');
+      assert.equal(await page.matches(input.handle, ':checked'), false);
       assert.equal(await page.query(':checked'), null);
       assert.deepEqual(await page.query('input:not(:checked)'), input);
       assert.equal(find(await page.snapshot(), 'checkbox', 'Done').checked, 'false');
@@ -179,6 +183,42 @@ test('form queries keep HTML control state across SVG boundaries', async () => {
       assert.deepEqual(await page.query('input:disabled'), last);
       assert.equal(await page.query('svg > input:checked'), null);
       await page.close();
+    });
+  }
+});
+
+test('element matches keeps scope, target and root distinct across queued operations', async () => {
+  const html = '<!doctype html><main id=parent><form><input name=matches></form>' +
+    '<p></p><i id=item></i><svg><a xlink:href="#target"/></svg></main>' + '<br>'.repeat(257);
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const {handle} = await page.getElementById('item');
+      const form = await page.query('form');
+      assert.equal(await page.matches(form.handle, 'form:scope'), true);
+      assert.equal(await page.matches((await page.query(':root')).handle, ':scope:root'), true);
+      assert.equal(await page.matches((await page.query('svg a')).handle, 'svg > :scope:any-link'), true);
+      for (const [selector, expected] of [
+        ['*', true], [':root', false], [':scope', true], ['main > p + :scope:nth-child(3)', true],
+        [':scope > i, :scope + i', false], ['main :is(:scope, .missing)', true],
+        ['p, i:not(:scope)', false], ['body > main > :scope', true], ['i::before', false],
+      ]) assert.equal(await page.matches(handle, selector), expected, backend + ' ' + selector);
+      const [before, , after, own] = await Promise.all([
+        page.matches(handle, ':target > :scope'), page.setFragment('parent'),
+        page.matches(handle, ':target > :scope'), page.matches(handle, ':target'),
+      ]);
+      assert.deepEqual([before, after, own], [false, true, false]);
+      for (const invalid of [null, 1, '\ud800', '', '*, [', 'é'.repeat(513)]) {
+        await assert.rejects(page.matches(handle, invalid));
+      }
+      assert.equal(await page.matches(handle, 'i'), true);
+      await assert.rejects(page.matches('unissued', '*'), /stale|Unknown/);
+      await page.replaceContent(html);
+      await assert.rejects(page.matches(handle, '*'), /stale|Unknown/);
+      const last = await page.query('br:last-child');
+      assert.equal(await page.matches(last.handle, 'br'), true);
+      await page.close();
+      await assert.rejects(page.matches(last.handle, '*'), /Closed/);
     });
   }
 });

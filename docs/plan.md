@@ -373,6 +373,10 @@ handle to [read its text and attributes](../tools/automation/README.md#query-doc
 Both backends support `page.query()` for the first match and `page.queryAll()`
 for up to 256 matches. The native first-match path stores one hit and
 continues validating the remaining tree before returning it.
+On both backends `page.matches(handle, selector)` tests a connected
+element in the current document. Its scope stays fixed across
+combinators, including when the target fragment changes. Tests cover
+live input state and rejection of stale and control handles.
 For mixed HTML, SVG and MathML documents, [tag lookup](../source/subsystems/dom/elements.omg)
 supports qualified names and namespace lookups. Class lookup also
 uses the same element records and document order. Only full quirks

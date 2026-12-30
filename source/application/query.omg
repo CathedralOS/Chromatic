@@ -74,6 +74,7 @@ data Output [copy] {
     case Ordinals;
     case All;
     case First;
+    case Element(id: u64);
 }
 
 machine execute(
@@ -90,6 +91,7 @@ machine execute(
         |buffer|::CreateOutcome::Ok { buffer as owned } -> {
             mutable hits: |buffer|::DynamicBuffer<|elements|::Hit> = move owned;
             let result: |selectors|::Status = match output {
+                Output::Element { id } -> |selectors|::select_element(live, store, selector, @mutable hits, target, id),
                 Output::First -> |selectors|::collect(live, store, selector, @mutable hits, |selectors|::Options { limit: 1, first_only: true, target: target }),
                 Output::All ->
                     |selectors|::collect(live, store, selector, @mutable hits, |selectors|::Options { limit: 256, first_only: false, target: target }),
@@ -123,11 +125,49 @@ public machine document(
     execute(@empty[..0], store, selector, 0, Output::Ordinals)
 }
 
+const FIND: u8 = 70;
+const FIRST_MATCH: u8 = 77;
+const MATCH_ELEMENT: u8 = 109;
+
+public machine handles(
+    command: u8
+) -> bool8
+    reaches none
+{
+    command == FIND || command == FIRST_MATCH || command == MATCH_ELEMENT
+}
+
 public machine request(
     live: @[|input_state|::Row],
     store: @|tree|::Store,
     target: u64,
-    first: bool8
+    command: u8
+) -> i32
+    blocks?
+    reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    mutable header: [u8; 4];
+    let result: i32 = match {
+        command == FIND -> blocks? read_selector(live, store, target, Output::All),
+        command == FIRST_MATCH -> blocks? read_selector(live, store, target, Output::First),
+        command == MATCH_ELEMENT ->
+            match blocks? |frame|::read_word(@mutable header[..], 0) {
+                |frame|::Integer::Invalid -> 64,
+                |frame|::Integer::Failed -> 74,
+                |frame|::Integer::Ready { size as id } -> blocks? read_selector(live, store, target, Output::Element { id: id })
+            },
+        _ -> 64
+    };
+    result
+}
+
+// Consume the selector before rejecting an invalid element ID. A caller
+// can issue the next request immediately after a recoverable refusal.
+machine read_selector(
+    live: @[|input_state|::Row],
+    store: @|tree|::Store,
+    target: u64,
+    output: Output
 ) -> i32
     blocks?
     reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
@@ -139,8 +179,7 @@ public machine request(
         |frame|::Integer::Ready { size } ->
             match {
                 size > selector.length -> 70,
-                first -> execute(live, store, @selector[..size], target, Output::First),
-                _ -> execute(live, store, @selector[..size], target, Output::All)
+                _ -> execute(live, store, @selector[..size], target, output)
             }
     };
     result
