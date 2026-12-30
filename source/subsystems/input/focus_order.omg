@@ -4,27 +4,67 @@ use subsystems/input/actionability.omg;
 use subsystems/input/interaction.omg;
 use subsystems/input/text_field.omg;
 
-// Only the default order of a projected input row is supported. The
-// projection rejects tabindex. Walk DOM order, never numeric node IDs.
+// Positive indices sort first. A default input follows every positive
+// index. Zero here means excluded from sequential navigation.
+machine rank(
+    row: |input_state|::Row
+) -> u64
+    reaches none
+{
+    transition {
+        row.disabled || row.tab_index < 0 -> 0,
+        row.tab_index == 0 -> 2147483648,
+        _ -> row.tab_index as u64
+    }
+}
+
+// Traverse the projected chain once in document order. Keep the first
+// equal-ranked match going forward and the last going backward. From
+// an explicitly focused negative index, use document order alone.
+machine closer(
+    origin: u64,
+    candidate: u64,
+    best: u64,
+    after: bool8,
+    backward: bool8
+) -> bool8
+    reaches none
+{
+    transition {
+        candidate == 0 -> false,
+        origin == 0 -> after != backward && (backward || best == 0),
+        candidate == origin && after == backward -> false,
+        backward -> candidate <= origin && candidate >= best,
+        _ -> candidate >= origin && (best == 0 || candidate < best)
+    }
+}
+
 // Zero marks a document edge. An invalid chain yields rows.length.
 machine neighbor(
     rows: @[|input_state|::Row],
     source: u64,
     backward: bool8,
-    previous: u64,
+    after: bool8,
+    best: u64,
     current: u64,
     remaining: u64
 ) -> u64
+    requires source < rows.length, best < rows.length
     terminates by remaining
     reaches none
 {
+    let priority: u64 = match best == 0 {
+        true -> 0,
+        false -> rank(rows[best])
+    };
+    let replace: bool8 = current < rows.length && closer(rank(rows[source]), rank(rows[current]), priority, after, backward);
     transition {
-        current == 0 && previous == source && !backward -> 0,
+        current == 0 && after -> best,
         current == 0 || current >= rows.length || remaining == 0 -> rows.length,
-        rows[current].disabled -> neighbor(rows, source, backward, previous, rows[current].next, remaining - 1),
-        backward && current == source -> previous,
-        !backward && previous == source -> current,
-        _ -> neighbor(rows, source, backward, current, rows[current].next, remaining - 1)
+        current == source -> neighbor(rows, source, backward, true, best, rows[current].next, remaining - 1),
+        replace ->
+            neighbor(rows, source, backward, after, current, rows[current].next, remaining - 1),
+        _ -> neighbor(rows, source, backward, after, best, rows[current].next, remaining - 1)
     }
 }
 
@@ -42,9 +82,9 @@ public machine traverse(
     reaches none
 {
     let accepted: bool8 = match {
-        rows.length == 0 || state.pressed != 0 || !|actionability|::actionable(nodes, bytes, rows, id) -> false,
+        rows.length == 0 || id >= rows.length || state.pressed != 0 || !|actionability|::actionable(nodes, bytes, rows, id) -> false,
         _ -> {
-            let next: u64 = neighbor(rows, id, backward, 0, rows[0].next, rows.length);
+            let next: u64 = neighbor(rows, id, backward, false, 0, rows[0].next, rows.length);
             match {
                 next >= rows.length -> false,
                 next != 0 && !|actionability|::actionable(nodes, bytes, rows, next) -> false,

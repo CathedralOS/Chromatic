@@ -162,6 +162,7 @@ def checks():
     yield "quic-doq", "omega build --build-dir build/targets/origin_quic_doq --profile doq targets/origin_quic/build.omg </dev/null"
     yield "quic-doq", "python3 tests/origin_doq.py -v"
     yield "gecko-reference", "python3 -m tests.css.query_gecko"
+    yield "gecko-reference", "python3 -m tests.reference.focus -v"
     yield "reference", "python3 -m tests.css.query_blink -v"
     yield "reference", "python3 -m tests.css.selectors --backend chromium --check-baseline"
     yield "reference", "python3 -m tests.rendering.text.ahem --backend chromium"

@@ -5,7 +5,7 @@ import './agent/drivers.mjs';
 
 import {test} from 'node:test';
 import {checkControlNames} from './agent/names.mjs';
-import {checkTraversal} from './agent/traversal.mjs';
+import {checkTabIndex, checkTraversal} from './agent/traversal.mjs';
 import {checkRanges, checkSelection} from './agent/selection.mjs';
 import {checkFill} from './agent/fill.mjs';
 
@@ -16,3 +16,4 @@ test('selectText preserves and replaces native fields', () => checkSelection({ba
 test('selectText validates and replaces native ranges', () => checkRanges({backend: 'native'}));
 
 test('Tab and Shift+Tab traverse native controls', () => checkTraversal({backend: 'native'}));
+test('tabindex orders native controls without changing DOM order', () => checkTabIndex({backend: 'native'}));

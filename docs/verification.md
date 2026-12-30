@@ -497,6 +497,10 @@ The optional `gecko-reference` profile compares native document queries
 with Firefox on the same [mixed namespace fixtures](../tests/css/foreign.py)
 and [control fixtures](../tests/css/form_cases.py)
 used for the [Chromium comparison](rendering.md#document-queries).
+It also checks [keyboard focus](../tests/reference/focus.py) in both
+directions at the maximum signed 32-bit tab index and its neighbors.
+This separate check covers six transitions and three reflected values.
+See the [reverse traversal divergence](controls.md#keyboard-focus-order).
 Use Debian 13 x86-64 and the usual Omega toolchain. The following
 commands install Playwright into an isolated environment and fetch
 its Firefox build.

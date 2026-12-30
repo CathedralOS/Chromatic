@@ -450,8 +450,9 @@ checked state only on matching release. A five-action replay across two
 checkboxes matches the pinned browser's control states and deltas.
 
 [Tab and Shift+Tab](controls.md#keyboard-focus-order) now traverse this
-line in default order and select the live value on entry. Custom tab
-order, mixed links and controls, and browser UI traversal remain open.
+line in tab index order and select the live value on entry. Native follows
+Firefox and HTML on the recorded reverse traversal difference at
+2,147,483,647. Mixed links and controls and browser UI traversal remain open.
 
 The supported line fits four default text fields. Each edited field
 retains its own value, byte caret and forward selection across explicit

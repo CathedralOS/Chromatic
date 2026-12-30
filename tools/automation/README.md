@@ -375,8 +375,9 @@ and checked state.
 
 Use `await page.press(handle, 'Tab')` to move from the named control
 to the next one, or `'Shift+Tab'` to move backward. In a supported native
-row this skips disabled controls and includes read-only fields. Entering a
-text input selects its whole value. Read the focused record from a new
+row this skips disabled controls and includes read-only fields. Positive
+`tabindex` values precede default controls. Negative indices allow explicit
+focus but are skipped during traversal. Entering a text input selects its whole value. Read the focused record from a new
 snapshot before typing. At either edge native focus leaves the document.
 Chromium handles its own browser UI, so repeated edge presses may wrap.
 See the [traversal limits](../../docs/controls.md#keyboard-focus-order).
