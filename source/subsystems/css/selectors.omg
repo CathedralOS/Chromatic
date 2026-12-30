@@ -1,10 +1,11 @@
+use subsystems/dom/attributes.omg;
 use subsystems/dom/tree.omg;
 use subsystems/dom/fields.omg;
 use subsystems/infra/ascii.omg;
 
 // HTML subset of Selectors 4, sections 5, 6 and 17.
 // Each comma member is one compound with an optional type or universal
-// and any number of class and ID selectors. No escapes or namespaces.
+// and class, ID and attribute presence selectors. No escapes or namespaces.
 data Compound [copy] {
     present: bool8;
     gap: bool8;
@@ -177,9 +178,68 @@ machine comment_end(
     }
 }
 
+// Inside brackets whitespace is allowed around the attribute name.
+// A comment cannot join two identifier tokens into one name.
+machine trivia(
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let result: u64 = match {
+        i == input.length -> i,
+        |ascii|::space(input[i]) -> trivia(input, i + 1),
+        input.length - i >= 2 && input[i] == 47 && input[i + 1] == 42 -> {
+            let end: u64 = comment_end(input, i + 2);
+            match end > i && end <= input.length {
+                true -> trivia(input, end),
+                false -> input.length
+            }
+        },
+        _ -> i
+    };
+    result
+}
+
+machine presence(
+    part: @mutable Compound,
+    input: @[u8],
+    attrs: @[u8],
+    i: u64
+) -> u64
+    requires i < input.length
+    reaches none
+{
+    let start: u64 = trivia(input, i + 1);
+    let next: u64 = match {
+        part.gap || part.classes >= 255 || start >= input.length || !identifier(input, start) -> 0,
+        _ -> {
+            let end: u64 = ident_end(input, start + 1);
+            let close: u64 = trivia(input, end);
+            match {
+                close >= input.length || input[close] != 93 -> 0,
+                _ -> {
+                    let attr: |attributes|::Lookup = |attributes|::lookup(attrs, @input[start..end], 0);
+                    part.present = true;
+                    part.classes = part.classes + 1;
+                    part.mismatch = part.mismatch || (attr in |attributes|::Lookup::Absent);
+                    match (attr in |attributes|::Lookup::Value) || (attr in |attributes|::Lookup::Absent) {
+                        true -> close + 1,
+                        false -> 0
+                    }
+                }
+            }
+        }
+    };
+    next
+}
+
 machine scan(
     input: @[u8],
     name: @[u8],
+    attrs: @[u8],
     id: @[u8],
     classes: @[u8],
     quirks: bool8,
@@ -199,24 +259,27 @@ machine scan(
             mutable fresh: Compound;
             match score == 0 {
                 true -> 0,
-                false -> scan(input, name, id, classes, quirks, i + 1, fresh, score)
+                false -> scan(input, name, attrs, id, classes, quirks, i + 1, fresh, score)
             }
         },
         |ascii|::space(input[i]) -> {
             current.gap = part.present;
-            scan(input, name, id, classes, quirks, i + 1, current, best)
+            scan(input, name, attrs, id, classes, quirks, i + 1, current, best)
         },
         input.length - i >= 2 && input[i] == 47 && input[i + 1] == 42 -> {
             let end: u64 = comment_end(input, i + 2);
             match end > i && end <= input.length {
-                true -> scan(input, name, id, classes, quirks, end, part, best),
+                true -> scan(input, name, attrs, id, classes, quirks, end, part, best),
                 false -> 0
             }
         },
         _ -> {
-            let next: u64 = component(@mutable current, input, name, id, classes, quirks, i);
+            let next: u64 = match input[i] == 91 {
+                true -> presence(@mutable current, input, attrs, i),
+                false -> component(@mutable current, input, name, id, classes, quirks, i)
+            };
             match next > i && next <= input.length {
-                true -> scan(input, name, id, classes, quirks, next, current, best),
+                true -> scan(input, name, attrs, id, classes, quirks, next, current, best),
                 false -> 0
             }
         }
@@ -227,7 +290,7 @@ machine scan(
 // name is the lowercase HTML local name, attrs the DOM's accepted NUL
 // key/value pairs. Zero rejects the whole list. One means no match.
 // Otherwise subtract two for the greatest matching specificity (A,B,C)
-// packed into three bytes, with at most 255 IDs and 255 classes.
+// packed into three bytes, with at most 255 IDs and 255 class or attribute selectors combined.
 public machine match_in_mode(
     mode: |tree|::Mode,
     input: @[u8],
@@ -244,7 +307,7 @@ public machine match_in_mode(
     let result: u64 = match {
         id < attrs.length && id_end == attrs.length -> 0,
         classes < attrs.length && class_end == attrs.length -> 0,
-        _ -> scan(input, name, @attrs[id..id_end], @attrs[classes..class_end], mode in |tree|::Mode::Quirks, 0, first, 1)
+        _ -> scan(input, name, attrs, @attrs[id..id_end], @attrs[classes..class_end], mode in |tree|::Mode::Quirks, 0, first, 1)
     };
     result
 }
