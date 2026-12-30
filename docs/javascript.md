@@ -97,6 +97,14 @@ of the pattern. For example, `/\u{3}+/` repeats a quantifier, while
 ASCII letter. Defer malformed legacy control escapes and legacy
 octal forms. A zero escape is valid on its own.
 
+The [class reader](../source/subsystems/javascript/parser/regexp/classes.omg)
+checks unescaped ASCII characters and ranges in legacy and Unicode
+modes. Only an initial caret negates the class. Empty classes, an inner
+slash, a literal opening bracket and a final dash are valid. Each
+range consumes both endpoints. In `[a-b-c]` the second dash is literal.
+A reversed range points to its dash. Defer escaped or non-ASCII
+class atoms and UnicodeSets classes.
+
 The [counted repetition parser](../source/subsystems/javascript/parser/regexp/repetitions.omg)
 compares decimal bounds after stripping leading zeros. It compares
 lengths first and then digits, so counts larger than a machine word
@@ -144,8 +152,7 @@ against a property.
 
 The parser counts open groups and tracks whether a quantifier can follow.
 An unmatched closing parenthesis points to itself. An unclosed group
-points to the closing slash. Defer bracket classes, named
-groups, backreferences and mode-specific
+points to the closing slash. Defer named groups, backreferences and mode-specific
 escapes. No matcher runs during parsing.
 
 ## Numeric literals
