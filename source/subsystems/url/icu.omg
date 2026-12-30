@@ -1,0 +1,219 @@
+use {omega}/language/core/collections/byte_observation.omg as observation;
+use {system}/calling/calling.omg;
+use {system}/calling/platforms/linux/x86_64/calling.omg as abi;
+
+public boundary trait Idna {}
+
+// Linux x86-64, ICU4C 76.1. Only this module owns the opaque handle.
+boundary trait Icu: |calling|::Calling<|abi|::LinuxX86_64CCalling> {
+    machine version(
+        info: @mutable [u8; 4]
+    )
+        reaches Idna;
+
+    machine unicode_version(
+        info: @mutable [u8; 4]
+    )
+        reaches Idna;
+
+    machine data_version(
+        info: @mutable [u8; 4],
+        status: @mutable i32
+    )
+        blocks?
+        reaches Idna;
+
+    machine open(
+        options: u32,
+        status: @mutable i32
+    ) -> u64
+        requires options == 28
+        blocks?
+        reaches Idna;
+
+    machine close(
+        handle: u64
+    )
+        requires handle != 0
+        blocks?
+        reaches Idna;
+
+    machine ascii(
+        handle: u64,
+        input: @[u8; 12296],
+        size: i32,
+        output: @mutable [u8; 12296],
+        capacity: i32,
+        info: @mutable [u32; 4],
+        status: @mutable i32
+    ) -> i32
+        requires handle != 0, size > 0, size <= 12296, capacity > 0, capacity <= 12296, info[0] == 16
+        blocks?
+        reaches Idna;
+}
+
+machine compatible(
+) -> bool8
+    blocks?
+    reaches Idna
+{
+    mutable icu: [u8; 4];
+    mutable unicode: [u8; 4];
+    mutable data_version: [u8; 4];
+    mutable status: i32 = 0;
+    Icu::version(@mutable icu);
+    Icu::unicode_version(@mutable unicode);
+    blocks? Icu::data_version(@mutable data_version, @mutable status);
+    // ICU release 76.1, matching data package 76.1, Unicode 16.0.
+    status == 0 && @icu[..] == "\x4c\x01\x00\x00" && @data_version[..] == "\x4c\x01\x00\x00" && @unicode[..] == "\x10\x00\x00\x00"
+}
+
+data Conversion [copy] {
+    opened: bool8;
+    size: i32;
+    status: i32;
+    errors: u32;
+}
+
+machine convert(
+    input: @[u8; 12296],
+    size: i32,
+    output: @mutable [u8; 12296]
+) -> Conversion
+    requires size > 0, size <= 12296
+    blocks?
+    reaches Idna
+{
+    mutable status: i32 = 0;
+    // UIDNA_INFO_INITIALIZER for the 16-byte little-endian struct.
+    // First word holds size i16 and two UBool bytes. Second word holds errors.
+    mutable info: [u32; 4];
+    info[0] = 16;
+    // UIDNA_CHECK_BIDI | UIDNA_CHECK_CONTEXTJ | UIDNA_NONTRANSITIONAL_TO_ASCII
+    let handle: u64 = blocks? Icu::open(28, @mutable status);
+    let opened: bool8 = handle != 0 && status == 0;
+    let length: i32 = match {
+        handle == 0 || status != 0 -> 0,
+        _ -> blocks? execute(handle, input, size, output, 12296, @mutable info, @mutable status)
+    };
+    match handle != 0 {
+        true -> {
+            blocks? Icu::close(handle);
+        },
+        false -> {}
+    };
+    Conversion {
+        opened: opened,
+        size: length,
+        status: status,
+        errors: info[1]
+    }
+}
+
+// Separate boundary call until Omega #30265 is resolved. Keep the
+// original ABI preconditions on both sides of the helper.
+machine execute(
+    handle: u64,
+    input: @[u8; 12296],
+    size: i32,
+    output: @mutable [u8; 12296],
+    capacity: i32,
+    info: @mutable [u32; 4],
+    status: @mutable i32
+) -> i32
+    requires handle != 0, size > 0, size <= 12296, capacity > 0, capacity <= 12296, info[0] == 16
+    blocks?
+    reaches Idna
+{
+    blocks? Icu::ascii(handle, input, size, output, capacity, info, status)
+}
+
+public data Result [copy] {
+    case Ready(length: u64);
+    case Invalid;
+    case Capacity;
+    case Unavailable;
+}
+
+machine transfer(
+    input: @[u8],
+    output: @mutable [u8],
+    i: u64
+)
+    requires i <= input.length, input.length <= output.length
+    terminates by input.length - i
+    reaches none
+{
+    match i < input.length {
+        true -> {
+            output[i] = input[i];
+        },
+        false -> {}
+    };
+    transition i < input.length {
+        true -> transfer(input, output, i + 1),
+        false -> {}
+    }
+}
+
+// https://url.spec.whatwg.org/#idna and ICU 76.1 unicode/uidna.h.
+// Non-strict UTS #46 ignores empty-label, DNS length and hyphen errors
+// (bits 0..5). Reject every other UIDNA error, even with U_ZERO_ERROR.
+// A full buffer may lack the optional C string terminator. Count bytes.
+machine finish(
+    conversion: Conversion,
+    bytes: @[u8; 12296],
+    output: @mutable [u8]
+) -> Result
+    reaches none
+{
+    let result: Result = match {
+        !conversion.opened -> Result::Unavailable,
+        conversion.status == 15 -> Result::Capacity,
+        conversion.status != 0 && !(conversion.status == -124 && conversion.size == 12296) -> Result::Unavailable,
+        conversion.size < 0 || conversion.size > 12296 -> Result::Unavailable,
+        conversion.errors > 63 || conversion.size == 0 -> Result::Invalid,
+        _ -> {
+            let length: u64 = conversion.size as u64;
+            match {
+                length > output.length -> Result::Capacity,
+                !|observation|::ascii_only(@bytes[..length]) -> Result::Unavailable,
+                _ -> {
+                    transfer(@bytes[..length], output, 0);
+                    Result::Ready { length: length }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Caller supplies the whole decoded, scalar-valid UTF-8 domain. The URL
+// parser handles ASCII fast paths, forbidden domain code points and IPv4.
+// No failure publishes bytes. Input and converted output each cap at 12296.
+public machine to_ascii(
+    input: @[u8],
+    output: @mutable [u8]
+) -> Result
+    blocks?
+    reaches Idna
+{
+    let result: Result = match {
+        input.length == 0 -> Result::Invalid,
+        input.length > 12296 -> Result::Capacity,
+        _ -> {
+            let ready: bool8 = blocks? compatible();
+            match ready {
+                false -> Result::Unavailable,
+                true -> {
+                    mutable source: [u8; 12296];
+                    mutable destination: [u8; 12296];
+                    transfer(input, @mutable source[..], 0);
+                    let conversion: Conversion = blocks? convert(@source, input.length as i32, @mutable destination);
+                    finish(conversion, @destination, output)
+                }
+            }
+        }
+    };
+    result
+}

@@ -227,9 +227,34 @@ Malformed decoded UTF-8 and U+FFFD are fatal. Check the entire domain for
 non-ASCII before applying the forbidden list. WPT `toascii.json` case 41
 contains U+003C and U+0338, which compose to U+226E. Rejecting the first
 character in isolation gives the wrong result. Strict validation diagnostics
-and whole-domain UTS #46 processing for non-ASCII remain open. An IDNA
-provider needs pinned Unicode data, bidi and joiner checks, nontransitional
-processing and separate capacity and conversion failure results.
+remain open.
+
+The [ICU provider](../source/subsystems/url/icu.omg) uses a separate
+Linux x86-64 native product. ICU supplies maintained Unicode mapping,
+normalization, bidi, joiner and Punycode algorithms. The caller supplies
+one scalar-valid UTF-8 domain after percent decoding. Use nontransitional
+ToASCII with bidi and ContextJ checks. Per the non-strict URL algorithm,
+ignore only empty-label, DNS length and hyphen diagnostics. Check both
+ICU status and the separate UIDNA error bits. An empty result is invalid.
+An exact buffer fit can omit the C string terminator. Use the reported
+length. Callers still have to reject forbidden domain bytes and run IPv4
+classification after mapping.
+
+The [six ELF bindings](../icu_bindings.omg) trust the Linux x86-64 C ABI,
+including the 16-byte UIDNAInfo layout from
+[ICU 76.1](https://github.com/unicode-org/icu/blob/8eca245c7484ac6cc179e3e5f7c1ea7680810f39/icu4c/source/common/unicode/uidna.h).
+The provider checks runtime, data and Unicode versions, owns each handle
+until close and copies at most 12,296 bytes each way. Failures leave the
+caller buffer untouched. Missing libraries prevent program startup.
+Version checks cannot authenticate the loader or data files. Pin the
+loader environment and review transitive dependencies and license
+notices before redistribution or untrusted use. The inventory records
+the tested system library hashes. Pure URL and browser builds keep
+their existing capabilities. Psi has no ICU binding.
+
+[Omega #30265](https://github.com/CathedralOS/Omega/issues/30265) tracks
+a lowering error on consecutive mutable foreign calls. The conversion
+helper repeats the boundary preconditions and makes the call directly.
 
 The [IPv4 pass](../source/subsystems/url/ipv4.omg) checks the final label
 before numeric conversion. For example, a final `09` selects the IPv4

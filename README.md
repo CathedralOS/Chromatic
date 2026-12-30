@@ -23,7 +23,7 @@ See the [development plan](docs/plan.md) and [dependency and test inventory](doc
 
 ## Verification on Linux
 
-Run one profile at a time in a clean checkout. Each builds Chromatic.
+Run one profile at a time in a clean checkout.
 Use the pinned compiler with its matching library, Python 3.10+ and Node 24.
 The first corpus run fetches pinned test data and verifies its checksums.
 The `reference` and `all` profiles also require sandboxed Chromium at the
@@ -32,13 +32,17 @@ The `reference` and `all` profiles also require sandboxed Chromium at the
 ```sh
 python3 tools/verify.py all --list
 python3 tools/verify.py native
+python3 tools/verify.py icu
 python3 tools/verify.py reference
 python3 tools/verify.py all
 ```
 
 The native profile includes Psi checks and native agent tests without a
 Chromium dependency. The reference profile runs comparisons and shared
-automation tests. The combined profile runs both. The catalogue checks
+automation tests. The optional `icu` profile builds separate Linux x86-64
+native tests against the system ICU 76.1 library with matching data
+(tested with Debian `libicu76` 76.1-4). The combined profile runs all
+three. The catalogue checks
 all declared test commands, implementation paths and dependency edges
 before execution. Each run creates a private directory under `build/` with
 individual logs and a `report.json` updated after each command. A failed
