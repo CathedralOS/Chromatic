@@ -35,7 +35,7 @@ private and never forward page content as commands.
 
 ## WPT document trees
 
-Run `python3 tests/trees.py --backend chromium --check-baseline` to compare
+Run `python3 -m tests.html.trees --backend chromium --check-baseline` to compare
 ten pinned WPT files with Blink. Use `--suite tests1.dat` to select a file.
 The runner fetches each file once, verifies its digest on each run and checks
 the browser revision and version against the [inventory](../../docs/inventory.json).

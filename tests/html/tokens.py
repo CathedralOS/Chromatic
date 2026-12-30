@@ -2,7 +2,7 @@
 from subprocess import PIPE, run
 import unittest
 
-from html5lib import BINARY, ROOT, decode
+from .html5lib import BINARY, ROOT, decode
 
 
 def tokenize(source, *, psi=False, status=0, initial=None, last_tag=None):

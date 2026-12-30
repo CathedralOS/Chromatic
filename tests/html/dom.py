@@ -2,7 +2,8 @@
 from subprocess import PIPE, run
 import unittest
 
-from trees import ROOT, tree
+from ..corpus import ROOT
+from .trees import tree
 
 SHELL = "| <html>\n|   <head>\n|   <body>"
 

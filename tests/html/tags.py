@@ -4,8 +4,8 @@ from subprocess import PIPE, run, SubprocessError
 import sys
 import unittest
 
-from html5lib import BINARY, PIN, ROOT, corpus
-from tokens import tokenize
+from .html5lib import BINARY, PIN, ROOT, corpus
+from .tokens import tokenize
 
 
 def decode_tags(stream):

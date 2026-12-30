@@ -56,7 +56,7 @@ reference differences and unsupported inputs. Matching a recorded
 baseline can include known failures. For example, the
 [tree inventory](html.md#native-document-trees) lists each corpus file
 and separates native results from the pinned Chromium differences.
-Use `python3 tests/trees.py --backend chromium` for a strict comparison
+Use `python3 -m tests.html.trees --backend chromium` for a strict comparison
 or add `--check-baseline` to check the exact expected set of mismatches.
 The [native and Psi query suite](../tests/css/queries.py) runs with
 `python3 -m tests.css.queries -v`. Run
@@ -461,8 +461,8 @@ Run the [Chromium adapter](../tools/reference/README.md) explicitly on a trusted
 printf '<title>Example</title><button>Next</button>' | node tools/reference/chromium.mjs
 node --test tests/reference/chromium.test.mjs tests/reference/session.test.mjs tests/reference/trees.test.mjs
 node --test tests/reference/newlines.test.mjs
-python3 tests/blink.py -v
-python3 tests/trees.py --backend chromium --check-baseline
+python3 -m tests.html.blink -v
+python3 -m tests.html.trees --backend chromium --check-baseline
 ```
 
 The differential test compares plain text in an explicit HTML body with the same text passed through the Omega preprocessor. The markup checks compare ordered attributes, DOCTYPE fields, processing instructions and 1,029 comment tokens against Blink DOM data in static fixtures. A browser upgrade fails the pin check until the reference is reviewed.

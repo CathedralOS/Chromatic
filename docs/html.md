@@ -17,15 +17,15 @@ The command `python3 tests/input.py -v` uses Python 3.10+'s standard library, re
 
 ```sh
 printf '<P>hello</p>' | build/chromatic tokens | od -tc
-python3 tests/tokens.py -v
-python3 tests/html5lib.py
+python3 -m tests.html.tokens -v
+python3 -m tests.html.html5lib
 ```
 
 Exit 64 indicates invalid arguments. Use `tokens cdata` or `tokens plaintext` to start directly in the CDATA section or PLAINTEXT state. A CDATA terminator returns to Data.
 
 Use `tokens rcdata textarea`, `tokens rawtext style` or `tokens script script` to model text elements. Each accepts an optional last start tag of one to eight ASCII letters, covering all HTML elements that use these states. Without a last start tag, every end tag stays literal. RCDATA decodes character references. RAWTEXT and Script data preserve them. A matching end tag returns the tokenizer to Data except in double escaped Script data. The tokenizer never executes JavaScript.
 
-The default `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](../tests/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
+The default `tokens` command starts in HTML Data state and handles text, start and end tags, ASCII case folding, attributes, self-closing tags, named and numeric character references in text and attribute values, comments, bogus comments, DOCTYPE names and identifiers, processing instructions and selected parse errors. Its binary trace consists of opcode and payload byte pairs. See [the decoder](../tests/html/html5lib.py) for tag assembly and error names. Tag names and attributes are provisional until the commit record. This trace is a diagnostic interface and may change.
 
 The tokenizer streams values and stores folded attribute names for duplicate detection. The first value wins. The [name set](../source/subsystems/html/tokenizer/names.omg) reuses its buffers across tags and releases them when the stream ends. Exit 71 indicates a name storage failure. Discard the entire trace on any nonzero exit. Use the separate `tree` command for automatic text state changes.
 
@@ -39,8 +39,8 @@ The [named reference generator](../tools/entities/README.md) produces the checke
 
 ```sh
 printf '<a href="x&amp;y" HREF=ignored>text</a>' | build/chromatic tags | od -tc
-python3 tests/tags.py -v
-python3 tests/tags.py --corpus
+python3 -m tests.html.tags -v
+python3 -m tests.html.tags --corpus
 ```
 
 The `tags` command feeds tokenizer events to an Omega tag assembler. It starts in Data and emits only completed tags, without tree construction or automatic text state changes. Each record starts with `s` for a start tag, `v` for a self-closing start tag, or `e` for an end tag. NUL-terminated UTF-8 fields follow in order, starting with the tag name and then accepted attribute name and value pairs. An empty name ends the list. End tags have no attributes.
@@ -119,9 +119,9 @@ printf '<lineargradient/><path/>' | build/chromatic tree 'svg path'
 omega build --build-dir build/tests/stack --profile default tests/omega/build.omg </dev/null
 ./build/tests/stack/stack_tests </dev/null
 omega run --profile default tests/omega/build.omg </dev/null
-python3 tests/dom.py -v
-python3 tests/tree_runner.py -v
-python3 tests/trees.py --backend native --check-baseline
+python3 -m tests.html.dom -v
+python3 -m tests.html.tree_runner -v
+python3 -m tests.html.trees --backend native --check-baseline
 ```
 
 The stack tests exercise growth, lookup and removal of an open element while retaining its DOM descendants. They also check sibling links, insertion before an existing node, text coalescing on either side of a table and reparenting with cycle rejection. Formatting checks cover marker boundaries and the limit of three equivalent entries, including reordered attributes. The parser stores stable node indices and stack positions separately. Stack positions can change at every tag.
@@ -137,7 +137,7 @@ nested fragments, including moves into and out of a fragment.
 
 The Omega parser consumes tokenizer events directly, inserts implied html, head and body elements, selects text states and coalesces text across reads. It runs offline with scripting disabled. In HTML, a start tag spelled `image` produces a void `img` element. The tokenizer and `tags` command retain the original tag name. The diagnostic prints a WPT-style tree with a final LF. Attributes retain input order in storage and sort by name in the dump. Discard output on any nonzero exit.
 
-Run `python3 tests/trees.py --backend native` for strict conformance. Any mismatch or unrun fixture returns a nonzero status. Use `--suite ruby.dat` to select one file. The optional `--check-baseline` regression check reports every mismatch and requires the exact per-file counts, failure indices and digest of failing trees in the [inventory](inventory.json). A crash or timeout always fails this check. Review each changed tree before updating a baseline.
+Run `python3 -m tests.html.trees --backend native` for strict conformance. Any mismatch or unrun fixture returns a nonzero status. Use `--suite ruby.dat` to select one file. The optional `--check-baseline` regression check reports every mismatch and requires the exact per-file counts, failure indices and digest of failing trees in the [inventory](inventory.json). A crash or timeout always fails this check. Review each changed tree before updating a baseline.
 
 | Pinned WPT file | Total | Native passes | Native failures | Chromium passes | Unrun on each |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -220,8 +220,8 @@ stack. It returns only the fragment's children.
 ```sh
 printf '<template><tr><td>one</template><p>two' | build/chromatic tree
 printf '<tr><td>cell' | build/chromatic tree template
-python3 tests/trees.py --backend native --suite template.dat
-python3 tests/trees.py --backend chromium --suite template.dat --check-baseline
+python3 -m tests.html.trees --backend native --suite template.dat
+python3 -m tests.html.trees --backend chromium --suite template.dat --check-baseline
 ```
 
 This covers static tree construction. Separate owner documents, cloning,
@@ -268,8 +268,8 @@ WPT names in UTF-16 order. Try the same input with `tags` to see the raw keys.
 
 ```sh
 printf '%s' '<svg href="a" xlink:href="b" xmlns="urn:example"><foreignObject><div xlink:href="c">' | build/chromatic tree
-python3 tests/dom.py -v -k qualified
-python3 tests/blink.py -v -k qualified
+python3 -m tests.html.dom -v -k qualified
+python3 -m tests.html.blink -v -k qualified
 ```
 
 The SVG element has separate `href` and `xlink href` attributes. The
@@ -292,7 +292,7 @@ namespace with the entire local name `xlink:href` to get `c`. The
 printf '%s' '<!doctype html>' | build/chromatic mode
 printf '%s' '<!doctype html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "example.dtd">' |
   build/chromatic mode
-python3 tests/document_modes.py -v
+python3 -m tests.html.document_modes -v
 ```
 
 The diagnostic prints `no-quirks`, `limited-quirks` or `quirks` followed by
@@ -309,7 +309,7 @@ A nonempty system identifier normally selects limited quirks. The six
 pinned WPT support documents exercise these combinations directly as
 input bytes. This check does not execute the original iframe harness.
 
-One [focused comparison](../tests/blink.py) starts with NUL followed by
+One [focused comparison](../tests/html/blink.py) starts with NUL followed by
 `<!doctype html><p>x<table>`. NUL is outside the initial whitespace set.
 Chromatic and Python html5lib 1.1 enter quirks mode, so the DOCTYPE arrives
 too late and the table is a child of the paragraph. Pinned Chromium drops

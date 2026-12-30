@@ -10,7 +10,7 @@ import json
 import re
 from subprocess import PIPE, TimeoutExpired, run
 
-from corpus import ROOT, UPSTREAM, pinned_file
+from ..corpus import ROOT, UPSTREAM, pinned_file
 
 BINARY = ROOT / "build/chromatic"
 PIN = UPSTREAM["html5lib"]

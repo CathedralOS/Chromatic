@@ -8,8 +8,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-import corpus
-import trees
+from .. import corpus
+from . import trees
 
 SUITE = {"path": "unit.dat", "cases": 3, "fragments": [2]}
 DATA = (b"#data\na\r\n\nb\n#errors\n#new-errors\n(1:2) err\n#document\n| a\n\n"

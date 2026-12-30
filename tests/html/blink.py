@@ -5,10 +5,9 @@ import json
 from subprocess import PIPE, run
 import unittest
 
-from html5lib import ROOT
-from tokens import tokenize
-from trees import chromium, tree
-from corpus import UPSTREAM, wpt_file
+from .tokens import tokenize
+from .trees import chromium, tree
+from ..corpus import ROOT, UPSTREAM, wpt_file
 
 
 class BlinkComparison(unittest.TestCase):
