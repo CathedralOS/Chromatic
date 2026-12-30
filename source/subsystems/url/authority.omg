@@ -27,6 +27,7 @@ public data Authority [copy] {
     status: Status;
     protocol: Scheme;
     address: Host;
+    user: u64;
     host: u64;
     host_end: u64;
     port: u64;
@@ -128,6 +129,7 @@ public machine scheme(
 public machine width(
     protocol: Scheme
 ) -> u64
+    ensures result <= 6
     reaches none
 {
     transition protocol {
@@ -187,19 +189,21 @@ machine boundary(
     }
 }
 
-// Credentials must be handled before splitting a port.
-machine simple(
+// The last raw '@' ends userinfo. All earlier ones are data. The
+// remainder may contain an IPv6 address and a port.
+machine host_start(
     input: @[u8],
-    i: u64
-) -> bool8
-    requires i <= input.length
-    terminates by input.length - i
+    first: u64,
+    end: u64
+) -> u64
+    requires first <= end, end <= input.length
+    ensures first <= result, result <= input.length
+    terminates by end
     reaches none
 {
     transition {
-        i == input.length -> true,
-        input[i] == 64 -> false,
-        _ -> simple(input, i + 1)
+        end == first || input[end - 1] == 64 -> end,
+        _ -> host_start(input, first, end - 1)
     }
 }
 
@@ -432,29 +436,26 @@ machine authority(
     let status: Status = match {
         start == 0 || start > input.length -> Status::Unsupported,
         _ -> {
-            let host: u64 = slashes(input, start);
-            let path: u64 = boundary(input, host);
+            let user: u64 = slashes(input, start);
+            let path: u64 = boundary(input, user);
+            let host: u64 = host_start(@input[..path], user, path);
+            record.user = user;
             let colon: u64 = port_start(host < path && input[host] == 91, @input[..path], host);
             record.protocol = protocol;
             record.host = host;
             record.path = path;
             record.port = path;
+            let valid: Status = parse_host(@mutable input[..path], record, host, colon);
             match {
-                !simple(@input[host..path], 0) -> Status::Unsupported,
+                !(valid in Status::Ready) || colon >= path || path - colon == 1 -> valid,
                 _ -> {
-                    let valid: Status = parse_host(@mutable input[..path], record, host, colon);
+                    let port: u64 = number(@input[..path], colon + 1, 0);
                     match {
-                        !(valid in Status::Ready) || colon >= path || path - colon == 1 -> valid,
+                        port > 65535 -> Status::Invalid,
+                        port == default_port(protocol) -> Status::Ready,
                         _ -> {
-                            let port: u64 = number(@input[..path], colon + 1, 0);
-                            match {
-                                port > 65535 -> Status::Invalid,
-                                port == default_port(protocol) -> Status::Ready,
-                                _ -> {
-                                    record.port = zeros(@input[..path], colon + 1);
-                                    Status::Ready
-                                }
-                            }
+                            record.port = zeros(@input[..path], colon + 1);
+                            Status::Ready
                         }
                     }
                 }

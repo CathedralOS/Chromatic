@@ -80,7 +80,7 @@ numbers. The URL serializer writes four decimal octets. The parser decodes
 host escapes after finding the port and path. The [IPv6 parser](source/subsystems/url/ipv6.omg)
 serializes the first longest run of at least two zero pieces as `::`.
 ASCII hosts include `xn--` labels. Invalid decoded UTF-8 and U+FFFD
-fail parsing. Credentials and Unicode domain conversion remain open.
+fail parsing. Unicode domain conversion remains open.
 Only use spans returned with `Ready`.
 
 The [serializer](source/subsystems/url/components.omg) accepts a
@@ -93,7 +93,10 @@ an empty result. Discard partial writes on capacity failure. All URL
 components run without network authority.
 
 The [absolute URL record](source/subsystems/url/absolute.omg) indexes
-the canonical URL in an output buffer. The diagnostic accepts length-prefixed
+the canonical URL in an output buffer. The href may contain credentials.
+Use `origin` with that record and its matching buffer to serialize only
+the scheme, host and optional port. Parsing credentials grants no
+permission to transmit them. The diagnostic accepts length-prefixed
 UTF-8 inputs. A null base selects absolute parsing. An explicit empty
 base fails even with an absolute input. A supported base enables
 relative resolution, including scheme-relative URLs and query or fragment

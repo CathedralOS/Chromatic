@@ -77,6 +77,20 @@ def frame(inputs):
     return payload
 
 
+def ascii_field(stream, size):
+    value = stream.read(size).decode("ascii")
+    if len(value) != size:
+        raise ValueError("Truncated URL field")
+    return value
+
+
+def lengths(stream, count):
+    data = stream.read(2 * count)
+    if len(data) != 2 * count:
+        raise ValueError("Truncated URL offsets")
+    return unpack(f">{count}H", data)
+
+
 def decode(payload, count):
     stream = BytesIO(payload)
     for _ in range(count):
@@ -91,25 +105,26 @@ def decode(payload, count):
             raise ValueError("URL harness capacity exceeded")
         if kind != b"R":
             raise ValueError("Bad URL record")
-        host, name_end, path, path_end, query_end, end = unpack(">6H", stream.read(12))
-        href = stream.read(end).decode("ascii")
-        if (len(href) != end or not host < name_end <= path < path_end <= query_end <= end
-                or href[:host] not in ("http://", "https://", "ws://", "wss://", "ftp://") or href[path] != "/"
-                or (path != name_end and href[name_end] != ":")
+        user, split, host, name_end, path, path_end, query_end, end = lengths(stream, 8)
+        href = ascii_field(stream, end)
+        if (not user <= split <= host < name_end <= path < path_end <= query_end <= end
+                or href[:user] not in ("http://", "https://", "ws://", "wss://", "ftp://")
+                or href[path] != "/" or (path != name_end and href[name_end] != ":")
                 or (query_end != path_end and href[path_end] != "?")
                 or (end != query_end and href[query_end] != "#")):
             raise ValueError("Malformed URL spans")
-        header = stream.read(2)
-        if len(header) != 2:
-            raise ValueError("Missing search parameter length")
-        size, = unpack(">H", header)
-        form = stream.read(size).decode("ascii")
-        if len(form) != size:
-            raise ValueError("Truncated search parameters")
+        if user != host and (href[host-1] != "@" or split >= host or
+                             (split < host-1 and href[split] != ":")):
+            raise ValueError("Malformed credential spans")
+        form = ascii_field(stream, lengths(stream, 1)[0])
+        origin = ascii_field(stream, lengths(stream, 1)[0])
+        if origin != href[:user] + href[host:path]:
+            raise ValueError("Invalid network origin")
         query = href[path_end:query_end]
         fragment = href[query_end:end]
-        yield dict(href=href, searchParams=form, origin=href[:path], protocol=href[:host-2],
-                   username="", password="", host=href[host:path], hostname=href[host:name_end],
+        yield dict(href=href, searchParams=form, origin=origin, protocol=href[:user-2],
+                   username=href[user:split], password=href[split+1:host-1],
+                   host=href[host:path], hostname=href[host:name_end],
                    port=href[name_end+1:path], pathname=href[path:path_end],
                    search="" if query == "?" else query, hash="" if fragment == "#" else fragment)
     if stream.read(1):

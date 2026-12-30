@@ -212,8 +212,8 @@ a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 258 valid and 206 invalid cases, with zero failures and
-523 unrun due to unsupported syntax or bases. The runner checks the
+Native and Psi match 298 valid and 220 invalid cases, with zero failures and
+469 unrun due to unsupported syntax or bases. The runner checks the
 digest of unrun indices so changes in coverage are visible. Invalid
 syntax, unsupported behavior and exhausted storage have separate outcomes.
 
@@ -249,8 +249,15 @@ preserves duplicate keys and order. The diagnostic compares
 `URLSearchParams.toString()` independently of the original query, including
 eight constructor cases requiring that field. Mutation remains open.
 
-Next implement IDNA, credentials,
-non-special schemes and file paths. Separate opaque origin identity
+The last literal `@` separates credentials from the host. The first
+literal colon in the credentials splits username and password. Earlier
+`@` signs and later colons are escaped. Relative paths retain credentials
+from a base URL. Replacing the authority drops them. The diagnostic
+checks a separate Omega origin serialization on every successful URL
+against the scheme and host spans, excluding credentials. Network use
+and redaction of sensitive URLs need separate policy and review.
+
+Next implement IDNA, non-special schemes and file paths. Separate opaque origin identity
 from the string `null`. Parsing alone grants no network authority.
 
 ### Internationalized domain names
