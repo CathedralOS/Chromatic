@@ -246,6 +246,13 @@ returns the same elements as `b`. The parser validates the full list
 before matching. An invalid continuation such as `b, p::before > i`
 rejects the entire query. This adds no generated content to layout.
 
+A terminal [`::slotted()`](https://drafts.csswg.org/css-scoping/#slotted-pseudo)
+takes one compound selector. Document queries validate the argument and
+return no elements for that branch. A complete argument can end at EOF
+without a closing parenthesis. Lists inside `:not()` remain valid, while
+`::slotted(p, b)` rejects the query. The outer function uses one of the
+16 parser frames. Shadow tree distribution and styling remain open.
+
 ### Typed sibling cost
 
 The original index sample below compared `5f89985` with `b662ee2`.
@@ -321,8 +328,8 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | `query` | 193 | 190 | 0 | 3 | 5 |
-| Native | `queryAll` | 193 | 190 | 0 | 3 | 5 |
+| Native | `query` | 193 | 192 | 0 | 1 | 5 |
+| Native | `queryAll` | 193 | 192 | 0 | 1 | 5 |
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
 
