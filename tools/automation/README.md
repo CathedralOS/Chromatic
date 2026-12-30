@@ -960,7 +960,10 @@ await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser 
 });
 ```
 
-Use this grant with direct numeric peers over TCP or HTTP/3. Leave
+Use this grant with direct numeric peers over TCP or HTTP/3. Add
+`dnssec` to `withOrigin` to validate both names. A signed read always
+requires a fresh lookup for the API, including on a 304. Clearing the
+validator triggers neither a DNS lookup nor an HTTP request. Leave
 `requestedWith`, redirects and preflight caching off. No condition
 is sent until the server has exposed an eligible validator. When you
 drop your local result, call `clearCorsValidator` to discard the worker's

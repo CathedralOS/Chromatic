@@ -28,6 +28,8 @@ data Settings {
 data Profile {
     browser: |browser|::Browser;
     page: |secure|::Visit;
+    lease: |secure|::Lease;
+    retained: |cors|::Retained;
 }
 
 machine main()
@@ -43,7 +45,7 @@ machine main()
         status != 0 -> status,
         grant.socket || grant.events || grant.stream != |worker|::ProfileStream::None || source_length >= 268 || !|grants|::configure(@mutable settings.resolver, @grant.ca, grant.ca_length) ->
             64,
-        grant.cors != |cross|::Delivery::None && (grant.cors != |cross|::Delivery::Stream || !(blocks? |cross|::authorized_read::<|follow|::Routes, |follow|::add>(@mutable settings.resource, @mutable empty, @grant.origin[..source_length], 0))) ->
+        grant.cors != |cross|::Delivery::None && !(blocks? |cross|::authorized_read::<|follow|::Routes, |follow|::add>(@mutable settings.resource, @mutable empty, @grant.origin[..source_length], 0, grant.cors)) ->
             64,
         _ -> blocks? |worker|::run::<Settings,
         Profile, Validated>(@settings, @grant)
@@ -51,11 +53,19 @@ machine main()
     |proc|::ProcessExit::exit_process(result)
 }
 
+machine forget(
+    profile: @mutable Profile
+) {
+    profile.page = |secure|::Visit { .. };
+    profile.lease = |secure|::Lease { .. };
+    |cors|::revoke(@mutable profile.retained);
+}
+
 Validated satisfies |worker|::Transport<Settings, Profile> {
     machine revoke(
         profile: @mutable Profile
     ) {
-        profile.page = |secure|::Visit { .. };
+        forget(profile);
         |browser|::revoke(@mutable profile.browser)
     }
 
@@ -67,24 +77,34 @@ Validated satisfies |worker|::Transport<Settings, Profile> {
         blocks?
         terminates?
     {
-        let origin_length: u64 = settings.resource.origin_length;
-        let identity_length: u64 = settings.resolver.identity_length;
-        mutable channel: |grants|::Channel;
+        let command: |cross|::Action = blocks? |cross|::action(grant.cors);
         let code: i32 = match {
-            grant.cors != |cross|::Delivery::Stream || origin_length >= 268 || identity_length >= 254 -> 64,
+            grant.cors != |cross|::Delivery::Stream && grant.cors != |cross|::Delivery::Revalidate -> 64,
+            command == |cross|::Action::Invalid -> 64,
+            command == |cross|::Action::Discard -> {
+                profile.lease = |secure|::Lease { .. };
+                |cors|::revoke(@mutable profile.retained);
+                |cross|::discarded()
+            },
             _ -> {
-                let lease: |secure|::Lease = blocks? |secure|::check_peer::<|grants|::Channel, |grants|::Monitor::active>(
-                    @profile.page,
-                    @settings.resource.address[..origin_length],
-                    settings.resource.peer,
-                    @settings.resolver.settings,
-                    @settings.resolver.identity[..identity_length],
-                    |cross|::TOTAL_MS,
-                    @mutable channel
-                );
+                // A cached lease may invalidate a tag. Only a fresh answer can authorize this read.
+                let origin_length: u64 = settings.resource.origin_length;
+                let identity_length: u64 = settings.resolver.identity_length;
+                mutable channel: |grants|::Channel;
+                let decision: |secure|::Lease = match origin_length < 268 && identity_length < 254 {
+                    true -> blocks? |secure|::check_peer::<|grants|::Channel,
+                    |grants|::Monitor::active>(@profile.page, @settings.resource.address[..origin_length], settings.resource.peer, @settings.resolver.settings, @settings.resolver.identity[..identity_length], |cross|::TOTAL_MS, @mutable channel), false ->
+                        |secure|::Lease { .. }
+                };
+                let current: bool8 = |secure|::remaining_ms(@profile.lease) != 0;
+                profile.lease = decision;
+                let budget_ms: u32 = |secure|::remaining_ms(@decision);
+                match !current || budget_ms == 0 {
+                    true -> |cors|::revoke(@mutable profile.retained),
+                    false -> {}
+                };
                 mutable empty: |follow|::Routes;
-                mutable fresh: |cors|::Retained;
-                blocks? |cors|::read(@settings.resource, @empty, @mutable profile.browser, @mutable fresh, grant, |secure|::remaining_ms(@lease))
+                blocks? |cors|::read(@settings.resource, @empty, @mutable profile.browser, @mutable profile.retained, grant, budget_ms)
             }
         };
         code
@@ -101,7 +121,7 @@ Validated satisfies |worker|::Transport<Settings, Profile> {
         blocks?
         terminates?
     {
-        profile.page = |secure|::Visit { .. };
+        forget(profile);
         let sheets: u64 = |exchange|::count(request);
         let outcome: u8 = match operation {
             |worker|::Operation::Page -> blocks? resolve(@settings.resolver, profile, grant, false, @mutable request.jobs[..]),
