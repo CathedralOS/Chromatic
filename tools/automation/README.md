@@ -1401,4 +1401,6 @@ set `profileSocketTransport: 'h3'` in the same example and add
 `http3Source` with an approved local IP. The page and WebSocket each
 use a fresh QUIC connection. Keep the fixed WSS URL on the granted
 authority and require the server to advertise CONNECT support.
+The default omits cookies. Add `credentials: 'same-origin'` only when
+the granted socket should use and update the page’s cookie jar.
 Run `python3 tools/verify.py quic-socket` for the isolated profile.

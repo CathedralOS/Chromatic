@@ -58,12 +58,20 @@ class Peer(QuicConnectionProtocol):
         assert message.stream_id == 0 and not self.chat
         assert headers[b":scheme"] == b"https"
         assert headers[b":authority"] == self.trace.authority
-        assert not {b"cookie", b"authorization", b"proxy-authorization"}.intersection(headers)
+        assert not {b"authorization", b"proxy-authorization"}.intersection(headers)
         path = headers[b":path"]
+        cookies = []
+        if self.trace.credentials == "same-origin":
+            if path == b"/chat?id=1":
+                cookies = [(b"cookie", b"session=page")]
+            if path == b"/check":
+                cookies = [(b"cookie", b"page=only; session=chat")]
+        assert [field for field in message.headers if field[0] == b"cookie"] == cookies
         self.trace.paths.append(path)
         if headers[b":method"] == b"GET":
             self.http.send_headers(0, [(b":status", b"200"), (b"content-type", b"text/html"),
-                                       (b"set-cookie", b"ignored=1; Path=/; Secure; HttpOnly")])
+                                       (b"set-cookie", b"session=page; Path=/; Secure; HttpOnly"),
+                                       (b"set-cookie", b"page=only; Path=/check; Secure")])
             self.http.send_data(0, b"<p>Active</p>", end_stream=True)
             return
         assert not message.stream_ended
@@ -71,12 +79,13 @@ class Peer(QuicConnectionProtocol):
             (b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"),
             (b":authority", self.trace.authority), (b":path", b"/chat?id=1"),
             (b"origin", b"https://" + self.trace.authority), (b"sec-websocket-version", b"13"),
-        ]
+        ] + cookies
         if self.trace.mode == "redirect":
             self.http.send_headers(0, [(b":status", b"307"), (b"location", b"/never")], end_stream=True)
             return
         self.chat = Connection(ConnectionType.SERVER)
-        self.http.send_headers(0, [(b":status", b"200")])
+        self.http.send_headers(0, [(b":status", b"200"),
+                                   (b"set-cookie", b"session=chat; Path=/; Secure; HttpOnly")])
 
     def echo(self, event):
         if isinstance(event, TextMessage):
@@ -116,23 +125,28 @@ class ProfileSocket(unittest.IsolatedAsyncioTestCase):
         worker = ["build/targets/origin_quic/chromatic_origin_quic", "https://browser.invalid",
                   "127.0.0.1", self.cert]
         address = b"wss://browser.invalid/chat?id=1"
-        for credentials, route, options, banner in [
-            ("same-origin", address, [], b""),
-            ("omit", b"wss://browser.invalid.other/chat", [], b""),
-            ("omit", b"wss://browser.invalid@other.invalid/chat", [], b""),
-            ("omit", b"wss://browser.invalid:443/chat", [], b""),
-            ("omit", address, ["styles"], b""),
-            ("omit", address, ["alt=4433"], b""),
+        for mode, credentials, route, options, banner in [
+            ("profile-h3", "same-origin", address, [], b""),
+            ("profile-h3", "omit", b"wss://browser.invalid.other/chat", [], b""),
+            ("profile-h3", "omit", b"wss://browser.invalid@other.invalid/chat", [], b""),
+            ("profile-h3", "omit", b"wss://browser.invalid:443/chat", [], b""),
+            ("profile-h3", "omit", address, ["styles"], b""),
+            ("profile-h3", "omit", address, ["alt=4433"], b""),
             # An upgrade cannot initialize a profile.
-            ("omit", address, [], b"CHO1"),
+            ("profile-h3", "omit", address, [], b"CHO1"),
+            ("private-h3", "omit", address, [], b""),
+            ("private-h3", "same-origin", b"wss://other.invalid/chat", [], b""),
+            ("private-h3", "same-origin", address, ["profile-h3"], b""),
+            ("private-h3", "same-origin", address, [], b"CHO1"),
         ]:
-            with self.subTest(credentials=credentials, route=route, options=options):
+            with self.subTest(mode=mode, credentials=credentials, route=route, options=options):
                 payload = len(route).to_bytes(4, "big") + route + (65535).to_bytes(4, "big")
-                result = subprocess.run([*worker, credentials, "127.0.0.1", "profile-h3", *options],
+                result = subprocess.run([*worker, credentials, "127.0.0.1", mode, *options],
                                         input=payload, timeout=5, capture_output=True)
                 self.assertEqual((result.returncode, result.stdout), (64, banner))
 
-    async def exercise(self, peer, mode):
+    async def exercise(self, peer, mode, credentials):
+        self.credentials = credentials
         self.mode = mode
         self.paths = []
         self.messages = []
@@ -146,7 +160,7 @@ class ProfileSocket(unittest.IsolatedAsyncioTestCase):
         origin = "https://" + self.authority.decode()
         try:
             client = await asyncio.create_subprocess_exec("node", "tests/extended_socket.mjs",
-                                                          origin, peer, self.cert, mode, "h3")
+                                                          origin, peer, self.cert, mode, "h3", credentials)
             try:
                 status = await asyncio.wait_for(client.wait(), 12)
             finally:
@@ -171,8 +185,9 @@ class ProfileSocket(unittest.IsolatedAsyncioTestCase):
     async def test_profile(self):
         for peer in ("127.0.0.1", "::1"):
             for mode in ("echo", "disabled", "redirect", "going-away", "abort", "throw", "oversize"):
-                with self.subTest(peer=peer, mode=mode):
-                    await self.exercise(peer, mode)
+                for credentials in ("omit", "same-origin"):
+                    with self.subTest(peer=peer, mode=mode, credentials=credentials):
+                        await self.exercise(peer, mode, credentials)
 
 
 if __name__ == "__main__":
