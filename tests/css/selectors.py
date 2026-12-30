@@ -1,4 +1,4 @@
-"""HTML Document.querySelector and querySelectorAll cases from WPT dom/nodes/selectors.js.
+"""HTML Document.querySelector and querySelectorAll cases from WPT dom/nodes.
 
 WPT contributors, BSD-3-Clause. See LICENSE.md in the pinned revision.
 Read data fields only. Never evaluate upstream JavaScript.
@@ -11,6 +11,7 @@ from subprocess import PIPE, run
 from ..corpus import INVENTORY, ROOT, UPSTREAM, wpt_file
 
 
+SVG = UPSTREAM["wpt"]["svg_selectors"]
 SUITE = UPSTREAM["wpt"]["document_selectors"]
 BASELINE = next(unit["baseline"] for unit in INVENTORY["units"] if unit["id"] == "compare.selector_corpus")
 
@@ -56,6 +57,7 @@ def invalid_cases(source):
 
 def observe(backend, selected, targets, invalid):
     request = {"backend": backend, "html": wpt_file(SUITE["document"]).decode(),
+               "svg": {key: wpt_file(entry).decode() for key, entry in SVG.items()},
                "targets": [selector for selector, _ in targets.values()],
                "selectors": [selector for selector, _ in selected.values()], "invalid": invalid}
     result = run(["node", "tests/css/selectors.mjs"], cwd=ROOT, timeout=90,
@@ -67,7 +69,17 @@ def observe(backend, selected, targets, invalid):
         pin = UPSTREAM["chromium"]
         if data["revision"] != "@" + pin["commit"] or data["version"].split("/")[1] != pin["version"]:
             raise ValueError("unexpected Chromium build")
-    return data["rows"], data["targetRows"], data["refusals"]
+    return data["rows"], data["targetRows"], data["refusals"], data["svgRows"]
+
+
+def svg_results(rows):
+    if rows.keys() != SVG.keys():
+        raise ValueError("unexpected SVG selector cases")
+    passed = sum(value is True for value in rows.values())
+    unsupported = sum(value is None for value in rows.values())
+    counts = {"total": len(rows), "passed": passed, "unsupported": unsupported,
+              "failed": len(rows) - passed - unsupported}
+    return {**counts, "results": rows}, counts == BASELINE["svg"] and passed == len(rows)
 
 
 def compare(selected, rows, method, baseline):
@@ -98,11 +110,12 @@ def main():
     source = wpt_file(SUITE["data"]).decode()
     selected, targets = cases(source)
     invalid = invalid_cases(source)
-    rows, target_rows, refusals = observe(args.backend, selected, targets, invalid)
+    rows, target_rows, refusals, svg_rows = observe(args.backend, selected, targets, invalid)
     report = {"backend": args.backend, "document_cases": SUITE["document_cases"],
               "target_fragment": {},
               "unrun_setup": {"namespace_mutations": SUITE["setup_required"]["namespace_mutations"]}}
-    failed = False
+    report["svg"], svg_ok = svg_results(svg_rows)
+    failed = not svg_ok
     for method in ("first", "all"):
         result, matches = compare(selected, rows, method, BASELINE[args.backend])
         target, target_matches = compare(targets, target_rows, method, BASELINE["target_fragment"])

@@ -3,7 +3,7 @@
 import {readFileSync} from 'node:fs';
 import {withBrowser} from '../../tools/automation/agent.mjs';
 
-const {backend, html, selectors, targets = [], invalid} = JSON.parse(readFileSync(0, 'utf8'));
+const {backend, html, selectors, targets = [], invalid, svg} = JSON.parse(readFileSync(0, 'utf8'));
 
 async function observe(page, selector, first) {
   try {
@@ -47,6 +47,23 @@ async function observations(page, selectors) {
   return rows;
 }
 
+// The WPT fixtures are static input, including inert testharness scripts.
+// Reproduce their assertions using the public API in fresh documents.
+async function svgObservations(browser) {
+  const root = await browser.open(svg.not_root);
+  const expected = await root.getElementById('the-svg');
+  if (!expected) throw new Error('Missing SVG fixture target');
+  const first = await observe(root, 'svg:not(:root)', true);
+  const notRoot = first === null ? null : first[0]?.handle === expected.handle;
+  await root.close();
+
+  const labeled = await browser.open(svg.class);
+  const all = await observe(labeled, 'svg.test', false);
+  const one = all === null ? null : all.length === 1;
+  await labeled.close();
+  return {not_root: notRoot, class: one};
+}
+
 await withBrowser({backend}, async browser => {
   const page = await browser.open(html);
   const rows = await observations(page, selectors);
@@ -65,6 +82,7 @@ await withBrowser({backend}, async browser => {
     targetRows.push(...await observations(page, targets));
   }
   await page.close();
+  const svgRows = await svgObservations(browser);
   const {version, revision} = browser;
-  process.stdout.write(JSON.stringify({backend, version, revision, rows, targetRows, refusals}));
+  process.stdout.write(JSON.stringify({backend, version, revision, rows, targetRows, refusals, svgRows}));
 });
