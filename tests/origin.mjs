@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import {withOrigin} from '../tools/automation/origin.mjs';
+
+const [origin, peer, caFile, mode] = process.argv.slice(2);
+const grant = {backend: 'native', origin, peer, caFile};
+assert.match(origin, /^https:\/\/browser\.invalid:\d+$/);
+assert.ok(['127.0.0.1', '::1'].includes(peer));
+if (mode === 'pages') grant.credentials = 'same-origin';
+
+const controller = new AbortController();
+grant.signal = controller.signal;
+let old;
+await withOrigin(grant, async browser => {
+  old = browser;
+  assert.equal(browser.openFixture, undefined);
+  const offline = await browser.open('');
+  assert.equal(offline.navigateURL, undefined);
+  await offline.close();
+  if (mode === 'cancel') {
+    const page = await browser.openURL(origin + '/form');
+    const pending = assert.rejects(page.navigateURL(origin + '/waiting'), /transport failed/);
+    await new Promise(resolve => process.stdin.once('data', resolve));
+    const queued = assert.rejects(browser.openURL(origin + '/late'), /session ended/);
+    controller.abort();
+    await Promise.all([pending, queued]);
+    assert.equal((await page.navigation()).requestURL, origin + '/form');
+    assert.equal((await page.snapshot()).nodes[0].name, 'Done');
+    await page.close();
+    return;
+  }
+  if (mode === 'h2') {
+    const http = origin.replace('https:', 'http:');
+    await assert.rejects(browser.openURL(http + '/before'));
+    const page = await browser.openURL(origin + '/secure');
+    assert.equal((await page.navigation()).version, 2);
+    const next = await page.navigateURL(http + '/café?q=雪#fragment');
+    assert.equal(next.requestURL, origin + '/caf%C3%A9?q=%E9%9B%AA');
+    assert.equal(next.version, 2);
+    await page.close();
+    return;
+  }
+  if (mode === 'limits') {
+    await assert.rejects(browser.openURL(origin + '/loop'), /refused/);
+    await assert.rejects(browser.openURL(origin + '/' + 'a'.repeat(4363)), /Invalid/);
+    await assert.rejects(browser.openURL('file:///etc/hosts'), /refused/);
+    return;
+  }
+  const page = await browser.openURL(origin + '/start');
+  const before = await page.navigation();
+  assert.equal(before.requestURL, origin + '/docs/index');
+  assert.equal(before.redirects, 1);
+  assert.equal(before.version, 1);
+  assert.match(before.sha256, /^[a-f0-9]{64}$/);
+  const [form, away] = (await page.links()).nodes;
+  assert.equal(form.name, 'Form');
+  if (mode === 'pages') {
+    away.href = form.href;
+    await assert.rejects(page.follow(away.handle), /refused/);
+    for (const url of ['https://other.invalid/', origin + '/away', origin + '/plain',
+      origin + '/docs/bad', origin + '/large']) {
+      await assert.rejects(page.navigateURL(url));
+      assert.equal(await page.navigation(), before);
+    }
+  }
+  form.href = origin + '/substitution';
+  const [next, snapshot] = await Promise.all([page.follow(form.handle), page.snapshot()]);
+  assert.equal(next.requestURL, origin + '/docs/form?x=1');
+  assert.equal(snapshot.nodes[0].name, 'Done');
+  await assert.rejects(page.follow(form.handle), /stale link/);
+  if (mode === 'pages') {
+    await page.navigateURL(origin + '/docs/next');
+    await assert.rejects(page.click(snapshot.nodes[0].handle));
+    const pages = await Promise.all(['first', 'second'].map(s => browser.openURL(origin + '/docs/' + s)));
+    await Promise.all(pages.map(p => p.close()));
+    await page.replaceContent('<a href="/private">test</a>');
+    assert.equal(await page.navigation(), null);
+    await assert.rejects(page.follow(1), /origin document/);
+  }
+  await page.close();
+});
+await assert.rejects(old.openURL(origin + '/end'), /ended/);
+if (mode === 'pages') {
+  await withOrigin(grant, async browser => (await browser.openURL(origin + '/docs/new-profile')).close());
+  for (const change of [{origin: origin + '/'}, {peer: 'localhost'}, {credentials: 'include'}]) {
+    await assert.rejects(withOrigin({...grant, ...change}, () => assert.fail()), /grant/);
+  }
+}

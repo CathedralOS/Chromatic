@@ -1,0 +1,120 @@
+// A private transport for an explicitly trusted HTTPS origin and numeric peer.
+// It shares the static document backend, never its network authority.
+import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {readFile} from 'node:fs/promises';
+import {isIP} from 'node:net';
+import {isAbsolute} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {withNative} from './native.mjs';
+import {reader} from './reader.mjs';
+
+const executable = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function text(value, limit) {
+  return typeof value === 'string' && value.length > 0 && value.isWellFormed() &&
+    !value.includes('\0') && Buffer.byteLength(value) <= limit;
+}
+
+function decode(origin, bytes) {
+  const version = bytes[0];
+  const redirects = bytes[1];
+  const n = bytes.readUInt32BE(2);
+  if (![1, 2].includes(version) || redirects > 5 || !n || n > 4363 || n + 6 > bytes.length ||
+      bytes.length - n - 6 > 65536) throw new Error('Invalid origin response');
+  const requestURL = bytes.toString('latin1', 6, 6 + n);
+  if (!requestURL.startsWith(origin + '/') || /[^!-~]|#/.test(requestURL)) {
+    throw new Error('Invalid response URL');
+  }
+  const body = bytes.subarray(6 + n);
+  const html = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(body);
+  const navigation = Object.freeze({requestURL, redirects, version, sha256: digest(body)});
+  return {html, navigation};
+}
+
+export async function withOrigin({backend, origin, peer, caFile, credentials = 'omit', signal}, run) {
+  if (backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
+      !text(peer, 63) || !isIP(peer) || peer.includes('%') ||
+      !text(caFile, 4095) || !isAbsolute(caFile) || !['omit', 'same-origin'].includes(credentials)) {
+    throw new TypeError('Invalid origin grant');
+  }
+  if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
+  signal?.throwIfAborted();
+  if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');
+  const revision = 'sha256:' + digest(await readFile(executable));
+  signal?.throwIfAborted();
+  const child = spawn(executable, [origin, peer, caFile, credentials],
+    {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
+  const read = reader(child.stdout);
+  let active = true;
+  let failed = false;
+  const exited = new Promise(resolve => child.once('close', resolve));
+  function stop() {
+    failed = true;
+    child.kill('SIGKILL');
+  }
+  signal?.addEventListener('abort', stop, {once: true});
+  child.on('error', stop);
+  child.stdin.on('error', stop);
+  child.stdout.on('error', stop);
+
+  async function guarded(exchange) {
+    if (!active || failed) throw new Error('Origin session ended');
+    const timer = setTimeout(stop, 35000);
+    try {
+      const result = await exchange();
+      if (!active || failed) throw new Error();
+      return result;
+    } catch {
+      stop();
+      throw new Error('Native origin transport failed');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function request(url) {
+    if (!text(url, 4363)) throw new TypeError('Invalid navigation URL');
+    const bytes = Buffer.from(url);
+    const result = await guarded(async () => {
+      const header = Buffer.alloc(4);
+      header.writeUInt32BE(bytes.length);
+      child.stdin.write(Buffer.concat([header, bytes]));
+      const reply = await read(5);
+      const length = reply.readUInt32BE(1);
+      if (reply[0] !== 0) {
+        if (length || reply[0] > 3) throw new Error();
+        return null;
+      }
+      if (length < 6 || length > 6 + 4363 + 65536) throw new Error();
+      return read(length);
+    });
+    if (!result) throw new Error('Origin navigation refused or failed');
+    return decode(origin, result);
+  }
+
+  // All pages share one cookie and HSTS profile. Preserve submission order
+  // across page queues and keep a rejected request from poisoning the queue.
+  let queue = Promise.resolve();
+  function load(url) {
+    const pending = queue.then(() => request(url));
+    queue = pending.catch(() => {});
+    return pending;
+  }
+
+  try {
+    await guarded(async () => {
+      if (!(await read(4)).equals(Buffer.from('CHO1'))) throw new Error();
+    });
+    return await withNative(run, undefined, undefined, {load, revision});
+  } finally {
+    active = false;
+    signal?.removeEventListener('abort', stop);
+    if (!failed && child.stdin.writable) child.stdin.end(Buffer.alloc(4));
+    const timer = setTimeout(stop, 500);
+    await exited;
+    clearTimeout(timer);
+    await queue;
+  }
+}

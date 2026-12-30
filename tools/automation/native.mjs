@@ -2,6 +2,7 @@
 // the entire page lifetime. Page bytes never become arguments or commands.
 import {checkDocument} from './text.mjs';
 import {openPage} from './page.mjs';
+import {reader} from './reader.mjs';
 import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {controlSnapshots} from './controls.mjs';
 import {spawn} from 'node:child_process';
@@ -24,27 +25,6 @@ async function fingerprint(executable) {
   return 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 }
 
-// A frame may cross any number of stream chunks. Retain only the unread
-// suffix of the current chunk in addition to the bounded response.
-function reader(stream) {
-  const chunks = stream[Symbol.asyncIterator]();
-  let buffer = Buffer.alloc(0);
-  return async size => {
-    const bytes = Buffer.allocUnsafe(size);
-    let offset = 0;
-    while (offset < size) {
-      if (!buffer.length) {
-        const {value, done} = await chunks.next();
-        if (done) throw new Error('Truncated native response');
-        buffer = value;
-      }
-      const count = buffer.copy(bytes, offset);
-      offset += count;
-      buffer = buffer.subarray(count);
-    }
-    return bytes;
-  };
-}
 
 async function openSession(documents, assertActive, html, executable, profile) {
   const child = spawn(executable, ['session'], {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
@@ -182,7 +162,7 @@ async function openSession(documents, assertActive, html, executable, profile) {
   }
 }
 
-export async function withNative(run, fixtures, profile) {
+export async function withNative(run, fixtures, profile, origin) {
   const executable = profile ? latin : browser;
   const revision = await fingerprint(executable);
   const documents = new Set();
@@ -204,6 +184,14 @@ export async function withNative(run, fixtures, profile) {
       ...(profile && {textProfile: profile.name, fontSha256: profile.digest}),
       backend: 'native', version: 'Chromatic/experimental', revision,
       open: html => openPage(create, assertActive, html),
+      ...(origin && {
+        transportRevision: origin.revision,
+        openURL: async url => {
+          assertActive();
+          const {html, navigation} = await origin.load(url);
+          return openPage(create, assertActive, html, origin.load, navigation, true);
+        },
+      }),
       ...(fixtures && {
         transportRevision: fixtures.revision,
         openFixture: async name => {
