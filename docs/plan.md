@@ -182,6 +182,11 @@ tracks a call using a slice selected from a literal, a field and a
 parameter. The control serializer currently passes the selected slice
 to a helper directly in each match arm.
 
+[Omega #30250](https://github.com/CathedralOS/Omega/issues/30250)
+tracks a rejected cursor postcondition when a different transition arm
+recurses to the slice length. Use the minimal example on the issue to
+check any fix against the corresponding direct return.
+
 ## Integration
 
 Use the inventory to assign independently testable units. Agree on shared contracts before splitting work. Update status, dependencies, upstream paths, build instructions and tests alongside each implementation. Record license and attribution before importing third-party material. Review small PRs with independent checks and verify the merged revision. Recheck upstream pins periodically and report behavioral drift separately from local regressions.
