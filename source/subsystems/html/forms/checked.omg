@@ -1,3 +1,4 @@
+use subsystems/html/forms/owner.omg;
 use subsystems/html/forms/state.omg as forms;
 use subsystems/html/forms/options.omg;
 use subsystems/html/forms/radios.omg;
@@ -13,9 +14,15 @@ public data Result [copy] {
     case Unsupported;
 }
 
+data Groups {
+    marked: [|radios|::Group; 256];
+    targets: [|owner|::Reference; 64];
+}
+
 machine radio(
+    store: @|tree|::Store,
     entries: @mutable [|forms|::Entry],
-    groups: @mutable [|radios|::Group],
+    groups: @mutable Groups,
     bytes: @[u8],
     id: u64,
     offset: u64
@@ -23,18 +30,25 @@ machine radio(
     requires id < entries.length, offset <= bytes.length
     reaches none
 {
+    let document: @[u8] = |tree|::bytes(store);
     let result: Result = match |attributes|::lookup(bytes, "name", offset) {
         |attributes|::Lookup::Value { start, stop } -> {
             match {
-                start > stop || stop > bytes.length -> Result::Invalid,
+                start > stop || stop > bytes.length || bytes.length > document.length -> Result::Invalid,
                 start == stop -> {
                     entries[id].checked = true;
                     Result::Ready
                 },
-                // Explicit form reassociation requires a document ID index.
-                |forms|::present(@bytes[offset..], "form") -> Result::Unsupported,
-                !|radios|::mark(entries, groups, bytes, id, start, stop) -> Result::Unsupported,
-                _ -> Result::Ready
+                _ ->
+                    match |owner|::lookup(store, @mutable groups.targets[..], bytes, offset, entries[id].form) {
+                        |owner|::Owner::Unsupported -> Result::Unsupported,
+                        |owner|::Owner::Resolved { form, position } -> {
+                            match |radios|::mark(entries, @mutable groups.marked[..], document, id, bytes.length, offset, start, stop, form, position) {
+                                true -> Result::Ready,
+                                false -> Result::Unsupported
+                            }
+                        }
+                    }
             }
         },
         |attributes|::Lookup::Absent -> {
@@ -47,8 +61,9 @@ machine radio(
 }
 
 machine control(
+    store: @|tree|::Store,
     entries: @mutable [|forms|::Entry],
-    groups: @mutable [|radios|::Group],
+    groups: @mutable Groups,
     live: @[|input_state|::Row],
     bytes: @[u8],
     id: u64,
@@ -69,7 +84,7 @@ machine control(
                     Result::Ready
                 },
                 |ascii|::matches_lower(@bytes[start..stop], "radio", 0) && |forms|::present(@bytes[offset..], "checked") ->
-                    radio(entries, groups, bytes, id, offset),
+                    radio(store, entries, groups, bytes, id, offset),
                 _ -> Result::Ready
             }
         },
@@ -81,8 +96,6 @@ machine control(
 
 machine element(
     entries: @mutable [|forms|::Entry],
-    groups: @mutable [|radios|::Group],
-    live: @[|input_state|::Row],
     bytes: @[u8],
     id: u64,
     node: |tree|::Node
@@ -106,7 +119,10 @@ machine element(
             match |attributes|::lookup(attrs, "", 0) {
                 |attributes|::Lookup::Absent ->
                     match {
-                        tag == "input" -> control(entries, groups, live, @bytes[..node.stop], id, node.name_end + 1),
+                        tag == "input" -> {
+                            entries[id].input = true;
+                            Result::Ready
+                        },
                         !|options|::visit(entries, id, parent, tag, attrs) -> Result::Invalid,
                         _ -> Result::Ready
                     },
@@ -118,17 +134,15 @@ machine element(
 }
 
 machine walk(
-    nodes: @[|tree|::Node],
-    bytes: @[u8],
+    store: @|tree|::Store,
     entries: @mutable [|forms|::Entry],
-    groups: @mutable [|radios|::Group],
-    live: @[|input_state|::Row],
     pos: |traversal|::Position,
     remaining: u64
 ) -> Result
     terminates by remaining
     reaches none
 {
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
     let id: u64 = pos.index;
     let result: Result = match {
         pos.failed -> Result::Invalid,
@@ -136,12 +150,49 @@ machine walk(
         id >= nodes.length || id >= entries.length || remaining == 0 -> Result::Invalid,
         _ -> {
             let step: Result = match nodes[id].kind in |tree|::Kind::Element {
-                true -> element(entries, groups, live, bytes, id, nodes[id]),
+                true -> element(entries, |tree|::bytes(store), id, nodes[id]),
                 false -> Result::Ready
             };
             match step in Result::Ready {
-                true -> walk(nodes, bytes, entries, groups, live, |traversal|::next(nodes, pos, 0), remaining - 1),
+                true -> walk(store, entries, |traversal|::next(nodes, pos, 0), remaining - 1),
                 false -> step
+            }
+        }
+    };
+    result
+}
+
+// Allocation order follows insertion for parsed inputs. Foster parenting
+// can move a later radio before an earlier one in the final DOM. Replay
+// only the connected inputs identified by the document walk.
+machine inputs(
+    store: @|tree|::Store,
+    entries: @mutable [|forms|::Entry],
+    groups: @mutable Groups,
+    live: @[|input_state|::Row],
+    id: u64
+) -> Result
+    requires id <= entries.length
+    terminates by entries.length - id
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let result: Result = match {
+        id == entries.length -> Result::Ready,
+        id >= nodes.length -> Result::Invalid,
+        !entries[id].input -> inputs(store, entries, groups, live, id + 1),
+        _ -> {
+            let end: u64 = nodes[id].stop;
+            let name: u64 = nodes[id].name_end;
+            match {
+                name >= end || end > bytes.length -> Result::Invalid,
+                _ ->
+                    match control(store, entries, groups, live, @bytes[..end], id, name + 1) {
+                        Result::Ready -> inputs(store, entries, groups, live, id + 1),
+                        Result::Invalid -> Result::Invalid,
+                        Result::Unsupported -> Result::Unsupported
+                    }
             }
         }
     };
@@ -159,10 +210,15 @@ public machine build(
     reaches none
 {
     let nodes: @[|tree|::Node] = |tree|::nodes(store);
-    mutable groups: [|radios|::Group; 256];
+    mutable groups: Groups;
     let result: Result = match {
         nodes.length == 0 || entries.length != nodes.length || (live.length != 0 && live.length != nodes.length) -> Result::Invalid,
-        _ -> walk(nodes, |tree|::bytes(store), entries, @mutable groups[..], live, |traversal|::document(nodes), nodes.length - 1)
+        _ ->
+            match walk(store, entries, |traversal|::document(nodes), nodes.length - 1) {
+                Result::Ready -> inputs(store, entries, @mutable groups, live, 0),
+                Result::Invalid -> Result::Invalid,
+                Result::Unsupported -> Result::Unsupported
+            }
     };
     result
 }

@@ -176,13 +176,35 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(html, '[selected]:not(:checked)'), [8])
         self.assertEqual(query(html, 'select:disabled > option:checked'), [6])
 
+    def test_radio_form_owner(self):
+        radio = '<input type=radio name=x checked>'
+        linked = '<input type=radio name=x checked form=f>'
+        form = '<form id=f>'
+        self.assertEqual(query(form + '</form>' + linked, ':checked'), [4])
+        self.assertEqual(query(form + radio + '</form>' + linked, ':checked'), [5])
+        self.assertEqual(query('<b id=f></b>' + form + radio + '</form>' + linked, ':checked'),
+                         [5, 6])
+        for attrs, expected in [('checked form=""', [6]), ('form="" checked', [4, 6])]:
+            html = form + radio + f'<input type=radio name=x {attrs}></form>' + radio
+            self.assertEqual(query(html, ':checked'), expected)
+        fostered = ('<table><tr><td><input name=x checked type=radio></td></tr>'
+                    '<input type=radio name=x checked></table>')
+        self.assertEqual(query(fostered, ':checked'), [3])
+        # A future form cannot restore checkedness lost before its insertion.
+        self.assertEqual(query(linked + radio + form + '</form>', ':checked'), [4])
+        self.assertEqual(query(linked + form + '</form>' + radio, ':checked'), [3, 5])
+
     def test_checked_limits(self):
         groups = ''.join(f'<input type=radio name=g{i} checked>' for i in range(256))
         self.assertEqual(query(groups, ':checked'), list(range(3, 259)))
         self.assertEqual(query(groups + '<input type=radio name=g255 checked>', ':checked'),
                          [*range(3, 258), 259])
+        refs = ''.join(f'<input type=radio name=x checked form=f{i}>' for i in range(64))
+        self.assertEqual(query(refs, ':checked'), [66])
+        self.assertEqual(query(refs + '<input type=radio name=x checked form=f0>', ':checked'),
+                         [67])
         for html in (groups + '<input type=radio name=overflow checked>',
-                     '<form id=f></form><input form=f type=radio name=a checked>'):
+                     refs + '<input type=radio name=x checked form=overflow>'):
             self.assertEqual(query(html, 'html'), [0])
             result = run([ROOT / 'build/chromatic', 'query', 'html, :checked'],
                          input=html.encode(), stdout=PIPE, timeout=5)

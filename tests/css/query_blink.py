@@ -1,5 +1,5 @@
 """Compare native query results with querySelectorAll on pinned Chromium."""
-from itertools import product
+from itertools import permutations, product
 from random import Random
 import unittest
 
@@ -130,6 +130,53 @@ class DocumentQueries(unittest.TestCase):
                         'p:lang(en) > i:nth-child(1)', 'div:lang(fr) p:lang(fr)'])
         self.compare([{"html": "<!doctype html>" + prefix + body, "selectors": queries}
                       for prefix in prefixes])
+
+    def test_radio_attribute_order(self):
+        # Chromium can clear an ancestor group's existing selection before
+        # applying form= to a checked, named radio. Cover each token order.
+        attrs = ('type=radio', 'name=x', 'checked', 'form=g')
+        inputs = []
+        for nested in (False, True):
+            parts = []
+            selectors = []
+            for i, order in enumerate(permutations(attrs)):
+                radios = ('<input type=radio name=x checked><input ' + ' '.join(order) + '>')
+                if nested:
+                    radios = '<form>' + radios + '</form>'
+                fixture = f'<div id=d{i}><form id=g></form>{radios}</div>'
+                parts.append(fixture.replace('name=x', f'name=x{i}')
+                             .replace('id=g', f'id=g{i}').replace('form=g', f'form=g{i}'))
+                selectors.append(f'#d{i} :checked')
+            inputs.append({'html': '<!doctype html>' + ''.join(parts), 'selectors': selectors})
+        self.compare(inputs)
+
+    def test_radio_form_owner(self):
+        radio = '<input type=radio name=x checked>'
+        linked = '<input type=radio name=x checked form=f>'
+        form = '<form id=f>'
+        fixtures = [
+            form + radio + '</form>' + linked,
+            linked + form + radio + '</form>',
+            linked + radio + form + '</form>',
+            radio + linked + form + '</form>',
+            form + radio + '<input type=radio name=x checked form=""></form>' + radio,
+            '<div id=f></div>' + form + radio + '</form>' + linked,
+            linked + '<input type=radio name=x checked form=missing>',
+            linked + '<input type=radio name=x checked form=g>' + form + '</form><form id=g></form>',
+            linked + form + '</form>' + radio,
+            form + radio + '</form><input type=radio name=x checked form=F>',
+            '<template><div id=f></div></template>' + form + radio + '</form>' + linked,
+            form + radio + '</form>' + form + radio + '</form>' + linked,
+            '<form id=雪>' + radio + '</form><input type=radio name=x checked form=&#38634;>',
+            form + radio + '</form><form>' + linked + radio + '</form>',
+            '<table><form id=f></form><div id=f></div></table>' + linked + radio,
+            linked + form + '</form>' + radio + linked,
+            '<table><tr><td>' + radio + '</td></tr>' + radio + '</table>',
+        ]
+        selectors = [':checked', 'input:not(:checked)', '[form]:checked', 'form :checked',
+                     ':checked ~ input', ':checked:last-of-type']
+        for prefix in ('', '<!doctype html>'):
+            self.compare([{'html': prefix + html, 'selectors': selectors} for html in fixtures])
 
     def test_checked(self):
         sizes = ('', '0', '1', '+02x', '-2', '02', '2px', ' 2', '1.2', '2147483647',

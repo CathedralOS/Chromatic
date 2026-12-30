@@ -1,3 +1,4 @@
+use subsystems/dom/attributes.omg;
 use subsystems/html/forms/state.omg as forms;
 
 // Only checked radios with a nonempty name compete. Bound both scratch
@@ -9,13 +10,30 @@ public data Group [copy] {
     winner: u64;
 }
 
-public machine mark(
+// Until a referenced form is inserted, its radios compete with other
+// unowned radios. A later form can move a winner into its own group,
+// but cannot restore a radio that has already lost checkedness.
+machine active(
+    inserted: u64,
+    target: u64
+) -> u64
+    reaches none
+{
+    let current: u64 = match target < inserted {
+        true -> target,
+        false -> 0
+    };
+    current
+}
+
+machine update(
     entries: @mutable [|forms|::Entry],
     groups: @mutable [Group],
     bytes: @[u8],
     id: u64,
     start: u64,
-    stop: u64
+    stop: u64,
+    clear_only: bool8
 ) -> bool8
     requires id < entries.length, start <= stop, stop <= bytes.length
     terminates by groups.length
@@ -23,14 +41,15 @@ public machine mark(
 {
     let owner: u64 = entries[id].form;
     let ok: bool8 = match {
-        groups.length == 0 -> false,
+        groups.length == 0 -> clear_only,
         _ -> {
             let group: Group = groups[0];
             let a: u64 = group.start;
             let b: u64 = group.stop;
             match {
                 group.winner >= entries.length || a > b || b > bytes.length -> false,
-                group.winner != 0 && (group.form != owner || @bytes[a..b] != @bytes[start..stop]) -> mark(entries, @mutable groups[1..], bytes, id, start, stop),
+                group.winner != 0 && (active(id, group.form) != active(id, owner) || @bytes[a..b] != @bytes[start..stop]) ->
+                    update(entries, @mutable groups[1..], bytes, id, start, stop, clear_only),
                 _ -> {
                     match group.winner != 0 {
                         true -> {
@@ -38,11 +57,54 @@ public machine mark(
                         },
                         false -> {}
                     };
-                    groups[0] = Group { form: owner, start: start, stop: stop, winner: id };
-                    entries[id].checked = true;
+                    match clear_only {
+                        true -> {},
+                        false -> {
+                            groups[0] = Group { form: owner, start: start, stop: stop, winner: id };
+                            entries[id].checked = true;
+                        }
+                    };
                     true
                 }
             }
+        }
+    };
+    ok
+}
+
+// Blink applies attributes in token order. If name and checked precede
+// the form attribute, the parser's ancestor form can lose its previous
+// checked radio before reassociation. An unowned radio only joins a
+// document group when inserted.
+public machine mark(
+    entries: @mutable [|forms|::Entry],
+    groups: @mutable [Group],
+    bytes: @[u8],
+    id: u64,
+    end: u64,
+    offset: u64,
+    start: u64,
+    stop: u64,
+    form: u64,
+    position: u64
+) -> bool8
+    requires id < entries.length, offset <= end, end <= bytes.length, start <= stop, stop <= bytes.length
+    reaches none
+{
+    let ancestor: u64 = entries[id].form;
+    let early: bool8 = match {
+        ancestor == 0 || ancestor == form || start >= position -> false,
+        _ ->
+            match |attributes|::lookup(@bytes[..end], "checked", offset) {
+                |attributes|::Lookup::Value { start as checked, stop as _ } -> checked < position,
+                _ -> false
+            }
+    };
+    let ok: bool8 = match {
+        early && !update(entries, groups, bytes, id, start, stop, true) -> false,
+        _ -> {
+            entries[id].form = form;
+            update(entries, groups, bytes, id, start, stop, false)
         }
     };
     ok

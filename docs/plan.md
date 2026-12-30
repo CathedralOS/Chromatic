@@ -197,6 +197,8 @@ selectors ending at EOF agree on 36/36 queries with complete tokens.
 Terminal `::slotted()` agrees on 36/36 further queries. The
 [checkedness index](rendering.md#checkedness) agrees on 192/192 local
 comparisons, with a separate two-backend test for live checkbox input.
+Explicit form owners and radio attribute order agree on 252/252 further
+queries across 36 documents.
 The [sibling index](rendering.md#typed-sibling-cost) skips sorting for
 untyped positions. Independent scratch tables limit each query to the
 positions its compounds require. Next expand coverage of functional
