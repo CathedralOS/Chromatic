@@ -1,6 +1,7 @@
 // The native suite runs without a Chromium installation.
 import './native/sessions.mjs';
 import './native/bindings.mjs';
+import './agent/drivers.mjs';
 
 import {test} from 'node:test';
 import {checkControlNames} from './agent/names.mjs';

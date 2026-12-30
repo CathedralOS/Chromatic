@@ -147,6 +147,17 @@ projection. With no live rows, HTML derives state from markup. The
 empty or nonempty state of the edited value to validation. CSS needs
 no access to the editor or its buffers.
 
+The [page queue](../tools/automation/page.mjs) presents one control API.
+The [native driver](../tools/automation/controls/native.mjs) translates
+requests into framed operations and resolves handles against a private
+[control snapshot](../tools/automation/controls/snapshots.mjs). The
+[Chromium driver](../tools/automation/controls/chromium.mjs) binds each
+handle to an accessibility node and its DOM identity. The drivers
+share an explicit [key list](../tools/automation/controls/keys.mjs).
+Each session owns its transport, timeout and document lifetime. Closing
+a document invalidates its control handles. Link and query handles
+stay separate and grant no input access.
+
 Shared web primitives belong in [Infra](../source/subsystems/infra/ascii.omg).
 For example, the HTML tokenizer receives normalized newlines, while a
 decoded attribute can contain CR. Both use the Infra definition of ASCII

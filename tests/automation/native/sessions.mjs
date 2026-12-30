@@ -4,7 +4,7 @@ import {subscribe, unsubscribe} from 'node:diagnostics_channel';
 import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 import {inflateSync} from 'node:zlib';
-import {controlSnapshots} from '../../../tools/automation/controls.mjs';
+import {controlSnapshots} from '../../../tools/automation/controls/snapshots.mjs';
 import {delta, withBrowser} from '../../../tools/automation/agent.mjs';
 
 const backend = 'native';
