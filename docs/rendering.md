@@ -502,8 +502,9 @@ ID used by accessibility snapshots to the [selector engine](../source/subsystems
 [`:focus`](https://drafts.csswg.org/selectors-4/#the-focus-pseudo) matches that
 element throughout a query, including in relative selectors. Element scope
 and the fragment target are independent. The static diagnostic and a fresh
-native session have no focused control. Only successful actions on supported
-text fields and checkboxes establish native focus.
+native session have no focused control. Successful explicit focus,
+text editing and checkbox activation set focus. A read-only field
+can take focus even though it rejects edits.
 
 [`:focus-within`](https://drafts.csswg.org/selectors-4/#the-focus-within-pseudo)
 also matches the ancestors of that element. Only compounds that request

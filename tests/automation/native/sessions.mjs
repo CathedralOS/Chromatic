@@ -199,6 +199,8 @@ test('activation rejects out-of-scope, disabled, wrapped and unsupported control
       const unsupported = await open(html);
       const original = await unsupported.snapshot();
       const handle = original.nodes[0].handle;
+      await assert.rejects(unsupported.focus(handle), /Unsupported native control geometry/);
+      assert.equal(await unsupported.query(':focus'), null);
       await assert.rejects(unsupported.click(handle), /Unsupported native control geometry/);
       await assert.rejects(unsupported.press(handle, 'Space'), /Unsupported native control geometry/);
       assert.deepEqual(await unsupported.snapshot(), original);
