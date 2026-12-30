@@ -4,18 +4,18 @@
 import {spawn} from 'node:child_process';
 import {reader} from './reader.mjs';
 
-function runSocket(executable, origin, peer, caFile, address, run, protocol) {
+function runSocket(executable, origin, peer, caFile, address, run, protocol, deflate) {
   const child = spawn(executable, [origin, peer, caFile, 'socket'],
     {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const exited = new Promise(resolve => child.once('close', resolve));
-  return exchangeSocket(child, reader(child.stdout), exited, run, address, undefined, protocol);
+  return exchangeSocket(child, reader(child.stdout), exited, run, address, undefined, protocol, deflate);
 }
 
 export function profileSession(child, read, exited, run, stop) {
   return exchangeSocket(child, read, exited, run, undefined, stop).session();
 }
 
-function exchangeSocket(child, read, exited, run, address, stop, protocol = '') {
+function exchangeSocket(child, read, exited, run, address, stop, protocol = '', deflate = false) {
   const shared = address === undefined;
   const closed = Promise.withResolvers();
   const open = Promise.withResolvers();
@@ -78,6 +78,7 @@ function exchangeSocket(child, read, exited, run, address, stop, protocol = '') 
 
   const socket = Object.freeze({
     protocol,
+    deflate,
     async send(value) {
       check();
       if (sender) throw new Error('Another send is pending');
@@ -111,9 +112,9 @@ function exchangeSocket(child, read, exited, run, address, stop, protocol = '') 
         const bytes = Buffer.from(address);
         const header = Buffer.alloc(4);
         header.writeUInt32BE(bytes.length);
-        if (protocol) {
+        if (protocol || deflate) {
           const offer = Buffer.alloc(4 + protocol.length);
-          offer.writeUInt32BE(8192 + protocol.length);
+          offer.writeUInt32BE((deflate ? 16384 : 8192) + protocol.length);
           offer.write(protocol, 4, 'ascii');
           child.stdin.write(offer);
         }
@@ -146,7 +147,7 @@ function exchangeSocket(child, read, exited, run, address, stop, protocol = '') 
   return {abort, session, exited};
 }
 
-export function socketGroup(executable, origin, peer, caFile, protocol) {
+export function socketGroup(executable, origin, peer, caFile, protocol, deflate) {
   const children = new Set();
   let ended = false;
   function abort() {
@@ -160,7 +161,7 @@ export function socketGroup(executable, origin, peer, caFile, protocol) {
       if (typeof run !== 'function' || typeof url !== 'string' || !url.isWellFormed() ||
           !url.startsWith('wss://' + origin.slice(8) + '/') || /[\0-\x20#]/.test(url) ||
           Buffer.byteLength(url) > 4606) throw new TypeError('Invalid WebSocket request');
-      const child = runSocket(executable, origin, peer, caFile, url, run, protocol);
+      const child = runSocket(executable, origin, peer, caFile, url, run, protocol, deflate);
       children.add(child);
       try {
         return await child.session();

@@ -30,6 +30,15 @@ if (mode === 'protocol') {
   }
   grant.webSocketProtocol = 'chat.v2';
 }
+if (mode === 'compressed' || mode === 'compressed-protocol') {
+  await assert.rejects(withOrigin({...grant, webSocketDeflate: true}, assert.fail), /compression grant/);
+  grant.webSockets = true;
+  grant.webSocketDeflate = true;
+  if (mode === 'compressed-protocol') grant.webSocketProtocol = 'chat.v2';
+  for (const invalid of [{credentials: 'same-origin'}, {webSocketDeflate: 1}, {profileSocket: origin}]) {
+    await assert.rejects(withOrigin({...grant, ...invalid}, assert.fail), /compression grant/);
+  }
+}
 if (mode === 'socket') grant.webSockets = true;
 if (mode === 'socket' || mode === 'pool' || mode === 'pages' || mode === 'ordered' || mode === 'styled') grant.credentials = 'same-origin';
 
@@ -164,6 +173,31 @@ await withOrigin(grant, async browser => {
     });
     return;
   }
+  if (grant.webSocketDeflate) {
+    const target = origin.replace('https:', 'wss:');
+    let opened = 0;
+    for (const path of ['/declined', '/context']) {
+      await assert.rejects(browser.withSocket(target + path, () => opened++), /WebSocket/);
+    }
+    assert.equal(opened, 0);
+    await browser.withSocket(target + '/compressed', async socket => {
+      assert.equal(socket.deflate, true);
+      assert.equal(socket.protocol, grant.webSocketProtocol || '');
+      const message = 'hello Ω'.repeat(2048);
+      await socket.send(message);
+      assert.equal(await socket.receive(), message);
+      const binary = Buffer.alloc(8192, 241);
+      await socket.send(binary);
+      assert.deepEqual(Buffer.from(await socket.receive()), binary);
+    });
+    await assert.rejects(browser.withSocket(target + '/large', async socket => {
+      opened++;
+      await socket.receive();
+      assert.fail('oversized message reached caller');
+    }), /WebSocket/);
+    assert.equal(opened, 1);
+    return;
+  }
   if (mode === 'socket') {
     const target = origin.replace('https:', 'wss:');
     const page = await browser.openURL(origin + '/doc');
@@ -173,6 +207,7 @@ await withOrigin(grant, async browser => {
     let closed;
     const result = await browser.withSocket(target + '/chat?cursor=1', async chat => {
       assert.equal(chat.protocol, '');
+      assert.equal(chat.deflate, false);
       closed = chat;
       assert.equal(await chat.receive(), 'hello 🌍');
       const first = chat.receive();

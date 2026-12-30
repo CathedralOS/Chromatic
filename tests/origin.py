@@ -7,6 +7,7 @@ from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.events import RequestReceived
 from websockets.sync.server import serve as websocket_server
+from websockets.extensions.permessage_deflate import ServerPerMessageDeflateFactory
 from websockets.exceptions import ConnectionClosed
 from http import HTTPStatus
 from base64 import b64encode
@@ -417,6 +418,72 @@ class Origin(unittest.TestCase):
                                      ("/missing", "/changed", "/duplicate", "/ok")])
         self.assertEqual(offers, [(["chat.v2"], [])] * 4)
         self.assertEqual(delivered, [("/ok", "chat.v2", "hello Ω")])
+
+    def test_socket_compression(self):
+        self.peer = "127.0.0.1"
+        self.seen = []
+        offers = []
+        delivered = []
+        frames = []
+
+        class Observe(ServerPerMessageDeflateFactory):
+            def process_request_params(self, params, accepted_extensions):
+                response, extension = super().process_request_params(params, accepted_extensions)
+                decode = extension.decode
+
+                def observe(frame, **options):
+                    if frame.opcode in (1, 2):
+                        frames.append((frame.opcode, frame.rsv1, len(frame.data)))
+                    return decode(frame, **options)
+
+                extension.decode = observe
+                return response, extension
+
+        def on_request(connection, request):
+            fields = request.headers
+            self.seen.append((request.path, fields["Host"], fields.get("Cookie")))
+            offers.append(fields.get_all("Sec-WebSocket-Extensions"))
+
+        def on_response(connection, request, response):
+            if request.path in ("/declined", "/context"):
+                del response.headers["Sec-WebSocket-Extensions"]
+                if request.path == "/context":
+                    response.headers["Sec-WebSocket-Extensions"] = "permessage-deflate"
+            return response
+
+        def echo(connection):
+            try:
+                if connection.request.path == "/large":
+                    connection.send("X" * 16385)
+                for message in connection:
+                    delivered.append((connection.request.path, connection.subprotocol, message))
+                    connection.send([message[:1001], message[1001:]])
+            except ConnectionClosed:
+                pass
+
+        extension = Observe(server_no_context_takeover=True, client_no_context_takeover=True)
+        for protocol in (None, "chat.v2"):
+            with websocket_server(echo, self.peer, 0, ssl=self.context, compression=None, extensions=[extension],
+                                  subprotocols=[protocol] if protocol else None, process_request=on_request,
+                                  process_response=on_response, close_timeout=2) as server:
+                self.seen = []
+                self.authority = f"browser.invalid:{server.socket.getsockname()[1]}"
+                self.origin = "https://" + self.authority
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    self.run_agent("compressed-protocol" if protocol else "compressed")
+                finally:
+                    server.shutdown()
+                    thread.join(3)
+            self.assertEqual(self.seen, [(path, self.authority, None) for path in
+                                         ("/declined", "/context", "/compressed", "/large")])
+        self.assertEqual(len(offers), 8)
+        self.assertTrue(all(len(values) == 1 and values[0].split(";")[0] == "permessage-deflate" for values in offers))
+        self.assertEqual(delivered, [("/compressed", protocol, value) for protocol in (None, "chat.v2")
+                                     for value in ("hello Ω" * 2048, bytes([241]) * 8192)])
+        self.assertEqual([(opcode, compressed) for opcode, compressed, size in frames], [(1, True), (2, True)] * 2)
+        self.assertTrue(all(size < 256 for opcode, compressed, size in frames))
 
     def test_websocket(self):
         self.peer = "127.0.0.1"

@@ -121,7 +121,11 @@ function resolverArguments(config) {
 
 export async function withOrigin(options, run) {
   const {backend, origin, peer, connectProxy, caFile, credentials = 'omit', stylesheets = false, pageCache = false,
-    webSockets = false, webSocketProtocol, serverEvents = false, profileSocket, profileEventSource, http3Source, signal} = options;
+    webSockets = false, webSocketProtocol, webSocketDeflate = false, serverEvents = false, profileSocket, profileEventSource, http3Source, signal} = options;
+  if (typeof webSocketDeflate !== 'boolean' || (webSocketDeflate &&
+      (webSockets !== true || credentials !== 'omit' || profileSocket !== undefined))) {
+    throw new TypeError('Invalid WebSocket compression grant');
+  }
   if (webSocketProtocol !== undefined && (webSockets !== true || typeof webSocketProtocol !== 'string' ||
       webSocketProtocol.length < 1 || webSocketProtocol.length > 128 || /[^a-zA-Z0-9!#$%&'*+.^_`|~-]/.test(webSocketProtocol))) {
     throw new TypeError('Invalid WebSocket protocol grant');
@@ -189,7 +193,7 @@ export async function withOrigin(options, run) {
   else if (stylesheets && !tunnel) args.push('styles');
   const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
   const streams = serverEvents && eventSources(executable, origin, peer, caFile);
-  const sockets = webSockets && socketGroup(executable, origin, peer, caFile, webSocketProtocol);
+  const sockets = webSockets && socketGroup(executable, origin, peer, caFile, webSocketProtocol, webSocketDeflate);
   const read = reader(child.stdout);
   const journal = networkJournal();
   let serial = 0;
