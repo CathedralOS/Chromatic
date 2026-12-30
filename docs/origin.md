@@ -36,7 +36,7 @@ cannot be undone. Session state is held in memory only.
 `openURL` and `navigateURL` accept absolute URLs. Network normalizes text,
 applies HSTS and checks the grant at every hop. A cleartext URL can only
 proceed if a learned rule upgrades it to the granted HTTPS origin. At
-most five same-origin redirects are followed. Fragments do not reach the
+most five redirects are followed. By default, all stay on one origin. Fragments do not reach the
 server. `follow` resolves a link handle against the current document.
 Edits to the returned link metadata cannot change its destination.
 Replacing the content locally removes the navigation base. Offline
@@ -62,7 +62,7 @@ and a 35-second transport watchdog per navigation once dequeued.
 Add `pageCache: true` to a numeric HTTPS grant to share up to four
 responses across pages in one origin session. Each visit still checks
 the active profile, peer, partition, HSTS and exact URL including its
-query. No entry survives the session. Use this mode on its own.
+query. No entry survives the session. The optional navigation grants below extend this mode.
 Proxies, DNSSEC, QUIC, linked sheets, page groups and other optional
 origin services are unavailable together with the cache.
 
@@ -81,6 +81,23 @@ with `no-store` stay out of the cache. A selected cookie bypasses reuse.
 An accepted cookie change invalidates stored bodies. A failed validation
 cannot authorize stale data. Each network hop has a five-second provider
 I/O timeout. The launcher still limits the whole navigation to 35 seconds.
+
+## Additional navigation origins
+
+A caller can grant [additional HTTPS destinations](../targets/origin/destinations.omg)
+for anonymous top-level pages. Supply `pageCache: true`, leave credentials
+at `omit` and pass `navigationOrigins` as one to seven extra pairs of
+canonical origin and numeric peer. Each entry authorizes **all paths**
+on that origin. The entire list shares one CA file. Only grant trusted
+content, including all destinations reached by following links.
+
+Both processes take a snapshot at startup. The worker checks each typed
+URL, link and redirect, then the adapter checks the reported final origin.
+The initial URL must use HTTPS. A redirect must resolve to HTTPS after
+HSTS processing. Cookies are disabled, including on same-origin hops.
+Switching origins drops cached pages, even if a later hop fails.
+History and relative links use the final URL. Other profile services
+remain unavailable. See the [example](../tools/automation/README.md#follow-links-across-approved-origins).
 
 ## Explicit CONNECT proxy
 
@@ -154,7 +171,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/f0b273df12f0404c28125b2136f93331748dada4/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/d7628ce7b0517730b949abfedac932177983a056/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -488,7 +505,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/f0b273df12f0404c28125b2136f93331748dada4/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/d7628ce7b0517730b949abfedac932177983a056/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
