@@ -495,6 +495,17 @@ skips detached content. See the [HTML fragment algorithm](https://html.spec.what
 The resolver and `:target` accept mixed namespaces. Scrolling and
 history remain open.
 
+### Focus in document queries
+
+The [session](../source/application/session.omg) supplies the focused control
+ID used by accessibility snapshots to the [selector engine](../source/subsystems/css/query.omg).
+[`:focus`](https://drafts.csswg.org/selectors-4/#the-focus-pseudo) matches that
+element throughout a query, including in relative selectors. Element scope
+and the fragment target are independent. The static diagnostic and a fresh
+native session have no focused control. Only successful actions on supported
+text fields and checkboxes establish native focus. Tab traversal, autofocus,
+focus events and focus styling remain open.
+
 ### Placeholder display
 
 The [placeholder pass](../source/subsystems/html/forms/placeholder.omg)

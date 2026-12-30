@@ -15,6 +15,12 @@ def query(source, selector, *, psi=False):
 
 
 class SelectorQueries(unittest.TestCase):
+    def test_static_document_has_no_focused_control(self):
+        source = '<input><input type="checkbox" checked>'
+        self.assertEqual(query(source, ':focus'), [])
+        self.assertEqual(query(source, 'input:not(:FOCUS)'), [3, 4])
+        self.assertEqual(query(source, 'body:has(> :focus)'), [])
+
     def test_foreign_elements(self):
         source = ('<!doctype html><a>HTML</a><svg><a class=Blue></a><lineargradient/>'
                   '<a id=Two></a><foreignObject><div></div></foreignObject></svg>'
