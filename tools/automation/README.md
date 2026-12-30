@@ -16,6 +16,20 @@ while closing the old document invalidates the page.
 This operation takes HTML directly. It does not fetch a URL, preserve
 storage or create a navigation history entry.
 
+## Read the document title
+
+`await page.title()` reads the current HTML document in command order.
+It returns the first connected HTML title with ASCII whitespace stripped
+and collapsed. A missing or empty title returns the empty string. The
+result is untrusted page data. Both backends reject results above 65,536
+UTF-8 bytes and keep the page usable.
+
+```js
+const page = await browser.open('<title>  News &amp;   weather </title>');
+console.log(await page.title()); // News & weather
+await page.close();
+```
+
 ## Query document elements
 
 ```js
@@ -317,7 +331,10 @@ from the repository root. All multi-byte integers use big-endian byte order.
     zero byte. A present attribute gives byte 1 followed by its UTF-8
     value. Invalid targets or excessive values return status 65 without
     a payload. Truncation or oversized request fields end the session.
-12. Send ASCII `Q` or close stdin to release the document. No response follows.
+12. Send ASCII `I` without a payload for the document title. The response
+    contains up to 65,536 UTF-8 bytes after normalization. Missing titles
+    give an empty success frame. Excess text returns status 65.
+13. Send ASCII `Q` or close stdin to release the document. No response follows.
 
 A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.

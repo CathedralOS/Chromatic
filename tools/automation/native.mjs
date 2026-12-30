@@ -113,6 +113,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
   }
 
   const page = {
+    title: () => timed(async () => decodeText(await exchange('I'), 'Document title')),
     queryAll: selector => timed(async () => {
       const payload = await exchange(queryRequest(selector));
       if (!payload) throw new Error('Unsupported native selector, document or query limit');

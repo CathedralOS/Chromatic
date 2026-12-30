@@ -11,8 +11,8 @@ export function textRequest(id) {
   return request;
 }
 
-export function decodeText(payload) {
-  if (!payload || payload.length > textLimit) throw new RangeError('Element text exceeds 65536 UTF-8 bytes');
+export function decodeText(payload, label = 'Element text') {
+  if (!payload || payload.length > textLimit) throw new RangeError(`${label} exceeds 65536 UTF-8 bytes`);
   return new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(payload);
 }
 
@@ -103,6 +103,24 @@ export function querySnapshots(backend) {
 export function chromiumQueries(page) {
   const snapshots = querySnapshots('chromium');
   let nodeId;
+  async function title() {
+    // Read the DOM getter directly. CDP target metadata can contain a URL
+    // fallback and named document properties can shadow the title.
+    const {result, exceptionDetails} = await page('Runtime.evaluate', {
+      expression: `(() => {
+        const value = Object.getOwnPropertyDescriptor(Document.prototype, 'title').get.call(document);
+        return value.length > ${textLimit} ? false : value;
+      })()`,
+      returnByValue: true,
+    });
+    if (exceptionDetails) throw new Error('Could not read document title');
+    if (result.value === false ||
+        (typeof result.value === 'string' && Buffer.byteLength(result.value) > textLimit)) {
+      throw new RangeError('Document title exceeds 65536 UTF-8 bytes');
+    }
+    if (typeof result.value !== 'string') throw new Error('Invalid document title');
+    return result.value;
+  }
   async function queryAll(selector) {
     validate(selector);
     nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
@@ -145,5 +163,5 @@ export function chromiumQueries(page) {
     validateName(name);
     return read(handle, name);
   }
-  return {queryAll, textContent: handle => read(handle, null), getAttribute, clear: snapshots.clear};
+  return {title, queryAll, textContent: handle => read(handle, null), getAttribute, clear: snapshots.clear};
 }
