@@ -42,6 +42,11 @@ export function attributeNSRequest(id, namespace, local) {
   return fieldsRequest(78, id, [namespaceValue(namespace), local]); // N
 }
 
+export function tagRequest(name) {
+  validateName(name, 'Tag name');
+  return fieldsRequest(87, null, [name]); // W
+}
+
 export function tagNSRequest(namespace, local) {
   validateName(local, 'Local name');
   return fieldsRequest(85, null, [namespaceValue(namespace), local]); // U
@@ -181,11 +186,19 @@ export function chromiumQueries(page) {
       await page('Runtime.releaseObjectGroup', {objectGroup});
     }
   }
-  // DOM collections are live. Take the ordinal snapshot inside one call
-  // and bind the selected elements to the same CDP IDs as CSS queries.
+  async function getElementsByTagName(name) {
+    validateName(name, 'Tag name');
+    return collectTags(null, name);
+  }
   async function getElementsByTagNameNS(namespace, local) {
     validateName(local, 'Local name');
-    const uri = namespaceValue(namespace);
+    return collectTags(namespaceValue(namespace), local);
+  }
+  // DOM collections are live. Take the ordinal snapshot inside one call
+  // and bind the selected elements to the same CDP IDs as CSS queries.
+  // A null argument here selects the qualified-name API. A null
+  // namespace from the caller has already become an empty string.
+  async function collectTags(uri, local) {
     nodeId ??= (await page('DOM.getDocument', {depth: 0})).root.nodeId;
     const objectGroup = randomUUID();
     try {
@@ -193,7 +206,9 @@ export function chromiumQueries(page) {
       const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
         objectId: object.objectId, objectGroup, returnByValue: true,
         functionDeclaration: `function (uri, local) {
-          const matches = Document.prototype.getElementsByTagNameNS.call(this, uri, local);
+          const matches = uri === null
+            ? Document.prototype.getElementsByTagName.call(this, local)
+            : Document.prototype.getElementsByTagNameNS.call(this, uri, local);
           if (matches.length > 256) return null;
           if (!matches.length) return [];
           const all = Document.prototype.querySelectorAll.call(this, '*');
@@ -206,7 +221,7 @@ export function chromiumQueries(page) {
         }`,
         arguments: [{value: uri}, {value: local}],
       });
-      if (exceptionDetails) throw new Error('Could not read elements by namespace');
+      if (exceptionDetails) throw new Error('Could not read elements by tag name');
       if (result.value === null) throw new RangeError('Query exceeds 256 matches');
       if (!Array.isArray(result.value)) throw new Error('Invalid element ordinals');
       if (!result.value.length) return snapshots.project([]);
@@ -275,7 +290,8 @@ export function chromiumQueries(page) {
     return read(handle, local, namespaceValue(namespace));
   }
   return {
-    title, getElementById, getElementsByTagNameNS, query, queryAll, textContent: handle => read(handle, null),
+    title, getElementById, getElementsByTagName, getElementsByTagNameNS, query, queryAll,
+    textContent: handle => read(handle, null),
     getAttribute, getAttributeNS, clear: snapshots.clear,
   };
 }
