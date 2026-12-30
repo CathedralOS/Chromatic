@@ -205,6 +205,10 @@ export async function withNative(run, fixtures, profile, origin) {
       ...(origin && {
         transportRevision: origin.revision,
         networkEvents: origin.events,
+        ...(origin.eventSource && {eventSource: (url, options) => {
+          assertActive();
+          return origin.eventSource(url, options);
+        }}),
         ...(origin.withSocket && {withSocket: (url, fn) => {
           assertActive();
           return origin.withSocket(url, fn);

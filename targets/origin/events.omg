@@ -1,0 +1,85 @@
+// One pin and one path per subscription. A separate worker keeps the
+// navigation loop available while the stream is waiting or reconnecting.
+use {chromatic_engine}/application/frame.omg;
+use {network_hosted_eventsource}/session.omg as events;
+use {network_eventsource}/schedule.omg;
+use {network_sse}/stream.omg;
+use {network_hosted_http}/pinning.omg;
+use {system}/time/time_host.omg as timer;
+use channel.omg;
+
+const RETRY: |schedule|::Policy = |schedule|::Policy {
+    initial_ms: 3000,
+    minimum_ms: 100,
+    maximum_ms: 30000,
+    max_attempts: 16
+};
+const LIMITS: |events|::Limits = |events|::Limits {
+    header_ms: 5000,
+    idle_ms: 30000,
+    total_ms: 300000,
+    max_encoded: 4194304,
+    max_decoded: 16777216
+};
+
+machine run(
+    route: |pinning|::Destination,
+    origin: @[u8],
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable address: [u8; 4363];
+    mutable subscription: |events|::Subscription;
+    mutable count: u64;
+    let ready: bool8 = match blocks? |frame|::read_field(@mutable address[..]) {
+        |frame|::Integer::Ready { size } ->
+            size > 0 && size <= 4363 && |events|::open_to(route, 0, @mutable subscription, 1, origin, @address[..size], ca, RETRY, |events|::now() +| 300000),
+        _ -> false
+    };
+    transition ready {
+        false -> 77,
+        true -> blocks? listen(route, origin, ca, @mutable subscription, @mutable count)
+    }
+}
+
+machine listen(
+    route: |pinning|::Destination,
+    origin: @[u8],
+    ca: @[u8],
+    subscription: @mutable |events|::Subscription,
+    count: @mutable u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let result: |events|::Result = blocks? |events|::publish::<u64, deliver>(route, subscription, count, 1, origin, ca, LIMITS);
+    let delay: u64 = result.due -| |events|::now();
+    let retry: bool8 = result.phase == |schedule|::WAITING && delay <= 30000;
+    match retry && delay > 0 && delay <= 30000 {
+        true -> blocks? |timer|::TimeHost::sleep(delay as u32),
+        false -> {}
+    };
+    let done: bool8 = result.phase == |schedule|::CLOSED && result.status == 204 && |channel|::emit(0, "");
+    transition {
+        done -> 0,
+        retry -> blocks? listen(route, origin, ca, subscription, count),
+        _ -> 74
+    }
+}
+
+// Never pass a partial event to the caller. A short write terminates the
+// subscription and the reader discards any unfinished three-frame group.
+machine deliver(
+    count: @mutable u64,
+    message: @|stream|::Event
+) -> bool8 {
+    let id_length: u64 = message.id.length;
+    let kind_length: u64 = message.kind_length;
+    let length: u64 = message.length;
+    let sent: bool8 = $count < 1024 && id_length <= 1024 && kind_length <= 256 && length <= 8192 && |channel|::emit(1, @message.id.bytes[..id_length])
+        && |channel|::emit(2, @message.kind[..kind_length]) && |channel|::emit(3, @message.payload[..length]);
+    $count = $count +| 1;
+    sent
+}
