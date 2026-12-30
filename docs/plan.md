@@ -762,8 +762,9 @@ distinction between invalid input and unsupported syntax. The optional
 Strings target supplies Unicode properties. The [directive state](javascript.md#directive-prologues)
 consumes parser-supplied expression spans. The [template scanner](javascript.md#template-literals)
 tracks substitution boundaries and invalid escapes. The [regular expression scanner](javascript.md#regular-expression-literals)
-finds delimiters and checks flags. Continue with Pattern grammar,
-UTF-16 string values and statement parsing. Connect
+finds delimiters and checks flags. The [quoted value decoder](javascript.md#utf-16-string-values)
+writes UTF-16 code units. Continue with template values, Pattern grammar
+and statement parsing. Connect
 directives once the parser can decide automatic semicolon insertion.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972

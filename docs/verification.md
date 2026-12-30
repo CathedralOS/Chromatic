@@ -258,9 +258,15 @@ conversion, rounding, BigInt arithmetic or Test262 execution.
 ## Unicode identifier names
 
 Use the [pinned Strings checkout](encoding.md) alongside Chromatic.
-Run `python3 tools/verify.py unicode-identifiers` to compare all six
-[registered checks](../targets/javascript/tests/names.omg) in native
-Omega and Psi. The optional package tests 11 raw inputs, nine escaped
+Run `python3 tools/verify.py javascript-unicode` to compare six
+[name and token checks](../targets/javascript/tests/names.omg) and two
+[string value checks](../targets/javascript/tests/values.omg) in native
+Omega and Psi. The older `unicode-identifiers` command selects the same suite.
+The value tests cover raw and escaped non-ASCII characters, surrogate
+pairs, isolated surrogate escapes, line separators, invalid UTF-8 and
+a one-unit output buffer.
+
+For identifier scanning, the optional package tests 11 raw inputs, nine escaped
 names, four malformed UTF-8 sequences and 12 numeric boundaries.
 Five integration assertions cover a mixed token stream and an invalid
 starting character. Eight flag boundaries distinguish raw continuation

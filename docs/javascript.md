@@ -104,6 +104,28 @@ The scanner preserves the spelling and escape flags. Only an exact
 unescaped spelling can enable strict mode.
 For example, `'\08'` is illegal in strict mode while `'\0'` is legal.
 
+## UTF-16 string values
+
+Pass one complete quoted token, strictness and a caller-owned
+`@mutable [u16]` to the [value decoder](../source/subsystems/javascript/string_value.omg).
+It checks the token before writing, removes line continuations and
+handles single-character, hexadecimal, Unicode and permitted legacy
+escapes. The input byte length is a conservative capacity in code units.
+
+The [raw source reader](../source/subsystems/javascript/source_text.omg)
+is shared with identifiers. Its callback decodes non-ASCII UTF-8 scalars.
+The standalone `defer` callback leaves these unsupported. The
+[Strings adapter](../targets/javascript/string_value.omg) supplies
+a complete decoder. A raw UTF-8 surrogate is invalid. An escape such
+as `\uD800` contributes one UTF-16 unit. A supplementary scalar requires
+two available slots before either is written.
+
+Use the first `written` units as a value only on `Ready`. The `next`
+offset counts input bytes from the opening quote. It reaches the input
+end on success. On `Full`, `Invalid` or `Unsupported` it locates the
+problem and the output may contain a diagnostic prefix. Retry from
+the start with adequate space or an appropriate provider.
+
 ## Template literals
 
 The [template scanner](../source/subsystems/javascript/templates.omg)
@@ -187,7 +209,7 @@ build/tests/lexical/lexical_tests </dev/null
 omega run --profile lexical tests/omega/build.omg </dev/null
 ```
 
-Run `python3 tools/verify.py unicode-identifiers` with the
+Run `python3 tools/verify.py javascript-unicode` with the
 [pinned Strings checkout](encoding.md) to exercise the optional package.
 See [Unicode identifier names](verification.md#unicode-identifier-names)
 for the independent browser checks and known Unicode version differences.
