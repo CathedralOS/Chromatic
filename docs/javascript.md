@@ -207,8 +207,15 @@ recognizes a subset of the [Script grammar](https://tc39.es/ecma262/#sec-scripts
 It borrows the full decoded UTF-8 input. Each call starts a new directive
 prologue. It has no access to a page, realm or external services.
 
-- A statement may be empty, an expression or a [variable statement](https://tc39.es/ecma262/#sec-variable-statement)
-  with one or more identifier bindings. Each binding can have its own
+- Accept empty statements, expressions and nested [blocks](https://tc39.es/ecma262/#sec-block).
+  A block ends the Script directive prologue. A quoted expression in
+  a block cannot enable strict mode. An opening brace in an initializer
+  still defers to the unsupported object literal grammar.
+- A [throw statement](https://tc39.es/ecma262/#sec-throw-statement) needs
+  an expression on the same line as `throw`. A line terminator inside a
+  comment between them also causes a syntax error.
+- A [variable statement](https://tc39.es/ecma262/#sec-variable-statement)
+  has one or more identifier bindings. Each binding can have its own
   initializer. Apply strict-mode name checks to every binding.
 - A comma inside a call separates arguments. Outside a call it starts
   another binding in a `var` list or continues a [comma expression](https://tc39.es/ecma262/#sec-comma-operator).
@@ -237,7 +244,7 @@ prologue. It has no access to a page, realm or external services.
   an expression or follow a tag, even across a line break. Only an
   untagged template rejects an invalid escape. Report the byte offset
   of its first bad backslash. Defer templates with substitutions.
-- End a statement at a semicolon or EOF. A line break after a literal,
+- End a statement at a semicolon, a closing block brace or EOF. A line break after a literal,
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
   breaks inside comments count. Never insert inside a call argument

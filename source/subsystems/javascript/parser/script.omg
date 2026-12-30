@@ -19,6 +19,15 @@ public data Result [copy] {
     strict: bool8;
 }
 
+// Calls and statement blocks only need depths. Each computed member
+// additionally records its opening call depth in the caller-owned stack.
+data Nesting [copy] {
+    calls: u64;
+    blocks: u64;
+    keys: u64;
+    declaration: bool8;
+}
+
 machine update(
     input: @[u8],
     end: u64,
@@ -48,20 +57,24 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     input: @[u8],
     i: u64,
     previous: |grammar|::Phase,
-    depth: u64,
     members: @mutable [u64],
-    used: u64,
-    declaration: bool8,
+    nesting: Nesting,
     before: |directives|::Prologue
 ) -> Result
-    requires depth <= i, i <= input.length, used <= members.length
+    requires nesting.calls <= i, nesting.blocks <= i, i <= input.length, nesting.keys <= members.length
     ensures result.next <= input.length
     terminates by input.length - i
     reaches none
 {
-    let goal: |punct|::Goal = match (previous in |grammar|::Phase::Statement) || (previous in |grammar|::Phase::Initializer) || (previous in |grammar|::Phase::Arguments) {
-        true -> |punct|::Goal::RegExp,
-        false -> |punct|::Goal::Div
+    let depth: u64 = nesting.calls;
+    let used: u64 = nesting.keys;
+    let blocks: u64 = nesting.blocks;
+    let goal: |punct|::Goal = match previous {
+        |grammar|::Phase::Statement -> |punct|::Goal::RegExp,
+        |grammar|::Phase::Throw -> |punct|::Goal::RegExp,
+        |grammar|::Phase::Initializer -> |punct|::Goal::RegExp,
+        |grammar|::Phase::Arguments -> |punct|::Goal::RegExp,
+        _ -> |punct|::Goal::Div
     };
     let look: |lex|::Token = |lex|::scan_with::<Read, Check>(input, i, |trivia|::Goal::Script, goal, before.strict);
     let insert: bool8 = depth == 0 && used == 0 && |grammar|::separates(previous, look, @input[look.start..look.next]);
@@ -71,7 +84,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     };
     // A semicolon (explicit or inserted) ends the outer declaration.
     // Nested calls never replace this state.
-    let binding_list: bool8 = declaration && !(phase in |grammar|::Phase::Statement);
+    let binding_list: bool8 = nesting.declaration && !(phase in |grammar|::Phase::Statement);
     // Only computed members need a stack slot. At their opening call
     // depth the next closing delimiter must be a bracket. At a greater
     // depth it must close an argument list.
@@ -97,6 +110,11 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
         raw == ")" && depth > 0 -> depth - 1,
         _ -> depth
     };
+    let braces: u64 = match {
+        raw == "{" && blocks < input.length -> blocks + 1,
+        raw == "}" && blocks > 0 -> blocks - 1,
+        _ -> blocks
+    };
     let unsupported: Result = Result {
         status: Status::Unsupported,
         next: token.start,
@@ -118,6 +136,8 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
                 strict: scope.strict
             },
         token.kind in |lex|::Kind::Unsupported -> unsupported,
+        (raw == "}" && blocks == 0) || ((token.kind in |lex|::Kind::End) && blocks != 0) ->
+            Result { status: Status::Invalid, next: token.start, strict: scope.strict },
         _ ->
             match |grammar|::step(phase, token, raw, scope.strict, enclosure) {
                 |grammar|::Action::Unsupported -> unsupported,
@@ -146,7 +166,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
                                         next: input.length,
                                         strict: state.strict
                                     },
-                                token.next == i || level > token.next -> unsupported,
+                                token.next == i || level > token.next || braces > token.next -> unsupported,
                                 raw == "[" && used == members.length -> unsupported,
                                 _ -> {
                                     let count: u64 = match {
@@ -157,7 +177,13 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
                                         raw == "]" && used > 0 -> used - 1,
                                         _ -> used
                                     };
-                                    run::<Read, Check>(input, token.next, next, level, members, count, binding_list || (next in |grammar|::Phase::Binding), state)
+                                    let after: Nesting = Nesting {
+                                        calls: level,
+                                        blocks: braces,
+                                        keys: count,
+                                        declaration: binding_list || (next in |grammar|::Phase::Binding)
+                                    };
+                                    run::<Read, Check>(input, token.next, next, members, after, state)
                                 }
                             }
                     }
@@ -174,7 +200,8 @@ public machine parse_with<const Read: |lex|::NameReader, const Check: |names|::L
     reaches none
 {
     mutable members: [u64; 128];
-    run::<Read, Check>(input, 0, |grammar|::Phase::Statement, 0, @mutable members[..], 0, false, |directives|::begin(false))
+    mutable empty: Nesting;
+    run::<Read, Check>(input, 0, |grammar|::Phase::Statement, @mutable members[..], empty, |directives|::begin(false))
 }
 
 public machine parse(
