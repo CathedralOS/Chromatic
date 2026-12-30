@@ -1,0 +1,85 @@
+use source/subsystems/url/icu.omg;
+use source/subsystems/url/authority.omg;
+use source/subsystems/url/absolute.omg;
+use source/subsystems/url/relative.omg;
+use source/subsystems/url/origin.omg;
+
+// The only effectful step in construction is whole-domain conversion.
+// Do not interpret capacity or provider failures as invalid URLs.
+public machine parse(
+    input: @[u8],
+    work: @mutable [u8],
+    output: @mutable [u8]
+) -> |absolute|::Record
+    blocks?
+    reaches |icu|::Idna
+{
+    let pending: |authority|::Authority = |authority|::parse(input, work);
+    let result: |absolute|::Record = match {
+        !(pending.status in |authority|::Status::NeedsIdna) -> |absolute|::complete(pending, work, output),
+        pending.host >= pending.host_end || pending.host_end > work.length -> |relative|::failure(|authority|::Status::Unsupported),
+        _ -> {
+            mutable mapped: [u8; 12296];
+            let answer: |icu|::Result = blocks? |icu|::to_ascii(@work[pending.host..pending.host_end], @mutable mapped[..]);
+            match answer {
+                |icu|::Result::Invalid -> |relative|::failure(|authority|::Status::Invalid),
+                |icu|::Result::Capacity -> |relative|::failure(|authority|::Status::Capacity),
+                |icu|::Result::Unavailable -> |relative|::failure(|authority|::Status::Unsupported),
+                |icu|::Result::Ready { length } -> {
+                    match length > 0 && length <= mapped.length {
+                        true -> |absolute|::mapped_domain(pending, work, @mutable mapped[..length], output),
+                        false -> |relative|::failure(|authority|::Status::Unsupported)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine resolve(
+    input: @[u8],
+    base: @[u8],
+    work: @mutable [u8],
+    joined: @mutable [u8],
+    output: @mutable [u8]
+) -> |absolute|::Record
+    blocks?
+    reaches |icu|::Idna
+{
+    let row: |absolute|::Record = blocks? parse(base, work, output);
+    let result: |absolute|::Record = match |relative|::prepare(input, row, output, work, joined) {
+        |relative|::Next::Failed { status } -> |relative|::failure(status),
+        |relative|::Next::Input -> blocks? parse(input, work, output),
+        |relative|::Next::Joined { length } -> {
+            match length <= joined.length {
+                true -> blocks? parse(@joined[..length], work, output),
+                false -> |relative|::failure(|authority|::Status::Capacity)
+            }
+        }
+    };
+    result
+}
+
+// Offline blob origins parse the inner URL exactly once. In particular,
+// keep its mapped host out of the original blob pathname.
+public machine serialize_origin(
+    row: |absolute|::Record,
+    href: @[u8],
+    work: @mutable [u8],
+    inner: @mutable [u8],
+    output: @mutable [u8]
+) -> |origin|::Result
+    blocks?
+    reaches |icu|::Idna
+{
+    let result: |origin|::Result = match {
+        !(row.status in |authority|::Status::Ready) || row.path > row.path_end || row.path_end > href.length -> |origin|::Result::Unsupported,
+        |origin|::is_blob(row, href) -> {
+            let parsed: |absolute|::Record = blocks? parse(@href[row.path..row.path_end], work, inner);
+            |origin|::from_blob(parsed, inner, output)
+        },
+        _ -> |origin|::serialize(row, href, work, inner, output)
+    };
+    result
+}

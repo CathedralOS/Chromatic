@@ -212,7 +212,7 @@ a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 664 valid and 290 invalid cases, with zero failures and
+The pure native and Psi paths match 664 valid and 290 invalid cases, with zero failures and
 33 unrun due to unsupported syntax or bases. The runner checks the
 digest of unrun indices so changes in coverage are visible. Invalid
 syntax, unsupported behavior and exhausted storage have separate outcomes.
@@ -322,9 +322,15 @@ and 9,240 references with bases against Node offline. The native backend
 matches all 10,440 distinct pairs, including 644 rejections. These
 generated pairs have their own denominator outside WPT.
 
-All 33 unrun constructor cases involve Unicode domains. Of these,
-18 expect a successful URL and 15 expect failure. Parsing alone grants
-no filesystem or network authority.
+All 33 unrun pure constructor cases involve Unicode domains. Of these,
+18 expect a successful URL and 15 expect failure. The separate
+[ICU constructor](../source/subsystems/url/international.omg) matches
+all 987 cases, including those 33. Its `parse`, `resolve` and
+`serialize_origin` machines use the same provider for the base, resolved
+authority and offline blob payload. Only a pending domain crosses this
+boundary. ASCII hosts and opaque hosts retain the pure algorithms.
+A provider failure stays unsupported. Parsing gives no permission to
+request URLs or open file paths.
 
 ### Internationalized domain names
 
@@ -341,8 +347,26 @@ per-file totals, skipped and failing indices, and result digests.
 | --- | ---: | ---: | ---: |
 | Native | 1,021 | 0 | 1,761 |
 | Psi | 1,021 | 0 | 1,761 |
+| Native with ICU 76.1 | 2,772 | 10 | 0 |
 | Node 24.22.3 | 2,775 | 7 | 0 |
 | Pinned Chromium | 2,728 | 54 | 0 |
+
+The ICU path matches all 87 `toascii.json` cases and all 20 removed
+cases. Its ten `IdnaTestV2.json` failures are expected successes
+rejected by ICU. The following individual scalars reproduce
+`UIDNA_ERROR_DISALLOWED` with Unicode 16.0 data.
+
+| Case numbers | Scalar |
+| --- | --- |
+| 1482–1484 | U+3F8CD |
+| 1827 | U+32931 |
+| 1916–1917 | U+32B9A |
+| 2496–2497, 2499–2500 | U+3E8AC |
+
+These scalars are unassigned in Unicode 16.0. Recheck against newer
+Unicode data before updating the dependency. Do not ignore the
+disallowed-character bit. The strict runner exits unsuccessfully on
+the ten differences. Baseline mode checks the exact indices and results.
 
 Chromium rejects `toascii.json` cases 41, 42, 44 and 45, including the
 combining slash example above. Node and WPT agree on the mapped labels.

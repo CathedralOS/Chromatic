@@ -167,7 +167,11 @@ def decode(payload, count):
 
 
 def native(backend, inputs):
-    command = ["omega", "run", "url_tests.omg"] if backend == "psi" else [ROOT / "build/url/url_tests"]
+    command = {
+        "native": [ROOT / "build/url/url_tests"],
+        "psi": ["omega", "run", "url_tests.omg"],
+        "icu": [ROOT / "build/url-icu/url_icu"],
+    }[backend]
     result = run(command, cwd=ROOT, input=frame(inputs), stdout=PIPE, check=True,
                  timeout=180 if backend == "psi" else 15)
     return list(decode(result.stdout, len(inputs)))
@@ -196,18 +200,20 @@ def compare(cases, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", required=True, choices=("node", "chromium", "native", "psi"))
+    parser.add_argument("--backend", required=True, choices=("node", "chromium", "native", "psi", "icu"))
     parser.add_argument("--check-baseline", action="store_true")
     args = parser.parse_args()
     cases = fixtures()
-    runner = native if args.backend in ("native", "psi") else reference
+    runner = native if args.backend in ("native", "psi", "icu") else reference
     rows = runner(args.backend, [pair for pair, _ in cases])
     observed = compare(cases, rows)
     print(json.dumps(observed))
     if args.check_baseline:
         name = "url.absolute" if args.backend in ("native", "psi") else "compare.url"
+        if args.backend == "icu":
+            name = "url.international"
         unit = next(u for u in INVENTORY["units"] if u["id"] == name)
-        if observed != unit["baseline"][args.backend]:
+        if observed != unit["baseline"]["url" if args.backend == "icu" else args.backend]:
             print("URL results changed")
             return 1
         print("Results match the recorded baseline.")

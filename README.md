@@ -168,6 +168,19 @@ python3 tests/idna.py --backend node --check-baseline
 python3 tests/idna.py --backend chromium --check-baseline
 ```
 
+The separate [native ICU constructor](source/subsystems/url/international.omg)
+uses the same offline fixtures and reporting. Select it explicitly on
+Linux x86-64 with ICU 76.1 and Unicode 16.0. The full `icu` profile above
+runs the provider checks and these commands. Without `--check-baseline`
+the IDNA comparison reports ten failures and exits unsuccessfully.
+
+```sh
+omega build --build-dir build/url-icu url_icu_tests.omg </dev/null
+python3 tests/international.py -v
+python3 tests/urls.py --backend icu --check-baseline
+python3 tests/idna.py --backend icu --check-baseline
+```
+
 ## Agent screenshot measurements
 
 Build Chromatic first, then run the [probe](tests/measure.py) on Linux

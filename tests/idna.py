@@ -93,7 +93,7 @@ def measure(backend):
     if len(groups) != 3 or len(groups) != len(suites):
         raise ValueError("Expected three distinct WPT IDNA resources")
     pairs = [pair for cases in groups.values() for _, pair, _ in cases]
-    if backend in ("native", "psi"):
+    if backend in ("native", "psi", "icu"):
         rows = [row for batch in batches(pairs) for row in native(backend, batch)]
     else:
         rows = reference(backend, pairs)
@@ -112,7 +112,7 @@ def measure(backend):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", required=True, choices=("native", "psi", "node", "chromium"))
+    parser.add_argument("--backend", required=True, choices=("native", "psi", "icu", "node", "chromium"))
     parser.add_argument("--check-baseline", action="store_true")
     args = parser.parse_args()
     observed = measure(args.backend)
@@ -120,8 +120,9 @@ def main():
         print(json.dumps(suite))
     print(json.dumps(observed))
     if args.check_baseline:
-        unit = next(u for u in INVENTORY["units"] if u["id"] == "compare.idna")
-        if observed != unit["baseline"][args.backend]:
+        name = "url.international" if args.backend == "icu" else "compare.idna"
+        unit = next(u for u in INVENTORY["units"] if u["id"] == name)
+        if observed != unit["baseline"]["idna" if args.backend == "icu" else args.backend]:
             print("IDNA results changed")
             return 1
         print("Results match the recorded baseline.")
