@@ -779,6 +779,15 @@ A failure clears the candidate and leaves the previous page visible.
 A denied preflight stops before GET. Only a later navigation can
 request a new body.
 
+[Cancellation tests](../tests/stylesheet_expiry.py) interrupt OPTIONS
+and a 304 before the browser can accept the reply. The TCP fixture
+holds the last header delimiter. For HTTP/3, a local relay withholds
+the encrypted response after nginx logs its status. An abort ends
+the profile and rejects queued work. A deadline failure leaves the
+profile active. The next navigation must perform an unconditional
+GET. Neither failure can replace the current document or publish a
+successful network event.
+
 Direct worker options `asset-styles` and `refresh-asset` consume three
 length-prefixed fields before CHC2. Send URL, numeric address and 32
 raw digest bytes in order. See the [two-origin peer](../tests/stylesheet_asset.py)
