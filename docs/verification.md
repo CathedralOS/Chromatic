@@ -125,6 +125,52 @@ When qualifying a new reference binary, recheck the following changes.
   [the replacement character cases](plan.md#nul-handling) with the
   candidate's feature configuration recorded.
 
+## Test262 inventory
+
+The optional [Test262 index](../tests/javascript/test262.py) counts the
+ECMAScript inputs and required execution modes. This profile only reads
+metadata. It does not run JavaScript, extract archive members to disk or
+grant a browser access to a test host.
+
+Use the normal verification environment with PyYAML 6.0.3 and LibYAML.
+
+```sh
+python3 -m pip install PyYAML==6.0.3
+python3 tools/verify.py test262-index
+```
+
+The first run downloads the [pinned archive](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7).
+Every run verifies the compressed bytes, the BSD-3-Clause
+[license](https://github.com/tc39/test262/blob/3bdf15a6e251c469fea90cc613486b84272785a7/LICENSE)
+and the [execution rules](https://github.com/tc39/test262/blob/3bdf15a6e251c469fea90cc613486b84272785a7/INTERPRETING.md).
+A change in archive packaging also requires review. The runner only
+publishes `build/corpus/test262/index.jsonl` after checking the counts
+and digest in the [inventory](inventory.json). Each row retains the
+source path and SHA-256, flags, features, harness includes, execution
+modes and any expected exception type and phase.
+
+The 54,112 test files yield **103,972 variants**, all unrun by native.
+A test normally runs twice. Module, raw and explicit strictness flags
+select a single run. Two modules also carry the raw flag. Each counts
+once as a module and retains its raw flag for harness setup.
+
+| Mode | Variants |
+| --- | ---: |
+| Non-strict script | 52,552 |
+| Strict script | 50,543 |
+| Module | 847 |
+| Raw script | 30 |
+
+Of these, 94,907 expect normal completion. Expected exceptions account
+for 8,965 parse or early errors, 34 resolution errors and 66 runtime
+errors. A parse rejection cannot satisfy a runtime expectation.
+
+The archive includes 314 fixture files and 44 harness files outside
+the test count. The 119 tests under `test/harness/` are ordinary tests.
+One [using declaration test](https://github.com/tc39/test262/blob/3bdf15a6e251c469fea90cc613486b84272785a7/test/language/statements/using/initializer-disposed-at-end-of-each-iteration-of-forofstatementjs)
+lacks the dot before `js`. Its metadata specifies both script modes.
+Indexing all non-fixture files under `test/` keeps both variants visible.
+
 ## Independent Firefox comparison
 
 The optional `gecko-reference` profile compares native document queries
