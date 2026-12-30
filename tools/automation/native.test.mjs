@@ -391,3 +391,14 @@ test('element text bindings and frame decoding fail closed', async () => {
   map.clear();
   assert.throws(() => map.resolve(handle), /stale/);
 });
+
+test('attribute frames distinguish absence from truncation and empty values', async () => {
+  const {decodeAttribute, attributeRequest} = await import('./queries.mjs');
+  assert.deepEqual([...attributeRequest(257, 'é')], [86, 0, 0, 1, 1, 0, 0, 0, 2, 195, 169]);
+  assert.equal(decodeAttribute(Buffer.of(0)), null);
+  assert.equal(decodeAttribute(Buffer.of(1)), '');
+  assert.throws(() => decodeAttribute(Buffer.of(1, 0xff)), TypeError);
+  for (const invalid of [[], [2], [0, 0]]) {
+    assert.throws(() => decodeAttribute(Buffer.from(invalid)), /frame/);
+  }
+});

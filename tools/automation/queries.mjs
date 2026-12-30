@@ -16,6 +16,31 @@ export function decodeText(payload) {
   return new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(payload);
 }
 
+function validateName(name) {
+  if (typeof name !== 'string' || !name.isWellFormed()) {
+    throw new TypeError('Expected a well-formed attribute name');
+  }
+  if (Buffer.byteLength(name) > 1024) throw new RangeError('Attribute name exceeds 1024 bytes');
+}
+
+export function attributeRequest(id, name) {
+  validateName(name);
+  const size = Buffer.byteLength(name);
+  const request = Buffer.alloc(9 + size);
+  request[0] = 86; // V
+  request.writeUInt32BE(id, 1);
+  request.writeUInt32BE(size, 5);
+  request.write(name, 9);
+  return request;
+}
+
+export function decodeAttribute(payload) {
+  if (!payload) throw new RangeError('Unsupported attribute or value exceeds 65536 UTF-8 bytes');
+  if (payload[0] === 0 && payload.length === 1) return null;
+  if (payload[0] !== 1) throw new Error('Invalid attribute frame');
+  return decodeText(payload.subarray(1));
+}
+
 function validate(selector) {
   if (typeof selector !== 'string' || !selector.isWellFormed()) {
     throw new TypeError('Expected a well-formed selector string');
@@ -89,29 +114,36 @@ export function chromiumQueries(page) {
     const order = new Map(all.map((id, ordinal) => [id, ordinal]));
     return snapshots.project(nodeIds.map(id => ({id, ordinal: order.get(id)})));
   }
-  async function textContent(handle) {
+  async function read(handle, attribute) {
     const {object} = await page('DOM.resolveNode', {nodeId: snapshots.resolve(handle)});
     try {
-      // Use the DOM getter directly. A form control named textContent
-      // can shadow the inherited property on its form.
+      // Named controls can shadow both inherited properties on a form.
+      // Invoke the built-ins directly and pass attribute names as data.
       const {result, exceptionDetails} = await page('Runtime.callFunctionOn', {
         objectId: object.objectId,
-        functionDeclaration: `function (limit) {
-          const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get.call(this);
-          return text.length > limit ? null : text;
+        functionDeclaration: `function (limit, attribute) {
+          const text = attribute === null
+            ? Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get.call(this)
+            : Element.prototype.getAttribute.call(this, attribute);
+          return text !== null && text.length > limit ? false : text;
         }`,
-        arguments: [{value: textLimit}], returnByValue: true,
+        arguments: [{value: textLimit}, {value: attribute}], returnByValue: true,
       });
-      if (exceptionDetails || (result.value !== null && typeof result.value !== 'string')) {
-        throw new Error('Could not read element text');
+      if (exceptionDetails) throw new Error('Could not read element');
+      if (result.value === null && attribute !== null) return null;
+      if (result.value === false ||
+          (typeof result.value === 'string' && Buffer.byteLength(result.value) > textLimit)) {
+        throw new RangeError('Element value exceeds 65536 UTF-8 bytes');
       }
-      if (result.value === null || Buffer.byteLength(result.value) > textLimit) {
-        throw new RangeError('Element text exceeds 65536 UTF-8 bytes');
-      }
+      if (typeof result.value !== 'string') throw new Error('Invalid element value');
       return result.value;
     } finally {
       await page('Runtime.releaseObject', {objectId: object.objectId});
     }
   }
-  return {queryAll, textContent, clear: snapshots.clear};
+  function getAttribute(handle, name) {
+    validateName(name);
+    return read(handle, name);
+  }
+  return {queryAll, textContent: handle => read(handle, null), getAttribute, clear: snapshots.clear};
 }

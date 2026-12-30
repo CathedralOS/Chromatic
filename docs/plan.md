@@ -311,9 +311,11 @@ subset of Chromium's AX tree. A disabled text input with readonly set
 reports disabled with the AX readonly field false.
 
 Agents can query a static document and use a document-scoped element
-handle to [read its text](../tools/automation/README.md#query-document-elements).
+handle to [read its text and attributes](../tools/automation/README.md#query-document-elements).
 The [DOM implementation](../source/subsystems/dom/text_content.omg)
-visits connected descendants in tree order. Tests on both backends cover
+visits connected descendants in tree order. [Attribute lookup](../source/subsystems/dom/attributes.omg)
+uses the same membership check and returns a span in the original DOM
+storage. Tests on both backends cover
 hidden and inert content, UTF-8 response limits and stale handles.
 Rendered text, dynamic mutation and accessible names have separate semantics.
 
