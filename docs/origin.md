@@ -22,7 +22,7 @@ proxy or alternative service is requested. Keep the trust file and
 executables stable for the session. The native code, its dependencies
 and the server must be trusted. Never take the grant from a document.
 
-One `withOrigin` invocation owns one transport process, one private
+One `withOrigin` invocation owns one navigation process, one private
 Network Browser and one serialized request queue. Pages share HSTS
 rules. Credentials default to `omit`. Set `credentials: 'same-origin'`
 to let the private cookie jar observe and send cookies, including on
@@ -135,3 +135,41 @@ the whole redirect chain. Up to 128 events wait for the reader. A slow
 reader loses the oldest events and sees the loss count as `missed` on
 the next event. Call `await events.return()` to unsubscribe. Session exit
 drops unread events and completes a pending read.
+
+## Secure WebSockets
+
+Only `webSockets: true` adds `browser.withSocket(url, callback)`. Use
+an absolute `wss://` URL with the exact granted authority, an explicit
+path, no whitespace or fragment, and at most 4,606 encoded bytes.
+Each call uses a separate child process with the same numeric peer,
+port, CA file and TLS hostname. The upgrade sends the HTTPS Origin.
+There are no redirects, cookies, proxy, compression or subprotocol
+negotiation. This API belongs to the automation caller. The page and
+its scripts cannot open a socket. Navigation events cover documents only.
+
+The callback begins after the upgrade. Send a well-formed string or
+Uint8Array and receive a string or Buffer. Await each send before starting
+another. Its promise confirms submission to Network, not delivery to
+the other endpoint. One send and one receive can be pending together.
+Finish both before returning. Returning closes normally and waits up to
+2.5 seconds for shutdown. A failed upgrade, unexpected connection loss,
+session exit or AbortSignal cancels pending work. Never reuse a socket
+after the callback. The service cannot interrupt user callback code.
+
+Each profile permits four live sockets. Each socket permits 1,024
+messages per direction, 16 KiB per message, 16 queued messages in the
+adapter and five minutes of network time. Overflow or a stalled local
+write terminates the session. Network checks local commands on incoming
+events and 50 ms idle ticks. This adapter is suitable for low-rate
+automation. It gives no real-time latency guarantee.
+
+The [socket child](../targets/origin/socket.omg) uses Node's Linux Unix
+stream socket pairs as standard input and output. Argument four is
+`socket`. Send a four-byte big-endian URL length and the URL on stdin.
+Then each local frame carries a tag, a two-byte big-endian payload size
+and the payload. Text (1) and binary (2) work in both directions. Open
+(0) and send confirmation (3) come from the child. Close (4) comes from
+the caller. Each control frame has zero payload. Reject partial output.
+The independent TLS test checks a fragmented greeting, Unicode, binary,
+empty and maximum-size messages, a concurrent page reload, cookie isolation,
+four simultaneous sockets, the fifth refusal and cancellation.

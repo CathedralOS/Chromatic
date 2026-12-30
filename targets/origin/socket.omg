@@ -1,0 +1,172 @@
+// Dedicated child with Linux AF_UNIX streams for descriptors 0 and 1.
+// No blocking I/O on the network dispatch thread after URL intake.
+use {chromatic_engine}/application/frame.omg;
+use {network_wss}/session.omg as ws;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+boundary trait Local {
+    machine poll(
+        fds: @mutable [i32; 2],
+        count: u64,
+        timeout: i32
+    ) -> i32
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput;
+
+    machine recv(
+        fd: i32,
+        bytes: @mutable [u8; 16387],
+        length: u64,
+        flags: i32
+    ) -> i64
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput;
+
+    machine send(
+        fd: i32,
+        bytes: @[u8; 16387],
+        length: u64,
+        flags: i32
+    ) -> i64
+        reaches |trust|::ForeignCodeExecution + |io|::StandardOutput;
+}
+
+data State {
+    input: [u8; 16387];
+    used: u64;
+    confirm: bool8;
+}
+
+machine run(
+    endpoint: |race|::Candidate,
+    grant: @[u8],
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable wss: [u8; 265];
+    mutable word: [u8; 4];
+    mutable address: [u8; 4606];
+    mutable state: State;
+    let result: i32 = match blocks? |frame|::read_word(@mutable word[..], 0) {
+        |frame|::Integer::Ready { size } ->
+            match {
+                size == 0 || size > 4606 || grant.length <= 8 || grant.length > 267 || @grant[..8] != "https://" -> 64,
+                !|slice|::copy_bytes_range("wss://", @mutable wss[..], 0, 0, 6) || !|slice|::copy_bytes_range(grant, @mutable wss[..], 8, 6, grant.length - 8) ->
+                    64,
+                blocks? |frame|::read_exact(@mutable address[..size], 0) != 0 -> 64,
+                _ -> {
+                    let session: |ws|::Result = blocks? |ws|::interactive_to::<State, Bridge::step>(
+                        endpoint,
+                        @wss[..grant.length - 2],
+                        @address[..size],
+                        ca,
+                        300000,
+                        @mutable state
+                    );
+                    match session.outcome {
+                        |ws|::OK -> 0,
+                        |ws|::REFUSED -> 77,
+                        |ws|::DEADLINE -> 75,
+                        _ -> 69
+                    }
+                }
+            },
+        _ -> 64
+    };
+    result
+}
+
+Bridge satisfies |ws|::Interactive<State> {
+    machine step(
+        state: @mutable State,
+        event: u8,
+        bytes: @[u8],
+        reply: @mutable |ws|::Action
+    )
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput + |io|::StandardOutput
+    {
+        // Acknowledge only after the previous send was accepted by Network.
+        let ok: bool8 = (!state.confirm || emit(3, "")) && (event == |ws|::TICK || emit(event, bytes));
+        state.confirm = false;
+        reply.kind = match ok {
+            true -> poll_input(state, reply),
+            false -> |ws|::CANCEL
+        };
+    }
+}
+
+machine emit(
+    tag: u8,
+    bytes: @[u8]
+) -> bool8 {
+    mutable output: [u8; 16387];
+    let n: u64 = bytes.length;
+    output[0] = tag;
+    output[1] = ((n >> 8u64) & 255) as u8;
+    output[2] = (n & 255) as u8;
+    // MSG_DONTWAIT | MSG_NOSIGNAL. A short or refused write is terminal.
+    n <= 16384 && |slice|::copy_bytes_range(bytes, @mutable output[..], 0, 3, n) && Local::send(1, @output, n + 3, 0x4040) == (n + 3) as i64
+}
+
+machine extent(
+    state: @State
+) -> u64 {
+    3u64 + ((state.input[1] as u64) << 8u64) + (state.input[2] as u64)
+}
+
+machine poll_input(
+    state: @mutable State,
+    reply: @mutable |ws|::Action
+) -> u8 {
+    // One pollfd on Linux x86-64. fd 0, events POLLIN, revents 0.
+    mutable fds: [i32; 2] = [0, 1];
+    mutable part: [u8; 16387];
+    let end: u64 = match state.used < 3 {
+        true -> 3,
+        false -> extent(state)
+    };
+    let available: i32 = Local::poll(@mutable fds, 1, 0);
+    let result: u8 = match {
+        end > 16387 || state.used >= end -> |ws|::CANCEL,
+        available == 0 -> |ws|::WAIT,
+        available != 1 -> |ws|::CANCEL,
+        _ -> {
+            let n: i64 = Local::recv(0, @mutable part, end - state.used, 0x40);
+            match {
+                n <= 0 || n > 16387 -> |ws|::CANCEL,
+                !|slice|::copy_bytes_range(@part[..], @mutable state.input[..], 0, state.used, n as u64) -> |ws|::CANCEL,
+                _ -> {
+                    state.used = state.used +| (n as u64);
+                    consume(state, reply)
+                }
+            }
+        }
+    };
+    result
+}
+
+machine consume(
+    state: @mutable State,
+    reply: @mutable |ws|::Action
+) -> u8 {
+    let end: u64 = extent(state);
+    let kind: u8 = state.input[0];
+    let result: u8 = match {
+        state.used < 3 -> |ws|::WAIT,
+        end < 3 || end > 16387 || state.used > end -> |ws|::CANCEL,
+        kind == |ws|::CLOSE && end == 3 -> |ws|::CLOSE,
+        kind != |ws|::TEXT && kind != |ws|::BINARY -> |ws|::CANCEL,
+        state.used < end -> |ws|::WAIT,
+        !|slice|::copy_bytes_range(@state.input[..], @mutable reply.bytes[..], 3, 0, end - 3) -> |ws|::CANCEL,
+        _ -> {
+            state.used = 0;
+            state.confirm = true;
+            reply.length = end - 3;
+            kind
+        }
+    };
+    result
+}

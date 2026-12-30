@@ -11,11 +11,12 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/71e0329013484d2c70d0f189187534ccde59e23f)
+Check out [Network](https://github.com/CathedralOS/Network/commit/12466654930de4faeba07a1bcd7d90e1aad0134c)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
-`python3-h2`) for an independent HTTP/2 peer.
+`python3-h2`) for an independent HTTP/2 peer and Python `websockets==16.0`
+for the secure messaging test.
 Run `python3 tools/verify.py hosted` for the recorded profile. It checks
 that both siblings are clean Git checkouts at the exact revisions before
 building and running the following commands. This check detects revision
@@ -193,7 +194,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/71e0329013484d2c70d0f189187534ccde59e23f/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/12466654930de4faeba07a1bcd7d90e1aad0134c/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.

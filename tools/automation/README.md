@@ -397,3 +397,21 @@ try {
   await events.return();
 }
 ```
+
+### Secure messaging from automation
+
+Enable [secure WebSockets](../../docs/origin.md#secure-websockets) on a
+trusted origin session. This example expects an echo endpoint. Connections
+use the granted IP and TLS name and send no cookies.
+
+```js
+import {withOrigin} from './tools/automation/origin.mjs';
+
+await withOrigin({backend: 'native', origin, peer, caFile, webSockets: true}, async browser => {
+  const url = origin.replace('https:', 'wss:') + '/echo';
+  await browser.withSocket(url, async socket => {
+    await socket.send('hello');
+    console.log(await socket.receive());
+  });
+});
+```

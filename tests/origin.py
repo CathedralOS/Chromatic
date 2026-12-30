@@ -6,6 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.events import RequestReceived
+from websockets.sync.server import serve as websocket_server
+from websockets.exceptions import ConnectionClosed
+from http import HTTPStatus
 from base64 import b64encode
 from hashlib import sha256
 import gzip
@@ -134,6 +137,60 @@ class Origin(unittest.TestCase):
         self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
         self.assertTrue(all(host == self.authority for _, host, _ in self.seen))
         self.assertTrue(all(name == "browser.invalid" for name in self.names))
+
+    def test_websocket(self):
+        self.peer = "127.0.0.1"
+        self.seen = []
+        self.closes = []
+        done = Event()
+        messages = []
+        origins = []
+
+        def on_request(connection, request):
+            self.seen.append((request.path, request.headers["Host"], request.headers.get("Cookie")))
+            if request.path == "/doc":
+                response = connection.respond(HTTPStatus.OK, "<input type=checkbox aria-label=Done>")
+                del response.headers["Content-Type"]
+                response.headers["Content-Type"] = "text/html"
+                response.headers["Set-Cookie"] = "session=private; Path=/; Secure"
+                return response
+            origins.append(request.headers["Origin"])
+
+        def handler(ws):
+            try:
+                if ws.request.path == "/chat?cursor=1":
+                    ws.send(["hello", " 🌍"])
+                    for message in ws:
+                        messages.append(message)
+                        ws.send(message)
+                else:
+                    ws.send("ready")
+                    ws.recv(timeout=6)
+            except ConnectionClosed:
+                pass
+            finally:
+                self.closes.append(ws.close_code)
+                if len(self.closes) == 6:
+                    done.set()
+
+        with websocket_server(handler, self.peer, 0, ssl=self.context, compression=None,
+                              process_request=on_request, close_timeout=3) as server:
+            self.authority = f"browser.invalid:{server.socket.getsockname()[1]}"
+            self.origin = "https://" + self.authority
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.run_agent("socket")
+                self.assertTrue(done.wait(4))
+            finally:
+                server.shutdown()
+                thread.join(5)
+        self.assertEqual(origins, [self.origin] * 6)
+        self.assertEqual(messages, ["café", b"\0\xff\x01", b"x" * 16384, ""])
+        self.assertEqual(self.seen, [(p, self.authority, c) for p, c in [
+            ("/doc", None), ("/chat?cursor=1", None), ("/doc", "session=private"),
+            *[("/concurrent", None)] * 4, ("/idle", None)]])
+        self.assertCountEqual(self.closes, [1000] * 5 + [1006])
 
     def test_private_pages(self):
         self.serve("127.0.0.1")
@@ -271,6 +328,11 @@ class Origin(unittest.TestCase):
         for peer in ["localhost", "127.1", "::", "224.0.0.1"]:
             r = subprocess.run([ORIGIN, self.origin, peer, self.ca, "omit"], input=bytes(4),
                                capture_output=True, timeout=5)
+            self.assertEqual((r.returncode, r.stdout), (77, b""))
+        for target in ["ws://" + self.authority, "wss://wrong.invalid/", "wss://" + self.authority + "/#frag"]:
+            address = target.encode()
+            r = subprocess.run([ORIGIN, self.origin, self.peer, self.ca, "socket"],
+                               input=len(address).to_bytes(4) + address, capture_output=True, timeout=5)
             self.assertEqual((r.returncode, r.stdout), (77, b""))
         for frame in [(4364).to_bytes(4), (4).to_bytes(4) + b"abc"]:
             r = subprocess.run([ORIGIN, self.origin, self.peer, self.ca, "omit"], input=frame,
