@@ -481,7 +481,7 @@ without a closing parenthesis. Lists inside `:not()` remain valid, while
 
 ### Fragment targets
 
-A [fragment request](../source/application/fragment_target.omg) sets
+A [fragment request](../source/application/session/fragment_target.omg) sets
 the target for `:target` in the current offline document. The [HTML resolver](../source/subsystems/html/navigation/fragment.omg)
 uses caller-owned scratch space of up to three times the input length.
 The session keeps the DOM index, with zero for an absent target. A replacement starts
