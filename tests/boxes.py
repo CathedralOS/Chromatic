@@ -31,6 +31,12 @@ class BlockTests(unittest.TestCase):
             ["html", 0, 0, 51200, 512], ["body", 512, 512, 50176, 0],
         ])
 
+    def test_metadata_links(self):
+        for rel in ("help", "author", "match", "mismatch"):
+            with self.subTest(rel=rel):
+                self.assertEqual(boxes(DOCTYPE + f"<link rel={rel} href='test.html'><div>"),
+                                 boxes(DOCTYPE + "<div>"))
+
     def test_nested(self):
         source = DOCTYPE + """
             <main style="width:120px">
@@ -71,7 +77,8 @@ class BlockTests(unittest.TestCase):
         self.assertEqual(boxes(source)[2:], [["div", 512, 512, 50176, 64]] * 513)
 
     def test_unsupported(self):
-        for source in ("<div>", "<!doctype svg>", DOCTYPE + "visible text",
+        for source in (DOCTYPE + "<link rel='match stylesheet'>", DOCTYPE + "<link rel=preload>",
+                       DOCTYPE + "<link rel=stylesheet>", DOCTYPE + "<link>", "<div>", "<!doctype svg>", DOCTYPE + "visible text",
                        DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>@media print{div{}}</style>",
                        DOCTYPE + "<div style='margin:0'>", DOCTYPE + "<div style='height:20%'>"):
             with self.subTest(source=source):
