@@ -11,10 +11,11 @@ from threading import Thread
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-OFFLINE = ROOT / "build/offline/chromatic"
+OFFLINE = ROOT / "build/chromatic"
 HOSTED = ROOT / "build/hosted/chromatic_hosted"
 HTML = (b'<!doctype html>\r\n<body style="background-color:navy">'
         b'<div style="height:40px;background-color:gold"></div>')
+CONTROLS = b'<!doctype html><input type=checkbox aria-label="Done">'
 PIN = sha256(HTML).hexdigest()
 INVALID = b"<body>\xff"
 OVERSIZE = b" " * (256 * 1024 + 1)
@@ -35,7 +36,7 @@ class Peer(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        body = {"/invalid": INVALID, "/oversize": OVERSIZE}.get(self.path, HTML)
+        body = {"/invalid": INVALID, "/oversize": OVERSIZE, "/controls": CONTROLS}.get(self.path, HTML)
         self.send_response(404 if self.path == "/missing" else 200)
         self.send_header("Content-Type", "text/plain" if self.path == "/text" else "text/html")
         self.send_header("Content-Length", str(len(body)))
@@ -119,6 +120,16 @@ class Navigation(unittest.TestCase):
         self.navigate(self.origin + "/away", 77, ["/away"], args=mode)
         self.navigate(self.origin + "/invalid", 65, ["/invalid"], sha256(INVALID).hexdigest(), args=mode)
         self.navigate(self.origin + "/page", 69, [], ca=self.untrusted, args=mode)
+
+    def test_agent_navigation(self):
+        self.seen.clear()
+        result = subprocess.run(["node", "tests/hosted.mjs", self.origin, self.cert, PIN,
+                                 sha256(CONTROLS).hexdigest()], cwd=ROOT, stdout=subprocess.PIPE,
+                                input=b"", timeout=60, check=True)
+        self.assertEqual(self.seen, ["/controls", "/away", "/page", "/from/start", "/page?q=1",
+                                    "/controls"])
+        offline = subprocess.check_output([OFFLINE, "png"], input=HTML, timeout=15)
+        self.assertEqual(result.stdout, offline)
 
     def test_tls_trust(self):
         self.navigate(self.origin + "/page", 69, [], ca=self.untrusted)

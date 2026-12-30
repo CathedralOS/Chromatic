@@ -68,7 +68,6 @@ def checks():
     yield "icu", "python3 tests/international.py -v"
     yield "icu", "python3 tests/urls.py --backend icu --check-baseline"
     yield "icu", "python3 tests/idna.py --backend icu --check-baseline"
-    yield "hosted", "omega build --build-dir build/offline build.omg </dev/null"
     yield "hosted", "omega build --build-dir build/hosted hosted.omg </dev/null"
     yield "hosted", "python3 tests/hosted.py -v"
     yield "reference", "python3 tests/ahem.py --backend chromium"
@@ -151,7 +150,7 @@ def main():
     selected = {args.suite}
     if args.suite == "all":
         selected = {"build", "native", "icu", "reference"}
-    if args.suite in ("native", "reference"):
+    if args.suite in ("native", "reference", "hosted"):
         selected.add("build")
     steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
              for group, command in checks() if group in selected]

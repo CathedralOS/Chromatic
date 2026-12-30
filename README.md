@@ -568,12 +568,13 @@ building and running the following commands. This check detects revision
 drift. Use trusted worktrees and trusted system libraries.
 
 ```sh
-omega build --build-dir build/offline build.omg </dev/null
+omega build build.omg </dev/null
 omega build --build-dir build/hosted hosted.omg </dev/null
 python3 tests/hosted.py -v
 ```
 
-The suite creates an ephemeral certificate and loopback HTTPS server. It
+The suite needs Node 24 for the [named-fixture agent test](tools/automation/README.md#trusted-https-fixtures).
+It creates an ephemeral certificate and loopback HTTPS server. It
 checks the actual requested paths, including fragment removal and relative
 redirects, and compares the final PNG byte for byte against offline output.
 It also checks refusal without a PNG for an unrelated trust anchor,

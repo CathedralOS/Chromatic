@@ -194,3 +194,48 @@ A truncated opening, oversized document or unknown command exits with 65.
 On I/O failure or unexpected process exit, discard any incomplete frame.
 Commands have no access to files or the network. The driver must enforce
 deadlines and terminate abandoned sessions.
+
+## Trusted HTTPS fixtures
+
+Use the [hosted build and loopback test](../../README.md#opt-in-https-fixture-rendering)
+on Linux x86-64. In this separate workflow the caller grants one canonical
+HTTPS origin, an absolute PEM trust path and a fixed list of names, URLs
+and independently obtained body digests. Use trusted fixtures only.
+The example assumes a fixture with a supported checkbox.
+
+```js
+import {withHostedFixtures} from './tools/automation/hosted.mjs';
+
+await withHostedFixtures({
+  backend: 'native',
+  origin: process.env.ORIGIN,
+  caFile: process.env.CA_FILE,
+  fixtures: [
+    {name: 'form', url: process.env.FORM_URL, sha256: process.env.FORM_SHA256},
+    {name: 'result', url: process.env.RESULT_URL, sha256: process.env.RESULT_SHA256},
+  ],
+}, async browser => {
+  const page = await browser.openFixture('form');
+  const {nodes} = await page.snapshot();
+  await page.click(nodes.find(node => node.role === 'checkbox').handle);
+  const {redirects} = await page.navigateFixture('result');
+  const image = await page.screenshot();
+  console.log(redirects, image.length);
+  await page.close();
+});
+```
+
+Each load runs the separate hosted executable with a 45-second deadline.
+It enforces the origin at every hop. The driver checks the full response
+and digest before handing the HTML to a new offline native session.
+Treat the command arguments and final request URL as sensitive. The
+browser exposes the renderer and transport SHA-256 fingerprints as
+`revision` and `transportRevision`.
+
+Only pages opened with `openFixture` receive `navigateFixture(name)` and
+`navigation()`. The latter returns the last successful request URL without
+fragment, redirect count and digest, or null after `replaceContent`. Both
+run in the page command queue. A load failure preserves the old page and
+handles. A successful load resets them. No history, live origin, cookies,
+script execution, subresource loads or storage are provided. The ordinary
+`withBrowser` entry point has no fixture transport.
