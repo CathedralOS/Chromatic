@@ -226,7 +226,7 @@ class Origin(unittest.TestCase):
         run = subprocess.run(["node", "tests/page_cache.mjs", self.origin, self.peer, self.ca],
                              cwd=ROOT, timeout=35, capture_output=True)
         self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
-        self.assertEqual(self.seen, EXPECTED)
+        self.assertEqual(self.seen, [(*request, ["gzip, deflate, br"]) for request in EXPECTED])
         self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
 
     def test_pool_protocol(self):

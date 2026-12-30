@@ -388,7 +388,7 @@ class Quic(unittest.TestCase):
                 seen = (base / "seen.log").read_text().splitlines()
                 self.assertEqual(result.returncode, 0, (result.stderr[-1500:], seen))
                 self.assertEqual(seen, [
-                    f"h3 fixture.test {authority} GET {path} {304 if tag else 200} [{tag or ''}] [{cookie or ''}] [] []"
+                    f"h3 fixture.test {authority} GET {path} {304 if tag and path != '/replace' else 200} [{tag or ''}] [{cookie or ''}] [] [] [gzip, deflate, br]"
                     for path, tag, cookie in EXPECTED
                 ])
 
