@@ -1,0 +1,77 @@
+use {chromatic_engine}/application/frame.omg;
+// The transport owns the network. This adapter owns the local event
+// framing, delivery cap, retry timer and normal completion signal.
+use {network_eventsource}/schedule.omg;
+use {network_sse}/stream.omg;
+use {system}/time/time_host.omg as timer;
+use channel.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Grant {
+    address: [u8; 4363];
+    length: u64;
+}
+
+public machine authorize(
+    grant: @mutable Grant,
+    origin: @[u8]
+) -> bool8
+    blocks?
+{
+    let length: u64 = match blocks? |frame|::read_field(@mutable grant.address[..]) {
+        |frame|::Integer::Ready { size } -> size,
+        _ -> 0
+    };
+    grant.length = length;
+    length <= 4363 && permitted(origin, @grant.address[..length])
+}
+
+public machine permitted(
+    origin: @[u8],
+    address: @[u8]
+) -> bool8 {
+    origin.length > 0 && origin.length < 268 && address.length > origin.length && address.length <= 4363 && |slice|::bytes_equal(
+        origin,
+        @address[..origin.length]
+    ) && address[origin.length] == 47
+}
+
+public const HEADER_MS: u32 = 5000;
+public const IDLE_MS: u32 = 30000;
+public const TOTAL_MS: u32 = 300000;
+public const MAX_ENCODED: u64 = 4194304;
+public const MAX_DECODED: u64 = 16777216;
+
+public const RETRY_DUE: i32 = -1;
+
+public machine finish_attempt(
+    phase: u8,
+    status: u32,
+    delay: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let retry: bool8 = phase == |schedule|::WAITING && delay <= (|channel|::EVENT_RETRY.maximum_ms as u64);
+    match retry && delay > 0 {
+        true -> blocks? |timer|::TimeHost::sleep(delay as u32),
+        false -> {}
+    };
+    let done: bool8 = phase == |schedule|::CLOSED && status == 204 && |channel|::emit(0, "");
+    transition {
+        done -> 0,
+        retry -> RETRY_DUE,
+        _ -> 74
+    }
+}
+
+// Never pass a partial event to the caller. A short write terminates the
+// subscription and the reader discards any unfinished three-frame group.
+public machine deliver(
+    count: @mutable u64,
+    message: @|stream|::Event
+) -> bool8 {
+    let sent: bool8 = $count < 1024 && |channel|::event(message);
+    $count = $count +| 1;
+    sent
+}

@@ -149,6 +149,7 @@ def checks():
     yield "quic-grants", "node tests/origin_grant.mjs"
     yield "quic-selection", "omega build --build-dir build/targets/origin_selection --profile selection targets/origin_quic/build.omg </dev/null"
     yield "quic-selection", "python3 tests/quic_selection.py -v"
+    yield "quic-events", "python3 tests/events_http3.py -v"
     yield "quic-socket", "python3 tests/socket_http3.py -v"
     yield "quic-dnssec", "omega build --build-dir build/targets/origin_quic_dnssec --profile dnssec targets/origin_quic/build.omg </dev/null"
     yield "quic-dnssec", "python3 tests/origin_quic_dnssec.py -v"
@@ -218,6 +219,7 @@ def check_dependencies(suite, upstream):
     # Fixed sibling paths match the optional build plans. Never fetch a dependency or
     # choose a path from metadata. Check before running either build plan.
     siblings = {"quic-selection": ("Network", "Cryptography"),
+                "quic-events": ("Network", "Cryptography"),
                 "quic-socket": ("Network", "Cryptography"),
                 "quic-doq": ("Network", "Cryptography"), "quic-dnssec": ("Network", "Cryptography"), "dnssec": ("Network", "Cryptography"),
                 "quic": ("Network", "Cryptography"), "hosted": ("Network", "Cryptography"), "encoding": ("Strings",),
@@ -238,7 +240,7 @@ def main():
         "input-unicode", "input-unicode-reference", "javascript-unicode", "unicode-identifiers", "encoding", "encoding-reference", "gecko-reference", "parse-reductions",
         "literal-reference", "numeric-reference", "expression-reference", "value-reference", "pattern-reference",
         "test262-index", "test262-reference", "test262-native",
-        "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-socket", "quic-selection", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
+        "native", "icu", "reference", "all", "hosted", "dnssec", "quic", "quic-socket", "quic-events", "quic-selection", "quic-dnssec", "quic-doq", "shaping", "shaping-reference",
         "outlines", "coverage", "latin", "latin-reference", "latin-pixels", "latin-pixels-reference",
     ))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
@@ -267,11 +269,11 @@ def main():
         selected.add("shaping")
     if args.suite == "all":
         selected = {"build", "native", "icu", "reference"}
-    if selected & {"native", "reference", "gecko-reference", "hosted", "dnssec", "quic", "quic-socket", "quic-selection", "quic-dnssec", "quic-doq", "encoding"}:
+    if selected & {"native", "reference", "gecko-reference", "hosted", "dnssec", "quic", "quic-socket", "quic-events", "quic-selection", "quic-dnssec", "quic-doq", "encoding"}:
         selected.add("build")
-    if selected & {"quic-socket", "quic-selection"}:
+    if selected & {"quic-socket", "quic-events", "quic-selection"}:
         selected.add("quic-grants")
-    if selected & {"quic", "quic-socket", "quic-selection"}:
+    if selected & {"quic", "quic-socket", "quic-events", "quic-selection"}:
         selected.add("quic-origin")
     steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
              for group, command in checks() if group in selected]

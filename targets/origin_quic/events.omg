@@ -1,0 +1,68 @@
+// The worker holds the active profile exclusively. The application
+// cannot change either endpoint or the event URL on a reconnect.
+use {chromatic_navigation}/event_pipe.omg as pipe;
+use {chromatic_navigation}/channel.omg;
+use {network_hosted_eventsource}/session.omg as events;
+use {network_hosted_eventsource}/quic.omg;
+use {network_navigation}/browser.omg;
+use origin.omg;
+
+const LIMITS: |events|::Limits = |events|::Limits {
+    header_ms: |pipe|::HEADER_MS,
+    idle_ms: |pipe|::IDLE_MS,
+    total_ms: |pipe|::TOTAL_MS,
+    max_encoded: |pipe|::MAX_ENCODED,
+    max_decoded: |pipe|::MAX_DECODED
+};
+
+machine run(
+    app: @mutable |browser|::Browser,
+    grant: @|origin|::Grant
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable subscription: |quic|::Subscription;
+    mutable count: u64;
+    let origin_length: u64 = grant.origin_length;
+    let length: u64 = grant.events.length;
+    let ready: bool8 = grant.width <= 16 && origin_length < 268 && grant.ca_length < 4096 && length <= 4363 && |quic|::open(
+        app,
+        @mutable subscription,
+        grant.peer,
+        @grant.source[..grant.width],
+        grant.credentials,
+        1,
+        @grant.origin[..origin_length],
+        @grant.events.address[..length],
+        @grant.ca[..grant.ca_length],
+        |channel|::EVENT_RETRY,
+        |events|::now() +| (|pipe|::TOTAL_MS as u64)
+    );
+    transition ready && origin_length < length && length <= 4363 {
+        true -> blocks? resume(app, grant, @grant.events.address[origin_length..length], @mutable subscription, @mutable count),
+        false -> 77
+    }
+}
+
+machine resume(
+    app: @mutable |browser|::Browser,
+    grant: @|origin|::Grant,
+    path: @[u8],
+    subscription: @mutable |quic|::Subscription,
+    count: @mutable u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let result: |events|::Result = match grant.width <= 16 && grant.origin_length < 268 && grant.ca_length < 4096 {
+        true -> blocks? |quic|::publish::<u64,
+        |pipe|::deliver>(app, subscription, grant.peer, @grant.source[..grant.width], grant.credentials, 1, @grant.origin[..grant.origin_length], path, @grant.ca[..grant.ca_length], LIMITS, count), false ->
+            |events|::Result { .. }
+    };
+    let outcome: i32 = blocks? |pipe|::finish_attempt(result.phase, result.status, result.due -| |events|::now());
+    transition outcome == |pipe|::RETRY_DUE {
+        true -> blocks? resume(app, grant, path, subscription, count),
+        false -> outcome
+    }
+}

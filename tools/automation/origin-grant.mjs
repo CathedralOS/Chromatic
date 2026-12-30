@@ -122,7 +122,8 @@ export function authorizeOrigin(options) {
       isIP(peer) !== isIP(http3Source) || webSockets)) throw new TypeError('Invalid HTTP/3 grant');
   if (resolver && webSockets) throw new TypeError('Incompatible DNSSEC grant');
   if (serverEvents && (http3 || resolver)) throw new TypeError('Incompatible event stream grant');
-  if (subscription && (http3 || resolver || serverEvents || webSockets || stylesheets || profileSocket !== undefined ||
+  if (subscription && (http3AlternativePort !== undefined || 'doq' in options || resolver ||
+      serverEvents || webSockets || stylesheets || profileSocket !== undefined ||
       !boundedText(profileEventSource, 4363) || !profileEventSource.startsWith(origin + '/') ||
       /[\0-\x20#]/.test(profileEventSource) || URL.parse(profileEventSource)?.href !== profileEventSource)) {
     throw new TypeError('Invalid profile event grant');

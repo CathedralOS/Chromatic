@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/c25c40e9143ea6297ba7c53ab594fa8a7450eb2e)
+Check out [Network](https://github.com/CathedralOS/Network/commit/6e709a506ecc0420dbcf11eaf4659ecaea00a478)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl,
 libbrotli1, libzstd1 and OpenSSL 3. Install the zstd CLI to generate
@@ -213,7 +213,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/c25c40e9143ea6297ba7c53ab594fa8a7450eb2e/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/6e709a506ecc0420dbcf11eaf4659ecaea00a478/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.
@@ -239,6 +239,16 @@ bytes. No redirects, cookies, alternate services, ambient credentials,
 JavaScript fetching or arbitrary web browsing are supported here. This
 target uses the same restricted layout renderer as the hosted fixtures.
 Neither the ordinary hosted profile nor the offline executable loads quiche.
+
+### HTTP/3 profile event tests
+
+Run `python3 tools/verify.py quic-events` with quiche, Node 24,
+OpenSSL and aioquic 1.2 on isolated IPv4 and IPv6 loopbacks. The
+[peer](../tests/events_http3.py) checks the same [browser callback](../tests/profile_events.mjs)
+as the TCP test. It verifies cookie changes across a compressed stream,
+reconnect and 204, omitted credentials, an unfinished event ID, a refused
+redirect and an abort while a Unicode event stream is still live.
+The client rejects raw subscription commands before navigation.
 
 ### HTTP/3 profile socket tests
 

@@ -2,18 +2,16 @@ use {network_navigation}/browser.omg;
 use {network_hosted_eventsource}/browser.omg as profile;
 use {chromatic_engine}/application/frame.omg;
 use {network_hosted_eventsource}/session.omg as events;
-use {network_eventsource}/schedule.omg;
-use {network_sse}/stream.omg;
+use {chromatic_navigation}/event_pipe.omg as pipe;
 use {network_hosted_http}/pinning.omg;
-use {system}/time/time_host.omg as timer;
 use {chromatic_navigation}/channel.omg;
 
 const LIMITS: |events|::Limits = |events|::Limits {
-    header_ms: 5000,
-    idle_ms: 30000,
-    total_ms: 300000,
-    max_encoded: 4194304,
-    max_decoded: 16777216
+    header_ms: |pipe|::HEADER_MS,
+    idle_ms: |pipe|::IDLE_MS,
+    total_ms: |pipe|::TOTAL_MS,
+    max_encoded: |pipe|::MAX_ENCODED,
+    max_decoded: |pipe|::MAX_DECODED
 };
 
 // An anonymous subscription gets a separate worker so navigation can
@@ -40,7 +38,7 @@ machine run(
                 @address[..size],
                 ca,
                 |channel|::EVENT_RETRY,
-                |events|::now() +| 300000
+                |events|::now() +| (|pipe|::TOTAL_MS as u64)
             ),
         _ -> false
     };
@@ -60,45 +58,12 @@ machine listen(
     blocks?
     terminates?
 {
-    let result: |events|::Result = blocks? |events|::publish::<u64, deliver>(route, subscription, count, 1, origin, ca, LIMITS);
-    let outcome: i32 = blocks? finish_attempt(result);
+    let result: |events|::Result = blocks? |events|::publish::<u64, |pipe|::deliver>(route, subscription, count, 1, origin, ca, LIMITS);
+    let outcome: i32 = blocks? |pipe|::finish_attempt(result.phase, result.status, result.due -| |events|::now());
     transition {
-        outcome == RETRY_DUE -> blocks? listen(route, origin, ca, subscription, count),
+        outcome == |pipe|::RETRY_DUE -> blocks? listen(route, origin, ca, subscription, count),
         _ -> outcome
     }
-}
-
-const RETRY_DUE: i32 = -1;
-
-machine finish_attempt(
-    result: |events|::Result
-) -> i32
-    blocks?
-    terminates?
-{
-    let delay: u64 = result.due -| |events|::now();
-    let retry: bool8 = result.phase == |schedule|::WAITING && delay <= 30000;
-    match retry && delay > 0 {
-        true -> blocks? |timer|::TimeHost::sleep(delay as u32),
-        false -> {}
-    };
-    let done: bool8 = result.phase == |schedule|::CLOSED && result.status == 204 && |channel|::emit(0, "");
-    transition {
-        done -> 0,
-        retry -> RETRY_DUE,
-        _ -> 74
-    }
-}
-
-// Never pass a partial event to the caller. A short write terminates the
-// subscription and the reader discards any unfinished three-frame group.
-machine deliver(
-    count: @mutable u64,
-    message: @|stream|::Event
-) -> bool8 {
-    let sent: bool8 = $count < 1024 && |channel|::event(message);
-    $count = $count +| 1;
-    sent
 }
 
 // The profile worker owns its grant. Reuse only its original path,
@@ -128,7 +93,7 @@ machine shared(
         address,
         ca,
         |channel|::EVENT_RETRY,
-        |events|::now() +| 300000
+        |events|::now() +| (|pipe|::TOTAL_MS as u64)
     );
     transition ready && address.length > origin.length {
         true -> blocks? resume(app, route, credentials, origin, ca, @address[origin.length..], @mutable subscription, @mutable count),
@@ -149,10 +114,10 @@ machine resume(
     blocks?
     terminates?
 {
-    let result: |events|::Result = blocks? |profile|::publish::<u64, deliver>(app, subscription, route, credentials, 1, origin, path, ca, LIMITS, count);
-    let outcome: i32 = blocks? finish_attempt(result);
+    let result: |events|::Result = blocks? |profile|::publish::<u64, |pipe|::deliver>(app, subscription, route, credentials, 1, origin, path, ca, LIMITS, count);
+    let outcome: i32 = blocks? |pipe|::finish_attempt(result.phase, result.status, result.due -| |events|::now());
     transition {
-        outcome == RETRY_DUE -> blocks? resume(app, route, credentials, origin, ca, path, subscription, count),
+        outcome == |pipe|::RETRY_DUE -> blocks? resume(app, route, credentials, origin, ca, path, subscription, count),
         _ -> outcome
     }
 }
