@@ -244,6 +244,8 @@ of standards and quirks modes. Native and Chromium agree on 50 of 74.
 The test checks the exact ordered results of both engines for the
 remaining 24. Firefox 153.0 (Playwright Python 1.62.0, Firefox build
 1538) agreed with native on all 74 in isolated script-disabled pages.
+Use the [independent profile](verification.md#independent-firefox-comparison)
+to repeat this check.
 
 Attribute selectors, `:link`, `:any-link`, `:lang()`, checkedness and
 enabled or disabled state still require an HTML-only tree. A single such

@@ -84,6 +84,29 @@ the [57-command run at 966be24](verification/966be24/README.md) and the
 covers only the listed revision and links to raw screenshot measurements
 where available.
 
+## Independent Firefox comparison
+
+The optional `gecko-reference` profile compares native document queries
+with Firefox on the same [mixed namespace fixtures](../tests/css/foreign.py)
+used for the [Chromium comparison](rendering.md#document-queries).
+Use Debian 13 x86-64 and the usual Omega toolchain. The following
+commands install Playwright into an isolated environment and fetch
+its Firefox build.
+
+```sh
+python3 -m venv build/gecko-venv
+. build/gecko-venv/bin/activate
+python3 -m pip install playwright==1.62.0
+python3 -m playwright install firefox
+python3 tools/verify.py gecko-reference
+```
+
+The runner checks the executable and `libxul.so` digests plus the
+reported Firefox version. It uses a fresh offline page per fixture.
+Page scripts stay disabled. The test harness reads ordered positions
+through Playwright. The [inventory](inventory.json) records the pin
+and expected counts. This profile runs separately from `all`.
+
 ## Headless reference
 
 Run the [Chromium adapter](../tools/reference/README.md) explicitly on a trusted static fixture. This Node 24 tool is separate from the native engine. The comparison suite requires the exact Chromium version and CDP revision recorded in the inventory.
