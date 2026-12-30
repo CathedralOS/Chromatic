@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/c1f468e133266b06230e94f2e2edbd0b13468753)
+Check out [Network](https://github.com/CathedralOS/Network/commit/dfc2997a19474f568d339c4fd7fd570c42d8fcff)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
@@ -33,6 +33,8 @@ python3 tests/origin.py -v
 The last two commands exercise [live origin sessions](origin.md) in a separate process.
 That target can opt into [live linked styles](origin.md#linked-stylesheets)
 without a precomputed list of fixture digests.
+For local validation of a DNSSEC answer against an independently
+granted numeric peer, use the [DNSSEC origin profile](origin.md#dnssec).
 
 The suite needs Node 24 for the [named-fixture agent test](../tools/automation/README.md#trusted-https-fixtures).
 It creates an ephemeral certificate and loopback HTTPS server. It
@@ -203,7 +205,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/c1f468e133266b06230e94f2e2edbd0b13468753/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/dfc2997a19474f568d339c4fd7fd570c42d8fcff/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.
