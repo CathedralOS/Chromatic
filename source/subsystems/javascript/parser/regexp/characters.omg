@@ -1,0 +1,74 @@
+use subsystems/javascript/escapes.omg;
+
+public data Result [copy] {
+    case Atom(end: u64);
+    case Invalid(offset: u64);
+    case Unsupported;
+}
+
+// CharacterClassEscape, ControlEscape, escaped syntax characters and slash.
+// Word assertions are handled separately because they cannot be quantified.
+machine simple(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    transition {
+        byte == 100 || byte == 68 || byte == 115 || byte == 83 || byte == 119 || byte == 87 -> true,
+        byte == 102 || byte == 110 || byte == 114 || byte == 116 || byte == 118 -> true,
+        byte == 94 || byte == 36 || byte == 92 || byte == 46 || byte == 42 || byte == 43 || byte == 63 -> true,
+        byte == 40 || byte == 41 || byte == 91 || byte == 93 || byte == 123 || byte == 125 -> true,
+        byte == 124 || byte == 47 -> true,
+        _ -> false
+    }
+}
+
+// Read one escape outside a class. The caller owns word assertions,
+// property escapes and the enclosing pattern grammar. Never interpret
+// a decoded character as a new piece of pattern syntax.
+public machine read(
+    input: @[u8],
+    slash: u64,
+    unicode: bool8
+) -> Result
+    requires slash < input.length, slash + 1 < input.length
+    reaches none
+{
+    let byte: u8 = input[slash + 1];
+    let after: u64 = slash + 2;
+    let atom: Result = Result::Atom { end: after };
+    let result: Result = match {
+        simple(byte) -> atom,
+        byte == 48 ->
+            match {
+                after == input.length || input[after] < 48 || input[after] > 57 -> atom,
+                unicode -> Result::Invalid { offset: after },
+                _ -> Result::Unsupported
+            },
+        byte == 99 ->
+            match {
+                after < input.length && ((input[after] >= 65 && input[after] <= 90)
+                    || (input[after] >= 97 && input[after] <= 122)) -> Result::Atom { end: after + 1 },
+                unicode -> Result::Invalid { offset: after },
+                _ -> Result::Unsupported
+            },
+        // In legacy mode the u ends an identity escape. A following
+        // brace may begin a quantifier, including a reversed range.
+        byte == 117 && !unicode && after < input.length && input[after] == 123 -> atom,
+        byte == 117 || byte == 120 -> {
+            let code: |escapes|::Escape = match byte == 117 {
+                true -> |escapes|::unicode(input, slash),
+                false -> |escapes|::hexadecimal(input, slash)
+            };
+            match {
+                code.valid -> Result::Atom { end: code.next },
+                unicode -> Result::Invalid { offset: code.next },
+                // Fall back to the single letter. Any digits or other
+                // pattern characters after it must be read again.
+                _ -> atom
+            }
+        },
+        _ -> Result::Unsupported
+    };
+    result
+}

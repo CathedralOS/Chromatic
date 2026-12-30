@@ -222,7 +222,8 @@ Run `python3 tools/verify.py pattern-reference` with the same pinned tools
 as the [expression comparison](#expression-syntax-comparison). The
 [generator](../tests/javascript/patterns.py) combines atoms, assertions
 and quantifiers in legacy, Unicode and UnicodeSets modes. It also checks
-528 lookaround cases, repeated quantifiers, 225 ordered pairs of decimal bounds, 66 cases
+528 lookaround cases, 241 character escape cases, repeated quantifiers,
+225 ordered pairs of decimal bounds, 66 cases
 with stray delimiters, 600 combinations of scoped flags and 420 binary
 property escapes. The
 [shared runner](../tests/javascript/syntax_reference.py) never evaluates
@@ -230,9 +231,9 @@ the generated code or matches input against a pattern.
 
 | Grammar | Total | Agreed | Disagreed | Unsupported | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native Script | 2,431 | 2,431 | 0 | 0 | 0 |
-| Chromium Script | 2,431 | 2,416 | 15 | 0 | 0 |
-| Firefox FunctionBody | 2,431 | 2,416 | 15 | 0 | 0 |
+| Native Script | 2,672 | 2,672 | 0 | 0 | 0 |
+| Chromium Script | 2,672 | 2,657 | 15 | 0 | 0 |
+| Firefox FunctionBody | 2,672 | 2,657 | 15 | 0 | 0 |
 
 Both browsers accepted the same 15 reversed ranges. The smallest
 example here is `/a{2147483648,2147483647}/`. Both rejected
@@ -252,7 +253,7 @@ source spelling intact. It never launches a browser or evaluates a script.
 
 | Pinned input | Total | Agreed | Disagreed | Unsupported | Skipped | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Parse and early error negatives | 8,965 | 1,524 | 0 | 7,236 | 0 | 205 |
+| Parse and early error negatives | 8,965 | 1,532 | 0 | 7,228 | 0 | 205 |
 | Script acceptance controls | 230 | 211 | 0 | 19 | 0 | 0 |
 
 The 205 unrun negatives require Module grammar. Unsupported means the

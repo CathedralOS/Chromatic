@@ -86,6 +86,17 @@ cannot take quantifiers. An additional nested assertion of that kind
 returns Unsupported. Ordinary groups and legacy lookaheads consume
 no slots.
 
+The [character escape reader](../source/subsystems/javascript/parser/regexp/characters.omg)
+uses the [shared hexadecimal and Unicode decoder](../source/subsystems/javascript/escapes.omg).
+It accepts two hexadecimal digits after `\x`, four after `\u` and
+a braced code point through U+10FFFF in either Unicode mode.
+Escaped punctuation remains an atom. In legacy mode malformed hex
+escapes leave the letter as an identity escape and preserve the rest
+of the pattern. For example, `/\u{3}+/` repeats a quantifier, while
+`/\u{3}+/u` quantifies a single code point. A control escape requires an
+ASCII letter. Defer malformed legacy control escapes and legacy
+octal forms. A zero escape is valid on its own.
+
 The [counted repetition parser](../source/subsystems/javascript/parser/regexp/repetitions.omg)
 compares decimal bounds after stripping leading zeros. It compares
 lengths first and then digits, so counts larger than a machine word

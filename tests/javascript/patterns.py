@@ -21,6 +21,27 @@ def cases():
         legacy_lookahead = not flag and prefix in ('?=', '?!')
         yield 'lookaround', f'/({prefix}{body}){suffix}/{flag}', bool(suffix) and not legacy_lookahead
 
+    # A malformed fixed-width escape leaves the letter and its suffix
+    # in legacy mode. Braced code points instead expose a possible
+    # decimal quantifier there, so test a second quantifier as well.
+    fixed = (r'\x00', r'\xFf', r'\x2A', r'\x5b', r'\u0029', r'\uD800',
+             r'\uDFFF', r'\uD800\uDC00', r'\0', r'\cA', r'\cz')
+    malformed = (r'\x', r'\xA', r'\xQ0', r'\u', r'\uAAA', r'\uAAG0')
+    for flag, body, suffix in product(('', 'u', 'v'), fixed + malformed, ('', '+', '{2,3}')):
+        yield 'character', f'/{body}{suffix}/{flag}', bool(flag) and body in malformed
+
+    braced = ('0', '10', 'A', '1F600', '10FFFF', 'D800', '000000000F', '110000', 'FFFFFFFF', '', 'Z', '1,2', '2,1')
+    for flag, digits, suffix in product(('', 'u', 'v'), braced, ('', '+')):
+        if flag:
+            invalid = not digits or digits == 'Z' or ',' in digits or int(digits, 16) > 0x10FFFF
+        else:
+            repeated_count = bool(suffix) and (digits.isdecimal() or digits == '1,2')
+            invalid = digits == '2,1' or repeated_count
+        yield 'character', f'/\\u{{{digits}}}{suffix}/{flag}', invalid
+
+    for flag, body in product(('u', 'v'), (r'\c', r'\c_', r'\c9', r'\01', r'\09')):
+        yield 'character', f'/{body}/{flag}', True
+
     repeated = sorted({a + b for a, b in product(quantifiers[1:], repeat=2)})
     lazy = {q + '?' for q in ('?', '+', '*', '{1}', '{0,}', '{3,5}')}
     for suffix in repeated:
