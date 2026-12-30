@@ -77,6 +77,8 @@ class Peer(BaseHTTPRequestHandler):
         body = b'<input type=checkbox aria-label="Done">'
         if self.path == "/sheet-start":
             self.send_header("Location", "/layout")
+        if self.path == "/docs/seed":
+            self.send_header("Set-Cookie", "session=ordered; Path=/docs; Secure; HttpOnly")
         if self.path == "/start":
             self.send_header("Location", "/docs/index")
             self.send_header("Set-Cookie", "id=alpha; Path=/docs; Secure; HttpOnly")
@@ -142,6 +144,19 @@ class Origin(unittest.TestCase):
         self.assertTrue(all(host == self.authority for _, host, _ in self.seen))
         self.assertTrue(all(name == "browser.invalid" for name in self.names))
 
+    def check_ordered(self, mode, *args):
+        self.run_agent(mode, *args)
+        self.assertEqual([(path, cookie) for path, _, cookie in self.seen], [
+            ("/docs/seed", None),
+            *((f"/docs/page{page_index}", "session=ordered") for page_index in range(7)),
+            ("/docs/second", "session=ordered"), ("/start", None),
+        ])
+        self.assertEqual(self.names, ["browser.invalid"] * 2)
+
+    def test_ordered(self):
+        self.serve("127.0.0.1")
+        self.check_ordered("ordered")
+
     def test_connect_proxy(self):
         self.serve("127.0.0.1")
         authority = self.authority
@@ -190,6 +205,11 @@ class Origin(unittest.TestCase):
             ("/docs/form?x=1", "id=alpha"),
         ])
         self.assertEqual(self.names, ["browser.invalid"] * 4)
+        proxy.deny = False
+        self.seen.clear()
+        self.names.clear()
+        self.check_ordered("ordered-proxy", endpoint)
+        self.assertEqual(attempts, [(authority, None, None, None)] * 7)
 
     def test_profile_socket(self):
         self.peer = "127.0.0.1"
@@ -337,7 +357,7 @@ class Origin(unittest.TestCase):
         self.seen = []
 
         def serve(listener):
-            for _ in range(1 if mode == "styled-h2" else 2):
+            for _ in range(2 if mode == "h2" else 1):
                 pending = {}
                 streams = []
                 raw, _ = listener.accept()
@@ -354,9 +374,9 @@ class Origin(unittest.TestCase):
                                 self.assertEqual(headers[":scheme"], "https")
                                 self.assertEqual(headers[":method"], "GET")
                                 self.seen.append((headers[":path"], headers[":authority"], headers.get("cookie")))
+                                streams.append(request.stream_id)
                                 if mode == "styled-h2":
                                     path = headers[":path"]
-                                    streams.append(request.stream_id)
                                     grouped = len(streams) > 1
                                     pending[path] = request.stream_id
                                     if grouped and len(pending) < 2:
@@ -375,6 +395,8 @@ class Origin(unittest.TestCase):
                         sock.sendall(conn.data_to_send())
                     if mode == "styled-h2":
                         self.assertEqual(streams, [1, 3, 5])
+                    if mode == "ordered-h2":
+                        self.assertEqual(streams, list(range(1, 16, 2)))
 
         with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
             listener.bind((self.peer, 0))
@@ -389,6 +411,12 @@ class Origin(unittest.TestCase):
     def test_hsts_and_utf8_over_h2(self):
         self.serve_h2("h2")
         self.assertEqual([p for p, _, _ in self.seen], ["/secure", "/caf%C3%A9?q=%E9%9B%AA"])
+
+    def test_ordered_h2(self):
+        self.serve_h2("ordered-h2")
+        self.assertEqual(self.names, ["browser.invalid"])
+        self.assertEqual(self.seen, [(f"/docs/h2-{page_index}", self.authority, None)
+                                     for page_index in range(8)])
 
     def test_default_ignores_links(self):
         self.serve("127.0.0.1")
