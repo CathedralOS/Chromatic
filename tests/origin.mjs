@@ -52,7 +52,7 @@ await withOrigin(grant, async browser => {
   const offline = await browser.open('');
   assert.equal(offline.navigateURL, undefined);
   await offline.close();
-  if (grant.connectProxy || grant.stylesheets || grant.profileSocket) assert.equal(browser.withPagePool, undefined);
+  if (grant.connectProxy || (grant.stylesheets && !grant.pageCache) || grant.profileSocket) assert.equal(browser.withPagePool, undefined);
   if (mode === 'pool' || mode === 'pool-h2') {
     const seed = origin + '/docs/seed';
     let expired;

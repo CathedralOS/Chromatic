@@ -27,6 +27,7 @@ function grant(options, worker, suffix, protocol = 'CHO1', pool = false, ordered
   assert.equal(plan.protocol, protocol);
   assert.deepEqual(plan.args, [direct.origin, options.connectProxy ?? direct.peer, direct.caFile, options.credentials ?? 'omit', ...suffix]);
   assert.equal(plan.allowPagePool, pool);
+  assert.equal(plan.allowLinkedPool, suffix.includes('cached-styles') || suffix.includes('private-styles'));
   assert.equal(plan.allowOrderedPages, ordered);
   return plan;
 }

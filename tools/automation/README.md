@@ -1020,6 +1020,36 @@ The profile is exclusive until the callback settles. A stopped or denied
 group ends the pool. Use the same [entry statuses](#open-ordered-pages)
 as ordinary batches. An uncaught callback error terminates the worker.
 
+### Keep a page and its styles on the same connection
+
+With both `pageCache` and `stylesheets` enabled, a direct numeric profile
+offers a [linked page scope](../../docs/origin.md#share-a-connection-with-stylesheets).
+The callback receives `pool.openURL`. Set `http3Source` for HTTP/3 or
+`credentials: 'same-origin'` to use this profile's own cookies.
+
+```js
+const grant = {backend: 'native', origin, peer, caFile, pageCache: true, stylesheets: true};
+await withOrigin(grant, async browser => {
+  await browser.withPagePool(async pool => {
+    const page = await pool.openURL(origin + '/dashboard');
+    try {
+      await page.navigateURL(origin + '/activity?range=today');
+      await page.back();
+      await page.forward();
+      await page.reload();
+    } finally {
+      await page.close();
+    }
+  });
+});
+```
+
+Complete one operation at a time within 30 seconds, including work between
+visits. Use the ordinary `browser.openURL` after release to start another
+navigation. A navigation error, cancellation or timeout closes the profile.
+This scope accepts successful same-origin pages and stylesheets only.
+It rejects redirects and never replays a failed request.
+
 ### Read a cross-origin resource
 
 Grant one independent [CORS destination](../../docs/origin.md#anonymous-cors-reads)

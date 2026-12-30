@@ -8,7 +8,7 @@ for (const extension of [{credentials: 'include'}, {navigationOrigins: [{origin,
   await assert.rejects(withOrigin({...grant, ...extension}, () => assert.fail()), /grant/);
 }
 await withOrigin(grant, async browser => {
-  assert.equal(browser.withPagePool, undefined);
+  assert.equal(typeof browser.withPagePool, 'function');
   assert.equal(browser.navigatePages, undefined);
   const events = browser.networkEvents();
   const path = origin + '/styles/page';

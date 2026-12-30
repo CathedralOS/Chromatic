@@ -1,7 +1,9 @@
 """Compare cache decisions across the same dashboard and activity sequence."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import os
 import re
 import socket
@@ -112,38 +114,38 @@ def quic_streams(path):
     return requests
 
 
-def check_connections(test, root, version):
+def check_connections(test, root, version, pooled):
     records = [line.split() for line in (root / "connections.log").read_text().splitlines()]
     test.assertEqual([path for _, _, path in records], [path for path, _, _ in expected()])
     debug = root / "streams.log"
     streams = quic_streams(debug) if version == 3 and debug.exists() else None
     visited = set()
     offset = 0
-    # Each page gets a separate connection. Only sheets that need the
-    # wire enter that visit's second connection. Local hits take no ID.
-    for sheet_count in (4, 2, 1, 2, 5):
-        for group_size in (1, sheet_count):
-            group = records[offset:offset + group_size]
-            offset += group_size
-            test.assertEqual(len({port for port, _, _ in group}), 1)
-            if version == 3 and streams is None:
-                continue
-            if streams is None:
-                parents = {connection for _, connection, _ in group}
-            else:
-                transfers = [streams[request] for _, request, _ in group]
-                test.assertEqual([stream for _, stream in transfers], list(range(0, 4 * group_size, 4)))
-                parents = {parent for parent, _ in transfers}
-            test.assertEqual(len(parents), 1)
-            test.assertFalse(visited & parents)
-            visited.update(parents)
+    # Local hits take no stream. A scoped visit keeps a single
+    # connection across every page, child group and callback.
+    group_sizes = [len(records)] if pooled else [1, 4, 1, 2, 1, 1, 1, 2, 1, 5]
+    for group_size in group_sizes:
+        group = records[offset:offset + group_size]
+        offset += group_size
+        test.assertEqual(len({port for port, _, _ in group}), 1)
+        if version == 3 and streams is None:
+            continue
+        if streams is None:
+            parents = {connection for _, connection, _ in group}
+        else:
+            transfers = [streams[request] for _, request, _ in group]
+            test.assertEqual([stream for _, stream in transfers], list(range(0, 4 * group_size, 4)))
+            parents = {parent for parent, _ in transfers}
+        test.assertEqual(len(parents), 1)
+        test.assertFalse(visited & parents)
+        visited.update(parents)
     test.assertEqual(offset, len(records))
 
 
-def journey(test, version):
+def journey(test, version, pooled=False):
     with server(version) as (root, port):
         process = subprocess.run(["node", "tests/cache_journey.mjs", f"https://{HOST}:{port}",
-                                  PEER, root / "cert.pem", str(version)],
+                                  PEER, root / "cert.pem", str(version), "pool" if pooled else "groups"],
                                  cwd=ROOT, capture_output=True, timeout=45)
         test.assertEqual(process.returncode, 0, process.stderr[-1500:])
         protocol = ("", "HTTP/1.1", "HTTP/2.0", "HTTP/3.0")[version]
@@ -152,15 +154,63 @@ def journey(test, version):
             negotiated, method, path, status, validator, cookie, auth = line.split("|")
             test.assertEqual((negotiated, method, cookie, auth), (protocol, "GET", "", ""))
             seen.append((path, int(status), validator))
-        check_connections(test, root, version)
+        durations = json.loads(process.stdout)
+        test.assertEqual(len(durations), 5)
+        print("HTTP", version, "pool" if pooled else "groups", "five visits (ms)", round(sum(durations), 3))
+        check_connections(test, root, version, pooled)
         return seen
 
 
+def limits(test, version):
+    with server(version) as (root, port):
+        process = subprocess.run(["node", "tests/cache_scope.mjs", f"https://{HOST}:{port}",
+                                  PEER, root / "cert.pem", str(version)],
+                                 cwd=ROOT, capture_output=True, timeout=30)
+        test.assertEqual(process.returncode, 0, process.stderr[-1500:])
+        entries = [line.split("|") for line in (root / "seen.log").read_text().splitlines()]
+        for protocol, method, _, _, validator, _, authorization in entries:
+            test.assertEqual(protocol, ("", "HTTP/1.1", "HTTP/2.0", "HTTP/3.0")[version])
+            test.assertEqual((method, validator, authorization), ("GET", "", ""))
+        # No validators are sent while cookies are present. After logout,
+        # the new anonymous sheet can be reused locally on /visitor.
+        expected_reads = [
+            ("/login", ""), ("/base.css", "session=alice"), ("/switch", "session=alice"),
+            ("/base.css", "session=bob"), ("/logout", "session=bob"), ("/base.css", ""),
+            ("/visitor", ""), ("/after", ""), ("/wrong-type", ""), ("/plain", ""),
+            ("/unapproved", ""), ("/redirect", ""), ("/login", ""),
+            ("/base.css", "session=alice"), ("/delay", ""),
+        ]
+        # nginx can still be transmitting the stalled stream during
+        # teardown. Check all completed requests and exclude a later sheet.
+        seen = [(row[2], row[5]) for row in entries]
+        test.assertIn(seen, [expected_reads, [*expected_reads, ("/slow", "")]])
+
+
 class Journey(unittest.TestCase):
+    def test_callback_deadline(self):
+        def idle(version):
+            with server(version) as (root, port):
+                process = subprocess.run(["node", "tests/cache_journey.mjs", f"https://{HOST}:{port}",
+                                          PEER, root / "cert.pem", str(version), "idle"],
+                                         cwd=ROOT, capture_output=True, timeout=45)
+                self.assertEqual(process.returncode, 0, process.stderr[-1500:])
+                paths = [row.split("|")[2] for row in (root / "seen.log").read_text().splitlines()]
+                self.assertEqual(paths, [path for path, _, _ in expected()[:5]])
+
+        # The long watchdog run is separate from the regular profile suites.
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            list(workers.map(idle, [1, 2, 3]))
+
+    def test_limits(self):
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                limits(self, version)
+
     def test_reuse(self):
         for version in (1, 2, 3):
             with self.subTest(version=version):
                 self.assertEqual(journey(self, version), expected())
+                self.assertEqual(journey(self, version, pooled=True), expected())
 
 
 if __name__ == "__main__":

@@ -309,7 +309,9 @@ async function runNative(run, {executable, fixtures, profile, origin, inputProfi
         ...(origin.withPagePool && {withPagePool: async callback => {
           assertActive();
           if (typeof callback !== 'function') throw new TypeError('Expected a page pool callback');
-          return origin.withPagePool(renderPages, callback);
+          const renderLinked = ({html, navigation, linked}, load) =>
+            openPage(create, assertActive, html, load, navigation, true, linked);
+          return origin.withPagePool(origin.linkedPool ? renderLinked : renderPages, callback);
         }}),
         ...(origin.eventSource && {eventSource: (url, options) => {
           assertActive();
