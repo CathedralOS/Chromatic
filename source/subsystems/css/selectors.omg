@@ -1,7 +1,8 @@
+use subsystems/dom/tree.omg;
 use subsystems/dom/fields.omg;
 use subsystems/infra/ascii.omg;
 
-// Standards-mode HTML subset of Selectors 4, sections 5, 6 and 17.
+// HTML subset of Selectors 4, sections 5, 6 and 17.
 // Each comma member is one compound with an optional type or universal
 // and any number of class and ID selectors. No escapes or namespaces.
 data Compound [copy] {
@@ -48,9 +49,25 @@ machine ident_end(
     end
 }
 
+// Selectors 4 sections 6.6 and 6.7. Only full quirks mode folds
+// ASCII case in class and ID selectors. Type names use HTML rules.
+machine same(
+    left: @[u8],
+    right: @[u8],
+    quirks: bool8
+) -> bool8
+    reaches none
+{
+    transition quirks {
+        true -> |ascii|::equal_ignoring_case(left, right, 0),
+        false -> left == right
+    }
+}
+
 machine contains(
     classes: @[u8],
     token: @[u8],
+    quirks: bool8,
     start: u64,
     i: u64
 ) -> bool8
@@ -59,10 +76,10 @@ machine contains(
     reaches none
 {
     let found: bool8 = match {
-        i == classes.length -> @classes[start..i] == token,
-        !|ascii|::space(classes[i]) -> contains (classes, token, start, i + 1),
-        @classes[start..i] == token -> true,
-        _ -> contains (classes, token, i + 1, i + 1)
+        i == classes.length -> same(@classes[start..i], token, quirks),
+        !|ascii|::space(classes[i]) -> contains (classes, token, quirks, start, i + 1),
+        same(@classes[start..i], token, quirks) -> true,
+        _ -> contains (classes, token, quirks, i + 1, i + 1)
     };
     found
 }
@@ -75,6 +92,7 @@ machine component(
     name: @[u8],
     id: @[u8],
     classes: @[u8],
+    quirks: bool8,
     i: u64
 ) -> u64
     requires i < input.length
@@ -101,11 +119,11 @@ machine component(
             match {
                 prefix == 35 -> {
                     part.ids = part.ids + 1;
-                    part.mismatch = part.mismatch || token != id;
+                    part.mismatch = part.mismatch || !same(token, id, quirks);
                 },
                 prefix == 46 -> {
                     part.classes = part.classes + 1;
-                    part.mismatch = part.mismatch || !contains (classes, token, 0, 0);
+                    part.mismatch = part.mismatch || !contains (classes, token, quirks, 0, 0);
                 },
                 _ -> {
                     part.typed = true;
@@ -164,6 +182,7 @@ machine scan(
     name: @[u8],
     id: @[u8],
     classes: @[u8],
+    quirks: bool8,
     i: u64,
     part: Compound,
     best: u64
@@ -180,24 +199,24 @@ machine scan(
             mutable fresh: Compound;
             match score == 0 {
                 true -> 0,
-                false -> scan(input, name, id, classes, i + 1, fresh, score)
+                false -> scan(input, name, id, classes, quirks, i + 1, fresh, score)
             }
         },
         |ascii|::space(input[i]) -> {
             current.gap = part.present;
-            scan(input, name, id, classes, i + 1, current, best)
+            scan(input, name, id, classes, quirks, i + 1, current, best)
         },
         input.length - i >= 2 && input[i] == 47 && input[i + 1] == 42 -> {
             let end: u64 = comment_end(input, i + 2);
             match end > i && end <= input.length {
-                true -> scan(input, name, id, classes, end, part, best),
+                true -> scan(input, name, id, classes, quirks, end, part, best),
                 false -> 0
             }
         },
         _ -> {
-            let next: u64 = component(@mutable current, input, name, id, classes, i);
+            let next: u64 = component(@mutable current, input, name, id, classes, quirks, i);
             match next > i && next <= input.length {
-                true -> scan(input, name, id, classes, next, current, best),
+                true -> scan(input, name, id, classes, quirks, next, current, best),
                 false -> 0
             }
         }
@@ -209,7 +228,8 @@ machine scan(
 // key/value pairs. Zero rejects the whole list. One means no match.
 // Otherwise subtract two for the greatest matching specificity (A,B,C)
 // packed into three bytes, with at most 255 IDs and 255 classes.
-public machine match_list(
+public machine match_in_mode(
+    mode: |tree|::Mode,
     input: @[u8],
     name: @[u8],
     attrs: @[u8]
@@ -224,7 +244,18 @@ public machine match_list(
     let result: u64 = match {
         id < attrs.length && id_end == attrs.length -> 0,
         classes < attrs.length && class_end == attrs.length -> 0,
-        _ -> scan(input, name, @attrs[id..id_end], @attrs[classes..class_end], 0, first, 1)
+        _ -> scan(input, name, @attrs[id..id_end], @attrs[classes..class_end], mode in |tree|::Mode::Quirks, 0, first, 1)
     };
     result
+}
+
+// The current stylesheet renderer accepts no-quirks documents.
+public machine match_list(
+    input: @[u8],
+    name: @[u8],
+    attrs: @[u8]
+) -> u64
+    reaches none
+{
+    match_in_mode(|tree|::Mode::NoQuirks, input, name, attrs)
 }
