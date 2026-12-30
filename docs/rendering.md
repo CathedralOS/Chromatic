@@ -141,9 +141,11 @@ malformed URL still qualifies. A `link` element in the head does not.
 `:visited` always yields no matches. Querying does not grant navigation
 or network access.
 
-The parser records which compounds need sibling checks, so ordinary class and attribute
-matches can skip them. Embedded stylesheets still accept only compound
-selector lists without pseudo-classes.
+The parser records which compounds need sibling or child traversal in
+the same pass that checks their syntax. For example, in `a:link + p:empty`,
+only the paragraph needs its children inspected. The adjacent combinator
+locates the preceding element independently. Embedded stylesheets still
+accept only compound selector lists without pseudo-classes.
 
 ### Static WPT selector cases
 
