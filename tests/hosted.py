@@ -1,15 +1,22 @@
 """Exercise opt-in HTTPS navigation on ephemeral loopback only."""
 
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+import gzip
 from hashlib import sha256, sha384, sha512
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import socket
 import ssl
 from struct import pack
 import subprocess
 import tempfile
 from threading import Thread
 import unittest
+
+from h2.config import H2Configuration
+from h2.connection import H2Connection
+from h2.events import RequestReceived
 
 ROOT = Path(__file__).resolve().parents[1]
 OFFLINE = ROOT / "build/chromatic"
@@ -31,6 +38,8 @@ LAST_PIN = sha256(LAST_CSS).hexdigest()
 MULTI = STYLED.replace(b'<body>', LAST + b'<body>')
 SHEETS = {
     "/docs/multi": MULTI,
+    "/docs/parallel-redirect": STYLED.replace(b"../assets/site.css?test#part", b"/sheet-start"),
+    "/docs/parallel-away": STYLED.replace(b"../assets/site.css?test#part", b"/away"),
     "/docs/eight": STYLED.replace(LINK, LINK * 8),
     "/docs/nine": STYLED.replace(LINK, LINK * 9),
     "/docs/late-denial": MULTI.replace(b'/assets/last.css', b'https://127.0.0.1:1/forbidden'),
@@ -52,6 +61,7 @@ class Peer(BaseHTTPRequestHandler):
         self.server.seen.append(self.path)
         location = {
             "/sub/start": "/index",
+            "/sheet-start": "/assets/site.css?test",
             "/styled": "/docs/index#fragment",
             "/from/start": "../page?q=1#section",
             "/away": "https://127.0.0.1:1/forbidden",
@@ -92,6 +102,7 @@ class Navigation(unittest.TestCase):
         cls.addClassCleanup(folder.cleanup)
         cls.cert = Path(folder.name) / "peer.pem"
         key = Path(folder.name) / "peer.key"
+        cls.key = key
         cls.untrusted = Path(folder.name) / "other.pem"
         for cert, private in ((cls.cert, key), (cls.untrusted, Path(folder.name) / "other.key")):
             subprocess.run([
@@ -183,6 +194,80 @@ class Navigation(unittest.TestCase):
         blocked = "/docs/late-denial"
         self.navigate(self.origin + blocked, 77, [blocked], sha256(SHEETS[blocked]).hexdigest(), args=args)
 
+    def test_parallel_authorization(self):
+        for route, code, extra in (("parallel-redirect", 0, ["/sheet-start", "/assets/site.css?test"]),
+                                   ("parallel-away", 77, ["/away"]), ("external", 77, [])):
+            path = "/docs/" + route
+            self.navigate(self.origin + path, code, [path, *extra], sha256(SHEETS[path]).hexdigest(),
+                          args=("parallel", CSS_PIN))
+        path = "/docs/late-denial"
+        self.navigate(self.origin + path, 77, [path], sha256(SHEETS[path]).hexdigest(),
+                      args=("parallel", CSS_PIN, LAST_PIN))
+
+    def test_parallel_h2(self):
+        # Hold both streams until all headers arrive, then reply in reverse DOM order.
+        # A client issuing serial GETs or using separate connections cannot pass.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(self.cert, self.key)
+        ctx.set_alpn_protocols(["h2"])
+
+        def serve(listener):
+            for count in (1, 2):
+                raw, _ = listener.accept()
+                raw.settimeout(8)
+                with ctx.wrap_socket(raw, server_side=True) as peer:
+                    self.assertEqual(peer.selected_alpn_protocol(), "h2")
+                    conn = H2Connection(config=H2Configuration(client_side=False, header_encoding="utf-8"))
+                    conn.initiate_connection()
+                    peer.sendall(conn.data_to_send())
+                    pending = {}
+                    while len(pending) < count:
+                        data = peer.recv(65536)
+                        self.assertTrue(data)
+                        for event in conn.receive_data(data):
+                            if isinstance(event, RequestReceived):
+                                headers = dict(event.headers)
+                                self.assertEqual(headers[":method"], "GET")
+                                path = headers[":path"]
+                                if count == 2:
+                                    self.assertEqual(headers.get("cookie"), "sheet=ok")
+                                pending[path] = event.stream_id
+                        peer.sendall(conn.data_to_send())
+                    if count == 1:
+                        self.assertEqual(list(pending), ["/docs/page"])
+                        stream = pending["/docs/page"]
+                        conn.send_headers(stream, [(":status", "200"), ("content-type", "text/html"),
+                                                   ("set-cookie", "sheet=ok; Secure; HttpOnly; Path=/assets")])
+                        conn.send_data(stream, MULTI, end_stream=True)
+                    else:
+                        self.assertEqual(set(pending), {"/assets/site.css?test", "/assets/last.css"})
+                        for path, sheet in (("/assets/last.css", LAST_CSS), ("/assets/site.css?test", CSS)):
+                            stream = pending[path]
+                            conn.send_headers(stream, [(":status", "200"), ("content-type", "text/css"),
+                                                       ("content-encoding", "gzip")])
+                            conn.send_data(stream, gzip.compress(sheet), end_stream=True)
+                    peer.sendall(conn.data_to_send())
+                    # Drain SETTINGS acknowledgements before closing the TLS socket.
+                    while peer.recv(65536):
+                        pass
+
+        inline = MULTI.replace(LINK, b"<style>" + CSS + b"</style>").replace(
+            LAST, b"<style>" + LAST_CSS + b"</style>")
+        expected = subprocess.check_output([OFFLINE, "png"], input=inline, timeout=15)
+        with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+            listener.bind(("127.0.0.1", 0))
+            listener.settimeout(8)
+            listener.listen(2)
+            origin = f"https://127.0.0.1:{listener.getsockname()[1]}"
+            for pin, code in ((CSS_PIN, 0), (LAST_PIN, 65)):
+                work = pool.submit(serve, listener)
+                result = subprocess.run([HOSTED, origin, origin + "/docs/page", self.cert,
+                                         sha256(MULTI).hexdigest(), "parallel", pin, LAST_PIN],
+                                        input=b"", stdout=subprocess.PIPE, timeout=15)
+                work.result(timeout=10)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(result.stdout, expected if code == 0 else b"")
+
     def test_stylesheet_count_limit(self):
         first = "/assets/site.css?test"
         path = "/docs/eight"
@@ -204,7 +289,7 @@ class Navigation(unittest.TestCase):
         self.navigate(self.origin + start, 65, [start, "/assets/site.css?test"],
                       sha256(STYLED).hexdigest(), args=("stylesheet", "0" * 64))
         for path, data in SHEETS.items():
-            if path == start:
+            if path in (start, "/docs/parallel-redirect", "/docs/parallel-away"):
                 continue
             with self.subTest(path=path):
                 requested = [path, "/text"] if path == "/docs/text" else [path]

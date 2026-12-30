@@ -24,9 +24,11 @@ public machine navigate(
     address: @[u8],
     ca: @[u8],
     html_pin: @[u8],
-    pins: @[Pin]
+    pins: @[Pin],
+    parallel: bool8
 ) -> i32
     blocks?
+    terminates?
 {
     mutable session: |nav|::Session;
     mutable body: [u8; 65536];
@@ -44,7 +46,7 @@ public machine navigate(
                     let parsed: i32 = |renderer|::parse_fixture(@mutable body[..page.length], @mutable document);
                     let status: i32 = match parsed == 0 {
                         false -> parsed,
-                        true -> blocks? attach(@mutable document, @mutable session, @page.target, grant, ca, pins)
+                        true -> blocks? attach(@mutable document, @mutable session, @page.target, grant, ca, pins, parallel)
                     };
                     |storage|::release(move document);
                     status
@@ -60,9 +62,11 @@ machine attach(
     base: @|url|::Target,
     grant: @[u8],
     ca: @[u8],
-    pins: @[Pin]
+    pins: @[Pin],
+    parallel: bool8
 ) -> i32
     blocks?
+    terminates?
 {
     mutable links: Resources;
     mutable entries: [|sheet|::Attachment; 8];
@@ -78,6 +82,7 @@ machine attach(
     let code: i32 = match {
         !valid || count == 0 || count != pins.length -> 65,
         !authorize(@mutable links, base, grant, 0) -> 77,
+        parallel -> blocks? concurrent(document, session, grant, ca, pins, @links, @mutable entries),
         _ -> blocks? fetch_all(document, session, grant, ca, pins, @links, @mutable entries, 0)
     };
     transition {
@@ -168,24 +173,156 @@ machine fetch_one(
         _ -> {
             mutable css: [u8; 65536];
             let result: |nav|::Page = blocks? |nav|::get(session, 1, grant, @link.href[..size], ca, false, @mutable css[..]);
-            let offset: u64 = document.tree.bytes.length;
-            match {
-                result.outcome == |nav|::REFUSED -> 77,
-                result.outcome != |nav|::OK -> 69,
-                result.status != 200 || result.length > 65536 || result.media.length != 8 || @result.media.bytes[..8] != "text/css" -> 65,
-                !|integrity|::verified(@css[..result.length], pin) -> 65,
-                !|sri|::permits(@link.metadata, @css[..result.length]) -> 65,
-                !|buffer|::extend_bytes_in_place(@mutable document.tree.bytes, @css[..result.length]) -> 71,
-                _ -> {
-                    entry.node = link.node;
-                    entry.start = offset;
-                    entry.stop = document.tree.bytes.length;
-                    0
-                }
-            }
+            accept(document, pin, link, entry, @result, @css)
         }
     };
     code
+}
+
+machine accept(
+    document: @mutable |storage|::Storage,
+    pin: @[u8],
+    link: @Resource,
+    entry: @mutable |sheet|::Attachment,
+    result: @|nav|::Page,
+    css: @[u8; 65536]
+) -> i32 {
+    let offset: u64 = document.tree.bytes.length;
+    let code: i32 = match {
+        result.outcome == |nav|::REFUSED -> 77,
+        result.outcome != |nav|::OK -> 69,
+        result.status != 200 || result.length > 65536 || result.media.length != 8 || @result.media.bytes[..8] != "text/css" -> 65,
+        !|integrity|::verified(@css[..result.length], pin) -> 65,
+        !|sri|::permits(@link.metadata, @css[..result.length]) -> 65,
+        !|buffer|::extend_bytes_in_place(@mutable document.tree.bytes, @css[..result.length]) -> 71,
+        _ -> {
+            entry.node = link.node;
+            entry.start = offset;
+            entry.stop = document.tree.bytes.length;
+            0
+        }
+    };
+    code
+}
+
+machine concurrent(
+    document: @mutable |storage|::Storage,
+    session: @mutable |nav|::Session,
+    grant: @[u8],
+    ca: @[u8],
+    pins: @[Pin],
+    links: @Resources,
+    entries: @mutable [|sheet|::Attachment; 8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable jobs: [|nav|::Resource; 8];
+    let count: u64 = links.count;
+    stage(@mutable jobs, links, 0);
+    let status: u8 = match count > 0 && count <= 8 {
+        true -> blocks? |nav|::resources(session, 1, grant, ca, 10000, @mutable jobs[..count]),
+        false -> |nav|::REFUSED
+    };
+    transition {
+        status == |nav|::REFUSED -> 77,
+        status != |nav|::OK -> 69,
+        _ -> blocks? apply(document, session, grant, ca, pins, links, entries, @mutable jobs, 0)
+    }
+}
+
+machine stage(
+    jobs: @mutable [|nav|::Resource; 8],
+    links: @Resources,
+    i: u64
+)
+    requires i <= 8
+    terminates by 8u64 - i
+{
+    match i < links.count && i < 8 {
+        true -> {
+            jobs[i].address = links.rows[i].href;
+            jobs[i].size = links.rows[i].length;
+            jobs[i].max_encoded = 131072;
+            jobs[i].max_decoded = 65536;
+        },
+        false -> {}
+    };
+    transition {
+        i >= links.count || i == 8 -> {},
+        _ -> stage(jobs, links, i + 1)
+    }
+}
+
+// A redirect creates a new authorization decision. Retry only that
+// resource, without redispatching siblings or changing cascade order.
+machine redirects(
+    session: @mutable |nav|::Session,
+    grant: @[u8],
+    ca: @[u8],
+    jobs: @mutable [|nav|::Resource],
+    remaining: u64
+) -> i32
+    requires jobs.length == 1
+    blocks?
+    terminates?
+{
+    let moved: bool8 = jobs[0].page.outcome == |nav|::REDIRECT;
+    let origin: u64 = jobs[0].page.target.origin_length;
+    let n: u64 = jobs[0].page.target.path_length;
+    let ready: bool8 = moved && remaining > 0 && origin <= 267 && n > 0 && n <= 4096 && |slice|::bytes_equal(@jobs[0].page.target.origin[..origin], grant)
+        && |slice|::copy_bytes_range(grant, @mutable jobs[0].address[..], 0, 0, origin) && |slice|::copy_bytes_range(
+        @jobs[0].page.target.path[..],
+        @mutable jobs[0].address[..],
+        0,
+        origin,
+        n
+    );
+    let status: u8 = match ready {
+        true -> {
+            jobs[0].size = origin +| n;
+            blocks? |nav|::resources(session, 1, grant, ca, 10000, jobs)
+        },
+        false -> |nav|::REFUSED
+    };
+    transition {
+        !moved -> 0,
+        remaining == 0 -> 69,
+        status == |nav|::REFUSED -> 77,
+        status != |nav|::OK -> 69,
+        _ -> blocks? redirects(session, grant, ca, jobs, remaining - 1)
+    }
+}
+
+machine apply(
+    document: @mutable |storage|::Storage,
+    session: @mutable |nav|::Session,
+    grant: @[u8],
+    ca: @[u8],
+    pins: @[Pin],
+    links: @Resources,
+    entries: @mutable [|sheet|::Attachment; 8],
+    jobs: @mutable [|nav|::Resource; 8],
+    i: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let result: i32 = match i < links.count && i < pins.length && i < 8 {
+        false -> 70,
+        true -> {
+            let code: i32 = blocks? redirects(session, grant, ca, @mutable jobs[i..i + 1], 5);
+            match code == 0 {
+                false -> code,
+                true -> accept(document, @pins[i].bytes[..], @links.rows[i], @mutable entries[i], @jobs[i].page, @jobs[i].bytes)
+            }
+        }
+    };
+    transition {
+        i == links.count -> 0,
+        result != 0 || i >= 8 -> result,
+        _ -> blocks? apply(document, session, grant, ca, pins, links, entries, jobs, i + 1)
+    }
 }
 
 data Resource {
