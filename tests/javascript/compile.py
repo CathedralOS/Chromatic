@@ -3,10 +3,10 @@ from collections import Counter
 from hashlib import sha256
 from io import BytesIO
 import json
-from subprocess import PIPE, run
 import tarfile
 
 from ..corpus import INVENTORY, ROOT, UPSTREAM
+from .reference import capture
 from .test262 import archive
 
 CONTROLS = ("test/language/comments/", "test/annexB/language/comments/",
@@ -54,21 +54,6 @@ def sources(pin, directory):
     for row, mode, expected in chosen:
         path = row["path"]
         yield path, mode, expected, script_source(files[path], mode)
-
-
-def capture(scripts):
-    result = run(["node", "tools/reference/scripts.mjs"], cwd=ROOT, input=json.dumps(scripts).encode(),
-                 stdout=PIPE, check=True, timeout=75)
-    reply = json.loads(result.stdout)
-    pin = UPSTREAM["chromium"]
-    if (reply["backend"] != "chromium" or reply["revision"] != "@" + pin["commit"]
-            or reply["version"].split("/")[-1] != pin["version"]):
-        raise ValueError("Chromium reference drift")
-    outcomes = reply["outcomes"]
-    if (not isinstance(outcomes, list) or len(outcomes) != len(scripts)
-            or any(value is not None and not isinstance(value, str) for value in outcomes)):
-        raise ValueError("Invalid compile results")
-    return outcomes
 
 
 def summarize(cases, outcomes, negatives):

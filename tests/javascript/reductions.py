@@ -2,8 +2,7 @@
 import json
 
 from ..corpus import INVENTORY
-from ..reference.firefox import firefox
-from .compile import capture
+from .reference import capture, compile_bodies
 
 # Keep controls for unescaped resource declarations and ordinary rejection.
 CONTROLS = ["let a=0", "let = ;", "{using a=null}", "async function g(){await using a=null}"]
@@ -15,19 +14,6 @@ RESOURCES = [
     r"for(\u0075sing a=null;;);",
     r"{\u0075sing a=null}",
 ]
-
-
-def compile_bodies(cases):
-    with firefox() as browser:
-        page = browser.new_page(java_script_enabled=False, offline=True)
-        return page.evaluate("""inputs => inputs.map(text => {
-            try {
-                new Function(text);
-                return null;
-            } catch (error) {
-                return error.name;
-            }
-        })""", cases)
 
 
 def main():

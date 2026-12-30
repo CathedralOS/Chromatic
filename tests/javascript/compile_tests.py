@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from . import compile as probe
+from . import reference
 
 
 class ScriptTests(unittest.TestCase):
@@ -45,14 +46,14 @@ class ScriptTests(unittest.TestCase):
         pin = probe.UPSTREAM["chromium"]
         good = dict(backend="chromium", revision="@" + pin["commit"],
                     version="Chrome/" + pin["version"], outcomes=[None])
-        with patch.object(probe, "run") as run:
+        with patch.object(reference, "run") as run:
             for changes in [{"revision": ""}, {"version": "Chrome/0"}, {"backend": "native"},
                             {"outcomes": []}, {"outcomes": [False]}]:
                 run.return_value = CompletedProcess([], 0, json.dumps({**good, **changes}))
                 with self.assertRaises(ValueError):
-                    probe.capture(["throw 1"])
+                    reference.capture(["throw 1"])
             run.return_value = CompletedProcess([], 0, json.dumps(good))
-            self.assertEqual(probe.capture(["throw 1"]), [None])
+            self.assertEqual(reference.capture(["throw 1"]), [None])
 
 
 if __name__ == "__main__":
