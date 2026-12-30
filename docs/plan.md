@@ -143,8 +143,11 @@ one, unstyled checkboxes occupy 13×13 pixels with 20px horizontal advance.
 Text fields occupy 185×21 and start one pixel lower when the same line
 contains a checkbox. The observed collapsed gap is 4px. Reject wrapping
 and wrappers until general inline layout and font metrics replace these
-Linux defaults. Next, use supported rectangles to gate native input. Compare
-shared workflows and exercise revocation across navigations. Grow the rendering
+Linux defaults. The [checkbox state machine](../source/subsystems/input/checkbox.omg)
+checks eligibility on press and release, moves focus and toggles the live
+checked state only on matching release. A five-action replay across two
+checkboxes matches the pinned browser's control states and deltas. Next,
+add native text editing and exercise handle revocation across navigations. Grow the rendering
 suite with stylesheet cascade, more box types, shaped text and WPT
 reference pairs. Measure stage time and peak storage independently.
 

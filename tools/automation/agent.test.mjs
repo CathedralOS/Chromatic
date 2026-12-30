@@ -200,3 +200,40 @@ test('native control records match the textbox and checkbox subset of pinned AX'
   assert.equal(expected.flat().length, 13);
   assert.deepEqual(await project('native'), expected);
 });
+
+test('native and Chromium checkbox focus, checked state and deltas agree', async () => {
+  async function replay(backend) {
+    return withBrowser({backend}, async ({open}) => {
+      const html = '<!doctype html><input aria-label="Task">' +
+        '<input type=checkbox aria-label="One"> <input type=checkbox checked aria-label="Two">';
+      const page = await open(html);
+      const separate = await open(html);
+      const untouched = await separate.snapshot();
+      let before = await page.snapshot();
+      const one = find(before, 'checkbox', 'One').handle;
+      const two = find(before, 'checkbox', 'Two').handle;
+      const observations = [];
+      for (const [id, key] of [[one, false], [two, true], [two, true], [one, true], [one, false]]) {
+        const action = key ? page.press(id, 'Space') : page.click(id);
+        const pending = page.snapshot();
+        await action;
+        const after = await pending;
+        assert.equal(find(after, 'checkbox', 'One').handle, one);
+        assert.equal(find(after, 'checkbox', 'Two').handle, two);
+        const changes = delta(before, after);
+        const fields = ({name, checked, focused}) => [name, checked, Boolean(focused)];
+        observations.push({
+          changed: changes.changed.filter(n => n.role === 'checkbox').map(fields),
+          controls: after.nodes.filter(n => n.role === 'checkbox').map(fields),
+        });
+        before = after;
+      }
+      assert.deepEqual(await separate.snapshot(), untouched);
+      return observations;
+    });
+  }
+  const expected = await replay('chromium');
+  assert.deepEqual(expected[0].changed, [['One', 'true', true]]);
+  assert.deepEqual(expected[1].changed, [['One', 'true', false], ['Two', 'false', true]]);
+  assert.deepEqual(await replay('native'), expected);
+});
