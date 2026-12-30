@@ -91,6 +91,28 @@ class DocumentQueries(unittest.TestCase):
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
 
+    def test_language(self):
+        values = ('en', 'en-US', 'EN-us', 'en_US', 'en-', 'en--US', 'en-Latn-US',
+                  'en-US-x-foo', 'en-cyrl', 'en-mUS', 'english', ' en ', 'fr', '',
+                  'en-a-US', 'en-123456789', 'en-9', 'en-é', 'fr-CA', 'en-123')
+        body = ''.join(f'<p lang="{value}"><i></i></p>' for value in values)
+        body += '<p xml:lang=fr></p><p></p><div lang=fr><p><i></i></p></div>'
+        en = '<meta http-equiv=Content-Language content=en-US>'
+        fr = '<meta content=fr http-equiv=content-language>'
+        prefixes = ('', '<html lang=en>', '<html lang="">' + fr, en, en + fr,
+                    fr + '<body>' + en, '<template>' + fr + '</template>',
+                    fr + '<meta http-equiv=content-language>',
+                    fr + '<meta http-equiv=content-language content="">',
+                    '<meta http-equiv=content-language content=" en ">',
+                    '<meta http-equiv=content-language content="en fr">',
+                    '<meta http-equiv=content-language content="en,fr">')
+        queries = [f'{subject}:lang({language})' for subject in ('p', 'i') for language in
+                   ('en', 'en-us', 'en-latn', 'fr', 'fr-CA', 'english', 'en-9')]
+        queries.extend([':root:lang(en)', 'p:LANG( Fr ) + p:lang(en)', 'p:lang(en):lang(en-us)',
+                        'p:lang(en) > i:nth-child(1)', 'div:lang(fr) p:lang(fr)'])
+        self.compare([{"html": "<!doctype html>" + prefix + body, "selectors": queries}
+                      for prefix in prefixes])
+
     def test_pseudo_elements(self):
         queries = [f'main > p{prefix}{name}/**/{tail}'
                    for prefix in (':', '::')

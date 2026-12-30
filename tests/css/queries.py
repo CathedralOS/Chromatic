@@ -75,6 +75,29 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query('<select disabled><option><optgroup><option></select>',
                                ':disabled'), [3, 4, 5, 6])
 
+    def test_language(self):
+        html = ('<!doctype html><html lang="en-US"><body><main><p></p>'
+                '<p lang="FR-ca"><i></i></p><p lang=""><i></i></p>'
+                '<p xml:lang=fr></p><p lang=english></p><p lang=en-us-conf></p></main>')
+        self.assertEqual(query(html, 'p:lang(en)'), [4, 9, 11])
+        self.assertEqual(query(html, 'p:LANG( eN-Us )'), [4, 9, 11])
+        self.assertEqual(query(html, 'p:lang(fr):lang(FR-ca) > i:lang(fr)'), [6])
+        self.assertEqual(query(html, 'p:lang(en) + p:lang(fr)'), [5])
+        self.assertEqual(query(html, 'p:lang(en) i, p:lang(english)'), [10])
+        self.assertEqual(query(html, 'p:lang(fr-CA) + p > i:lang(en)'), [])
+        for value in ('', 'en-US-', 'en--US', 'en-123456789', ' en ', 'en_uk'):
+            self.assertEqual(query(f'<div lang=en><p lang="{value}">', 'p:lang(en)'), [])
+
+    def test_language_pragma(self):
+        en = '<meta http-equiv=Content-Language content=en-US>'
+        fr = '<meta content=fr http-equiv=content-language>'
+        self.assertEqual(query(en + '<body><p>', 'p:lang(en)'), [4])
+        self.assertEqual(query(en + fr + '<p>', 'p:lang(fr)'), [5])
+        self.assertEqual(query(fr + '<body>' + en + '<p>', 'p:lang(en-us)'), [5])
+        self.assertEqual(query(en + '<template>' + fr + '</template><p>', 'p:lang(fr)'), [])
+        self.assertEqual(query('<html lang="">' + en + '<p>', 'p:lang(en)'), [])
+        self.assertEqual(query(fr + '<meta http-equiv=content-language><p>', 'p:lang(fr)'), [5])
+
     def test_link_state(self):
         source = ('<link href="#frag"><main><a name="target"></a><a href></a>'
                   '<area href="#test" nohref><a href="http://["></a>'
@@ -306,6 +329,8 @@ class SelectorQueries(unittest.TestCase):
             (["*, p::after i"], b"<p>", 65), (["*, ::before/**/>p"], b"<p>", 65),
             (["*, ::before()"], b"<p>", 65), (["*, :::before"], b"<p>", 65),
             (["*, ::after-x"], b"<p>", 65), (["*, ::first-child"], b"<p>", 65),
+            (["*, :lang()"], b"<p>", 65), (["*, :lang(en,fr)"], b"<p>", 65),
+            (["*, :lang(en-)"], b"<p>", 65), (["*, :lang(*)"], b"<p>", 65),
             (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
             ([":only-of-type"], b"<div></div><svg/>", 65),

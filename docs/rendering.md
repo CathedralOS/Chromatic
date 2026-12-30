@@ -171,6 +171,25 @@ that group. The two passes together visit each row twice. Each candidate
 can now read either position in constant time. The query releases its
 scratch rows on every exit.
 
+The [language matcher](../source/subsystems/css/matching/lang.omg)
+accepts one unescaped basic range. For example, `:lang(en)` matches
+`EN-us` and excludes `english`. Pinned Chromium requires a complete
+subtag prefix, so `:lang(en-US)` misses `en-Latn-US`. Extended language
+filtering, quoted ranges, wildcards and lists remain open.
+
+The [DOM lookup](../source/subsystems/dom/language.omg) starts at the
+subject. It stops at the nearest HTML `lang`, including an empty value.
+A literal `xml:lang` attribute in HTML has no XML namespace. Without a
+declaration on the ancestor chain the parser's last applicable
+`<meta http-equiv=content-language content=...>` supplies a default.
+Template contents and fragment parsing do not set this default.
+The static backend has no response language header. The query follows
+Blink for malformed values and tests the entire pragma value. In
+particular, `content=" en "` and `content="en fr"` both miss `:lang(en)`.
+These are regression fixtures for the difference from HTML's
+[first-token processing](https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-language).
+A query can walk the ancestor chain for each candidate.
+
 The `:empty` query follows pinned Chromium. A child element or any nonempty
 text node prevents a match, including whitespace-only text. Comments,
 processing instructions and detached template contents do not. The
@@ -284,8 +303,8 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | `query` | 193 | 180 | 0 | 13 | 5 |
-| Native | `queryAll` | 193 | 180 | 0 | 13 | 5 |
+| Native | `query` | 193 | 184 | 0 | 9 | 5 |
+| Native | `queryAll` | 193 | 184 | 0 | 9 | 5 |
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
 
