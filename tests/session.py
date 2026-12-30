@@ -522,6 +522,25 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0, b"abc") +
                          UNSUPPORTED * 5 + READY * 5 + snapshot(16, "abc雪".encode()))
 
+    def test_replace_field(self):
+        def replace(value, index=4):
+            return b"t" + pack(">II", index, len(value)) + value
+
+        def snapshot(flags, value):
+            return pack(">BIIBII", 0, 13 + len(value), 4, flags, 0, len(value)) + value
+
+        # Reject an unprojected handle, malformed text and stale indices
+        # without interpreting any bytes in the payload as commands.
+        bad = replace(b"tSQ", 100) + replace(b"\xed\xa0\x80") + replace(b"a\rb") + replace(b"t\x00Q")
+        limit = "雪".encode() * 1365 + b"!"
+        insert = b"T" + pack(">II", 4, 1) + b"?"
+        request = (opening(b"<input value=abc>") + replace(b"SQ") + b"S" + bad + b"S"
+                   + replace(limit) + b"S" + replace(b"tSQ") + insert + b"S" + replace(b"") + b"SQ")
+        result = run(COMMAND, input=request, stdout=PIPE, timeout=10, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0, b"abc")
+                         + UNSUPPORTED * 4 + snapshot(0, b"abc") + READY + snapshot(16, limit)
+                         + READY * 2 + snapshot(16, b"tSQ?") + READY + snapshot(16, b""))
+
     def test_long_edit_session(self):
         field = pack(">I", 4)
         edit = b"T" + field + pack(">I", 1) + b"aA" + field
@@ -532,10 +551,11 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result.stdout, READY + initial + READY * 10000 + focused)
 
     def test_malformed_text_frame(self):
-        for suffix in (b"T", b"T" + bytes(5), b"T" + pack(">II", 4, 2) + b"a",
-                       b"T" + pack(">II", 4, 4097)):
-            result = run(COMMAND, input=opening(b"<input>") + suffix, stdout=PIPE, timeout=5)
-            self.assertEqual((result.returncode, result.stdout), (65, READY))
+        for command in (b"T", b"t"):
+            for suffix in (b"", bytes(5), pack(">II", 4, 2) + b"a", pack(">II", 4, 4097)):
+                with self.subTest(command=command, suffix=suffix):
+                    result = run(COMMAND, input=opening(b"<input>") + command + suffix, stdout=PIPE, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (65, READY))
 
     def test_opening_errors(self):
         for data in (b"", bytes(1), bytes(2), bytes(3), pack(">I", 1),

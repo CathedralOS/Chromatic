@@ -365,6 +365,31 @@ value. A successful insertion or checkbox activation updates the next
 query immediately. Clearing a required textbox makes it invalid again.
 The DOM attribute `[value]` still reflects the initial HTML.
 
+## Replace a text field
+
+Use `page.fill(handle, text)` on a writable, single-line text input
+from a control snapshot. This replaces the entire current value,
+focuses the field and places its caret at the end. Use an empty
+string to clear the field. For example, given an open page with
+one textbox, the following calls replace its contents and inspect
+the change.
+
+```js
+const before = await page.snapshot();
+const field = before.nodes.find(node => node.role === 'textbox');
+await page.fill(field.handle, 'New value');
+console.log(delta(before, await page.snapshot()).changed);
+await page.fill(field.handle, '');
+```
+
+The default native browser, Unicode input profile and Chromium all
+accept well-formed single-line text up to 4096 UTF-8 bytes. CR, LF
+and NUL are rejected. Use a text input without `maxlength`. The same
+handle, enabled-state and geometry restrictions apply as for
+`insertText`. The live value changes independently of the HTML
+`value` attribute. Use `insertText` to keep the existing text and
+insert at the caret instead.
+
 ## Unicode input
 
 For a trusted offline field, build the optional native profile with
@@ -480,8 +505,9 @@ from the repository root. All multi-byte integers use big-endian byte order.
    ID. Success returns the empty ready frame. Status 65 rejects the target.
 7. Text edits use the same four-byte ID after the command. `H`, `E`,
    `L`, `R`, `A`, `D` and `K` select Home, End, ArrowLeft, ArrowRight,
-   Backspace, Delete and Space. `T` requires a further four-byte byte
-   count and exactly that many UTF-8 bytes. A length above 4096 or a
+   Backspace, Delete and Space. `T` inserts at the caret and `t` replaces
+   the entire field. Both take a four-byte length and exactly that
+   many UTF-8 bytes. A zero-length replacement clears the value. A length above 4096 or a
    truncated request terminates the session.
 8. Send `J` with a four-byte base URL byte length followed by the UTF-8
    base. Zero means absolute links only. A truncated request or length

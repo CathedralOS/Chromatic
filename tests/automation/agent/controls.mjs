@@ -85,6 +85,7 @@ test('only enabled, visible, uncovered controls accept supported input', async (
     await assert.rejects(page.click(handle('button', 'Other')), /Expected a checkbox/);
     const note = handle('textbox', 'Note');
     await assert.rejects(page.insertText(note, 3), /Expected text/);
+    await assert.rejects(page.fill(note, 'blocked'), /single-line/);
     await Promise.all([page.insertText(note, 'A'), page.insertText(note, 'B')]);
     const after = await page.snapshot();
     assert.equal(find(after, 'textbox', 'Note').value, 'AB');
@@ -303,4 +304,15 @@ test('required inputs reflect typing, clearing and checkbox actions on the same 
       await page.close();
     });
   }
+});
+
+test('fill does not silently truncate a field with maxlength', async () => {
+  await withBrowser({backend}, async ({open}) => {
+    const page = await open('<input aria-label="Limit" maxlength=2 value="ok">');
+    const before = await page.snapshot();
+    const {handle} = find(before, 'textbox', 'Limit');
+    await assert.rejects(page.fill(handle, 'too long'), /maxlength/);
+    assert.deepEqual(await page.snapshot(), before);
+    await page.close();
+  });
 });

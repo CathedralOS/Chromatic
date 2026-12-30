@@ -127,7 +127,14 @@ function documentSession({page, close}) {
           returnByValue: true,
         });
         if (focused.result.value !== true) throw new Error('Target did not receive focus');
-        if (operation === 'insertText') await page('Input.insertText', {text: value});
+        if (operation === 'fill') {
+          const selection = await page('Runtime.callFunctionOn', {
+            objectId: object.objectId, functionDeclaration: selectField.toString(), returnByValue: true,
+          });
+          if (selection.result.value !== true) throw new Error('Target did not select the full value');
+          if (value.length === 0) await pressKey(page, 'Backspace');
+          else await page('Input.insertText', {text: value});
+        } else if (operation === 'insertText') await page('Input.insertText', {text: value});
         else await pressKey(page, value);
       } else {
         const pointer = {x, y, button: 'left', clickCount: 1};
@@ -174,6 +181,7 @@ function documentSession({page, close}) {
       if (!keys.has(code)) throw new TypeError('Unsupported key');
       return act(handle, 'press', code);
     },
+    fill: (handle, text) => act(handle, 'fill', text),
     insertText(handle, text) {
       if (typeof text !== 'string') throw new TypeError('Expected text');
       return act(handle, 'insertText', text);
@@ -193,6 +201,12 @@ function documentSession({page, close}) {
 }
 
 // Fixed function sent to CDP. Page strings never become JavaScript source.
+function selectField() {
+  if (document.activeElement !== this) return false;
+  this.select();
+  return document.activeElement === this && this.selectionStart === 0 && this.selectionEnd === this.value.length;
+}
+
 function inspectTarget(operation, space) {
   if (!(this instanceof HTMLElement) || !this.isConnected || this.ownerDocument !== document) {
     return {error: 'Invalid target'};
@@ -206,6 +220,9 @@ function inspectTarget(operation, space) {
     if (!(this instanceof HTMLTextAreaElement ||
           (this instanceof HTMLInputElement && this.type === 'text'))) {
       return {error: 'Expected a text field'};
+    }
+    if (operation === 'fill' && (!(this instanceof HTMLInputElement) || this.maxLength >= 0)) {
+      return {error: 'Expected a single-line text field without maxlength'};
     }
     if (this.readOnly || this.matches('[aria-readonly="true" i]')) return {error: 'Read-only target'};
   }
