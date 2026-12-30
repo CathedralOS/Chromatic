@@ -5,7 +5,7 @@ const [origin, peer, caFile, next, nextPeer] = process.argv.slice(2);
 const second = {origin: next, peer: nextPeer};
 const grant = {backend: 'native', origin, peer, caFile, http3Source: peer, navigationOrigins: [second]};
 for (const change of [
-  {http3Source: undefined}, {credentials: 'same-origin'}, {pageCache: true, stylesheets: true},
+  {http3Source: undefined}, {credentials: 'same-origin'}, {pageCache: true, stylesheets: true, credentials: 'same-origin'},
   {http3AlternativePort: 443}, {serverEvents: true}, {webSockets: true},
   {dnssec: {peer, port: 853, identity: 'resolver.test', caFile, anchorFile: caFile}},
   {navigationOrigins: [{...second, peer: '::1'}]}, {navigationOrigins: [second, second]},

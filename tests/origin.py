@@ -194,6 +194,10 @@ class Origin(unittest.TestCase):
         ])
         self.assertEqual(self.names, ["browser.invalid"] * 2)
 
+    def test_cached_site_sheets(self):
+        import site_sheets
+        site_sheets.tcp(self)
+
     def test_granted_destinations(self):
         ports = []
 

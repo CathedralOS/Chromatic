@@ -226,6 +226,10 @@ class Quic(unittest.TestCase):
             self.assertEqual(result.stdout, b"")
         return result.stdout
 
+    def test_cached_site_sheets(self):
+        import site_sheets
+        site_sheets.nginx(self, 3)
+
     def test_navigation_grants(self):
         worker = ROOT / "build/targets/origin_quic/chromatic_origin_quic"
         origin = self.origins["ipv4"]
@@ -385,6 +389,10 @@ class Quic(unittest.TestCase):
     def test_private_styles(self):
         from private_styles import EXPECTED
         self.check_cache("private_styles", EXPECTED)
+
+    def test_cache_journey(self):
+        from cache_journey import journey, expected
+        self.assertEqual(journey(self, 3), expected())
 
     def test_cached_styles(self):
         from cached_styles import EXPECTED

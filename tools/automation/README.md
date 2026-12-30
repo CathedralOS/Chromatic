@@ -912,17 +912,16 @@ await withOrigin({
 });
 ```
 
-To load sheets over TCP, replace `pageCache: true` with
-`stylesheets: true` above. For HTTP/3 grant a local source address in
-the same family as every peer. Keep `pageCache: true` for cached
-navigation or replace it with `stylesheets: true` for linked sheets.
-On either transport only the final document's own origin may serve
-sheets. The grant never extends to cross-origin subresources.
+To load sheets, add `stylesheets: true` above. Leave out `pageCache`
+for concurrent discovery and transfer on the final connection.
+For HTTP/3 grant a local source address in the same family as every
+peer. On either transport only the final document's origin can serve
+its sheets. Switching origins clears the cache, including validators.
 
 ```js
 await withOrigin({
   backend: 'native', origin, peer: '127.0.0.1', caFile,
-  http3Source: '127.0.0.1', stylesheets: true,
+  http3Source: '127.0.0.1', stylesheets: true, pageCache: true,
   navigationOrigins: [{origin: 'https://docs.example.test', peer: '127.0.0.2'}],
 }, async browser => {
   const page = await browser.openURL(origin + '/manual');

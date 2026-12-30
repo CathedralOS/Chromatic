@@ -4,7 +4,7 @@ import {withOrigin} from '../tools/automation/origin.mjs';
 const [origin, peer, caFile, next] = process.argv.slice(2);
 const second = {origin: next, peer: '::1'};
 const grant = {backend: 'native', origin, peer, caFile, pageCache: true, navigationOrigins: [second]};
-for (const change of [{pageCache: false}, {credentials: 'same-origin'}, {stylesheets: true},
+for (const change of [{pageCache: false}, {credentials: 'same-origin'}, {stylesheets: true, webSockets: true},
                       {http3Source: peer}, {webSockets: true}, ...[
                         [], [second, second], [{origin, peer}], [{...second, peer: 'localhost'}],
                         [{...second, origin: next + '/'}], [{...second, path: '/only'}], [null],
@@ -43,7 +43,7 @@ await withOrigin(grant, async browser => {
 
 const styles = {...grant, pageCache: false, stylesheets: true,
   navigationOrigins: [{origin: next, peer: '::1'}]};
-for (const change of [{credentials: 'same-origin'}, {pageCache: true}, {webSockets: true},
+for (const change of [{credentials: 'same-origin'}, {pageCache: true, credentials: 'same-origin'}, {webSockets: true},
                       {http3Source: peer}, {serverEvents: true}]) {
   await assert.rejects(withOrigin({...styles, ...change}, assert.fail), /grant/);
 }
