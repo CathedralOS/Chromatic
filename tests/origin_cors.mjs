@@ -4,6 +4,12 @@ import {withOrigin} from '../tools/automation/origin.mjs';
 const [origin, peer, caFile, url, destinationPeer, mode, source] = process.argv.slice(2);
 const cors = {url, peer: destinationPeer, allowOptions: !['no-options', 'stream-no-options'].includes(mode)};
 const writing = mode.startsWith('put-');
+const ranging = mode.startsWith('range-');
+const firstByte = 2 ** 32 + 3;
+if (ranging) {
+  cors.allowOptions = mode !== 'range-single';
+  cors.range = {first: firstByte, last: firstByte + (cors.allowOptions ? 9999 : 510), partSize: 4096};
+}
 if (writing) cors.putLimit = mode === 'put-max' ? 65536 : 3;
 const streaming = mode.startsWith('stream-');
 const events = mode.startsWith('events-');
@@ -14,10 +20,23 @@ if (events) {
 if (streaming) cors.stream = true;
 const permit = mode.startsWith('stream-permit');
 if (permit) cors.preflightCache = true;
-if (!events && !writing && mode !== 'simple' && mode !== 'stream-simple') cors.requestedWith = 'Chromatic';
+if (!events && !writing && !ranging && mode !== 'simple' && mode !== 'stream-simple') cors.requestedWith = 'Chromatic';
 const options = {backend: 'native', origin, peer, caFile, credentials: 'same-origin', cors};
 
 if (source) options.http3Source = source;
+
+if (mode === 'range-ok') {
+  for (const change of [{first: -1}, {first: firstByte + 10000}, {last: firstByte + 268435456},
+    {last: Number.MAX_SAFE_INTEGER + 1}, {partSize: 0}, {partSize: '4'}, {partSize: 1},
+    {partSize: 1.5}, {partSize: 16777217}, {ifRange: 'untrusted'}]) {
+    const range = {...cors.range, ...change};
+    await assert.rejects(withOrigin({...options, cors: {...cors, range}}, assert.fail), /grant/);
+  }
+  for (const change of [{range: null}, {range: {}}, {allowOptions: false}, {requestedWith: ''},
+    {stream: true}, {putLimit: 1}, {events: true}, {preflightCache: true}]) {
+    await assert.rejects(withOrigin({...options, cors: {...cors, ...change}}, assert.fail), /grant/);
+  }
+}
 
 if (mode === 'put-ok') {
   const dnssec = {peer, port: 853, identity: 'resolver.test', caFile, anchorFile: caFile};
@@ -147,6 +166,60 @@ async function stream(browser, page) {
   await page.navigateURL(origin + '/check');
 }
 
+async function ranges(browser, page) {
+  await assert.rejects(browser.withCorsRange(url + '&other', assert.fail), /outside grant/);
+  await assert.rejects(browser.withCorsRange(url, null), /callback/);
+  let calls = 0;
+  let delivered = 0;
+  const readPart = () => browser.withCorsRange(url, async ({status, headers, body}) => {
+    calls++;
+    assert.equal(status, 206);
+    assert.deepEqual(headers.filter(([name]) => name === 'etag'), [['etag', '"version"']]);
+    assert.ok(headers.every(([name]) => ['content-type', 'content-length', 'content-range', 'etag'].includes(name)));
+    const first = firstByte + delivered;
+    const last = Math.min(first + 4095, firstByte + (mode === 'range-single' ? 510 : 8500));
+    const interval = headers.find(([name]) => name === 'content-range');
+    assert.equal(interval[1], `bytes ${first}-${last}/${firstByte + 8501}`);
+    await assert.rejects(browser.withCorsRange(url, assert.fail), /active/);
+    for await (const part of body) {
+      for (const byte of part) assert.equal(byte, (firstByte + delivered++) % 256);
+      if (mode === 'range-stop') break;
+      if (mode === 'range-abort') controller.abort();
+    }
+    return delivered;
+  });
+
+  if (mode === 'range-abort') {
+    await assert.rejects(readPart(), /failed|ended/);
+    assert.ok(delivered > 0);
+    await assert.rejects(readPart(), /ended/);
+    return;
+  }
+  if (['range-hidden', 'range-weak', 'range-416', 'range-no-tag'].includes(mode)) {
+    await assert.rejects(readPart(), {message: 'CORS request failed'});
+    assert.equal(calls, 0);
+  } else if (mode === 'range-stop') {
+    const result = await readPart();
+    assert.ok(result.value > 0 && result.value <= 2048);
+    assert.equal(result.complete, false);
+    assert.equal(result.more, false);
+  } else if (mode === 'range-single') {
+    assert.deepEqual(await readPart(), {value: 511, more: false, complete: true});
+  } else {
+    assert.deepEqual(await readPart(), {value: 4096, more: true, complete: true});
+    if (mode === 'range-ok') {
+      assert.deepEqual(await readPart(), {value: 8192, more: true, complete: true});
+      assert.deepEqual(await readPart(), {value: 8501, more: false, complete: true});
+    } else if (mode !== 'range-navigate') {
+      await assert.rejects(readPart(), {message: 'CORS request failed'});
+      assert.equal(calls, 1);
+    }
+  }
+  if (mode !== 'range-navigate') await assert.rejects(readPart(), /already used/);
+  await page.navigateURL(origin + '/check');
+  await assert.rejects(readPart(), /already used/);
+}
+
 async function put(browser, page) {
   const size = mode === 'put-max' ? 65536 : 3;
   const upload = Uint8Array.from({length: size}, (_, offset) => offset * 127);
@@ -234,7 +307,12 @@ const session = withOrigin(options, async browser => {
   assert.equal(browser.withPagePool, undefined);
   if (!events) assert.equal(browser.withCorsEvents, undefined);
   if (!writing) assert.equal(browser.withCorsPut, undefined);
-  if (writing) {
+  if (!ranging) assert.equal(browser.withCorsRange, undefined);
+  if (ranging) {
+    assert.equal(browser.fetchCors, undefined);
+    assert.equal(browser.withCorsStream, undefined);
+    await assert.rejects(browser.withCorsRange(url, assert.fail), /Visit a page/);
+  } else if (writing) {
     assert.equal(browser.fetchCors, undefined);
     assert.equal(browser.withCorsStream, undefined);
     await assert.rejects(browser.withCorsPut(url, Uint8Array.of(1), assert.fail), /Visit a page/);
@@ -252,8 +330,9 @@ const session = withOrigin(options, async browser => {
   const page = await browser.openURL(origin + '/seed');
   if (source) assert.equal((await page.navigation()).version, 3);
   await assert.rejects(browser.openURL(url));
-  if (writing || events || streaming) {
-    if (writing) await put(browser, page);
+  if (ranging || writing || events || streaming) {
+    if (ranging) await ranges(browser, page);
+    else if (writing) await put(browser, page);
     else if (events) await subscribe(browser, page);
     else await stream(browser, page);
     await page.close();
@@ -295,4 +374,5 @@ cors.events = !events;
 cors.allowOptions = !cors.allowOptions;
 cors.preflightCache = !permit;
 cors.putLimit = 1;
+if (ranging) cors.range.first = 0;
 await session;

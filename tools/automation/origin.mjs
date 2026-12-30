@@ -206,6 +206,7 @@ export async function withOrigin(options, run) {
   let visited = false;
   let exclusive = false;
   let transferred = false;
+  let rangeStarted = false;
   let active = true;
   let failed = false;
   const exited = new Promise(resolve => child.once('close', resolve));
@@ -257,6 +258,7 @@ export async function withOrigin(options, run) {
   async function observe(url, reload) {
     if (!active || failed) throw new Error('Origin session ended');
     if (!text(url, 4363)) throw new TypeError('Invalid navigation URL');
+    if (rangeStarted) transferred = true;
     const id = ++serial;
     const start = performance.now();
     journal.emit({kind: 'start', id});
@@ -360,8 +362,18 @@ export async function withOrigin(options, run) {
       command = putCommand(bytes, cors.putLimit);
       transferred = true;
     }
-    const response = await consume((receive, send) => corsSession(receive, send, callback, command));
+    const range = cors.mode === 'cors-range';
+    if (range) {
+      if (transferred) throw new Error('CORS range grant already used');
+      transferred = true;
+      rangeStarted = true;
+    }
+    const response = await consume((receive, send) => corsSession(receive, send, callback, command, range));
     if (!response) throw new Error('CORS request failed');
+    if (range) {
+      transferred = !response.more;
+      return response;
+    }
     return response.value;
   }
 
@@ -455,6 +467,7 @@ export async function withOrigin(options, run) {
       withPagePool: !alternate && !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
       loadPages: !alternate && !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
       fetchCors: cors?.mode === 'cors' && fetchCors,
+      withCorsRange: cors?.mode === 'cors-range' && withCorsReader,
       withCorsPut: cors?.putLimit && ((url, bytes, callback) => withCorsReader(url, callback, bytes)),
       withCorsStream: cors?.stream && withCorsReader,
       withCorsEvents: cors?.events && withCorsReader,

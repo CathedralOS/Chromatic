@@ -854,6 +854,38 @@ The peer controls the permit lifetime through Access-Control-Max-Age.
 The worker still validates sharing on every GET. Omit `preflightCache`
 to send a fresh OPTIONS each time.
 
+### Read sequential byte ranges
+
+Authorize an [inclusive interval](../../docs/origin.md#resume-a-byte-range)
+and maximum part size at startup. The worker retains the exposed strong
+ETag and total size. Each continuation requires fresh OPTIONS permission
+for If-Range and the same representation. This works on both direct
+transports.
+
+```js
+const range = {first: 0, last: 1048575, partSize: 65536};
+const cors = {url: apiURL, peer: apiPeer, allowOptions: true, range};
+await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  for (;;) {
+    const part = await browser.withCorsRange(apiURL, async ({body}) => {
+      const chunks = [];
+      for await (const bytes of body) chunks.push(bytes);
+      return chunks;
+    });
+    if (!part.complete) throw new Error('Range cancelled');
+    await appendPart(part.value);
+    if (!part.more) break;
+  }
+  await page.close();
+});
+```
+
+The browser exposes only authorized 206 responses. A 200 fallback,
+416 or changed size prevents that part from reaching the callback.
+A failed, cancelled or incomplete part ends the grant. Navigate only
+after finishing the sequence.
+
 ### Write one cross-origin body
 
 Grant [one anonymous PUT](../../docs/origin.md#write-once) to a fixed

@@ -1,0 +1,109 @@
+// Only trusted setup provides bounds. Each command consumes the next
+// authorized interval. The peer's exposed validator never comes from JS.
+use {chromatic_engine}/application/frame.omg;
+use {network_http}/range.omg;
+use {network_internet}/bytes.omg;
+use transfer.omg;
+use channel.omg;
+
+public data Interval = |range|::Interval;
+
+public data Window [copy] {
+    first: u64;
+    last: u64;
+    part_size: u64;
+}
+
+public machine read(
+    window: @mutable Window,
+    options: bool8
+) -> bool8
+    blocks?
+{
+    mutable input: [u8; 20];
+    let ready: bool8 = blocks? |frame|::read_exact(@mutable input[..], 0) == 0;
+    let first: u64 = ((|bytes|::dword(@input[..], 0) as u64) << 32u64) | (|bytes|::dword(@input[..], 4) as u64);
+    let last: u64 = ((|bytes|::dword(@input[..], 8) as u64) << 32u64) | (|bytes|::dword(@input[..], 12) as u64);
+    let size: u64 = |bytes|::dword(@input[..], 16) as u64;
+    window.first = first;
+    window.last = last;
+    window.part_size = size;
+    let allowed: bool8 = ready && first <= last && last <= 9007199254740991 && last - first < 268435456 && size > 0 && size <= 16777216 && last - first < size *| 1023
+        && (options || last - first < size);
+    allowed
+}
+
+public data Cursor {
+    started: bool8;
+    closed: bool8;
+    offset: u64;
+    total: u64;
+    tag: [u8; 256];
+    tag_length: u64;
+}
+
+// Any navigation after the first piece ends the sequence. Keep the
+// closed marker until the worker exits, including after a failed page.
+public machine revoke(
+    cursor: @mutable Cursor
+) {
+    mutable empty: [u8; 256];
+    cursor.closed = cursor.started;
+    cursor.tag = empty;
+    cursor.tag_length = 0;
+    cursor.total = 0;
+}
+
+public machine next(
+    window: Window,
+    cursor: @mutable Cursor
+) -> |range|::Interval {
+    let first: u64 = match cursor.started {
+        true -> cursor.offset,
+        false -> window.first
+    };
+    let end: u64 = first +| window.part_size -| 1;
+    let last: u64 = match end < window.last {
+        true -> end,
+        false -> window.last
+    };
+    let allowed: bool8 = !cursor.closed && first >= window.first && first <= last && window.part_size > 0;
+    cursor.started = true;
+    cursor.closed = true;
+    transition allowed {
+        true -> |range|::Interval { first: first, last: last },
+        false -> |range|::Interval { first: 1, last: 0 }
+    }
+}
+
+// A complete body is the only way to authorize the next command.
+// Tag 7 commits this part and announces another permitted interval.
+public machine finish(
+    cursor: @mutable Cursor,
+    window: Window,
+    requested: |range|::Interval,
+    output: @|transfer|::Channel,
+    complete: bool8,
+    part: |range|::Part
+) -> i32 {
+    let offset: u64 = requested.first +| part.length;
+    let verified: bool8 = complete && part.length > 0 && part.length <= |range|::length(requested) && offset <= part.total && part.tag_length > 0
+        && part.tag_length <= 256 && (cursor.total == 0 || cursor.total == part.total);
+    revoke(cursor);
+    let more: bool8 = verified && offset < part.total && offset <= window.last && !output.failed && !output.cancelled;
+    let code: i32 = match more {
+        false -> |transfer|::finish_response(output, verified),
+        true -> {
+            cursor.tag = part.tag;
+            cursor.tag_length = part.tag_length;
+            cursor.total = part.total;
+            cursor.offset = offset;
+            cursor.closed = false;
+            match |channel|::emit(7, "") {
+                true -> 0,
+                false -> 74
+            }
+        }
+    };
+    code
+}
