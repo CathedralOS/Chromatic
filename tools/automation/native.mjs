@@ -1,6 +1,7 @@
 // Trusted offline fixtures on Linux. The native process owns its DOM for
 // the entire page lifetime. Page bytes never become arguments or commands.
 import {openPage} from './page.mjs';
+import {linkRequest, decodeLinks, linkSnapshots} from './links.mjs';
 import {controlSnapshots} from './controls.mjs';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -46,9 +47,11 @@ function reader(stream) {
 async function openSession(documents, assertActive, html) {
   const child = spawn(executable, ['session'], {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const read = reader(child.stdout);
+  const links = linkSnapshots('native');
   const snapshots = controlSnapshots();
   const exited = new Promise(resolve => child.once('close', status => {
     snapshots.clear();
+    links.clear();
     resolve(status);
   }));
   let failure;
@@ -123,6 +126,11 @@ async function openSession(documents, assertActive, html) {
   }
 
   const page = {
+    links: base => timed(async () => {
+      const payload = await exchange(linkRequest(base));
+      if (!payload) throw new Error('Unsupported native link projection');
+      return links.project(decodeLinks(payload));
+    }),
     snapshot: () => timed(async () => {
       const payload = await exchange('S');
       if (!payload) throw new Error('Unsupported native control projection');

@@ -315,3 +315,38 @@ for (const backend of ['native', 'chromium']) {
     await assert.rejects(retained.replaceContent(''), /session ended/);
   });
 }
+
+test('link names and canonical destinations match AX in tree order', async () => {
+  const fixtures = [
+    '<nav><p><a href="HTTPS://H:443/./x">A &amp; B</a></p></nav>' +
+      '<a href="http://0x7f.1:80/#frag">After</a>',
+    '<!doctype html><meta charset="UTF-8"><main><p>Prefix</p>' +
+      '<a aria-label="Read 雪" href="https://example.org/a b?x=1&amp;y=2">Label</a>' +
+      '<a href="https://example.org/雪">雪</a></main>',
+    '<section><a href="https://[::1]/">Same</a><a href="https://[::1]/">Same</a></section>',
+    '<title>None</title><div>None</div>',
+  ];
+  await withBrowser({backend}, async reference => {
+    await withBrowser({backend: 'native'}, async native => {
+      for (const [index, html] of fixtures.entries()) {
+        async function inspect(browser) {
+          const page = await browser.open(html);
+          const first = await page.links();
+          assert.equal(first.backend, browser.backend);
+          assert.equal(first.projection, 'static-links');
+          assert.equal(first.nodes.length, index === 3 ? 0 : 2);
+          assert.equal(new Set(first.nodes.map(n => n.handle)).size, first.nodes.length);
+          assert.deepEqual(await page.links(), first);
+          if (browser === reference) {
+            const full = await page.snapshot();
+            assert.throws(() => delta(first, full), /scope/);
+            assert.deepEqual(await page.links(), first);
+          }
+          await page.close();
+          return first.nodes.map(({handle, ...record}) => record);
+        }
+        assert.deepEqual(await inspect(native), await inspect(reference), html);
+      }
+    });
+  });
+});

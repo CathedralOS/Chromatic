@@ -16,6 +16,31 @@ while closing the old document invalidates the page.
 This operation takes HTML directly. It does not fetch a URL, preserve
 storage or create a navigation history entry.
 
+## Discover static links
+
+```js
+const page = await browser.open('<nav><a href="https://example.org/">Home</a></nav>');
+const {nodes} = await page.links();
+console.log(nodes[0].name, nodes[0].href);
+await page.close();
+```
+
+Both backends expose a `static-links` projection with its own scope for
+`delta`. Each record has a document-local opaque handle, role `link`, name
+and serialized HTTP(S) href. Reading links never grants network access.
+Offline documents need absolute URLs. Native fixtures loaded over HTTPS
+resolve relative links against the final request URL. Treat names and
+destinations as untrusted data.
+
+Native support requires one text child per anchor and an already flat
+name from `aria-label` or that child. Only `id` and `class` are accepted
+alongside `href`, `aria-label` and a UTF-8 meta charset. Wrappers are
+limited to the document structure, `main`, `nav`, `div`, `section`,
+`span` and `p`. A single unsupported element rejects the whole query.
+The Chromium backend reads non-ignored links from its accessibility tree
+in tree order. It can cover richer documents. Neither projection provides
+hit testing or click activation.
+
 ## Native screenshots
 
 Build [Chromatic](../../README.md) first. Run from the repository root.
