@@ -183,10 +183,16 @@ Two observations at scale one are covered by regression tests.
 
 The [pure glyph decoder](../source/subsystems/text/glyphs.omg) accepts
 bounded numeric runs for DejaVu Sans. It keeps clusters in UTF-8 byte
-offsets and signed positions in 1/64 CSS pixels. Run `omega run glyph_tests.omg`
+offsets and signed positions in 1/512 CSS pixels. Run `omega run glyph_tests.omg`
 and the corresponding native test in the [inventory](inventory.json)
-to check malformed records and atomic publication. Shaping, font fallback
-and rasterization require separate evidence.
+to check malformed records and atomic publication.
+
+The [explicit HarfBuzz target](shaping.md) shapes one LTR Latin run
+at 20px. Run `python3 tools/verify.py shaping` on the pinned system.
+The diagnostic covers 69 runs against direct C arrays, including six
+fixed regression vectors, plus 14 rejection cases. This uses one library
+through two interfaces. Compare geometry against pinned Blink before
+integrating with layout. Font fallback, bidi and rasterization remain open.
 
 The [agent API](../tools/automation/README.md) exposes screenshots on
 both backends. Each native session now keeps a parsed document alive
