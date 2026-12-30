@@ -110,17 +110,18 @@ def check_frames():
         raise ValueError("Value tags, offsets or isolation changed")
 
 
-def references(unit):
+def references(unit, *, script=False):
     from ..reference.firefox import firefox
 
-    capture = run(["node", "tests/javascript/value_reference.mjs"], cwd=ROOT, stdout=PIPE,
+    generator = "scripts" if script else "expressions"
+    capture = run(["node", f"tests/javascript/primitives/{generator}.mjs"], cwd=ROOT, stdout=PIPE,
                   timeout=60, check=True)
     data = json.loads(capture.stdout)
     rows, batches, chromium = data["rows"], data["batches"], data["chromium"]
     inputs = dict(total=len(rows), groups=dict(Counter(group for group, _ in rows)),
                   sha256=digest(rows), batches_sha256=digest(batches))
     if inputs != unit["inputs"] or len(set(source for _, source in rows)) != len(rows):
-        raise ValueError(f"Closed expression fixtures changed {inputs}")
+        raise ValueError(f"Primitive fixtures changed {inputs}")
     pin = UPSTREAM["chromium"]
     if chromium["revision"] != "@" + pin["commit"] or chromium["version"].split("/")[-1] != pin["version"]:
         raise ValueError("Chromium reference drift")
@@ -135,21 +136,26 @@ def references(unit):
     return rows, chromium["outcomes"], gecko
 
 
-def main():
-    unit = next(item for item in INVENTORY["units"] if item["id"] == "compare.javascript_values")
-    check_frames()
-    rows, chromium, gecko = references(unit)
+def compare(unit_id, native_command, psi_command, *, script=False):
+    def valid(value):
+        if isinstance(value, str):
+            return True
+        return (script and isinstance(value, list) and len(value) == 2
+                and value[0] == "throw" and isinstance(value[1], str))
+
+    unit = next(item for item in INVENTORY["units"] if item["id"] == unit_id)
+    rows, chromium, gecko = references(unit, script=script)
     sources = [source.encode() for _, source in rows]
     differences = []
     psi_failed = 0
     passed = 0
     for start in range(0, len(rows), BATCH):
         batch = sources[start:start + BATCH]
-        native = evaluate(NATIVE, batch)
-        psi = evaluate(PSI, batch)
+        native = evaluate(native_command, batch, script=script)
+        psi = evaluate(psi_command, batch, script=script)
         for i, (n, p) in enumerate(zip(native, psi, strict=True), start):
             c, f = chromium[i], gecko[i]
-            if not isinstance(c, str) or not isinstance(f, str):
+            if not valid(c) or not valid(f):
                 raise ValueError("Malformed reference value")
             psi_failed += n != p
             if n == c == f == p:
@@ -164,4 +170,5 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    check_frames()
+    raise SystemExit(compare("compare.javascript_values", NATIVE, PSI))

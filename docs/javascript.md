@@ -598,6 +598,8 @@ rejects this bit on diagnostics and on every expression-only response.
 Run [the raw Script checks](verification.md#raw-script-execution)
 for native and Psi results. These checks include synthetic control cases
 for evaluation order, resource limits and string storage reuse.
+Use [the completion comparison](verification.md#script-completion-comparison)
+to check normal and thrown values against Chromium and Firefox.
 
 ## Standalone evaluation
 

@@ -248,10 +248,30 @@ function bodies without calling them. The corpus avoids productions that
 depend on this distinction. These syntax checks do not measure precedence
 in a syntax tree, runtime semantics or Test262 execution.
 
+### Script completion comparison
+
+Run `python3 tools/verify.py completion-reference` with the same pinned
+browsers, Playwright and Omega. The [generator](../tests/javascript/primitives/scripts.mjs)
+builds 217 distinct Scripts from a fixed list. There are 126 cases using
+18 primitive expressions in seven contexts, 84 cases with seven line
+breaks or comments, and seven empty Scripts or blocks.
+
+Native Omega and Psi execute the original bytes. Chromium and Firefox
+use indirect `eval` on these closed, declaration-free sources in an
+offline blank document. The [capture code](../tests/javascript/primitives/capture.mjs)
+encodes the primitive result, including the sign of zero and individual
+UTF-16 units. The comparison distinguishes normal completion from a
+throw of the same value. The fixture generator accepts no external input.
+No Test262 source enters this reference path.
+
+All four engines agreed on 131 normal and 86 thrown values, with zero
+differences, skips or unrun cases. The [inventory](inventory.json) pins
+the ordered fixtures, browser programs and Chromium outcome digest.
+
 ### Expression value comparison
 
 Run `python3 tools/verify.py value-reference` with the same pinned tools.
-The [offline generator](../tests/javascript/value_reference.mjs) builds
+The [offline generator](../tests/javascript/primitives/expressions.mjs) builds
 11,279 distinct expressions. There are 14 single operands, 70 prefix cases,
 4,312 binary pairs, 480 ungrouped chains, 968 grouped chains, 186 radix
 cases, 198 decimal fast path cases, 52 wider decimal cases, 308 bitwise
