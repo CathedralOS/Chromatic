@@ -57,6 +57,8 @@ def checks():
         yield "native", f"python3 tests/{test}"
     for test in ("boxes", "styles", "sheets", "dom", "tags", "input", "tokens"):
         yield "native", f"python3 tests/{test}.py -v"
+    yield "icu", "omega build --build-dir build/icu icu_tests.omg </dev/null"
+    yield "icu", "build/icu/icu_tests </dev/null"
     yield "reference", "python3 tests/file_urls.py"
     yield "reference", "python3 tests/urls.py --backend node"
     yield "reference", "python3 tests/urls.py --backend chromium --check-baseline"
@@ -114,13 +116,16 @@ def digest(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("native", "reference", "all"))
+    parser.add_argument("suite", choices=("native", "icu", "reference", "all"))
     parser.add_argument("--list", action="store_true", help="audit coverage and list selected commands")
     args = parser.parse_args()
     data = json.loads(INVENTORY.read_bytes())
     validate(data)
+    selected = {args.suite}
+    if args.suite in ("native", "reference"):
+        selected.add("build")
     steps = [{"group": group, "argv": arguments(command), "status": "unrun"}
-             for group, command in checks() if group in ("build", args.suite) or args.suite == "all"]
+             for group, command in checks() if group in selected or args.suite == "all"]
     if args.list:
         for step in steps:
             print(step["group"], shlex.join(step["argv"]))
