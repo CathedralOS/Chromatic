@@ -104,7 +104,7 @@ def decode(payload, count):
             continue
         if kind == b"C":
             raise ValueError("URL harness capacity exceeded")
-        if kind not in (b"R", b"O", b"H"):
+        if kind not in (b"R", b"O", b"H", b"A"):
             raise ValueError("Bad URL record")
         user, split, host, name_end, path, path_end, query_end, end = lengths(stream, 8)
         href = ascii_field(stream, end)
@@ -124,15 +124,25 @@ def decode(payload, count):
                 raise ValueError("Malformed hostless path")
             expected_origin = "null"
         else:
-            if (not user <= split <= host < name_end <= path < path_end
-                    or href[:user] not in ("http://", "https://", "ws://", "wss://", "ftp://")
-                    or href[path] != "/" or (path != name_end and href[name_end] != ":")):
-                raise ValueError("Malformed network URL spans")
+            if (not user <= split <= host <= name_end <= path
+                    or (path != name_end and href[name_end] != ":")
+                    or (path < path_end and href[path] != "/")):
+                raise ValueError("Malformed authority spans")
+            protocol = href[:user-2]
+            if kind == b"R":
+                if (href[:user] not in ("http://", "https://", "ws://", "wss://", "ftp://")
+                        or host == name_end or path == path_end):
+                    raise ValueError("Malformed network URL spans")
+                expected_origin = href[:user] + href[host:path]
+            else:
+                if (not re.fullmatch(r"[a-z][a-z0-9+.-]*://", href[:user])
+                        or protocol in ("http:", "https:", "ws:", "wss:", "ftp:", "file:", "blob:")
+                        or (host == name_end and (user != host or path != host))):
+                    raise ValueError("Malformed non-special authority")
+                expected_origin = "null"
             if user != host and (href[host-1] != "@" or split >= host or
                                  (split < host-1 and href[split] != ":")):
                 raise ValueError("Malformed credential spans")
-            protocol = href[:user-2]
-            expected_origin = href[:user] + href[host:path]
         form = ascii_field(stream, lengths(stream, 1)[0])
         origin = ascii_field(stream, lengths(stream, 1)[0])
         if origin != expected_origin:
@@ -141,8 +151,8 @@ def decode(payload, count):
         fragment = href[query_end:end]
         yield dict(href=href, searchParams=form, origin=origin, protocol=protocol,
                    username=href[user:split], password=href[split+1:host-1],
-                   host=href[host:path] if kind == b"R" else "", hostname=href[host:name_end],
-                   port=href[name_end+1:path] if kind == b"R" else "", pathname=href[path:path_end],
+                   host=href[host:path] if kind in (b"R", b"A") else "", hostname=href[host:name_end],
+                   port=href[name_end+1:path] if kind in (b"R", b"A") else "", pathname=href[path:path_end],
                    search="" if query == "?" else query, hash="" if fragment == "#" else fragment)
     if stream.read(1):
         raise ValueError("Unexpected trailing URL record")

@@ -2,7 +2,7 @@ use source/subsystems/url/ipv6.omg;
 use source/subsystems/url/ipv4.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
-// WHATWG URL basic parser, special network URLs without a base. A validation
+// WHATWG URL basic parser, URL authorities without a base. A validation
 // error such as missing slashes need not be fatal. Unsupported inputs
 // must never be treated as successfully parsed or as syntax failures.
 public data Status [copy] {
@@ -16,6 +16,7 @@ public data Status [copy] {
 // IPv6 can grow during canonicalization, even with no port or suffix.
 public data Host [copy] {
     case Domain;
+    case Opaque;
     case IPv4(value: u32);
     case IPv6(bytes: [u8; 41], length: u64);
 }
@@ -203,6 +204,7 @@ machine slashes(
 }
 
 machine boundary(
+    special: bool8,
     input: @[u8],
     i: u64
 ) -> u64
@@ -213,8 +215,8 @@ machine boundary(
 {
     transition {
         i == input.length -> i,
-        input[i] == 47 || input[i] == 92 || input[i] == 63 || input[i] == 35 -> i,
-        _ -> boundary(input, i + 1)
+        input[i] == 47 || (special && input[i] == 92) || input[i] == 63 || input[i] == 35 -> i,
+        _ -> boundary(special, input, i + 1)
     }
 }
 
@@ -304,13 +306,21 @@ machine decode(
     length
 }
 
-machine forbidden(
+machine forbidden_host(
+    b: u8
+) -> bool8
+    reaches none
+{
+    b == 0 || b == 9 || b == 10 || b == 13 || b == 32 || b == 35 || b == 47 || b == 58 || b == 60 || b == 62 || b == 63 || b == 64 || b == 91
+        || b == 92 || b == 93 || b == 94 || b == 124
+}
+
+machine forbidden_domain(
     byte: u8
 ) -> bool8
     reaches none
 {
-    byte <= 32 || byte == 35 || byte == 37 || byte == 47 || byte == 58 || byte == 60 || byte == 62 || byte == 63 || byte == 64 || byte == 91 || byte == 92
-        || byte == 93 || byte == 94 || byte == 124 || byte == 127
+    byte < 32 || byte == 37 || byte == 127 || forbidden_host(byte)
 }
 
 // https://url.spec.whatwg.org/#concept-host-parser
@@ -346,7 +356,7 @@ machine ascii_domain(
             let byte: u8 = lower(input[i]);
             input[i] = byte;
             match {
-                forbidden(byte) -> Status::Invalid,
+                forbidden_domain(byte) -> Status::Invalid,
                 _ -> ascii_domain(input, i + 1)
             }
         }
@@ -405,6 +415,29 @@ machine zeros(
     }
 }
 
+// https://url.spec.whatwg.org/#concept-opaque-host-parser
+// Keep percent escapes and case. C0 controls other than NUL, TAB, LF
+// and CR are allowed here and need encoding when serialized.
+machine opaque_host(
+    input: @[u8],
+    i: u64
+) -> Status
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let status: Status = match i == input.length {
+        true -> Status::Ready,
+        false -> {
+            match forbidden_host(input[i]) {
+                true -> Status::Invalid,
+                false -> opaque_host(input, i + 1)
+            }
+        }
+    };
+    status
+}
+
 machine parse_host(
     input: @mutable [u8],
     record: @mutable Authority,
@@ -430,6 +463,11 @@ machine parse_host(
                     }
                 }
             }
+        },
+        record.protocol in Scheme::Other -> {
+            record.address = Host::Opaque;
+            record.host_end = colon;
+            opaque_host(@input[host..colon], 0)
         },
         _ -> {
             let size: u64 = decode(@mutable input[host..colon], 0, 0);
@@ -462,19 +500,35 @@ machine authority(
 {
     let protocol: Scheme = scheme(input);
     record.protocol = protocol;
-    let start: u64 = width(protocol);
+    let special: bool8 = !(protocol in Scheme::Other);
+    let start: u64 = match special {
+        true -> width(protocol),
+        false -> scheme_end(input, 0)
+    };
     let status: Status = match {
         start == 0 || start > input.length -> Status::Unsupported,
+        !special && (starts(input, "file:", 0) || starts(input, "blob:", 0)) -> Status::Unsupported,
+        !special && (input.length - start < 2 || input[start] != 47 || input[start + 1] != 47) -> Status::Unsupported,
         _ -> {
-            let user: u64 = slashes(input, start);
-            let path: u64 = boundary(input, user);
+            let user: u64 = match special {
+                true -> slashes(input, start),
+                false -> start + 2
+            };
+            let path: u64 = boundary(special, input, user);
             let host: u64 = host_start(@input[..path], user, path);
             record.user = user;
             let colon: u64 = port_start(host < path && input[host] == 91, @input[..path], host);
             record.host = host;
             record.path = path;
             record.port = path;
-            let valid: Status = parse_host(@mutable input[..path], record, host, colon);
+            let valid: Status = match !special && user == path {
+                true -> {
+                    record.address = Host::Opaque;
+                    record.host_end = host;
+                    Status::Ready
+                },
+                false -> parse_host(@mutable input[..path], record, host, colon)
+            };
             match {
                 !(valid in Status::Ready) || colon >= path || path - colon == 1 -> valid,
                 _ -> {
