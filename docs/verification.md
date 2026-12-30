@@ -224,12 +224,14 @@ in a syntax tree, runtime semantics or Test262 execution.
 
 Run `python3 tools/verify.py value-reference` with the same pinned tools.
 The [offline generator](../tests/javascript/value_reference.mjs) builds
-4,065 distinct expressions. There are 14 single operands, 56 prefix cases,
+4,117 distinct expressions. There are 14 single operands, 56 prefix cases,
 2,940 binary pairs, 221 ungrouped chains, 450 grouped chains, 186 radix
-cases and 198 decimal cases. The radix cases cover exact values, ties
+cases, 198 decimal fast path cases and 52 wider decimal cases. The radix cases cover exact values, ties
 in each rounding direction, distant nonzero bits and the midpoint for
 overflow to infinity. Decimal cases include each net exponent from −22
-to 22 and integer coefficients at the exact conversion boundary. The four invalid mixtures of
+to 22 and integer coefficients at the exact conversion boundary.
+Wider inputs include both signed zero and infinity, very long coefficients,
+very large exponents, subnormals and midpoints with distant nonzero tails. The four invalid mixtures of
 coalescing and logical operators are left to the syntax comparison.
 
 The [driver](../tests/javascript/values.py) checks the source and batch
@@ -248,6 +250,16 @@ engines also triggers review. The report records failed sources and all
 four outcomes. An unexpected syntax error, unsupported operand or
 capacity limit fails the case. This measures a closed expression subset
 and contributes zero Test262 execution cases.
+
+The same command runs an independent [rounding check](../tests/javascript/rounding.py)
+against the native probe. For each of 2,047 finite nonnegative exponent
+fields, take the first and last significands as lower endpoints. Form the
+exact midpoint to the next value using integers, then test one decimal
+unit below, at and above that midpoint. The even endpoint wins at a tie.
+For the largest finite value the upper result is infinity. The resulting
+12,282 cases use neither a browser nor a host decimal-to-float parser
+to derive expectations. Report these counts separately from the four-way
+comparison.
 
 ### Regular expression syntax comparison
 

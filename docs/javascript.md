@@ -521,7 +521,23 @@ explicit exponent. For example, `1.25e-1` gives `125 / 1000`.
 For a nonzero coefficient the net exponent must be between −22 and 22.
 The coefficient and scaling factor are then exactly representable in
 binary64. One multiplication or division rounds the final value.
-Other decimal conversions return `Unsupported` pending an exact fallback.
+For other decimal spellings the [exact conversion](../source/subsystems/javascript/runtime/decimal_exact.omg)
+counts whole digits and the signed exponent independently of separators.
+[Digit placement](../source/subsystems/infra/decimal/input.omg) accounts
+for leading zeros and exponent cancellation before classifying overflow
+or underflow. Binary64 rounding boundaries are multiples of 2⁻¹⁰⁷⁵.
+Their decimal expansions end by the 1,075th fractional position. The
+converter retains 1,080 fractional places and a flag for any nonzero
+digits beyond that window.
+
+[Word conversion](../source/subsystems/infra/decimal/words.omg) uses
+groups of eight decimal digits. Divide the whole part and multiply
+the fractional part by 2²⁴ to emit 24 binary bits at a time.
+[Final rounding](../source/subsystems/infra/decimal/round.omg) uses the
+next bit and all remaining nonzero data to distinguish a tie from a
+larger remainder. It selects the even significand at a tie, including
+the transition from the largest subnormal to the smallest normal.
+Storage stays fixed for long spellings.
 
 [Binary, octal and hexadecimal integers](../source/subsystems/javascript/runtime/radix.omg)
 can exceed 64 bits. Ignore leading zeros and separators. Keep the 53

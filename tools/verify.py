@@ -33,6 +33,7 @@ def checks():
     yield "test262-native", "python3 -m tests.javascript.native"
     yield "expression-reference", "python3 -m tests.javascript.expressions"
     yield "value-reference", "omega build --build-dir build/tests/values --profile value_probe tests/omega/javascript/build.omg </dev/null"
+    yield "value-reference", "python3 -m tests.javascript.rounding"
     yield "value-reference", "python3 -m tests.javascript.values"
     yield "pattern-reference", "python3 -m tests.javascript.patterns"
     yield "parse-reductions", "python3 -m tests.javascript.reductions"
