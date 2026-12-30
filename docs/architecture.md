@@ -46,8 +46,13 @@ against their own package roots. Missing external checkouts do not block
 these checks. Omega still resolves symbols, visibility and capability
 grants when building each profile.
 
-When moving a module, update its imports
-and [inventory](inventory.json) references together. The verifier checks
+When moving a module, update its imports, guide links and
+[inventory](inventory.json) references together. The
+[link checker](../tools/verification/guides.py) resolves inline relative
+paths from the root README, Markdown under `docs/` and the tool READMEs.
+Use plain destinations and percent-encode spaces. External URLs and
+section IDs are outside this offline check. The
+[package checker](../tools/verification/packages.py) checks
 local file paths in unit fields such as `source`, `traversal` and
 `resolver`. The `chromium` field refers to the upstream checkout.
 The catalogue checks Python scripts, Python modules and Node test

@@ -6,8 +6,11 @@ from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from verify import (APPLICATIONS, PROVIDERS, check_node_entries, check_packages,
-                    check_python_entry, check_subsystems, check_unit_files)
+from verification.guides import check_guides
+from verification.packages import (
+    APPLICATIONS, PROVIDERS, check_node_entries, check_packages, check_python_entry,
+    check_subsystems, check_unit_files,
+)
 
 
 class PackageTests(unittest.TestCase):
@@ -22,6 +25,35 @@ class PackageTests(unittest.TestCase):
         self.user.parent.mkdir()
         self.module.touch()
         self.user.write_text("use subsystems/dom/traversal.omg as links;\n")
+
+    def test_guide_links(self):
+        (self.root / "README.md").write_text("[engine](source/subsystems/) [local](#intro)\n")
+        docs = self.root / "docs"
+        docs.mkdir()
+        guide = docs / "engine guide.md"
+        guide.write_text(
+            "See [`traversal`](../source/subsystems/dom/traversal.omg#walk)\n"
+            "[external](https://example.invalid/missing) `[literal](example)`\n"
+            "````md\n[example](missing)\n```\n[still literal](missing)\n````\n"
+        )
+        tool = self.root / "tools/probe"
+        tool.mkdir(parents=True)
+        (tool / "README.md").write_text("[guide](../../docs/engine%20guide.md)")
+        check_guides(self.root)
+        self.module.rename(self.module.with_name("walk.omg"))
+        with self.assertRaisesRegex(ValueError, "engine guide.md:1.*dom/traversal.omg"):
+            check_guides(self.root)
+        guide.unlink()
+        with self.assertRaisesRegex(ValueError, "probe/README.md:1.*engine guide.md"):
+            check_guides(self.root)
+
+    def test_guide_escape(self):
+        readme = self.root / "README.md"
+        (self.root / "escape").symlink_to(self.root.parent, target_is_directory=True)
+        for target in ("../", "escape/", "%2e%2e/", self.module.as_posix()):
+            readme.write_text(f"\n[bad]({target})")
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "README.md:2"):
+                check_guides(self.root)
 
     def test_python_entry_points(self):
         suite = self.root / "tests/url"
