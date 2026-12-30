@@ -398,6 +398,35 @@ test('document title limit counts UTF-8 bytes after whitespace collapse', async 
   }
 });
 
+test('first match shares query identity above the snapshot limit', async () => {
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const html = '<table><div id=x>First</div></table>' + '<br>'.repeat(257);
+      const page = await browser.open(html);
+      const node = await page.query('table, div');
+      assert.equal(node.ordinal, 3);
+      assert.equal(await page.textContent(node.handle), 'First');
+      assert.deepEqual(node, (await page.queryAll('#x')).nodes[0]);
+      assert.equal(await page.query('#missing'), null);
+      assert.equal((await page.query('*')).ordinal, 0);
+      await assert.rejects(page.queryAll('br'));
+      assert.equal((await page.query('br')).ordinal, 5);
+      await assert.rejects(page.query('div, ['));
+      await assert.rejects(page.query('\ud800'), /selector/);
+      await assert.rejects(page.query('雪'.repeat(342)), /1024/);
+      const [before, , after] = await Promise.all([
+        page.query('#x'), page.replaceContent('<p id=x>Second'), page.query('#x'),
+      ]);
+      assert.deepEqual(before, node);
+      assert.notEqual(after.handle, node.handle);
+      await assert.rejects(page.textContent(node.handle), /stale/);
+      assert.equal(await page.textContent(after.handle), 'Second');
+      await page.close();
+      await assert.rejects(page.query('p'), /Closed document/);
+    });
+  }
+});
+
 test('document query handles are read-only, stable and scoped on both backends', async () => {
   for (const backend of ['native', 'chromium']) {
     await withBrowser({backend}, async browser => {
