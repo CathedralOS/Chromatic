@@ -171,6 +171,16 @@ that group. The two passes together visit each row twice. Each candidate
 can now read either position in constant time. The query releases its
 scratch rows on every exit.
 
+Document queries accept [negation](https://drafts.csswg.org/selectors-4/#negation)
+over a list of compounds. For example, `p:not(.note, [hidden])` selects
+paragraphs with neither condition. The [compound scanner](../source/subsystems/css/selectors.omg)
+keeps the enclosing match and list result in a stack of 16 frames.
+It checks every argument even after a match. Empty arguments, invalid
+list members, pseudo-elements and deeper nesting reject the whole query.
+Combinators inside negation remain unsupported. The any-namespace
+universal `*|*` matches every element in the supported HTML documents.
+Active foreign content still rejects the query.
+
 The [language matcher](../source/subsystems/css/matching/lang.omg)
 accepts one unescaped basic range. For example, `:lang(en)` matches
 `EN-us` and excludes `english`. Pinned Chromium requires a complete
@@ -303,8 +313,8 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | `query` | 193 | 184 | 0 | 9 | 5 |
-| Native | `queryAll` | 193 | 184 | 0 | 9 | 5 |
+| Native | `query` | 193 | 189 | 0 | 4 | 5 |
+| Native | `queryAll` | 193 | 189 | 0 | 4 | 5 |
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
 

@@ -94,6 +94,21 @@ class DocumentQueries(unittest.TestCase):
             inputs.append({"html": prefix + html, "selectors": selectors})
         self.compare(inputs)
 
+    def test_negation(self):
+        html = ('<main lang=en><p class=X></p><b data-k="),("></b><p id=y hidden></p>'
+                '<p></p><fieldset disabled><input><input disabled></fieldset>'
+                '<a href=x></a><i class="a)b"></i></main>')
+        arguments = ['*', '*|*', 'p', 'p.x', '.x, #y', '[hidden]', '[data-k="),("]',
+                     ':first-child', ':last-of-type, .x', ':nth-child(2n + 1)',
+                     ':nth-last-of-type(-n+2)', ':disabled', ':any-link', ':empty',
+                     ':not(.x)', ':not(:first-child, [hidden])', ':lang(en)', r'.a\)b']
+        queries = [f'{prefix}:not({arg})' for prefix in ('', 'main > ', 'p', 'p + ')
+                   for arg in arguments]
+        queries += ['p:not(.x) + p:not([hidden])', 'p:not([hidden])::before',
+                    ':not(:root) > :not(:only-of-type)', 'p:NOT( div )', 'p:not(:visited)']
+        self.compare([{"html": prefix + html, "selectors": queries}
+                      for prefix in ('', '<!doctype html>')])
+
     def test_language(self):
         values = ('en', 'en-US', 'EN-us', 'en_US', 'en-', 'en--US', 'en-Latn-US',
                   'en-US-x-foo', 'en-cyrl', 'en-mUS', 'english', ' en ', 'fr', '',
