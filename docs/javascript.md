@@ -68,9 +68,10 @@ A complete token still requires a Pattern parse. For example, `/(/`
 has a closing slash and no flags but an unclosed group.
 
 The [pattern parser](../source/subsystems/javascript/parser/pattern.omg)
-checks the subset of [Pattern](https://tc39.es/ecma262/#prod-Pattern)
-common to legacy, Unicode and UnicodeSets modes. It recognizes literal
-characters, dots, alternatives, capturing and noncapturing groups,
+checks [Pattern](https://tc39.es/ecma262/#prod-Pattern) under the
+legacy, Unicode (`u`) or UnicodeSets (`v`) mode selected by the flags.
+It recognizes literal characters, dots, alternatives, capturing and
+noncapturing groups,
 anchors, word boundaries, character class escapes such as `\d`,
 control escapes and escaped syntax characters. The quantifiers `?`,
 `*`, `+`, `{n}`, `{n,}` and `{n,m}` may have one lazy suffix. Quantifying
@@ -80,10 +81,14 @@ The [counted repetition parser](../source/subsystems/javascript/parser/repetitio
 compares decimal bounds after stripping leading zeros. It compares
 lengths first and then digits, so counts larger than a machine word
 retain their exact order. A reversed range points to the opening
-brace. An incomplete brace form may be a literal in legacy mode.
-Defer it until that mode distinction is available. See the
+brace. See the
 [syntax comparison](verification.md#regular-expression-syntax-comparison)
 for large bounds where both reference browsers diverge.
+
+Under the [Annex B grammar](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/spec.html#L53983-L54000),
+a malformed quantifier prefix leaves a literal opening brace. Stray
+`]` and `}` are also literal in legacy mode. In either Unicode mode
+these forms are syntax errors, regardless of Script strictness.
 
 The [modifier parser](../source/subsystems/javascript/parser/modifiers.omg)
 checks the [scoped modifier rules](https://github.com/tc39/ecma262/blob/db75a09a00ea648ad4e66657162e7b43f21922f8/spec.html#L37287-L37306)
@@ -94,7 +99,7 @@ Nested groups have independent sets.
 
 The parser counts open groups and tracks whether a quantifier can follow.
 An unmatched closing parenthesis points to itself. An unclosed group
-points to the closing slash. Defer bracket classes, unmatched braces, named
+points to the closing slash. Defer bracket classes, named
 groups, lookarounds, backreferences and mode-specific
 escapes. No matcher runs during parsing.
 
