@@ -312,6 +312,32 @@ with length zero marks HTTP 204. The [live peer](../tests/event_source.py)
 waits for another page request before finishing its first response and
 checks both resume IDs, cookie isolation, cancellation and early exit.
 
+## Profile WebSockets
+
+To share the page's cookie policy, supply a single canonical WSS URL
+as `profileSocket` on a numeric HTTPS grant. Include the exact slash,
+path and query. Limit the URL to 4,361 UTF-8 bytes and exclude fragments.
+Use a trusted configuration value independent of page content. Only
+the HTTPS authority of the active first-party page is eligible. This
+option is unavailable with HTTP/3 and DNSSEC.
+
+After a successful navigation, `browser.withProfileSocket(callback)`
+uses that address exclusively. With `credentials: 'same-origin'`, the
+upgrade sends matching Secure and HttpOnly cookies and applies accepted
+Set-Cookie fields on the verified 101 response. The default `omit`
+sends and stores none. Navigation and another profile socket reject
+during the callback. A clean close returns the channel to navigation.
+An aborted, failed or incomplete upgrade or callback ends the origin
+session. The independent `withSocket` API below retains its original
+credential-free behavior.
+
+The numeric worker accepts `profile` or `profile-styles` in the fifth
+argument. It reads one length-prefixed address before startup. A command
+word of 65,535, outside the URL length range, selects that fixed grant.
+The socket protocol below applies until the worker confirms a clean
+close with tag 4 and an empty payload. A command cannot choose a new
+address. This mode counts against the 1,024-command budget.
+
 ## Secure WebSockets
 
 Only `webSockets: true` adds `browser.withSocket(url, callback)`. Use
@@ -332,7 +358,7 @@ Finish both before returning. Returning closes normally and waits up to
 session exit or AbortSignal cancels pending work. Never reuse a socket
 after the callback. The service cannot interrupt user callback code.
 
-Each profile permits four live sockets. Each socket permits 1,024
+The independent worker group permits four live sockets. Each socket permits 1,024
 messages per direction, 16 KiB per message, 16 queued messages in the
 adapter and five minutes of network time. Overflow or a stalled local
 write terminates the session. Network checks local commands on incoming

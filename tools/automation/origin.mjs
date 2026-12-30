@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {withNative} from './native.mjs';
 import {networkJournal} from './events.mjs';
 import {eventSources} from './event-source.mjs';
-import {socketGroup} from './socket.mjs';
+import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
@@ -87,7 +87,7 @@ function resolverArguments(config) {
 
 export async function withOrigin(options, run) {
   const {backend, origin, peer, caFile, credentials = 'omit', stylesheets = false,
-    webSockets = false, serverEvents = false, http3Source, signal} = options;
+    webSockets = false, serverEvents = false, profileSocket, http3Source, signal} = options;
   const resolver = 'dnssec' in options ? resolverArguments(options.dnssec) : undefined;
   if (typeof serverEvents !== 'boolean' || typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
       !numeric(peer) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
@@ -98,6 +98,12 @@ export async function withOrigin(options, run) {
       isIP(peer) !== isIP(http3Source) || webSockets)) throw new TypeError('Invalid HTTP/3 grant');
   if (resolver && webSockets) throw new TypeError('Incompatible DNSSEC grant');
   if (serverEvents && (http3 || resolver)) throw new TypeError('Incompatible event stream grant');
+  const shared = profileSocket !== undefined;
+  if (shared && (http3 || resolver || !text(profileSocket, 4361) ||
+      !profileSocket.startsWith('wss://' + origin.slice(8) + '/') ||
+      /[\0-\x20#]/.test(profileSocket) || URL.parse(profileSocket)?.href !== profileSocket)) {
+    throw new TypeError('Invalid profile socket grant');
+  }
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
@@ -112,13 +118,16 @@ export async function withOrigin(options, run) {
     // Only the explicitly selected native QUIC provider needs this path.
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
-  if (stylesheets) args.push('styles');
+  if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
+  else if (stylesheets) args.push('styles');
   const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
   const streams = serverEvents && eventSources(executable, origin, peer, caFile);
   const sockets = webSockets && socketGroup(executable, origin, peer, caFile);
   const read = reader(child.stdout);
   const journal = networkJournal();
   let serial = 0;
+  let visited = false;
+  let exclusive = false;
   let active = true;
   let failed = false;
   const exited = new Promise(resolve => child.once('close', resolve));
@@ -175,6 +184,7 @@ export async function withOrigin(options, run) {
     journal.emit({kind: 'start', id});
     try {
       const result = await request(url, id);
+      visited = true;
       const {version, redirects} = result.navigation;
       journal.emit({kind: 'response', id, version, redirects, bytes: Buffer.byteLength(result.html),
         durationMs: performance.now() - start});
@@ -189,22 +199,46 @@ export async function withOrigin(options, run) {
   // across page queues and keep a rejected request from poisoning the queue.
   let queue = Promise.resolve();
   function load(url) {
+    if (exclusive) return Promise.reject(new Error('Profile socket is active'));
     const pending = queue.then(() => observe(url));
     queue = pending.catch(() => {});
     return pending;
   }
 
+  async function withProfileSocket(callback) {
+    if (!active || failed) throw new Error('Origin session ended');
+    if (!visited) throw new Error('Visit a page before opening a profile socket');
+    if (typeof callback !== 'function') throw new TypeError('Expected a socket callback');
+    if (exclusive) throw new Error('Profile socket is active');
+    exclusive = true;
+    try {
+      await queue;
+      if (!active || failed) throw new Error('Origin session ended');
+      return await profileSession(child, read, exited, callback, stop);
+    } finally {
+      exclusive = false;
+    }
+  }
+
   try {
     await guarded(async () => {
+      if (shared) {
+        const bytes = Buffer.from(profileSocket);
+        const size = Buffer.alloc(4);
+        size.writeUInt32BE(bytes.length);
+        child.stdin.write(Buffer.concat([size, bytes]));
+      }
       if (!(await read(4)).equals(Buffer.from(stylesheets ? 'CHO2' : 'CHO1'))) throw new Error();
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
+      withProfileSocket: shared && withProfileSocket,
       withSocket: sockets && sockets.withSocket, eventSource: streams && streams.open,
     });
   } finally {
     active = false;
     signal?.removeEventListener('abort', stop);
+    if (exclusive) stop();
     if (!failed && child.stdin.writable) child.stdin.end(Buffer.alloc(4));
     const timer = setTimeout(stop, 500);
     if (streams) await streams.shutdown();

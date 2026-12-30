@@ -6,6 +6,10 @@ const grant = {backend: 'native', origin, peer, caFile};
 assert.match(origin, /^https:\/\/browser\.invalid:\d+$/);
 assert.ok(['127.0.0.1', '::1'].includes(peer));
 if (mode === 'styled' || mode === 'styled-h2') grant.stylesheets = true;
+if (mode === 'shared' || mode === 'anonymous' || mode === 'cancel-shared') {
+  grant.profileSocket = 'wss://' + origin.slice(8) + '/chat?id=1';
+  if (mode === 'shared') grant.credentials = 'same-origin';
+}
 if (mode === 'socket') grant.webSockets = true;
 if (mode === 'socket' || mode === 'pages' || mode === 'styled') grant.credentials = 'same-origin';
 
@@ -18,6 +22,35 @@ await withOrigin(grant, async browser => {
   const offline = await browser.open('');
   assert.equal(offline.navigateURL, undefined);
   await offline.close();
+  if (grant.profileSocket) {
+    assert.equal(browser.withSocket, undefined);
+    await assert.rejects(browser.withProfileSocket(() => assert.fail()), /Visit a page/);
+    const page = await browser.openURL(origin + '/seed');
+    if (mode === 'cancel-shared') {
+      await assert.rejects(browser.withProfileSocket(async socket => {
+        const pending = socket.receive();
+        controller.abort();
+        await pending;
+      }), /failed|stopped/);
+      await assert.rejects(browser.openURL(origin + '/blocked'), /ended/);
+      await page.close();
+      return;
+    }
+    for (const message of ['Hello', Buffer.from([0, 255])]) {
+      const result = await browser.withProfileSocket(async socket => {
+        await assert.rejects(browser.openURL(origin + '/blocked'), /active/);
+        await assert.rejects(browser.withProfileSocket(() => assert.fail()), /active/);
+        await socket.send(message);
+        assert.deepEqual(await socket.receive(), message);
+        return 'finished';
+      });
+      assert.equal(result, 'finished');
+      await page.navigateURL(origin + '/check');
+    }
+    await page.close();
+    return;
+  }
+  assert.equal(browser.withProfileSocket, undefined);
   if (mode === 'socket') {
     const target = origin.replace('https:', 'wss:');
     const page = await browser.openURL(origin + '/doc');
@@ -202,7 +235,7 @@ await withOrigin(grant, async browser => {
 await assert.rejects(old.openURL(origin + '/end'), /ended/);
 if (mode === 'pages') {
   await withOrigin(grant, async browser => (await browser.openURL(origin + '/docs/new-profile')).close());
-  for (const change of [{origin: origin + '/'}, {peer: 'localhost'}, {credentials: 'include'}, {webSockets: 1}]) {
+  for (const change of [{origin: origin + '/'}, {peer: 'localhost'}, {credentials: 'include'}, {webSockets: 1}, {profileSocket: 'wss://other.invalid/chat'}]) {
     await assert.rejects(withOrigin({...grant, ...change}, () => assert.fail()), /grant/);
   }
 }

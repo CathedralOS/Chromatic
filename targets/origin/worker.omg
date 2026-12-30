@@ -32,6 +32,7 @@ data Grant {
     ca_length: u64;
     credentials: u8;
     socket: bool8;
+    profile_socket: bool8;
     events: bool8;
     styles: bool8;
 }
@@ -92,16 +93,21 @@ machine authorize(
         _ -> 255
     };
     let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(option_index, @mutable sheets[..]);
-    grant.styles = match option {
-        |args|::ArgumentRead::Ok { length } -> length == 6 && @sheets[..6] == "styles",
+    grant.profile_socket = match option {
+        |args|::ArgumentRead::Ok { length } -> (length == 7 && @sheets[..7] == "profile") || (length == 14 && @sheets[..14] == "profile-styles"),
         _ -> false
     };
-    let complete: bool8 = match grant.styles {
+    grant.styles = match option {
+        |args|::ArgumentRead::Ok { length } -> (length == 6 && @sheets[..6] == "styles") || (length == 14 && grant.profile_socket),
+        _ -> false
+    };
+    let complete: bool8 = match grant.styles || grant.profile_socket {
         true -> |args|::ProcessArgumentReader::read_argument(option_index +| 1, @mutable sheets[..]) in |args|::ArgumentRead::End,
         false -> option in |args|::ArgumentRead::End
     };
     let status: i32 = match {
-        !complete || ((grant.socket || grant.events) && grant.styles) || (!grant.socket && !grant.events && grant.credentials == 255) -> 64,
+        !complete || ((grant.socket || grant.events) && (grant.styles || grant.profile_socket)) || (!grant.socket && !grant.events && grant.credentials == 255) ->
+            64,
         origin_length == 0 || origin_length >= 268 || address_length == 0 || address_length >= 64 || ca_length == 0 || ca_length >= 4096 || grant.ca[0] != 47 ->
             64,
         _ -> {
@@ -118,6 +124,14 @@ machine authorize(
 }
 
 trait Transport<Settings> {
+    machine upgrade(
+        settings: @Settings,
+        app: @mutable |browser|::Browser,
+        grant: @Grant
+    ) -> i32
+        blocks?
+        terminates?;
+
     machine submit(
         settings: @Settings,
         app: @mutable |browser|::Browser,
@@ -130,7 +144,7 @@ trait Transport<Settings> {
         terminates?;
 }
 
-machine run<Settings, const Submit: Transport<Settings>::submit>(
+machine run<Settings, const Sender: Transport<Settings>>(
     settings: @Settings,
     grant: @Grant
 ) -> i32
@@ -142,13 +156,13 @@ machine run<Settings, const Submit: Transport<Settings>::submit>(
     let result: i32 = match {
         |exchange|::begin(@mutable request, grant.styles) != 0 -> 74,
         _ -> blocks? session::<Settings,
-        Submit>(settings, grant, @mutable app, @mutable request, 1024, 0)
+        Sender>(settings, grant, @mutable app, @mutable request, 1024, 0)
     };
     |browser|::revoke(@mutable app);
     result
 }
 
-machine session<Settings, const Submit: Transport<Settings>::submit>(
+machine session<Settings, const Sender: Transport<Settings>>(
     settings: @Settings,
     grant: @Grant,
     app: @mutable |browser|::Browser,
@@ -163,12 +177,13 @@ machine session<Settings, const Submit: Transport<Settings>::submit>(
     let origin_length: u64 = grant.origin_length;
     let next: i32 = match {
         step == 0 -> blocks? |exchange|::read(request, budget),
+        step == |exchange|::UPGRADE && grant.profile_socket -> blocks? Sender::upgrade(settings, app, grant),
         step == |exchange|::FETCH && origin_length < 268 -> {
-            let status: u8 = blocks? Submit(settings, app, grant, false, request);
+            let status: u8 = blocks? Sender::submit(settings, app, grant, false, request);
             blocks? |exchange|::page(request, @grant.origin[..origin_length], status)
         },
         step == |exchange|::SHEETS && count > 0 && count <= 8 -> {
-            let status: u8 = blocks? Submit(settings, app, grant, true, request);
+            let status: u8 = blocks? Sender::submit(settings, app, grant, true, request);
             |exchange|::complete(request, status)
         },
         _ -> 74
@@ -176,8 +191,8 @@ machine session<Settings, const Submit: Transport<Settings>::submit>(
     transition {
         next > 0 || (step == 0 && next == 0) -> next,
         next == 0 && budget > 0 -> blocks? session::<Settings,
-        Submit>(settings, grant, app, request, budget - 1, 0), next == 0 -> 64,
+        Sender>(settings, grant, app, request, budget - 1, 0), next == 0 -> 64,
         _ -> blocks? session::<Settings,
-        Submit>(settings, grant, app, request, budget, next)
+        Sender>(settings, grant, app, request, budget, next)
     }
 }
