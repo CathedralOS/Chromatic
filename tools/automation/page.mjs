@@ -89,6 +89,10 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     snapshot: () => enqueue(doc => doc.snapshot()),
     focus: handle => enqueue(doc => doc.focus(handle)),
     click: handle => enqueue(doc => doc.click(handle)),
+    setChecked: (handle, checked) => enqueue(doc => {
+      if (typeof checked !== 'boolean') throw new TypeError('Expected a boolean checked state');
+      return doc.setChecked(handle, checked);
+    }),
     press: (handle, code) => enqueue(doc => doc.press(handle, code)),
     fill: (handle, text) => enqueue(doc => {
       if (typeof text !== 'string' || !text.isWellFormed()) throw new TypeError('Expected well-formed text');

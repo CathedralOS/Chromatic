@@ -351,6 +351,14 @@ Activation updates focus and live checked state in Omega. Subsequent
 attribute. There is no event listener dispatch, free pointer movement
 or scrolling.
 
+When the desired state is known, call `await page.setChecked(handle, true)`
+or `await page.setChecked(handle, false)` with a checkbox snapshot handle.
+The second argument must be a boolean. Each queued request reads the
+live state after prior actions finish. Both backends validate the target
+even if the state already matches. In that case focus stays where it is.
+Otherwise a single pointer activation focuses the checkbox and the
+backend verifies the resulting state.
+
 Use `await page.focus(handle)` with a control handle from a snapshot
 to move focus without typing or activating the control. This works on
 enabled text fields, including read-only fields, and checkboxes. Native
@@ -522,8 +530,9 @@ from the repository root. All multi-byte integers use big-endian byte order.
    integers for x, y, width and height in CSS pixels. The entire line
    must fit at default size, with all inputs directly inside the body.
    Unsupported geometry or a missing control returns status 65.
-6. After a snapshot, send `O` for focus, `C` for checkbox click or `K` for
-   Space, followed by a four-byte control ID. Success returns the empty
+6. After a snapshot, send `O` for focus, `C` for checkbox click, `K` for
+   Space, `+` to check or `-` to uncheck, followed by a four-byte control ID.
+   A repeated `+` or `-` can succeed without activation. Success returns the empty
    ready frame. Status 65 rejects the target and preserves focus.
 7. Text edits use the same four-byte ID after the command. `H`, `E`,
    `L`, `R`, `A`, `D` and `K` select Home, End, ArrowLeft, ArrowRight,
