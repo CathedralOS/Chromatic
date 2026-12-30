@@ -10,6 +10,7 @@ import './agent/collections.mjs';
 
 import {test} from 'node:test';
 import {checkControlNames} from './agent/names.mjs';
+import {checkTraversal} from './agent/traversal.mjs';
 import {checkRanges, checkSelection} from './agent/selection.mjs';
 import {checkFill} from './agent/fill.mjs';
 
@@ -18,3 +19,5 @@ test('chromium fallback names survive fill and activation', () => checkControlNa
 
 test('selectText preserves and replaces Chromium fields', () => checkSelection({backend: 'chromium'}));
 test('selectText validates and replaces Chromium ranges', () => checkRanges({backend: 'chromium'}));
+
+test('Tab and Shift+Tab traverse chromium controls', () => checkTraversal({backend: 'chromium'}));

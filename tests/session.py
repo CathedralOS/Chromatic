@@ -532,8 +532,31 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(False) + READY
                          + UNSUPPORTED * 4 + READY + snapshot(True) + READY * 2 + snapshot(False))
 
+    def test_tab_preserves_focus_on_invalid_request_or_destination(self):
+        oversized = b'x' * 4097
+        source = opening(b'<input><input disabled><input type=checkbox><input value="' + oversized + b'">')
+
+        def snapshot(active):
+            return bytes(1) + opening(
+                pack('>IBII', 4, 16 * (active == 4), 0, 0) +
+                pack('>IBII', 5, 4, 0, 0) +
+                pack('>IBII', 6, 1 + 16 * (active == 6), 0, 0) +
+                pack('>IBII', 7, 0, 0, len(oversized)) + oversized)
+
+        def key(code, target):
+            return code + pack('>I', target)
+
+        forward = key(b'j', 4)
+        invalid = b''.join(key(code, index) for code in (b'j', b'k') for index in (0, 1, 5, 999))
+        actions = (forward + b'S' + forward + b'S' + invalid + b'S' + key(b'k', 6) + b'S'
+                   + key(b'j', 6) + b'S' + key(b'k', 4) + b'SQ')
+        result = run(COMMAND, input=source + actions, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0) + READY + snapshot(6)
+                         + UNSUPPORTED * 8 + snapshot(6) + READY + snapshot(4)
+                         + UNSUPPORTED + snapshot(4) + READY + snapshot(0))
+
     def test_truncated_control_target(self):
-        for command in (b'O', b'o', b'+', b'-', b's', b'r'):
+        for command in (b'O', b'o', b'+', b'-', b's', b'r', b'j', b'k'):
             for size in range(4):
                 result = run(COMMAND, input=opening(b'<input>') + command + bytes(size), stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, READY))

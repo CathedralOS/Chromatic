@@ -2,9 +2,11 @@ import {randomUUID} from 'node:crypto';
 import {accessibilityOrder} from '../accessibility.mjs';
 import {virtualKey} from './keys.mjs';
 
-async function pressKey(page, code) {
+async function pressKey(page, name) {
+  const code = name === 'Shift+Tab' ? 'Tab' : name;
   const key = code === 'Space' ? ' ' : code;
-  const event = {key, code, windowsVirtualKeyCode: virtualKey(code)};
+  const event = {key, code, windowsVirtualKeyCode: virtualKey(name)};
+  if (name === 'Shift+Tab') event.modifiers = 8;
   const down = code === 'Space' ? {type: 'keyDown', text: key} : {type: 'rawKeyDown'};
   await page('Input.dispatchKeyEvent', {...event, ...down});
   await page('Input.dispatchKeyEvent', {...event, type: 'keyUp'});
@@ -114,7 +116,8 @@ export function chromiumControls(page, tree) {
     setChecked: (handle, checked) => act(handle, 'setChecked', checked),
     press(handle, code) {
       virtualKey(code);
-      return act(handle, 'press', code);
+      const traversal = code === 'Tab' || code === 'Shift+Tab';
+      return act(handle, traversal ? 'traverse' : 'press', code);
     },
     fill: (handle, text) => act(handle, 'fill', text),
     insertText(handle, text) {
@@ -152,7 +155,7 @@ function inspectTarget(operation, space, range) {
     return {error: 'Disabled target'};
   }
   const checkbox = this instanceof HTMLInputElement && this.type === 'checkbox';
-  const focusAction = operation === 'focus' || operation === 'blur';
+  const focusAction = operation === 'focus' || operation === 'blur' || operation === 'traverse';
   const pointer = operation === 'click' || operation === 'setChecked';
   if (pointer && !checkbox) return {error: 'Expected a checkbox'};
   if (!pointer && !(checkbox && (space || focusAction))) {

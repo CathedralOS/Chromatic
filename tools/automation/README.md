@@ -373,6 +373,14 @@ focus uses the same [actionability checks](../../source/subsystems/input/actiona
 as editing and activation. Repeating the request preserves the value
 and checked state.
 
+Use `await page.press(handle, 'Tab')` to move from the named control
+to the next one, or `'Shift+Tab'` to move backward. In a supported native
+row this skips disabled controls and includes read-only fields. Entering a
+text input selects its whole value. Read the focused record from a new
+snapshot before typing. At either edge native focus leaves the document.
+Chromium handles its own browser UI, so repeated edge presses may wrap.
+See the [traversal limits](../../docs/controls.md#keyboard-focus-order).
+
 Use `await page.blur(handle)` to release focus. It requires the same
 enabled control and geometry as `focus`. If a different control holds
 focus, it keeps it. Repeating a blur is safe. Once focus is cleared,
@@ -579,6 +587,7 @@ node --test tests/automation/*.test.mjs
 - `press(handle, code)` checks visibility and focus before dispatching a key
   press and release. Text fields and textareas accept `ArrowLeft`, `ArrowRight`,
   `Home`, `End`, `Backspace`, `Delete` and `Space`. Checkboxes accept `Space`.
+  Both also accept `Tab` and `Shift+Tab` for focus traversal.
   Other keys, modifier chords and raw protocol options are rejected.
 - `screenshot()` returns an 800 × 600 PNG Buffer. The caller owns any file output.
 - This development adapter uses the [offline session](../reference/README.md).
@@ -611,7 +620,7 @@ from the repository root. All multi-byte integers use big-endian byte order.
    must fit at default size, with all inputs directly inside the body.
    Unsupported geometry or a missing control returns status 65.
 6. After a snapshot, send `O` for focus, `o` for blur, `C` for checkbox click,
-   `K` for Space, `+` to check or `-` to uncheck. Follow each command with
+   `j` for Tab, `k` for Shift+Tab, `K` for Space, `+` to check or `-` to uncheck. Follow each command with
    a four-byte control ID.
    A repeated `+` or `-` can succeed without activation. Success returns the empty
    ready frame. Status 65 rejects the target and preserves focus.

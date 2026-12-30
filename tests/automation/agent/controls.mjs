@@ -136,7 +136,7 @@ test('keyboard editing uses the focused handle, preserves ordering and releases 
     assert.equal(find(after, 'checkbox', 'Done').focused, true);
     await page.press(box, 'Space');
     assert.equal(find(await page.snapshot(), 'checkbox', 'Done').checked, 'false');
-    for (const code of ['Tab', 'Enter', 'F5', '__proto__', null, {code: 'Home'}]) {
+    for (const code of ['Tab ', 'Shift+tab', 'Ctrl+Tab', 'Enter', 'F5', '__proto__', null, {code: 'Home'}]) {
       await assert.rejects(page.press(a, code), /Unsupported key/);
     }
     await assert.rejects(page.press(box, 'Delete'), /Expected a text field/);

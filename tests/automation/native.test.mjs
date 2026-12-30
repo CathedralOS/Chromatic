@@ -5,6 +5,7 @@ import './agent/drivers.mjs';
 
 import {test} from 'node:test';
 import {checkControlNames} from './agent/names.mjs';
+import {checkTraversal} from './agent/traversal.mjs';
 import {checkRanges, checkSelection} from './agent/selection.mjs';
 import {checkFill} from './agent/fill.mjs';
 
@@ -13,3 +14,5 @@ test('native fallback names survive fill and activation', () => checkControlName
 
 test('selectText preserves and replaces native fields', () => checkSelection({backend: 'native'}));
 test('selectText validates and replaces native ranges', () => checkRanges({backend: 'native'}));
+
+test('Tab and Shift+Tab traverse native controls', () => checkTraversal({backend: 'native'}));

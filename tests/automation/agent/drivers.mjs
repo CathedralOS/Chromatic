@@ -5,8 +5,9 @@ import {chromiumControls} from '../../../tools/automation/controls/chromium.mjs'
 import {nativeControls} from '../../../tools/automation/controls/native.mjs';
 import {nativeKey, virtualKey} from '../../../tools/automation/controls/keys.mjs';
 
-test('each accepted DOM code has a fixed native opcode and CDP key number', () => {
+test('each accepted key has a fixed native opcode and CDP key number', () => {
   for (const [code, opcode, number] of [
+    ['Tab', 'j', 9], ['Shift+Tab', 'k', 9],
     ['Home', 'H', 36], ['End', 'E', 35], ['ArrowLeft', 'L', 37],
     ['ArrowRight', 'R', 39], ['Delete', 'D', 46], ['Backspace', 'A', 8], ['Space', 'K', 32],
   ]) {
