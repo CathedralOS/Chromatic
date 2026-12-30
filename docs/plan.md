@@ -144,6 +144,25 @@ preceding space and advance would exceed the available width. At 100px
 word stays intact. Normal fonts still require shaping, fallback, bidi,
 language-sensitive line breaking and glyph rasterization.
 
+The [controlled text comparison](../tests/ahem.py) has 14 generated
+fixtures using the pinned font. Both the native path and pinned Chromium
+match 70 element boxes and all 6,720,000 RGB pixel positions per backend.
+Only Chromium also checks text range rectangles. These are local
+comparisons, outside the WPT reftest count. The native path uses a
+separate document buffer for at most 4,096 ink glyphs. It fills line
+boxes before computing intrinsic block heights and paints ink after
+normal-flow backgrounds. Unsupported glyphs, mixed block and text
+children, translucent foreground and fractional line origins reject
+before producing output.
+
+The [reference capture](../tools/reference/ahem.mjs) installs only the
+verified bytes in a fresh font set with page scripts and networking
+disabled. It checks the actual face with CDP and suppresses scrollbars
+to match the fixed native viewport. With platform scrollbars enabled
+12 of 14 match. In `clip right` the first different pixel is (0, 585).
+In `clip bottom` Chromium reserves 15px on the right, giving the root
+a width of 785px. Track scrollbar allocation and paint separately.
+
 The [CPU rasterizer](../source/subsystems/graphics/raster.omg) paints
 solid block backgrounds to a packed RGB surface. The [PNG encoder](../source/subsystems/graphics/png.omg)
 requires no file or process authority. These are separate from the CLI.
