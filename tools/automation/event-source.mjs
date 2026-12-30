@@ -20,10 +20,13 @@ async function readEvent(read, origin) {
 
 // The navigation worker is reusable only after a terminal 204. If the
 // caller leaves earlier, unread frames must never become page replies.
-export async function profileEvents(read, origin, callback, stop) {
+export async function profileEvents(read, origin, callback, stop, waitForSharing = false) {
+  // A cross-origin callback cannot observe a rejected response. Wait
+  // for the first permitted event or a terminal, shared 204.
+  let first = waitForSharing ? await readEvent(read, origin) : null;
   let pending = false;
   let closed = false;
-  let complete = false;
+  let complete = first?.done ?? false;
   const events = Object.freeze({
     [Symbol.asyncIterator]() { return this; },
     async next() {
@@ -32,7 +35,8 @@ export async function profileEvents(read, origin, callback, stop) {
       if (complete) return {done: true};
       pending = true;
       try {
-        const event = await readEvent(read, origin);
+        const event = first ?? await readEvent(read, origin);
+        first = null;
         if (closed) throw new Error('Profile event scope ended');
         complete = event.done;
         return event;

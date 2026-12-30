@@ -769,6 +769,25 @@ await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser 
 });
 ```
 
+### Receive cross-origin events
+
+Use an [anonymous EventSource grant](../../docs/origin.md#receive-cross-origin-events)
+on the same direct TCP or QUIC profile. Supply the exact HTTPS URL and
+numeric destination independently. The server must authorize the page
+Origin on every attempt. A shared 204 ends the subscription normally.
+Breaking iteration or aborting ends the private profile.
+
+```js
+const cors = {url: feedURL, peer: feedPeer, allowOptions: false, events: true};
+await withOrigin({backend: 'native', origin, peer, caFile, cors}, async browser => {
+  const page = await browser.openURL(origin + '/dashboard');
+  await browser.withCorsEvents(feedURL, async events => {
+    for await (const event of events) console.log(event.origin, event.type, event.data);
+  });
+  await page.close();
+});
+```
+
 ### Stream a binary resource
 
 Select [one transfer](../../docs/origin.md#single-use-binary-transfers)
