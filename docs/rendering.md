@@ -49,14 +49,22 @@ The `style` command still prints only colors and declaration status.
 The [selector matcher](../source/subsystems/css/selectors.omg) takes a lowercase
 HTML element name and accepted DOM attributes. It checks every member of a
 comma-separated list, including nonmatching members. Each compound can
-combine a type or `*` with class, ID and attribute presence selectors.
+combine a type or `*` with class, ID and attribute selectors.
 For example, `a[href]` matches anchors with any `href`, including an empty
 string. The attribute contributes the same specificity as a class. HTML
 type and attribute names ignore ASCII case. IDs and class tokens ignore ASCII case only in full quirks
 mode. They use exact case in limited-quirks and no-quirks documents.
 Unescaped ASCII identifiers and comments between complete tokens are
-supported. Attribute value comparisons, namespaces,
-escapes and pseudo-classes remain open.
+supported. Namespaces, escapes and pseudo-classes remain open.
+
+[Attribute equality](../source/subsystems/css/matching/attribute.omg)
+accepts identifiers such as `[type=checkbox]` and an optional ASCII
+case-insensitive flag as in `[data-state=open i]`. Document queries also
+accept single- or double-quoted strings. The empty string matches only a
+present empty value. By default the [HTML case rules](https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors)
+fold ASCII for 46 names including `type` and `lang`. In quirks mode
+`#ID` can match `id="id"`, while `[id=ID]` still compares the exact value.
+The `s` flag and other value operators remain unsupported.
 
 ```sh
 omega build --build-dir build/tests/selectors --profile selector tests/omega/build.omg </dev/null
@@ -123,7 +131,7 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | 193 | 69 | 0 | 124 | 5 |
+| Native | 193 | 76 | 0 | 117 | 5 |
 | Pinned Chromium | 193 | 193 | 0 | 0 | 5 |
 
 ```sh

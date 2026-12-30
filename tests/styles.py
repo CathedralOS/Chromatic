@@ -88,10 +88,26 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, "[missing]"), [])
         self.assertEqual(query("<p>", "*, [hidden]"), [0, 1, 2, 3])
 
+    def test_attribute_equality(self):
+        source = '<div id=X class=Y title="A] ,>~+/* B" data-name="café"></div><p title="">'
+        self.assertEqual(query(source, "body > div[title='A] ,>~+/* B']"), [3])
+        self.assertEqual(query(source, "div[data-name='CAFé' i]"), [3])
+        self.assertEqual(query(source, "[data-name='CAFÉ' i]"), [])
+        self.assertEqual(query(source, '[title=""]'), [4])
+        self.assertEqual(query(source, '[class=y], [id=x], [missing=""]'), [])
+        self.assertEqual(query(source, 'div[id /**/ =x i]'), [3])
+        self.assertEqual(query('<p>', '*, [hidden=yes]'), [0, 1, 2, 3])
+        for selector in ('*, [x=]', '[id="x" ii]', '[id=0]', '[x="line\nbreak"]',
+                         '[title="unterminated]', r'[data-name="caf\e9"]'):
+            with self.subTest(selector=selector):
+                result = run([ROOT / 'build/chromatic', 'query', selector], input=source.encode(),
+                             cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+
     def test_query_rejection_is_atomic(self):
         for args, html, code in [
             ([], b"", 64), (["*", "extra"], b"", 64), (["x" * 1025], b"", 64),
-            ([""], b"", 65), (["*, [hidden=yes]"], b"<p>", 65),
+            ([""], b"", 65), (["*, [hidden==yes]"], b"<p>", 65),
             (["div || span"], b"<div><span>", 65), (["*"], b"<div><svg/>", 65),
             (["html"], b"<body><math></math>", 65),
         ]:
