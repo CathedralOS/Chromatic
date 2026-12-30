@@ -46,7 +46,7 @@ def checks():
     yield "native", "python3 -m tests.verification.upstream -v"
     yield "native", "node --test tests/automation/native.test.mjs"
     yield "native", "python3 tests/measure.py --backend native --repeats 1"
-    yield "native", "python3 tests/session.py -v"
+    yield "native", "python3 -m tests.automation.session -v"
     yield "native", "python3 -m tests.rendering.paint -v"
     for test in ("tree_runner", "document_modes"):
         yield "native", f"python3 -m tests.html.{test} -v"

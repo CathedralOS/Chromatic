@@ -431,7 +431,7 @@ and link snapshots, visibility and hit testing remain open.
 
 Static template contents contribute no rules, boxes, pixels or agent
 records. A template between inputs occupies no space in a control row.
-[Session tests](../tests/session.py) address the underlying IDs directly
+[Session tests](../tests/automation/session/controls.py) address the underlying IDs directly
 and require bounds, editing and activation requests to fail without
 changing focus or visible state. Unsupported host attributes still pass
 through the same validation as other elements.
@@ -727,7 +727,7 @@ expects `build/url/url_tests`.
 ```sh
 omega build build.omg </dev/null
 python3 -m tests.html.trees --backend native
-python3 tests/session.py -v
+python3 -m tests.automation.session -v
 python3 -m tests.rendering.paint -v
 node_path="$(command -v node)"
 PATH="" "$node_path" --test tools/automation/native.test.mjs
@@ -779,7 +779,7 @@ Linux x86-64, follow the [quick start](../README.md#linux-x86-64-quick-start)
 with that Omega revision, then run
 
 ```sh
-python3 tests/session.py
+python3 -m tests.automation.session
 python3 -m tests.rendering.paint
 node --test tests/automation/native.test.mjs
 python3 -m tests.html.trees --backend native --check-baseline
