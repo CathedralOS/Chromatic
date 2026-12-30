@@ -87,6 +87,7 @@ class BlockTests(unittest.TestCase):
 
     def test_unsupported(self):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
+                       DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
                        DOCTYPE + "<div style='background:url(x)'>", DOCTYPE + "<link rel='match stylesheet'>", DOCTYPE + "<link rel=preload>",
                        DOCTYPE + "<link rel=stylesheet>", DOCTYPE + "<link>", "<div>", "<!doctype svg>", DOCTYPE + "visible text",
                        DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>@media print{div{}}</style>",

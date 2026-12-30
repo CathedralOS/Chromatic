@@ -33,6 +33,7 @@ def checks():
         ("stack", "stack_tests", "./build/stack/stack_tests"),
         ("accessibility", "semantics_tests", "build/accessibility/semantics"),
         ("control-row", "control_row_tests", "build/control-row/control_row"),
+        ("ahem-css", "ahem_css_tests", "build/ahem-css/ahem_css_tests"),
         ("lines", "lines_tests", "build/lines/lines_tests"),
         ("opaque", "opaque_tests", "build/opaque/opaque_tests"),
         ("params", "params_tests", "build/params/params_tests"),
