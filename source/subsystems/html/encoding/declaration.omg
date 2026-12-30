@@ -1,0 +1,159 @@
+use subsystems/infra/ascii.omg;
+
+// Half-open bounds in the supplied bytes. An empty span cannot name
+// an encoding. Preserve original spelling for the caller's label lookup.
+public data Span [copy] {
+    start: u64;
+    stop: u64;
+}
+
+public machine empty(
+) -> Span
+    reaches none
+{
+    Span { start: 0, stop: 0 }
+}
+
+public machine skip(
+    input: @[u8],
+    i: u64,
+    controls: bool8
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let space: bool8 = i < input.length && |ascii|::space(input[i]);
+    transition {
+        i == input.length -> i,
+        space || (controls && input[i] <= 32) -> skip(input, i + 1, controls),
+        _ -> i
+    }
+}
+
+public machine find(
+    input: @[u8],
+    i: u64,
+    byte: u8
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        i == input.length || input[i] == byte -> i,
+        _ -> find(input, i + 1, byte)
+    }
+}
+
+machine end_of_label(
+    input: @[u8],
+    i: u64,
+    quote: u8
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let space: bool8 = i < input.length && |ascii|::space(input[i]);
+    transition {
+        i == input.length -> i,
+        quote == 0 && (input[i] == 59 || space) -> i,
+        quote != 0 && (input[i] == quote || input[i] <= 32) -> i,
+        _ -> end_of_label(input, i + 1, quote)
+    }
+}
+
+machine value(
+    input: @[u8],
+    i: u64,
+    xml: bool8
+) -> Span
+    requires i <= input.length
+    reaches none
+{
+    let label: Span = match {
+        i == input.length -> empty(),
+        input[i] == 34 || input[i] == 39 -> {
+            let stop: u64 = match xml {
+                true -> end_of_label(input, i + 1, input[i]),
+                false -> find(input, i + 1, input[i])
+            };
+            match {
+                stop == input.length || input[stop] != input[i] -> empty(),
+                _ -> Span { start: i + 1, stop: stop }
+            }
+        },
+        xml -> empty(),
+        _ -> Span { start: i, stop: end_of_label(input, i, 0) }
+    };
+    label
+}
+
+// HTML §2.5.3. A failed equals sign resumes the search. A malformed
+// value after the equals sign ends it, even if another charset follows.
+machine search(
+    input: @[u8],
+    i: u64,
+    key: @[u8],
+    xml: bool8
+) -> Span
+    requires i <= input.length, key.length > 0
+    terminates by input.length - i
+    reaches none
+{
+    let label: Span = match {
+        i == input.length || key.length > input.length - i -> empty(),
+        _ -> {
+            let word: @[u8] = @input[i..i + key.length];
+            let found: bool8 = match xml {
+                true -> word == key,
+                false -> |ascii|::matches_lower(word, key, 0)
+            };
+            match found {
+                false -> search(input, i + 1, key, xml),
+                true -> {
+                    let mark: u64 = skip(input, i + key.length, xml);
+                    match {
+                        mark == input.length -> empty(),
+                        input[mark] == 61 -> value(input, skip(input, mark + 1, xml), xml),
+                        xml || mark <= i -> empty(),
+                        _ -> search(input, mark, key, xml)
+                    }
+                }
+            }
+        }
+    };
+    label
+}
+
+public machine content(
+    input: @[u8]
+) -> Span
+    reaches none
+{
+    search(input, 0, "charset", false)
+}
+
+// HTML §13.2.3.2. This fallback is tried only after exhausting meta
+// declarations. XML spelling is case sensitive and requires quotes.
+public machine xml_label(
+    input: @[u8]
+) -> Span
+    reaches none
+{
+    let label: Span = match {
+        input.length < 5 || @input[..5] != "<?xml" -> empty(),
+        _ -> {
+            let stop: u64 = find(input, 5, 62);
+            match {
+                stop == input.length -> empty(),
+                _ -> search(@input[..stop], 5, "encoding", true)
+            }
+        }
+    };
+    label
+}

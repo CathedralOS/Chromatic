@@ -1,0 +1,172 @@
+use subsystems/infra/ascii.omg;
+use subsystems/html/encoding/declaration.omg as decl;
+
+// Only these three names affect the prescan. Remember their first
+// occurrence, including empty and invalid values, in either order.
+data Fields {
+    direct: bool8;
+    charset: |decl|::Span;
+    indirect: bool8;
+    content: |decl|::Span;
+    pragma: bool8;
+    content_type: bool8;
+}
+
+machine remember(
+    fields: @mutable Fields,
+    input: @[u8],
+    name: @[u8],
+    start: u64,
+    stop: u64
+)
+    requires start <= stop, stop <= input.length
+    reaches none
+{
+    match {
+        !fields.direct && |ascii|::matches_lower(name, "charset", 0) -> {
+            fields.direct = true;
+            fields.charset = |decl|::Span { start: start, stop: stop };
+        },
+        !fields.indirect && |ascii|::matches_lower(name, "content", 0) -> {
+            fields.indirect = true;
+            fields.content = |decl|::Span { start: start, stop: stop };
+        },
+        !fields.pragma && |ascii|::matches_lower(name, "http-equiv", 0) -> {
+            fields.pragma = true;
+            fields.content_type = |ascii|::matches_lower(@input[start..stop], "content-type", 0);
+        },
+        _ -> {}
+    };
+}
+
+data Part [copy] {
+    case Tag;
+    case Name;
+    case Value;
+}
+
+machine boundary(
+    input: @[u8],
+    i: u64,
+    part: Part
+) -> u64
+    requires i <= input.length
+    ensures i <= result, result <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let space: bool8 = i < input.length && |ascii|::space(input[i]);
+    transition {
+        i == input.length || space || input[i] == 62 -> i,
+        (part in Part::Name) && (input[i] == 47 || input[i] == 61) -> i,
+        _ -> boundary(input, i + 1, part)
+    }
+}
+
+// Quoted values can contain > and apparent tags. Unquoted values
+// include any slash before the closing >.
+machine attribute(
+    fields: @mutable Fields,
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i < input.length
+    reaches none
+{
+    let stop: u64 = boundary(input, i + 1, Part::Name);
+    let name: @[u8] = @input[i..stop];
+    let mark: u64 = |decl|::skip(input, stop, false);
+    let next: u64 = match {
+        mark == input.length || input[mark] != 61 -> {
+            remember(fields, input, name, mark, mark);
+            mark
+        },
+        _ -> {
+            let start: u64 = |decl|::skip(input, mark + 1, false);
+            match {
+                start == input.length -> start,
+                input[start] == 34 || input[start] == 39 -> {
+                    let end: u64 = |decl|::find(input, start + 1, input[start]);
+                    remember(fields, input, name, start + 1, end);
+                    match end < input.length {
+                        true -> end + 1,
+                        false -> end
+                    }
+                },
+                _ -> {
+                    let end: u64 = boundary(input, start, Part::Value);
+                    remember(fields, input, name, start, end);
+                    end
+                }
+            }
+        }
+    };
+    next
+}
+
+machine read(
+    fields: @mutable Fields,
+    input: @[u8],
+    i: u64
+) -> u64
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let start: u64 = |decl|::skip(input, i, false);
+    let result: u64 = match {
+        start == input.length || input[start] == 62 -> start,
+        input[start] == 47 -> read(fields, input, start + 1),
+        _ -> {
+            let next: u64 = attribute(fields, input, start);
+            match {
+                next <= i || next > input.length -> input.length,
+                _ -> read(fields, input, next)
+            }
+        }
+    };
+    result
+}
+
+public data Tag [copy] {
+    close: u64;
+    label: |decl|::Span;
+}
+
+public machine scan(
+    input: @[u8],
+    i: u64,
+    meta: bool8
+) -> Tag
+    requires i <= input.length
+    reaches none
+{
+    mutable fields: Fields = Fields {
+        direct: false,
+        charset: |decl|::empty(),
+        indirect: false,
+        content: |decl|::empty(),
+        pragma: false,
+        content_type: false
+    };
+    let start: u64 = match meta {
+        true -> i,
+        false -> boundary(input, i, Part::Tag)
+    };
+    let close: u64 = read(@mutable fields, input, start);
+    let a: u64 = fields.content.start;
+    let b: u64 = fields.content.stop;
+    let span: |decl|::Span = match {
+        !meta || close >= input.length -> |decl|::empty(),
+        fields.direct -> fields.charset,
+        !fields.content_type || a >= b || b > input.length -> |decl|::empty(),
+        _ -> {
+            let value: |decl|::Span = |decl|::content(@input[a..b]);
+            match {
+                value.start >= value.stop || value.stop > b - a -> |decl|::empty(),
+                _ -> |decl|::Span { start: a + value.start, stop: a + value.stop }
+            }
+        }
+    };
+    Tag { close: close, label: span }
+}

@@ -35,6 +35,7 @@ def checks():
     yield "native", "build/tests/outline-unit/outline_tests </dev/null"
     yield "native", "omega run --profile outline source/build.omg </dev/null"
     for directory, profile, binary in (
+        ("prescan", "prescan", "build/tests/prescan/prescan_tests"),
         ("stack", "default", "./build/tests/stack/stack_tests"),
         ("accessibility", "semantics", "build/tests/accessibility/semantics"),
         ("control-row", "control_row", "build/tests/control-row/control_row"),
