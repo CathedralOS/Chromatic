@@ -374,6 +374,10 @@ class Quic(unittest.TestCase):
                     for path, tag, cookie in EXPECTED]
         self.check_cache("page_cache", observed)
 
+    def test_stylesheet_expiry(self):
+        import stylesheet_expiry
+        stylesheet_expiry.check(self, True)
+
     def test_stylesheet_asset(self):
         import stylesheet_asset
         stylesheet_asset.check(self, True)

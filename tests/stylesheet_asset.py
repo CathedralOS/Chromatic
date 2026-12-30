@@ -1,5 +1,6 @@
 """A two-origin status dashboard with one anonymous, pinned stylesheet."""
 from base64 import b64encode
+from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -46,7 +47,8 @@ def documents(asset):
                                   for key, value in variants.items()}
 
 
-def check(test, quic):
+@contextmanager
+def credentials():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         ca = root / "cert.pem"
@@ -55,6 +57,11 @@ def check(test, quic):
                         "-nodes", "-days", "1", "-subj", "/CN=status.fixture.test", "-addext",
                         "subjectAltName=DNS:status.fixture.test,DNS:static.fixture.test",
                         "-keyout", key, "-out", ca], check=True, timeout=10)
+        yield root, ca, key
+
+
+def check(test, quic):
+    with credentials() as (root, ca, key):
         if quic:
             run_quic(test, root, ca)
         else:
