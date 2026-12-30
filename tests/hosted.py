@@ -1,0 +1,102 @@
+"""Exercise opt-in HTTPS navigation on ephemeral loopback only."""
+
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import ssl
+import subprocess
+import tempfile
+from threading import Thread
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+OFFLINE = ROOT / "build/offline/chromatic"
+HOSTED = ROOT / "build/hosted/chromatic_hosted"
+HTML = (b'<!doctype html>\r\n<body style="background-color:navy">'
+        b'<div style="height:40px;background-color:gold"></div>')
+PIN = sha256(HTML).hexdigest()
+
+
+class Peer(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.seen.append(self.path)
+        location = {
+            "/from/start": "../page?q=1#section",
+            "/away": "https://127.0.0.1:1/forbidden",
+            "/loop": "/loop",
+            "/downgrade": "http://127.0.0.1:1/forbidden",
+        }.get(self.path)
+        if location:
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain" if self.path == "/text" else "text/html")
+        self.send_header("Content-Length", str(len(HTML)))
+        self.end_headers()
+        self.wfile.write(HTML)
+
+    def log_message(self, *args):
+        pass
+
+
+class Navigation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.cert = Path(folder.name) / "peer.pem"
+        key = Path(folder.name) / "peer.key"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+            "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=fixture.test",
+            "-addext", "subjectAltName=IP:127.0.0.1", "-days", "1",
+            "-keyout", key, "-out", cls.cert,
+        ], check=True, timeout=10)
+        server = HTTPServer(("127.0.0.1", 0), Peer)
+        cls.addClassCleanup(server.server_close)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cls.cert, key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        server.seen = []
+        cls.seen = server.seen
+        cls.origin = f"https://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        cls.addClassCleanup(thread.join, 3)
+        cls.addClassCleanup(server.shutdown)
+
+    def navigate(self, url, code, paths, pin=PIN):
+        self.seen.clear()
+        result = subprocess.run([HOSTED, self.origin, url, self.cert, pin],
+                                input=b"", stdout=subprocess.PIPE, timeout=15)
+        self.assertEqual(result.returncode, code)
+        self.assertEqual(self.seen, paths)
+        if code:
+            self.assertEqual(result.stdout, b"")
+        return result.stdout
+
+    def test_redirect_and_pixels(self):
+        offline = subprocess.check_output([OFFLINE, "png"], input=HTML, timeout=15)
+        self.assertTrue(offline.startswith(b"\x89PNG\r\n\x1a\n"))
+        image = self.navigate(self.origin + "/from/start", 0, ["/from/start", "/page?q=1"])
+        self.assertEqual(image, offline)
+
+    def test_policy_before_contact(self):
+        for url in ("https://127.0.0.1:1/", self.origin.replace("//", "//user@") + "/"):
+            self.navigate(url, 77, [])
+
+    def test_redirect_policy(self):
+        for path in ("/away", "/downgrade"):
+            self.navigate(self.origin + path, 77, [path])
+        self.navigate(self.origin + "/loop", 65, ["/loop"] * 6)
+
+    def test_document_refusal(self):
+        self.navigate(self.origin + "/page", 65, ["/page"], "0" * 64)
+        self.navigate(self.origin + "/text", 65, ["/text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -507,3 +507,49 @@ explicitly. Both take viewport screenshots, return scoped control handles,
 edit text, activate checkboxes and compare snapshots within the supported
 subsets. Build the native executable and
 run `node --test tools/automation/*.test.mjs` to test both backends.
+
+## Opt-in HTTPS fixture rendering
+
+The separate [hosted target](hosted.omg) exercises real HTTPS navigation
+for **trusted test fixtures** on Linux x86-64. The default application still
+has no network dependency. This target gives native libraries process
+privileges, including filesystem and network access. Only use trusted local
+libraries, resolver configuration, URLs and peers. These tests do not
+establish safety for arbitrary web content.
+
+Check out [Network](https://github.com/CathedralOS/Network/commit/6a69750b459d5e3af0bbc6232c2de04f47f7e05f)
+and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
+beside Chromatic. Install libsoup 3.6, glib-networking and OpenSSL 3.
+
+```sh
+omega build --build-dir build/offline build.omg </dev/null
+omega build --build-dir build/hosted hosted.omg </dev/null
+python3 tests/hosted.py -v
+```
+
+The suite creates an ephemeral certificate and loopback HTTPS server. It
+checks the actual requested paths, including fragment removal and relative
+redirects, and compares the final PNG byte for byte against offline output.
+It also checks that refusal produces no PNG.
+
+For a known fixture, supply the canonical permitted HTTPS origin without
+a trailing slash, initial URL, absolute PEM trust bundle path and lowercase
+SHA-256 of the expected decoded document. Obtain that digest independently
+from the trusted fixture before navigation.
+
+```sh
+timeout 45 build/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" >page.png
+```
+
+Only same-origin HTTPS is permitted, with at most five redirects and no
+userinfo. A successful document must be UTF-8, exactly text/html, status
+200, at most 256 KiB after decoding and match the supplied digest. The pin
+protects the renderer input. It does not restrict IP ranges or replace
+certificate verification. The host provider has a five-second socket
+timeout. Supervise total time externally. No cookies, persistent cache,
+subresource downloads or script execution are enabled here.
+
+Exit 64 indicates usage, 77 indicates an origin or URL refusal, 69 indicates
+fetch failure (including certificate validation and response limits), and
+65 indicates a rejected response, redirect or document. Renderer errors
+propagate to the caller.
