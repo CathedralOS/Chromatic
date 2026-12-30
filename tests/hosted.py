@@ -61,6 +61,13 @@ OVERSIZE = b" " * (256 * 1024 + 1)
 class Peer(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.seen.append(self.path)
+        if self.path == "/misdirected":
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(421)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            return
         location = {
             "/sub/start": "/index",
             "/sheet-start": "/assets/site.css?test",
@@ -379,6 +386,9 @@ class Navigation(unittest.TestCase):
 
     def test_tls_trust(self):
         self.navigate(self.origin + "/page", 69, [], ca=self.untrusted)
+
+    def test_no_replay_on_misdirection(self):
+        self.navigate(self.origin + "/misdirected", 69, ["/misdirected"])
 
     def test_body_limits(self):
         # Supply matching pins to exercise each document check independently.

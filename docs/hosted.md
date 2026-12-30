@@ -11,7 +11,7 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/12466654930de4faeba07a1bcd7d90e1aad0134c)
+Check out [Network](https://github.com/CathedralOS/Network/commit/7b35895861b1c2f947bde9b4234ff3b317783bf1)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
 beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl, libbrotli1
 and OpenSSL 3. The hosted tests also require Python h2 4.2 (Debian
@@ -40,7 +40,10 @@ checks the actual requested paths, including fragment removal and relative
 redirects, and compares the final PNG byte for byte against offline output.
 It also checks refusal without a PNG for an unrelated trust anchor,
 failed HTTP status, wrong content type or digest, malformed UTF-8 and a
-response one byte above the decoded body limit.
+response one byte above the decoded body limit. A persistent HTTP/1.1 peer
+returning 421 must see exactly one request. Hosted navigation treats this
+as a transport failure and produces no output. The pinned Network version
+also disables automatic authentication for 401 and 407 responses.
 
 For a known fixture, supply the canonical permitted HTTPS origin without
 a trailing slash, initial URL, absolute PEM trust bundle path and lowercase
@@ -194,7 +197,7 @@ The name selects the TLS identity. This target has no DNS lookup or
 TCP fallback. The bundle extends the native provider's trust roots.
 
 Use the same pinned siblings as above. Follow the
-[Network instructions](https://github.com/CathedralOS/Network/tree/12466654930de4faeba07a1bcd7d90e1aad0134c/hosted/http3)
+[Network instructions](https://github.com/CathedralOS/Network/tree/7b35895861b1c2f947bde9b4234ff3b317783bf1/hosted/http3)
 to build the verified quiche 0.30.2 FFI release. Install OpenSSL 3
 and put gtlsserver from Debian 13 ngtcp2-server on PATH. Use only
 trusted native code and private test inputs.
