@@ -559,9 +559,9 @@ privileges, including filesystem and network access. Only use trusted local
 libraries, resolver configuration, URLs and peers. These tests do not
 establish safety for arbitrary web content.
 
-Check out [Network](https://github.com/CathedralOS/Network/commit/6a69750b459d5e3af0bbc6232c2de04f47f7e05f)
+Check out [Network](https://github.com/CathedralOS/Network/commit/85e881a4c6b983aad9d9a48f9fa84ade053d5920)
 and [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
-beside Chromatic. Install libsoup 3.6, glib-networking and OpenSSL 3.
+beside Chromatic. Install libsoup 3.6, glib-networking, libidn2, libpsl and OpenSSL 3.
 Run `python3 tools/verify.py hosted` for the recorded profile. It checks
 that both siblings are clean Git checkouts at the exact revisions before
 building and running the following commands. This check detects revision
@@ -616,8 +616,33 @@ userinfo. A successful document must be UTF-8, exactly text/html, status
 200, at most 256 KiB after decoding and match the supplied digest. The pin
 protects the renderer input. It does not restrict IP ranges or replace
 certificate verification. The host provider has a five-second socket
-timeout. Supervise total time externally. No cookies, persistent cache,
-subresource downloads or script execution are enabled here.
+timeout. Supervise total time externally. The default PNG and document
+modes have no cookie jar, subresource fetching or script execution.
+
+### Linked stylesheet fixture
+
+Use this separate PNG mode for a trusted page that links one stylesheet.
+Supply SHA-256 digests of both decoded UTF-8 resources in advance.
+
+```sh
+timeout 75 build/hosted/chromatic_hosted "$ORIGIN" "$URL" "$CA_FILE" "$SHA256" stylesheet "$CSS_SHA256" >styled.png
+```
+
+This mode uses Network's strict URL and IDNA handling and one fresh private
+navigation session per invocation. The grant covers the entire origin.
+Each resource is limited to 64 KiB and five same-origin HTTPS redirects.
+Cookies can flow between permitted requests, including redirects. Session
+state is discarded at process exit. Use only a dedicated fixture origin.
+
+The document pin must match before parsing and link discovery. Use
+`<!doctype html>` and one attached `<link rel="stylesheet" href="…">`.
+Only those two attributes are supported, in either order. Resolve the href
+against the final document URL. The stylesheet requires status 200,
+exactly text/css and the second pin. Its rules join the embedded cascade
+at the link's position. CSS bytes never pass through the HTML tokenizer.
+The fixture rejects base elements, extra links, media conditions, foreign
+elements and nested imports. These restrictions leave the offline renderer
+and the named-fixture document format unchanged.
 
 Exit 64 indicates usage, 77 indicates an origin or URL refusal, 69 indicates
 fetch failure (including certificate validation and response limits), and
