@@ -623,6 +623,11 @@ to require signed address validation before any UDP traffic. This
 combination uses the [validated QUIC worker](../../docs/origin.md#validated-quic),
 built by `python3 tools/verify.py quic-dnssec`.
 
+For individual pages the [DNS over QUIC worker](../../docs/origin.md#confirm-a-site-with-dns-over-quic)
+checks the granted HTTP/3 service and address on every hop. Supply
+`doq` with the resolver identity, numeric source and peer, port and CA file.
+Build and test this worker with `python3 tools/verify.py quic-doq`.
+
 For individual numeric HTTP/3 page loads, you can grant an additional
 UDP port with `http3AlternativePort: 8443`. This requires a fresh
 matching [Alt-Svc offer](../../docs/origin.md#live-http3) on the

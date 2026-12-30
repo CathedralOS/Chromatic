@@ -18,6 +18,7 @@ import {encodePages, readPages, pagePool} from './batch.mjs';
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
 const validated = fileURLToPath(new URL('../../build/targets/origin_dnssec/chromatic_origin_dnssec', import.meta.url));
 const quic = fileURLToPath(new URL('../../build/targets/origin_quic/chromatic_origin_quic', import.meta.url));
+const quicConfirmed = fileURLToPath(new URL('../../build/targets/origin_quic_doq/chromatic_origin_quic_doq', import.meta.url));
 const quicValidated = fileURLToPath(new URL('../../build/targets/origin_quic_dnssec/chromatic_origin_quic_dnssec', import.meta.url));
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -106,17 +107,19 @@ function trustFile(path) {
 
 // Snapshot these independent permissions before any asynchronous file I/O.
 // A misspelled field or incomplete configuration must never select plain HTTPS.
-function resolverArguments(config) {
-  const fields = ['peer', 'port', 'identity', 'caFile', 'anchorFile'];
+function resolverArguments(config, doq = false) {
+  const message = doq ? 'Invalid DoQ grant' : 'Invalid DNSSEC grant';
+  const fields = ['peer', 'port', 'identity', 'caFile', doq ? 'source' : 'anchorFile'];
   if (!config || typeof config !== 'object' || Reflect.ownKeys(config).length !== fields.length ||
-      !fields.every(field => Object.hasOwn(config, field))) throw new TypeError('Invalid DNSSEC grant');
-  const {peer, port, identity, caFile, anchorFile} = config;
+      !fields.every(field => Object.hasOwn(config, field))) throw new TypeError(message);
+  const {peer, port, identity, caFile} = config;
+  const transport = doq ? config.source : config.anchorFile;
   if (!numeric(peer) || !Number.isInteger(port) || port < 1 || port > 65535 ||
       !text(identity, 253) || !/^[a-z0-9.-]+$/.test(identity) ||
       identity.split('.').some(label => !label || label.length > 63 || label.startsWith('-') || label.endsWith('-')) ||
       isIP(identity) || URL.parse('https://' + identity)?.hostname !== identity ||
-      !trustFile(caFile) || !trustFile(anchorFile)) throw new TypeError('Invalid DNSSEC grant');
-  return [peer, String(port), identity, caFile, anchorFile];
+      !trustFile(caFile) || (doq ? !numeric(transport) || isIP(peer) !== isIP(transport) : !trustFile(transport))) throw new TypeError(message);
+  return [peer, String(port), identity, caFile, transport];
 }
 
 export async function withOrigin(options, run) {
@@ -179,7 +182,11 @@ export async function withOrigin(options, run) {
       http3AlternativePort < 1 || http3AlternativePort > 65535 || http3AlternativePort === Number(URL.parse(origin)?.port || 443))) {
     throw new TypeError('Invalid HTTP/3 alternative grant');
   }
-  const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
+  const doq = 'doq' in options ? resolverArguments(options.doq, true) : undefined;
+  if (doq && (!http3 || resolver || alternate || sites || stylesheets || cors || transfer)) {
+    throw new TypeError('Incompatible DoQ grant');
+  }
+  const executable = doq ? quicConfirmed : http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
   if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');
@@ -188,6 +195,7 @@ export async function withOrigin(options, run) {
   const args = [origin, tunnel ? connectProxy : peer, caFile, credentials];
   if (tunnel) args.push(stylesheets ? 'proxy-styles' : 'proxy');
   if (resolver) args.push(...resolver);
+  if (doq) args.push(...doq);
   const env = {PATH: ''};
   if (http3) {
     args.push(http3Source);
@@ -469,8 +477,8 @@ export async function withOrigin(options, run) {
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      withPagePool: !sites && !alternate && !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
-      loadPages: !sites && !alternate && !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
+      withPagePool: !doq && !sites && !alternate && !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
+      loadPages: !doq && !sites && !alternate && !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
       fetchCors: cors?.mode === 'cors' && fetchCors,
       withCorsRange: cors?.mode === 'cors-range' && withCorsReader,
       withCorsPut: cors?.putLimit && ((url, bytes, callback) => withCorsReader(url, callback, bytes)),

@@ -1,0 +1,119 @@
+// All DNS and page contact stays inside the origin worker. Only the
+// launcher supplies resolver coordinates. Recheck each same-origin hop.
+use {omega}/language/core/process/process_exit.omg as proc;
+use {omega}/language/core/collections/slice.omg;
+use {chromatic_navigation}/grants.omg;
+use {chromatic_navigation}/exchange.omg;
+use {network_http3_browser}/session.omg as h3;
+use {network_http3_browser}/confirmed.omg;
+use {network_http3}/addresses.omg;
+use {network_racing}/race.omg;
+use {network_url}/host.omg as names;
+use {network_url}/syntax.omg;
+use origin.omg;
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable grant: |origin|::Grant;
+    mutable worker: |origin|::Worker;
+    let status: i32 = |origin|::authorize(@mutable grant, 10);
+    let result: i32 = match {
+        status != 0 -> status,
+        grant.styles -> 64,
+        _ -> blocks? configure(@mutable worker, @grant)
+    };
+    |h3|::revoke(@mutable worker.app);
+    |proc|::ProcessExit::exit_process(result)
+}
+
+machine configure(
+    worker: @mutable |origin|::Worker,
+    grant: @|origin|::Grant
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable address: [u8; 64];
+    mutable port: [u8; 6];
+    mutable identity: [u8; 254];
+    mutable ca: [u8; 4096];
+    mutable local: [u8; 64];
+    let address_length: u64 = |grants|::argument(5, @mutable address[..]);
+    let digits: u64 = |grants|::argument(6, @mutable port[..]);
+    let identity_length: u64 = |grants|::argument(7, @mutable identity[..]);
+    let ca_length: u64 = |grants|::argument(8, @mutable ca[..]);
+    let local_length: u64 = |grants|::argument(9, @mutable local[..]);
+    let number: u64 = |syntax|::number(@port[..], 0, digits, 10);
+    let result: i32 = match {
+        address_length == 0 || address_length >= 64 || local_length == 0 || local_length >= 64 -> 64,
+        digits == 0 || digits >= 6 || port[0] == 48 || number == 0 || number > 65535 -> 64,
+        ca_length == 0 || ca_length >= 4096 || ca[0] != 47 || identity_length == 0 || identity_length >= 254 -> 64,
+        _ -> {
+            let remote: |race|::Candidate = |grants|::endpoint(@address[..address_length], number as u16, 2);
+            let source: |race|::Candidate = |grants|::endpoint(@local[..local_length], 1, 3);
+            let width: u64 = match remote.family == 4 {
+                true -> 4,
+                false -> 16
+            };
+            let name: |names|::Host = |names|::parse(@identity[..identity_length], false);
+            match {
+                name.kind != |names|::DOMAIN || name.length != identity_length || identity_length > 253 -> 64,
+                !|slice|::bytes_equal(@name.bytes[..identity_length], @identity[..identity_length]) -> 64,
+                remote.family != source.family || !|race|::valid(@remote) || !|race|::valid(@source) || width > 16 -> 64,
+                !|addresses|::permitted(@source.octets[..width], @remote.octets[..width]) -> 64,
+                !|origin|::start(worker, false) -> 74,
+                _ -> {
+                    let resolver: |confirmed|::Resolver = |confirmed|::Resolver {
+                        grant: @identity[..identity_length],
+                        server: @identity[..identity_length],
+                        ca: @ca[..ca_length],
+                        source: @source.octets[..width],
+                        peer: remote
+                    };
+                    blocks? pages(worker, grant, @resolver, 0)
+                }
+            }
+        }
+    };
+    result
+}
+
+machine pages(
+    worker: @mutable |origin|::Worker,
+    grant: @|origin|::Grant,
+    resolver: @|confirmed|::Resolver,
+    status: u8
+) -> i32
+    blocks?
+    terminates?
+{
+    let step: i32 = blocks? |origin|::advance(worker, grant, status);
+    let origin_length: u64 = grant.origin_length;
+    let ca_length: u64 = grant.ca_length;
+    let width: u64 = grant.width;
+    let result: u8 = match step == |exchange|::FETCH && !worker.request.styles && origin_length < 268 && ca_length < 4096 && width <= 16 {
+        false -> 0,
+        true -> {
+            let answer: |confirmed|::Result = blocks? |confirmed|::visit(
+                @mutable worker.app,
+                grant.credentials,
+                1,
+                @grant.origin[..origin_length],
+                @grant.ca[..ca_length],
+                resolver,
+                @grant.source[..width],
+                grant.peer,
+                5000,
+                @mutable worker.request.jobs[..1]
+            );
+            answer.page.outcome
+        }
+    };
+    transition {
+        step >= 0 -> step,
+        step != |exchange|::FETCH || result == 0 -> 64,
+        _ -> blocks? pages(worker, grant, resolver, result)
+    }
+}
