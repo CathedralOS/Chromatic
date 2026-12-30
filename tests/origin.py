@@ -40,6 +40,7 @@ SITES = {
     "/css-label": LAYOUT.replace(b"/assets/last", b"/assets/legacy"),
     "/assets/legacy": LAST,
     "/bare": b"<!doctype html><p>No linked styles</p>",
+    "/waiting-style": LAYOUT.replace(b"/assets/first", b"/waiting"),
     "/cross": LAYOUT.replace(b"/assets/last", b"https://other.invalid/last"),
     "/tampered": LAYOUT.replace(DIGEST, b64encode(sha256(FIRST).digest())),
     "/css-type": LAYOUT.replace(b"/assets/last", b"/assets/plain"),
@@ -244,6 +245,20 @@ class Origin(unittest.TestCase):
         self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
         self.assertEqual(self.seen, [(*request, ["gzip, deflate, br"]) for request in EXPECTED])
         self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
+
+    def test_cached_styles(self):
+        import cached_styles
+        self.serve("127.0.0.1", handler=cached_styles.Peer)
+        worker = [ORIGIN, self.origin, self.peer, self.ca]
+        for options in [["same-origin", "cached-styles"], ["omit", "cached-styles", "sites"]]:
+            refused = subprocess.run([*worker, *options], input=b"", capture_output=True, timeout=5)
+            self.assertEqual((refused.returncode, refused.stdout), (64, b""))
+        run = subprocess.run(["node", "tests/cached_styles.mjs", self.origin, self.peer, self.ca],
+                             cwd=ROOT, timeout=40, capture_output=True)
+        self.assertEqual(run.returncode, 0, (run.stderr[-1500:], self.seen))
+        self.assertEqual(self.seen, [(*entry, ["gzip, deflate, br"], None, None) for entry in cached_styles.EXPECTED])
+        self.assertEqual(self.names, ["browser.invalid"] * len(self.seen))
+        print("HTTP/1.1 page and sheets (ms)", run.stdout.decode().strip())
 
     def test_pool_protocol(self):
         self.serve("127.0.0.1")
@@ -597,8 +612,14 @@ class Origin(unittest.TestCase):
                          [("/start", None), ("/docs/index", None), ("/docs/form?x=1", None)])
 
     def test_cancellation(self):
+        self.check_cancellation("cancel", ["/form", "/waiting"])
+
+    def test_cancel_cached_styles(self):
+        self.check_cancellation("cancel-styles", ["/bare", "/waiting-style", "/waiting"])
+
+    def check_cancellation(self, mode, expected):
         self.serve("127.0.0.1")
-        with subprocess.Popen(["node", "tests/origin.mjs", self.origin, self.peer, self.ca, "cancel"],
+        with subprocess.Popen(["node", "tests/origin.mjs", self.origin, self.peer, self.ca, mode],
                               cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             try:
                 self.assertTrue(self.waiting.wait(8))
@@ -608,7 +629,7 @@ class Origin(unittest.TestCase):
                 if child.poll() is None:
                     child.kill()
         self.assertTrue(self.closed.wait(2))
-        self.assertEqual([row[0] for row in self.seen], ["/form", "/waiting"])
+        self.assertEqual([row[0] for row in self.seen], expected)
 
     def serve_h2(self, mode):
         self.context.set_alpn_protocols(["h2"])

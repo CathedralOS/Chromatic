@@ -42,6 +42,7 @@ if (mode === 'compressed' || mode === 'compressed-protocol') {
 if (mode === 'socket') grant.webSockets = true;
 if (mode === 'socket' || mode === 'pool' || mode === 'pages' || mode === 'ordered' || mode === 'styled') grant.credentials = 'same-origin';
 
+if (mode === 'cancel-styles') Object.assign(grant, {stylesheets: true, pageCache: true});
 const controller = new AbortController();
 grant.signal = controller.signal;
 let old;
@@ -257,6 +258,23 @@ await withOrigin(grant, async browser => {
     await page.close();
     return;
   }
+  if (mode === 'cancel' || mode === 'cancel-styles') {
+    const initial = origin + (grant.stylesheets ? '/bare' : '/form');
+    const target = origin + (grant.stylesheets ? '/waiting-style' : '/waiting');
+    const page = await browser.openURL(initial);
+    const events = browser.networkEvents();
+    const pending = assert.rejects(page.navigateURL(target), /transport failed/);
+    await new Promise(resolve => process.stdin.once('data', resolve));
+    const queued = assert.rejects(browser.openURL(origin + '/late'), /session ended/);
+    controller.abort();
+    await Promise.all([pending, queued]);
+    assert.equal((await events.next()).value.kind, 'start');
+    assert.equal((await events.next()).value.kind, 'abort');
+    assert.equal((await page.navigation()).requestURL, initial);
+    if (!grant.stylesheets) assert.equal((await page.snapshot()).nodes[0].name, 'Done');
+    await page.close();
+    return;
+  }
   if (grant.stylesheets) {
     const page = await browser.openURL(origin + (mode === 'styled' ? '/sheet-start' : '/layout'));
     const before = await page.navigation();
@@ -322,21 +340,6 @@ await withOrigin(grant, async browser => {
     await events.return();
     await page.replaceContent('');
     await assert.rejects(page.reload(), /history/);
-    await page.close();
-    return;
-  }
-  if (mode === 'cancel') {
-    const page = await browser.openURL(origin + '/form');
-    const events = browser.networkEvents();
-    const pending = assert.rejects(page.navigateURL(origin + '/waiting'), /transport failed/);
-    await new Promise(resolve => process.stdin.once('data', resolve));
-    const queued = assert.rejects(browser.openURL(origin + '/late'), /session ended/);
-    controller.abort();
-    await Promise.all([pending, queued]);
-    assert.equal((await events.next()).value.kind, 'start');
-    assert.equal((await events.next()).value.kind, 'abort');
-    assert.equal((await page.navigation()).requestURL, origin + '/form');
-    assert.equal((await page.snapshot()).nodes[0].name, 'Done');
     await page.close();
     return;
   }

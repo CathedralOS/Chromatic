@@ -1,0 +1,73 @@
+"""The same anonymous HTML and stylesheet sequence on TLS and HTTP/3."""
+import gzip
+from base64 import b64encode
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler
+
+FIRST = b"body{background-color:navy}div{height:20px;background-color:gold}"
+LAST = b"div{background-color:blue}"
+DIGEST = b64encode(sha256(LAST).digest())
+DOCUMENT = (b'<!doctype html><link rel="stylesheet" href="first.css">' +
+            b'<link rel="stylesheet" integrity="sha256-' + DIGEST + b'" href="last.css"><body><div></div>')
+FILES = {
+    "/styles/page": DOCUMENT,
+    "/styles/first.css": FIRST,
+    "/styles/last.css": LAST,
+    "/styles/tampered": DOCUMENT.replace(DIGEST, b64encode(sha256(FIRST).digest())),
+    "/styles/ungranted": DOCUMENT.replace(b"first.css", b"never").replace(b"last.css", b"https://other.invalid/css"),
+    "/styles/redirect": DOCUMENT.replace(b"first.css", b"away").replace(b"last.css", b"never"),
+}
+# An ordinary visit, no contacts for the repeat, then a full conditional reload.
+# The wrong digest must fail on cached bytes. A bad second URL or a redirect
+# must not contact the other child.
+EXPECTED = [
+    ("/styles/page", 200, None), ("/styles/first.css", 200, None), ("/styles/last.css", 200, None),
+    ("/styles/page", 304, '"/styles/page"'), ("/styles/first.css", 304, '"/styles/first.css"'),
+    ("/styles/last.css", 304, '"/styles/last.css"'),
+    ("/styles/tampered", 200, None), ("/styles/ungranted", 200, None),
+    ("/styles/redirect", 200, None), ("/styles/away", 307, None),
+]
+
+
+def install(public):
+    (public / "styles").mkdir()
+    for path, content in FILES.items():
+        (public / path[1:]).write_bytes(gzip.compress(content))
+
+
+class Peer(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        validator = self.headers.get("If-None-Match")
+        tag = f'"{self.path}"'
+        if self.path == "/styles/away":
+            status = 307
+        elif self.path not in FILES:
+            status = 404
+        else:
+            status = 304 if validator == tag else 200
+        self.server.seen.append((self.path, status, validator, self.headers.get_all("Accept-Encoding"),
+                                 self.headers.get("Cookie"), self.headers.get("Authorization")))
+        self.send_response(status)
+        self.send_header("Connection", "close")
+        if status == 307:
+            self.send_header("Location", "/styles/never")
+        if status in (200, 304):
+            self.send_header("Cache-Control", "max-age=600")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("ETag", tag)
+            self.send_header("Content-Type", "text/css" if self.path.endswith(".css") else "text/html")
+        if self.path == "/styles/ungranted":
+            self.send_header("Set-Cookie", "blocked=1; Secure; HttpOnly; Path=/")
+        body = gzip.compress(FILES[self.path]) if status == 200 else b""
+        if body:
+            self.send_header("Content-Encoding", "gzip")
+        if status != 304:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
