@@ -1,4 +1,4 @@
-"""HTML document queries and Element.matches cases from WPT dom/nodes.
+"""HTML document and element queries and Element.matches cases from WPT dom/nodes.
 
 WPT contributors, BSD-3-Clause. See LICENSE.md in the pinned revision.
 Read data fields only. Never evaluate upstream JavaScript.
@@ -16,7 +16,7 @@ SUITE = UPSTREAM["wpt"]["document_selectors"]
 BASELINE = next(unit["baseline"] for unit in INVENTORY["units"] if unit["id"] == "compare.selector_corpus")
 
 
-def valid_rows(source, api):
+def valid_rows(source, api, context="document"):
     """Use one-based validSelectors row numbers, before filtering by API or context."""
     body = source.split("var validSelectors = [\n", 1)[1].split("\n];", 1)[0]
     rows = re.findall(r"^  \{name: .*?\},?\s*$", body, re.M | re.S)
@@ -28,7 +28,7 @@ def valid_rows(source, api):
         if api not in map(str.strip, flags):
             continue
         exclude = re.search(r"exclude:\s*(\[.*?\])", row)
-        if exclude and {"html", "document"}.intersection(json.loads(exclude[1])):
+        if exclude and {"html", context}.intersection(json.loads(exclude[1])):
             continue
         token = re.search(r'selector:\s*(".*?")\s*,\s*expect:', row)[1]
         # Two JS string literals use the non-JSON identity escape for underscore.
@@ -39,11 +39,11 @@ def valid_rows(source, api):
         yield case, row, selector, expected
 
 
-def cases(source):
+def cases(source, context="document"):
     selected = {case: (selector, expected)
-                for case, _, selector, expected in valid_rows(source, "TEST_QSA")}
-    if len(selected) != SUITE["document_cases"]:
-        raise ValueError("unexpected HTML document denominator")
+                for case, _, selector, expected in valid_rows(source, "TEST_QSA", context)}
+    if len(selected) != SUITE[context + "_cases"]:
+        raise ValueError(f"unexpected HTML {context} denominator")
     setup = SUITE["setup_required"]
     targets = {case: selected.pop(case) for case in setup["target_fragment"]}
     for case in setup["namespace_mutations"]:
@@ -59,11 +59,21 @@ def invalid_cases(source):
     return [json.loads(row.split("selector:", 1)[1].strip().removesuffix("},")) for row in rows]
 
 
-def observe(backend, selected, targets, invalid):
+def observe(backend, selected, targets, invalid, *, within=False):
     request = {"backend": backend, "html": wpt_file(SUITE["document"]).decode(),
                "svg": {key: wpt_file(entry).decode() for key, entry in SVG.items()},
                "targets": [selector for selector, _ in targets.values()],
                "selectors": [selector for selector, _ in selected.values()], "invalid": invalid}
+    if within:
+        # Reparse the pinned subtree twice to model the out-of-scope copy
+        # without running cloneNode or any script in the fixture.
+        html = request["html"]
+        start = html.index('<div id="root">')
+        end = html.rindex("</div>") + len("</div>")
+        if end <= start or html[end:].split() != ["</body>", "</html>"]:
+            raise ValueError("unexpected WPT root boundary")
+        request["html"] = html[:end] + html[start:end] + html[end:]
+        request["within"] = True
     data = run_backend(backend, "selectors", request)
     return data["rows"], data["targetRows"], data["refusals"], data["svgRows"]
 
@@ -150,23 +160,19 @@ def compare(selected, rows, method, baseline):
     return report, counts == baseline
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("native", "chromium"), required=True)
-    parser.add_argument("--check-baseline", action="store_true")
-    args = parser.parse_args()
-    source = wpt_file(SUITE["data"]).decode()
-    selected, targets = cases(source)
-    invalid = invalid_cases(source)
-    rows, target_rows, refusals, svg_rows = observe(args.backend, selected, targets, invalid)
-    report = {"backend": args.backend, "document_cases": SUITE["document_cases"],
-              "target_fragment": {},
+def check_queries(backend, source, invalid, check_baseline, *, within=False):
+    context = "element" if within else "document"
+    selected, targets = cases(source, context)
+    rows, target_rows, refusals, svg_rows = observe(backend, selected, targets, invalid, within=within)
+    report = {context + "_cases": SUITE[context + "_cases"], "target_fragment": {},
               "unrun_setup": {"namespace_mutations": SUITE["setup_required"]["namespace_mutations"]}}
-    report["svg"], svg_ok = svg_results(svg_rows)
-    report["matches"], elements_ok = compare_elements(args.backend, source, invalid)
-    failed = not svg_ok or not elements_ok
+    baseline = BASELINE["within"] if within else BASELINE[backend]
+    failed = False
+    if not within:
+        report["svg"], svg_ok = svg_results(svg_rows)
+        failed = not svg_ok
     for method in ("first", "all"):
-        result, matches = compare(selected, rows, method, BASELINE[args.backend])
+        result, matches = compare(selected, rows, method, baseline)
         target, target_matches = compare(targets, target_rows, method, BASELINE["target_fragment"])
         report["target_fragment"][method] = target
         if target["failed"] or target["unsupported"] or not target_matches:
@@ -176,11 +182,25 @@ def main():
         result["invalid"] = {"total": len(invalid), "rejected": len(invalid) - len(accepted),
                              "accepted_rows": accepted}
         report[method] = result
-        coverage_ok = matches if args.check_baseline else not result["unsupported"]
+        coverage_ok = matches if check_baseline else not result["unsupported"]
         if accepted or result["failed"] or not coverage_ok:
             failed = True
+    return report, failed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("native", "chromium"), required=True)
+    parser.add_argument("--check-baseline", action="store_true")
+    args = parser.parse_args()
+    source = wpt_file(SUITE["data"]).decode()
+    invalid = invalid_cases(source)
+    report, failed = check_queries(args.backend, source, invalid, args.check_baseline)
+    report["backend"] = args.backend
+    report["matches"], elements_ok = compare_elements(args.backend, source, invalid)
+    report["within"], within_failed = check_queries(args.backend, source, invalid, args.check_baseline, within=True)
     print(json.dumps(report))
-    return int(failed)
+    return int(failed or not elements_ok or within_failed)
 
 
 if __name__ == "__main__":
