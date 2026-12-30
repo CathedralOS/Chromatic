@@ -1,0 +1,144 @@
+# JavaScript lexical grammar
+
+The native [scanner](../source/subsystems/javascript/) reads decoded UTF-8
+without allocation or I/O. The caller owns the source and retains it
+for the lifetime of all byte spans. Page scripts remain disabled.
+These components recognize syntax. They neither construct a realm nor
+execute code.
+
+## Reading tokens
+
+Use the [token reader](../source/subsystems/javascript/tokens.omg)
+on the full decoded UTF-8 source. Pass zero or the previous token’s
+exclusive end, the Script or Module goal, the current lexical goal and
+the enclosing strictness. Module code is always strict. Each call skips
+trivia, records whether it crossed a line break and reads one token.
+Retain the source for raw bytes at `[start, next)`. For a private name
+the span includes its leading hash. Parser lookahead can rescan the
+same offset with a different goal.
+
+Stop on `End`, `Invalid` or `Unsupported`. The latter two use `next` as
+a diagnostic offset. Never advance past an unsupported regular expression,
+template or unresolved Unicode boundary as though it were punctuation.
+The optional [token adapter](../targets/javascript/tokens.omg) exposes
+the same `scan` signature with Unicode 18 identifier properties. For `scan_with`,
+supply matching name and numeric lookahead providers.
+The name reader returns offsets relative to its suffix. The token reader
+checks range and forward progress before exposing them to the parser.
+
+## Whitespace, comments and punctuators
+
+The [JavaScript scanner](../source/subsystems/javascript/trivia.omg) takes
+a borrowed, decoded UTF-8 source and a byte offset at the end of a token
+or zero for a fresh source. Pass the entire source each time. Slicing at
+the cursor would incorrectly allow another hashbang. A leading U+FEFF
+is whitespace and also prevents a hashbang. Script admits
+[HTML-like comments](https://tc39.es/ecma262/#sec-html-like-comments)
+under Annex B. Module leaves those bytes for the token parser.
+
+A successful scan returns the first byte after the gap and a flag for
+any line terminator, including those inside block comments. Use that
+flag for restricted productions and automatic semicolon insertion.
+An unterminated block returns its opening slash for diagnostics. The
+scanner does no decoding, allocation or I/O.
+
+After a successful gap, pass its end to the
+[punctuator scanner](../source/subsystems/javascript/punctuation.omg).
+It recognizes the longest spelling at that byte. An unchanged cursor
+leaves the input to another production. The parser chooses whether a
+slash can start division and whether a closing brace continues a
+template. The scanner never infers those choices from prior tokens.
+With `a?.5:b` it recognizes only `?` and leaves `.5` for a number.
+## Numeric literals
+
+The [numeric scanner](../source/subsystems/javascript/numbers.omg)
+returns a byte end, a classification and a BigInt suffix flag. The
+caller supplies strictness. Legacy octal and non-octal leading zeros
+stay distinct. In a non-strict script `07.x` starts with `07` and a
+property dot, while `08.1` is one decimal token. Signs belong to
+operators except inside an exponent. Preserve the original span for
+conversion. Do not use the suffix flag or advance past an error.
+At the token boundary, reject a decimal digit or an `IdentifierStart`.
+The check examines a single raw or escaped character. A missing Unicode
+property produces `Unsupported`. Call the optional
+[numeric adapter](../targets/javascript/numbers.omg) to resolve it
+through Strings. In `1π` and `1\u03c0` both spellings of π start an
+identifier. Both invalidate the number. A raw combining mark can only
+continue an identifier, so it remains for the next token. The rest
+of the source can still be malformed.
+
+## Escapes and quoted strings
+
+The [Unicode escape reader](../source/subsystems/javascript/escapes.omg)
+expects the offset of the initial backslash. It reads either four hex
+digits after `\u` or a nonempty braced sequence up to U+10FFFF. Arbitrary
+leading zeros are valid inside braces. The result retains a UTF-16
+surrogate value for string literals. Never combine two such escapes
+into an identifier character. An invalid result gives the first
+unexpected byte or the source end.
+
+The [string scanner](../source/subsystems/javascript/strings.omg)
+reads single and double quotes from decoded UTF-8. `Ready` points one
+byte past the closing quote. `Invalid` points at the offending backslash,
+unescaped CR or LF, or the source end for an unclosed string. A CRLF
+continuation consumes both bytes. Raw U+2028 and U+2029 are legal.
+The scanner preserves the spelling and escape flags. During a directive
+prologue, only an unescaped spelling can enable strict mode. Keep the
+legacy flag of each preceding directive until strictness is known.
+For example, `'\08'` is illegal in strict mode while `'\0'` is legal.
+
+## Names and reserved words
+
+The [identifier scanner](../source/subsystems/javascript/identifiers.omg)
+recognizes `IdentifierName`. For ASCII use `ascii`. For full Unicode,
+supply the UTF-8 decoder and identifier property lookup as compile-time
+arguments to `scan`. Both run without I/O. ECMAScript additions such as
+the dollar sign and join controls belong to the scanner. A missing
+property yields `Unsupported` even after an ASCII prefix. Never treat
+that prefix as a completed name. Only `Ready` gives a usable token.
+`Absent` means a different token may start here. `Invalid` reports the
+start of an illegal escape or malformed encoding. Keep the escape flag
+for exact keyword matching.
+
+Pass a complete name span and its escape flag to the
+[word classifier](../source/subsystems/javascript/words.omg).
+It compares the decoded name case-sensitively. Both `if` and
+`\u0069f` are reserved as bindings, but only the raw spelling starts
+an if statement. Neither rule applies to names after a dot.
+The parser supplies strict mode, module code and the Yield and Await
+grammar parameters. This separates strict binding errors such as
+`var eval` from valid reads of `eval`. Declaration-specific restrictions
+such as `let let` still belong to the enclosing production.
+
+The optional [Strings adapter](../targets/javascript/identifiers.omg)
+connects both providers. Import
+`{chromatic_js_unicode}/identifiers.omg` and call `scan(input, start)`
+to recognize raw UTF-8 and escaped names with Unicode 18 properties.
+It preserves source bytes and performs no normalization. See the
+[registered comparison](verification.md#unicode-identifier-names).
+
+## Verification
+
+Run the integration checks with the `syntax` profile.
+
+```sh
+omega build --build-dir build/tests/syntax --profile syntax tests/omega/build.omg </dev/null
+build/tests/syntax/syntax_tests </dev/null
+omega run --profile syntax tests/omega/build.omg </dev/null
+```
+
+The standalone `lexical` profile runs without the adapter.
+
+```sh
+omega build --build-dir build/tests/lexical --profile lexical tests/omega/build.omg </dev/null
+build/tests/lexical/lexical_tests </dev/null
+omega run --profile lexical tests/omega/build.omg </dev/null
+```
+
+Run `python3 tools/verify.py unicode-identifiers` with the
+[pinned Strings checkout](encoding.md) to exercise the optional package.
+See [Unicode identifier names](verification.md#unicode-identifier-names)
+for the independent browser checks and known Unicode version differences.
+See [literal comparison](verification.md#numeric-and-string-literal-comparison)
+for the separate numeric and string syntax results. None of these checks
+counts as [Test262 execution](verification.md#test262-inventory).
