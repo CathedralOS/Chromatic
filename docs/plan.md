@@ -756,24 +756,11 @@ Minimize Omega failures with native and Psi evidence. Fix general compiler defec
 
 ## JavaScript conformance
 
-The native [lexical scanner](../source/subsystems/javascript/trivia.omg)
-skips whitespace and comments between tokens. The
-[punctuator scanner](../source/subsystems/javascript/punctuation.omg)
-uses the parser's lexical goal for division and closing braces.
-The [numeric scanner](../source/subsystems/javascript/numbers.omg)
-recognizes token spans and defers value conversion. Share the
-[Unicode escape reader](../source/subsystems/javascript/escapes.omg)
-between identifiers and strings. The
-[identifier scanner](../source/subsystems/javascript/identifiers.omg)
-preserves escape presence. The optional
-[Strings adapter](../targets/javascript/identifiers.omg) supplies
-Unicode properties. The [string scanner](../source/subsystems/javascript/strings.omg)
-tracks escapes for strict mode. The [word classifier](../source/subsystems/javascript/words.omg)
-handles context-sensitive binding names. The [token reader](../source/subsystems/javascript/tokens.omg)
-combines the scanners under caller-selected lexical goals. Continue with
-directive prologues, templates, regular expressions and UTF-16 string values. Keep malformed
-input distinct from unsupported grammar and preserve raw spellings for
-strict-mode and escaped-keyword checks.
+The [native scanner](javascript.md) reads tokens under caller-selected
+lexical goals. It preserves raw spellings, strictness flags and the
+distinction between invalid input and unsupported syntax. The optional
+Strings target supplies Unicode properties. Continue with directive
+prologues, templates, regular expressions and UTF-16 string values.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has run zero. The
