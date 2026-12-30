@@ -1,5 +1,6 @@
 // Trusted offline fixtures on Linux. The native process owns its DOM for
 // the entire page lifetime. Page bytes never become arguments or commands.
+import {controlSnapshots} from './controls.mjs';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -40,7 +41,11 @@ function reader(stream) {
 async function openSession(documents, assertActive, html) {
   const child = spawn(executable, ['session'], {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const read = reader(child.stdout);
-  const exited = new Promise(resolve => child.once('close', resolve));
+  const snapshots = controlSnapshots();
+  const exited = new Promise(resolve => child.once('close', status => {
+    snapshots.clear();
+    resolve(status);
+  }));
   let failure;
   let closed = false;
   let queue = Promise.resolve();
@@ -101,7 +106,12 @@ async function openSession(documents, assertActive, html) {
   }
 
   const page = {
-    snapshot: unsupported, click: unsupported, press: unsupported, insertText: unsupported,
+    snapshot: () => enqueue(async () => {
+      const payload = await exchange('S');
+      if (!payload) throw new Error('Unsupported native control projection');
+      return snapshots.decode(payload);
+    }),
+    click: unsupported, press: unsupported, insertText: unsupported,
     screenshot: () => enqueue(async () => {
       const png = await exchange('P');
       if (!png) throw new Error('Unsupported native layout');

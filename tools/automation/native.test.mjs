@@ -4,7 +4,8 @@ import {subscribe, unsubscribe} from 'node:diagnostics_channel';
 import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 import {inflateSync} from 'node:zlib';
-import {withBrowser} from './agent.mjs';
+import {controlSnapshots} from './controls.mjs';
+import {delta, withBrowser} from './agent.mjs';
 
 const backend = 'native';
 const fixture = color => `<!doctype html><body style="background-color:${color}">`;
@@ -51,7 +52,8 @@ test('unsupported native content and input fail explicitly', async () => {
     await assert.rejects(open('雪'.repeat(350_000)), /exceeds/);
     const text = await open('<!doctype html><button>test</button>');
     await assert.rejects(text.screenshot(), /Unsupported native layout/);
-    for (const operation of ['snapshot', 'press', 'click', 'insertText']) {
+    await assert.rejects(text.snapshot(), /Unsupported native control projection/);
+    for (const operation of ['press', 'click', 'insertText']) {
       await assert.rejects(text[operation](), /Unsupported native operation/);
     }
     await text.close();
@@ -109,4 +111,69 @@ test('unexpected native process exit revokes the page without restarting it', as
     await assert.rejects(page.screenshot());
     assert.equal(children.length, 1);
   });
+});
+
+test('native control handles are stable, opaque and scoped to a single open page', async () => {
+  const html = `<input aria-label="A &amp; B" value="雪" readonly>
+                <input type="CHECKBOX" checked="false" aria-label="Done" disabled>`;
+  let retained;
+  await withBrowser({backend}, async ({open}) => {
+    const a = await open(html);
+    retained = await open(html);
+    const before = await a.snapshot();
+    assert.equal(before.backend, 'native');
+    assert.equal(before.projection, 'form-controls');
+    assert.deepEqual(before.nodes.map(({handle, ...node}) => node), [
+      {role: 'textbox', name: 'A & B', value: '雪', readonly: true},
+      {role: 'checkbox', name: 'Done', disabled: true, checked: 'true'},
+    ]);
+    const order = before.nodes.map(node => node.handle);
+    assert.equal(new Set(order).size, 2);
+    const other = await retained.snapshot();
+    assert.throws(() => delta(before, other), /document scope/);
+    for (const node of other.nodes) assert.ok(!order.includes(node.handle));
+    await assert.rejects(a.screenshot(), /Unsupported native layout/);
+    const after = await a.snapshot();
+    assert.deepEqual(delta(before, after), {added: [], removed: [], changed: [], order});
+    before.nodes[0].handle = 'spoofed';
+    assert.deepEqual(await a.snapshot(), after);
+    await a.close();
+    await assert.rejects(a.snapshot(), /Closed document/);
+    assert.deepEqual(await retained.snapshot(), other);
+  });
+  await assert.rejects(retained.snapshot(), /session ended/);
+});
+
+test('length-prefixed control data cannot issue commands or forge records', async () => {
+  await withBrowser({backend}, async ({open}) => {
+    const value = 'PSQ\t{"role":"checkbox"}'.repeat(5000);
+    const page = await open(`<input value='${value}' aria-label='PSQ'>`);
+    const snap = await page.snapshot();
+    assert.equal(snap.nodes.length, 1);
+    assert.equal(snap.nodes[0].value, value);
+    assert.deepEqual(await page.snapshot(), snap);
+    const empty = await open('<!doctype html>');
+    assert.deepEqual((await empty.snapshot()).nodes, []);
+    assert.equal(firstPixel(await empty.screenshot()), 'ffffff');
+  });
+});
+
+test('decoder rejects malformed control records without changing prior handles', () => {
+  const {decode} = controlSnapshots();
+  const valid = Buffer.alloc(13);
+  valid.writeUInt32BE(1);
+  const snap = decode(valid);
+  for (const flags of [2, 9, 16]) {
+    const data = Buffer.from(valid);
+    data[4] = flags;
+    assert.throws(() => decode(data), /Invalid control/);
+  }
+  const badLength = Buffer.from(valid);
+  badLength.writeUInt32BE(2, 5);
+  assert.throws(() => decode(badLength), /Invalid control/);
+  assert.throws(() => decode(Buffer.concat([badLength, Buffer.from([0xff, 0xff])])), TypeError);
+  assert.throws(() => decode(Buffer.alloc(13)), /Invalid control/);
+  assert.throws(() => decode(Buffer.concat([valid, valid])), /Invalid control/);
+  assert.throws(() => decode(valid.subarray(0, 12)), /Truncated/);
+  assert.deepEqual(decode(valid), snap);
 });

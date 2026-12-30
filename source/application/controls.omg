@@ -1,0 +1,148 @@
+use source/application/frame.omg;
+use source/application/trace.omg;
+use source/subsystems/accessibility/semantics.omg;
+use source/subsystems/dom/tree.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+const LIMIT: u64 = 2097152;
+
+machine word(
+    bytes: @mutable [u8],
+    value: u64
+)
+    requires bytes.length == 4
+    reaches none
+{
+    bytes[0] = ((value >> 24u64) & 255u64) as u8;
+    bytes[1] = ((value >> 16u64) & 255u64) as u8;
+    bytes[2] = ((value >> 8u64) & 255u64) as u8;
+    bytes[3] = (value & 255u64) as u8;
+}
+
+// A checkbox's value attribute is a submission value. It does not
+// appear in the accessible control record. Disabled takes precedence
+// over read-only in the AX restriction exposed by the pinned browser.
+machine record(
+    payload: @mutable |buffer|::DynamicBuffer<u8>,
+    id: u64,
+    row: |semantics|::Row,
+    bytes: @[u8]
+) -> i32
+    reaches |virtual_memory|::OsPageMemory
+{
+    let result: i32 = match {
+        id == 0 || id > 0xffffffff -> 70,
+        row.name_start > row.name_end || row.name_end > bytes.length -> 70,
+        row.value_start > row.value_end || row.value_end > bytes.length -> 70,
+        _ -> {
+            let name: @[u8] = @bytes[row.name_start..row.name_end];
+            let value: @[u8] = match row.checkbox {
+                true -> "",
+                false -> @bytes[row.value_start..row.value_end]
+            };
+            match {
+                payload.length > LIMIT || name.length > LIMIT || value.length > LIMIT -> 65,
+                payload.length + name.length + value.length + 13 > LIMIT -> 65,
+                _ -> {
+                    mutable header: [u8; 13];
+                    word(@mutable header[..4], id);
+                    header[4] = match {
+                        row.checked -> 3,
+                        row.checkbox -> 1,
+                        row.readonly && !row.disabled -> 8,
+                        _ -> 0
+                    };
+                    match row.disabled {
+                        true -> {
+                            header[4] = header[4] | 4u8;
+                        },
+                        false -> {}
+                    };
+                    word(@mutable header[5..9], name.length);
+                    word(@mutable header[9..13], value.length);
+                    match {
+                        !|buffer|::extend_bytes_in_place(payload, @header[..]) -> 71,
+                        !|buffer|::extend_bytes_in_place(payload, name) -> 71,
+                        !|buffer|::extend_bytes_in_place(payload, value) -> 71,
+                        _ -> 0
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine collect(
+    payload: @mutable |buffer|::DynamicBuffer<u8>,
+    rows: @[|semantics|::Row],
+    bytes: @[u8],
+    id: u64,
+    remaining: u64
+) -> i32
+    terminates by remaining
+    reaches |virtual_memory|::OsPageMemory
+{
+    let code: i32 = match {
+        id == 0 -> 0,
+        id >= rows.length || remaining == 0 -> 70,
+        _ -> {
+            let status: i32 = record(payload, id, rows[id], bytes);
+            match status == 0 {
+                true -> collect(payload, rows, bytes, rows[id].next, remaining - 1),
+                false -> status
+            }
+        }
+    };
+    code
+}
+
+machine send(
+    rows: @[|semantics|::Row],
+    bytes: @[u8]
+) -> i32
+    requires rows.length > 0
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let result: i32 = match |buffer|::allocate::<u8>(0) {
+        |buffer|::CreateOutcome::Failed -> 71,
+        |buffer|::CreateOutcome::Ok { buffer as owned } -> {
+            mutable payload: |buffer|::DynamicBuffer<u8> = move owned;
+            let code: i32 = collect(@mutable payload, rows, bytes, rows[0].next, rows.length - 1);
+            let status: i32 = match {
+                code != 0 -> code,
+                |frame|::header(0, payload.length) != 0 -> 74,
+                payload.length == 0 -> 0,
+                _ -> |trace|::write(|buffer|::as_slice::<u8>(@payload))
+            };
+            |buffer|::release::<u8>(move payload);
+            status
+        }
+    };
+    result
+}
+
+public machine snapshot(
+    nodes: @[|tree|::Node],
+    bytes: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let result: i32 = match |buffer|::allocate_zeroed::<|semantics|::Row>(nodes.length) {
+        |buffer|::CreateOutcome::Failed -> 71,
+        |buffer|::CreateOutcome::Ok { buffer as owned } -> {
+            mutable table: |buffer|::DynamicBuffer<|semantics|::Row> = move owned;
+            let rows: @mutable [|semantics|::Row] = |buffer|::as_mut_slice::<|semantics|::Row>(@mutable table);
+            let status: i32 = match {
+                rows.length == 0 -> 70,
+                !|semantics|::project(nodes, bytes, rows) -> 65,
+                _ -> send(rows, bytes)
+            };
+            |buffer|::release::<|semantics|::Row>(move table);
+            status
+        }
+    };
+    result
+}
