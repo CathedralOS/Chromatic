@@ -2,10 +2,12 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Event, Thread
+import gzip
 import ssl
 import subprocess
 import tempfile
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = ROOT / "build/targets/origin/chromatic_origin"
@@ -59,7 +61,18 @@ class Site(BaseHTTPRequestHandler):
             headers.append(("Access-Control-Allow-Origin", "*"))
         allowed = "https://wrong.invalid" if self.path == "/denied?exact" else self.server.source
         headers.append(("Access-Control-Allow-Origin", allowed))
-        self.reply(status, b"X" * 65537 if self.path == "/large?exact" else b"\0\xffA", headers)
+        body = b"X" * 65537 if self.path in ("/large?exact", "/expansion?exact") else b"\0\xffA"
+        if self.path == "/deflate?exact":
+            headers.append(("Content-Encoding", "deflate"))
+            body = zlib.compress(body)
+        elif self.path in ("/gzip?exact", "/truncated?exact", "/trailing?exact", "/expansion?exact"):
+            headers.append(("Content-Encoding", "gzip"))
+            body = gzip.compress(body)
+            if self.path == "/truncated?exact":
+                body = body[:-1]
+            elif self.path == "/trailing?exact":
+                body += b"x"
+        self.reply(status, body, headers)
 
 
 class Cors(unittest.TestCase):
@@ -134,6 +147,8 @@ class Cors(unittest.TestCase):
                 self.assertIsNone(headers["X-Requested-With"])
             else:
                 self.assertEqual(headers["X-Requested-With"], None if mode == "simple" else "Chromatic")
+                if mode in ("gzip", "deflate", "truncated", "trailing", "expansion"):
+                    self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br")
         if mode == "identity":
             self.assertEqual(self.api.names, [] if self.interface else ["wrong.cors.test"])
         else:
@@ -142,6 +157,11 @@ class Cors(unittest.TestCase):
     def test_credential_omission_and_filtered_headers(self):
         self.check("allowed", ["OPTIONS", "GET"])
         self.check("simple", ["GET"])
+
+    def test_bounded_decoding(self):
+        for mode in ("gzip", "deflate", "truncated", "trailing", "expansion"):
+            with self.subTest(mode=mode):
+                self.check(mode, ["OPTIONS", "GET"])
 
     def test_failures(self):
         self.check("identity", [])

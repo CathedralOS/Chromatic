@@ -44,13 +44,17 @@ const session = withOrigin(options, async browser => {
   } else {
     const request = browser.fetchCors(url);
     const later = page.navigateURL(origin + '/check');
-    if (mode === 'allowed' || mode === 'simple') {
+    if (['allowed', 'simple', 'gzip', 'deflate'].includes(mode)) {
       const response = await request;
       assert.equal(response.status, mode === 'simple' ? 403 : 200);
       assert.deepEqual(response.body, Uint8Array.of(0, 255, 65));
       assert.deepEqual(response.headers.filter(([name]) => name === 'x-share'), [['x-share', 'first'], ['x-share', 'second']]);
-      assert.equal(response.headers.some(([name]) => ['set-cookie', 'set-cookie2', 'x-private'].includes(name)), false);
+      assert.equal(response.headers.some(([name]) => ['set-cookie', 'set-cookie2', 'x-private', 'content-encoding'].includes(name)), false);
       assert.equal(response.headers.some(([name]) => name === 'content-type'), true);
+      if (mode === 'gzip' || mode === 'deflate') {
+        const [, encodedLength] = response.headers.find(([name]) => name === 'content-length');
+        assert.ok(Number(encodedLength) > response.body.byteLength);
+      }
     } else {
       await assert.rejects(request, {message: 'CORS request failed'});
     }
