@@ -9,9 +9,20 @@ from ..rendering.boxes import boxes
 from ..rendering.reference import capture, decode
 from .style_blink import reference as colors
 from .styles import styles
-from ..corpus import ROOT, UPSTREAM
+from ..corpus import INVENTORY, ROOT, UPSTREAM
 
 CASES = [
+    "<style>:is(.a,#missing){height:9px;background:red}div.a{height:3px;background:teal}</style><div class=a>",
+    "<style>div{height:6px;background:navy}:where(#a){height:12px;background:lime}</style><div id=a>",
+    "<style>div:not(#missing,.b){height:8px;background:olive}div.a{height:7px;background:red}</style>"
+    "<div class=a></div><div class='a b'>",
+    "<style>div:is(div){height:10px;background:teal}div{height:5px;background:purple}</style><div>",
+    r"<style>div:\69 s(:where(#a),#missing){height:20px;background:red}.x{height:3px;background:teal}</style>"
+    "<div id=a class=x>",
+    "<style>div:is(.a, #missing):not(:where(.b)){height:4px;background:navy}div{height:8px;background:red}</style>"
+    "<div class=a></div><div class='a b'>",
+    "<style>:is(,div,){height:5px;background:red}:where(){background:navy!important}</style><div>",
+    "<style>:is(#missing),.x{height:7px;background:lime}div.x{height:3px;background:teal}</style><div class=x>",
     r"""<style>[data\:key=\31 \ a]{height:13px;background:teal}</style><div data:key="1 a">""",
     r"""<style>[x\]y=a\,b]{color:red;height:6px;background:currentColor}div{color:green}</style><div x]y="a,b">""",
     r"""<style>[a\|b=x\=y]{height:8px;background:red}[\74 ype=a\62 c]{background:lime}</style><div a|b=x=y type=ABC>""",
@@ -56,6 +67,11 @@ CASES = [
 
 
 class Sheets(unittest.TestCase):
+    def test_inventory(self):
+        expected = next(unit["baseline"] for unit in INVENTORY["units"] if unit["id"] == "compare.embedded")
+        self.assertEqual(expected, {"documents": len(CASES), "pixels": len(CASES) * 800 * 600,
+                                    "passed": len(CASES), "failed": 0, "unrun": 0})
+
     def test_all_stages(self):
         inputs = [DOCTYPE + case for case in CASES]
         geometry = capture("boxes", inputs, root=ROOT, pin=UPSTREAM["chromium"])

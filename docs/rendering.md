@@ -66,8 +66,9 @@ the list. Attribute names and unquoted values use the same identifier
 scanner. For example, `[data\:key=\31 \ a]` matches `data:key="1 a"`.
 The scanner finds the end of each token before decoding it, so an
 escaped bracket stays inside the name or value. Only strings allow
-escaped line continuations. Stylesheets do not yet accept namespace
-prefixes or pseudo-classes.
+escaped line continuations. Stylesheets support the three
+[logical functions](#embedded-stylesheets). Namespace prefixes and
+other pseudo-classes remain outside the stylesheet subset.
 
 [Attribute matching](../source/subsystems/css/matching/attribute.omg)
 accepts identifiers such as `[type=checkbox]` and an optional ASCII
@@ -207,8 +208,7 @@ without a hidden attribute. CSS visibility and actionability require
 separate checks. An empty alternative contributes no matches, so
 `:where(,a,)` selects anchors and `:is()` selects nothing. The native
 query rejects unsupported nonempty arguments, including combinators
-inside these functions. Full forgiving parsing remains open. Stylesheets
-still reject both functions. They will need different specificity rules.
+inside these functions. Full forgiving parsing remains open.
 
 Document queries support [namespace prefixes](https://drafts.csswg.org/selectors-4/#type-ns)
 on type and universal selectors. In an HTML-only tree, `*|div` matches
@@ -272,7 +272,7 @@ The parser records which compounds need sibling, child or form traversal in
 the same pass that checks their syntax. For example, in `a:link + p:empty`,
 only the paragraph needs its children inspected. The adjacent combinator
 locates the preceding element independently. Embedded stylesheets still
-accept only compound selector lists without pseudo-classes.
+exclude structural, link and form-state tests.
 
 The four [legacy pseudo-elements](https://drafts.csswg.org/selectors-4/#pseudo-elements)
 `::before`, `::after`, `::first-line` and `::first-letter` also accept
@@ -465,6 +465,23 @@ or ID also leave the rule intact. String values
 in declarations remain unsupported. Unsupported selectors, at-rules,
 nesting, unsupported declarations in a sheet and mixing rules with foreign
 elements give exit 65 before `style`, `boxes` or `png` writes any output.
+
+The [specificity calculation](../source/subsystems/css/matching/specificity.omg)
+tracks the strongest matching selector and the strongest selector overall.
+In the following examples the element is `<div class=item>`.
+
+| Selector | Specificity | Reason |
+| --- | --- | --- |
+| `#missing, .item` | (0,1,0) | Only the class matches this selector list. |
+| `:is(.item, #missing)` | (1,0,0) | The ID is the strongest argument. |
+| `div:not(#missing, .skip)` | (1,0,1) | Negation adds the strongest argument to the outer type. |
+| `div:where(.item, #missing)` | (0,0,1) | The function adds zero. |
+
+[Selectors 4](https://drafts.csswg.org/selectors-4/#specificity-rules)
+defines these weights. Each component can reach 255. A larger sum
+rejects the rule before rendering. Arguments use the same 16-frame
+stack as document queries and must stay within the supported stylesheet
+subset. An unsupported nonempty argument rejects the whole sheet.
 
 ### Document colors
 
