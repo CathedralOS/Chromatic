@@ -20,11 +20,22 @@ the first nonblank `aria-label` or `title` wins. Textboxes then try
 Checkboxes ignore both. The HTML `name` attribute never supplies this
 name. Editing the live value leaves the name and handle intact.
 
+The [control name formatter](../source/subsystems/accessibility/control_names.omg)
+collapses each run of ASCII whitespace to one space, preserving a space at
+each edge. A whitespace-only hint thus contributes two spaces. The HTML
+placeholder drops CR and LF first, so a line-break-only placeholder yields
+to an ARIA hint. The ARIA hint keeps line breaks for space collapse.
+Blank labels and titles skip to the next source. This check includes
+vertical tab for both, and some Unicode spaces for titles only. For
+example, an em space alone suppresses a title but survives in an ARIA
+label. These are observations from the pinned Chromium AX tree.
+Snapshots format the selected name directly into the response. Attribute
+reads and text field values retain their own whitespace.
+
 The [pinned AX comparison](../tests/automation/agent/controls.mjs)
-checks 28 records across 11 documents. A separate [action test](../tests/automation/agent/names.mjs)
+checks 52 records across 13 documents. A separate [action test](../tests/automation/agent/names.mjs)
 checks names after filling a field and activating a checkbox.
-Unsupported markup, associated labels and selected names requiring
-ASCII whitespace normalization reject the projection. Passing this
+Unsupported markup and associated labels reject the projection. Passing this
 check says nothing about visibility, focus or actionability.
 
 ```sh

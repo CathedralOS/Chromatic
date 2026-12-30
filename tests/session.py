@@ -333,6 +333,17 @@ class SessionTests(unittest.TestCase):
         response = pack(">BI", 0, len(first + second)) + first + second
         self.assertEqual(result.stdout, READY + response + UNSUPPORTED + response)
 
+    def test_flat_names_preserve_values_and_record_boundaries(self):
+        source = (b'<input placeholder=" " value="A  B"><input aria-label=" PSQ\t &#13; Q " type=checkbox>'
+                  b'<input placeholder="X\nY" value="  "><input aria-placeholder="X\nY">')
+        records = (pack(">IBII", 4, 0, 2, 4) + b"  A  B"
+                   + pack(">IBII", 5, 1, 7, 0) + b" PSQ Q "
+                   + pack(">IBII", 6, 0, 2, 2) + b"XY  "
+                   + pack(">IBII", 7, 0, 3, 0) + b"X Y")
+        response = pack(">BI", 0, len(records)) + records
+        result = run(COMMAND, input=opening(source) + b"SSQ", stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + response * 2)
+
     def test_snapshot_charset_labels(self):
         for html, query in ((b"<input aria-label=Task>", b"S"),
                             (b"<a href='https://h/'>Link</a>", b"J" + opening(b""))):

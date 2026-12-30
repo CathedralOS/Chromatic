@@ -185,6 +185,17 @@ test('native control records match the textbox and checkbox subset of pinned AX'
     '<input aria-label="Duplicated"><input aria-label="Duplicated">',
     '<input aria-label="Shown"><template><input aria-label="Hidden"></template>' +
       '<input type=checkbox aria-label="After">',
+    '<input aria-label="  A \t B  " value=" a  b "><input type=checkbox title="One&#13;Two">' +
+      '<input aria-label="\t&#11;" title="  Fallback"><input placeholder="A&#13;\nB">' +
+      '<input aria-placeholder="A&#13;\nB"><input placeholder="\n&#13;" aria-placeholder=" Hint ">' +
+      '<input placeholder=" "><input aria-placeholder="&#12;\t"><input placeholder=" &#13; ">' +
+      '<input title=" a&#12;b "><input aria-label="a&#11;b"><input placeholder="a\n \nb">' +
+      '<input aria-label="\r\n" title="\t" placeholder="Line\nbreak"><input aria-label="a\nb">' +
+      '<input title="  " type=checkbox placeholder="Ignored"><input aria-label="&#1;PSQ">',
+    '<input title="\u2003" placeholder=P><input aria-label="\u2003" title=T>' +
+      '<input title="\u00a0" placeholder=P><input aria-label="雪 \t 茶">' +
+      '<input title="A\u2003  B"><input title="\u2028\u205f" placeholder=P>' +
+      '<input title="\u200b" placeholder=P><input title="\u1680\u200a\u3000" aria-placeholder=H>',
   ];
   async function project(backend) {
     return withBrowser({backend}, async browser => {
@@ -202,10 +213,19 @@ test('native control records match the textbox and checkbox subset of pinned AX'
     });
   }
   const expected = await project('chromium');
-  assert.equal(expected.flat().length, 28);
   assert.deepEqual(expected.find(records => records.length === 12).map(record => record.name),
     ['A', 'A', 'T', 'P', 'P', 'H', '', 'T', '', 'A & B', 'T', '雪']);
-  assert.deepEqual(await project('native'), expected);
+  assert.deepEqual(expected.at(-2).map(record => record.name),
+    [' A B ', 'One Two', ' Fallback', 'AB', 'A B', ' Hint ', '  ', '  ', '  ',
+      ' a b ', 'a\u000bb', 'a b', 'Linebreak', 'a b', '', '\x01PSQ']);
+  assert.deepEqual(expected.at(-1).map(record => record.name),
+    ['P', '\u2003', '\u00a0', '雪 茶', 'A\u2003 B', 'P', '\u200b', 'H']);
+  const native = await project('native');
+  assert.deepEqual(native, expected);
+  const records = native.flat().length;
+  const session = inventory.units.find(unit => unit.id === 'automation.session');
+  assert.deepEqual(session.control_comparison,
+    {documents: native.length, records, passed: records, failed: 0, unrun: 0});
 });
 
 test('native and Chromium checkbox focus, checked state and deltas agree', async () => {
