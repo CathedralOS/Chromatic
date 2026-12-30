@@ -158,11 +158,17 @@ The [typed sibling selectors](https://drafts.csswg.org/selectors-4/#typed-child-
 names. In `<main><i></i><b></b><i class=x></i></main>`, the `b` is the
 only element of its type. The last `i` matches `.x:last-of-type`. The
 earlier `i` prevents `.x:first-of-type` even though it has no class.
+The same rule applies to `:nth-of-type()` and `:nth-last-of-type()`.
+In this example, `.x:nth-of-type(2)` matches the second `i`.
+The formula counts all earlier siblings of that type, regardless of class.
+
 A query that needs these tests builds a [type index](../source/subsystems/css/matching/sibling_index.omg)
 once. A stable merge groups attached elements by parent and exact local
 name in O(n log n) comparisons. Equal keys retain tree order, even if
-the parser moved elements. Marking the first and last in each group
-makes the test constant time for each candidate. The query releases its
+the parser moved elements. A forward pass assigns one-based positions.
+When a group ends, a second walk assigns reverse positions just within
+that group. The two passes together visit each row twice. Each candidate
+can now read either position in constant time. The query releases its
 scratch rows on every exit.
 
 The `:empty` query follows pinned Chromium. A child element or any nonempty
@@ -234,12 +240,14 @@ control added no mappings and took 9.10 and 9.39 ms respectively with
 
 To include reverse positions with a current build, run
 `python3 tests/benchmarks/typed_siblings.py --positions --mappings build/chromatic`.
-The positional fixture asks for the first element by its distance from
-the end. It must return the same ordinal as both controls. The sibling
-rows now also store forward positions and per-parent element counts.
-At 4,097 distinct names both indexed queries still used 14 mappings
-with a peak of 831,488 bytes in a separate run. The unindexed control
-used 13. All three released every mapping.
+The benchmark checks the first sibling by its distance from the end
+and its position within its type. Each variant must return ordinal 3.
+At 4,097 distinct names all three indexed queries used 14 mappings
+with a peak of 831,488 bytes. The unindexed control used 13. All four
+released every mapping. The overall peak occurs during parsing on this
+fixture. Adding both typed positions increased the later scratch mapping
+from 147,456 bytes at `aace5af` to 212,992 bytes, including on queries
+that use only untyped positions.
 
 ### Static WPT selector cases
 
@@ -261,8 +269,8 @@ contexts, detached roots, error types or NodeList lifetime.
 
 | Backend | Operation | Static cases | Matched | Wrong IDs | Unsupported | Additional setup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Native | `query` | 193 | 174 | 0 | 19 | 5 |
-| Native | `queryAll` | 193 | 174 | 0 | 19 | 5 |
+| Native | `query` | 193 | 180 | 0 | 13 | 5 |
+| Native | `queryAll` | 193 | 180 | 0 | 13 | 5 |
 | Pinned Chromium | `query` | 193 | 193 | 0 | 0 | 5 |
 | Pinned Chromium | `queryAll` | 193 | 193 | 0 | 0 | 5 |
 
