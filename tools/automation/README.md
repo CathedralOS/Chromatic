@@ -795,6 +795,12 @@ await withOrigin({backend: 'native', origin, peer, caFile, webSockets: true}, as
 });
 ```
 
+For a service that requires a subprotocol, set `webSocketProtocol: 'chat.v2'`
+alongside `webSockets: true`. Each independent socket then requires that
+exact selection before invoking your callback. Inspect `socket.protocol`
+inside the callback. Without a selection it is the empty string.
+See [the wire contract](../../docs/origin.md#secure-websockets).
+
 ### Share cookies with an approved socket
 
 Grant [one fixed WebSocket address](../../docs/origin.md#profile-websockets)

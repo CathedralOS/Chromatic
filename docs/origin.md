@@ -154,7 +154,7 @@ dependencies trusted. The caller owns anchor selection and rollover.
 
 This grants the named resolver access to the origin question, aliases
 and supporting validation queries over authenticated DNS over TLS.
-[Network](https://github.com/CathedralOS/Network/tree/e0fbe996f63ece6bb941786d0d8b4cda9b1a75e7/hosted/validated_navigation)
+[Network](https://github.com/CathedralOS/Network/tree/8952876b855fb8a281b0c2a899a38ccbccced613/hosted/validated_navigation)
 checks the origin before lookup and again before HTTPS. Each ordinary navigation
 hop and each stylesheet group independently requests A for IPv4 or AAAA
 for IPv6. A [response-driven pool](#keep-a-connection-while-choosing-the-next-url)
@@ -475,7 +475,7 @@ new address or header. It counts toward the profile's 1,024 operations
 and shares the navigation queue and cancellation signal. Start a new
 profile to change the grant.
 
-[Network](https://github.com/CathedralOS/Network/tree/e0fbe996f63ece6bb941786d0d8b4cda9b1a75e7/hosted/cors)
+[Network](https://github.com/CathedralOS/Network/tree/8952876b855fb8a281b0c2a899a38ccbccced613/hosted/cors)
 checks the source partition and HSTS policy and applies the profile CA
 bundle to the destination's TLS identity. Both the optional OPTIONS and
 the GET reach the approved numeric peer with the source Origin and
@@ -672,9 +672,16 @@ an absolute `wss://` URL with the exact granted authority, an explicit
 path, no whitespace or fragment, and at most 4,606 encoded bytes.
 Each call uses a separate child process with the same numeric peer,
 port, CA file and TLS hostname. The upgrade sends the HTTPS Origin.
-There are no redirects, cookies, proxy, compression or subprotocol
-negotiation. This API belongs to the automation caller. The page and
-its scripts cannot open a socket. Navigation events cover documents only.
+The adapter disables redirects, cookies, proxies and compression. This
+API belongs to the automation caller. The page and its scripts cannot
+open a socket. Navigation events cover documents only.
+
+Set `webSocketProtocol` alongside `webSockets: true` to require one
+case-sensitive application protocol on every independent socket. Use
+1 to 128 ASCII HTTP token characters. A missing, duplicate or changed
+selection rejects the operation before the callback. Read the selected
+value from `socket.protocol`. It is empty when the grant omits a token
+and on shared profile sockets.
 
 The callback begins after the upgrade. Send a well-formed string or
 Uint8Array and receive a string or Buffer. Await each send before starting
@@ -694,7 +701,10 @@ automation. It gives no real-time latency guarantee.
 
 The [socket child](../targets/origin/socket.omg) uses Node's Linux Unix
 stream socket pairs as standard input and output. Argument four is
-`socket`. Send a four-byte big-endian URL length and the URL on stdin.
+`socket`. A required protocol adds a four-byte big-endian word containing
+8192 plus the token length, then the token bytes. The range 8193 through
+8320 is disjoint from URL lengths. For all grants, send a four-byte
+big-endian URL length and the URL on stdin after any protocol prefix.
 Then each local frame carries a tag, a two-byte big-endian payload size
 and the payload. Text (1) and binary (2) work in both directions. Open
 (0) and send confirmation (3) come from the child. Close (4) comes from

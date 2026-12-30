@@ -4,18 +4,18 @@
 import {spawn} from 'node:child_process';
 import {reader} from './reader.mjs';
 
-function runSocket(executable, origin, peer, caFile, address, run) {
+function runSocket(executable, origin, peer, caFile, address, run, protocol) {
   const child = spawn(executable, [origin, peer, caFile, 'socket'],
     {env: {PATH: ''}, stdio: ['pipe', 'pipe', 'ignore']});
   const exited = new Promise(resolve => child.once('close', resolve));
-  return exchangeSocket(child, reader(child.stdout), exited, run, address);
+  return exchangeSocket(child, reader(child.stdout), exited, run, address, undefined, protocol);
 }
 
 export function profileSession(child, read, exited, run, stop) {
   return exchangeSocket(child, read, exited, run, undefined, stop).session();
 }
 
-function exchangeSocket(child, read, exited, run, address, stop) {
+function exchangeSocket(child, read, exited, run, address, stop, protocol = '') {
   const shared = address === undefined;
   const closed = Promise.withResolvers();
   const open = Promise.withResolvers();
@@ -51,18 +51,18 @@ function exchangeSocket(child, read, exited, run, address, stop) {
     open.resolve();
     for (;;) {
       const header = await read(3);
-      const n = header.readUInt16BE(1);
-      if (shared && closing && header[0] === 4 && !n) {
+      const payloadLength = header.readUInt16BE(1);
+      if (shared && closing && header[0] === 4 && !payloadLength) {
         closed.resolve(0);
         return;
       }
-      if (header[0] === 3 && !n && sender) {
+      if (header[0] === 3 && !payloadLength && sender) {
         sender.resolve();
         sender = undefined;
         continue;
       }
-      if (![1, 2].includes(header[0]) || n > 16384 || inbox.length >= 16) throw new Error();
-      const bytes = await read(n);
+      if (![1, 2].includes(header[0]) || payloadLength > 16384 || inbox.length >= 16) throw new Error();
+      const bytes = await read(payloadLength);
       const value = header[0] === 1 ?
         new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes) : bytes;
       if (receiver) {
@@ -77,6 +77,7 @@ function exchangeSocket(child, read, exited, run, address, stop) {
   }
 
   const socket = Object.freeze({
+    protocol,
     async send(value) {
       check();
       if (sender) throw new Error('Another send is pending');
@@ -110,6 +111,12 @@ function exchangeSocket(child, read, exited, run, address, stop) {
         const bytes = Buffer.from(address);
         const header = Buffer.alloc(4);
         header.writeUInt32BE(bytes.length);
+        if (protocol) {
+          const offer = Buffer.alloc(4 + protocol.length);
+          offer.writeUInt32BE(8192 + protocol.length);
+          offer.write(protocol, 4, 'ascii');
+          child.stdin.write(offer);
+        }
         child.stdin.write(Buffer.concat([header, bytes]));
       }
       observe().catch(() => { if (shared || !closing) abort(); });
@@ -139,7 +146,7 @@ function exchangeSocket(child, read, exited, run, address, stop) {
   return {abort, session, exited};
 }
 
-export function socketGroup(executable, origin, peer, caFile) {
+export function socketGroup(executable, origin, peer, caFile, protocol) {
   const children = new Set();
   let ended = false;
   function abort() {
@@ -153,7 +160,7 @@ export function socketGroup(executable, origin, peer, caFile) {
       if (typeof run !== 'function' || typeof url !== 'string' || !url.isWellFormed() ||
           !url.startsWith('wss://' + origin.slice(8) + '/') || /[\0-\x20#]/.test(url) ||
           Buffer.byteLength(url) > 4606) throw new TypeError('Invalid WebSocket request');
-      const child = runSocket(executable, origin, peer, caFile, url, run);
+      const child = runSocket(executable, origin, peer, caFile, url, run, protocol);
       children.add(child);
       try {
         return await child.session();

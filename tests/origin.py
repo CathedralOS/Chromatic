@@ -338,6 +338,52 @@ class Origin(unittest.TestCase):
         self.assertEqual([cookie for _, _, cookie in self.seen],
                          [None, "session=first"] + ["session=second"] * 3 + [None] * 7)
 
+    def test_required_protocol(self):
+        self.peer = "::1"
+        self.seen = []
+        offers = []
+        delivered = []
+
+        def on_request(connection, request):
+            fields = request.headers
+            self.seen.append((request.path, fields["Host"], fields.get("Cookie")))
+            offers.append((fields.get_all("Sec-WebSocket-Protocol"), fields.get_all("Sec-WebSocket-Extensions")))
+
+        def on_response(connection, request, response):
+            if request.path in ("/missing", "/changed"):
+                del response.headers["Sec-WebSocket-Protocol"]
+            if request.path == "/changed":
+                response.headers["Sec-WebSocket-Protocol"] = "Chat.v2"
+            if request.path == "/duplicate":
+                response.headers["Sec-WebSocket-Protocol"] = "chat.v2"
+            return response
+
+        def echo(connection):
+            try:
+                for message in connection:
+                    delivered.append((connection.request.path, connection.subprotocol, message))
+                    connection.send(message)
+            except ConnectionClosed:
+                pass
+
+        listener = socket.create_server((self.peer, 0), family=socket.AF_INET6)
+        self.addCleanup(listener.close)
+        with websocket_server(echo, sock=listener, ssl=self.context, subprotocols=["chat.v2"],
+                              process_request=on_request, process_response=on_response, close_timeout=2) as server:
+            self.authority = f"browser.invalid:{server.socket.getsockname()[1]}"
+            self.origin = "https://" + self.authority
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.run_agent("protocol")
+            finally:
+                server.shutdown()
+                thread.join(3)
+        self.assertEqual(self.seen, [(path, self.authority, None) for path in
+                                     ("/missing", "/changed", "/duplicate", "/ok")])
+        self.assertEqual(offers, [(["chat.v2"], [])] * 4)
+        self.assertEqual(delivered, [("/ok", "chat.v2", "hello Ω")])
+
     def test_websocket(self):
         self.peer = "127.0.0.1"
         self.seen = []

@@ -22,6 +22,14 @@ if (mode === 'shared' || mode === 'anonymous' || mode === 'cancel-shared') {
   grant.profileSocket = 'wss://' + origin.slice(8) + '/chat?id=1';
   if (mode === 'shared') grant.credentials = 'same-origin';
 }
+if (mode === 'protocol') {
+  await assert.rejects(withOrigin({...grant, webSocketProtocol: 'chat.v2'}, assert.fail), /protocol grant/);
+  grant.webSockets = true;
+  for (const webSocketProtocol of ['', 1, 'chat.v2\n', 'v1,v2', 'x y', 'x/y', 'á', 'x'.repeat(129)]) {
+    await assert.rejects(withOrigin({...grant, webSocketProtocol}, assert.fail), /protocol grant/);
+  }
+  grant.webSocketProtocol = 'chat.v2';
+}
 if (mode === 'socket') grant.webSockets = true;
 if (mode === 'socket' || mode === 'pool' || mode === 'pages' || mode === 'ordered' || mode === 'styled') grant.credentials = 'same-origin';
 
@@ -142,6 +150,20 @@ await withOrigin(grant, async browser => {
     return;
   }
   assert.equal(browser.withProfileSocket, undefined);
+  if (mode === 'protocol') {
+    const target = origin.replace('https:', 'wss:');
+    let unexpected = 0;
+    for (const path of ['/missing', '/changed', '/duplicate']) {
+      await assert.rejects(browser.withSocket(target + path, () => unexpected++), /WebSocket/);
+    }
+    assert.equal(unexpected, 0);
+    await browser.withSocket(target + '/ok', async socket => {
+      assert.equal(socket.protocol, 'chat.v2');
+      await socket.send('hello Ω');
+      assert.equal(await socket.receive(), 'hello Ω');
+    });
+    return;
+  }
   if (mode === 'socket') {
     const target = origin.replace('https:', 'wss:');
     const page = await browser.openURL(origin + '/doc');
@@ -150,6 +172,7 @@ await withOrigin(grant, async browser => {
     }
     let closed;
     const result = await browser.withSocket(target + '/chat?cursor=1', async chat => {
+      assert.equal(chat.protocol, '');
       closed = chat;
       assert.equal(await chat.receive(), 'hello 🌍');
       const first = chat.receive();
