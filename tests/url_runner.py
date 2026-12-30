@@ -217,10 +217,46 @@ class URLBatch(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(row["href"], href)
 
+    def test_opaque_frames(self):
+        def frame_for(scheme, path, origin):
+            size = len(scheme)
+            end = size + len(path)
+            return (b"O" + pack(">8H", *([size] * 5 + [end] * 3)) + scheme + path
+                    + pack(">HH", 0, len(origin)) + origin)
+        for payload in (frame_for(b"file:", b"x", b"null"), frame_for(b"http:", b"x", b"null"),
+                        frame_for(b"x:", b"/y", b"null"), frame_for(b"x:", b"y", b"x:")):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                list(decode(payload, 1))
+
+    def test_opaque(self):
+        pairs = [
+            ("a:b", "http://a"), ("F+1.a-B:x", "http://a"),
+            ("data:", None), ("MailTo:Jane Doe  ?x='z'#a b", None),
+            ("#next", "data:text/plain,雪?q#old"),
+            ("data:a/b/../c", "data:old"),
+        ]
+        rows = native("native", pairs)
+        self.assertEqual([row["href"] for row in rows], [
+            "a:b", "f+1.a-b:x", "data:", "mailto:Jane Doe %20?x='z'#a%20b",
+            "data:text/plain,%E9%9B%AA?q#next", "data:a/b/../c"])
+        for row in rows:
+            self.assertEqual(row["origin"], "null")
+            for key in ("username", "password", "hostname", "port", "host"):
+                self.assertEqual(row[key], "")
+        self.assertEqual(rows[2]["pathname"], "")
+        self.assertEqual(rows[3]["searchParams"], "x=%27z%27")
+
+    def test_opaque_relative_failures(self):
+        pairs = [(v, "mailto:x") for v in ("", "a", "/a", "//a", "?q")]
+        pairs += [(v, None) for v in ("", "relative", "42:x", "a_:b")]
+        self.assertEqual(native("native", pairs), [{"failure": True}] * len(pairs))
+        for v in ("file:x", "blob:https://a/b", "x:/a", "x://a"):
+            self.assertIsNone(native("native", [(v, None)])[0])
+
     def test_relative_refusals(self):
         rows = native("native", [
             ("https://valid", "http://bad host"), ("//", "http://a"),
-            ("a:b", "http://a"), ("f+1.a-b:x", "http://a"), ("new", "file:///old"),
+            ("a:/b", "http://a"), ("f+1.a-b://x", "http://a"), ("new", "file:///old"),
         ])
         self.assertEqual(rows, [{"failure": True}, {"failure": True}, None, None, None])
 

@@ -1,14 +1,19 @@
+use source/subsystems/url/opaque.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use source/subsystems/url/ipv4.omg;
 use source/subsystems/url/authority.omg;
 use source/subsystems/url/components.omg;
 
 // Canonical bytes are in caller storage. Only Ready has readable spans.
-// Userinfo occupies [user..host] including the trailing '@' if present.
+// For opaque paths, user through path all point just past the scheme
+// colon. A zero-length path is valid. For special network URLs,
+// userinfo occupies [user..host] including the trailing '@' if present.
 // The origin excludes that span. The host with port is [host..path]. The
 // final component boundaries retain '?' and '#' even for empty values.
 public data Record [copy] {
     status: |authority|::Status;
     protocol: |authority|::Scheme;
+    opaque_path: bool8;
     user: u64;
     username_end: u64;
     host: u64;
@@ -41,6 +46,8 @@ public machine put(
     end
 }
 
+// This is the URL origin string, never a security principal. Two "null"
+// strings do not establish shared identity or authorize access.
 // Serialize a network origin using only the scheme and canonical host
 // with its optional port. Returns zero for insufficient capacity or an
 // invalid record. The caller supplies the matching canonical href.
@@ -54,7 +61,9 @@ public machine origin(
 {
     let prefix: u64 = |authority|::width(row.protocol);
     let length: u64 = match {
-        !(row.status in |authority|::Status::Ready) || prefix == 0 || prefix > href.length -> 0,
+        !(row.status in |authority|::Status::Ready) -> 0,
+        row.opaque_path -> put(output, 0, "null", 0),
+        prefix == 0 || prefix > href.length -> 0,
         row.user != prefix + 2 || row.user > row.host || row.host >= row.path || row.path > href.length -> 0,
         row.user > output.length || put(output, 0, @href[..row.user], 0) != row.user -> 0,
         _ -> put(output, row.user, @href[row.host..row.path], 0)
@@ -146,6 +155,71 @@ machine suffix(
     status
 }
 
+machine write_scheme(
+    input: @[u8],
+    output: @mutable [u8],
+    i: u64
+)
+    requires i <= input.length, input.length <= output.length
+    terminates by input.length - i
+    reaches none
+{
+    match i < input.length {
+        true -> {
+            let b: u8 = input[i];
+            output[i] = match b >= 65 && b <= 90 {
+                true -> b + 32,
+                false -> b
+            };
+        },
+        false -> {}
+    };
+    transition i < input.length {
+        true -> write_scheme(input, output, i + 1),
+        false -> {}
+    }
+}
+
+// Absolute construction without an authority. Keep file paths, blob
+// origin lookup and hierarchical non-special URLs outside this path.
+machine non_network(
+    input: @[u8],
+    output: @mutable [u8],
+    row: @mutable Record
+) -> |authority|::Status
+    reaches none
+{
+    let start: u64 = |authority|::scheme_end(input, 0);
+    let status: |authority|::Status = match {
+        start == 0 -> |authority|::Status::Invalid,
+        |authority|::starts(input, "file:", 0) || |authority|::starts(input, "blob:", 0) -> |authority|::Status::Unsupported,
+        start < input.length && input[start] == 47 -> |authority|::Status::Unsupported,
+        start > output.length -> |authority|::Status::Capacity,
+        _ -> {
+            write_scheme(@input[..start], output, 0);
+            let parts: |components|::Parts = |opaque|::serialize(@input[start..], @mutable output[start..]);
+            match {
+                !parts.ok || parts.path_end > parts.query_end || parts.query_end > parts.end || parts.end > output.length - start ->
+                    |authority|::Status::Capacity,
+                _ -> {
+                    row.protocol = |authority|::Scheme::Other;
+                    row.opaque_path = true;
+                    row.user = start;
+                    row.username_end = start;
+                    row.host = start;
+                    row.host_end = start;
+                    row.path = start;
+                    row.path_end = start + parts.path_end;
+                    row.query_end = start + parts.query_end;
+                    row.end = start + parts.end;
+                    |authority|::Status::Ready
+                }
+            }
+        }
+    };
+    status
+}
+
 public machine parse(
     input: @[u8],
     work: @mutable [u8],
@@ -156,6 +230,8 @@ public machine parse(
     mutable record: Record;
     let parsed: |authority|::Authority = |authority|::parse(input, work);
     let status: |authority|::Status = match {
+        (parsed.status in |authority|::Status::Unsupported) && (parsed.protocol in |authority|::Scheme::Other) && parsed.end <= work.length && |bytes|::valid_utf8(input) ->
+            non_network(@work[..parsed.end], output, @mutable record),
         !(parsed.status in |authority|::Status::Ready) -> parsed.status,
         parsed.user > parsed.host || parsed.host >= parsed.host_end || parsed.host_end > parsed.port || parsed.port > parsed.path || parsed.path > parsed.end || parsed.end > work.length ->
             |authority|::Status::Unsupported,

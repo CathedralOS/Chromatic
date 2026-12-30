@@ -8,6 +8,7 @@ from hashlib import sha256
 from io import BytesIO
 from struct import pack, unpack
 import json
+import re
 from subprocess import PIPE, run
 
 from wpt import INVENTORY, ROOT, UPSTREAM, data_file
@@ -103,26 +104,39 @@ def decode(payload, count):
             continue
         if kind == b"C":
             raise ValueError("URL harness capacity exceeded")
-        if kind != b"R":
+        if kind not in (b"R", b"O"):
             raise ValueError("Bad URL record")
         user, split, host, name_end, path, path_end, query_end, end = lengths(stream, 8)
         href = ascii_field(stream, end)
-        if (not user <= split <= host < name_end <= path < path_end <= query_end <= end
-                or href[:user] not in ("http://", "https://", "ws://", "wss://", "ftp://")
-                or href[path] != "/" or (path != name_end and href[name_end] != ":")
+        if (not path <= path_end <= query_end <= end
                 or (query_end != path_end and href[path_end] != "?")
                 or (end != query_end and href[query_end] != "#")):
-            raise ValueError("Malformed URL spans")
-        if user != host and (href[host-1] != "@" or split >= host or
-                             (split < host-1 and href[split] != ":")):
-            raise ValueError("Malformed credential spans")
+            raise ValueError("Malformed URL suffix")
+        if kind == b"O":
+            if (not user == split == host == name_end == path
+                    or not re.fullmatch(r"[a-z][a-z0-9+.-]*:", href[:path])
+                    or href[:path] in ("http:", "https:", "ws:", "wss:", "ftp:", "file:", "blob:")
+                    or href[path:path+1] == "/"):
+                raise ValueError("Malformed opaque URL spans")
+            protocol = href[:path]
+            expected_origin = "null"
+        else:
+            if (not user <= split <= host < name_end <= path < path_end
+                    or href[:user] not in ("http://", "https://", "ws://", "wss://", "ftp://")
+                    or href[path] != "/" or (path != name_end and href[name_end] != ":")):
+                raise ValueError("Malformed network URL spans")
+            if user != host and (href[host-1] != "@" or split >= host or
+                                 (split < host-1 and href[split] != ":")):
+                raise ValueError("Malformed credential spans")
+            protocol = href[:user-2]
+            expected_origin = href[:user] + href[host:path]
         form = ascii_field(stream, lengths(stream, 1)[0])
         origin = ascii_field(stream, lengths(stream, 1)[0])
-        if origin != href[:user] + href[host:path]:
-            raise ValueError("Invalid network origin")
+        if origin != expected_origin:
+            raise ValueError("Invalid serialized origin")
         query = href[path_end:query_end]
         fragment = href[query_end:end]
-        yield dict(href=href, searchParams=form, origin=origin, protocol=href[:user-2],
+        yield dict(href=href, searchParams=form, origin=origin, protocol=protocol,
                    username=href[user:split], password=href[split+1:host-1],
                    host=href[host:path], hostname=href[host:name_end],
                    port=href[name_end+1:path], pathname=href[path:path_end],
