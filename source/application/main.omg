@@ -13,7 +13,8 @@ use source/application/trace.omg;
 use source/subsystems/html/tokenizer/tokenizer.omg;
 use source/subsystems/html/input.omg;
 use {system}/arguments/arguments.omg;
-use {system}/console/console.omg;
+use source/application/frame.omg;
+use source/application/session.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/process/process_exit.omg;
@@ -62,6 +63,10 @@ machine command(
                 },
                 length == 5 && @arg[..5] == "boxes" -> {
                     state.output = |output|::Output::Boxes;
+                    no_more_arguments(2, Command::Tree)
+                },
+                length == 7 && @arg[..7] == "session" -> {
+                    state.output = |output|::Output::Session;
                     no_more_arguments(2, Command::Tree)
                 },
                 length == 3 && @arg[..3] == "png" -> {
@@ -205,9 +210,17 @@ machine run_stream(
                 Command::Tree -> |parser|::begin(@mutable state.parser, @mutable document),
                 _ -> true
             };
-            let code: i32 = match !initialized {
-                true -> 71,
-                false -> blocks? pump(state, buffer, names, @mutable document, fields)
+            let code: i32 = match {
+                !initialized -> 71,
+                state.output in |output|::Output::Session -> {
+                    mutable header: [u8; 4];
+                    match blocks? |frame|::length(@mutable header[..], 0) {
+                        |frame|::Opening::Failed -> 74,
+                        |frame|::Opening::Invalid -> 65,
+                        |frame|::Opening::Ready { size } -> blocks? pump(state, buffer, names, @mutable document, fields, size)
+                    }
+                },
+                _ -> blocks? pump(state, buffer, names, @mutable document, fields, 0)
             };
             |storage|::release(move document);
             code
@@ -221,16 +234,20 @@ machine pump(
     buffer: @mutable [u8],
     names: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
     document: @mutable |storage|::Storage,
-    fields: @mutable |dynamic_buffer|::DynamicBuffer<u8>
+    fields: @mutable |dynamic_buffer|::DynamicBuffer<u8>,
+    remaining: u64
 ) -> i32
     blocks?
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
-    let status: i32 = match blocks? |console|::Console::read_stdin_bytes(buffer) {
+    let framed: bool8 = state.output in |output|::Output::Session;
+    let status: i32 = match blocks? |frame|::read(buffer, framed, remaining) {
         |fs|::IoResult::Error { kind as _ } -> 74,
         |fs|::IoResult::Ok { count } -> {
             match {
+                framed && count == 0 && remaining != 0 -> 65,
+                framed && count > remaining -> 74,
                 count == 0 && (state.operation in Command::Preprocess) -> 0,
                 count == 0 -> {
                     let event: |tokenizer|::Event = |tokenizer|::finish(@mutable state.lexer, names);
@@ -238,6 +255,7 @@ machine pump(
                     match {
                         delivered != 0 || !(state.operation in Command::Tree) -> delivered,
                         !|parser|::finish(@mutable state.parser, document) -> 71,
+                        framed -> blocks? |session|::serve(|tree|::nodes(@document.tree), |tree|::bytes(@document.tree)),
                         !(state.output in |output|::Output::Tree) ->
                             |styles|::document(state.output, |tree|::nodes(@document.tree), |tree|::bytes(@document.tree)),
                         state.parser.builder.fragment ->
@@ -255,8 +273,12 @@ machine pump(
                         Command::Tree -> consume(state, names, document, fields, @buffer[..size], 0),
                         Command::Invalid -> 64
                     };
+                    let rest: u64 = match count <= remaining {
+                        true -> remaining - count,
+                        false -> 0
+                    };
                     match result_code == 0 {
-                        true -> blocks? pump(state, buffer, names, document, fields),
+                        true -> blocks? pump(state, buffer, names, document, fields, rest),
                         false -> result_code
                     }
                 }

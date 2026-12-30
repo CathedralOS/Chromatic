@@ -1,0 +1,85 @@
+use source/application/trace.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+const LIMIT: u64 = 1048576;
+
+public data Opening [copy] {
+    case Ready(size: u64);
+    case Invalid;
+    case Failed;
+}
+
+// Opening a session consumes a four-byte big-endian document length.
+// Never read ahead into the HTML or subsequent control bytes.
+public machine length(
+    bytes: @mutable [u8],
+    cursor: u64
+) -> Opening
+    requires bytes.length == 4, cursor <= 4
+    blocks?
+    terminates by 4 - cursor
+    reaches |process|::StandardInput
+{
+    let result: Opening = match cursor == 4 {
+        true -> {
+            let size: u64 = ((bytes[0] as u64) << 24u64) | ((bytes[1] as u64) << 16u64) | ((bytes[2] as u64) << 8u64) | (bytes[3] as u64);
+            match size <= LIMIT {
+                true -> Opening::Ready { size: size },
+                false -> Opening::Invalid
+            }
+        },
+        false -> {
+            match blocks? |console|::Console::read_stdin_bytes(@mutable bytes[cursor..]) {
+                |fs|::IoResult::Error { kind as _ } -> Opening::Failed,
+                |fs|::IoResult::Ok { count } -> {
+                    match {
+                        count == 0 || count > 4 - cursor -> Opening::Invalid,
+                        _ -> blocks? length(bytes, cursor + count)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine read(
+    bytes: @mutable [u8],
+    framed: bool8,
+    remaining: u64
+) -> |fs|::IoResult
+    blocks?
+    reaches |process|::StandardInput
+{
+    let result: |fs|::IoResult = match {
+        !framed || remaining >= bytes.length -> blocks? |console|::Console::read_stdin_bytes(bytes),
+        remaining == 0 -> |fs|::IoResult::Ok { count: 0 },
+        _ -> blocks? |console|::Console::read_stdin_bytes(@mutable bytes[..remaining])
+    };
+    result
+}
+
+// Each response starts with a status byte and a big-endian payload size.
+public machine header(
+    status: u8,
+    size: u64
+) -> i32
+    reaches |process|::StandardOutput
+{
+    let code: i32 = match size > 0xffffffff {
+        true -> 70,
+        false -> {
+            let bytes: [u8; 5] = [
+                status,
+                ((size >> 24u64) & 255u64) as u8,
+                ((size >> 16u64) & 255u64) as u8,
+                ((size >> 8u64) & 255u64) as u8,
+                (size & 255u64) as u8
+            ];
+            |trace|::write(@bytes[..])
+        }
+    };
+    code
+}

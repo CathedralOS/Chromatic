@@ -93,3 +93,23 @@ node --test tools/automation/*.test.mjs
   Page scripts and resource loading are disabled. Live navigation, keyboard
   shortcuts, arbitrary controls, network events and untrusted browsing remain
   outside this fixture API.
+
+## Native session protocol
+
+The experimental `build/chromatic session` command accepts one trusted static
+document on stdin and retains its DOM until close. Run `python3 tests/session.py -v`
+from the repository root. All multi-byte integers use big-endian byte order.
+
+1. Send a four-byte unsigned length followed by exactly that many bytes
+   of UTF-8 HTML, up to 1 MiB. Include any CR and NUL bytes in the count.
+2. Wait for a five-byte response header with one status byte and a four-byte
+   unsigned payload size. The ready response has both fields set to zero.
+3. Send ASCII `P` for each screenshot. Read a header, then exactly the
+   advertised number of PNG bytes. Status 65 with no payload means unsupported
+   layout. The document stays open. A successful frame has status zero.
+4. Send ASCII `Q` or close stdin to release the document. No response follows.
+
+A truncated opening, oversized document or unknown command exits with 65.
+On I/O failure or unexpected process exit, discard any incomplete frame.
+Commands have no access to files or the network. The driver must enforce
+deadlines and terminate abandoned sessions.
