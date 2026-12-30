@@ -44,10 +44,12 @@ function attachments(bytes) {
   return count ? bytes : undefined;
 }
 
-function decode(origin, bytes, id, styled, http3) {
+function decode(origin, bytes, id, styled, http3, pageCache = false) {
   const version = bytes[0];
   const redirects = bytes[1];
-  const urlLength = bytes.readUInt32BE(2);
+  const cacheStatus = ['network', 'fresh', 'revalidated'][bytes[2]];
+  if (!cacheStatus || (!pageCache && bytes[2] !== 0) || bytes[3] !== 0) throw new Error('Invalid cache metadata');
+  const urlLength = bytes.readUInt16BE(4);
   if ((http3 ? version !== 3 : ![1, 2].includes(version)) || redirects > 5 || !urlLength || urlLength > 4363 || urlLength + 6 > bytes.length ||
       (styled && bytes.length < urlLength + 14)) throw new Error('Invalid origin response');
   const requestURL = bytes.toString('latin1', 6, 6 + urlLength);
@@ -60,7 +62,7 @@ function decode(origin, bytes, id, styled, http3) {
   const body = bytes.subarray(start, start + size);
   const linked = styled ? attachments(bytes.subarray(start + size)) : undefined;
   const html = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(body);
-  const navigation = Object.freeze({id, requestURL, redirects, version,
+  const navigation = Object.freeze({id, requestURL, redirects, version, ...(pageCache && {cacheStatus}),
     ...(styled && {stylesheets: linked?.readUInt32BE() ?? 0}), sha256: digest(body)});
   return {html, navigation, linked};
 }
@@ -97,7 +99,7 @@ function resolverArguments(config) {
 }
 
 export async function withOrigin(options, run) {
-  const {backend, origin, peer, connectProxy, caFile, credentials = 'omit', stylesheets = false,
+  const {backend, origin, peer, connectProxy, caFile, credentials = 'omit', stylesheets = false, pageCache = false,
     webSockets = false, serverEvents = false, profileSocket, profileEventSource, http3Source, signal} = options;
   const tunnel = connectProxy !== undefined;
   const subscription = profileEventSource !== undefined;
@@ -132,6 +134,10 @@ export async function withOrigin(options, run) {
   if (transfer && (cors || tunnel || resolver || shared || subscription || stylesheets || serverEvents || webSockets)) {
     throw new TypeError('Incompatible transfer grant');
   }
+  if (typeof pageCache !== 'boolean' || (pageCache && (http3 || resolver || tunnel || serverEvents || webSockets ||
+      shared || subscription || stylesheets || cors || transfer))) {
+    throw new TypeError('Invalid page cache grant');
+  }
   const executable = http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
   signal?.throwIfAborted();
@@ -147,6 +153,7 @@ export async function withOrigin(options, run) {
     // Only the explicitly selected native QUIC provider needs this path.
     if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
   }
+  if (pageCache) args.push('page-cache');
   if (cors) args.push('cors');
   if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
   if (subscription) args.push('profile-events');
@@ -190,11 +197,11 @@ export async function withOrigin(options, run) {
     }
   }
 
-  async function request(url, id) {
+  async function request(url, id, reload) {
     const bytes = Buffer.from(url);
     const result = await guarded(async () => {
       const header = Buffer.alloc(4);
-      header.writeUInt32BE(bytes.length);
+      header.writeUInt32BE(bytes.length + (pageCache && reload ? 65536 : 0));
       child.stdin.write(Buffer.concat([header, bytes]));
       const reply = await read(5);
       const length = reply.readUInt32BE(1);
@@ -206,20 +213,20 @@ export async function withOrigin(options, run) {
       return read(length);
     });
     if (!result) throw new Error('Origin navigation refused or failed');
-    return decode(origin, result, id, stylesheets, http3);
+    return decode(origin, result, id, stylesheets, http3, pageCache);
   }
 
-  async function observe(url) {
+  async function observe(url, reload) {
     if (!active || failed) throw new Error('Origin session ended');
     if (!text(url, 4363)) throw new TypeError('Invalid navigation URL');
     const id = ++serial;
     const start = performance.now();
     journal.emit({kind: 'start', id});
     try {
-      const result = await request(url, id);
+      const result = await request(url, id, reload);
       visited = true;
-      const {version, redirects} = result.navigation;
-      journal.emit({kind: 'response', id, version, redirects, bytes: Buffer.byteLength(result.html),
+      const {version, redirects, cacheStatus} = result.navigation;
+      journal.emit({kind: 'response', id, version, redirects, ...(pageCache && {cacheStatus}), bytes: Buffer.byteLength(result.html),
         durationMs: performance.now() - start});
       return result;
     } catch (error) {
@@ -237,7 +244,7 @@ export async function withOrigin(options, run) {
     queue = pending.catch(() => {});
     return pending;
   }
-  const load = url => enqueue(() => observe(url));
+  const load = (url, _destination, reload = false) => enqueue(() => observe(url, reload));
 
   function loadPages(urls) {
     const command = encodePages(urls, text);
@@ -376,12 +383,12 @@ export async function withOrigin(options, run) {
         size.writeUInt32BE(bytes.length);
         child.stdin.write(Buffer.concat([size, bytes]));
       }
-      if (!(await read(4)).equals(Buffer.from(stylesheets ? 'CHO2' : 'CHO1'))) throw new Error();
+      if (!(await read(4)).equals(Buffer.from(pageCache ? 'CHC1' : stylesheets ? 'CHO2' : 'CHO1'))) throw new Error();
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      withPagePool: !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
-      loadPages: !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
+      withPagePool: !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
+      loadPages: !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
       fetchCors: cors && fetchCors,
       withTransfer: transfer && withTransfer,
       withProfileEvents: subscription && withProfileEvents,
