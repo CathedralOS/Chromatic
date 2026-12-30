@@ -832,7 +832,11 @@ and `Infinity` in the absence of shadowing. Continue with lexical bindings, rema
 semicolon insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
-execution variants. Native has executed zero. In the
+execution variants. The [isolated Script evaluator](javascript.md#script-completion)
+handles empty and expression statements and declaration-free blocks.
+Of five [positive raw Scripts](verification.md#raw-script-execution),
+four finish normally and one needs `with`. The other 103,967 variants
+remain unrun. In the
 [native syntax comparison](verification.md#native-script-recognition),
 1,738 negative cases and 213 acceptance controls match. Another 7,039
 Scripts are unsupported and 205 Module cases remain unrun. The

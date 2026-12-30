@@ -1,0 +1,71 @@
+use subsystems/javascript/parser/script.omg as syntax;
+use subsystems/javascript/parser/statement_list.omg as list;
+use subsystems/javascript/parser/expression/tree.omg;
+use subsystems/javascript/runtime/expression.omg;
+use subsystems/javascript/runtime/primitive.omg;
+use subsystems/javascript/runtime/bindings.omg;
+use subsystems/javascript/source_text.omg as text;
+
+// A normal completion carries the most recent nonempty value. Only a
+// successful expression replaces it, so its string storage can be reused
+// immediately. Failure never publishes the previous span.
+machine statements(
+    source: @[u8],
+    cursor: u64,
+    previous: |primitive|::Value,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [|expression|::Frame],
+    units: @mutable [u16]
+) -> |expression|::Result
+    requires cursor <= source.length
+    terminates by source.length - cursor
+    reaches none
+{
+    let limit: |expression|::Result = |expression|::Result::Limit;
+    let result: |expression|::Result = match |list|::next(source, cursor) {
+        |list|::Item::End -> |expression|::Result::Ready { value: previous },
+        |list|::Item::Unsupported { offset } -> |expression|::Result::Unsupported { offset: offset },
+        |list|::Item::Empty { next } -> match {
+            next <= cursor || next > source.length -> limit,
+            _ -> statements(source, next, previous, nodes, frames, units)
+        },
+        |list|::Item::Expression { start, stop } -> match {
+            start < cursor || stop <= start || stop > source.length -> limit,
+            _ -> {
+                let value: |expression|::Result = |expression|::evaluate_in::<|text|::defer>(
+                    |bindings|::Scope::InitialValues, @source[start..stop], nodes, frames, units);
+                match value {
+                    |expression|::Result::Ready { value as current } -> statements(source, stop, current, nodes, frames, units),
+                    |expression|::Result::Limit -> limit,
+                    // Only whole-Script recognition owns syntax errors.
+                    // A statement boundary we cannot lower is a gap.
+                    |expression|::Result::Invalid { offset as _ } -> |expression|::Result::Unsupported { offset: start },
+                    |expression|::Result::Unsupported { offset } -> match offset <= stop - start {
+                        true -> |expression|::Result::Unsupported { offset: start + offset },
+                        false -> limit
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// No mutable bindings, callbacks, host objects or page capabilities.
+// Each call starts with a fresh initial scope and an empty completion.
+public machine evaluate(
+    source: @[u8],
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [|expression|::Frame],
+    units: @mutable [u16]
+) -> |expression|::Result
+    reaches none
+{
+    let checked: |syntax|::Result = |syntax|::parse(source);
+    let result: |expression|::Result = match checked.status {
+        |syntax|::Status::Invalid -> |expression|::Result::Invalid { offset: checked.next },
+        |syntax|::Status::Unsupported -> |expression|::Result::Unsupported { offset: checked.next },
+        |syntax|::Status::Accepted -> statements(source, 0, |primitive|::Value::Undefined, nodes, frames, units)
+    };
+    result
+}

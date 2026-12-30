@@ -1,0 +1,97 @@
+"""Run positive raw Script variants directly in the isolated Omega evaluator."""
+import json
+from struct import pack
+
+from ..corpus import INVENTORY, ROOT, UPSTREAM
+from .compile import sources
+from .values import evaluate
+
+NATIVE = ["build/tests/script_value/script_value"]
+PSI = ["omega", "run", "--profile", "script_value", "tests/omega/javascript/build.omg"]
+
+
+def select(rows):
+    for row in rows:
+        if row["modes"] != ["raw"] or "negative" in row:
+            continue
+        if row["flags"] != ["raw"] or row["includes"]:
+            raise ValueError(f"Unexpected raw Script requirements: {row['path']}")
+        yield row, "raw", None
+
+
+def controls():
+    # Synthetic checks never contribute to the conformance denominator.
+    for source in ("", ";", ";;;", "{}", "{;{}}", "// empty", "#! script\n{}"):
+        yield source, "undefined"
+    for source, number in [
+        ("1;2;3", 3), ("1;{};;", 1), ("1;{2;{3;}}", 3), ("{1} {2}", 2),
+        ("1; 2 / 4;", 0.5), ("/* ; */ 8; // ;\n -0", -0.0),
+        ("'use strict'; true ? 4 : missing;", 4), ("'a'; Infinity", float("inf")),
+        ("1; undefined ?? 5", 5), (";".join(["0"] * 300 + ["2"]), 2),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source, text in [
+        ("'one'; {'two'}; {}", "two"), ("'a;{b}';;;", "a;{b}"),
+        ("1; 'x' + ('lost', 'y'); /* } */", "xy"), ("'use strict';", "use strict"),
+        ("'abc'; {'z'}", "z"), ("'first'; typeof NaN", "number"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    yield "true; void 0; {}", "undefined"
+    yield "true; false;", "false"
+    yield "1; null; ;", "null"
+    yield "1; missing; 3", ["unsupported", 3]
+    yield "1; var x = 2;", ["unsupported", 3]
+    yield "1; throw 2;", ["unsupported", 3]
+    yield "1; /x/;", ["unsupported", 3]
+    yield "1; -2 ** 3", ["invalid", 6]
+    yield "missing; -2 ** 3", ["invalid", 12]
+    yield "1; " + "!" * 129 + "0", ["limit", 0]
+    yield "1; 2;", pack(">d", 2).hex()
+
+
+def summarize(cases, results, total):
+    if not 0 < len(cases) <= total:
+        raise ValueError("Missing or inconsistent raw Script cases")
+    failed, unsupported = [], []
+    for (path, mode, expected, _), outcome in zip(cases, results, strict=True):
+        if mode != "raw" or expected is not None:
+            raise ValueError("Expected only positive raw Scripts")
+        if isinstance(outcome, str):
+            continue  # Every normal completion satisfies a positive raw Script.
+        if outcome[0] == "unsupported":
+            unsupported.append([path, outcome[1]])
+        else:
+            failed.append([path, *outcome])
+    return {"total": total, "selected": len(cases),
+            "passed": len(cases) - len(failed) - len(unsupported),
+            "failed": len(failed), "unsupported": len(unsupported),
+            "skipped": 0, "unrun": total - len(cases),
+            "failures": failed, "unsupported_sources": unsupported}
+
+
+def main():
+    pin = UPSTREAM["test262"]
+    unit = next(u for u in INVENTORY["units"] if u["id"] == "javascript.raw_execution")
+    cases = list(sources(pin, ROOT / "build/corpus/test262", select))
+    checks = list(controls())
+    # No strict prefix, harness, source rewriting or injected assert calls.
+    inputs = [s.encode("utf-8") for s, _ in checks] + [s.encode("utf-8") for _, _, _, s in cases]
+    native = evaluate(NATIVE, inputs)
+    psi = evaluate(PSI, inputs)
+    if native != psi:
+        raise ValueError(f"Script completion disagreement: {list(zip(native, psi, strict=True))}")
+    for (source, expected), actual in zip(checks, native[:len(checks)], strict=True):
+        if actual != expected:
+            raise ValueError(f"Script control {source!r}: expected {expected}, got {actual}")
+    results = native[len(checks):]
+    summary = summarize(cases, results, pin["inventory"]["variants"])
+    for (path, _, _, _), outcome in zip(cases, results, strict=True):
+        print(json.dumps({"path": path, "native": outcome, "psi": outcome}))
+    print(json.dumps({"revision": pin["commit"], "controls": len(checks),
+                      "psi_agreed": len(results), "native": summary}))
+    if summary["failed"] or not summary["passed"] or summary != unit["baseline"]:
+        raise ValueError("Raw Script execution baseline changed")
+
+
+if __name__ == "__main__":
+    main()

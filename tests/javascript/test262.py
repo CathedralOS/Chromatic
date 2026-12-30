@@ -144,10 +144,9 @@ def main():
         with path.open("wb") as output:
             counts = index(data, pin, output)
         unit = next(item for item in INVENTORY["units"] if item["id"] == "javascript.test262")
-        native = {"total": counts["variants"], "passed": 0, "failed": 0, "skipped": 0,
-                  "unrun": counts["variants"]}
-        print(json.dumps({"revision": pin["commit"], "inventory": counts, "native": native}))
-        if counts != pin["inventory"] or native != unit["baseline"]["native"]:
+        indexed = {"files": counts["files"], "variants": counts["variants"]}
+        print(json.dumps({"revision": pin["commit"], "inventory": counts, "phase": "index"}))
+        if counts != pin["inventory"] or indexed != unit["baseline"]:
             raise ValueError("Test262 inventory drift")
         path.replace(directory / "index.jsonl")
 

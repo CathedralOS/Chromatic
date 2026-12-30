@@ -7,7 +7,6 @@ from struct import Struct, unpack
 from subprocess import PIPE, run
 
 from ..corpus import INVENTORY, ROOT, UPSTREAM
-from ..reference.firefox import firefox
 from .native import BATCH, LIMIT, pack
 
 NATIVE = ["build/tests/values/value_probe"]
@@ -105,6 +104,8 @@ def check_frames():
 
 
 def references(unit):
+    from ..reference.firefox import firefox
+
     capture = run(["node", "tests/javascript/value_reference.mjs"], cwd=ROOT, stdout=PIPE,
                   timeout=60, check=True)
     data = json.loads(capture.stdout)
