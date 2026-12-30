@@ -125,6 +125,7 @@ const strings = [
 for (const left of strings) {
   rows.push(['string', left], ['string', '!' + left], ['string', 'void ' + left]);
   for (const right of strings) {
+    rows.push(['concat', left + ' + ' + right]);
     for (const op of ['==', '===', '!=', '!==', '<', '<=', '>', '>=', '&&', '||', '??']) {
       rows.push(['string', [left, op, right].join(' ')]);
     }
@@ -134,6 +135,15 @@ for (const left of strings) {
       rows.push(['string', [left, op, other].join(' ')], ['string', [other, op, left].join(' ')]);
     }
   }
+}
+
+for (const branch of [
+  "'discarded' && 'b'", "void 'discarded' ?? 'b'", "('a' > 'z') || 'b'",
+  "'b' || 'skip'", "'b' ?? 'skip'", "'b' + ('discarded' && 'c')",
+  "('a' === 'a') && ('x' || 'skip')", "!'a' || ('x' && 'b')",
+]) {
+  rows.push(['concat', "'a' + (" + branch + ") + 'z'"]);
+  rows.push(['concat', "'a' + ((" + branch + ") + 'z')"]);
 }
 
 function encode(value) {
