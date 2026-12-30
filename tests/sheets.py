@@ -46,6 +46,22 @@ class EmbeddedRules(unittest.TestCase):
             row("div", "#008080ff"), row("div", "#800080ff"), row("div"),
         ])
 
+    def test_attribute_identifiers(self):
+        source = DOCTYPE + r"""
+            <style>
+              [data\:key=\31 \ a] { color:teal }
+              [x\]y=a\,b] { color:red }
+              [a\|b=x\=y][\74 ype=a\62 c] { color:lime }
+              [a\+b=\}][\31 st=a\]b] { color:navy }
+              div { color:purple }
+            </style>
+            <div data:key="1 a"></div><div x]y="a,b"></div>
+            <div a|b="x=y" type=ABC></div><div a+b="}" 1st="a]b"></div><div>"""
+        self.assertEqual(styles(source)[-5:], [
+            row("div", "#008080ff"), row("div", "#ff0000ff"),
+            row("div", "#00ff00ff"), row("div", "#000080ff"), row("div", "#800080ff"),
+        ])
+
     def test_cascade(self):
         source = DOCTYPE + """
             <style>

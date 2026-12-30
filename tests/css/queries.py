@@ -412,6 +412,33 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(len(longest), 1024)
         self.assertEqual(query('<x' + '�' * 512 + '>', longest), [3])
 
+    def test_attribute_identifiers(self):
+        html = ('<!doctype html><div data:key="1 a" x]y="a,b" a|b="x=y" type=ABC></div>'
+                '<p 1st="a]b" title="🚀" a+b="}"></p><i data-x="�"><b data-x=abc>')
+        for selector, expected in [
+            (r'[data\:key]', [3]), (r'[DATA\3a key=\31 \ a]', [3]),
+            (r'[x\]y=a\,b]', [3]), (r'[a\|b=x\=y]', [3]), (r'[\74 ype=a\62 c]', [3]),
+            (r'[*|x\]y$=\,b] + p', [4]), (r'[|a\+b=\}]', [4]),
+            (r'[\31 st=a\]b]', [4]), (r'[title=\1f680]', [4]),
+            (r'[data-x=\0]', [5]), (r'[data-x=\D800]', [5]),
+            (r'[data-x=a\62 c]', [6]), (r'[data-x=a\62c]', []),
+            (r'[data-x=a\62 c', [6]), (r'[data-x=a\62 c i]', [6]),
+            ('[data-x=\\', [5]),
+        ]:
+            with self.subTest(selector=selector):
+                self.assertEqual(query(html, selector), expected)
+        invalid = [r'data-x=a\62  c']
+        for newline in ('\n', '\r', '\r\n', '\f'):
+            invalid.extend(['x\\' + newline + 'y', 'x=y\\' + newline + 'z'])
+        for text in invalid:
+            with self.subTest(invalid=text):
+                result = run([ROOT / 'build/chromatic', 'query', '*, [' + text + ']'],
+                             input=html.encode(), cwd=ROOT, stdout=PIPE, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (65, b''))
+        # A long name and a value may both need decoded storage at once.
+        selector = '[' + r'\0' * 255 + '=' + r'\0' * 255 + ']'
+        self.assertEqual(query('<p ' + '�' * 255 + '=' + '�' * 255 + '>', selector), [3])
+
     def test_attribute_escapes(self):
         source = ('<p title="a&quot;] ,+b" data-v="café"></p><p title="🚀" data-v="ab"></p>'
                   '<p title="�" data-v="&#92;"></p><p title="a b">')

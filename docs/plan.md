@@ -195,6 +195,8 @@ Language selection matches 228/228 local Blink comparisons over 12
 documents with explicit, inherited and default languages. Negation
 agrees on 154/154 queries in quirks and standards modes. Attribute
 selectors ending at EOF agree on 36/36 queries with complete tokens.
+On static HTML trees, namespace prefixes agree on 36/36 queries and
+escaped attribute names and unquoted operands agree on 24/24 queries.
 Terminal `::slotted()` agrees on 36/36 further queries. The
 [checkedness index](rendering.md#checkedness) agrees on 192/192 local
 comparisons, with a separate two-backend test for live checkbox input.
@@ -212,9 +214,9 @@ Blink](../tests/style_blink.py) cover 22 controlled light-theme documents.
 
 The [embedded stylesheet pass](../source/subsystems/css/sheet.omg) stores
 selector spans in the document byte arena and parses each declaration list
-once. It scans every rule for every element. The [36 comparison documents](../tests/sheet_blink.py)
+once. It scans every rule for every element. The [40 comparison documents](../tests/sheet_blink.py)
 match pinned Chromium at three stages, covering computed colors, block
-bounds and 17,280,000 RGB pixel positions. These are local fixtures.
+bounds and 19,200,000 RGB pixel positions. These are local fixtures.
 The [agent probe](../tests/measure.py) exercises two and 64 active rules
 over the same 256 elements. Its first and repeated captures include the
 driver and PNG costs. Add independent per-stage timings and peak memory
