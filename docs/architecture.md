@@ -27,6 +27,7 @@ Executables import its public definitions through `{chromatic_engine}`.
 | [tests](../tests) | Integration tests, pinned corpus runners and differential checks. |
 | [tests/automation](../tests/automation) | Native session and binding tests, plus agent comparisons against pinned Chromium. |
 | [tests/automation/session](../tests/automation/session) | Native wire protocol tests for lifetime, queries, element reads, link records, controls and editing. Run all with `python3 -m tests.automation.session -v`. |
+| [tests/benchmarks](../tests/benchmarks) | Linux process measurements and the [browser probe](../tests/benchmarks/measure.py) for screenshot latency, RSS and pixel agreement. |
 | [tests/css](../tests/css) | Selector queries, color data, computed styles and embedded sheets. |
 | [tests/encoding](../tests/encoding) | Document decoding, multibyte fixtures and reference comparisons. Decoded pages share the [offline paint helper](../tests/rendering/paint.py) with rendering tests. |
 | [tests/html](../tests/html) | Tokenizer, attribute, document, fragment and compatibility mode tests. The tree comparison runner checks pinned WPT data against native and Chromium outputs. |

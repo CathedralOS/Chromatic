@@ -45,7 +45,7 @@ def checks():
     yield "native", "python3 tests/verification/packages.py -v"
     yield "native", "python3 -m tests.verification.upstream -v"
     yield "native", "node --test tests/automation/native.test.mjs"
-    yield "native", "python3 tests/measure.py --backend native --repeats 1"
+    yield "native", "python3 -m tests.benchmarks.measure --backend native --repeats 1"
     yield "native", "python3 -m tests.automation.session -v"
     yield "native", "python3 -m tests.rendering.paint -v"
     for test in ("tree_runner", "document_modes"):
@@ -173,7 +173,7 @@ def checks():
     yield "reference", "node --test tests/automation/agent.test.mjs tests/automation/native.test.mjs"
     yield "reference", "node --test tests/reference/chromium.test.mjs tests/reference/session.test.mjs tests/reference/trees.test.mjs"
     yield "reference", "node --test tests/reference/newlines.test.mjs"
-    yield "reference", "python3 tests/measure.py --repeats 1"
+    yield "reference", "python3 -m tests.benchmarks.measure --repeats 1"
     yield "reference", "python3 -m tests.rendering.reftests --compare-chromium -v"
     yield "reference", "python3 -m tests.html.trees --backend chromium --check-baseline"
     yield "reference", "python3 -m tests.html.blink -v"

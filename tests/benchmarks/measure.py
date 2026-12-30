@@ -8,8 +8,8 @@ import os
 import platform
 from subprocess import PIPE, run
 
-from rendering.png import decode as native_rgb
-from corpus import ROOT, UPSTREAM
+from ..rendering.png import decode as native_rgb
+from ..corpus import ROOT, UPSTREAM
 
 
 def fixture(rules):
@@ -32,7 +32,7 @@ def expected_rgb():
 
 
 def trial(backend, source, expected, revision):
-    result = run(["node", "tests/measure.mjs", backend], cwd=ROOT, input=source,
+    result = run(["node", "tests/benchmarks/measure.mjs", backend], cwd=ROOT, input=source,
                  stdout=PIPE, check=True, timeout=80)
     sample = json.loads(result.stdout)
     if sample["backend"] != backend or sample["revision"] != revision:
@@ -51,7 +51,7 @@ def trial(backend, source, expected, revision):
         if backend == "native":
             pixels = native_rgb(png, 800, 600)
         else:
-            from rendering.reference import decode
+            from ..rendering.reference import decode
             pixels = decode(png).tobytes()
         if pixels != expected:
             raise ValueError(f"{backend} frame {i} differs from expected stripes")

@@ -252,7 +252,7 @@ argument weight for `:is()` and `:not()`, and zero for `:where()`.
 The [48 comparison documents](../tests/css/sheet_blink.py)
 match pinned Chromium at three stages, covering computed colors, block
 bounds and 23,040,000 RGB pixel positions. These are local fixtures.
-The [agent probe](../tests/measure.py) exercises two and 64 active rules
+The [agent probe](../tests/benchmarks/measure.py) exercises two and 64 active rules
 over the same 256 elements. Its first and repeated captures include the
 driver and PNG costs. Add independent per-stage timings and peak memory
 measurements before choosing a selector index or setting budgets.

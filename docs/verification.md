@@ -562,13 +562,13 @@ needs a separate resource budget during parsing.
 
 ## Agent screenshot measurements
 
-Build Chromatic first, then run the [probe](../tests/measure.py) on Linux
+Build Chromatic first, then run the [probe](../tests/benchmarks/measure.py) on Linux
 x86-64. The paired run uses the pinned Chromium and Pillow. Native-only
 runs need Node and the Python standard library.
 
 ```sh
-python3 tests/measure.py --backend native --repeats 1
-python3 tests/measure.py --repeats 3 >build/agent-measurements.json
+python3 -m tests.benchmarks.measure --backend native --repeats 1
+python3 -m tests.benchmarks.measure --repeats 3 >build/agent-measurements.json
 ```
 
 Each trial starts a fresh Node worker and explicitly selects a backend.
