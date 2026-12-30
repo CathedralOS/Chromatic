@@ -1,3 +1,4 @@
+use subsystems/css/matching/specificity.omg as rank;
 use subsystems/css/matching/pseudo.omg;
 use subsystems/css/matching/structural.omg;
 use subsystems/css/matching/names.omg;
@@ -15,9 +16,7 @@ data Compound [copy] {
     present: bool8;
     gap: bool8;
     mismatch: bool8;
-    typed: bool8;
-    ids: u64;
-    classes: u64;
+    weight: |rank|::Weight;
 }
 
 // Selectors 4 sections 6.6 and 6.7. Only full quirks mode folds
@@ -53,21 +52,21 @@ machine component(
             part.mismatch = part.mismatch || prefix == 124;
             start + 1
         },
-        prefix == 35 && part.ids >= 255 -> 0,
-        prefix == 46 && part.classes >= 255 -> 0,
+        prefix == 35 && part.weight.ids >= 255 -> 0,
+        prefix == 46 && part.weight.classes >= 255 -> 0,
         _ -> {
             let test: |lex|::Test = |names|::evaluate(input, prefix, start, name, id, classes, quirks);
             part.present = true;
             part.mismatch = part.mismatch || prefix == 124 || !test.matched;
             match prefix {
                 35 -> {
-                    part.ids = part.ids + 1;
+                    part.weight.ids = part.weight.ids + 1;
                 },
                 46 -> {
-                    part.classes = part.classes + 1;
+                    part.weight.classes = part.weight.classes + 1;
                 },
                 _ -> {
-                    part.typed = true;
+                    part.weight.types = 1;
                 }
             };
             test.next
@@ -78,24 +77,13 @@ machine component(
 
 machine winner(
     part: Compound,
-    best: u64
-) -> u64
+    best: |rank|::Scores
+) -> |rank|::Scores
     reaches none
 {
-    let result: u64 = match {
-        !part.present || part.ids > 255 || part.classes > 255 -> 0,
-        part.mismatch -> best,
-        _ -> {
-            let base: u64 = match part.typed {
-                true -> 3,
-                false -> 2
-            };
-            let score: u64 = base + part.ids * 65536 + part.classes * 256;
-            match score > best {
-                true -> score,
-                false -> best
-            }
-        }
+    let result: |rank|::Scores = match part.present {
+        true -> |rank|::include(best, part.weight, !part.mismatch),
+        false -> |rank|::invalid()
     };
     result
 }
@@ -104,7 +92,7 @@ machine winner(
 // advances, so nested arguments never restart the selector scanner.
 data Frame [copy] {
     part: Compound;
-    best: u64;
+    best: |rank|::Scores;
     mode: |pseudo|::Function;
 }
 
@@ -113,12 +101,13 @@ data Frame [copy] {
 machine finish_slot(
     needs: @mutable |structural|::Needs,
     part: Compound,
-    best: u64
+    best: |rank|::Scores
 ) -> u64
     reaches none
 {
+    let scores: |rank|::Scores = winner(part, best);
     let result: u64 = match {
-        needs.pseudo_element || winner(part, best) == 0 -> 0,
+        needs.pseudo_element || scores.matched == 0 -> 0,
         _ -> {
             needs.pseudo_element = true;
             1
@@ -134,12 +123,17 @@ machine alternative(
     stack: @[Frame],
     depth: u64,
     part: Compound,
-    best: u64
-) -> u64
+    best: |rank|::Scores
+) -> |rank|::Scores
     reaches none
 {
-    let score: u64 = match {
-        !part.present && depth != 0 && depth <= stack.length && (stack[depth - 1].mode in |pseudo|::Function::Any) -> best,
+    let score: |rank|::Scores = match {
+        !part.present && depth != 0 && depth <= stack.length ->
+            match stack[depth - 1].mode {
+                |pseudo|::Function::Is -> best,
+                |pseudo|::Function::Where -> best,
+                _ -> |rank|::invalid()
+            },
         _ -> winner(part, best)
     };
     score
@@ -159,7 +153,7 @@ machine scan(
     quirks: bool8,
     i: u64,
     part: Compound,
-    best: u64
+    best: |rank|::Scores
 ) -> u64
     requires i <= input.length
     terminates by input.length - i
@@ -169,11 +163,14 @@ machine scan(
     let result: u64 = match {
         i == input.length && depth == 1 && stack.length != 0 && (stack[0].mode in |pseudo|::Function::Slotted) -> finish_slot(needs, part, best),
         i == input.length && depth != 0 -> 0,
-        i == input.length -> winner(part, best),
+        i == input.length -> {
+            let scores: |rank|::Scores = winner(part, best);
+            scores.matched
+        },
         input[i] == 41 -> {
-            let inner: u64 = alternative(@stack[..], depth, part, best);
+            let inner: |rank|::Scores = alternative(@stack[..], depth, part, best);
             match {
-                depth == 0 || depth > stack.length || inner == 0 || needs.pseudo_element -> 0,
+                depth == 0 || depth > stack.length || inner.matched == 0 || needs.pseudo_element -> 0,
                 stack[depth - 1].mode in |pseudo|::Function::Slotted ->
                     match |lex|::trivia(input, i + 1) == input.length {
                         true -> finish_slot(needs, part, best),
@@ -183,16 +180,23 @@ machine scan(
                     let outer: Frame = stack[depth - 1];
                     current = outer.part;
                     let negate: bool8 = outer.mode in |pseudo|::Function::Negation;
-                    current.mismatch = outer.part.mismatch || (negate == (inner > 1));
-                    scan(stack, depth - 1, needs, context, language, input, name, attrs, id, classes, quirks, i + 1, current, outer.best)
+                    current.mismatch = outer.part.mismatch || (negate == (inner.matched > 1));
+                    let contribution: u64 = match outer.mode in |pseudo|::Function::Where {
+                        true -> 0,
+                        false -> inner.maximum
+                    };
+                    match |rank|::add(@mutable current.weight, contribution) {
+                        true -> scan(stack, depth - 1, needs, context, language, input, name, attrs, id, classes, quirks, i + 1, current, outer.best),
+                        false -> 0
+                    }
                 }
             }
         },
         input[i] == 44 && depth == 1 && stack.length != 0 && (stack[0].mode in |pseudo|::Function::Slotted) -> 0,
         input[i] == 44 -> {
-            let score: u64 = alternative(@stack[..], depth, part, best);
+            let score: |rank|::Scores = alternative(@stack[..], depth, part, best);
             mutable fresh: Compound;
-            match score == 0 {
+            match score.matched == 0 {
                 true -> 0,
                 false -> scan(stack, depth, needs, context, language, input, name, attrs, id, classes, quirks, i + 1, fresh, score)
             }
@@ -219,10 +223,8 @@ machine scan(
                 |pseudo|::Step::Enter { next, mode } -> {
                     let allowed: bool8 = match {
                         mode in |pseudo|::Function::Slotted -> depth == 0,
-                        part.classes >= 255 -> false,
                         _ -> {
                             current.present = true;
-                            current.classes = part.classes + 1;
                             true
                         }
                     };
@@ -231,16 +233,16 @@ machine scan(
                         _ -> {
                             stack[depth] = Frame { part: current, best: best, mode: mode };
                             mutable fresh: Compound;
-                            scan(stack, depth + 1, needs, context, language, input, name, attrs, id, classes, quirks, next, fresh, 1)
+                            scan(stack, depth + 1, needs, context, language, input, name, attrs, id, classes, quirks, next, fresh, |rank|::empty())
                         }
                     }
                 },
                 |pseudo|::Step::Predicate { test } ->
                     match {
-                        test.next <= i || test.next > input.length || part.gap || part.classes >= 255 -> 0,
+                        test.next <= i || test.next > input.length || part.gap || part.weight.classes >= 255 -> 0,
                         _ -> {
                             current.present = true;
-                            current.classes = part.classes + 1;
+                            current.weight.classes = part.weight.classes + 1;
                             current.mismatch = part.mismatch || !test.matched;
                             scan(stack, depth, needs, context, language, input, name, attrs, id, classes, quirks, test.next, current, best)
                         }
@@ -261,7 +263,7 @@ machine scan(
 // name is the lowercase HTML local name, attrs the DOM's accepted NUL
 // key/value pairs. Zero rejects the whole list. One means no match.
 // Otherwise subtract two for the greatest matching specificity (A,B,C)
-// packed into three bytes, with at most 255 IDs and 255 class, attribute or pseudo-class selectors combined.
+// packed into three bytes. Reject an overflow of any component.
 public machine match_at(
     needs: @mutable |structural|::Needs,
     context: |structural|::Context,
@@ -298,7 +300,7 @@ public machine match_at(
                 mode in |tree|::Mode::Quirks,
                 0,
                 first,
-                1
+                |rank|::empty()
             )
     };
     result

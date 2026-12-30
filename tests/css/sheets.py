@@ -63,6 +63,37 @@ class EmbeddedRules(unittest.TestCase):
             row("div", "#00ff00ff"), row("div", "#000080ff"), row("div", "#800080ff"),
         ])
 
+    def test_logical_specificity(self):
+        source = DOCTYPE + r"""
+            <style>
+              :is(.item, #missing) { color:teal }
+              div.item { color:red }
+              :where(#chosen) { background:purple }
+              div { background:blue }
+              section:not(#absent, .skip) { color:lime }
+              section.item { color:navy }
+              aside:is(aside) { color:red }
+              aside { color:green }
+              main:\69 s(:where(#found), #absent) { color:purple }
+              main[data-x] { color:navy }
+            </style>
+            <div id=chosen class=item></div><section class=item></section>
+            <section class="item skip"></section><aside></aside><main id=found data-x>"""
+        self.assertEqual(styles(source)[-5:], [
+            row("div", "#008080ff", "#0000ffff"), row("section", "#00ff00ff"),
+            row("section", "#008080ff"), row("aside", "#ff0000ff"), row("main", "#800080ff"),
+        ])
+
+    def test_logical_limits(self):
+        for part in ("#x", ".x", ":is(div)"):
+            selector = part * 254 + ":is(" + part + ")"
+            source = DOCTYPE + "<style>" + selector + "{color:red}</style><div class=x id=x>"
+            self.assertEqual(styles(source)[-1], row("div", "#ff0000ff"))
+            overflow = source.replace("<style>", "<style>" + part, 1)
+            result = run([ROOT / "build/chromatic", "style"], input=overflow.encode(),
+                         cwd=ROOT, stdout=PIPE, timeout=5)
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+
     def test_cascade(self):
         source = DOCTYPE + """
             <style>
@@ -137,6 +168,8 @@ class EmbeddedRules(unittest.TestCase):
         invalid = [
             "div{", "div", "}div{color:red}", "div{width:25%}", "div{color:prose}",
             "div{.red{color:red}}", "@media all{div{height:2px}}", "@import 'x';",
+            ":is(.x, :root){color:blue}", "div:not(){color:red}", "div:is(.x > .y){color:red}",
+            ":where(::before){color:red}", "div:is(.x{color:red}", "div:not(:checked){color:red}",
             ":root{color:blue}", "p:first-child{color:blue}",
             "div,span:hover{color:red}", "body div{color:teal}", "#x>{color:blue}",
             "div{color:red}[x='unterminated]{color:blue}", "[x='line\nbreak']{color:red}",
