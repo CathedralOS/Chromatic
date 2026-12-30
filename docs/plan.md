@@ -795,14 +795,16 @@ tracks substitution boundaries and invalid escapes. The [regular expression scan
 finds delimiters and checks flags. The [value decoder](javascript.md#utf-16-string-values)
 writes UTF-16 code units for quoted strings and individual template parts.
 The [Script parser](javascript.md#script-recognition) recognizes a
-subset of expressions, declarations and directive prologues. Continue
-with expression precedence, remaining semicolon insertion rules,
-nested statements and Pattern grammar.
+subset of expressions, declarations, blocks, conditional statements and
+directive prologues. It checks simple regular expression patterns before
+accepting literals. Continue with expression precedence, remaining
+semicolon insertion rules, single-statement branches, counted quantifiers
+and character classes.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has executed zero. In the
 [native syntax comparison](verification.md#native-script-recognition),
-1,158 negative cases and 161 acceptance controls match. Another 7,671
+1,164 negative cases and 211 acceptance controls match. Another 7,615
 Scripts are unsupported and 205 Module cases remain unrun. The
 [Chromium parse comparison](verification.md#test262-script-parsing)
 tracks 18 discrepancies and leaves Module inputs unrun. Track parse and early errors

@@ -67,6 +67,21 @@ Reject unknown or repeated flags and the combination of `u` and `v`.
 A complete token still requires a Pattern parse. For example, `/(/`
 has a closing slash and no flags but an unclosed group.
 
+The [pattern parser](../source/subsystems/javascript/parser/pattern.omg)
+checks the subset of [Pattern](https://tc39.es/ecma262/#prod-Pattern)
+common to legacy, Unicode and UnicodeSets modes. It recognizes literal
+characters, dots, alternatives, capturing and noncapturing groups,
+anchors, word boundaries, character class escapes such as `\d`,
+control escapes and escaped syntax characters. The quantifiers `?`,
+`*` and `+` may have one lazy suffix. Quantifying an assertion or
+repeating a quantifier is an error.
+
+It counts open groups and tracks whether a quantifier can follow.
+An unmatched closing parenthesis points to itself. An unclosed group
+points to the closing slash. Defer bracket classes, braces, named
+groups, lookarounds, backreferences, modifiers and mode-specific
+escapes. No matcher runs during parsing.
+
 ## Numeric literals
 
 The [numeric scanner](../source/subsystems/javascript/numbers.omg)
