@@ -240,7 +240,7 @@ query rejects unsupported nonempty arguments, including combinators
 inside these functions. Full forgiving parsing remains open.
 
 Queries accept [`:has()`](https://drafts.csswg.org/selectors-4/#relational)
-with a single relative compound. For example, `label:has(> :checked)`
+with relative selector lists. For example, `label:has(> :checked)`
 looks for a checked child and `dt:has(+ dd)` looks for an immediately
 following description. The relative anchor moves with the element under
 test. The query scope stays fixed. Calling `closest` with `:has(> :scope)`
@@ -254,9 +254,17 @@ Marking stops at an existing bit because earlier nodes on that path
 were already covered. Both sides share the same [compound evaluation](../source/subsystems/css/matching/subject.omg),
 live state and structural indexes. Template contents stay separate.
 
-Native rejects the entire query for nested `:has()`, pseudo-elements
-in the argument, relative lists or chains, repeated `:has()` within
-one compound and more than 64 relative predicates. Each argument
+The [planner](../source/subsystems/css/matching/relative_plan.omg)
+records a bit for each step in a chain, then the index processes steps
+from right to left. In `div:has(> b + i, > em)` the first pass for
+`+ i` marks each immediately preceding element. Only marked `b`
+elements can satisfy the child step of that branch. A separate
+`> em` step marks its own parents. Either leading bit suffices for
+the outer `div`. A malformed alternative rejects the whole query.
+
+Native rejects nested `:has()`, pseudo-elements in the argument,
+repeated `:has()` within one outer compound and more than 64 relative
+compounds across the entire selector list. Each argument
 must close with a parenthesis. Stylesheets do not yet support `:has()`.
 
 Document queries support [namespace prefixes](https://drafts.csswg.org/selectors-4/#type-ns)
@@ -590,11 +598,11 @@ all 53 assertions.
 
 | WPT page | Native passes | Unsupported | Wrong result |
 | --- | ---: | ---: | ---: |
-| `css/selectors/has-basic.html` | 12/18 | 6 | 0 |
-| `css/selectors/has-relative-argument.html` | 8/35 | 27 | 0 |
+| `css/selectors/has-basic.html` | 16/18 | 2 | 0 |
+| `css/selectors/has-relative-argument.html` | 35/35 | 0 | 0 |
 
-Unsupported rows require chains or lists inside `:has()` or complex
-selectors inside `:is()`. Row numbers follow the test calls in source
+Rows 8 and 9 of `has-basic.html` require complex selectors inside
+`:is()` and remain unsupported. Row numbers follow the test calls in source
 order, starting at one. The [inventory](inventory.json) pins the
 exact rows for each backend.
 

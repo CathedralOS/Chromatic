@@ -310,6 +310,9 @@ test('relative selectors retain the original scope and the full active tree', as
       assert.deepEqual(await page.closest(leaf.handle, 'main:has(:scope)'), await page.query('main'));
       assert.equal(await page.matches(parent.handle, 'div:has(:scope)'), false);
       assert.equal(await page.matches(first.handle, 'div:has(+ #b)'), true);
+      assert.deepEqual(await page.closest(leaf.handle, ':has(> div > :scope)'), await page.query('main'));
+      assert.deepEqual(await page.query('div:has(+ div > p, > a)'), first);
+      assert.deepEqual(await page.query('div:has(> a, > p)'), parent);
       assert.deepEqual(await page.queryWithin(parent.handle, 'main:has(> #a) > :scope > p'), leaf);
       assert.equal(await page.query('template:has(p)'), null);
       await page.setFragment('b');

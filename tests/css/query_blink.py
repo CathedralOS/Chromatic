@@ -437,6 +437,23 @@ class DocumentQueries(unittest.TestCase):
                      stdout=PIPE, timeout=5)
         self.assertEqual((actual.returncode, actual.stdout), (65, b""))
 
+    def test_relative_chains(self):
+        html = ('<!doctype html><main><div><b></b><i></i>gap<!--c--><em></em></div>'
+                '<div><b><i></i><em></em></b></div><div><b></b><i><em></em></i></div>'
+                '<div><b><i><em></em></i></b></div><b></b><i></i><em></em>'
+                '<template><b><i><em></em></i></b></template><svg><a href="ok"/></svg></main>')
+        patterns = [('b', 'i', 'em'), ('*', 'i', '*'), ('div', 'b', 'i'), ('div', '*', ':link')]
+        selectors = [f':has({x}{a}{y}{b}{z}{c})'
+                     for a, b, c in patterns
+                     for x, y, z in product((' ', '>', '+', '~'), repeat=3)]
+        selectors += ['div:has(> b + i, > i > em)', 'div:has(> b i em, + div > b)',
+                      'b:has(> i, + i em) ~ em', 'div:has(> b):not(.x) > b:has(i + em)',
+                      'main:has(> div > i + em, svg :link) > div:has(i + em, i em)',
+                      'div:not(:has(> i + em, + b))', 'div:has(:is(i, b) + em, + svg)',
+                      'div:has(> b /**/ + i, > b > i)']
+        self.assertEqual(len(set(selectors)), 264)
+        self.compare([{"html": html, "selectors": selectors}])
+
     def test_combinator_products(self):
         # All four relationships at each of three boundaries. Include
         # repeated candidates where the nearest partial match fails.

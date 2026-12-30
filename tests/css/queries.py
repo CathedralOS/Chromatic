@@ -633,8 +633,14 @@ class SelectorQueries(unittest.TestCase):
         # The last index bit belongs to the only matching selector.
         selectors = [':has(z)'] * 63 + ['body:has(p)']
         self.assertEqual(query('<p>', ','.join(selectors)), [2])
+        self.assertEqual(query('<p>', 'body:has(' + ', '.join(['z'] * 63 + ['p']) + ')'), [2])
+        self.assertEqual(query('<main>' + '<div>' * 64,
+                               'main:has(' + '> div' * 64 + ')'), [3])
+        self.assertEqual(query('<p><i></i></p><div></div>', 'body:has(> p + div), p:has(> i, + div)'), [2, 3])
         for invalid in [':has()', ':has(> )', ':has(::after)', ':has(:has(i))',
-                        ':has(div:unknown)', ':has(p, div)', ':has(div > i)',
+                        ':has(div:unknown)', ':has(p, )', ':has(, p)', ':has(p,,i)', ':has(div > )',
+                        ':has(> > i)', ':has(div + ~ p)', ':has(p, i::before)', ':has(p, :has(i))',
+                        ':has(p, :unknown)', ':has(p) >', ':has(' + ' '.join(['i'] * 65) + ')',
                         ':has(p):has(div)', ':has(p))', ':has(+ i', ','.join(selectors + [':has(i)'])]:
             with self.subTest(selector=invalid):
                 result = run([ROOT / "build/chromatic", "query", "*, " + invalid], input=b"<p>",
