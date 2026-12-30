@@ -64,6 +64,29 @@ per hop. Limits include 1,024 navigations per profile, 4,363 URL bytes,
 256 KiB encoded and 64 KiB decoded per response, five seconds per hop
 and a 35-second transport watchdog per navigation once dequeued.
 
+### How the launcher chooses a worker
+
+[Startup policy](../tools/automation/origin-grant.mjs) validates the
+grant and copies its destinations before the launcher reads a binary.
+It chooses the worker, arguments, initial frame and expected reply.
+Each worker independently checks its startup arguments and subsequent
+commands. The [offline grant tests](../tests/origin_grant.mjs) exercise
+these decisions with `node tests/origin_grant.mjs`.
+
+| Route | Required options in addition to origin and trust | Page pool | Ordered pages |
+| --- | --- | --- | --- |
+| Direct HTTPS | `peer` | Yes | Yes |
+| CONNECT | `connectProxy` instead of `peer` | No | Yes |
+| Validated HTTPS | `peer`, `dnssec` | Yes | No |
+| HTTP/3 | `peer`, `http3Source` | Yes | Yes |
+| Validated HTTP/3 | `peer`, `http3Source`, `dnssec` | Yes | No |
+| DoQ-confirmed HTTP/3 | `peer`, `http3Source`, `doq` | No | No |
+
+The last two columns describe plain page loads. Selecting linked styles,
+additional origins, the private page cache, an alternative service, CORS,
+a transfer or a shared profile stream disables both operations. The sections
+below describe the extra permissions each of these choices requires.
+
 ## Private page cache
 
 Add `pageCache: true` to a direct numeric HTTPS grant to share up to

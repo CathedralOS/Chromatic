@@ -3,16 +3,15 @@
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
-import {isIP} from 'node:net';
-import {isAbsolute} from 'node:path';
+import {authorizeOrigin, boundedText} from './origin-grant.mjs';
 import {fileURLToPath} from 'node:url';
 import {withNative} from './native.mjs';
 import {networkJournal} from './events.mjs';
 import {eventSources, profileEvents} from './event-source.mjs';
 import {profileSession, socketGroup} from './socket.mjs';
 import {reader} from './reader.mjs';
-import {authorizeTransfer, transferSession} from './transfer.mjs';
-import {authorizeCors, corsSession, putCommand, readCors} from './cors.mjs';
+import {transferSession} from './transfer.mjs';
+import {corsSession, putCommand, readCors} from './cors.mjs';
 import {encodePages, readPages, pagePool} from './batch.mjs';
 
 const https = fileURLToPath(new URL('../../build/targets/origin/chromatic_origin', import.meta.url));
@@ -20,12 +19,8 @@ const validated = fileURLToPath(new URL('../../build/targets/origin_dnssec/chrom
 const quic = fileURLToPath(new URL('../../build/targets/origin_quic/chromatic_origin_quic', import.meta.url));
 const quicConfirmed = fileURLToPath(new URL('../../build/targets/origin_quic_doq/chromatic_origin_quic_doq', import.meta.url));
 const quicValidated = fileURLToPath(new URL('../../build/targets/origin_quic_dnssec/chromatic_origin_quic_dnssec', import.meta.url));
+const workers = {https, validated, quic, quicConfirmed, quicValidated};
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-
-function text(value, limit) {
-  return typeof value === 'string' && value.length > 0 && value.isWellFormed() &&
-    !value.includes('\0') && Buffer.byteLength(value) <= limit;
-}
 
 function attachments(bytes) {
   if (bytes.length < 4) throw new Error('Missing stylesheet count');
@@ -43,25 +38,6 @@ function attachments(bytes) {
   }
   if (offset !== bytes.length) throw new Error('Invalid stylesheet lengths');
   return count ? bytes : undefined;
-}
-
-function navigationGrants(origin, peers, http3Source, stylesheets, pageCache) {
-  const approved = new Set([origin]);
-  const args = [stylesheets ? 'site-styles' : (http3Source && pageCache ? 'site-cache' : 'sites')];
-  if (!Array.isArray(peers) || peers.length < 1 || peers.length > 7) throw new TypeError('Invalid navigation grants');
-  const count = peers.length;
-  for (let siteIndex = 0; siteIndex < count; siteIndex++) {
-    const entry = peers[siteIndex];
-    if (!entry || Object.keys(entry).length !== 2 || !Object.hasOwn(entry, 'origin') || !Object.hasOwn(entry, 'peer')) {
-      throw new TypeError('Invalid navigation grant');
-    }
-    const {origin: site, peer} = entry;
-    if (!text(site, 267) || !site.startsWith('https://') || URL.parse(site)?.origin !== site ||
-        approved.has(site) || !numeric(peer) || (http3Source && isIP(peer) !== isIP(http3Source))) throw new TypeError('Invalid navigation grant');
-    approved.add(site);
-    args.push(site, peer);
-  }
-  return {approved, args};
 }
 
 function decode(origin, bytes, id, styled, http3, pageCache = false, sites) {
@@ -89,141 +65,17 @@ function decode(origin, bytes, id, styled, http3, pageCache = false, sites) {
   return {html, navigation, linked};
 }
 
-function numeric(address) {
-  return text(address, 63) && !address.includes('%') && isIP(address) !== 0;
-}
-
-function numericProxy(address) {
-  if (!text(address, 63)) return false;
-  const parsed = URL.parse(address);
-  if (!parsed || parsed.protocol !== 'http:' || parsed.origin !== address) return false;
-  const host = parsed.hostname;
-  return numeric(host.startsWith('[') ? host.slice(1, -1) : host);
-}
-
-function trustFile(path) {
-  return text(path, 4095) && isAbsolute(path);
-}
-
-// Snapshot these independent permissions before any asynchronous file I/O.
-// A misspelled field or incomplete configuration must never select plain HTTPS.
-function resolverArguments(config, doq = false) {
-  const message = doq ? 'Invalid DoQ grant' : 'Invalid DNSSEC grant';
-  const fields = ['peer', 'port', 'identity', 'caFile', doq ? 'source' : 'anchorFile'];
-  if (!config || typeof config !== 'object' || Reflect.ownKeys(config).length !== fields.length ||
-      !fields.every(field => Object.hasOwn(config, field))) throw new TypeError(message);
-  const {peer, port, identity, caFile} = config;
-  const transport = doq ? config.source : config.anchorFile;
-  if (!numeric(peer) || !Number.isInteger(port) || port < 1 || port > 65535 ||
-      !text(identity, 253) || !/^[a-z0-9.-]+$/.test(identity) ||
-      identity.split('.').some(label => !label || label.length > 63 || label.startsWith('-') || label.endsWith('-')) ||
-      isIP(identity) || URL.parse('https://' + identity)?.hostname !== identity ||
-      !trustFile(caFile) || (doq ? !numeric(transport) || isIP(peer) !== isIP(transport) : !trustFile(transport))) throw new TypeError(message);
-  return [peer, String(port), identity, caFile, transport];
-}
-
 export async function withOrigin(options, run) {
-  const {backend, origin, peer, connectProxy, caFile, credentials = 'omit', stylesheets = false, pageCache = false,
-    webSockets = false, webSocketProtocol, webSocketDeflate = false, serverEvents = false, profileSocket, profileEventSource, http3Source, http3AlternativePort, signal} = options;
-  if (typeof webSocketDeflate !== 'boolean' || (webSocketDeflate &&
-      (webSockets !== true || credentials !== 'omit' || profileSocket !== undefined))) {
-    throw new TypeError('Invalid WebSocket compression grant');
-  }
-  if (webSocketProtocol !== undefined && (webSockets !== true || typeof webSocketProtocol !== 'string' ||
-      webSocketProtocol.length < 1 || webSocketProtocol.length > 128 || /[^a-zA-Z0-9!#$%&'*+.^_`|~-]/.test(webSocketProtocol))) {
-    throw new TypeError('Invalid WebSocket protocol grant');
-  }
-  const tunnel = connectProxy !== undefined;
-  const subscription = profileEventSource !== undefined;
-  if (tunnel && (peer !== undefined || 'dnssec' in options || http3Source !== undefined || profileSocket !== undefined ||
-      subscription || serverEvents || webSockets || !numericProxy(connectProxy))) throw new TypeError('Invalid proxy grant');
-  const resolver = 'dnssec' in options ? resolverArguments(options.dnssec) : undefined;
-  if (typeof serverEvents !== 'boolean' || typeof webSockets !== 'boolean' || typeof stylesheets !== 'boolean' || backend !== 'native' || !text(origin, 267) || !origin.startsWith('https://') ||
-      (!tunnel && !numeric(peer)) || !trustFile(caFile) || !['omit', 'same-origin'].includes(credentials)) {
-    throw new TypeError('Invalid origin grant');
-  }
-  const http3 = http3Source !== undefined;
-  if (http3 && (!text(http3Source, 63) || http3Source.includes('%') ||
-      isIP(peer) !== isIP(http3Source) || webSockets)) throw new TypeError('Invalid HTTP/3 grant');
-  if (resolver && webSockets) throw new TypeError('Incompatible DNSSEC grant');
-  if (serverEvents && (http3 || resolver)) throw new TypeError('Incompatible event stream grant');
-  if (subscription && (http3 || resolver || serverEvents || webSockets || stylesheets || profileSocket !== undefined ||
-      !text(profileEventSource, 4363) || !profileEventSource.startsWith(origin + '/') ||
-      /[\0-\x20#]/.test(profileEventSource) || URL.parse(profileEventSource)?.href !== profileEventSource)) {
-    throw new TypeError('Invalid profile event grant');
-  }
-  const shared = profileSocket !== undefined;
-  const http2Socket = options.profileSocketTransport === 'h2';
-  if ('profileSocketTransport' in options && (!http2Socket || !shared || credentials !== 'omit' ||
-      webSockets || serverEvents || stylesheets)) {
-    throw new TypeError('Invalid HTTP/2 profile socket grant');
-  }
-  if (shared && (http3 || resolver || !text(profileSocket, 4361) ||
-      !profileSocket.startsWith('wss://' + origin.slice(8) + '/') ||
-      /[\0-\x20#]/.test(profileSocket) || URL.parse(profileSocket)?.href !== profileSocket)) {
-    throw new TypeError('Invalid profile socket grant');
-  }
-  const cors = 'cors' in options ? authorizeCors(origin, options.cors, numeric, http3Source, Boolean(resolver)) : undefined;
-  if (cors && (tunnel || (resolver && cors.mode !== 'cors-stream' && cors.mode !== 'cors-refresh') || shared || subscription || stylesheets || serverEvents || webSockets)) {
-    throw new TypeError('Incompatible CORS grant');
-  }
-  const transfer = 'transfer' in options ? authorizeTransfer(origin, options.transfer, http3) : undefined;
-  if (transfer && (cors || tunnel || resolver || shared || subscription || stylesheets || serverEvents || webSockets)) {
-    throw new TypeError('Incompatible transfer grant');
-  }
-  if (typeof pageCache !== 'boolean' || (pageCache && (tunnel || serverEvents || webSockets ||
-      (http3 && (http3AlternativePort !== undefined || 'doq' in options)) ||
-      (resolver && credentials !== 'omit') ||
-      (stylesheets && (credentials !== 'omit' || 'navigationOrigins' in options)) ||
-      shared || subscription || cors || transfer))) {
-    throw new TypeError('Invalid page cache grant');
-  }
-  const alternate = http3AlternativePort !== undefined;
-  const sites = 'navigationOrigins' in options
-    ? navigationGrants(origin, options.navigationOrigins, http3Source, stylesheets, pageCache)
-    : undefined;
-  if (sites && (credentials !== 'omit' || (!pageCache && !http3 && !stylesheets) || resolver || alternate ||
-      cors || transfer || shared || subscription || webSockets || serverEvents || tunnel)) {
-    throw new TypeError('Incompatible navigation grant');
-  }
-  if (alternate && (!http3 || resolver || cors || transfer || stylesheets || !Number.isInteger(http3AlternativePort) ||
-      http3AlternativePort < 1 || http3AlternativePort > 65535 || http3AlternativePort === Number(URL.parse(origin)?.port || 443))) {
-    throw new TypeError('Invalid HTTP/3 alternative grant');
-  }
-  const doq = 'doq' in options ? resolverArguments(options.doq, true) : undefined;
-  if (doq && (!http3 || resolver || alternate || sites || stylesheets || cors || transfer)) {
-    throw new TypeError('Incompatible DoQ grant');
-  }
-  const executable = doq ? quicConfirmed : http3 ? (resolver ? quicValidated : quic) : (resolver ? validated : https);
-  if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Invalid signal');
-  signal?.throwIfAborted();
-  if (URL.parse(origin)?.origin !== origin) throw new TypeError('Noncanonical origin grant');
+  const grant = authorizeOrigin(options);
+  const {origin, peer, caFile, http3, sites, pageCache, stylesheets, cors, transfer, signal,
+    serverEvents, webSockets, webSocketProtocol, webSocketDeflate, http2Socket} = grant;
+  const executable = workers[grant.worker];
   const revision = 'sha256:' + digest(await readFile(executable));
   signal?.throwIfAborted();
-  const args = [origin, tunnel ? connectProxy : peer, caFile, credentials];
-  if (tunnel) args.push(stylesheets ? 'proxy-styles' : 'proxy');
-  if (resolver) args.push(...resolver);
-  if (doq) args.push(...doq);
+  // Only the explicitly selected native QUIC provider needs this path.
   const env = {PATH: ''};
-  if (http3) {
-    args.push(http3Source);
-    if (alternate) args.push('alt=' + http3AlternativePort);
-    // Only the explicitly selected native QUIC provider needs this path.
-    if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
-  }
-  if (sites) args.push(...sites.args);
-  else if (pageCache && resolver) args.push(stylesheets ? 'signed-styles' : 'signed-cache');
-  else if (pageCache) args.push(stylesheets ? 'cached-styles' : 'page-cache');
-  if (cors) {
-    const signed = cors.mode === 'cors-refresh' ? 'signed-refresh' : 'signed-cors';
-    args.push(resolver ? signed : cors.mode);
-  }
-  if (transfer) args.push(transfer.decoded ? 'decoded-get' : 'transfer');
-  if (subscription) args.push('profile-events');
-  if (http2Socket) args.push('profile-h2');
-  else if (shared) args.push(stylesheets ? 'profile-styles' : 'profile');
-  else if (stylesheets && !tunnel && !sites && !pageCache) args.push('styles');
-  const child = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'ignore']});
+  if (http3 && process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
+  const child = spawn(executable, grant.args, {env, stdio: ['pipe', 'pipe', 'ignore']});
   const streams = serverEvents && eventSources(executable, origin, peer, caFile);
   const sockets = webSockets && socketGroup(executable, origin, peer, caFile, webSocketProtocol, webSocketDeflate);
   const read = reader(child.stdout);
@@ -283,7 +135,7 @@ export async function withOrigin(options, run) {
 
   async function observe(url, reload) {
     if (!active || failed) throw new Error('Origin session ended');
-    if (!text(url, 4363)) throw new TypeError('Invalid navigation URL');
+    if (!boundedText(url, 4363)) throw new TypeError('Invalid navigation URL');
     if (rangeStarted) transferred = true;
     const id = ++serial;
     const start = performance.now();
@@ -313,7 +165,7 @@ export async function withOrigin(options, run) {
   const load = (url, _destination, reload = false) => enqueue(() => observe(url, reload));
 
   function loadPages(urls) {
-    const command = encodePages(urls, text);
+    const command = encodePages(urls, boundedText);
     return enqueue(() => submitPages(command));
   }
 
@@ -350,7 +202,7 @@ export async function withOrigin(options, run) {
     try {
       await queue;
       return await guarded(() => Promise.race([
-        pagePool(text, submitPages, read, bytes => child.stdin.write(bytes), render, callback),
+        pagePool(boundedText, submitPages, read, bytes => child.stdin.write(bytes), render, callback),
         exited.then(() => { throw new Error('Origin session ended'); }),
       ]));
     } finally {
@@ -490,21 +342,13 @@ export async function withOrigin(options, run) {
 
   try {
     await guarded(async () => {
-      if (cors) child.stdin.write(cors.setup);
-      if (transfer) child.stdin.write(transfer.setup);
-      if (shared || subscription) {
-        const bytes = Buffer.from(subscription ? profileEventSource : profileSocket);
-        const size = Buffer.alloc(4);
-        size.writeUInt32BE(bytes.length);
-        child.stdin.write(Buffer.concat([size, bytes]));
-      }
-      const protocol = pageCache ? (stylesheets ? 'CHC2' : 'CHC1') : (stylesheets ? 'CHO2' : 'CHO1');
-      if (!(await read(4)).equals(Buffer.from(protocol))) throw new Error();
+      if (grant.setup) child.stdin.write(grant.setup);
+      if (!(await read(4)).equals(Buffer.from(grant.protocol))) throw new Error();
     });
     return await withNative(run, undefined, undefined, {
       load, revision, events: journal.subscribe,
-      withPagePool: !doq && !sites && !alternate && !pageCache && !tunnel && !transfer && !cors && !shared && !subscription && !stylesheets && withPagePool,
-      loadPages: !doq && !sites && !alternate && !pageCache && !transfer && !cors && !shared && !subscription && !resolver && !stylesheets && loadPages,
+      withPagePool: grant.allowPagePool && withPagePool,
+      loadPages: grant.allowOrderedPages && loadPages,
       fetchCors: cors?.mode === 'cors' && fetchCors,
       withCorsRange: cors?.mode === 'cors-range' && withCorsReader,
       withCorsPut: cors?.putLimit && ((url, bytes, callback) => withCorsReader(url, callback, bytes)),
@@ -512,8 +356,8 @@ export async function withOrigin(options, run) {
       clearCorsValidator: cors?.revalidate && clearCorsValidator,
       withCorsEvents: cors?.events && withCorsReader,
       withTransfer: transfer && withTransfer,
-      withProfileEvents: subscription && withProfileEvents,
-      withProfileSocket: shared && withProfileSocket,
+      withProfileEvents: grant.allowProfileEvents && withProfileEvents,
+      withProfileSocket: grant.allowProfileSocket && withProfileSocket,
       withSocket: sockets && sockets.withSocket, eventSource: streams && streams.open,
     });
   } finally {
