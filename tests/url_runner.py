@@ -250,8 +250,38 @@ class URLBatch(unittest.TestCase):
         pairs = [(v, "mailto:x") for v in ("", "a", "/a", "//a", "?q")]
         pairs += [(v, None) for v in ("", "relative", "42:x", "a_:b")]
         self.assertEqual(native("native", pairs), [{"failure": True}] * len(pairs))
-        for v in ("file:x", "blob:https://a/b"):
+        for v in ("file:x", "file:///a"):
             self.assertIsNone(native("native", [(v, None)])[0])
+
+    def test_blob_origin_frames(self):
+        href = b"blob:https://user:pw@a/x"
+        size = len(href)
+        header = b"O" + pack(">8H", 5, 5, 5, 5, 5, size, size, size) + href + bytes(2)
+        for origin in (b"https://user:pw@a", b"https://a/x", b"ftp://a", b"https://"):
+            with self.subTest(origin=origin), self.assertRaises(ValueError):
+                list(decode(header + pack(">H", len(origin)) + origin, 1))
+
+    def test_blob_origins_without_registry(self):
+        cases = [
+            ("blob:https://name:pw@A:443/id?outside", "https://a"),
+            ("blob: HTTP://[::1]:0088/id", "http://[::1]:88"),
+            ("BLOB:HTTPS://0x7f.1:0443/id", "https://127.0.0.1"),
+            ("blob:http://bad host/x", "null"),
+            ("blob:https://a:65536/p", "null"),
+            ("blob:blob:https://a/b", "null"),
+            ("blob:file://a/b", "null"),
+            ("blob:ftp://host/", "null"),
+            ("blob:https%3a//a/", "null"),
+            ("blob://host/path", "null"),
+        ]
+        rows = native("native", [(url, None) for url, _ in cases])
+        for (url, expected), row in zip(cases, rows, strict=True):
+            with self.subTest(url=url):
+                self.assertEqual(row["origin"], expected)
+                self.assertEqual(row["username"], "")
+                self.assertEqual(row["password"], "")
+        self.assertEqual(rows[0]["href"], cases[0][0])
+        self.assertIsNone(native("native", [("blob:https://é/a", None)])[0])
 
     def test_non_special_authorities(self):
         cases = [
@@ -300,7 +330,7 @@ class URLBatch(unittest.TestCase):
     def test_relative_refusals(self):
         rows = native("native", [
             ("https://valid", "http://bad host"), ("//", "http://a"),
-            ("file://b", "http://a"), ("blob:x", "http://a"), ("new", "file:///old"),
+            ("file://b", "http://a"), ("file:x", "http://a"), ("new", "file:///old"),
         ])
         self.assertEqual(rows, [{"failure": True}, {"failure": True}, None, None, None])
 

@@ -1,0 +1,87 @@
+use source/subsystems/url/absolute.omg;
+use source/subsystems/url/authority.omg;
+
+// https://url.spec.whatwg.org/#concept-url-origin
+// A serialized origin is never proof of identity or permission. Two
+// opaque origins can serialize identically and still be distinct.
+public data Result [copy] {
+    case Unsupported;
+    case Capacity;
+    case Ready(length: u64);
+}
+
+machine direct(
+    row: |absolute|::Record,
+    href: @[u8],
+    output: @mutable [u8]
+) -> u64
+    ensures result <= output.length
+    reaches none
+{
+    let prefix: u64 = |authority|::width(row.protocol);
+    let length: u64 = match {
+        !(row.status in |authority|::Status::Ready) -> 0,
+        row.protocol in |authority|::Scheme::Other -> |absolute|::put(output, 0, "null", 0),
+        prefix == 0 || prefix > href.length -> 0,
+        row.user != prefix + 2 || row.user > row.host || row.host >= row.path || row.path > href.length -> 0,
+        row.user > output.length || |absolute|::put(output, 0, @href[..row.user], 0) != row.user -> 0,
+        _ -> |absolute|::put(output, row.user, @href[row.host..row.path], 0)
+    };
+    length
+}
+
+// No registry is attached to these offline constructors. A live blob
+// entry must instead use its creation environment's origin. Parse only
+// the path, once. A nested blob does not recursively inherit an origin.
+// The current file origin policy is opaque.
+machine blob(
+    path: @[u8],
+    work: @mutable [u8],
+    inner: @mutable [u8],
+    output: @mutable [u8]
+) -> Result
+    reaches none
+{
+    let row: |absolute|::Record = |absolute|::parse(path, work, inner);
+    let web: bool8 = (row.protocol in |authority|::Scheme::Http) || (row.protocol in |authority|::Scheme::Https);
+    let result: Result = match {
+        row.status in |authority|::Status::Capacity -> Result::Capacity,
+        web && (row.status in |authority|::Status::Unsupported) -> Result::Unsupported,
+        _ -> {
+            let count: u64 = match web && (row.status in |authority|::Status::Ready) {
+                true -> direct(row, inner, output),
+                false -> |absolute|::put(output, 0, "null", 0)
+            };
+            match count == 0 {
+                true -> Result::Capacity,
+                false -> Result::Ready { length: count }
+            }
+        }
+    };
+    result
+}
+
+// Supply the matching canonical href. Inner URL scratch is needed only
+// for a blob payload. Discard partial output on failure.
+public machine serialize(
+    row: |absolute|::Record,
+    href: @[u8],
+    work: @mutable [u8],
+    inner: @mutable [u8],
+    output: @mutable [u8]
+) -> Result
+    reaches none
+{
+    let result: Result = match {
+        !(row.status in |authority|::Status::Ready) || row.path > row.path_end || row.path_end > href.length -> Result::Unsupported,
+        (row.protocol in |authority|::Scheme::Other) && |authority|::starts(href, "blob:", 0) -> blob(@href[row.path..row.path_end], work, inner, output),
+        _ -> {
+            let count: u64 = direct(row, href, output);
+            match count == 0 {
+                true -> Result::Capacity,
+                false -> Result::Ready { length: count }
+            }
+        }
+    };
+    result
+}

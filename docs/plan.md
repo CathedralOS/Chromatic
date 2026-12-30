@@ -212,8 +212,8 @@ a reference like `ftp:x` inherits a directory from the base. The
 [resolver](../source/subsystems/url/relative.omg) parses the base first,
 then selects the appropriate scheme, authority, directory, path or query
 prefix for the reference. It preserves empty query and fragment markers.
-Native and Psi match 531 valid and 281 invalid cases, with zero failures and
-175 unrun due to unsupported syntax or bases. The runner checks the
+Native and Psi match 543 valid and 281 invalid cases, with zero failures and
+163 unrun due to unsupported syntax or bases. The runner checks the
 digest of unrun indices so changes in coverage are visible. Invalid
 syntax, unsupported behavior and exhausted storage have separate outcomes.
 
@@ -276,8 +276,15 @@ parser. For example, `sc://Ex%41MPLE:080` has host `Ex%41MPLE:80` and
 an empty path. Resolving `x` against it supplies a leading slash. A
 backslash remains path data and is forbidden inside the host.
 
-Of the 175 unrun cases, 136 need file URL parsing, 12 need blob
-support (including one with a file payload) and 27 involve Unicode
+[Origin serialization](../source/subsystems/url/origin.omg) handles
+offline blob URLs without a registry. Parse only the path. An HTTP(S)
+payload contributes its origin without credentials. Invalid payloads
+and nested blob URLs serialize to `null`. Use opaque file origins.
+Unsupported HTTP(S) domain conversion remains unsupported. A live blob
+entry must use the creator environment's origin and enforce revocation
+and storage partitioning before registry access can ship.
+
+Of the 163 unrun cases, 136 need file URL parsing and 27 involve Unicode
 domains. Parsing alone grants no network authority.
 
 ### Internationalized domain names
