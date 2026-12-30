@@ -661,14 +661,25 @@ state is discarded at process exit. Use only a dedicated fixture origin.
 
 The document pin must match before parsing and link discovery. Use
 `<!doctype html>` and attached `<link rel="stylesheet" href="…">` elements.
-Only those two attributes are supported, in either order. Before sending
-any stylesheet request, check the link count against the digest count and
+An optional `integrity` attribute may accompany these two attributes in
+any order. Before sending any stylesheet request, check all metadata,
+check the link count against the digest count and
 resolve every href against the final document URL. Reject any forbidden
 origin at this stage. Load sheets serially. Each must have status 200,
 exactly text/css and its own matching digest. A failed check stops further
 requests. Each verified sheet joins the cascade at its link's position.
 CSS bytes never pass through the HTML tokenizer. A caller should bound the
 whole run as shown above, including all redirects.
+For a link with `integrity="sha384-…"`, supply the standard padded
+base64 digest of the decoded stylesheet. Generate it locally with
+`openssl dgst -sha384 -binary style.css | openssl base64 -A`. This strict
+profile accepts one to eight ASCII whitespace-separated sha256, sha384
+or sha512 tokens in up to 1024 bytes. Reject unknown algorithms, malformed
+base64, missing padding and options before contacting any stylesheet
+endpoint. One digest at the strongest listed algorithm must match. A
+weaker match cannot override it. The caller's SHA-256 pin is always
+checked independently. The profile supports same-origin responses only.
+
 The fixture rejects base elements, other links, media conditions, foreign
 elements and nested imports. These restrictions leave the offline renderer
 and the named-fixture document format unchanged.

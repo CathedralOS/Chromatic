@@ -1,0 +1,162 @@
+// Strict integrity metadata for the same-origin fixture. Parse every
+// candidate before contact. Compare only the strongest algorithm present.
+use {crypto_openssl}/digest.omg;
+use {omega}/language/core/encoding/base64.omg;
+use {omega}/language/core/collections/slice.omg;
+
+data Candidate {
+    width: u64;
+    encoded: [u8; 88];
+}
+
+public data Metadata {
+    candidates: [Candidate; 8];
+    count: u64;
+    strongest: u64;
+}
+
+public machine prepare(
+    text: @[u8],
+    metadata: @mutable Metadata
+) -> bool8 {
+    text.length <= 1024 && collect(text, metadata, 0)
+}
+
+machine space(
+    value: u8
+) -> bool8 {
+    value == 32 || value == 9 || value == 10 || value == 12 || value == 13
+}
+
+machine stop(
+    text: @[u8],
+    i: u64
+) -> u64
+    requires i <= text.length
+    ensures result >= i, result <= text.length
+    terminates by text.length - i
+{
+    let done: bool8 = i == text.length || space(text[i]);
+    transition {
+        done -> i,
+        _ -> stop(text, i + 1)
+    }
+}
+
+machine collect(
+    text: @[u8],
+    metadata: @mutable Metadata,
+    i: u64
+) -> bool8
+    requires i <= text.length
+    terminates by text.length - i
+{
+    let end: u64 = stop(text, i);
+    let index: u64 = metadata.count;
+    let accepted: bool8 = match end > i && index < 8 {
+        true -> {
+            let width: u64 = parse(@text[i..end], @mutable metadata.candidates[index]);
+            metadata.count = index + 1;
+            match width > metadata.strongest {
+                true -> {
+                    metadata.strongest = width;
+                },
+                false -> {}
+            };
+            width != 0
+        },
+        false -> false
+    };
+    transition {
+        i == text.length -> index > 0,
+        end == i -> collect(text, metadata, i + 1),
+        !accepted -> false,
+        _ -> collect(text, metadata, end)
+    }
+}
+
+machine parse(
+    token: @[u8],
+    candidate: @mutable Candidate
+) -> u64 {
+    let width: u64 = match {
+        token.length == 51 && @token[..7] == "sha256-" && token[50] == 61 && valid(token, 7, 50, 4) -> 32,
+        token.length == 71 && @token[..7] == "sha384-" && valid(token, 7, 71, 1) -> 48,
+        token.length == 95 && @token[..7] == "sha512-" && @token[93..95] == "==" && valid(token, 7, 93, 16) -> 64,
+        _ -> 0
+    };
+    candidate.width = width;
+    let result: u64 = match {
+        width == 0 || token.length < 7 -> 0,
+        |slice|::copy_bytes_range(token, @mutable candidate.encoded[..], 7, 0, token.length - 7) -> width,
+        _ -> 0
+    };
+    result
+}
+
+// The unused low bits of the last base64 sextet must be zero.
+machine valid(
+    token: @[u8],
+    i: u64,
+    end: u64,
+    alignment: u64
+) -> bool8
+    requires i <= end, end <= token.length, alignment > 0
+    terminates by end - i
+{
+    let byte: u8 = match i < end {
+        true -> token[i],
+        false -> 0
+    };
+    let value: u64 = match {
+        byte >= 65 && byte <= 90 -> (byte - 65) as u64,
+        byte >= 97 && byte <= 122 -> ((byte - 97) as u64) + 26,
+        byte >= 48 && byte <= 57 -> ((byte - 48) as u64) + 52,
+        byte == 43 -> 62,
+        byte == 47 -> 63,
+        _ -> 64
+    };
+    transition {
+        i == end -> true,
+        value == 64 || (i + 1 == end && value % alignment != 0) -> false,
+        _ -> valid(token, i + 1, end, alignment)
+    }
+}
+
+public machine permits(
+    metadata: @Metadata,
+    bytes: @[u8]
+) -> bool8 {
+    let width: u64 = metadata.strongest;
+    let hash: |digest|::Digest = match width {
+        32 -> |digest|::sha256(bytes),
+        48 -> |digest|::sha384(bytes),
+        64 -> |digest|::sha512(bytes),
+        _ -> |digest|::Digest { .. }
+    };
+    mutable encoded: [u8; 2048];
+    let length: u64 = match width != 0 && width <= 64 && hash.length == width {
+        true -> |base64|::encode(@hash.bytes[..width], @mutable encoded, false, true),
+        false -> 0
+    };
+    transition {
+        metadata.count == 0 -> width == 0,
+        length == 0 || length > 88 || metadata.count > 8 -> false,
+        _ -> matches(metadata, @encoded[..length], 0)
+    }
+}
+
+machine matches(
+    metadata: @Metadata,
+    encoded: @[u8],
+    i: u64
+) -> bool8
+    requires encoded.length <= 88, i <= 8
+    terminates by 8u64 - i
+{
+    transition {
+        i >= metadata.count || i == 8 -> false,
+        metadata.candidates[i].width == metadata.strongest && @metadata.candidates[i].encoded[..encoded.length] == encoded -> true,
+        _ -> matches(metadata, encoded, i + 1)
+    }
+}
