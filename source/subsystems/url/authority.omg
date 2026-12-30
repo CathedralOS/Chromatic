@@ -280,14 +280,29 @@ machine forbidden(
         || byte == 93 || byte == 94 || byte == 124 || byte == 127
 }
 
-// Validate and fold the domain before testing for a numeric final
-// label. Non-ASCII and IDNA labels remain unsupported.
-machine domain(
+// https://url.spec.whatwg.org/#concept-host-parser
+// A decoding error inserts U+FFFD, which always fails domain parsing.
+// The same applies to a literal U+FFFD following any valid scalar.
+machine replacement(
+    input: @[u8],
+    i: u64
+) -> bool8
+    requires i <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    transition {
+        input.length - i < 3 -> false,
+        input[i] == 239 && input[i + 1] == 191 && input[i + 2] == 189 -> true,
+        _ -> replacement(input, i + 1)
+    }
+}
+
+machine ascii_domain(
     input: @mutable [u8],
-    i: u64,
-    label: u64
+    i: u64
 ) -> Status
-    requires label <= i, i <= input.length
+    requires i <= input.length
     terminates by input.length - i
     reaches none
 {
@@ -299,13 +314,28 @@ machine domain(
             input[i] = byte;
             match {
                 forbidden(byte) -> Status::Invalid,
-                byte >= 128 -> Status::Unsupported,
-                i == label && input.length - i >= 4 && byte == 120 && lower(input[i + 1]) == 110 && input[i + 2] == 45 && input[i + 3] == 45 ->
-                    Status::Unsupported,
-                byte == 46 && input.length - i > 1 -> domain(input, i + 1, i + 1),
-                _ -> domain(input, i + 1, label)
+                _ -> ascii_domain(input, i + 1)
             }
         }
+    };
+    status
+}
+
+// Validate and fold the domain before testing for a numeric final
+// label. The non-strict domain parser lowercases any all-ASCII input,
+// including xn-- labels, even when strict ToASCII would fail. Non-ASCII
+// input still needs UTS #46 processing across the entire domain.
+// Detect non-ASCII before rejecting individual characters. For example,
+// U+003C followed by U+0338 normalizes to U+226E.
+machine domain(
+    input: @mutable [u8]
+) -> Status
+    reaches none
+{
+    let status: Status = match {
+        |bytes|::ascii_only(input) -> ascii_domain(input, 0),
+        !|bytes|::valid_utf8(input) || replacement(input, 0) -> Status::Invalid,
+        _ -> Status::Unsupported
     };
     status
 }
@@ -372,7 +402,7 @@ machine parse_host(
             let size: u64 = decode(@mutable input[host..colon], 0, 0);
             let end: u64 = host + size;
             record.host_end = end;
-            let checked: Status = domain(@mutable input[host..end], 0, 0);
+            let checked: Status = domain(@mutable input[host..end]);
             match checked in Status::Ready {
                 false -> checked,
                 true -> {

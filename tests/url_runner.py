@@ -44,7 +44,32 @@ class URLBatch(unittest.TestCase):
         ])
         self.assertEqual(rows[0]["href"], "https://example.org:80/%41")
         self.assertEqual(rows[1]["href"], "http://127.0.0.1:90/x")
-        self.assertIsNone(rows[2])
+        self.assertEqual(rows[2]["hostname"], "xn--test.org")
+
+    def test_ascii_domain_without_strict_idna(self):
+        rows = native("native", [
+            ("https://XN--/", None), ("http://xn--8i7caa.Example", None),
+            ("ws://xn--.123", None), ("//XN--%2f", "https://a"),
+            ("https://XN--.é", None), ("https://XN--.%c3%a9", None),
+        ])
+        self.assertEqual(rows[0]["origin"], "https://xn--")
+        self.assertEqual(rows[1]["hostname"], "xn--8i7caa.example")
+        self.assertEqual(rows[2:], [{"failure": True}, {"failure": True}, None, None])
+
+    def test_mapping_precedes_forbidden_domain_check(self):
+        rows = native("native", [
+            ("https://<\u0338/x", None), ("https://%3e%cc%b8/x", None),
+            ("https://</x", None), ("https://%3e/x", None),
+        ])
+        self.assertEqual(rows, [None, None, {"failure": True}, {"failure": True}])
+
+    def test_fatal_utf8_in_host(self):
+        cases = ["%80", "%C0%80", "%E2%82", "%ED%A0%80", "%F4%90%80%80",
+                 "%EF%BF%BD", "\ufffd", "é%ff", "é.\ufffd"]
+        rows = native("native", [(f"http://a{label}.test/", None) for label in cases])
+        for label, row in zip(cases, rows, strict=True):
+            with self.subTest(label=label):
+                self.assertEqual(row, {"failure": True})
 
     def test_decoded_delimiters_stay_in_host(self):
         forbidden = [*range(33), *b"#%/:<>?@[\\]^|", 127]

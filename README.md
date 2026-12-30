@@ -75,7 +75,8 @@ selects the IPv4 parser, including short forms and hexadecimal or octal
 numbers. The URL serializer writes four decimal octets. The parser decodes
 host escapes after finding the port and path. The [IPv6 parser](source/subsystems/url/ipv6.omg)
 serializes the first longest run of at least two zero pieces as `::`.
-Credentials and IDNA remain unsupported.
+ASCII hosts include `xn--` labels. Invalid decoded UTF-8 and U+FFFD
+fail parsing. Credentials and Unicode domain conversion remain open.
 Only use spans returned with `Ready`.
 
 The [serializer](source/subsystems/url/components.omg) accepts a
