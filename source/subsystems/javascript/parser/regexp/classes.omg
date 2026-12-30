@@ -1,3 +1,4 @@
+use subsystems/javascript/source_text.omg as text;
 use subsystems/javascript/parser/regexp/flags.omg as options;
 use subsystems/javascript/parser/regexp/properties.omg;
 use subsystems/javascript/parser/regexp/characters.omg;
@@ -16,7 +17,7 @@ data Pending [copy] {
     case Range(low: u32, multiple: bool8, dash: u64);
 }
 
-machine atom<const Resolve: |properties|::Resolver>(
+machine atom<const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
     input: @[u8],
     i: u64,
     selected: |options|::Mode
@@ -25,10 +26,51 @@ machine atom<const Resolve: |properties|::Resolver>(
     reaches none
 {
     let result: |characters|::Result = match {
-        input[i] >= 128 -> |characters|::Result::Unsupported,
-        input[i] != 92 -> |characters|::Result::Atom { end: i + 1, value: input[i] as u32, multiple: false },
+        input[i] != 92 -> {
+            let point: |text|::Point = |text|::read::<Decode>(input, i);
+            match point.status {
+                |text|::Status::Unsupported -> |characters|::Result::Unsupported,
+                |text|::Status::Invalid -> |characters|::Result::Invalid { offset: i },
+                |text|::Status::Ready -> |characters|::Result::Atom { end: point.next, value: point.value, multiple: false }
+            }
+        },
         i + 1 == input.length -> |characters|::Result::Invalid { offset: i },
         _ -> |characters|::read::<Resolve>(input, i, selected, true)
+    };
+    result
+}
+
+data Endpoint [copy] {
+    case Invalid(dash: u64);
+    case Consumed;
+    case Available(low: u32);
+}
+
+// A raw supplementary character can close a range with its lead unit
+// and open the next one with its trail unit in legacy mode. Under u,
+// both units form one endpoint and cannot be reused.
+machine endpoint(
+    selected: |options|::Mode,
+    pending: Pending,
+    value: u32,
+    multiple: bool8
+) -> Endpoint
+    reaches none
+{
+    let legacy: bool8 = selected in |options|::Mode::Legacy;
+    let units: |text|::Pair = match legacy && value >= 0x10000 && value <= 0x10ffff {
+        true -> |text|::split(value),
+        false -> |text|::Pair { lead: value, trail: value }
+    };
+    let available: Endpoint = Endpoint::Available { low: units.trail };
+    let result: Endpoint = match pending {
+        Pending::None -> available,
+        Pending::Range { low, multiple as set_left, dash } -> match {
+            !legacy && (set_left || multiple) -> Endpoint::Invalid { dash: dash },
+            !set_left && !multiple && low > units.lead -> Endpoint::Invalid { dash: dash },
+            units.lead != units.trail -> available,
+            _ -> Endpoint::Consumed
+        }
     };
     result
 }
@@ -36,7 +78,7 @@ machine atom<const Resolve: |properties|::Resolver>(
 // Consume both endpoints before looking for another range. A final
 // dash is literal. Annex B permits set escapes at either endpoint
 // only in legacy mode, where the dash becomes a literal too.
-machine ranges<const Resolve: |properties|::Resolver>(
+machine ranges<const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
     input: @[u8],
     i: u64,
     selected: |options|::Mode,
@@ -49,24 +91,18 @@ machine ranges<const Resolve: |properties|::Resolver>(
     let result: Result = match {
         i == input.length -> Result::Invalid { offset: i },
         input[i] == 93 -> Result::Closed { end: i + 1 },
-        _ -> match atom::<Resolve>(input, i, selected) {
+        _ -> match atom::<Resolve, Decode>(input, i, selected) {
             |characters|::Result::Invalid { offset } -> Result::Invalid { offset: offset },
             |characters|::Result::Unsupported -> Result::Unsupported,
             |characters|::Result::Atom { end, value, multiple } -> match {
                 end <= i || end > input.length -> Result::Unsupported,
-                _ -> match pending {
-                    Pending::Range { low, multiple as set_left, dash } -> match {
-                        set_left || multiple -> match selected in |options|::Mode::Unicode {
-                            true -> Result::Invalid { offset: dash },
-                            false -> ranges::<Resolve>(input, end, selected, Pending::None)
-                        },
-                        low > value -> Result::Invalid { offset: dash },
-                        _ -> ranges::<Resolve>(input, end, selected, Pending::None)
-                    },
-                    Pending::None -> match {
+                _ -> match endpoint(selected, pending, value, multiple) {
+                    Endpoint::Invalid { dash } -> Result::Invalid { offset: dash },
+                    Endpoint::Consumed -> ranges::<Resolve, Decode>(input, end, selected, Pending::None),
+                    Endpoint::Available { low } -> match {
                         input.length - end >= 2 && input[end] == 45 && input[end + 1] != 93 ->
-                            ranges::<Resolve>(input, end + 1, selected, Pending::Range { low: value, multiple: multiple, dash: end }),
-                        _ -> ranges::<Resolve>(input, end, selected, Pending::None)
+                            ranges::<Resolve, Decode>(input, end + 1, selected, Pending::Range { low: low, multiple: multiple, dash: end }),
+                        _ -> ranges::<Resolve, Decode>(input, end, selected, Pending::None)
                     }
                 }
             }
@@ -77,7 +113,7 @@ machine ranges<const Resolve: |properties|::Resolver>(
 
 // The first caret after the opening bracket inverts the class.
 // Empty classes are valid with and without that prefix.
-public machine read<const Resolve: |properties|::Resolver>(
+public machine read<const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
     input: @[u8],
     start: u64,
     selected: |options|::Mode
@@ -91,7 +127,7 @@ public machine read<const Resolve: |properties|::Resolver>(
     };
     let result: Result = match selected in |options|::Mode::UnicodeSets {
         true -> Result::Unsupported,
-        false -> ranges::<Resolve>(input, first, selected, Pending::None)
+        false -> ranges::<Resolve, Decode>(input, first, selected, Pending::None)
     };
     result
 }

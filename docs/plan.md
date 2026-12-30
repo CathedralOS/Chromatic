@@ -801,8 +801,8 @@ subset of expressions, declarations, blocks, conditional statements and
 directive prologues. It checks simple regular expression patterns before
 accepting literals, including groups with lookahead and lookbehind.
 Continue with expression precedence, remaining
-semicolon insertion rules, single-statement branches, non-ASCII class
-members and UnicodeSets operations.
+semicolon insertion rules, single-statement branches and
+UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. Native has executed zero. In the
