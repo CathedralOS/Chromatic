@@ -503,8 +503,26 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(0) + READY
                          + UNSUPPORTED * 4 + snapshot(4) + READY * 2 + snapshot(5))
 
+    def test_blur_requires_a_projected_target_and_clears_only_its_focus(self):
+        source = opening(b'<input readonly><input type=checkbox checked><input disabled>')
+
+        def blur(index):
+            return b'o' + pack('>I', index)
+
+        def snapshot(focused):
+            text = pack('>IBII', 4, 8 + 16 * focused, 0, 0)
+            box = pack('>IBII', 5, 3, 0, 0)
+            disabled = pack('>IBII', 6, 4, 0, 0)
+            return bytes(1) + opening(text + box + disabled)
+
+        invalid = b''.join(map(blur, (0, 1, 6, 999)))
+        actions = blur(4) + b'SO' + pack('>I', 4) + invalid + blur(5) + b'S' + blur(4) * 2 + b'SQ'
+        result = run(COMMAND, input=source + actions, stdout=PIPE, timeout=5, check=True)
+        self.assertEqual(result.stdout, READY + UNSUPPORTED + snapshot(False) + READY
+                         + UNSUPPORTED * 4 + READY + snapshot(True) + READY * 2 + snapshot(False))
+
     def test_truncated_control_target(self):
-        for command in (b'O', b'+', b'-'):
+        for command in (b'O', b'o', b'+', b'-'):
             for size in range(4):
                 result = run(COMMAND, input=opening(b'<input>') + command + bytes(size), stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, READY))

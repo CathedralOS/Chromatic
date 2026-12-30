@@ -88,6 +88,7 @@ export async function openPage(create, assertActive, html, loader, navigation = 
     links: () => enqueue(doc => doc.links(navigation?.requestURL ?? '')),
     snapshot: () => enqueue(doc => doc.snapshot()),
     focus: handle => enqueue(doc => doc.focus(handle)),
+    blur: handle => enqueue(doc => doc.blur(handle)),
     click: handle => enqueue(doc => doc.click(handle)),
     setChecked: (handle, checked) => enqueue(doc => {
       if (typeof checked !== 'boolean') throw new TypeError('Expected a boolean checked state');

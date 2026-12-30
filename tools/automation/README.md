@@ -366,6 +366,11 @@ focus uses the same [actionability checks](../../source/subsystems/input/actiona
 as editing and activation. Repeating the request preserves the value
 and checked state.
 
+Use `await page.blur(handle)` to release focus. It requires the same
+enabled control and geometry as `focus`. If a different control holds
+focus, it keeps it. Repeating a blur is safe. Once focus is cleared,
+`page.query(':focus')` and `page.query(':focus-within')` return `null`.
+
 After focus, editing or activation, `page.query(':focus')` returns
 the focused element with a DOM handle.
 `page.queryAll(':focus-within')` returns the ancestors and the control
@@ -530,8 +535,9 @@ from the repository root. All multi-byte integers use big-endian byte order.
    integers for x, y, width and height in CSS pixels. The entire line
    must fit at default size, with all inputs directly inside the body.
    Unsupported geometry or a missing control returns status 65.
-6. After a snapshot, send `O` for focus, `C` for checkbox click, `K` for
-   Space, `+` to check or `-` to uncheck, followed by a four-byte control ID.
+6. After a snapshot, send `O` for focus, `o` for blur, `C` for checkbox click,
+   `K` for Space, `+` to check or `-` to uncheck. Follow each command with
+   a four-byte control ID.
    A repeated `+` or `-` can succeed without activation. Success returns the empty
    ready frame. Status 65 rejects the target and preserves focus.
 7. Text edits use the same four-byte ID after the command. `H`, `E`,

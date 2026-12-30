@@ -401,3 +401,39 @@ test('setChecked observes queued state and preserves focus on retries', async ()
     });
   }
 });
+
+test('blur clears only the requested focus and preserves control state', async () => {
+  const html = '<!doctype html><input aria-label="Task" value="abc">' +
+    '<input aria-label="Done" type="checkbox" checked>' +
+    '<input aria-label="Note" readonly value="note"><input aria-label="Off" disabled>';
+  for (const backend of ['native', 'chromium']) {
+    await withBrowser({backend}, async browser => {
+      const page = await browser.open(html);
+      const before = await page.snapshot();
+      const task = find(before, 'textbox', 'Task');
+      const box = find(before, 'checkbox', 'Done');
+      const note = find(before, 'textbox', 'Note');
+      const off = find(before, 'textbox', 'Off');
+      const field = await page.query('input');
+      await page.focus(task.handle);
+      await page.blur(box.handle);
+      await assert.rejects(page.blur(off.handle), /Disabled/);
+      await assert.rejects(page.blur(field.handle), /stale/);
+      assert.deepEqual(await page.query(':focus'), field);
+      const [, selected, , after] = await Promise.all([
+        page.blur(task.handle), page.query(':focus-within'), page.blur(task.handle), page.snapshot(),
+      ]);
+      assert.equal(selected, null);
+      assert.deepEqual(after, before);
+      for (const target of [box, note]) {
+        await page.focus(target.handle);
+        await page.blur(target.handle);
+        assert.equal(await page.query(':focus'), null);
+        assert.deepEqual(await page.snapshot(), before);
+      }
+      await page.replaceContent(html);
+      await assert.rejects(page.blur(task.handle), /stale/);
+      await page.close();
+    });
+  }
+});
