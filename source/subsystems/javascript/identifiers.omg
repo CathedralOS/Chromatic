@@ -1,0 +1,176 @@
+use subsystems/javascript/escapes.omg;
+use subsystems/javascript/trivia.omg;
+
+// IdentifierName spelling. The parser resolves reserved words and
+// restrictions on escapes after it knows the syntactic context.
+public data Status [copy] {
+    case Absent;
+    case Ready;
+    case Invalid;
+    case Unsupported;
+}
+
+public data Name [copy] {
+    status: Status;
+    next: u64;
+    escaped: bool8;
+}
+
+// The caller supplies a UTF-8 reader and the Unicode ID properties.
+// Only non-ASCII source bytes and scalars need these providers.
+public data Decoded [copy] {
+    case Scalar(value: u32, width: u64);
+    case Invalid;
+    case Unsupported;
+}
+
+public data Class [copy] {
+    case Start;
+    case ContinueOnly;
+    case Neither;
+    case Unknown;
+}
+
+public data Decode = machine(input: @[u8], offset: u64) -> Decoded;
+public data Lookup = machine(scalar: u32) -> Class;
+
+machine classify<const Properties: Lookup>(
+    value: u32
+) -> Class
+    reaches none
+{
+    transition {
+        value == 36 || value == 95 || (value >= 65 && value <= 90) || (value >= 97 && value <= 122) -> Class::Start,
+        (value >= 48 && value <= 57) || value == 0x200c || value == 0x200d -> Class::ContinueOnly,
+        value < 128 || (value >= 0xd800 && value <= 0xdfff) || value > 0x10ffff -> Class::Neither,
+        _ -> Properties(value)
+    }
+}
+
+data Unit [copy] {
+    category: Class;
+    next: u64;
+    invalid: bool8;
+}
+
+machine unit<const Read: Decode, const Properties: Lookup>(
+    input: @[u8],
+    i: u64
+) -> Unit
+    requires i < input.length
+    ensures i <= result.next, result.next <= input.length
+    reaches none
+{
+    let bad: Unit = Unit { category: Class::Neither, next: i, invalid: true };
+    let result: Unit = match {
+        input[i] == 92 -> {
+            let escape: |escapes|::Escape = |escapes|::unicode(input, i);
+            match !escape.valid {
+                true -> bad,
+                false -> Unit {
+                        category: classify::<Properties>(escape.value),
+                        next: escape.next,
+                        invalid: false
+                    }
+            }
+        },
+        input[i] < 128 -> Unit {
+                category: classify::<Properties>(input[i] as u32),
+                next: i + 1,
+                invalid: false
+            },
+        |trivia|::line_at(input, i) || |trivia|::unicode_space(input, i) != 0 -> Unit { category: Class::Neither, next: i, invalid: false },
+        _ ->
+            match Read(input, i) {
+                Decoded::Invalid -> bad,
+                Decoded::Unsupported -> Unit { category: Class::Unknown, next: i, invalid: false },
+                Decoded::Scalar { value, width } ->
+                    match {
+                        width < 2 || width > 4 || width > input.length - i -> bad,
+                        value < 128 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) -> bad,
+                        _ -> Unit {
+                                category: classify::<Properties>(value),
+                                next: i + width,
+                                invalid: false
+                            }
+                    }
+            }
+    };
+    result
+}
+
+// Stop before a raw non-member. A forbidden escaped character is an
+// error at its backslash, even when a shorter name would be valid.
+public machine scan<const Read: Decode, const Properties: Lookup>(
+    input: @[u8],
+    start: u64
+) -> Name
+    requires start <= input.length
+    ensures start <= result.next, result.next <= input.length
+    reaches none
+{
+    run::<Read, Properties>(input, start, start, false)
+}
+
+machine run<const Read: Decode, const Properties: Lookup>(
+    input: @[u8],
+    start: u64,
+    i: u64,
+    escaped: bool8
+) -> Name
+    requires start <= i, i <= input.length
+    ensures start <= result.next, result.next <= input.length
+    terminates by input.length - i
+    reaches none
+{
+    let complete: Status = match i == start {
+        true -> Status::Absent,
+        false -> Status::Ready
+    };
+    let result: Name = match i == input.length {
+        true -> Name { status: complete, next: i, escaped: escaped },
+        false -> {
+            let row: Unit = unit::<Read, Properties>(input, i);
+            let member: bool8 = (row.category in Class::Start) || (i > start && (row.category in Class::ContinueOnly));
+            match {
+                row.category in Class::Unknown -> Name { status: Status::Unsupported, next: i, escaped: escaped },
+                row.invalid || (!member && input[i] == 92) -> Name { status: Status::Invalid, next: i, escaped: escaped },
+                !member -> Name { status: complete, next: i, escaped: escaped },
+                row.next == i -> Name { status: Status::Invalid, next: i, escaped: escaped },
+                _ -> run::<Read,
+                Properties>(input, start, row.next, escaped || input[i] == 92)
+            }
+        }
+    };
+    result
+}
+
+// The standalone engine can recognize ASCII names and ASCII escapes.
+// It must defer a decision if the next scalar needs Unicode properties.
+public machine ascii(
+    input: @[u8],
+    start: u64
+) -> Name
+    requires start <= input.length
+    ensures start <= result.next, result.next <= input.length
+    reaches none
+{
+    scan::<defer_bytes, defer_scalar>(input, start)
+}
+
+machine defer_bytes(
+    input: @[u8],
+    offset: u64
+) -> Decoded
+    reaches none
+{
+    Decoded::Unsupported
+}
+
+machine defer_scalar(
+    scalar: u32
+) -> Class
+    reaches none
+{
+    Class::Unknown
+}
