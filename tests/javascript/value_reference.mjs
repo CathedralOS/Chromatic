@@ -8,11 +8,12 @@ const atoms = [
 ];
 const operators = [
   '+', '-', '*', '/', '==', '===', '!=', '!==', '<', '<=', '>', '>=', '&&', '||', '??',
+  '&', '|', '^', '<<', '>>', '>>>',
 ];
 const rows = [];
 for (const left of atoms) {
   rows.push(['atom', left]);
-  for (const prefix of ['+', '-', '!', 'void']) rows.push(['prefix', prefix + ' ' + left]);
+  for (const prefix of ['+', '-', '!', '~', 'void']) rows.push(['prefix', prefix + ' ' + left]);
   for (const op of operators) {
     for (const right of atoms) rows.push(['binary', [left, op, right].join(' ')]);
   }
@@ -85,6 +86,20 @@ const halfway = '1.00000000000000011102230246251565404236316680908203125';
 wide.add(halfway);
 wide.add(halfway + '0'.repeat(1200) + '1');
 for (const source of wide) rows.push(['wide', source]);
+
+// Truncation, sign changes, discarded high words and masked counts.
+for (const operand of [
+  '-0.9999', '1.9', '-1.9', '2147483647', '2147483648', '4294967295',
+  '4294967296', '-4294967295.75', '0x10000000000000801',
+  '0xfffffffffffff80000000', '0x1000000000000000000000',
+]) {
+  rows.push(['word', '~(' + operand + ')']);
+  for (const op of ['<<', '>>', '>>>']) {
+    for (const count of [-33, -1.5, 0, 1, 30, 31, 32, 33, 4294967297]) {
+      rows.push(['word', '(' + operand + ') ' + op + ' ' + count]);
+    }
+  }
+}
 
 function encode(value) {
   if (value === undefined) return 'undefined';
