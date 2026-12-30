@@ -387,9 +387,9 @@ the original markup.
 On the same line, `insertText(handle, text)` edits an enabled, writable
 text input. Each field keeps its caret across focus changes. The initial
 caret is at the start of a prefilled value. Home, End and endpoint
-insertion support valid single-line UTF-8. Interior insertion, ArrowLeft,
-ArrowRight, Backspace and Delete require an existing printable ASCII
-value. Space inserts a space. The maximum edited value is 4096 bytes.
+insertion support valid single-line UTF-8. With a collapsed caret,
+interior insertion, ArrowLeft, ArrowRight, Backspace and Delete
+require an existing printable ASCII value in the default native profile. Space inserts a space. The maximum edited value is 4096 bytes.
 CR, LF, NUL and malformed text are rejected. Use the next snapshot to
 verify changes.
 
@@ -398,6 +398,26 @@ Both backends support `required` on these controls. Use
 value. A successful insertion or checkbox activation updates the next
 query immediately. Clearing a required textbox makes it invalid again.
 The DOM attribute `[value]` still reflects the initial HTML.
+
+## Select all text in a field
+
+Call `await page.selectText(handle)` on a writable single-line input
+from a control snapshot. This focuses the field and selects its whole
+value. The value stays unchanged until the next edit. For example,
+to replace the selection and append a suffix, use
+
+```js
+await page.selectText(field.handle);
+await page.insertText(field.handle, 'Task');
+await page.insertText(field.handle, ' 1');
+```
+
+The selection survives focus changes. With text selected, Backspace
+or Delete clears it, Space replaces it with a space and ArrowLeft or
+ArrowRight collapses it to the start or end. Native supports these
+whole-field operations even on non-ASCII text. Selection offsets are
+absent from snapshots. Partial selections and clipboard access remain
+unsupported. Use the same target restrictions as `fill` below.
 
 ## Replace a text field
 
@@ -421,8 +441,8 @@ accept well-formed single-line text up to 4096 UTF-8 bytes. CR, LF
 and NUL are rejected. Use a text input without `maxlength`. The same
 handle, enabled-state and geometry restrictions apply as for
 `insertText`. The live value changes independently of the HTML
-`value` attribute. Use `insertText` to keep the existing text and
-insert at the caret instead.
+`value` attribute. Without a selection, `insertText` keeps the existing
+text and inserts at the caret.
 
 ## Unicode input
 
@@ -540,7 +560,8 @@ from the repository root. All multi-byte integers use big-endian byte order.
    a four-byte control ID.
    A repeated `+` or `-` can succeed without activation. Success returns the empty
    ready frame. Status 65 rejects the target and preserves focus.
-7. Text edits use the same four-byte ID after the command. `H`, `E`,
+7. Text edits use the same four-byte ID after the command. Use `s`
+   to select the entire field value. `H`, `E`,
    `L`, `R`, `A`, `D` and `K` select Home, End, ArrowLeft, ArrowRight,
    Backspace, Delete and Space. `T` inserts at the caret and `t` replaces
    the entire field. Both take a four-byte length and exactly that

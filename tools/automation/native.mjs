@@ -194,6 +194,7 @@ async function openSession(documents, assertActive, html, executable, profile, l
       if (!payload) throw new Error('Unsupported native control projection');
       return snapshots.decode(payload);
     }),
+    selectText: handle => timed(() => act(handle, 's')),
     focus: handle => timed(() => act(handle, 'O')),
     blur: handle => timed(() => act(handle, 'o')),
     click: handle => timed(() => act(handle, 'C')),

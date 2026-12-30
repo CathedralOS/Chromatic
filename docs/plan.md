@@ -450,7 +450,10 @@ checked state only on matching release. A five-action replay across two
 checkboxes matches the pinned browser's control states and deltas.
 
 The supported line fits four default text fields. Each edited field
-retains its own value and byte caret. A prefilled input starts at offset
+retains its own value, byte caret and whole-value selection across focus
+changes. [Whole-field selection](../tools/automation/README.md#select-all-text-in-a-field)
+can be replaced or collapsed without grapheme segmentation.
+A prefilled input starts at offset
 zero and restores the last caret when focus returns. A 17-action replay
 matches Chromium's textbox and checkbox states and deltas after each
 step. For [required text and checkbox controls](controls.md), both
