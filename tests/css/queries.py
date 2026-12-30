@@ -155,6 +155,7 @@ class SelectorQueries(unittest.TestCase):
         self.assertEqual(query(source, 'main > :not(:is(p, :where(a)))'), [5])
         self.assertEqual(query(source, ':is(' * 16 + 'p' + ')' * 16), [4, 6, 7])
         self.assertEqual(query(source, '::slotted(:is(p, b))'), [])
+        self.assertEqual(query('<p>', ':is(p, div > i)'), [3])
 
     def test_complex_arguments(self):
         source = ('<!doctype html><main><p class=x></p><div><i></i></div><div><i></i></div>'
@@ -211,6 +212,7 @@ class SelectorQueries(unittest.TestCase):
             with self.subTest(selector=selector):
                 self.assertEqual(query(html, selector), expected)
         self.assertEqual(query(html, ':not(' * 16 + 'p' + ')' * 16), [4, 6, 7])
+        self.assertEqual(query('<p>', ':not(.x > b)'), [0, 1, 2, 3])
 
     def test_negation_refusal(self):
         for selector in (':not()', ':not(/**/)', ':not(,p)', ':not(p,)', ':not(p,,i)',

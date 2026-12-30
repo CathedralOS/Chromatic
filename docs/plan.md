@@ -735,6 +735,14 @@ The [inventory](inventory.json) now pins that revision. See the
 [downstream verification](verification/73c1f5b/README.md) for the two
 evaluated trees, reproduction steps and remaining differences.
 
+[Omega #30476](https://github.com/CathedralOS/Omega/issues/30476) asks
+how distinct recursive call sites may transfer a narrowing exclusive
+slice. The pinned compiler accepts a single call after the branches
+join and rejects the same transfer from two mutually exclusive arms.
+The [selector list compiler](../source/subsystems/css/matching/complex.omg)
+keeps one mutable slice and advances a checked offset. Revisit the
+reduced examples when the ownership rule is clarified.
+
 ## Integration
 
 Use the inventory to assign independently testable units. Agree on shared contracts before splitting work. Update status, dependencies, upstream paths, build instructions and tests alongside each implementation. Record license and attribution before importing third-party material. Review small PRs with independent checks and verify the merged revision. [Recheck upstream pins](verification.md#upstream-file-changes) periodically and report behavioral drift separately from local regressions.
