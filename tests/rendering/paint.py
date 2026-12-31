@@ -131,6 +131,19 @@ class BackgroundTests(unittest.TestCase):
                 expected[offset:offset + 3] = color
         self.assertEqual(pixels, bytes(expected))
 
+    def test_min_max_sizing_paint(self):
+        pixels = paint("<body style='margin:0'>"
+                       "<div style='max-width:40px;min-height:20px;margin:10px auto;background-color:blue'>"
+                       "<div style='width:10px;min-width:20px;max-width:15px;height:10px;background-color:red'></div></div></body>")
+        # Blue: x=[380,420), y=[10,30). Red: min-width 20 beats max-width 15 -> x=[380,400), y=[10,20).
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(10, 30):
+            for x in range(380, 420):
+                color = RED if y < 20 and x < 400 else BLUE
+                offset = (y * WIDTH + x) * 3
+                expected[offset:offset + 3] = color
+        self.assertEqual(pixels, bytes(expected))
+
     def test_reject_without_output(self):
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
                        DOCTYPE + "<div style='margin:-2px'>",

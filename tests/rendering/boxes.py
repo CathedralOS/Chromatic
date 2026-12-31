@@ -253,6 +253,54 @@ class BlockTests(unittest.TestCase):
             ["div", 0, 3200, 51200, 640],
         ])
 
+    def test_min_max_sizing(self):
+        source = DOCTYPE + """
+            <style>
+              body { margin: 0 }
+              main { max-width: 400px; min-height: 50px; margin: 10px auto }
+              main > div { height: 20px; margin-bottom: 30px }
+              section { width: 200px; min-width: 300px; max-width: 250px; max-height: 15px; margin-top: 10px }
+              section > div { height: 20px; margin-bottom: 30px }
+              footer { height: 10px; margin-top: 10px }
+            </style>
+            <main><div></div></main>
+            <section><div></div></section>
+            <footer></footer>"""
+        # main: max-width 400px centered at x=200 (12800), y=10 (640), min-height 50px (3200) prevents bottom margin collapse.
+        # section: min-width 300px beats max-width 250px -> w=300 (19200), y=10+50+10=70 (4480), max-height 15px (960) clamps auto 20px and prevents bottom margin collapse.
+        # footer: y=70+15+10=95 (6080), h=10 (640). html/body: body y=10, h=95; html h=105 (6720).
+        expected = [
+            ["html", 0, 0, 51200, 6720],
+            ["body", 0, 640, 51200, 6080],
+            ["main", 12800, 640, 25600, 3200],
+            ["div", 12800, 640, 25600, 1280],
+            ["section", 0, 4480, 19200, 960],
+            ["div", 0, 4480, 19200, 1280],
+            ["footer", 0, 6080, 51200, 640],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+        # Nonzero min-height prevents empty block self-collapsing; min-height: 0 allows it.
+        self.assertEqual(boxes(DOCTYPE + "<body style='margin:0'>"
+                               "<div style='height:10px;margin-bottom:15px'></div>"
+                               "<div style='min-height:50px;margin-top:20px;margin-bottom:25px'></div>"
+                               "<div style='height:10px;margin-top:10px'></div></body>"), [
+            ["html", 0, 0, 51200, 7360],
+            ["body", 0, 0, 51200, 7360],
+            ["div", 0, 0, 51200, 640],
+            ["div", 0, 1920, 51200, 3200],
+            ["div", 0, 6720, 51200, 640],
+        ])
+        # Clamped definite parent height propagates to child percentage height.
+        self.assertEqual(boxes(DOCTYPE + "<body style='margin:0'>"
+                               "<div style='height:200px;max-height:100px'><div style='height:50%'></div></div></body>"), [
+            ["html", 0, 0, 51200, 6400],
+            ["body", 0, 0, 51200, 6400],
+            ["div", 0, 0, 51200, 6400],
+            ["div", 0, 0, 51200, 3200],
+        ])
+
     def test_unsupported(self):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
@@ -267,6 +315,8 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<div style='margin:inherit 5px'>", DOCTYPE + "<div style='margin:1px 2px 3px 4px 5px'>",
                        DOCTYPE + "<div style='height:20rem'>", DOCTYPE + "<div style='width:5000%'>",
                        DOCTYPE + "<div style='width:-5vw'>", DOCTYPE + "<div style='height:calc(10px + 5px)'>",
+                       DOCTYPE + "<div style='max-width:auto'>", DOCTYPE + "<div style='min-height:none'>",
+                       DOCTYPE + "<div style='min-width:-1px'>", DOCTYPE + "<div style='max-height:-1px'>",
                        DOCTYPE + "<div style='padding:-1px'>", DOCTYPE + "<div style='padding:auto'>",
                        DOCTYPE + "<div style='padding:10em'>", DOCTYPE + "<div style='padding:inherit 5px'>",
                        DOCTYPE + "<div style='padding:1px 2px 3px 4px 5px'>",
