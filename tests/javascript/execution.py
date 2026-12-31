@@ -46,7 +46,28 @@ def controls():
     yield "1\n'first'\n'last'", "s:" + "last".encode("utf-16be").hex()
     yield "1\n!0", "true"
     yield "1\nmissing", ["unsupported", 2]
-    yield "1\nif (true) { 2 }", ["unsupported", 2]
+    yield "1\nif (true) { 2 }", pack(">d", 2).hex()
+    yield "1; if (true) {}", "undefined"
+    yield "1; if (true) ;", "undefined"
+    yield "1; if (false) { 2 }", "undefined"
+    yield "1; if (false) { 2 } else { 3 }", pack(">d", 3).hex()
+    yield "1; if (true) { 2; {} } else { 3 }", pack(">d", 2).hex()
+    yield "1; if (false) { 2 } else {}", "undefined"
+    yield "1; if (false) { 2 } else ;", "undefined"
+    yield "1; if (true) { 2; if (false) { 3 } }", "undefined"
+    yield "1; if (true) { if (false) { 2 } else { 3 } } else { 4 }", pack(">d", 3).hex()
+    yield "if (false) { 1 } else if (true) { 2 } else { 3 }", pack(">d", 2).hex()
+    yield "if (false) { 1 } else if (false) { 2 } else { 3 }", pack(">d", 3).hex()
+    yield "5; if (false) { 1 } else if (false) { 2 }", "undefined"
+    yield "5; if (false) { 1 } else if (true) ;", "undefined"
+    yield "if (1, 0) { 'no' } else { 'yes' }", "s:" + "yes".encode("utf-16be").hex()
+    yield "if ('a' + 'b') { 'kept' } else { 'other' }", "s:" + "kept".encode("utf-16be").hex()
+    yield "1; if (false) { missing }", "undefined"
+    yield "1; if (true) { 2 } else { missing }", pack(">d", 2).hex()
+    yield "if (false) { throw 1 } else { 4 }", pack(">d", 4).hex()
+    yield "if (true) { throw 'stop' } else { 4 }", ["throw", "s:" + "stop".encode("utf-16be").hex()]
+    yield "if (missing) { 2 }", ["unsupported", 4]
+    yield "if (false) { var x = 1 }", ["unsupported", 13]
     yield "1\nvar x; -2 ** 3", ["invalid", 12]
     yield "1; missing; 3", ["unsupported", 3]
     yield "1; var x = 2;", ["unsupported", 3]

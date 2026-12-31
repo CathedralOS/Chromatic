@@ -1,17 +1,20 @@
 use subsystems/javascript/parser/grammar.omg;
 
 // The grammar owns token boundaries, including every inserted semicolon.
-// Empty statements and blocks have no expression to evaluate. In this
-// declaration-free subset they cannot change a normal completion.
+// Empty statements and blocks emit no entry. Branch and Jump carry forward
+// target indices so control flow stays acyclic and bounded in caller storage.
 public data Kind [copy] {
     case Expression;
     case Throw;
+    case Branch;
+    case Jump;
 }
 
 public data Span [copy] {
     kind: Kind;
     start: u64;
     stop: u64;
+    target: u64;
 }
 
 public data Result [copy] {
@@ -27,6 +30,135 @@ public data Writer {
     active: bool8;
     kind: Kind;
     start: u64;
+    awaiting_condition: bool8;
+    pending_branch: u64;
+    awaiting_else: bool8;
+    else_branch: u64;
+    else_depth: u64;
+    consequent_depth: [u64; 128];
+    consequent_branch: [u64; 128];
+    consequent_count: u64;
+    jump_depth: [u64; 128];
+    jump_index: [u64; 128];
+    jump_count: u64;
+}
+
+machine emit(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    item: Span
+) -> u64
+    reaches none
+{
+    let state: Result = writer.result;
+    let index: u64 = match state {
+        Result::Ready { count } ->
+            match count < spans.length {
+                true -> {
+                    spans[count] = item;
+                    writer.result = Result::Ready { count: count + 1 };
+                    count
+                },
+                false -> {
+                    writer.result = Result::Limit;
+                    spans.length
+                }
+            },
+        _ -> spans.length
+    };
+    index
+}
+
+machine current_count(
+    writer: @Writer
+) -> u64
+    reaches none
+{
+    transition writer.result {
+        Result::Ready { count } -> count,
+        _ -> 0
+    }
+}
+
+machine patch_target(
+    spans: @mutable [Span],
+    index: u64,
+    target: u64
+)
+    reaches none
+{
+    match index < spans.length {
+        true -> {
+            spans[index].target = target;
+        },
+        false -> {}
+    };
+}
+
+machine patch_jumps(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    depth: u64,
+    target: u64,
+    remaining: u64
+)
+    terminates by remaining
+    reaches none
+{
+    let used: u64 = writer.jump_count;
+    let should_pop: bool8 = remaining > 0 && used > 0 && used <= writer.jump_depth.length && writer.jump_depth[used - 1] == depth;
+    match should_pop {
+        true -> {
+            let jump_slot: u64 = writer.jump_index[used - 1];
+            writer.jump_count = used - 1;
+            patch_target(spans, jump_slot, target);
+        },
+        false -> {}
+    };
+    transition should_pop {
+        true -> patch_jumps(writer, spans, depth, target, remaining - 1),
+        false -> {}
+    }
+}
+
+machine push_consequent(
+    writer: @mutable Writer,
+    depth: u64,
+    branch_index: u64
+)
+    reaches none
+{
+    let used: u64 = writer.consequent_count;
+    match used < writer.consequent_depth.length {
+        true -> {
+            writer.consequent_depth[used] = depth;
+            writer.consequent_branch[used] = branch_index;
+            writer.consequent_count = used + 1;
+        },
+        false -> {
+            writer.result = Result::Limit;
+        }
+    };
+}
+
+machine push_jump(
+    writer: @mutable Writer,
+    depth: u64,
+    jump_slot: u64
+)
+    reaches none
+{
+    let used: u64 = writer.jump_count;
+    match used < writer.jump_depth.length {
+        true -> {
+            writer.jump_depth[used] = depth;
+            writer.jump_index[used] = jump_slot;
+            writer.jump_count = used + 1;
+        },
+        false -> {
+            writer.result = Result::Limit;
+        }
+    };
 }
 
 // A statement can end at the same transition that starts another.
@@ -37,6 +169,8 @@ public machine advance(
     spans: @mutable [Span],
     previous_end: u64,
     start: u64,
+    raw: @[u8],
+    blocks: u64,
     phase: |grammar|::Phase,
     next: |grammar|::Phase
 )
@@ -44,40 +178,128 @@ public machine advance(
 {
     let begins: bool8 = phase in |grammar|::Phase::Statement;
     let ends: bool8 = next in |grammar|::Phase::Statement;
-    match writer.result {
-        Result::Ready { count } -> {
+    let body_starts: bool8 = next in |grammar|::Phase::Body;
+    match writer.result in Result::Ready {
+        true -> {
+            // 1. Close any active expression, throw, or if-condition span.
             match {
                 writer.active && (begins || ends) -> {
-                    match count < spans.length {
-                        true -> {
-                            spans[count] = Span { kind: writer.kind, start: writer.start, stop: previous_end };
-                            writer.result = Result::Ready { count: count + 1 };
-                        },
-                        false -> { writer.result = Result::Limit; }
-                    };
+                    _ = emit(writer, spans, Span { kind: writer.kind, start: writer.start, stop: previous_end, target: 0 });
+                    writer.active = false;
+                },
+                writer.active && body_starts -> {
+                    let branch_slot: u64 = emit(writer, spans, Span { kind: Kind::Branch, start: writer.start, stop: previous_end, target: 0 });
+                    writer.pending_branch = branch_slot;
                     writer.active = false;
                 },
                 _ -> {}
             };
-            match {
-                // Recognition rejects a line terminator after throw.
-                // Begin the span on its operand, beyond any comments.
-                phase in |grammar|::Phase::Throw -> {
-                    writer.active = true;
-                    writer.kind = Kind::Throw;
-                    writer.start = start;
+            // 2. Resolve any completed if-consequent awaiting a possible else.
+            match (writer.result in Result::Ready) && writer.awaiting_else {
+                true -> {
+                    writer.awaiting_else = false;
+                    let branch_slot: u64 = writer.else_branch;
+                    let branch_depth: u64 = writer.else_depth;
+                    match raw == "else" && (next in |grammar|::Phase::Alternative) {
+                        true -> {
+                            let jump_slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
+                            match writer.result in Result::Ready {
+                                true -> {
+                                    patch_target(spans, branch_slot, current_count(writer));
+                                    push_jump(writer, branch_depth, jump_slot);
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {
+                            let after_if: u64 = current_count(writer);
+                            patch_target(spans, branch_slot, after_if);
+                            let open_jumps: u64 = writer.jump_count;
+                            patch_jumps(writer, spans, branch_depth, after_if, open_jumps);
+                        }
+                    };
                 },
-                !begins || ends || (next in |grammar|::Phase::Throw) -> {},
-                (next in |grammar|::Phase::If) || (next in |grammar|::Phase::Binding) -> {
-                    writer.result = Result::Unsupported { offset: start };
+                false -> {}
+            };
+            // 3. Handle structural transitions for if-conditions, arms, and blocks.
+            match writer.result in Result::Ready {
+                true -> {
+                    match {
+                        (phase in |grammar|::Phase::If) && raw == "(" -> {
+                            writer.awaiting_condition = true;
+                        },
+                        writer.awaiting_condition -> {
+                            writer.awaiting_condition = false;
+                            writer.active = true;
+                            writer.kind = Kind::Branch;
+                            writer.start = start;
+                        },
+                        (phase in |grammar|::Phase::Body) && raw == ";" -> {
+                            writer.awaiting_else = true;
+                            writer.else_branch = writer.pending_branch;
+                            writer.else_depth = blocks;
+                        },
+                        (phase in |grammar|::Phase::Body) && raw == "{" ->
+                            match blocks < 0xffffffffffffffff {
+                                true -> {
+                                    push_consequent(writer, blocks + 1, writer.pending_branch);
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            },
+                        (phase in |grammar|::Phase::Alternative) && raw == ";" -> {
+                            let after_alt: u64 = current_count(writer);
+                            let open_jumps: u64 = writer.jump_count;
+                            patch_jumps(writer, spans, blocks, after_alt, open_jumps);
+                        },
+                        ends && raw == "}" && blocks > 0 -> {
+                            let used: u64 = writer.consequent_count;
+                            match used > 0 && used <= writer.consequent_depth.length && writer.consequent_depth[used - 1] == blocks {
+                                true -> {
+                                    let branch_slot: u64 = writer.consequent_branch[used - 1];
+                                    writer.consequent_count = used - 1;
+                                    writer.awaiting_else = true;
+                                    writer.else_branch = branch_slot;
+                                    writer.else_depth = blocks - 1;
+                                },
+                                false -> {
+                                    let after_block: u64 = current_count(writer);
+                                    let open_jumps: u64 = writer.jump_count;
+                                    patch_jumps(writer, spans, blocks - 1, after_block, open_jumps);
+                                }
+                            };
+                        },
+                        _ -> {}
+                    };
                 },
-                _ -> {
-                    writer.active = true;
-                    writer.kind = Kind::Expression;
-                    writer.start = start;
-                }
+                false -> {}
+            };
+            // 4. Start a new expression or throw statement, or defer unsupported declarations.
+            match writer.result in Result::Ready {
+                true -> {
+                    match {
+                        // Recognition rejects a line terminator after throw.
+                        // Begin the span on its operand, beyond any comments.
+                        phase in |grammar|::Phase::Throw -> {
+                            writer.active = true;
+                            writer.kind = Kind::Throw;
+                            writer.start = start;
+                        },
+                        !begins || ends || (next in |grammar|::Phase::Throw) || (next in |grammar|::Phase::If) || (next in |grammar|::Phase::Alternative) -> {},
+                        next in |grammar|::Phase::Binding -> {
+                            writer.result = Result::Unsupported { offset: start };
+                        },
+                        _ -> {
+                            writer.active = true;
+                            writer.kind = Kind::Expression;
+                            writer.start = start;
+                        }
+                    };
+                },
+                false -> {}
             };
         },
-        _ -> {}
+        false -> {}
     };
 }

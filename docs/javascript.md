@@ -586,10 +586,20 @@ evaluates its operand once. A primitive result ends the Script with a
 Throw completion, even when that result is Undefined. The caller keeps
 the same UTF-16 buffer live for a thrown string as for a normal one.
 For example, `throw 'stop'; missing` throws the string without reading
-the name. A later syntax error still prevents execution. Declarations
-and control flow that the statement recorder cannot represent stop
-the entire Script before evaluation. Calls, error objects, catch and
-finally clauses, event dispatch and page access remain unavailable.
+the name.
+
+An [if statement](https://tc39.es/ecma262/#sec-if-statement) records its
+condition as a `Branch` entry with a forward target and emits a forward
+`Jump` before each `else` clause, supporting nested blocks, empty arms
+and `else if` chains up to 128 pending branch or jump slots. At runtime,
+evaluating the condition resets the completion value to Undefined per
+`UpdateEmpty` and skips the unselected arm without evaluating it. For
+example, `1; if (false) { missing }` yields Undefined while
+`if (false) { 1 } else if (true) { 2 } else { 3 }` yields two. A later
+syntax error still prevents execution. Declarations and control flow
+that the statement recorder cannot represent stop the entire Script
+before evaluation. Calls, error objects, catch and finally clauses,
+event dispatch and page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
 separate build profile. It uses the expression wire format for normal

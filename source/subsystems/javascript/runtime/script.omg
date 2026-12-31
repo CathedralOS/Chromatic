@@ -17,43 +17,71 @@ public data Result [copy] {
 }
 
 // A normal completion carries the most recent nonempty value. Only a
-// successful expression replaces it, so its string storage can be reused
-// immediately. Failure never publishes the previous span.
+// successful expression or if statement replaces it, so string storage can
+// be reused across statements. Failure never publishes the previous span.
+// An if statement evaluates its condition, resets the completion to
+// undefined per UpdateEmpty, and skips the unselected arm without evaluating it.
 machine statements(
     source: @[u8],
     pending: @[|list|::Span],
+    pc: u64,
     previous: |primitive|::Value,
     nodes: @mutable [|tree|::Node],
     frames: @mutable [|expression|::Frame],
     units: @mutable [u16]
 ) -> Result
-    terminates by pending.length
+    requires pc <= pending.length
+    terminates by pending.length - pc
     reaches none
 {
     let limit: Result = Result::Limit;
     let result: Result = match {
-        pending.length == 0 -> Result::Normal { value: previous },
+        pc == pending.length -> Result::Normal { value: previous },
         _ -> {
-            let start: u64 = pending[0].start;
-            let stop: u64 = pending[0].stop;
-            match {
-                stop <= start || stop > source.length -> limit,
+            let item: |list|::Span = pending[pc];
+            match item.kind {
+                |list|::Kind::Jump ->
+                    match {
+                        item.target <= pc || item.target > pending.length -> limit,
+                        _ -> statements(source, pending, item.target, previous, nodes, frames, units)
+                    },
                 _ -> {
-                    let value: |expression|::Result = |expression|::evaluate_in::<|text|::defer>(
-                        |bindings|::Scope::InitialValues, @source[start..stop], nodes, frames, units);
-                    match value {
-                        |expression|::Result::Ready { value as current } ->
-                            match pending[0].kind {
-                                |list|::Kind::Throw -> Result::Thrown { value: current },
-                                |list|::Kind::Expression -> statements(source, @pending[1..], current, nodes, frames, units)
-                            },
-                        |expression|::Result::Limit -> limit,
-                        // Only whole-Script recognition owns syntax errors.
-                        // A statement boundary we cannot lower is a gap.
-                        |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
-                        |expression|::Result::Unsupported { offset } -> match offset <= stop - start {
-                            true -> Result::Unsupported { offset: start + offset },
-                            false -> limit
+                    let start: u64 = item.start;
+                    let stop: u64 = item.stop;
+                    match {
+                        stop <= start || stop > source.length -> limit,
+                        _ -> {
+                            let value: |expression|::Result = |expression|::evaluate_in::<|text|::defer>(
+                                |bindings|::Scope::InitialValues,
+                                @source[start..stop],
+                                nodes,
+                                frames,
+                                units
+                            );
+                            match value {
+                                |expression|::Result::Ready { value as current } ->
+                                    match item.kind {
+                                        |list|::Kind::Throw -> Result::Thrown { value: current },
+                                        |list|::Kind::Expression -> statements(source, pending, pc + 1, current, nodes, frames, units),
+                                        |list|::Kind::Branch ->
+                                            match {
+                                                item.target <= pc || item.target > pending.length -> limit,
+                                                |primitive|::truthy(current) ->
+                                                    statements(source, pending, pc + 1, |primitive|::Value::Undefined, nodes, frames, units),
+                                                _ -> statements(source, pending, item.target, |primitive|::Value::Undefined, nodes, frames, units)
+                                            },
+                                        |list|::Kind::Jump -> limit
+                                    },
+                                |expression|::Result::Limit -> limit,
+                                // Only whole-Script recognition owns syntax errors.
+                                // A statement boundary we cannot lower is a gap.
+                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
+                                |expression|::Result::Unsupported { offset } ->
+                                    match offset <= stop - start {
+                                        true -> Result::Unsupported { offset: start + offset },
+                                        false -> limit
+                                    }
+                            }
                         }
                     }
                 }
@@ -78,10 +106,11 @@ public machine evaluate(
         |list|::Result::Invalid { offset } -> Result::Invalid { offset: offset },
         |list|::Result::Unsupported { offset } -> Result::Unsupported { offset: offset },
         |list|::Result::Limit -> Result::Limit,
-        |list|::Result::Ready { count } -> match count <= spans.length {
-            true -> statements(source, @spans[..count], |primitive|::Value::Undefined, nodes, frames, units),
-            false -> Result::Limit
-        }
+        |list|::Result::Ready { count } ->
+            match count <= spans.length {
+                true -> statements(source, @spans[..count], 0, |primitive|::Value::Undefined, nodes, frames, units),
+                false -> Result::Limit
+            }
     };
     result
 }
