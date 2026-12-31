@@ -150,21 +150,26 @@ machine rectangle(
     ok
 }
 
-data Layer [copy] {
-    case Root;
-    case Body;
-    case Blocks;
+machine style_borders_supported(
+    style: |declarations|::Style
+) -> bool8
+    reaches none
+{
+    let bt: u32 = style.border_top_width / 64;
+    let br: u32 = style.border_right_width / 64;
+    let bb: u32 = style.border_bottom_width / 64;
+    let bl: u32 = style.border_left_width / 64;
+    let ct: u32 = style.border_top_color;
+    let cr: u32 = style.border_right_color;
+    let cb: u32 = style.border_bottom_color;
+    let cl: u32 = style.border_left_color;
+    let conflict: bool8 = (bt > 0 && bl > 0 && ct != cl) || (bt > 0 && br > 0 && ct != cr) || (bb > 0 && bl > 0 && cb != cl) || (bb > 0 && br > 0 && cb != cr);
+    !conflict
 }
 
-// CSS Backgrounds 3 section 2.11. If the root is transparent, propagate
-// the body's background to the canvas and skip its ordinary box fill.
-machine layers(
+machine borders_supported_at(
     styles: @[|computed|::Row],
     boxes: @[|blocks|::Box],
-    pixels: @mutable [u8],
-    width: u64,
-    height: u64,
-    layer: Layer,
     id: u64,
     remaining: u64
 ) -> bool8
@@ -173,23 +178,168 @@ machine layers(
     reaches none
 {
     let ok: bool8 = match {
-        id == 0 -> layer in Layer::Blocks,
+        id == 0 -> true,
         id >= styles.length || remaining == 0 || !styles[id].visited -> false,
-        boxes[id].suppressed_canvas -> layers(styles, boxes, pixels, width, height, Layer::Blocks, styles[id].next, remaining - 1),
-        !boxes[id].visible -> layers(styles, boxes, pixels, width, height, layer, styles[id].next, remaining - 1),
+        boxes[id].visible && !style_borders_supported(styles[id].style) -> false,
+        _ -> borders_supported_at(styles, boxes, styles[id].next, remaining - 1)
+    };
+    ok
+}
+
+public machine borders_supported(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        boxes.length != styles.length || styles.length == 0 -> false,
+        _ -> borders_supported_at(styles, boxes, styles[0].next, styles.length - 1)
+    };
+    ok
+}
+
+// Paint axis-aligned solid borders without overlapping corners. Adjacent
+// nonzero borders with distinct colors require antialiased miter joins and
+// fail closed here rather than diverging from reference rendering.
+machine paint_borders(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    box: |blocks|::Box,
+    style: |declarations|::Style
+) -> bool8
+    reaches none
+{
+    let bt: u64 = (style.border_top_width / 64) as u64;
+    let br: u64 = (style.border_right_width / 64) as u64;
+    let bb: u64 = (style.border_bottom_width / 64) as u64;
+    let bl: u64 = (style.border_left_width / 64) as u64;
+    let ct: u32 = style.border_top_color;
+    let cr: u32 = style.border_right_color;
+    let cb: u32 = style.border_bottom_color;
+    let cl: u32 = style.border_left_color;
+    let ok: bool8 = match {
+        bt == 0 && br == 0 && bb == 0 && bl == 0 -> true,
+        !style_borders_supported(style) -> false,
+        box.x > 2147483647 || box.y > 2147483647 || box.width > 2147483647 || box.height > 2147483647 -> false,
+        _ -> {
+            let outer_l: u64 = (box.x + 32) / 64;
+            let outer_t: u64 = (box.y + 32) / 64;
+            let outer_r: u64 = far_edge(box.x, box.width);
+            let outer_b: u64 = far_edge(box.y, box.height);
+            match outer_r <= outer_l || outer_b <= outer_t {
+                true -> true,
+                false -> {
+                    let span_w: u64 = outer_r - outer_l;
+                    let span_h: u64 = outer_b - outer_t;
+                    let inner_t: u64 = match bt < span_h {
+                        true -> outer_t + bt,
+                        false -> outer_b
+                    };
+                    let inner_b_raw: u64 = match bb < span_h {
+                        true -> outer_b - bb,
+                        false -> outer_t
+                    };
+                    let inner_b: u64 = match inner_b_raw > inner_t {
+                        true -> inner_b_raw,
+                        false -> inner_t
+                    };
+                    let inner_l: u64 = match bl < span_w {
+                        true -> outer_l + bl,
+                        false -> outer_r
+                    };
+                    let inner_r_raw: u64 = match br < span_w {
+                        true -> outer_r - br,
+                        false -> outer_l
+                    };
+                    let inner_r: u64 = match inner_r_raw > inner_l {
+                        true -> inner_r_raw,
+                        false -> inner_l
+                    };
+                    (bt == 0 || fill(pixels, width, height, outer_l, outer_t, outer_r, inner_t, ct)) && (bb == 0 || fill(
+                        pixels,
+                        width,
+                        height,
+                        outer_l,
+                        inner_b,
+                        outer_r,
+                        outer_b,
+                        cb
+                    )) && (bl == 0 || fill(pixels, width, height, outer_l, inner_t, inner_l, inner_b, cl)) && (br == 0 || fill(
+                        pixels,
+                        width,
+                        height,
+                        inner_r,
+                        inner_t,
+                        outer_r,
+                        inner_b,
+                        cr
+                    ))
+                }
+            }
+        }
+    };
+    ok
+}
+
+data Layer [copy] {
+    case Root;
+    case Body;
+    case Blocks;
+}
+
+// CSS Backgrounds 3 section 2.11. If the root is transparent, propagate
+// the body's background to the canvas and skip its ordinary box fill.
+// Defer painting the root's border until after any body canvas fill.
+machine layers(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    layer: Layer,
+    root_id: u64,
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires styles.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 ->
+            (layer in Layer::Blocks) && (root_id == 0 || (root_id < styles.length && paint_borders(pixels, width, height, boxes[root_id], styles[root_id].style))),
+        id >= styles.length || remaining == 0 || !styles[id].visited -> false,
+        boxes[id].suppressed_canvas -> {
+            let root_done: bool8 = root_id == 0 || (root_id < styles.length && paint_borders(pixels, width, height, boxes[root_id], styles[root_id].style));
+            match root_done {
+                true -> layers(styles, boxes, pixels, width, height, Layer::Blocks, 0, styles[id].next, remaining - 1),
+                false -> false
+            }
+        },
+        !boxes[id].visible -> layers(styles, boxes, pixels, width, height, layer, root_id, styles[id].next, remaining - 1),
         _ -> {
             let rgba: u32 = styles[id].style.background;
             let next: u64 = styles[id].next;
             match {
-                layer in Layer::Root && (rgba & 255u32) == 0 -> layers(styles, boxes, pixels, width, height, Layer::Body, next, remaining - 1),
+                layer in Layer::Root && (rgba & 255u32) == 0 -> layers(styles, boxes, pixels, width, height, Layer::Body, id, next, remaining - 1),
                 layer in Layer::Body && !boxes[id].body -> false,
                 _ -> {
-                    let done: bool8 = match layer in Layer::Blocks {
+                    let bg_done: bool8 = match layer in Layer::Blocks {
                         true -> rectangle(pixels, width, height, boxes[id], rgba),
                         false -> fill(pixels, width, height, 0, 0, width, height, rgba)
                     };
+                    let root_done: bool8 = bg_done && (root_id == 0 || (root_id < styles.length && paint_borders(
+                        pixels,
+                        width,
+                        height,
+                        boxes[root_id],
+                        styles[root_id].style
+                    )));
+                    let done: bool8 = root_done && paint_borders(pixels, width, height, boxes[id], styles[id].style);
                     match done {
-                        true -> layers(styles, boxes, pixels, width, height, Layer::Blocks, next, remaining - 1),
+                        true -> layers(styles, boxes, pixels, width, height, Layer::Blocks, 0, next, remaining - 1),
                         false -> false
                     }
                 }
@@ -214,7 +364,7 @@ public machine paint(
         width == 0 || width > 4096 || height == 0 || height > 4096 -> false,
         pixels.length != width * height * 3 || boxes.length != styles.length || styles.length == 0 -> false,
         !fill(pixels, width, height, 0, 0, width, height, 0xffffffff) -> false,
-        _ -> layers(styles, boxes, pixels, width, height, Layer::Root, styles[0].next, styles.length - 1)
+        _ -> layers(styles, boxes, pixels, width, height, Layer::Root, 0, styles[0].next, styles.length - 1)
     };
     ok
 }

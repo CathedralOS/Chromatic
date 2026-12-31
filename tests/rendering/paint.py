@@ -73,10 +73,41 @@ class BackgroundTests(unittest.TestCase):
                 expected[offset:offset + 3] = color
         self.assertEqual(pixels, bytes(expected))
 
+    def test_solid_and_translucent_border_paint(self):
+        pixels = paint("<div style='box-sizing:border-box;width:12px;height:10px;"
+                       "border:2px solid #ff000080;background-color:blue'>"
+                       "<div style='height:4px;background-color:white'></div></div>")
+        # Outer border-box: x=[8,20), y=[8,18). Content box: x=[10,18), y=[10,16).
+        # Translucent #ff000080 (alpha 128) over opaque blue (0,0,255):
+        # r = (255*128 + 0*127 + 127) // 255 = 128, g = 0, b = (0*128 + 255*127 + 127) // 255 = 127.
+        blended = b"\x80\x00\x7f"
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(8, 18):
+            for x in range(8, 20):
+                on_border = y < 10 or y >= 16 or x < 10 or x >= 18
+                in_child = 10 <= y < 14 and 10 <= x < 18
+                color = blended if on_border else (WHITE if in_child else BLUE)
+                offset = (y * WIDTH + x) * 3
+                expected[offset:offset + 3] = color
+        self.assertEqual(pixels, bytes(expected))
+
+    def test_root_border_over_body_canvas(self):
+        pixels = paint("<html style='border:2px solid red'><body style='background-color:blue;height:4px'>")
+        # Canvas fills entire viewport with blue; html border-box is x=[0,800), y=[0,24) (2+8+4+8+2=24).
+        expected = bytearray(BLUE * WIDTH * HEIGHT)
+        for y in range(24):
+            for x in range(WIDTH):
+                if y < 2 or y >= 22 or x < 2 or x >= WIDTH - 2:
+                    offset = (y * WIDTH + x) * 3
+                    expected[offset:offset + 3] = RED
+        self.assertEqual(pixels, bytes(expected))
+
     def test_reject_without_output(self):
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50%'>",
                        DOCTYPE + "<div style='padding:-2px'>",
-                       DOCTYPE + "<div style='box-sizing:invalid'>"):
+                       DOCTYPE + "<div style='box-sizing:invalid'>",
+                       DOCTYPE + "<div style='border-style:dotted'>",
+                       DOCTYPE + "<div style='width:20px;height:20px;border-top:2px solid red;border-left:2px solid blue'>"):
             with self.subTest(source=source):
                 result = invoke(source)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
