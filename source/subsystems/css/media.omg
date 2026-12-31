@@ -1,0 +1,942 @@
+use subsystems/css/size.omg;
+use subsystems/css/syntax.omg;
+use subsystems/infra/ascii.omg;
+
+// Pure bounded CSS Media Queries Level 4 evaluator.
+// Supports screen/all/print types, not/only/and/or combinators, parenthesized
+// grouping, width/height/orientation/aspect-ratio (colon, boolean, and MQ4
+// range syntax), and fails closed on unknown media types or features.
+
+public data Environment [copy] {
+    width_units: u32;
+    height_units: u32;
+}
+
+public data Outcome [copy] {
+    case Match(matched: bool8);
+    case Invalid;
+    case Unsupported;
+}
+
+// Default Chromatic viewport: 800x600 CSS px in 1/64 px subpixels.
+public machine screen_viewport(
+) -> Environment
+    reaches none
+{
+    Environment { width_units: 800 * 64, height_units: 600 * 64 }
+}
+
+const MAX_PAREN_DEPTH: u64 = 16;
+
+data CondFrame [copy] {
+    cursor: u64;
+    stop: u64;
+    negate: bool8;
+    combinator: u8;
+    allow_or: bool8;
+    has_value: bool8;
+    acc: bool8;
+}
+
+data Ratio [copy] {
+    ok: bool8;
+    num: u64;
+    den: u64;
+}
+
+// Range comparison operator: 0=none, 1='<', 2='<=', 3='>', 4='>=', 5='='.
+data OpRead [copy] {
+    op: u8;
+    next: u64;
+}
+
+machine equal_ci(
+    input: @[u8],
+    word: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable lower: [u8; 24];
+    let matched: bool8 = match input.length == word.length && input.length <= lower.length {
+        true -> {
+            let size: u64 = |syntax|::fold(input, @mutable lower[..input.length], 0);
+            @lower[..size] == word
+        },
+        false -> false
+    };
+    matched
+}
+
+machine is_ident_byte(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 45 || byte == 95
+}
+
+machine ident_end(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let stop: u64 = match {
+        cursor == input.length || !is_ident_byte(input[cursor]) -> cursor,
+        _ -> ident_end(input, cursor + 1)
+    };
+    stop
+}
+
+machine find_matching_paren(
+    input: @[u8],
+    cursor: u64,
+    depth: u64
+) -> u64
+    requires cursor <= input.length, depth > 0, depth <= MAX_PAREN_DEPTH
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == input.length -> input.length,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> find_matching_paren(input, after, depth),
+                false -> input.length
+            }
+        },
+        input[cursor] == 40 ->
+            match depth >= MAX_PAREN_DEPTH {
+                true -> input.length,
+                false -> find_matching_paren(input, cursor + 1, depth + 1)
+            },
+        input[cursor] == 41 ->
+            match depth == 1 {
+                true -> cursor,
+                false -> find_matching_paren(input, cursor + 1, depth - 1)
+            },
+        _ -> find_matching_paren(input, cursor + 1, depth)
+    };
+    result
+}
+
+// Parse a non-negative CSS px length (or unitless 0) into 1/64 px units.
+data LengthParse [copy] {
+    ok: bool8;
+    units: u32;
+}
+
+machine parse_px_length(
+    token: @[u8]
+) -> LengthParse
+    reaches none
+{
+    let bad: LengthParse = LengthParse { ok: false, units: 0 };
+    let result: LengthParse = match |size|::parse(token) {
+        |size|::Specified::Explicit { length } ->
+            match length {
+                |size|::Length::Fixed { units } -> LengthParse { ok: true, units: units },
+                _ -> bad
+            },
+        _ -> bad
+    };
+    result
+}
+
+// Parse a positive decimal number (scaled by 1,000,000) for MQ4 <ratio>.
+data PositiveNum [copy] {
+    ok: bool8;
+    scaled: u64;
+}
+
+machine parse_positive_ratio_part(
+    token: @[u8]
+) -> PositiveNum
+    reaches none
+{
+    let bad: PositiveNum = PositiveNum { ok: false, scaled: 0 };
+    let result: PositiveNum = match |size|::parse_number_component(token) {
+        |size|::Number::Explicit { millionths } ->
+            match millionths > 0 {
+                true -> PositiveNum { ok: true, scaled: millionths as u64 },
+                false -> bad
+            },
+        _ -> bad
+    };
+    result
+}
+
+machine ratio_token_end(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let stop: u64 = match {
+        cursor == input.length || |ascii|::space(input[cursor]) || input[cursor] == 47 || input[cursor] == 60 || input[cursor] == 62 || input[cursor] == 61 ->
+            cursor,
+        _ -> ratio_token_end(input, cursor + 1)
+    };
+    stop
+}
+
+machine parse_ratio(
+    input: @[u8]
+) -> Ratio
+    reaches none
+{
+    let bad: Ratio = Ratio { ok: false, num: 0, den: 1 };
+    let start: u64 = |syntax|::skip(input, 0);
+    let end1: u64 = ratio_token_end(input, start);
+    let after1: u64 = |syntax|::skip(input, end1);
+    let p1: PositiveNum = parse_positive_ratio_part(@input[start..end1]);
+    let result: Ratio = match {
+        !p1.ok -> bad,
+        after1 == input.length -> Ratio { ok: true, num: p1.scaled, den: 1000000 },
+        input[after1] != 47 -> bad,
+        _ -> {
+            let start2: u64 = |syntax|::skip(input, after1 + 1);
+            let end2: u64 = ratio_token_end(input, start2);
+            let after2: u64 = |syntax|::skip(input, end2);
+            let p2: PositiveNum = parse_positive_ratio_part(@input[start2..end2]);
+            match p2.ok && after2 == input.length {
+                true -> Ratio { ok: true, num: p1.scaled, den: p2.scaled },
+                false -> bad
+            }
+        }
+    };
+    result
+}
+
+machine compare_u64(
+    lhs: u64,
+    op: u8,
+    rhs: u64
+) -> bool8
+    reaches none
+{
+    transition op {
+        1 -> lhs < rhs,
+        2 -> lhs <= rhs,
+        3 -> lhs > rhs,
+        4 -> lhs >= rhs,
+        5 -> lhs == rhs,
+        _ -> false
+    }
+}
+
+// Flip a comparison operator when value is on the LHS (e.g., 400px <= width  ===  width >= 400px).
+machine flip_op(
+    op: u8
+) -> u8
+    reaches none
+{
+    transition op {
+        1 -> 3,
+        2 -> 4,
+        3 -> 1,
+        4 -> 2,
+        5 -> 5,
+        _ -> 0
+    }
+}
+
+// Compare viewport feature value against a parsed value slice with op (feature <op> value).
+// feature_kind: 1=width, 2=height, 3=aspect-ratio.
+machine compare_feature_value(
+    env: Environment,
+    feature_kind: u8,
+    op: u8,
+    value_slice: @[u8]
+) -> Outcome
+    reaches none
+{
+    let start: u64 = |syntax|::skip(value_slice, 0);
+    let result: Outcome = match feature_kind {
+        1 -> {
+            let tok_end: u64 = ratio_token_end(value_slice, start);
+            let after: u64 = |syntax|::skip(value_slice, tok_end);
+            let len: LengthParse = parse_px_length(@value_slice[start..tok_end]);
+            match after == value_slice.length && len.ok {
+                true -> Outcome::Match {
+                        matched: compare_u64(env.width_units as u64, op, len.units as u64)
+                    },
+                false -> Outcome::Unsupported
+            }
+        },
+        2 -> {
+            let tok_end: u64 = ratio_token_end(value_slice, start);
+            let after: u64 = |syntax|::skip(value_slice, tok_end);
+            let len: LengthParse = parse_px_length(@value_slice[start..tok_end]);
+            match after == value_slice.length && len.ok {
+                true -> Outcome::Match {
+                        matched: compare_u64(env.height_units as u64, op, len.units as u64)
+                    },
+                false -> Outcome::Unsupported
+            }
+        },
+        3 -> {
+            let r: Ratio = parse_ratio(value_slice);
+            // env.width_units <= 2^32, r.den <= 4_000_000_000 -> cap width/height/ratio so multiply never overflows u64.
+            match {
+                !r.ok -> Outcome::Unsupported,
+                (env.width_units as u64) > 2147483647 || (env.height_units as u64) > 2147483647 -> Outcome::Invalid,
+                r.num > 4000000000 || r.den > 4000000000 -> Outcome::Invalid,
+                _ -> {
+                    let lhs: u64 = (env.width_units as u64) * r.den;
+                    let rhs: u64 = (env.height_units as u64) * r.num;
+                    Outcome::Match { matched: compare_u64(lhs, op, rhs) }
+                }
+            }
+        },
+        _ -> Outcome::Unsupported
+    };
+    result
+}
+
+// Find a top-level colon ':' inside a single media feature slice (returns input.length if absent).
+machine find_colon(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == input.length -> input.length,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> find_colon(input, after),
+                false -> input.length
+            }
+        },
+        input[cursor] == 58 -> cursor,
+        _ -> find_colon(input, cursor + 1)
+    };
+    result
+}
+
+// Find the first comparison operator (<, <=, >, >=, =) in input[cursor..].
+machine find_op(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == input.length -> input.length,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> find_op(input, after),
+                false -> input.length
+            }
+        },
+        input[cursor] == 60 || input[cursor] == 62 || input[cursor] == 61 -> cursor,
+        _ -> find_op(input, cursor + 1)
+    };
+    result
+}
+
+machine read_op(
+    input: @[u8],
+    cursor: u64
+) -> OpRead
+    requires cursor < input.length
+    ensures cursor < result.next, result.next <= input.length
+    reaches none
+{
+    let b: u8 = input[cursor];
+    let has_eq: bool8 = cursor + 1 < input.length && input[cursor + 1] == 61;
+    let result: OpRead = match {
+        b == 60 && has_eq -> OpRead { op: 2, next: cursor + 2 },
+        b == 60 -> OpRead { op: 1, next: cursor + 1 },
+        b == 62 && has_eq -> OpRead { op: 4, next: cursor + 2 },
+        b == 62 -> OpRead { op: 3, next: cursor + 1 },
+        b == 61 -> OpRead { op: 5, next: cursor + 1 },
+        _ -> OpRead { op: 0, next: cursor + 1 }
+    };
+    result
+}
+
+// Classify a bare range feature name: 1=width, 2=height, 3=aspect-ratio, 0=other.
+machine range_feature_kind(
+    slice: @[u8]
+) -> u8
+    reaches none
+{
+    let start: u64 = |syntax|::skip(slice, 0);
+    let end: u64 = ident_end(slice, start);
+    let after: u64 = |syntax|::skip(slice, end);
+    let name: @[u8] = @slice[start..end];
+    let kind: u8 = match after == slice.length && end > start {
+        false -> 0,
+        true ->
+            match {
+                equal_ci(name, "width") -> 1,
+                equal_ci(name, "height") -> 2,
+                equal_ci(name, "aspect-ratio") -> 3,
+                _ -> 0
+            }
+    };
+    kind
+}
+
+// Evaluate a colon-form media feature (name : value).
+machine eval_colon_feature(
+    inner: @[u8],
+    colon: u64,
+    env: Environment
+) -> Outcome
+    requires colon < inner.length
+    reaches none
+{
+    let name_start: u64 = |syntax|::skip(@inner[..colon], 0);
+    let name_end: u64 = ident_end(@inner[..colon], name_start);
+    let after_name: u64 = |syntax|::skip(@inner[..colon], name_end);
+    let name: @[u8] = @inner[name_start..name_end];
+    let val_slice: @[u8] = @inner[colon + 1..];
+    let result: Outcome = match {
+        name_end <= name_start || after_name != colon -> Outcome::Invalid,
+        equal_ci(name, "width") -> compare_feature_value(env, 1, 5, val_slice),
+        equal_ci(name, "min-width") -> compare_feature_value(env, 1, 4, val_slice),
+        equal_ci(name, "max-width") -> compare_feature_value(env, 1, 2, val_slice),
+        equal_ci(name, "height") -> compare_feature_value(env, 2, 5, val_slice),
+        equal_ci(name, "min-height") -> compare_feature_value(env, 2, 4, val_slice),
+        equal_ci(name, "max-height") -> compare_feature_value(env, 2, 2, val_slice),
+        equal_ci(name, "aspect-ratio") -> compare_feature_value(env, 3, 5, val_slice),
+        equal_ci(name, "min-aspect-ratio") -> compare_feature_value(env, 3, 4, val_slice),
+        equal_ci(name, "max-aspect-ratio") -> compare_feature_value(env, 3, 2, val_slice),
+        equal_ci(name, "orientation") -> {
+            let v_start: u64 = |syntax|::skip(val_slice, 0);
+            let v_end: u64 = ident_end(val_slice, v_start);
+            let v_after: u64 = |syntax|::skip(val_slice, v_end);
+            let val: @[u8] = @val_slice[v_start..v_end];
+            match {
+                v_after != val_slice.length || v_end <= v_start -> Outcome::Invalid,
+                equal_ci(val, "portrait") -> Outcome::Match { matched: env.height_units >= env.width_units },
+                equal_ci(val, "landscape") -> Outcome::Match { matched: env.width_units > env.height_units },
+                _ -> Outcome::Invalid
+            }
+        },
+        _ -> Outcome::Unsupported
+    };
+    result
+}
+
+// Evaluate an MQ4 range-syntax media feature:
+//   <feature> <op> <value>
+//   <value> <op> <feature>
+//   <value1> <op1> <feature> <op2> <value2>
+machine eval_range_feature(
+    inner: @[u8],
+    op1_pos: u64,
+    env: Environment
+) -> Outcome
+    requires op1_pos < inner.length
+    reaches none
+{
+    let r1: OpRead = read_op(inner, op1_pos);
+    let left: @[u8] = @inner[..op1_pos];
+    let op2_pos: u64 = find_op(inner, r1.next);
+    let result: Outcome = match {
+        r1.op == 0 -> Outcome::Invalid,
+        op2_pos == inner.length -> {
+            let right: @[u8] = @inner[r1.next..];
+            let lk: u8 = range_feature_kind(left);
+            let rk: u8 = range_feature_kind(right);
+            match {
+                lk != 0 && rk == 0 -> compare_feature_value(env, lk, r1.op, right),
+                lk == 0 && rk != 0 -> compare_feature_value(env, rk, flip_op(r1.op), left),
+                _ -> Outcome::Unsupported
+            }
+        },
+        _ -> {
+            let r2: OpRead = read_op(inner, op2_pos);
+            let mid: @[u8] = @inner[r1.next..op2_pos];
+            let right: @[u8] = @inner[r2.next..];
+            let extra_op: u64 = find_op(inner, r2.next);
+            let mk: u8 = range_feature_kind(mid);
+            let both_less: bool8 = (r1.op == 1 || r1.op == 2) && (r2.op == 1 || r2.op == 2);
+            let both_greater: bool8 = (r1.op == 3 || r1.op == 4) && (r2.op == 3 || r2.op == 4);
+            match {
+                r2.op == 0 || extra_op != inner.length || (!both_less && !both_greater) -> Outcome::Invalid,
+                mk == 0 -> Outcome::Unsupported,
+                _ -> {
+                    let c1: Outcome = compare_feature_value(env, mk, flip_op(r1.op), left);
+                    let c2: Outcome = compare_feature_value(env, mk, r2.op, right);
+                    match c1 {
+                        Outcome::Match { matched as m1 } ->
+                            match c2 {
+                                Outcome::Match { matched as m2 } -> Outcome::Match { matched: m1 && m2 },
+                                Outcome::Invalid -> Outcome::Invalid,
+                                Outcome::Unsupported -> Outcome::Unsupported
+                            },
+                        Outcome::Invalid -> Outcome::Invalid,
+                        Outcome::Unsupported -> Outcome::Unsupported
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Evaluate a single parenthesized media feature (without surrounding parens).
+machine eval_feature(
+    inner: @[u8],
+    env: Environment
+) -> Outcome
+    reaches none
+{
+    let colon: u64 = find_colon(inner, 0);
+    let op_pos: u64 = find_op(inner, 0);
+    let result: Outcome = match {
+        colon < inner.length && op_pos < inner.length -> Outcome::Invalid,
+        colon < inner.length -> eval_colon_feature(inner, colon, env),
+        op_pos < inner.length -> eval_range_feature(inner, op_pos, env),
+        _ -> {
+            let start: u64 = |syntax|::skip(inner, 0);
+            let end: u64 = ident_end(inner, start);
+            let after: u64 = |syntax|::skip(inner, end);
+            let name: @[u8] = @inner[start..end];
+            match {
+                end <= start || after != inner.length -> Outcome::Invalid,
+                equal_ci(name, "width") -> Outcome::Match { matched: env.width_units > 0 },
+                equal_ci(name, "height") -> Outcome::Match { matched: env.height_units > 0 },
+                equal_ci(name, "orientation") -> Outcome::Match { matched: true },
+                equal_ci(name, "aspect-ratio") -> Outcome::Match { matched: env.width_units > 0 && env.height_units > 0 },
+                _ -> Outcome::Unsupported
+            }
+        }
+    };
+    result
+}
+
+// Check whether the interior of (...) begins a nested <media-condition> rather than a <media-feature>.
+machine is_nested_condition(
+    inner: @[u8]
+) -> bool8
+    reaches none
+{
+    let start: u64 = |syntax|::skip(inner, 0);
+    let nested: bool8 = match {
+        start >= inner.length -> false,
+        inner[start] == 40 -> true,
+        _ -> {
+            let end: u64 = ident_end(inner, start);
+            let after: u64 = |syntax|::skip(inner, end);
+            equal_ci(@inner[start..end], "not") && after < inner.length && inner[after] == 40
+        }
+    };
+    nested
+}
+
+machine apply_value(
+    frame: @mutable CondFrame,
+    val: bool8
+)
+    reaches none
+{
+    match !frame.has_value {
+        true -> {
+            frame.has_value = true;
+            frame.acc = val;
+        },
+        false ->
+            match frame.combinator {
+                1 -> {
+                    frame.acc = frame.acc && val;
+                },
+                2 -> {
+                    frame.acc = frame.acc || val;
+                },
+                _ -> {}
+            }
+    };
+}
+
+// 100% tail-recursive evaluator for <media-condition> using an explicit frame stack.
+machine eval_cond_loop(
+    input: @[u8],
+    env: Environment,
+    stack: @mutable [CondFrame],
+    depth: u64,
+    budget: u64
+) -> Outcome
+    requires depth <= stack.length
+    terminates by budget
+    reaches none
+{
+    let result: Outcome = match {
+        budget == 0 -> Outcome::Invalid,
+        depth == 0 -> Outcome::Invalid,
+        _ -> {
+            let top_idx: u64 = depth - 1;
+            let frame: CondFrame = stack[top_idx];
+            match frame.cursor > frame.stop || frame.stop > input.length {
+                true -> Outcome::Invalid,
+                false -> {
+                    let pos: u64 = |syntax|::skip(@input[..frame.stop], frame.cursor);
+                    match {
+                        pos == frame.stop ->
+                            match !frame.has_value {
+                                true -> Outcome::Invalid,
+                                false -> {
+                                    let val: bool8 = match frame.negate {
+                                        true -> !frame.acc,
+                                        false -> frame.acc
+                                    };
+                                    match top_idx == 0 {
+                                        true -> Outcome::Match { matched: val },
+                                        false -> {
+                                            apply_value(@mutable stack[top_idx - 1], val);
+                                            eval_cond_loop(input, env, stack, depth - 1, budget - 1)
+                                        }
+                                    }
+                                }
+                            },
+                        !frame.has_value -> {
+                            // Expecting first operand: optional "not" followed by "(".
+                            match input[pos] == 40 {
+                                true -> {
+                                    let close: u64 = find_matching_paren(@input[..frame.stop], pos + 1, 1);
+                                    match close >= frame.stop {
+                                        true -> Outcome::Invalid,
+                                        false -> {
+                                            let inner: @[u8] = @input[pos + 1..close];
+                                            stack[top_idx].cursor = close + 1;
+                                            match is_nested_condition(inner) {
+                                                true ->
+                                                    match depth >= stack.length {
+                                                        true -> Outcome::Invalid,
+                                                        false -> {
+                                                            stack[depth] = CondFrame {
+                                                                cursor: pos + 1,
+                                                                stop: close,
+                                                                negate: false,
+                                                                combinator: 0,
+                                                                allow_or: true,
+                                                                has_value: false,
+                                                                acc: false
+                                                            };
+                                                            eval_cond_loop(input, env, stack, depth + 1, budget - 1)
+                                                        }
+                                                    },
+                                                false ->
+                                                    match eval_feature(inner, env) {
+                                                        Outcome::Match { matched } -> {
+                                                            apply_value(@mutable stack[top_idx], matched);
+                                                            eval_cond_loop(input, env, stack, depth, budget - 1)
+                                                        },
+                                                        Outcome::Invalid -> Outcome::Invalid,
+                                                        Outcome::Unsupported -> Outcome::Unsupported
+                                                    }
+                                            }
+                                        }
+                                    }
+                                },
+                                false -> {
+                                    let word_end: u64 = ident_end(@input[..frame.stop], pos);
+                                    let after_word: u64 = |syntax|::skip(@input[..frame.stop], word_end);
+                                    match !frame.negate && equal_ci(@input[pos..word_end], "not") && after_word < frame.stop && input[after_word] == 40 {
+                                        true -> {
+                                            stack[top_idx].negate = true;
+                                            stack[top_idx].cursor = after_word;
+                                            eval_cond_loop(input, env, stack, depth, budget - 1)
+                                        },
+                                        false -> Outcome::Invalid
+                                    }
+                                }
+                            }
+                        },
+                        frame.negate -> Outcome::Invalid,
+                        _ -> {
+                            // Expecting "and" or "or" followed by "(".
+                            let kw_end: u64 = ident_end(@input[..frame.stop], pos);
+                            let after_kw: u64 = |syntax|::skip(@input[..frame.stop], kw_end);
+                            let kw: @[u8] = @input[pos..kw_end];
+                            let is_and: bool8 = equal_ci(kw, "and");
+                            let is_or: bool8 = equal_ci(kw, "or");
+                            match {
+                                after_kw >= frame.stop || input[after_kw] != 40 -> Outcome::Invalid,
+                                is_and && (frame.combinator == 0 || frame.combinator == 1) -> {
+                                    let close: u64 = find_matching_paren(@input[..frame.stop], after_kw + 1, 1);
+                                    match close >= frame.stop {
+                                        true -> Outcome::Invalid,
+                                        false -> {
+                                            let inner: @[u8] = @input[after_kw + 1..close];
+                                            stack[top_idx].combinator = 1;
+                                            stack[top_idx].cursor = close + 1;
+                                            match is_nested_condition(inner) {
+                                                true ->
+                                                    match depth >= stack.length {
+                                                        true -> Outcome::Invalid,
+                                                        false -> {
+                                                            stack[depth] = CondFrame {
+                                                                cursor: after_kw + 1,
+                                                                stop: close,
+                                                                negate: false,
+                                                                combinator: 0,
+                                                                allow_or: true,
+                                                                has_value: false,
+                                                                acc: false
+                                                            };
+                                                            eval_cond_loop(input, env, stack, depth + 1, budget - 1)
+                                                        }
+                                                    },
+                                                false ->
+                                                    match eval_feature(inner, env) {
+                                                        Outcome::Match { matched } -> {
+                                                            apply_value(@mutable stack[top_idx], matched);
+                                                            eval_cond_loop(input, env, stack, depth, budget - 1)
+                                                        },
+                                                        Outcome::Invalid -> Outcome::Invalid,
+                                                        Outcome::Unsupported -> Outcome::Unsupported
+                                                    }
+                                            }
+                                        }
+                                    }
+                                },
+                                is_or && frame.allow_or && (frame.combinator == 0 || frame.combinator == 2) -> {
+                                    let close: u64 = find_matching_paren(@input[..frame.stop], after_kw + 1, 1);
+                                    match close >= frame.stop {
+                                        true -> Outcome::Invalid,
+                                        false -> {
+                                            let inner: @[u8] = @input[after_kw + 1..close];
+                                            stack[top_idx].combinator = 2;
+                                            stack[top_idx].cursor = close + 1;
+                                            match is_nested_condition(inner) {
+                                                true ->
+                                                    match depth >= stack.length {
+                                                        true -> Outcome::Invalid,
+                                                        false -> {
+                                                            stack[depth] = CondFrame {
+                                                                cursor: after_kw + 1,
+                                                                stop: close,
+                                                                negate: false,
+                                                                combinator: 0,
+                                                                allow_or: true,
+                                                                has_value: false,
+                                                                acc: false
+                                                            };
+                                                            eval_cond_loop(input, env, stack, depth + 1, budget - 1)
+                                                        }
+                                                    },
+                                                false ->
+                                                    match eval_feature(inner, env) {
+                                                        Outcome::Match { matched } -> {
+                                                            apply_value(@mutable stack[top_idx], matched);
+                                                            eval_cond_loop(input, env, stack, depth, budget - 1)
+                                                        },
+                                                        Outcome::Invalid -> Outcome::Invalid,
+                                                        Outcome::Unsupported -> Outcome::Unsupported
+                                                    }
+                                            }
+                                        }
+                                    }
+                                },
+                                _ -> Outcome::Invalid
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine eval_condition(
+    input: @[u8],
+    allow_or: bool8,
+    env: Environment
+) -> Outcome
+    reaches none
+{
+    mutable stack: [CondFrame; MAX_PAREN_DEPTH];
+    stack[0] = CondFrame {
+        cursor: 0,
+        stop: input.length,
+        negate: false,
+        combinator: 0,
+        allow_or: allow_or,
+        has_value: false,
+        acc: false
+    };
+    eval_cond_loop(input, env, @mutable stack[..], 1, 512)
+}
+
+// Evaluate a single <media-query> (no top-level commas).
+machine eval_single_query(
+    query: @[u8],
+    env: Environment
+) -> Outcome
+    reaches none
+{
+    let start: u64 = |syntax|::skip(query, 0);
+    let result: Outcome = match {
+        start == query.length -> Outcome::Invalid,
+        query[start] == 40 -> eval_condition(@query[start..], true, env),
+        _ -> {
+            let w1_end: u64 = ident_end(query, start);
+            let after_w1: u64 = |syntax|::skip(query, w1_end);
+            let w1: @[u8] = @query[start..w1_end];
+            match {
+                w1_end <= start -> Outcome::Invalid,
+                // "not (...)" is a <media-condition> (negates parenthesized condition).
+                equal_ci(w1, "not") && after_w1 < query.length && query[after_w1] == 40 -> eval_condition(@query[start..], true, env),
+                _ -> {
+                    let has_not: bool8 = equal_ci(w1, "not");
+                    let has_only: bool8 = equal_ci(w1, "only");
+                    let type_start: u64 = match has_not || has_only {
+                        true -> after_w1,
+                        false -> start
+                    };
+                    let type_end: u64 = ident_end(query, type_start);
+                    let after_type: u64 = |syntax|::skip(query, type_end);
+                    let mtype: @[u8] = @query[type_start..type_end];
+                    let type_eval: Outcome = match {
+                        type_end <= type_start -> Outcome::Invalid,
+                        equal_ci(mtype, "all") || equal_ci(mtype, "screen") -> Outcome::Match { matched: true },
+                        equal_ci(mtype, "print") -> Outcome::Match { matched: false },
+                        equal_ci(mtype, "not") || equal_ci(mtype, "only") || equal_ci(mtype, "and") || equal_ci(mtype, "or") -> Outcome::Invalid,
+                        _ -> Outcome::Unsupported
+                    };
+                    match type_eval {
+                        Outcome::Invalid -> Outcome::Invalid,
+                        Outcome::Unsupported -> Outcome::Unsupported,
+                        Outcome::Match { matched as type_matched } ->
+                            match after_type == query.length {
+                                true ->
+                                    Outcome::Match {
+                                        matched: match has_not {
+                                            true -> !type_matched,
+                                            false -> type_matched
+                                        }
+                                    },
+                                false -> {
+                                    let and_end: u64 = ident_end(query, after_type);
+                                    let after_and: u64 = |syntax|::skip(query, and_end);
+                                    match !equal_ci(@query[after_type..and_end], "and") || after_and >= query.length {
+                                        true -> Outcome::Invalid,
+                                        false ->
+                                            match eval_condition(@query[after_and..], false, env) {
+                                                Outcome::Match { matched as cond_matched } -> {
+                                                    let combined: bool8 = type_matched && cond_matched;
+                                                    Outcome::Match {
+                                                        matched: match has_not {
+                                                            true -> !combined,
+                                                            false -> combined
+                                                        }
+                                                    }
+                                                },
+                                                Outcome::Invalid -> Outcome::Invalid,
+                                                Outcome::Unsupported -> Outcome::Unsupported
+                                            }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Find next top-level comma (paren depth 0), skipping comments.
+machine find_comma(
+    input: @[u8],
+    cursor: u64,
+    depth: u64
+) -> u64
+    requires cursor <= input.length, depth <= MAX_PAREN_DEPTH
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == input.length -> input.length,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> find_comma(input, after, depth),
+                false -> input.length
+            }
+        },
+        input[cursor] == 40 ->
+            match depth >= MAX_PAREN_DEPTH {
+                true -> input.length,
+                false -> find_comma(input, cursor + 1, depth + 1)
+            },
+        input[cursor] == 41 ->
+            match depth > 0 {
+                true -> find_comma(input, cursor + 1, depth - 1),
+                false -> input.length
+            },
+        input[cursor] == 44 && depth == 0 -> cursor,
+        _ -> find_comma(input, cursor + 1, depth)
+    };
+    result
+}
+
+machine eval_list(
+    prelude: @[u8],
+    cursor: u64,
+    any_matched: bool8,
+    env: Environment
+) -> Outcome
+    requires cursor <= prelude.length
+    terminates by prelude.length - cursor
+    reaches none
+{
+    let comma: u64 = find_comma(prelude, cursor, 0);
+    let item: Outcome = eval_single_query(@prelude[cursor..comma], env);
+    let result: Outcome = match item {
+        Outcome::Invalid -> Outcome::Invalid,
+        Outcome::Unsupported -> Outcome::Unsupported,
+        Outcome::Match { matched } -> {
+            let next_any: bool8 = any_matched || matched;
+            match comma == prelude.length {
+                true -> Outcome::Match { matched: next_any },
+                false ->
+                    match comma + 1 == prelude.length {
+                        true -> Outcome::Invalid,
+                        false -> eval_list(prelude, comma + 1, next_any, env)
+                    }
+            }
+        }
+    };
+    result
+}
+
+// Evaluate an @media prelude (bytes between "@media" and "{").
+// An empty prelude matches unconditionally per Media Queries Level 4.
+public machine evaluate(
+    prelude: @[u8],
+    env: Environment
+) -> Outcome
+    reaches none
+{
+    let start: u64 = |syntax|::skip(prelude, 0);
+    let result: Outcome = match start == prelude.length {
+        true -> Outcome::Match { matched: true },
+        false -> eval_list(prelude, start, false, env)
+    };
+    result
+}
