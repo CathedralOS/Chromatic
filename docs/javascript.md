@@ -609,8 +609,16 @@ completion to Undefined on entry, evaluates conditions via `LoopBranch` or
 `LoopBack` (and `for` init/update expressions via `Init`) while preserving the
 previous completion value and its live string units, and supports `var`
 initializations, omitted clauses, nested blocks, empty bodies and unlabeled
-`break` and `continue` statements (diagnosing bare `break` or `continue` outside
-a loop as an early SyntaxError). A `try`/`catch`/`finally` statement records
+`break` and `continue` statements (diagnosing bare `break` outside loops and
+`switch` or bare `continue` outside a loop as an early SyntaxError). A
+`switch` statement records `SwitchEnter`/`SwitchCase`/`SwitchDefault`/`SwitchEnd`
+spans and maintains a 64-deep switch stack at runtime: it saves the discriminant
+in `env_units`, evaluates `case` expressions lazily in source order (including
+clauses after `default:`) using ECMAScript `IsStrictlyEqual` (`===`), falls
+through matched clauses without re-evaluating subsequent `case` expressions,
+diagnoses duplicate `default:` clauses and misplaced `case`/`default` tokens as
+early SyntaxErrors, and unwinds enclosing `try`/`finally` and switch frames on
+`break`, `continue`, and `throw`. A `try`/`catch`/`finally` statement records
 `TryEnter`/`TryEnd`/`CatchEnter`/`CatchEnd`/`FinallyEnd` spans and maintains a
 64-deep handler stack at runtime: `catch (id)` pushes a lexical shadowing slot
 (supporting Annex B.3.5 `var` re-declarations and optional parameterless
@@ -620,8 +628,8 @@ and abrupt completions in `finally` override pending completions. Destructuring
 catch parameters remain `Unsupported`. Execution is bounded to 8,192 steps per
 Script so non-terminating loops fail closed with `Limit`. A later syntax error
 still prevents execution. Lexical `let`/`const` declarations,
-`for-in`/`for-of`/`switch` statements, labeled jumps, calls, objects, error
-objects, event dispatch and page access remain unavailable.
+`for-in`/`for-of` loops, labeled jumps, calls, objects, error objects, event
+dispatch and page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
 separate build profile. It uses the expression wire format for normal
