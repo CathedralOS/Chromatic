@@ -1,6 +1,7 @@
 use subsystems/css/sheet.omg;
 use subsystems/css/size.omg;
 use subsystems/css/declarations.omg;
+use subsystems/css/variables.omg;
 use subsystems/dom/tree.omg;
 use subsystems/dom/traversal.omg;
 use subsystems/dom/fields.omg;
@@ -9,18 +10,22 @@ use subsystems/dom/fields.omg;
 // until visited. The next link gives document order after reparenting.
 public data Row [copy] {
     style: |declarations|::Style;
+    custom_env: u64;
     rejected: bool8;
     visited: bool8;
     loaded_sheet: bool8;
     next: u64;
 }
 
+const MAX_ELEMENT_MATCHES: u64 = 128;
+
 machine element(
     winners: @mutable |declarations|::Winners,
     name: @[u8],
     attrs: @[u8],
     parent: |declarations|::Style,
-    initial: u32
+    initial: u32,
+    custom_env: u64
 ) -> Row
     reaches none
 {
@@ -32,6 +37,7 @@ machine element(
     };
     Row {
         style: resolved.style,
+        custom_env: custom_env,
         rejected: resolved.rejected,
         visited: true,
         loaded_sheet: false,
@@ -39,11 +45,177 @@ machine element(
     }
 }
 
+machine collect_matched_customs(
+    rules: @[|sheet|::Rule],
+    matches: @[|sheet|::Match],
+    bytes: @[u8],
+    pending: @mutable |variables|::Pending,
+    match_index: u64
+)
+    requires match_index <= matches.length
+    terminates by matches.length - match_index
+    reaches none
+{
+    let more: bool8 = match_index < matches.length;
+    match more {
+        true -> {
+            let hit: |sheet|::Match = matches[match_index];
+            match hit.rule_index < rules.length {
+                true -> {
+                    let rule: |sheet|::Rule = rules[hit.rule_index];
+                    match rule.has_custom {
+                        true -> {
+                            |variables|::collect_customs(pending, bytes, rule.decl_start, rule.decl_stop, hit.specificity);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    pending.rejected = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> collect_matched_customs(rules, matches, bytes, pending, match_index + 1),
+        false -> {}
+    }
+}
+
+machine replay_matched_rules(
+    rules: @[|sheet|::Rule],
+    matches: @[|sheet|::Match],
+    bytes: @[u8],
+    var_store: @|variables|::Store,
+    elem_env: u64,
+    winners: @mutable |declarations|::Winners,
+    match_index: u64
+)
+    requires match_index <= matches.length
+    terminates by matches.length - match_index
+    reaches none
+{
+    let more: bool8 = match_index < matches.length;
+    match more {
+        true -> {
+            let hit: |sheet|::Match = matches[match_index];
+            match hit.rule_index < rules.length {
+                true -> {
+                    let rule: |sheet|::Rule = rules[hit.rule_index];
+                    match {
+                        !rule.has_var -> {
+                            |declarations|::cascade(winners, rule.values, hit.specificity);
+                        },
+                        rule.decl_start <= rule.decl_stop && rule.decl_stop <= bytes.length -> {
+                            let expanded: |declarations|::Winners = |declarations|::parse_with_vars(
+                                @bytes[rule.decl_start..rule.decl_stop],
+                                var_store,
+                                bytes,
+                                elem_env
+                            );
+                            |declarations|::cascade(winners, expanded, hit.specificity);
+                        },
+                        _ -> {
+                            winners.rejected = true;
+                        }
+                    };
+                },
+                false -> {
+                    winners.rejected = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> replay_matched_rules(rules, matches, bytes, var_store, elem_env, winners, match_index + 1),
+        false -> {}
+    }
+}
+
+machine resolve_element_with_vars(
+    rules: @[|sheet|::Rule],
+    matches: @[|sheet|::Match],
+    summary: |sheet|::MatchSummary,
+    bytes: @[u8],
+    var_store: @mutable |variables|::Store,
+    parent_env: u64,
+    name: @[u8],
+    attrs_start: u64,
+    attrs_stop: u64,
+    parent: |declarations|::Style,
+    initial: u32,
+    initial_winners: @mutable |declarations|::Winners
+) -> Row
+    requires attrs_start <= attrs_stop, attrs_stop <= bytes.length
+    reaches none
+{
+    let attrs: @[u8] = @bytes[attrs_start..attrs_stop];
+    let style_rel_start: u64 = |fields|::value(attrs, "style", 0);
+    let style_rel_stop: u64 = |fields|::separator(attrs, style_rel_start);
+    let inline_slice: @[u8] = @attrs[style_rel_start..style_rel_stop];
+    let inline_signal: bool8 = |variables|::has_inline_custom_or_var(inline_slice);
+    let need_custom: bool8 = summary.has_custom || inline_signal;
+    let need_var: bool8 = summary.has_var || inline_signal;
+    let result: Row = match !need_custom && !need_var {
+        true -> element(initial_winners, name, attrs, parent, initial, parent_env),
+        false -> {
+            mutable pending: |variables|::Pending;
+            let elem_env: u64 = match need_custom {
+                false -> parent_env,
+                true -> {
+                    collect_matched_customs(rules, matches, bytes, @mutable pending, 0);
+                    match inline_signal && attrs_start + style_rel_stop <= bytes.length {
+                        true -> {
+                            |variables|::collect_customs(@mutable pending, bytes, attrs_start + style_rel_start, attrs_start + style_rel_stop, 16777216);
+                        },
+                        false -> {}
+                    };
+                    |variables|::commit_element(var_store, @mutable pending, bytes, parent_env)
+                }
+            };
+            let var_failed: bool8 = summary.overflow || pending.rejected || var_store.overflow;
+            match !need_var {
+                true -> {
+                    mutable row: Row = element(initial_winners, name, attrs, parent, initial, elem_env);
+                    row.rejected = row.rejected || var_failed;
+                    row
+                },
+                false -> {
+                    mutable fresh_winners: |declarations|::Winners;
+                    replay_matched_rules(rules, matches, bytes, var_store, elem_env, @mutable fresh_winners, 0);
+                    let resolved: |declarations|::Result = |declarations|::finish_with_vars(
+                        @mutable fresh_winners,
+                        inline_slice,
+                        var_store,
+                        bytes,
+                        elem_env,
+                        parent,
+                        initial,
+                        name == "body"
+                    );
+                    Row {
+                        style: resolved.style,
+                        custom_env: elem_env,
+                        rejected: resolved.rejected || var_failed,
+                        visited: true,
+                        loaded_sheet: false,
+                        next: 0
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
 machine visit(
     nodes: @[|tree|::Node],
     bytes: @[u8],
     rows: @mutable [Row],
     rules: @[|sheet|::Rule],
+    var_store: @mutable |variables|::Store,
     initial: u32,
     pos: |traversal|::Position,
     remaining: u64
@@ -63,6 +235,7 @@ machine visit(
                 node.parent >= rows.length || !rows[node.parent].visited -> false,
                 _ -> {
                     let parent: |declarations|::Style = rows[node.parent].style;
+                    let parent_env: u64 = rows[node.parent].custom_env;
                     let next: |traversal|::Position = |traversal|::next(nodes, pos, 0);
                     match {
                         !(node.kind in |tree|::Kind::Element) -> {
@@ -117,26 +290,53 @@ machine visit(
                                     foreground: parent.foreground,
                                     background: 0
                                 },
+                                custom_env: parent_env,
                                 rejected: false,
                                 visited: true,
                                 loaded_sheet: false,
                                 next: next.index
                             };
-                            visit(nodes, bytes, rows, rules, initial, next, remaining - 1)
+                            visit(nodes, bytes, rows, rules, var_store, initial, next, remaining - 1)
                         },
                         node.start > node.name_end -> false,
                         node.name_end >= node.stop || node.stop > bytes.length -> false,
                         _ -> {
                             let name: @[u8] = @bytes[node.start..node.name_end];
-                            let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
                             mutable winners: |declarations|::Winners;
+                            mutable matches: [|sheet|::Match; MAX_ELEMENT_MATCHES];
+                            let summary: |sheet|::MatchSummary = |sheet|::apply_tracking(
+                                rules,
+                                nodes,
+                                bytes,
+                                id,
+                                @mutable winners,
+                                @mutable matches[..],
+                                0,
+                                0,
+                                false,
+                                false,
+                                false
+                            );
                             match {
                                 rules.length != 0 && !(node.space in |tree|::Space::Html) -> false,
-                                !|sheet|::apply(rules, nodes, bytes, id, @mutable winners, 0) -> false,
+                                !summary.ok || summary.count > matches.length -> false,
                                 _ -> {
-                                    rows[id] = element(@mutable winners, name, attrs, parent, initial);
+                                    rows[id] = resolve_element_with_vars(
+                                        rules,
+                                        @matches[..summary.count],
+                                        summary,
+                                        bytes,
+                                        var_store,
+                                        parent_env,
+                                        name,
+                                        node.name_end + 1,
+                                        node.stop,
+                                        parent,
+                                        initial,
+                                        @mutable winners
+                                    );
                                     rows[id].next = next.index;
-                                    visit(nodes, bytes, rows, rules, initial, next, remaining - 1)
+                                    visit(nodes, bytes, rows, rules, var_store, initial, next, remaining - 1)
                                 }
                             }
                         }
@@ -163,6 +363,7 @@ public machine resolve(
         nodes.length == 0 || rows.length != nodes.length -> false,
         _ -> {
             let pos: |traversal|::Position = |traversal|::document(nodes);
+            mutable var_store: |variables|::Store;
             rows[0] = Row {
                 style: |declarations|::Style {
                     display: |declarations|::Display::Default,
@@ -214,12 +415,13 @@ public machine resolve(
                     foreground: initial,
                     background: 0
                 },
+                custom_env: 0,
                 rejected: false,
                 visited: true,
                 loaded_sheet: false,
                 next: pos.index
             };
-            visit(nodes, bytes, rows, rules, initial, pos, nodes.length - 1)
+            visit(nodes, bytes, rows, rules, @mutable var_store, initial, pos, nodes.length - 1)
         }
     };
     ok

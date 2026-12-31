@@ -16,8 +16,25 @@ use {system}/virtual_memory/virtual_memory.omg;
 public data Rule [copy] {
     start: u64;
     stop: u64;
+    decl_start: u64;
+    decl_stop: u64;
     has_combinators: bool8;
+    has_custom: bool8;
+    has_var: bool8;
     values: |declarations|::Winners;
+}
+
+public data Match [copy] {
+    rule_index: u64;
+    specificity: u64;
+}
+
+public data MatchSummary [copy] {
+    ok: bool8;
+    count: u64;
+    has_custom: bool8;
+    has_var: bool8;
+    overflow: bool8;
 }
 
 const MAX_RULES: u64 = 1024;
@@ -171,7 +188,7 @@ machine parse(
             let selector: @[u8] = @bytes[start..stop];
             let has_combinators: bool8 = |lex|::relationships(selector, 0);
             let valid: bool8 = match has_combinators {
-                false -> |selectors|::match_list(selector, "html", "") != 0,
+                false -> |selectors|::match_list_root(selector, "html", "", true) != 0,
                 true -> {
                     mutable parts: [Part; MAX_PARTS];
                     split_selector(selector, @mutable parts[..]) != 0
@@ -188,7 +205,11 @@ machine parse(
                             let rule: Rule = Rule {
                                 start: start,
                                 stop: stop,
+                                decl_start: stop + 1,
+                                decl_stop: end,
                                 has_combinators: has_combinators,
+                                has_custom: values.has_custom,
+                                has_var: values.has_var,
                                 values: values
                             };
                             match {
@@ -346,7 +367,7 @@ machine match_compound(
             match {
                 !(node.kind in |tree|::Kind::Element) || !(node.space in |tree|::Space::Html) -> 1,
                 node.start > node.name_end || node.name_end >= node.stop || node.stop > bytes.length -> 0,
-                _ -> |selectors|::match_list(selector, @bytes[node.start..node.name_end], @bytes[node.name_end + 1..node.stop])
+                _ -> |selectors|::match_list_root(selector, @bytes[node.start..node.name_end], @bytes[node.name_end + 1..node.stop], node.parent == 0)
             }
         }
     };
@@ -597,4 +618,81 @@ public machine apply(
         }
     };
     ok
+}
+
+public machine apply_tracking(
+    rules: @[Rule],
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    winners: @mutable |declarations|::Winners,
+    matches: @mutable [Match],
+    rule_index: u64,
+    match_count: u64,
+    has_custom: bool8,
+    has_var: bool8,
+    overflow: bool8
+) -> MatchSummary
+    requires rule_index <= rules.length, match_count <= matches.length
+    terminates by rules.length - rule_index
+    reaches none
+{
+    let result: MatchSummary = match rule_index == rules.length {
+        true -> MatchSummary {
+                ok: true,
+                count: match_count,
+                has_custom: has_custom,
+                has_var: has_var,
+                overflow: overflow
+            },
+        false -> {
+            let rule: Rule = rules[rule_index];
+            match {
+                rule.start > rule.stop || rule.stop > bytes.length ->
+                    MatchSummary {
+                        ok: false,
+                        count: match_count,
+                        has_custom: has_custom,
+                        has_var: has_var,
+                        overflow: overflow
+                    },
+                _ -> {
+                    let selector: @[u8] = @bytes[rule.start..rule.stop];
+                    let score: u64 = match rule.has_combinators {
+                        false -> match_compound(nodes, bytes, selector, id),
+                        true -> match_complex(nodes, bytes, selector, id)
+                    };
+                    match score == 0 {
+                        true -> MatchSummary {
+                                ok: false,
+                                count: match_count,
+                                has_custom: has_custom,
+                                has_var: has_var,
+                                overflow: overflow
+                            },
+                        false -> {
+                            let next_count: u64 = match score >= 2 {
+                                true -> {
+                                    |declarations|::cascade(winners, rule.values, score - 2);
+                                    match match_count < matches.length {
+                                        true -> {
+                                            matches[match_count] = Match { rule_index: rule_index, specificity: score - 2 };
+                                            match_count + 1
+                                        },
+                                        false -> match_count
+                                    }
+                                },
+                                false -> match_count
+                            };
+                            let next_overflow: bool8 = overflow || (score >= 2 && match_count >= matches.length);
+                            let next_custom: bool8 = has_custom || (score >= 2 && rule.has_custom);
+                            let next_var: bool8 = has_var || (score >= 2 && rule.has_var);
+                            apply_tracking(rules, nodes, bytes, id, winners, matches, rule_index + 1, next_count, next_custom, next_var, next_overflow)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
 }

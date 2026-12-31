@@ -1,0 +1,1481 @@
+use subsystems/css/syntax.omg;
+use subsystems/infra/ascii.omg;
+
+// Bounded CSS Custom Properties (--*) and var() substitution per CSS Variables Level 1.
+// Custom property values are substituted at computed-value time on the declaring element
+// and stored in a persistent linked arena chained onto the parent element's environment.
+
+public const MAX_BINDINGS: u64 = 256;
+public const MAX_TEXT: u64 = 8192;
+public const MAX_LOCAL_VARS: u64 = 32;
+public const MAX_EXPANDED: u64 = 512;
+public const MAX_DEPTH: u64 = 16;
+
+public data Binding [copy] {
+    prev: u64;
+    name_start: u64;
+    name_stop: u64;
+    val_start: u64;
+    val_stop: u64;
+    valid: bool8;
+}
+
+public data Store {
+    bindings: [Binding; 256];
+    count: u64;
+    text: [u8; 8192];
+    text_used: u64;
+    overflow: bool8;
+}
+
+// state: 0 = unresolved, 1 = visiting (active on DFS stack), 2 = resolved valid, 3 = resolved invalid.
+public data PendingEntry [copy] {
+    name_start: u64;
+    name_stop: u64;
+    val_start: u64;
+    val_stop: u64;
+    important: bool8;
+    specificity: u64;
+    state: u8;
+    res_start: u64;
+    res_stop: u64;
+}
+
+public data Pending {
+    entries: [PendingEntry; 32];
+    count: u64;
+    rejected: bool8;
+}
+
+public data ValueSplit [copy] {
+    start: u64;
+    stop: u64;
+    important: bool8;
+    valid: bool8;
+}
+
+public data ExpandOutcome [copy] {
+    case Valid(length: u64);
+    case Invalid;
+    case SyntaxError;
+    case Limit;
+}
+
+data LookupResult [copy] {
+    case Found(start: u64, stop: u64);
+    case GuaranteedInvalid;
+    case Missing;
+}
+
+data ScanCheck [copy] {
+    bang_pos: u64;
+    found_bang: bool8;
+    valid: bool8;
+}
+
+data ExpandFrame [copy] {
+    resume_cursor: u64;
+    resume_stop: u64;
+}
+
+// Explicit DFS stack frame for resolving pending custom properties without non-tail recursion.
+data ResolveFrame [copy] {
+    entry_index: u64;
+    is_fallback: bool8;
+    cursor: u64;
+    stop: u64;
+    out_base: u64;
+    out_cursor: u64;
+}
+
+data DfsOutcome [copy] {
+    case Done;
+    case SyntaxError;
+    case Limit;
+}
+
+data CopyResult [copy] {
+    ok: bool8;
+    cursor: u64;
+}
+
+machine is_ident_byte(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 45 || byte == 95
+}
+
+machine all_ident_bytes(
+    name: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= name.length
+    terminates by name.length - cursor
+    reaches none
+{
+    let ok: bool8 = match {
+        cursor == name.length -> true,
+        !is_ident_byte(name[cursor]) -> false,
+        _ -> all_ident_bytes(name, cursor + 1)
+    };
+    ok
+}
+
+// Custom property names are case-sensitive ASCII dashed identifiers (--<ident>).
+public machine is_custom_name(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match name.length >= 3 && name[0] == 45 && name[1] == 45 {
+        true -> all_ident_bytes(name, 2),
+        false -> false
+    };
+    ok
+}
+
+// Check whether a slice starts with ASCII case-insensitive "var(" at cursor
+// without being immediately preceded by an identifier character.
+machine is_var_call(
+    input: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= input.length
+    reaches none
+{
+    let preceded: bool8 = cursor > 0 && is_ident_byte(input[cursor - 1]);
+    let ok: bool8 = match !preceded && input.length - cursor >= 4 {
+        true ->
+            |ascii|::lower(input[cursor]) == 118 && |ascii|::lower(input[cursor + 1]) == 97 && |ascii|::lower(input[cursor + 2]) == 114 && input[cursor + 3] == 40,
+        false -> false
+    };
+    ok
+}
+
+machine scan_contains_var(
+    input: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: bool8 = match {
+        cursor == input.length -> false,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> scan_contains_var(input, after),
+                false -> false
+            }
+        },
+        is_var_call(input, cursor) -> true,
+        _ -> scan_contains_var(input, cursor + 1)
+    };
+    result
+}
+
+public machine contains_var(
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_contains_var(input, 0)
+}
+
+// Fast check for whether an inline style attribute might contain --* or var(.
+machine scan_inline_signal(
+    input: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: bool8 = match {
+        cursor == input.length -> false,
+        input.length - cursor >= 2 && input[cursor] == 45 && input[cursor + 1] == 45 -> true,
+        is_var_call(input, cursor) -> true,
+        _ -> scan_inline_signal(input, cursor + 1)
+    };
+    result
+}
+
+public machine has_inline_custom_or_var(
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_inline_signal(input, 0)
+}
+
+machine match_important_word(
+    input: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= input.length
+    reaches none
+{
+    let ok: bool8 = match input.length - cursor >= 9 {
+        true -> {
+            mutable word: [u8; 9];
+            let count: u64 = |syntax|::fold(@input[cursor..cursor + 9], @mutable word[..], 0);
+            let after: u64 = |syntax|::skip(input, cursor + 9);
+            @word[..count] == "important" && after == input.length
+        },
+        false -> false
+    };
+    ok
+}
+
+// Trim trailing CSS whitespace and comments from input[start..input.length].
+machine trim_end(
+    input: @[u8],
+    start: u64,
+    cursor: u64,
+    last_non_trivia: u64
+) -> u64
+    requires start <= cursor, cursor <= input.length, start <= last_non_trivia, last_non_trivia <= cursor
+    ensures start <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == input.length -> last_non_trivia,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> trim_end(input, start, after, last_non_trivia),
+                false -> input.length
+            }
+        },
+        |ascii|::space(input[cursor]) -> trim_end(input, start, cursor + 1, last_non_trivia),
+        _ -> trim_end(input, start, cursor + 1, cursor + 1)
+    };
+    result
+}
+
+// Find a top-level '!' (depth 0) while checking balanced parentheses and rejecting
+// unsupported characters (quotes, backslashes, at-signs, braces, brackets, semicolons).
+machine scan_value_balance(
+    input: @[u8],
+    cursor: u64,
+    paren_depth: u64
+) -> ScanCheck
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let bad: ScanCheck = ScanCheck { bang_pos: 0, found_bang: false, valid: false };
+    let result: ScanCheck = match {
+        cursor == input.length -> ScanCheck {
+                bang_pos: input.length,
+                found_bang: false,
+                valid: paren_depth == 0
+            },
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> scan_value_balance(input, after, paren_depth),
+                false -> bad
+            }
+        },
+        input[cursor] == 34 || input[cursor] == 39 || input[cursor] == 92 || input[cursor] == 64 || input[cursor] == 59 || input[cursor] == 123 || input[cursor] == 125 || input[cursor] == 91 || input[cursor] == 93 ->
+            bad,
+        input[cursor] == 40 ->
+            match paren_depth >= MAX_DEPTH {
+                true -> bad,
+                false -> scan_value_balance(input, cursor + 1, paren_depth + 1)
+            },
+        input[cursor] == 41 ->
+            match paren_depth == 0 {
+                true -> bad,
+                false -> scan_value_balance(input, cursor + 1, paren_depth - 1)
+            },
+        input[cursor] == 33 && paren_depth == 0 -> ScanCheck { bang_pos: cursor, found_bang: true, valid: true },
+        _ -> scan_value_balance(input, cursor + 1, paren_depth)
+    };
+    result
+}
+
+// Split a raw declaration value (after ':') into trimmed content bounds and optional !important.
+public machine split_priority(
+    input: @[u8]
+) -> ValueSplit
+    reaches none
+{
+    let bad: ValueSplit = ValueSplit { start: 0, stop: 0, important: false, valid: false };
+    let start: u64 = |syntax|::skip(input, 0);
+    let check: ScanCheck = scan_value_balance(input, start, 0);
+    let result: ValueSplit = match {
+        !check.valid -> bad,
+        check.found_bang -> {
+            let bang: u64 = check.bang_pos;
+            match bang < start || bang >= input.length {
+                true -> bad,
+                false -> {
+                    let word_start: u64 = |syntax|::skip(input, bang + 1);
+                    match match_important_word(input, word_start) {
+                        false -> bad,
+                        true -> {
+                            let stop: u64 = trim_end(@input[..bang], start, start, start);
+                            ValueSplit { start: start, stop: stop, important: true, valid: true }
+                        }
+                    }
+                }
+            }
+        },
+        _ -> {
+            let stop: u64 = trim_end(input, start, start, start);
+            ValueSplit { start: start, stop: stop, important: false, valid: true }
+        }
+    };
+    result
+}
+
+// Find the matching ')' for an open '(' starting at cursor (depth = 1).
+// Returns input.length if not found.
+machine find_matching_paren(
+    input: @[u8],
+    cursor: u64,
+    depth: u64
+) -> u64
+    requires cursor <= input.length, depth > 0, depth <= MAX_DEPTH
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == input.length -> input.length,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> find_matching_paren(input, after, depth),
+                false -> input.length
+            }
+        },
+        input[cursor] == 40 ->
+            match depth >= MAX_DEPTH {
+                true -> input.length,
+                false -> find_matching_paren(input, cursor + 1, depth + 1)
+            },
+        input[cursor] == 41 ->
+            match depth == 1 {
+                true -> cursor,
+                false -> find_matching_paren(input, cursor + 1, depth - 1)
+            },
+        _ -> find_matching_paren(input, cursor + 1, depth)
+    };
+    result
+}
+
+// Read the custom property name token inside var(...), stopping at whitespace, ',', ')', or comment.
+machine var_name_end(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let stop: u64 = match {
+        cursor == input.length || |ascii|::space(input[cursor]) || input[cursor] == 44 || input[cursor] == 41 || input[cursor] == 47 -> cursor,
+        _ -> var_name_end(input, cursor + 1)
+    };
+    stop
+}
+
+// Validate every var(...) occurrence in a single tail-recursive linear scan.
+// Parenthesis balance and nesting depth <= MAX_DEPTH are already verified by split_priority.
+machine validate_vars_in(
+    input: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let ok: bool8 = match {
+        cursor == input.length -> true,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> validate_vars_in(input, after),
+                false -> false
+            }
+        },
+        input.length - cursor >= 4 && is_var_call(input, cursor) -> {
+            let close: u64 = find_matching_paren(input, cursor + 4, 1);
+            match close >= input.length {
+                true -> false,
+                false -> {
+                    let inner: @[u8] = @input[..close];
+                    let name_start: u64 = |syntax|::skip(inner, cursor + 4);
+                    let name_stop: u64 = var_name_end(inner, name_start);
+                    let after_name: u64 = |syntax|::skip(inner, name_stop);
+                    match {
+                        name_stop <= name_start || !is_custom_name(@inner[name_start..name_stop]) -> false,
+                        after_name == close -> validate_vars_in(input, close + 1),
+                        after_name < close && inner[after_name] == 44 -> validate_vars_in(input, after_name + 1),
+                        _ -> false
+                    }
+                }
+            }
+        },
+        _ -> validate_vars_in(input, cursor + 1)
+    };
+    ok
+}
+
+// Validate a custom property declaration's raw value (after ':').
+public machine validate_custom_value(
+    raw_value: @[u8]
+) -> bool8
+    reaches none
+{
+    let split: ValueSplit = split_priority(raw_value);
+    let ok: bool8 = match {
+        !split.valid || split.start > split.stop || split.stop > raw_value.length -> false,
+        split.start == split.stop -> false,
+        _ -> validate_vars_in(@raw_value[split.start..split.stop], 0)
+    };
+    ok
+}
+
+// Validate a standard property declaration's raw value that contains var(...).
+public machine validate_var_value(
+    raw_value: @[u8]
+) -> bool8
+    reaches none
+{
+    let split: ValueSplit = split_priority(raw_value);
+    let ok: bool8 = match {
+        !split.valid || split.start > split.stop || split.stop > raw_value.length -> false,
+        split.start == split.stop -> false,
+        _ -> validate_vars_in(@raw_value[split.start..split.stop], 0)
+    };
+    ok
+}
+
+// Check case-insensitive CSS-wide keyword on a custom property value.
+machine match_keyword_ci(
+    input: @[u8],
+    word: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable lower: [u8; 16];
+    let matched: bool8 = match input.length == word.length && input.length <= lower.length {
+        true -> {
+            let count: u64 = |syntax|::fold(input, @mutable lower[..input.length], 0);
+            @lower[..count] == word
+        },
+        false -> false
+    };
+    matched
+}
+
+// Look up a custom property name in the persistent Store starting from env_id.
+machine lookup_store(
+    store: @Store,
+    bytes: @[u8],
+    env_id: u64,
+    name: @[u8],
+    remaining: u64
+) -> LookupResult
+    terminates by remaining
+    reaches none
+{
+    let result: LookupResult = match {
+        env_id == 0 || remaining == 0 -> LookupResult::Missing,
+        env_id > store.count || env_id > store.bindings.length -> LookupResult::Missing,
+        _ -> {
+            let binding: Binding = store.bindings[env_id - 1];
+            match {
+                binding.name_start <= binding.name_stop && binding.name_stop <= bytes.length && @bytes[binding.name_start..binding.name_stop] == name ->
+                    match binding.valid {
+                        true -> LookupResult::Found { start: binding.val_start, stop: binding.val_stop },
+                        false -> LookupResult::GuaranteedInvalid
+                    },
+                _ -> lookup_store(store, bytes, binding.prev, name, remaining - 1)
+            }
+        }
+    };
+    result
+}
+
+// Copy src[src_cursor..] into dst[dst_cursor..] if capacity allows.
+machine copy_slice(
+    src: @[u8],
+    src_cursor: u64,
+    dst: @mutable [u8],
+    dst_cursor: u64
+) -> CopyResult
+    requires src_cursor <= src.length, dst_cursor <= dst.length
+    ensures result.cursor <= dst.length
+    terminates by src.length - src_cursor
+    reaches none
+{
+    let result: CopyResult = match {
+        src_cursor == src.length -> CopyResult { ok: true, cursor: dst_cursor },
+        dst_cursor >= dst.length -> CopyResult { ok: false, cursor: dst_cursor },
+        _ -> {
+            dst[dst_cursor] = src[src_cursor];
+            copy_slice(src, src_cursor + 1, dst, dst_cursor + 1)
+        }
+    };
+    result
+}
+
+// Check if two adjacent token bytes require a space separator to prevent token pasting.
+machine needs_separator(
+    left: u8,
+    right: u8
+) -> bool8
+    reaches none
+{
+    is_ident_byte(left) && is_ident_byte(right)
+}
+
+// Append bytes from src into output at out_cursor, inserting a space if needed to prevent token pasting.
+machine append_substituted(
+    src: @[u8],
+    output: @mutable [u8],
+    out_cursor: u64
+) -> CopyResult
+    requires out_cursor <= output.length
+    ensures result.cursor <= output.length
+    reaches none
+{
+    let prefixed: CopyResult = match {
+        src.length == 0 -> CopyResult { ok: true, cursor: out_cursor },
+        out_cursor > 0 && needs_separator(output[out_cursor - 1], src[0]) ->
+            match out_cursor < output.length {
+                true -> {
+                    output[out_cursor] = 32;
+                    CopyResult { ok: true, cursor: out_cursor + 1 }
+                },
+                false -> CopyResult { ok: false, cursor: out_cursor }
+            },
+        _ -> CopyResult { ok: true, cursor: out_cursor }
+    };
+    let result: CopyResult = match !prefixed.ok {
+        true -> prefixed,
+        false -> copy_slice(src, 0, output, prefixed.cursor)
+    };
+    result
+}
+
+machine maybe_append_trailing_sep(
+    output: @mutable [u8],
+    out_cursor: u64,
+    input: @[u8],
+    next_cursor: u64,
+    next_stop: u64
+) -> CopyResult
+    requires out_cursor <= output.length, next_cursor <= next_stop, next_stop <= input.length
+    ensures result.cursor <= output.length
+    reaches none
+{
+    let result: CopyResult = match out_cursor > 0 && next_cursor < next_stop && needs_separator(output[out_cursor - 1], input[next_cursor]) {
+        true ->
+            match out_cursor < output.length {
+                true -> {
+                    output[out_cursor] = 32;
+                    CopyResult { ok: true, cursor: out_cursor + 1 }
+                },
+                false -> CopyResult { ok: false, cursor: out_cursor }
+            },
+        false -> CopyResult { ok: true, cursor: out_cursor }
+    };
+    result
+}
+
+// 100% tail-recursive var() expander using an explicit fallback frame stack.
+machine expand_loop(
+    store: @Store,
+    bytes: @[u8],
+    env_id: u64,
+    input: @[u8],
+    cursor: u64,
+    stop: u64,
+    frames: @mutable [ExpandFrame],
+    depth: u64,
+    output: @mutable [u8],
+    out_cursor: u64,
+    budget: u64
+) -> ExpandOutcome
+    requires cursor <= stop, stop <= input.length, depth <= frames.length, out_cursor <= output.length
+    terminates by budget
+    reaches none
+{
+    let result: ExpandOutcome = match {
+        budget == 0 -> ExpandOutcome::Limit,
+        cursor == stop ->
+            match depth == 0 {
+                true -> ExpandOutcome::Valid { length: out_cursor },
+                false -> {
+                    let parent_frame: ExpandFrame = frames[depth - 1];
+                    match parent_frame.resume_cursor <= parent_frame.resume_stop && parent_frame.resume_stop <= input.length {
+                        false -> ExpandOutcome::Limit,
+                        true -> {
+                            let sep_out: CopyResult = maybe_append_trailing_sep(output, out_cursor, input, parent_frame.resume_cursor, parent_frame.resume_stop);
+                            match !sep_out.ok {
+                                true -> ExpandOutcome::Limit,
+                                false ->
+                                    expand_loop(
+                                        store,
+                                        bytes,
+                                        env_id,
+                                        input,
+                                        parent_frame.resume_cursor,
+                                        parent_frame.resume_stop,
+                                        frames,
+                                        depth - 1,
+                                        output,
+                                        sep_out.cursor,
+                                        budget - 1
+                                    )
+                            }
+                        }
+                    }
+                }
+            },
+        stop - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(@input[..stop], cursor);
+            match after > cursor && after <= stop {
+                true -> expand_loop(store, bytes, env_id, input, after, stop, frames, depth, output, out_cursor, budget - 1),
+                false -> ExpandOutcome::SyntaxError
+            }
+        },
+        stop - cursor >= 4 && is_var_call(@input[..stop], cursor) -> {
+            let close: u64 = find_matching_paren(@input[..stop], cursor + 4, 1);
+            match close >= stop {
+                true -> ExpandOutcome::SyntaxError,
+                false -> {
+                    let inner: @[u8] = @input[..close];
+                    let name_start: u64 = |syntax|::skip(inner, cursor + 4);
+                    let name_stop: u64 = var_name_end(inner, name_start);
+                    let after_name: u64 = |syntax|::skip(inner, name_stop);
+                    let has_fallback: bool8 = after_name < close && inner[after_name] == 44;
+                    match {
+                        name_stop <= name_start || !is_custom_name(@inner[name_start..name_stop]) -> ExpandOutcome::SyntaxError,
+                        after_name != close && !has_fallback -> ExpandOutcome::SyntaxError,
+                        _ -> {
+                            let var_name: @[u8] = @inner[name_start..name_stop];
+                            let found: LookupResult = lookup_store(store, bytes, env_id, var_name, MAX_BINDINGS);
+                            match found {
+                                LookupResult::Found { start as v_start, stop as v_stop } ->
+                                    match v_start <= v_stop && v_stop <= store.text.length {
+                                        false -> ExpandOutcome::Limit,
+                                        true -> {
+                                            let next_out: CopyResult = append_substituted(@store.text[v_start..v_stop], output, out_cursor);
+                                            match !next_out.ok {
+                                                true -> ExpandOutcome::Limit,
+                                                false -> {
+                                                    let sep_out: CopyResult = maybe_append_trailing_sep(output, next_out.cursor, input, close + 1, stop);
+                                                    match !sep_out.ok {
+                                                        true -> ExpandOutcome::Limit,
+                                                        false ->
+                                                            expand_loop(
+                                                                store,
+                                                                bytes,
+                                                                env_id,
+                                                                input,
+                                                                close + 1,
+                                                                stop,
+                                                                frames,
+                                                                depth,
+                                                                output,
+                                                                sep_out.cursor,
+                                                                budget - 1
+                                                            )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                _ ->
+                                    match {
+                                        !has_fallback -> ExpandOutcome::Invalid,
+                                        depth >= frames.length -> ExpandOutcome::Limit,
+                                        _ -> {
+                                            let fb_start: u64 = |syntax|::skip(inner, after_name + 1);
+                                            let fb_stop: u64 = trim_end(inner, fb_start, fb_start, fb_start);
+                                            frames[depth] = ExpandFrame { resume_cursor: close + 1, resume_stop: stop };
+                                            let sep_before: CopyResult = match fb_start < fb_stop && out_cursor > 0 && needs_separator(
+                                                    output[out_cursor - 1],
+                                                    input[fb_start]
+                                                ) {
+                                                true ->
+                                                    match out_cursor < output.length {
+                                                        true -> {
+                                                            output[out_cursor] = 32;
+                                                            CopyResult { ok: true, cursor: out_cursor + 1 }
+                                                        },
+                                                        false -> CopyResult { ok: false, cursor: out_cursor }
+                                                    },
+                                                false -> CopyResult { ok: true, cursor: out_cursor }
+                                            };
+                                            match !sep_before.ok {
+                                                true -> ExpandOutcome::Limit,
+                                                false ->
+                                                    expand_loop(
+                                                        store,
+                                                        bytes,
+                                                        env_id,
+                                                        input,
+                                                        fb_start,
+                                                        fb_stop,
+                                                        frames,
+                                                        depth + 1,
+                                                        output,
+                                                        sep_before.cursor,
+                                                        budget - 1
+                                                    )
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ ->
+            match out_cursor >= output.length {
+                true -> ExpandOutcome::Limit,
+                false -> {
+                    output[out_cursor] = input[cursor];
+                    expand_loop(store, bytes, env_id, input, cursor + 1, stop, frames, depth, output, out_cursor + 1, budget - 1)
+                }
+            }
+    };
+    result
+}
+
+// Public entry point: expand all var(...) in a standard property's trimmed value bytes.
+public machine expand(
+    store: @Store,
+    bytes: @[u8],
+    env_id: u64,
+    value_bytes: @[u8],
+    output: @mutable [u8]
+) -> ExpandOutcome
+    reaches none
+{
+    mutable frames: [ExpandFrame; MAX_DEPTH];
+    let result: ExpandOutcome = match value_bytes.length > MAX_EXPANDED {
+        true -> ExpandOutcome::Limit,
+        false -> expand_loop(store, bytes, env_id, value_bytes, 0, value_bytes.length, @mutable frames[..], 0, output, 0, 2048)
+    };
+    result
+}
+
+// =========================================================================
+// Per-element custom property cascade (Pass 1) and cycle-detecting resolution
+// =========================================================================
+
+machine outranks(
+    important: bool8,
+    specificity: u64,
+    prior_important: bool8,
+    prior_specificity: u64
+) -> bool8
+    reaches none
+{
+    (important && !prior_important) || (important == prior_important && specificity >= prior_specificity)
+}
+
+machine find_pending(
+    pending: @Pending,
+    bytes: @[u8],
+    name: @[u8],
+    index: u64
+) -> u64
+    requires index <= pending.count, pending.count <= pending.entries.length
+    ensures result <= pending.entries.length
+    terminates by pending.count - index
+    reaches none
+{
+    let found: u64 = match {
+        index == pending.count -> pending.entries.length,
+        pending.entries[index].name_start <= pending.entries[index].name_stop && pending.entries[index].name_stop <= bytes.length && @bytes[pending.entries[index].name_start..pending.entries[index].name_stop] == name ->
+            index,
+        _ -> find_pending(pending, bytes, name, index + 1)
+    };
+    found
+}
+
+machine offer_pending(
+    pending: @mutable Pending,
+    bytes: @[u8],
+    name_start: u64,
+    name_stop: u64,
+    val_start: u64,
+    val_stop: u64,
+    important: bool8,
+    specificity: u64
+)
+    reaches none
+{
+    match name_start > name_stop || name_stop > bytes.length || pending.count > pending.entries.length {
+        true -> {
+            pending.rejected = true;
+        },
+        false -> {
+            let name: @[u8] = @bytes[name_start..name_stop];
+            let existing: u64 = find_pending(pending, bytes, name, 0);
+            match {
+                existing < pending.entries.length -> {
+                    let prior: PendingEntry = pending.entries[existing];
+                    match outranks(important, specificity, prior.important, prior.specificity) {
+                        true -> {
+                            pending.entries[existing] = PendingEntry {
+                                name_start: name_start,
+                                name_stop: name_stop,
+                                val_start: val_start,
+                                val_stop: val_stop,
+                                important: important,
+                                specificity: specificity,
+                                state: 0,
+                                res_start: 0,
+                                res_stop: 0
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                pending.count >= pending.entries.length -> {
+                    pending.rejected = true;
+                },
+                _ -> {
+                    let slot: u64 = pending.count;
+                    pending.entries[slot] = PendingEntry {
+                        name_start: name_start,
+                        name_stop: name_stop,
+                        val_start: val_start,
+                        val_stop: val_stop,
+                        important: important,
+                        specificity: specificity,
+                        state: 0,
+                        res_start: 0,
+                        res_stop: 0
+                    };
+                    pending.count = slot + 1;
+                }
+            };
+        }
+    };
+}
+
+// Extract one declaration's custom property if property starts with "--".
+machine collect_one_decl(
+    pending: @mutable Pending,
+    bytes: @[u8],
+    decl_start: u64,
+    decl_stop: u64,
+    specificity: u64
+)
+    requires decl_start <= decl_stop, decl_stop <= bytes.length
+    reaches none
+{
+    let slice: @[u8] = @bytes[decl_start..decl_stop];
+    let start: u64 = |syntax|::skip(slice, 0);
+    let stop: u64 = |syntax|::token_end(slice, start);
+    let colon: u64 = |syntax|::skip(slice, stop);
+    match {
+        start == slice.length -> {},
+        start == stop || colon >= slice.length || slice[colon] != 58 -> {},
+        _ -> {
+            let prop: @[u8] = @slice[start..stop];
+            match is_custom_name(prop) {
+                false -> {},
+                true -> {
+                    let raw_val: @[u8] = @slice[colon + 1..];
+                    let split: ValueSplit = split_priority(raw_val);
+                    match {
+                        !split.valid || split.start >= split.stop || split.stop > raw_val.length -> {
+                            pending.rejected = true;
+                        },
+                        !validate_vars_in(@raw_val[split.start..split.stop], 0) -> {
+                            pending.rejected = true;
+                        },
+                        _ -> {
+                            let abs_name_start: u64 = decl_start + start;
+                            let abs_name_stop: u64 = decl_start + stop;
+                            let abs_val_start: u64 = decl_start + colon + 1 + split.start;
+                            let abs_val_stop: u64 = decl_start + colon + 1 + split.stop;
+                            offer_pending(pending, bytes, abs_name_start, abs_name_stop, abs_val_start, abs_val_stop, split.important, specificity);
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+
+// Scan a declaration block bytes[block_start..block_stop] splitting on top-level ';'.
+machine scan_block_customs(
+    pending: @mutable Pending,
+    bytes: @[u8],
+    block_start: u64,
+    block_stop: u64,
+    decl_start: u64,
+    cursor: u64,
+    paren_depth: u64,
+    specificity: u64
+)
+    requires block_start <= decl_start, decl_start <= cursor, cursor <= block_stop, block_stop <= bytes.length
+    terminates by block_stop - cursor
+    reaches none
+{
+    let complete: bool8 = cursor == block_stop || (bytes[cursor] == 59 && paren_depth == 0);
+    match complete {
+        true -> {
+            collect_one_decl(pending, bytes, decl_start, cursor, specificity);
+        },
+        false -> {}
+    };
+    let next_cursor: u64 = match {
+        complete && cursor == block_stop -> block_stop,
+        complete -> cursor + 1,
+        block_stop - cursor >= 2 && bytes[cursor] == 47 && bytes[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(@bytes[..block_stop], cursor);
+            match after > cursor && after <= block_stop {
+                true -> after,
+                false -> cursor + 1
+            }
+        },
+        _ -> cursor + 1
+    };
+    let next_decl: u64 = match complete {
+        true -> next_cursor,
+        false -> decl_start
+    };
+    let next_depth: u64 = match {
+        complete -> 0,
+        (bytes[cursor] == 40 || bytes[cursor] == 91 || bytes[cursor] == 123) && paren_depth < 64 -> paren_depth + 1,
+        (bytes[cursor] == 41 || bytes[cursor] == 93 || bytes[cursor] == 125) && paren_depth > 0 -> paren_depth - 1,
+        _ -> paren_depth
+    };
+    transition cursor == block_stop {
+        true -> {},
+        false -> scan_block_customs(pending, bytes, block_start, block_stop, next_decl, next_cursor, next_depth, specificity)
+    }
+}
+
+public machine collect_customs(
+    pending: @mutable Pending,
+    bytes: @[u8],
+    block_start: u64,
+    block_stop: u64,
+    specificity: u64
+)
+    reaches none
+{
+    match block_start <= block_stop && block_stop <= bytes.length {
+        true -> scan_block_customs(pending, bytes, block_start, block_stop, block_start, block_start, 0, specificity),
+        false -> {
+            pending.rejected = true;
+        }
+    };
+}
+
+// Store resolved bytes into Store.text.
+machine commit_text(
+    store: @mutable Store,
+    src: @[u8]
+) -> LookupResult
+    reaches none
+{
+    let used: u64 = store.text_used;
+    let result: LookupResult = match used > store.text.length || src.length > store.text.length - used {
+        true -> {
+            store.overflow = true;
+            LookupResult::Missing
+        },
+        false -> {
+            let copied: CopyResult = copy_slice(src, 0, @mutable store.text[..], used);
+            match !copied.ok {
+                true -> {
+                    store.overflow = true;
+                    LookupResult::Missing
+                },
+                false -> {
+                    store.text_used = copied.cursor;
+                    LookupResult::Found { start: used, stop: copied.cursor }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Pop frames for a detected cycle down through the frame owning cycle_root, marking every
+// entry on the cycle as state = 3 (guaranteed-invalid). Returns the remaining stack depth.
+machine unwind_cycle(
+    pending: @mutable Pending,
+    stack: @[ResolveFrame],
+    depth: u64,
+    cycle_root: u64
+) -> u64
+    requires depth <= stack.length
+    ensures result <= depth
+    terminates by depth
+    reaches none
+{
+    let remaining: u64 = match depth == 0 {
+        true -> 0,
+        false -> {
+            let top: ResolveFrame = stack[depth - 1];
+            match !top.is_fallback && top.entry_index < pending.entries.length {
+                true -> {
+                    pending.entries[top.entry_index].state = 3;
+                },
+                false -> {}
+            };
+            match !top.is_fallback && top.entry_index == cycle_root {
+                true -> depth - 1,
+                false -> unwind_cycle(pending, stack, depth - 1, cycle_root)
+            }
+        }
+    };
+    remaining
+}
+
+// Pop the current entry (and any open fallback frames belonging to it) when an unrecovered
+// missing/invalid var() makes that entry guaranteed-invalid.
+machine unwind_invalid_entry(
+    pending: @mutable Pending,
+    stack: @[ResolveFrame],
+    depth: u64,
+    target_entry: u64
+) -> u64
+    requires depth <= stack.length
+    ensures result <= depth
+    terminates by depth
+    reaches none
+{
+    let remaining: u64 = match depth == 0 {
+        true -> 0,
+        false -> {
+            let top: ResolveFrame = stack[depth - 1];
+            match top.entry_index == target_entry {
+                true -> {
+                    match !top.is_fallback && top.entry_index < pending.entries.length {
+                        true -> {
+                            pending.entries[top.entry_index].state = 3;
+                        },
+                        false -> {}
+                    };
+                    unwind_invalid_entry(pending, stack, depth - 1, target_entry)
+                },
+                false -> depth
+            }
+        }
+    };
+    remaining
+}
+
+// Try to initialize a pending entry for DFS execution. Returns:
+//   0 = already resolved (state 2 or 3) or resolved immediately via CSS-wide keyword
+//   1 = pushed onto stack (now visiting, state 1)
+//   2 = syntax error (e.g., revert)
+//   3 = limit exceeded
+machine start_entry(
+    store: @Store,
+    pending: @mutable Pending,
+    bytes: @[u8],
+    parent_env: u64,
+    entry_index: u64,
+    stack: @mutable [ResolveFrame],
+    depth: u64,
+    out_base: u64
+) -> u8
+    requires depth <= stack.length
+    reaches none
+{
+    let code: u8 = match {
+        entry_index >= pending.entries.length -> 3,
+        pending.entries[entry_index].state == 2 || pending.entries[entry_index].state == 3 -> 0,
+        _ -> {
+            let ent: PendingEntry = pending.entries[entry_index];
+            match ent.val_start > ent.val_stop || ent.val_stop > bytes.length || ent.name_start > ent.name_stop || ent.name_stop > bytes.length {
+                true -> 2,
+                false -> {
+                    let raw: @[u8] = @bytes[ent.val_start..ent.val_stop];
+                    let prop_name: @[u8] = @bytes[ent.name_start..ent.name_stop];
+                    match {
+                        match_keyword_ci(raw, "initial") -> {
+                            pending.entries[entry_index].state = 3;
+                            0
+                        },
+                        match_keyword_ci(raw, "inherit") || match_keyword_ci(raw, "unset") -> {
+                            match lookup_store(store, bytes, parent_env, prop_name, MAX_BINDINGS) {
+                                LookupResult::Found { start as p_start, stop as p_stop } -> {
+                                    pending.entries[entry_index].state = 2;
+                                    pending.entries[entry_index].res_start = p_start;
+                                    pending.entries[entry_index].res_stop = p_stop;
+                                    0
+                                },
+                                _ -> {
+                                    pending.entries[entry_index].state = 3;
+                                    0
+                                }
+                            }
+                        },
+                        match_keyword_ci(raw, "revert") || match_keyword_ci(raw, "revert-layer") -> {
+                            pending.rejected = true;
+                            pending.entries[entry_index].state = 3;
+                            2
+                        },
+                        depth >= stack.length -> 3,
+                        _ -> {
+                            pending.entries[entry_index].state = 1;
+                            stack[depth] = ResolveFrame {
+                                entry_index: entry_index,
+                                is_fallback: false,
+                                cursor: ent.val_start,
+                                stop: ent.val_stop,
+                                out_base: out_base,
+                                out_cursor: out_base
+                            };
+                            1
+                        }
+                    }
+                }
+            }
+        }
+    };
+    code
+}
+
+// 100% tail-recursive DFS resolver for all pending custom properties on an element.
+machine resolve_dfs(
+    store: @mutable Store,
+    pending: @mutable Pending,
+    bytes: @[u8],
+    parent_env: u64,
+    stack: @mutable [ResolveFrame],
+    depth: u64,
+    work_buf: @mutable [u8],
+    budget: u64
+) -> DfsOutcome
+    requires depth <= stack.length
+    terminates by budget
+    reaches none
+{
+    let result: DfsOutcome = match {
+        budget == 0 -> DfsOutcome::Limit,
+        depth == 0 -> DfsOutcome::Done,
+        _ -> {
+            let top_idx: u64 = depth - 1;
+            let frame: ResolveFrame = stack[top_idx];
+            match {
+                frame.cursor > frame.stop || frame.stop > bytes.length || frame.out_base > frame.out_cursor || frame.out_cursor > work_buf.length ->
+                    DfsOutcome::Limit,
+                frame.cursor == frame.stop ->
+                    match frame.is_fallback {
+                        true ->
+                            match top_idx == 0 {
+                                true -> DfsOutcome::Limit,
+                                false -> {
+                                    let parent_frame: ResolveFrame = stack[top_idx - 1];
+                                    match parent_frame.cursor <= parent_frame.stop && parent_frame.stop <= bytes.length {
+                                        false -> DfsOutcome::Limit,
+                                        true -> {
+                                            let sep_out: CopyResult = maybe_append_trailing_sep(
+                                                work_buf,
+                                                frame.out_cursor,
+                                                bytes,
+                                                parent_frame.cursor,
+                                                parent_frame.stop
+                                            );
+                                            match !sep_out.ok {
+                                                true -> DfsOutcome::Limit,
+                                                false -> {
+                                                    stack[top_idx - 1].out_cursor = sep_out.cursor;
+                                                    resolve_dfs(store, pending, bytes, parent_env, stack, depth - 1, work_buf, budget - 1)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        false ->
+                            match frame.entry_index >= pending.entries.length || frame.out_cursor - frame.out_base > MAX_EXPANDED {
+                                true -> DfsOutcome::Limit,
+                                false ->
+                                    match commit_text(store, @work_buf[frame.out_base..frame.out_cursor]) {
+                                        LookupResult::Found { start as r_start, stop as r_stop } -> {
+                                            pending.entries[frame.entry_index].state = 2;
+                                            pending.entries[frame.entry_index].res_start = r_start;
+                                            pending.entries[frame.entry_index].res_stop = r_stop;
+                                            resolve_dfs(store, pending, bytes, parent_env, stack, depth - 1, work_buf, budget - 1)
+                                        },
+                                        _ -> DfsOutcome::Limit
+                                    }
+                            }
+                    },
+                frame.stop - frame.cursor >= 2 && bytes[frame.cursor] == 47 && bytes[frame.cursor + 1] == 42 -> {
+                    let after: u64 = |syntax|::skip(@bytes[..frame.stop], frame.cursor);
+                    match after > frame.cursor && after <= frame.stop {
+                        true -> {
+                            stack[top_idx].cursor = after;
+                            resolve_dfs(store, pending, bytes, parent_env, stack, depth, work_buf, budget - 1)
+                        },
+                        false -> DfsOutcome::SyntaxError
+                    }
+                },
+                frame.stop - frame.cursor >= 4 && is_var_call(@bytes[..frame.stop], frame.cursor) -> {
+                    let close: u64 = find_matching_paren(@bytes[..frame.stop], frame.cursor + 4, 1);
+                    match close >= frame.stop {
+                        true -> DfsOutcome::SyntaxError,
+                        false -> {
+                            let inner: @[u8] = @bytes[..close];
+                            let name_start: u64 = |syntax|::skip(inner, frame.cursor + 4);
+                            let name_stop: u64 = var_name_end(inner, name_start);
+                            let after_name: u64 = |syntax|::skip(inner, name_stop);
+                            let has_fallback: bool8 = after_name < close && inner[after_name] == 44;
+                            match {
+                                name_stop <= name_start || !is_custom_name(@inner[name_start..name_stop]) -> DfsOutcome::SyntaxError,
+                                after_name != close && !has_fallback -> DfsOutcome::SyntaxError,
+                                pending.count > pending.entries.length -> DfsOutcome::Limit,
+                                _ -> {
+                                    let var_name: @[u8] = @inner[name_start..name_stop];
+                                    let local_idx: u64 = find_pending(pending, bytes, var_name, 0);
+                                    match {
+                                        local_idx < pending.entries.length && pending.entries[local_idx].state == 0 ->
+                                            match depth >= stack.length {
+                                                true -> DfsOutcome::Limit,
+                                                false -> {
+                                                    // Leave caller paused at frame.cursor; once local_idx finishes,
+                                                    // caller re-evaluates var(...) and observes state 2 or 3.
+                                                    let started: u8 = start_entry(store, pending, bytes, parent_env, local_idx, stack, depth, frame.out_cursor);
+                                                    match started {
+                                                        0 -> resolve_dfs(store, pending, bytes, parent_env, stack, depth, work_buf, budget - 1),
+                                                        1 -> resolve_dfs(store, pending, bytes, parent_env, stack, depth + 1, work_buf, budget - 1),
+                                                        2 -> DfsOutcome::SyntaxError,
+                                                        _ -> DfsOutcome::Limit
+                                                    }
+                                                }
+                                            },
+                                        local_idx < pending.entries.length && pending.entries[local_idx].state == 1 -> {
+                                            // Cycle detected: invalidate every entry on the cycle down through local_idx.
+                                            let next_depth: u64 = unwind_cycle(pending, stack, depth, local_idx);
+                                            resolve_dfs(store, pending, bytes, parent_env, stack, next_depth, work_buf, budget - 1)
+                                        },
+                                        _ -> {
+                                            let resolved: LookupResult = match local_idx < pending.entries.length {
+                                                true ->
+                                                    match pending.entries[local_idx].state == 2 {
+                                                        true ->
+                                                            LookupResult::Found {
+                                                                start: pending.entries[local_idx].res_start,
+                                                                stop: pending.entries[local_idx].res_stop
+                                                            },
+                                                        false -> LookupResult::GuaranteedInvalid
+                                                    },
+                                                false -> lookup_store(store, bytes, parent_env, var_name, MAX_BINDINGS)
+                                            };
+                                            match resolved {
+                                                LookupResult::Found { start as v_start, stop as v_stop } ->
+                                                    match v_start <= v_stop && v_stop <= store.text.length {
+                                                        false -> DfsOutcome::Limit,
+                                                        true -> {
+                                                            let next_out: CopyResult = append_substituted(
+                                                                @store.text[v_start..v_stop],
+                                                                work_buf,
+                                                                frame.out_cursor
+                                                            );
+                                                            match !next_out.ok {
+                                                                true -> DfsOutcome::Limit,
+                                                                false -> {
+                                                                    let sep_out: CopyResult = maybe_append_trailing_sep(
+                                                                        work_buf,
+                                                                        next_out.cursor,
+                                                                        bytes,
+                                                                        close + 1,
+                                                                        frame.stop
+                                                                    );
+                                                                    match !sep_out.ok {
+                                                                        true -> DfsOutcome::Limit,
+                                                                        false -> {
+                                                                            stack[top_idx].cursor = close + 1;
+                                                                            stack[top_idx].out_cursor = sep_out.cursor;
+                                                                            resolve_dfs(store, pending, bytes, parent_env, stack, depth, work_buf, budget - 1)
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                _ ->
+                                                    match {
+                                                        !has_fallback -> {
+                                                            let next_depth: u64 = unwind_invalid_entry(pending, stack, depth, frame.entry_index);
+                                                            resolve_dfs(store, pending, bytes, parent_env, stack, next_depth, work_buf, budget - 1)
+                                                        },
+                                                        depth >= stack.length -> DfsOutcome::Limit,
+                                                        _ -> {
+                                                            let fb_start: u64 = |syntax|::skip(inner, after_name + 1);
+                                                            let fb_stop: u64 = trim_end(inner, fb_start, fb_start, fb_start);
+                                                            let sep_before: CopyResult = match fb_start < fb_stop && frame.out_cursor > frame.out_base
+                                                                    && needs_separator(work_buf[frame.out_cursor - 1], bytes[fb_start]) {
+                                                                true ->
+                                                                    match frame.out_cursor < work_buf.length {
+                                                                        true -> {
+                                                                            work_buf[frame.out_cursor] = 32;
+                                                                            CopyResult { ok: true, cursor: frame.out_cursor + 1 }
+                                                                        },
+                                                                        false -> CopyResult { ok: false, cursor: frame.out_cursor }
+                                                                    },
+                                                                false -> CopyResult { ok: true, cursor: frame.out_cursor }
+                                                            };
+                                                            match !sep_before.ok {
+                                                                true -> DfsOutcome::Limit,
+                                                                false -> {
+                                                                    stack[top_idx].cursor = close + 1;
+                                                                    stack[depth] = ResolveFrame {
+                                                                        entry_index: frame.entry_index,
+                                                                        is_fallback: true,
+                                                                        cursor: fb_start,
+                                                                        stop: fb_stop,
+                                                                        out_base: frame.out_base,
+                                                                        out_cursor: sep_before.cursor
+                                                                    };
+                                                                    resolve_dfs(store, pending, bytes, parent_env, stack, depth + 1, work_buf, budget - 1)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ ->
+                    match frame.out_cursor >= work_buf.length {
+                        true -> DfsOutcome::Limit,
+                        false -> {
+                            work_buf[frame.out_cursor] = bytes[frame.cursor];
+                            stack[top_idx].cursor = frame.cursor + 1;
+                            stack[top_idx].out_cursor = frame.out_cursor + 1;
+                            resolve_dfs(store, pending, bytes, parent_env, stack, depth, work_buf, budget - 1)
+                        }
+                    }
+            }
+        }
+    };
+    result
+}
+
+machine resolve_all_pending(
+    store: @mutable Store,
+    pending: @mutable Pending,
+    bytes: @[u8],
+    parent_env: u64,
+    index: u64,
+    count: u64
+) -> bool8
+    requires index <= count, count <= pending.entries.length
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> !pending.rejected && !store.overflow,
+        false -> {
+            mutable stack: [ResolveFrame; 64];
+            mutable work_buf: [u8; 4096];
+            let started: u8 = start_entry(store, pending, bytes, parent_env, index, @mutable stack[..], 0, 0);
+            match started {
+                0 -> resolve_all_pending(store, pending, bytes, parent_env, index + 1, count),
+                1 ->
+                    match resolve_dfs(store, pending, bytes, parent_env, @mutable stack[..], 1, @mutable work_buf[..], 4096) {
+                        DfsOutcome::Done -> resolve_all_pending(store, pending, bytes, parent_env, index + 1, count),
+                        DfsOutcome::SyntaxError -> {
+                            pending.rejected = true;
+                            false
+                        },
+                        DfsOutcome::Limit -> {
+                            store.overflow = true;
+                            false
+                        }
+                    },
+                2 -> {
+                    pending.rejected = true;
+                    false
+                },
+                _ -> {
+                    store.overflow = true;
+                    false
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine commit_bindings(
+    store: @mutable Store,
+    pending: @Pending,
+    env_id: u64,
+    index: u64,
+    count: u64
+) -> u64
+    requires index <= count, count <= pending.entries.length
+    terminates by count - index
+    reaches none
+{
+    let result: u64 = match {
+        index == count -> env_id,
+        store.count >= store.bindings.length -> {
+            store.overflow = true;
+            env_id
+        },
+        _ -> {
+            let ent: PendingEntry = pending.entries[index];
+            let slot: u64 = store.count;
+            store.bindings[slot] = Binding {
+                prev: env_id,
+                name_start: ent.name_start,
+                name_stop: ent.name_stop,
+                val_start: ent.res_start,
+                val_stop: ent.res_stop,
+                valid: ent.state == 2
+            };
+            store.count = slot + 1;
+            commit_bindings(store, pending, slot + 1, index + 1, count)
+        }
+    };
+    result
+}
+
+// Resolve all winning custom properties on an element and chain them onto parent_env.
+public machine commit_element(
+    store: @mutable Store,
+    pending: @mutable Pending,
+    bytes: @[u8],
+    parent_env: u64
+) -> u64
+    reaches none
+{
+    let count: u64 = pending.count;
+    let result: u64 = match {
+        count == 0 -> parent_env,
+        count > pending.entries.length -> {
+            pending.rejected = true;
+            parent_env
+        },
+        !resolve_all_pending(store, pending, bytes, parent_env, 0, count) -> parent_env,
+        _ -> commit_bindings(store, pending, parent_env, 0, count)
+    };
+    result
+}
