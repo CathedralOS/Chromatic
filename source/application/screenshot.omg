@@ -1,8 +1,10 @@
 use subsystems/layout/lines.omg;
+use subsystems/dom/tree.omg;
 use application/frame.omg;
 use application/trace.omg;
 use subsystems/css/computed.omg;
 use subsystems/layout/blocks.omg;
+use subsystems/graphics/paint_order.omg;
 use subsystems/graphics/png.omg;
 use subsystems/graphics/raster.omg;
 use {system}/virtual_memory/dynamic_buffer.omg as buffer;
@@ -36,7 +38,39 @@ public machine write(
     status
 }
 
+machine run_steps(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    glyphs: @[|lines|::Glyph],
+    steps: @[|paint_order|::Step],
+    index: u64,
+    pixels: @mutable [u8]
+) -> bool8
+    requires index <= steps.length
+    terminates by steps.length - index
+    reaches none
+{
+    let ok: bool8 = match index == steps.length {
+        true -> true,
+        false -> {
+            let step: |paint_order|::Step = steps[index];
+            let step_ok: bool8 = match step.kind {
+                |paint_order|::Kind::Canvas -> |raster|::paint_canvas(styles, step.id, pixels, WIDTH, HEIGHT),
+                |paint_order|::Kind::BorderOnly -> |raster|::paint_border_only(styles, boxes, step.id, pixels, WIDTH, HEIGHT),
+                |paint_order|::Kind::Box -> |raster|::paint_box(styles, boxes, step.id, pixels, WIDTH, HEIGHT),
+                |paint_order|::Kind::Text -> glyphs.length == 0 || |raster|::paint_ahem_box(styles, boxes, glyphs, step.id, pixels, WIDTH, HEIGHT)
+            };
+            match step_ok {
+                true -> run_steps(styles, boxes, glyphs, steps, index + 1, pixels),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
 public machine render(
+    nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
     boxes: @[|blocks|::Box],
     glyphs: @[|lines|::Glyph],
@@ -44,20 +78,35 @@ public machine render(
 ) -> i32
     reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
-    let status: i32 = match |raster|::borders_supported(styles, boxes) {
-        false -> 65,
-        true ->
-            match |buffer|::allocate_zeroed::<u8>(WIDTH * HEIGHT * 3) {
+    let status: i32 = match {
+        !|raster|::borders_supported(styles, boxes) -> 65,
+        nodes.length > 1048576 -> 65,
+        _ ->
+            match |buffer|::allocate_zeroed::<|paint_order|::Step>(nodes.length * 2 + 2) {
                 |buffer|::CreateOutcome::Failed -> 71,
-                |buffer|::CreateOutcome::Ok { buffer as owned } -> {
-                    mutable surface: |buffer|::DynamicBuffer<u8> = move owned;
-                    let pixels: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable surface);
-                    let code: i32 = match {
-                        !|raster|::paint(styles, boxes, pixels, WIDTH, HEIGHT) -> 70,
-                        glyphs.length > 0 && !|raster|::text(styles, boxes, glyphs, pixels, WIDTH, HEIGHT) -> 70,
-                        _ -> write(pixels, framed)
+                |buffer|::CreateOutcome::Ok { buffer as owned_plan } -> {
+                    mutable plan_buf: |buffer|::DynamicBuffer<|paint_order|::Step> = move owned_plan;
+                    let steps: @mutable [|paint_order|::Step] = |buffer|::as_mut_slice::<|paint_order|::Step>(@mutable plan_buf);
+                    let plan: |paint_order|::Plan = |paint_order|::build(nodes, styles, boxes, steps);
+                    let code: i32 = match !plan.ok || plan.count > steps.length {
+                        true -> 65,
+                        false ->
+                            match |buffer|::allocate_zeroed::<u8>(WIDTH * HEIGHT * 3) {
+                                |buffer|::CreateOutcome::Failed -> 71,
+                                |buffer|::CreateOutcome::Ok { buffer as owned } -> {
+                                    mutable surface: |buffer|::DynamicBuffer<u8> = move owned;
+                                    let pixels: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable surface);
+                                    let painted: i32 = match {
+                                        !|raster|::clear(pixels, WIDTH, HEIGHT) -> 70,
+                                        !run_steps(styles, boxes, glyphs, @steps[..plan.count], 0, pixels) -> 70,
+                                        _ -> write(pixels, framed)
+                                    };
+                                    |buffer|::release::<u8>(move surface);
+                                    painted
+                                }
+                            }
                     };
-                    |buffer|::release::<u8>(move surface);
+                    |buffer|::release::<|paint_order|::Step>(move plan_buf);
                     code
                 }
             }

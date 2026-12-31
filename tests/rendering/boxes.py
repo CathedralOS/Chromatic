@@ -449,6 +449,59 @@ class BlockTests(unittest.TestCase):
             ["div", 0, 1280, 51200, 640],
         ])
 
+    def test_positioning_relative_absolute_fixed(self):
+        source = DOCTYPE + """
+            <style>
+              body { margin: 0 }
+              #rel_wrap { position: relative; left: 10px; top: 5px; width: 100px; height: 40px }
+              #rel_child { width: 20px; height: 10px }
+              #after_rel { height: 20px }
+              #cb { position: relative; width: 200px; padding: 10px; border: 5px solid black }
+              #flow { height: 60px }
+              #abs_inset { position: absolute; inset: 10px 20px }
+              #abs_center { position: absolute; inset: 0; width: 40px; height: 20px; margin: auto }
+              #abs_pct_auto_cb { position: absolute; top: 25%; left: 0; width: 50%; height: 50% }
+              #fix { position: fixed; right: 10px; bottom: 20px; width: 50px; height: 30px }
+              #flex_cb { display: flex; position: relative; width: 200px; height: 80px; justify-content: center; align-items: flex-end }
+              #flex_abs { position: absolute; width: 40px; height: 20px }
+            </style>
+            <div id=rel_wrap><div id=rel_child></div></div>
+            <div id=after_rel></div>
+            <div id=cb>
+              <div id=flow></div>
+              <div id=abs_inset></div>
+              <div id=abs_center></div>
+              <div id=abs_pct_auto_cb></div>
+              <div id=fix></div>
+            </div>
+            <div id=flex_cb><div id=flex_abs></div></div>"""
+        # #rel_wrap: border-box shifted by (+10, +5) -> (640, 320, 6400, 2560); child shifted too -> (640, 320, 1280, 640)
+        # #after_rel: unaffected by #rel_wrap's relative shift -> y = 40px (2560)
+        # #cb: border-box at y=60px (3840), width=230px (14720), height=90px (5760); padding-box at (5, 65) size 220x80
+        # #abs_inset: inset 10px 20px inside 220x80 padding-box -> (25, 75, 180, 60) -> (1600, 4800, 11520, 3840)
+        # #abs_center: centered 40x20 inside 220x80 padding-box -> (95, 95, 40, 20) -> (6080, 6080, 2560, 1280)
+        # #abs_pct_auto_cb: 25% of 80 = 20 -> y=85; 50% of 220=110, 50% of 80=40 -> (5, 85, 110, 40) -> (320, 5440, 7040, 2560)
+        # #fix: viewport 800x600, right 10, bottom 20, 50x30 -> (740, 550, 50, 30) -> (47360, 35200, 3200, 1920)
+        # #flex_cb: y = 60 + 90 = 150px (9600), 200x80; #flex_abs static pos centered horiz (80px), flex-end vert (60px) -> (80, 210, 40, 20)
+        expected = [
+            ["html", 0, 0, 51200, 14720],
+            ["body", 0, 0, 51200, 14720],
+            ["div", 640, 320, 6400, 2560],
+            ["div", 640, 320, 1280, 640],
+            ["div", 0, 2560, 51200, 1280],
+            ["div", 0, 3840, 14720, 5760],
+            ["div", 960, 4800, 12800, 3840],
+            ["div", 1600, 4800, 11520, 3840],
+            ["div", 6080, 6080, 2560, 1280],
+            ["div", 320, 5440, 7040, 2560],
+            ["div", 47360, 35200, 3200, 1920],
+            ["div", 0, 9600, 12800, 5120],
+            ["div", 5120, 13440, 2560, 1280],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+
     def test_unsupported(self):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
@@ -491,7 +544,13 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;justify-content:space-around'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;flex-direction:row-reverse'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;width:200px;height:50px;align-items:center'><div style='width:50px;height:80px'></div></div></body>",
-                       DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-direction:column;width:200px;align-items:flex-start'><div><div style='height:20px'></div></div></div></body>"):
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-direction:column;width:200px;align-items:flex-start'><div><div style='height:20px'></div></div></div></body>",
+                       DOCTYPE + "<div style='position:sticky'>",
+                       DOCTYPE + "<div style='top:-5px'>",
+                       DOCTYPE + "<div style='inset:1px 2px 3px 4px 5px'>",
+                       DOCTYPE + "<div style='z-index:1.5'>",
+                       DOCTYPE + "<body style='margin:0'><div style='position:relative;right:20px;width:40px;height:20px'></div></body>",
+                       DOCTYPE + "<body style='margin:0'><div style='position:absolute;top:0;left:0'><div style='width:20px;height:20px'></div></div></body>"):
             with self.subTest(source=source):
                 result = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT,
                              input=source.encode(), stdout=PIPE, timeout=5)
