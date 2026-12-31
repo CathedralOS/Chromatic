@@ -628,7 +628,23 @@ completion to Undefined on entry, evaluates conditions via `LoopBranch` or
 previous completion value and its live string units, and supports `var`, `let`
 and `const` initializations, omitted clauses, nested blocks, empty bodies and
 unlabeled `break` and `continue` statements (diagnosing bare `break` outside
-loops and `switch` or bare `continue` outside a loop as an early SyntaxError). A
+loops and `switch` or bare `continue` outside a loop as an early SyntaxError).
+`for..of` and `for..in` loops (`ForOfEnter`, `ForInEnter`, `ForIterNext` over a
+16-deep iterator stack with 512 key-snapshot slots) support `var`, `let`, `const`
+and simple identifier targets, `{ ... }` and `;` bodies, `break`/`continue`/
+`return`/`throw` and `try`/`finally` unwinding, outer-header TDZ during RHS
+evaluation (`for (let x of x)` fails closed), and fresh per-iteration lexical
+environments for `let`/`const` bindings so closures capture each iteration's
+value. `for..of` iterates Arrays dynamically (visiting appended elements, stopping
+on truncation, yielding `undefined` for holes) and Strings by Unicode code point
+(surrogate pairs as 2 UTF-16 code units), rejecting top-level comma RHS and
+`for (let of ...)` / `for (async of ...)` as early SyntaxErrors and failing
+closed on non-iterables; `for..in` enumerates own keys of plain Objects in
+`OrdinaryOwnPropertyKeys` order (skipping properties deleted before visit),
+present Array indices, UTF-16 String indices, and zero iterations on
+`null`/`undefined`/primitives. Destructuring or member/index LHS targets, sloppy
+Annex B `for (var x = init in ...)`, `for await`, and custom `[Symbol.iterator]`
+protocols fail closed as `Unsupported`. A
 `switch` statement records `SwitchEnter`/`SwitchCase`/`SwitchDefault`/`SwitchEnd`
 spans and maintains a 64-deep switch stack at runtime: it saves the discriminant
 in `env_units`, evaluates `case` expressions lazily in source order inside the

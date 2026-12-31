@@ -28,6 +28,8 @@ public data Phase [copy] {
     case ForInit;
     case ForTest;
     case ForUpdate;
+    case ForInRhs;
+    case ForOfRhs;
     case ForBody;
     case Try;
     case AfterTry;
@@ -393,9 +395,11 @@ public data Enclosure [copy] {
     case ComputedKey;
     case Condition(kind: ConditionKind);
     case CaseExpr;
-    case ForInit(has_decl: bool8, kind: DeclKind);
+    case ForInit(has_decl: bool8, kind: DeclKind, multi: bool8, simple_ident: bool8, leading_async: bool8);
     case ForTest;
     case ForUpdate;
+    case ForInRhs;
+    case ForOfRhs;
     case Group(composite: bool8);
 }
 
@@ -418,7 +422,7 @@ machine comma(
             },
         Enclosure::Group { composite as _ } -> Phase::Group,
         Enclosure::Declaration { kind } -> Phase::Binding { kind: kind },
-        Enclosure::ForInit { has_decl, kind } ->
+        Enclosure::ForInit { has_decl, kind, multi as _, simple_ident as _, leading_async as _ } ->
             match has_decl {
                 true -> Phase::Binding { kind: kind },
                 false -> Phase::Initializer
@@ -527,8 +531,34 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let condition: bool8 = enclosure in Enclosure::Condition;
     let case_expr: bool8 = enclosure in Enclosure::CaseExpr;
     let for_init: bool8 = enclosure in Enclosure::ForInit;
+    let for_init_has_decl: bool8 = match enclosure {
+        Enclosure::ForInit { has_decl,.. } -> has_decl,
+        _ -> false
+    };
+    let for_init_is_var: bool8 = match enclosure {
+        Enclosure::ForInit { kind,.. } -> kind in DeclKind::Var,
+        _ -> false
+    };
+    let for_init_multi: bool8 = match enclosure {
+        Enclosure::ForInit { multi,.. } -> multi,
+        _ -> false
+    };
+    let for_init_simple_ident: bool8 = match enclosure {
+        Enclosure::ForInit { simple_ident,.. } -> simple_ident,
+        _ -> false
+    };
+    let for_init_leading_async: bool8 = match enclosure {
+        Enclosure::ForInit { leading_async,.. } -> leading_async,
+        _ -> false
+    };
     let for_test: bool8 = enclosure in Enclosure::ForTest;
     let for_update: bool8 = enclosure in Enclosure::ForUpdate;
+    let for_in_rhs: bool8 = enclosure in Enclosure::ForInRhs;
+    let for_of_rhs: bool8 = enclosure in Enclosure::ForOfRhs;
+    let unescaped_ident: bool8 = match token.kind {
+        |lex|::Kind::Identifier { escaped } -> !escaped,
+        _ -> false
+    };
     let callee: bool8 = phase in Phase::Callee;
     let complete: bool8 = callee || (phase in Phase::Reference) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call)
         || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::StringStatement);
@@ -805,7 +835,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 (token.kind in |lex|::Kind::Identifier) && (raw == "const" || (strict && (raw == "let" || raw == "function"))) -> Action::Invalid,
                 _ -> Action::Unsupported
             },
-        (for_init || for_test || for_update) && ((token.kind in |lex|::Kind::End) || raw == "}") -> Action::Invalid,
+        (for_init || for_test || for_update || for_in_rhs || for_of_rhs) && ((token.kind in |lex|::Kind::End) || raw == "}") -> Action::Invalid,
         for_init && (phase in Phase::ForInit) ->
             match {
                 raw == ";" -> Action::Advance { phase: Phase::ForTest },
@@ -822,7 +852,6 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 _ -> arrow_primary::<Resolve,
                 Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
-        for_init && (complete || (phase in Phase::Bound)) && (token.kind in |lex|::Kind::Identifier) && (raw == "in" || raw == "of") -> Action::Unsupported,
         leading_let_bind ->
             match token.kind {
                 |lex|::Kind::Identifier { escaped } ->
@@ -832,12 +861,56 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Unsupported
             },
+        for_init && (complete || (phase in Phase::Bound)) && unescaped_ident && (raw == "in" || raw == "of") -> {
+            let is_of: bool8 = raw == "of";
+            let next_rhs: Phase = match is_of {
+                true -> Phase::ForOfRhs,
+                false -> Phase::ForInRhs
+            };
+            match {
+                phase in Phase::Bound ->
+                    match for_init_multi {
+                        true -> Action::Invalid,
+                        false -> Action::Advance { phase: next_rhs }
+                    },
+                for_init_has_decl ->
+                    match {
+                        is_of || strict || !for_init_is_var || for_init_multi -> Action::Invalid,
+                        _ -> Action::Unsupported
+                    },
+                ops_active || for_init_multi -> Action::Invalid,
+                for_init_simple_ident ->
+                    match is_of && for_init_leading_async {
+                        true -> Action::Invalid,
+                        false -> Action::Advance { phase: next_rhs }
+                    },
+                (phase in Phase::Reference) || (phase in Phase::Call) || (phase in Phase::Callee) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) ->
+                    Action::Unsupported,
+                _ -> Action::Invalid
+            }
+        },
         for_init && raw == ";" ->
             match complete_assign || ((phase in Phase::Bound) && !bound_const) {
                 true -> Action::Advance { phase: Phase::ForTest },
                 false -> Action::Invalid
             },
         for_init && raw == ")" -> Action::Invalid,
+        for_init && (phase in Phase::Bound) && raw != "=" && raw != "," -> Action::Invalid,
+        (for_in_rhs || for_of_rhs) && ((phase in Phase::ForInRhs) || (phase in Phase::ForOfRhs)) ->
+            match {
+                raw == ";" || raw == ")" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
+                |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
+                |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
+                _ -> arrow_primary::<Resolve,
+                Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
+            },
+        (for_in_rhs || for_of_rhs) && raw == ";" -> Action::Invalid,
+        for_of_rhs && raw == "," -> Action::Invalid,
+        (for_in_rhs || for_of_rhs) && raw == ")" ->
+            match complete_assign {
+                true -> Action::Advance { phase: Phase::ForBody },
+                false -> Action::Invalid
+            },
         for_test && (phase in Phase::ForTest) ->
             match {
                 raw == ";" -> Action::Advance { phase: Phase::ForUpdate },
