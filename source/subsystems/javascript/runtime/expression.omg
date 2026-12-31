@@ -4,6 +4,7 @@ use subsystems/javascript/parser/statement_list.omg as list;
 use subsystems/javascript/runtime/primitive.omg;
 use subsystems/javascript/runtime/bindings.omg;
 use subsystems/javascript/runtime/heap.omg;
+use subsystems/javascript/runtime/builtins.omg;
 use subsystems/javascript/runtime/coercion.omg;
 use subsystems/javascript/runtime/string_result.omg;
 use subsystems/javascript/runtime/literal.omg;
@@ -21,7 +22,19 @@ public data Frame [copy] {
     case Forward(parent: u64);
     case AssignPlain(parent: u64, base: u64);
     case AssignCompound(parent: u64, base: u64, left: |primitive|::Value);
-    case Call(parent: u64, base: u64, arg_index: u64, argc: u64, callee: |primitive|::Value, arg_base: u64);
+    case Call(
+        parent: u64,
+        base: u64,
+        arg_index: u64,
+        argc: u64,
+        callee: |primitive|::Value,
+        arg_base: u64,
+        has_receiver: bool8,
+        receiver: |primitive|::Value,
+        builtin: |builtins|::BuiltinKind
+    );
+    case CallMethodObj(parent: u64, base: u64, argc: u64, arg_base: u64, is_index: bool8, callee_node: u64);
+    case CallMethodKey(parent: u64, base: u64, argc: u64, arg_base: u64, receiver: |primitive|::Value);
     case Array(parent: u64, base: u64, arr_id: u64, elem_index: u64, count: u64);
     case IndexObj(parent: u64, base: u64);
     case IndexKey(parent: u64, base: u64, obj: |primitive|::Value);
@@ -45,7 +58,17 @@ public data Result [copy] {
 
 public data StepResult [copy] {
     case Ready(value: |primitive|::Value);
-    case Call(callee: |primitive|::Value, arg_base: u64, argc: u64, node_count: u64, depth: u64, cursor: u64, offset: u64);
+    case Call(
+        callee: |primitive|::Value,
+        has_receiver: bool8,
+        receiver: |primitive|::Value,
+        arg_base: u64,
+        argc: u64,
+        node_count: u64,
+        depth: u64,
+        cursor: u64,
+        offset: u64
+    );
     case Invalid(offset: u64);
     case Unsupported(offset: u64);
     case Limit;
@@ -54,7 +77,7 @@ public data StepResult [copy] {
 data Step [copy] {
     case Enter(index: u64);
     case Return(value: |primitive|::Value);
-    case SuspendCall(callee: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
+    case SuspendCall(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
     case Stop(result: Result);
 }
 
@@ -107,6 +130,12 @@ machine atom<const Read: |text|::Decode>(
 {
     let start: u64 = $cursor;
     let result: Step = match {
+        raw == "this" ->
+            match |bindings|::read_this(env, env_units, units, cursor) {
+                |bindings|::ReadResult::Value { value as found } -> Step::Return { value: found },
+                |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |bindings|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+            },
         raw.length == 0 || (raw[0] != 34 && raw[0] != 39) -> {
             let value: |primitive|::Value = |literal|::atom(raw);
             match value in |primitive|::Value::Unsupported {
@@ -797,19 +826,65 @@ machine enter<const Read: |text|::Decode>(
                                 _ -> {
                                     let callee_idx: u64 = child_root(nodes, index - 1, argc);
                                     match callee_idx < index {
+                                        false -> limit,
                                         true -> {
-                                            $call_arg_count = arg_base + argc;
-                                            frames[depth] = Frame::Call {
-                                                parent: index,
-                                                base: $cursor,
-                                                arg_index: 0,
-                                                argc: argc,
-                                                callee: |primitive|::Value::Undefined,
-                                                arg_base: arg_base
-                                            };
-                                            Step::Enter { index: callee_idx }
-                                        },
-                                        false -> limit
+                                            let callee_node: |tree|::Node = nodes[callee_idx];
+                                            match {
+                                                callee_node.form in |tree|::Form::Member ->
+                                                    match callee_idx == 0 {
+                                                        true -> limit,
+                                                        false -> {
+                                                            $call_arg_count = arg_base + argc;
+                                                            frames[depth] = Frame::CallMethodObj {
+                                                                parent: index,
+                                                                base: $cursor,
+                                                                argc: argc,
+                                                                arg_base: arg_base,
+                                                                is_index: false,
+                                                                callee_node: callee_idx
+                                                            };
+                                                            Step::Enter { index: callee_idx - 1 }
+                                                        }
+                                                    },
+                                                callee_node.form in |tree|::Form::Index ->
+                                                    match callee_idx == 0 {
+                                                        true -> limit,
+                                                        false -> {
+                                                            let key_first: u64 = nodes[callee_idx - 1].first;
+                                                            match key_first == 0 || key_first >= callee_idx {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    $call_arg_count = arg_base + argc;
+                                                                    frames[depth] = Frame::CallMethodObj {
+                                                                        parent: index,
+                                                                        base: $cursor,
+                                                                        argc: argc,
+                                                                        arg_base: arg_base,
+                                                                        is_index: true,
+                                                                        callee_node: callee_idx
+                                                                    };
+                                                                    Step::Enter { index: key_first - 1 }
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                _ -> {
+                                                    $call_arg_count = arg_base + argc;
+                                                    frames[depth] = Frame::Call {
+                                                        parent: index,
+                                                        base: $cursor,
+                                                        arg_index: 0,
+                                                        argc: argc,
+                                                        callee: |primitive|::Value::Undefined,
+                                                        arg_base: arg_base,
+                                                        has_receiver: false,
+                                                        receiver: |primitive|::Value::Undefined,
+                                                        builtin: |builtins|::BuiltinKind::None
+                                                    };
+                                                    Step::Enter { index: callee_idx }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1040,6 +1115,231 @@ machine store_binding(
     step
 }
 
+machine finish_call_step(
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    callee: |primitive|::Value,
+    has_receiver: bool8,
+    receiver: |primitive|::Value,
+    builtin: |builtins|::BuiltinKind,
+    call_args: @[|primitive|::Value],
+    call_arg_count: @mutable u64,
+    arg_base: u64,
+    argc: u64,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    base: u64,
+    offset: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match builtin in |builtins|::BuiltinKind::None {
+        true -> Step::SuspendCall {
+                callee: callee,
+                has_receiver: has_receiver,
+                receiver: receiver,
+                arg_base: arg_base,
+                argc: argc,
+                offset: offset
+            },
+        false ->
+            match arg_base <= call_args.length && argc <= call_args.length - arg_base {
+                false -> Step::Stop { result: Result::Limit },
+                true -> {
+                    $call_arg_count = arg_base;
+                    match |builtins|::invoke (builtin, receiver, @call_args[arg_base..arg_base + argc], env, env_units, units, cursor, base) {
+                        |builtins|::CallResult::Value { value as res } -> Step::Return { value: res },
+                        |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit }
+                    }
+                }
+            }
+    };
+    step
+}
+
+machine start_call_args(
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    nodes: @[|tree|::Node],
+    index: u64,
+    base: u64,
+    argc: u64,
+    arg_base: u64,
+    callee: |primitive|::Value,
+    has_receiver: bool8,
+    receiver: |primitive|::Value,
+    builtin: |builtins|::BuiltinKind,
+    frame: @mutable Frame,
+    call_args: @[|primitive|::Value],
+    call_arg_count: @mutable u64,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    offset: u64
+) -> Step
+    requires index > 0, index < nodes.length
+    reaches none
+{
+    $cursor = base;
+    let step: Step = match argc == 0 {
+        true -> finish_call_step(env, env_units, callee, has_receiver, receiver, builtin, call_args, call_arg_count, arg_base, 0, units, cursor, base, offset),
+        false -> {
+            let next_idx: u64 = child_root(nodes, index - 1, argc - 1);
+            match next_idx < index {
+                true -> {
+                    $frame = Frame::Call {
+                        parent: index,
+                        base: base,
+                        arg_index: 1,
+                        argc: argc,
+                        callee: callee,
+                        arg_base: arg_base,
+                        has_receiver: has_receiver,
+                        receiver: receiver,
+                        builtin: builtin
+                    };
+                    Step::Enter { index: next_idx }
+                },
+                false -> Step::Stop { result: Result::Limit }
+            }
+        }
+    };
+    step
+}
+
+machine resolve_method_call(
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    nodes: @[|tree|::Node],
+    index: u64,
+    base: u64,
+    argc: u64,
+    arg_base: u64,
+    saved_recv: |primitive|::Value,
+    key: @[u16],
+    has_arr_index: bool8,
+    arr_index: u64,
+    frame: @mutable Frame,
+    call_args: @[|primitive|::Value],
+    call_arg_count: @mutable u64,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    offset: u64
+) -> Step
+    requires index > 0, index < nodes.length
+    reaches none
+{
+    let step: Step = match saved_recv {
+        |primitive|::Value::Object { id } ->
+            match |heap|::object_get(@env.heap, id, key) {
+                |heap|::ReadResult::Value { value as fn_val } ->
+                    start_call_args(
+                        env,
+                        env_units,
+                        nodes,
+                        index,
+                        base,
+                        argc,
+                        arg_base,
+                        fn_val,
+                        true,
+                        saved_recv,
+                        |builtins|::BuiltinKind::None,
+                        frame,
+                        call_args,
+                        call_arg_count,
+                        units,
+                        cursor,
+                        offset
+                    ),
+                |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |heap|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+            },
+        |primitive|::Value::Array { id } -> {
+            let builtin: |builtins|::BuiltinKind = |builtins|::match_array_method(key);
+            match !(builtin in |builtins|::BuiltinKind::None) {
+                true ->
+                    start_call_args(
+                        env,
+                        env_units,
+                        nodes,
+                        index,
+                        base,
+                        argc,
+                        arg_base,
+                        |primitive|::Value::Undefined,
+                        true,
+                        saved_recv,
+                        builtin,
+                        frame,
+                        call_args,
+                        call_arg_count,
+                        units,
+                        cursor,
+                        offset
+                    ),
+                false ->
+                    match has_arr_index {
+                        true ->
+                            match |heap|::array_get(@env.heap, id, arr_index) {
+                                |heap|::ReadResult::Value { value as fn_val } ->
+                                    start_call_args(
+                                        env,
+                                        env_units,
+                                        nodes,
+                                        index,
+                                        base,
+                                        argc,
+                                        arg_base,
+                                        fn_val,
+                                        true,
+                                        saved_recv,
+                                        |builtins|::BuiltinKind::None,
+                                        frame,
+                                        call_args,
+                                        call_arg_count,
+                                        units,
+                                        cursor,
+                                        offset
+                                    ),
+                                |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                |heap|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+                            },
+                        false -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                    }
+            }
+        },
+        |primitive|::Value::String { start as _, stop as _ } -> {
+            let builtin: |builtins|::BuiltinKind = |builtins|::match_string_method(key);
+            match !(builtin in |builtins|::BuiltinKind::None) {
+                true ->
+                    start_call_args(
+                        env,
+                        env_units,
+                        nodes,
+                        index,
+                        base,
+                        argc,
+                        arg_base,
+                        |primitive|::Value::Undefined,
+                        true,
+                        saved_recv,
+                        builtin,
+                        frame,
+                        call_args,
+                        call_arg_count,
+                        units,
+                        cursor,
+                        offset
+                    ),
+                false -> Step::Stop { result: Result::Unsupported { offset: offset } }
+            }
+        },
+        _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+    };
+    step
+}
+
 // Complete a parent, or replace its first-child frame before entering
 // the right subtree. Unselected operands never reach literal conversion.
 machine resume<const Read: |text|::Decode>(
@@ -1051,7 +1351,8 @@ machine resume<const Read: |text|::Decode>(
     frame: @mutable Frame,
     units: @mutable [u16],
     cursor: @mutable u64,
-    call_args: @mutable [|primitive|::Value]
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64
 ) -> Step
     reaches none
 {
@@ -1063,6 +1364,8 @@ machine resume<const Read: |text|::Decode>(
         Frame::AssignPlain { parent,.. } -> parent,
         Frame::AssignCompound { parent,.. } -> parent,
         Frame::Call { parent,.. } -> parent,
+        Frame::CallMethodObj { parent,.. } -> parent,
+        Frame::CallMethodKey { parent,.. } -> parent,
         Frame::Array { parent,.. } -> parent,
         Frame::IndexObj { parent,.. } -> parent,
         Frame::IndexKey { parent,.. } -> parent,
@@ -1476,36 +1779,133 @@ machine resume<const Read: |text|::Decode>(
                                 _ -> computed
                             }
                         },
-                        Frame::Call { parent, base, arg_index, argc, callee, arg_base } ->
-                            match {
-                                arg_index == 0 -> {
+                        Frame::CallMethodObj { parent as _, base, argc, arg_base, is_index, callee_node } ->
+                            match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                |bindings|::ReadResult::Limit -> limit,
+                                |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                |bindings|::ReadResult::Value { value as saved_recv } -> {
                                     $cursor = base;
-                                    match argc == 0 {
-                                        true -> Step::SuspendCall {
-                                                callee: value,
-                                                arg_base: arg_base,
-                                                argc: 0,
-                                                offset: node.start
-                                            },
-                                        false -> {
-                                            let next_idx: u64 = child_root(nodes, index - 1, argc - 1);
-                                            match next_idx < index {
-                                                true -> {
-                                                    $frame = Frame::Call {
+                                    match is_index {
+                                        true ->
+                                            match callee_node == 0 || callee_node >= index {
+                                                true -> limit,
+                                                false -> {
+                                                    $frame = Frame::CallMethodKey {
                                                         parent: index,
                                                         base: base,
-                                                        arg_index: 1,
                                                         argc: argc,
-                                                        callee: value,
-                                                        arg_base: arg_base
+                                                        arg_base: arg_base,
+                                                        receiver: saved_recv
                                                     };
-                                                    Step::Enter { index: next_idx }
-                                                },
-                                                false -> limit
+                                                    Step::Enter { index: callee_node - 1 }
+                                                }
+                                            },
+                                        false ->
+                                            match callee_node >= nodes.length {
+                                                true -> limit,
+                                                false -> {
+                                                    let cnode: |tree|::Node = nodes[callee_node];
+                                                    match cnode.start > cnode.stop || cnode.stop > source.length {
+                                                        true -> limit,
+                                                        false -> {
+                                                            mutable kbuf: [u16; 64];
+                                                            match decode_member_key(@source[cnode.start..cnode.stop], @mutable kbuf[..]) {
+                                                                |heap|::KeyBufResult::Limit -> limit,
+                                                                |heap|::KeyBufResult::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: cnode.start } },
+                                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                                    match klen > kbuf.length {
+                                                                        true -> limit,
+                                                                        false ->
+                                                                            resolve_method_call(
+                                                                                env,
+                                                                                @env_units[..],
+                                                                                nodes,
+                                                                                index,
+                                                                                base,
+                                                                                argc,
+                                                                                arg_base,
+                                                                                saved_recv,
+                                                                                @kbuf[..klen],
+                                                                                false,
+                                                                                0,
+                                                                                frame,
+                                                                                @call_args[..],
+                                                                                call_arg_count,
+                                                                                units,
+                                                                                cursor,
+                                                                                cnode.start
+                                                                            )
+                                                                    }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
+                                    }
+                                }
+                            },
+                        Frame::CallMethodKey { parent as _, base, argc, arg_base, receiver } -> {
+                            mutable kbuf: [u16; 64];
+                            let arr_key: |heap|::KeyKind = |heap|::classify_key(value, @units[..]);
+                            let has_arr_index: bool8 = arr_key in |heap|::KeyKind::Index;
+                            let arr_index: u64 = match arr_key {
+                                |heap|::KeyKind::Index { index as ai } -> ai,
+                                _ -> 0
+                            };
+                            match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                |heap|::KeyBufResult::Limit -> limit,
+                                |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                    match klen > kbuf.length {
+                                        true -> limit,
+                                        false -> {
+                                            $cursor = base;
+                                            resolve_method_call(
+                                                env,
+                                                @env_units[..],
+                                                nodes,
+                                                index,
+                                                base,
+                                                argc,
+                                                arg_base,
+                                                receiver,
+                                                @kbuf[..klen],
+                                                has_arr_index,
+                                                arr_index,
+                                                frame,
+                                                @call_args[..],
+                                                call_arg_count,
+                                                units,
+                                                cursor,
+                                                node.start
+                                            )
                                         }
                                     }
-                                },
+                            }
+                        },
+                        Frame::Call { parent as _, base, arg_index, argc, callee, arg_base, has_receiver, receiver, builtin } ->
+                            match {
+                                arg_index == 0 ->
+                                    start_call_args(
+                                        env,
+                                        @env_units[..],
+                                        nodes,
+                                        index,
+                                        base,
+                                        argc,
+                                        arg_base,
+                                        value,
+                                        false,
+                                        |primitive|::Value::Undefined,
+                                        |builtins|::BuiltinKind::None,
+                                        frame,
+                                        @call_args[..],
+                                        call_arg_count,
+                                        units,
+                                        cursor,
+                                        node.start
+                                    ),
                                 arg_index > argc || arg_base > call_args.length || arg_index - 1 >= call_args.length - arg_base -> limit,
                                 _ ->
                                     match |bindings|::save_value(env, env_units, value, @units[..]) {
@@ -1526,19 +1926,33 @@ machine resume<const Read: |text|::Decode>(
                                                                 arg_index: next_slot,
                                                                 argc: argc,
                                                                 callee: callee,
-                                                                arg_base: arg_base
+                                                                arg_base: arg_base,
+                                                                has_receiver: has_receiver,
+                                                                receiver: receiver,
+                                                                builtin: builtin
                                                             };
                                                             Step::Enter { index: next_idx }
                                                         },
                                                         false -> limit
                                                     }
                                                 },
-                                                false -> Step::SuspendCall {
-                                                        callee: callee,
-                                                        arg_base: arg_base,
-                                                        argc: argc,
-                                                        offset: node.start
-                                                    }
+                                                false ->
+                                                    finish_call_step(
+                                                        env,
+                                                        @env_units[..],
+                                                        callee,
+                                                        has_receiver,
+                                                        receiver,
+                                                        builtin,
+                                                        @call_args[..],
+                                                        call_arg_count,
+                                                        arg_base,
+                                                        argc,
+                                                        units,
+                                                        cursor,
+                                                        base,
+                                                        node.start
+                                                    )
                                             }
                                         }
                                     }
@@ -1745,9 +2159,11 @@ machine run<const Read: |text|::Decode>(
                         Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
                         Result::Limit -> StepResult::Limit
                     },
-                Step::SuspendCall { callee, arg_base, argc, offset } ->
+                Step::SuspendCall { callee, has_receiver, receiver, arg_base, argc, offset } ->
                     StepResult::Call {
                         callee: callee,
+                        has_receiver: has_receiver,
+                        receiver: receiver,
                         arg_base: arg_base,
                         argc: argc,
                         node_count: nodes.length,
@@ -1813,7 +2229,18 @@ machine run<const Read: |text|::Decode>(
                     match {
                         depth == 0 -> StepResult::Ready { value: value },
                         _ -> {
-                            let next: Step = resume::<Read>(env, env_units, source, nodes, value, @mutable frames[depth - 1], units, cursor, call_args);
+                            let next: Step = resume::<Read>(
+                                env,
+                                env_units,
+                                source,
+                                nodes,
+                                value,
+                                @mutable frames[depth - 1],
+                                units,
+                                cursor,
+                                call_args,
+                                call_arg_count
+                            );
                             match next in Step::Enter {
                                 true ->
                                     run::<Read>(
