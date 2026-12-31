@@ -133,6 +133,37 @@ class BlockTests(unittest.TestCase):
             ["div", 512, 512, 640, 320], ["div", 512, 512, 2560, 320],
         ])
 
+    def test_borders(self):
+        source = DOCTYPE + """
+            <div style="width:100px;height:40px;border:5px solid red">
+              <div style="height:10px"></div>
+            </div>
+            <div style="box-sizing:border-box;width:100px;height:40px;padding:4px 6px;border:3px solid blue">
+              <div style="height:10px"></div>
+            </div>
+            <div style="border-top:thin solid red;border-right:medium solid red;border-bottom:thick solid red;border-left:solid red;height:10px"></div>
+            <div style="border-top:0.01px solid red;border-right:0.5px solid red;border-bottom:1.5px solid red;border-left:2.999px solid red;height:10px"></div>
+            <div style="border-width:10px;border-style:solid none hidden solid;height:10px"></div>"""
+        expected = [
+            ["html", 0, 0, 51200, 9856],
+            ["body", 512, 512, 50176, 8832],
+            ["div", 512, 512, 7040, 3200],
+            ["div", 832, 832, 6400, 640],
+            ["div", 512, 3712, 6400, 2560],
+            ["div", 1088, 4160, 5248, 640],
+            ["div", 512, 6272, 50176, 1024],
+            ["div", 512, 7296, 50176, 768],
+            ["div", 512, 8064, 50176, 1280],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+        self.assertEqual(boxes(DOCTYPE + "<html style='border:5px solid red'><body><div style='height:12px'></div></body></html>"), [
+            ["html", 0, 0, 51200, 2432],
+            ["body", 832, 832, 49536, 768],
+            ["div", 832, 832, 49536, 768],
+        ])
+
     def test_unsupported(self):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
@@ -147,7 +178,11 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<div style='padding:-1px'>", DOCTYPE + "<div style='padding:auto'>",
                        DOCTYPE + "<div style='padding:10%'>", DOCTYPE + "<div style='padding:inherit 5px'>",
                        DOCTYPE + "<div style='padding:1px 2px 3px 4px 5px'>",
-                       DOCTYPE + "<div style='box-sizing:padding-box'>"):
+                       DOCTYPE + "<div style='box-sizing:padding-box'>",
+                       DOCTYPE + "<div style='border-style:dashed'>",
+                       DOCTYPE + "<div style='border-width:-1px'>",
+                       DOCTYPE + "<div style='border:1px 2px solid red'>",
+                       DOCTYPE + "<div style='border-top:solid solid'>"):
             with self.subTest(source=source):
                 result = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT,
                              input=source.encode(), stdout=PIPE, timeout=5)
