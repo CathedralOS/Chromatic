@@ -279,7 +279,7 @@ machine sort_sc(
     }
 }
 
-// Step 3: backgrounds and borders of in-flow non-positioned descendants.
+// Step 3: backgrounds and borders of in-flow non-positioned block-level descendants.
 machine emit_inflow_boxes(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
@@ -299,7 +299,7 @@ machine emit_inflow_boxes(
     let result: Plan = match {
         cur == 0 -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
         cur >= nodes.length || remaining == 0 -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
-        !boxes[cur].visible || creates_sc(nodes, styles, boxes, cur) || is_positioned(styles[cur].style) ->
+        !boxes[cur].visible || creates_sc(nodes, styles, boxes, cur) || is_positioned(styles[cur].style) || boxes[cur].ib_item ->
             emit_inflow_boxes(
                 nodes,
                 styles,
@@ -344,13 +344,14 @@ machine emit_inflow_boxes(
     result
 }
 
-// Step 4: text runs of in-flow non-positioned descendants.
+// Step 7: inline-level descendants (text runs and atomic inline-block subtrees).
 machine emit_inflow_text(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
     boxes: @[|blocks|::Box],
     cur: u64,
     stop_root: u64,
+    skip_bg_id: u64,
     steps: @mutable [Step],
     count: u64,
     max_layer_depth: u64,
@@ -370,11 +371,53 @@ machine emit_inflow_text(
                 boxes,
                 subtree_skip(nodes, boxes, cur, stop_root, nodes.length),
                 stop_root,
+                skip_bg_id,
                 steps,
                 count,
                 max_layer_depth,
                 remaining - 1
             ),
+        boxes[cur].ib_item -> {
+            let p0: Plan = match styles[cur].style.visibility in |declarations|::Visibility::Hidden {
+                true -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
+                false -> {
+                    let kind: Kind = match cur == skip_bg_id {
+                        true -> Kind::BorderOnly,
+                        false -> Kind::Box
+                    };
+                    push_step(steps, count, max_layer_depth, cur, kind)
+                }
+            };
+            let ib_first: u64 = paint_first(nodes, boxes, cur);
+            let p1: Plan = match !p0.ok {
+                true -> p0,
+                false -> emit_inflow_boxes(nodes, styles, boxes, ib_first, cur, skip_bg_id, steps, p0.count, max_layer_depth, nodes.length)
+            };
+            let p2: Plan = match !p1.ok {
+                true -> p1,
+                false ->
+                    match boxes[cur].glyph_start < boxes[cur].glyph_end && !(styles[cur].style.visibility in |declarations|::Visibility::Hidden) {
+                        true -> push_step(steps, p1.count, max_layer_depth, cur, Kind::Text),
+                        false -> p1
+                    }
+            };
+            match !p2.ok {
+                true -> p2,
+                false ->
+                    emit_inflow_text(
+                        nodes,
+                        styles,
+                        boxes,
+                        subtree_enter(nodes, boxes, cur, stop_root),
+                        stop_root,
+                        skip_bg_id,
+                        steps,
+                        p2.count,
+                        max_layer_depth,
+                        remaining - 1
+                    )
+            }
+        },
         _ -> {
             let p1: Plan = match boxes[cur].glyph_start < boxes[cur].glyph_end && !(styles[cur].style.visibility in |declarations|::Visibility::Hidden) {
                 true -> push_step(steps, count, max_layer_depth, cur, Kind::Text),
@@ -389,6 +432,7 @@ machine emit_inflow_text(
                         boxes,
                         subtree_enter(nodes, boxes, cur, stop_root),
                         stop_root,
+                        skip_bg_id,
                         steps,
                         p1.count,
                         max_layer_depth,
@@ -624,7 +668,7 @@ machine drive(
                     };
                     let p3: Plan = match !p2.ok {
                         true -> p2,
-                        false -> emit_inflow_text(nodes, styles, boxes, first_child, f.id, steps, p2.count, max_layer_depth, nodes.length)
+                        false -> emit_inflow_text(nodes, styles, boxes, first_child, f.id, skip_bg_id, steps, p2.count, max_layer_depth, nodes.length)
                     };
                     match !p3.ok {
                         true -> p3,

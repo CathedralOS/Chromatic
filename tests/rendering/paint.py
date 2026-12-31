@@ -636,8 +636,15 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='width:calc(10px+20px)'>",
                        DOCTYPE + "<div style='width:calc(10px * 2px)'>",
                        DOCTYPE + "<div style='width:calc(10px / 0)'>",
-                       DOCTYPE + "<div style='margin:calc(5px - 20px)'>",
-                       DOCTYPE + "<body style='margin:0'>" + nested_layers + "</body>"):
+                        DOCTYPE + "<div style='margin:calc(5px - 20px)'>",
+                        DOCTYPE + "<div style='line-height:-1'>",
+                        DOCTYPE + "<div style='line-height:-5px'>",
+                        DOCTYPE + "<div style='text-align:justify'>",
+                        DOCTYPE + "<div style='vertical-align:super'>",
+                        DOCTYPE + "<div><span></span></div>",
+                        DOCTYPE + "<style>html,body{margin:0}.b{display:inline-block;width:20px;height:20px}</style><div><div class=b></div></div>",
+                        DOCTYPE + "<style>html,body{margin:0}.c{font-size:0}.b{display:inline-block;width:20px;height:20px}</style><div class=c><div class=b></div><div></div></div>",
+                        DOCTYPE + "<body style='margin:0'>" + nested_layers + "</body>"):
             with self.subTest(source=source):
                 result = invoke(source)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
@@ -680,6 +687,25 @@ class BackgroundTests(unittest.TestCase):
         near = bpx(82, 60)[0]
         far = bpx(90, 60)[0]
         self.assertTrue(160 < near < far < 255)
+
+    def test_inline_block_atomic_paint_and_alignment(self):
+        # Centered inline-blocks with overlapping box-shadow verify atomic CSS 2.1 App E step 7.2 paint order:
+        # b2's green fill paints over b1's blue shadow extending right by 15px.
+        pixels = paint(
+            "<style>html,body{margin:0;background:#fff}"
+            ".c{width:200px;font-size:0;line-height:0;text-align:center;background:#eee}"
+            ".b1{display:inline-block;width:40px;height:40px;background:#f00;box-shadow:15px 0 0 0 #00f}"
+            ".b2{display:inline-block;width:40px;height:20px;background:#0f0;vertical-align:bottom}</style>"
+            "<div class=c><div class=b1></div><div class=b2></div></div>"
+        )
+        def px(x, y):
+            o = (y * WIDTH + x) * 3
+            return pixels[o:o + 3]
+        # Row width = 80px centered in 200px -> x=[60..100) for b1, x=[100..140) for b2 (y=[20..40))
+        self.assertEqual(px(50, 10), b"\xee\xee\xee")   # left container background
+        self.assertEqual(px(80, 10), b"\xff\x00\x00")   # b1 red
+        self.assertEqual(px(105, 10), b"\x00\x00\xff")  # b1 shadow visible above b2 (y=10)
+        self.assertEqual(px(105, 30), b"\x00\xff\x00")  # b2 green paints atomically on top of b1's shadow!
 
 
 if __name__ == "__main__":

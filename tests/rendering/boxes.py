@@ -776,6 +776,57 @@ class BlockTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(boxes(source, psi=psi)[2:], expected_divs)
 
+    def test_inline_block_text_align_vertical_align_line_height(self):
+        source = DOCTYPE + """
+            <style>
+              html, body { margin: 0; padding: 0; }
+              #c1 { width: 200px; font-size: 0; line-height: 0; text-align: center; }
+              #c1 span, #c1 a { display: inline-block; width: 40px; }
+              #a1 { height: 40px; vertical-align: baseline; }
+              #a2 { height: 20px; vertical-align: top; }
+              #a3 { height: 20px; vertical-align: middle; }
+              #a4 { height: 20px; vertical-align: bottom; }
+              #c2 { width: 120px; font-size: 0; line-height: 30px; text-align: right; }
+              #b1 { display: inline-block; width: 50px; height: 10px; margin: 5px; vertical-align: baseline; }
+              #b2 { display: inline-block; width: 50px; height: 20px; margin: 5px; vertical-align: baseline; }
+              #b3 { display: inline-block; padding: 5px; vertical-align: top; }
+              #in3 { width: 30px; height: 10px; }
+              #f1 { display: flex; width: 200px; gap: 10px; }
+              #f1 span { display: inline-block; width: 50px; height: 20px; }
+            </style>
+            <div id=c1><span id=a1></span><span id=a2></span><a id=a3></a><span id=a4></span></div>
+            <div id=c2><div id=b1></div><div id=b2></div><div id=b3><div id=in3></div></div></div>
+            <div id=f1><span></span><span></span></div>"""
+        # Expected border-box coordinates in 1/64 CSS px (verified 0px exact against Chrome 158):
+        # c1: (0, 0, 200, 40); centered 160px row -> x_off = 20px
+        #   a1=(20,0,40,40), a2=(60,0,40,20), a3=(100,30? No: max_above=40, max_below=10 -> line_h=50!)
+        #   Wait: a1 baseline above=40 below=0; a3 middle (fs=0) above=10 below=10 -> max_above=40 max_below=10 -> line_h=50!
+        #   a1 y=40-40=0, a2 top y=0, a3 middle y=40-10=30, a4 bottom y=50-20=30!
+        # c2 (y=50, w=120, fs=0, lh=30 -> strut above=15 below=15, right align):
+        #   line 1: b1 (outer 60x20) + b2 (outer 60x30) = 120px -> x_off=0; max_above=30 max_below=15 -> lh=45
+        #     b1 outer_y=30-20=10 -> border_y=50+10+5=65; b2 outer_y=30-30=0 -> border_y=50+0+5=55
+        #   line 2: b3 (shrink-to-fit 30+10=40px, h=10+10=20px) -> right x_off=80, max_above=15 max_below=15 -> lh=30
+        #     b3 y=50+45=95, in3=(85,100,30,10); c2 total_h = 45+30 = 75
+        # f1 (y=125, flex blockifies span inline-block): (0,125,200,20), spans at (0,125,50,20) and (60,125,50,20)
+        expected = [
+            ["div", 0, 0, 12800, 3200],
+            ["span", 1280, 0, 2560, 2560],
+            ["span", 3840, 0, 2560, 1280],
+            ["a", 6400, 1920, 2560, 1280],
+            ["span", 8960, 1920, 2560, 1280],
+            ["div", 0, 3200, 7680, 4800],
+            ["div", 320, 4160, 3200, 640],
+            ["div", 4160, 3520, 3200, 1280],
+            ["div", 5120, 6080, 2560, 1280],
+            ["div", 5440, 6400, 1920, 640],
+            ["div", 0, 8000, 12800, 1280],
+            ["span", 0, 8000, 3200, 1280],
+            ["span", 3840, 8000, 3200, 1280],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi)[2:], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

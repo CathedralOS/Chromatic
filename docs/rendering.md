@@ -232,8 +232,33 @@ spread-adjusted elliptical radii and pure-Omega Gaussian blur
 [shadow_paint.omg](../source/subsystems/graphics/shadow_paint.omg), and
 [raster.omg](../source/subsystems/graphics/raster.omg)). Negative blur radii,
 percentage lengths, malformed syntax, and more than 4 shadow layers fail closed
-with exit 65. The `style` command still prints only colors and declaration
-status.
+with exit 65. CSS 2.2 `display: inline-block`, `text-align` (`start`, `end`,
+`left`, `right`, `center`), `line-height` (`normal`, unitless `<number>`,
+non-negative lengths/percentages/`em`/`rem`/`calc()` with exact unitless vs.
+resolved-length inheritance, and `font` shorthand resetting `line-height`), and
+`vertical-align` (`baseline`, `top`, `middle`, `bottom`) are supported across
+CSS declarations, computed styles, inline-block line packing
+([inline_block.omg](../source/subsystems/layout/inline_block.omg)), Ahem line
+layout ([lines.omg](../source/subsystems/layout/lines.omg)), block/flex/grid
+layout ([blocks.omg](../source/subsystems/layout/blocks.omg)), and CSS 2.1
+Appendix E §7.2 atomic inline-block paint order
+([paint_order.omg](../source/subsystems/graphics/paint_order.omg)). Common
+inline HTML elements (`span`, `a`, `b`, `i`, `em`, `strong`, `code`, `small`,
+`label`) are accepted once an explicit box `display` (`block`, `inline-block`,
+`flex`, or `grid`) is declared; `display: inline-block` blockifies inside flex
+and grid containers, evaluates CSS 2.2 §10.3.9 shrink-to-fit `width: auto` for
+empty, Ahem-text, and fixed-width block children, resolves `margin: auto` to
+`0`, establishes an independent BFC, and computes CSS 2.2 §10.8.1 line-box
+struts and baselines (including Ahem `x-height` for `vertical-align: middle` and
+direct Ahem text baselines). Inline-block containers whose strut depends on an
+unpinned system font (`font-size > 0` without controlled `Ahem`), mixed block or
+inline-text siblings alongside `inline-block`, default inline `<span>` without
+explicit box display, negative `line-height`, `text-align: justify`,
+unsupported `vertical-align` values (`sub`/`super`/lengths), Ahem `line-height`
+`< 20px` or odd half-leading, fractional Ahem `text-align` pixel origins, and
+non-default `text-align` or non-20px `line-height` on DejaVu Sans Latin text
+runs fail closed with exit 65. The `style` command still prints only colors and
+declaration status.
 
 ### Compound selectors
 
