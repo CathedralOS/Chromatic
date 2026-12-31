@@ -219,8 +219,21 @@ rounded-corner `border-radius` clipping, and `opacity` group compositing
 [raster.omg](../source/subsystems/graphics/raster.omg)). `radial-gradient()`,
 `conic-gradient()`, `repeating-linear-gradient()`, `url()`, multiple
 comma-separated background layers, color interpolation hints/spaces (`in oklch`),
-and more than 8 color stops fail closed with exit 65. The `style` command still
-prints only colors and declaration status.
+and more than 8 color stops fail closed with exit 65. CSS Backgrounds and
+Borders Level 3 `box-shadow` (`none`, `inherit`, `initial`, `unset`,
+`!important`, `var()`, and up to 4 comma-separated outer or `inset` layers with
+`<length>{2,4}`, optional `<color>` or `currentcolor`, signed offsets and
+spread, non-negative blur radius, `em`/`rem`/`vw`/`vh`/`vmin`/`vmax`/physical
+units, and `calc()`) paints outer shadows behind backgrounds and borders with
+border-box cutout and ancestor clipping, and paints `inset` shadows above
+backgrounds and below borders clipped to the padding box, using exact
+spread-adjusted elliptical radii and pure-Omega Gaussian blur
+([shadow.omg](../source/subsystems/css/shadow.omg),
+[shadow_paint.omg](../source/subsystems/graphics/shadow_paint.omg), and
+[raster.omg](../source/subsystems/graphics/raster.omg)). Negative blur radii,
+percentage lengths, malformed syntax, and more than 4 shadow layers fail closed
+with exit 65. The `style` command still prints only colors and declaration
+status.
 
 ### Compound selectors
 

@@ -1,0 +1,515 @@
+use subsystems/css/color.omg;
+use subsystems/css/size.omg;
+use subsystems/css/syntax.omg;
+use subsystems/infra/ascii.omg;
+
+// Pure-Omega CSS Backgrounds & Borders Level 3 box-shadow parser and
+// computed-value resolver. Bounded to 4 layers; unsupported or malformed
+// declarations fail closed.
+
+public data Layer [copy] {
+    inset: bool8;
+    has_color: bool8;
+    color: u32;
+    offset_x: |size|::Length;
+    offset_y: |size|::Length;
+    blur: |size|::Length;
+    spread: |size|::Length;
+}
+
+public data BoxShadow [copy] {
+    active: bool8;
+    count: u8;
+    layers: [Layer; 4];
+}
+
+public data SpecifiedShadow [copy] {
+    case Unset;
+    case Inherit;
+    case NoneVal;
+    case Shadows(value: BoxShadow);
+}
+
+public data ParsedShadow [copy] {
+    ok: bool8;
+    value: SpecifiedShadow;
+    important: bool8;
+}
+
+public machine empty_layer(
+) -> Layer
+    reaches none
+{
+    Layer {
+        inset: false,
+        has_color: false,
+        color: 0,
+        offset_x: |size|::Length::Fixed { units: 0 },
+        offset_y: |size|::Length::Fixed { units: 0 },
+        blur: |size|::Length::Fixed { units: 0 },
+        spread: |size|::Length::Fixed { units: 0 }
+    }
+}
+
+public machine none_shadow(
+) -> BoxShadow
+    reaches none
+{
+    let zero: Layer = empty_layer();
+    BoxShadow { active: false, count: 0, layers: [zero, zero, zero, zero] }
+}
+
+machine equal_lower(
+    token: @[u8],
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    |ascii|::matches_lower(token, expected, 0)
+}
+
+machine skip_ws(
+    input: @[u8],
+    index: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let next: u64 = |syntax|::skip(input, index);
+    next
+}
+
+// Scan one component token inside a shadow layer, keeping balanced
+// parentheses (e.g., rgb(...), calc(...)) intact and stopping at whitespace,
+// comment start, comma, or '!'.
+machine scan_paren_end(
+    input: @[u8],
+    index: u64,
+    depth: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let stop: u64 = match {
+        index == input.length || depth == 0 -> index,
+        input[index] == 40 ->
+            match depth < 64 {
+                true -> scan_paren_end(input, index + 1, depth + 1),
+                false -> input.length
+            },
+        input[index] == 41 -> scan_paren_end(input, index + 1, depth - 1),
+        _ -> scan_paren_end(input, index + 1, depth)
+    };
+    stop
+}
+
+machine scan_component_end(
+    input: @[u8],
+    index: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let stop: u64 = match {
+        index == input.length -> index,
+        input[index] == 32 || input[index] == 9 || input[index] == 10 || input[index] == 12 || input[index] == 13 -> index,
+        input[index] == 44 || input[index] == 33 -> index,
+        input[index] == 47 && index + 1 < input.length && input[index + 1] == 42 -> index,
+        input[index] == 40 -> scan_paren_end(input, index + 1, 1),
+        _ -> scan_component_end(input, index + 1)
+    };
+    stop
+}
+
+// Find a top-level '!' outside parentheses so we can strip trailing `!important`.
+machine find_top_bang(
+    input: @[u8],
+    index: u64,
+    depth: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let pos: u64 = match {
+        index == input.length -> input.length,
+        depth == 0 && input[index] == 33 -> index,
+        input[index] == 47 && index + 1 < input.length && input[index + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, index);
+            match after > index {
+                true -> find_top_bang(input, after, depth),
+                false -> input.length
+            }
+        },
+        input[index] == 40 ->
+            match depth < 64 {
+                true -> find_top_bang(input, index + 1, depth + 1),
+                false -> input.length
+            },
+        input[index] == 41 ->
+            match depth > 0 {
+                true -> find_top_bang(input, index + 1, depth - 1),
+                false -> find_top_bang(input, index + 1, 0)
+            },
+        _ -> find_top_bang(input, index + 1, depth)
+    };
+    pos
+}
+
+machine parse_priority(
+    input: @[u8],
+    index: u64
+) -> bool8
+    requires index <= input.length
+    reaches none
+{
+    let ok: bool8 = match index >= input.length || input[index] != 33 {
+        true -> false,
+        false -> {
+            let word_start: u64 = |syntax|::skip(input, index + 1);
+            let word_end: u64 = |syntax|::token_end(input, word_start);
+            let after: u64 = |syntax|::skip(input, word_end);
+            word_start < word_end && after == input.length && equal_lower(@input[word_start..word_end], "important")
+        }
+    };
+    ok
+}
+
+// Find the next top-level comma (depth == 0) in input[index..].
+machine find_top_comma(
+    input: @[u8],
+    index: u64,
+    depth: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let pos: u64 = match {
+        index == input.length -> input.length,
+        depth == 0 && input[index] == 44 -> index,
+        input[index] == 47 && index + 1 < input.length && input[index + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, index);
+            match after > index {
+                true -> find_top_comma(input, after, depth),
+                false -> input.length
+            }
+        },
+        input[index] == 40 ->
+            match depth < 64 {
+                true -> find_top_comma(input, index + 1, depth + 1),
+                false -> input.length
+            },
+        input[index] == 41 ->
+            match depth > 0 {
+                true -> find_top_comma(input, index + 1, depth - 1),
+                false -> find_top_comma(input, index + 1, 0)
+            },
+        _ -> find_top_comma(input, index + 1, depth)
+    };
+    pos
+}
+
+// Reject percentages and negative blur radii.
+machine is_negative_const_blur(
+    length: |size|::Length
+) -> bool8
+    reaches none
+{
+    transition length {
+        |size|::Length::Calc { px, pct, vw, vh, vmin, vmax, em, rem } ->
+            px < 0 && pct == 0 && vw == 0 && vh == 0 && vmin == 0 && vmax == 0 && em == 0 && rem == 0,
+        _ -> false
+    }
+}
+
+data LayerState [copy] {
+    ok: bool8;
+    inset_seen: bool8;
+    color_seen: bool8;
+    len_count: u8;
+    lengths_closed: bool8;
+    layer: Layer;
+}
+
+machine parse_layer_tokens(
+    input: @[u8],
+    cursor: u64,
+    state: LayerState
+) -> LayerState
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let start: u64 = skip_ws(input, cursor);
+    let result: LayerState = match start == input.length {
+        true -> state,
+        false -> {
+            let end: u64 = scan_component_end(input, start);
+            match end == start {
+                true ->
+                    LayerState {
+                        ok: false,
+                        inset_seen: state.inset_seen,
+                        color_seen: state.color_seen,
+                        len_count: state.len_count,
+                        lengths_closed: state.lengths_closed,
+                        layer: state.layer
+                    },
+                false -> {
+                    let tok: @[u8] = @input[start..end];
+                    mutable next: LayerState = state;
+                    match equal_lower(tok, "inset") {
+                        true ->
+                            match state.inset_seen {
+                                true -> {
+                                    next.ok = false;
+                                    next
+                                },
+                                false -> {
+                                    next.inset_seen = true;
+                                    next.layer.inset = true;
+                                    match state.len_count > 0 {
+                                        true -> {
+                                            next.lengths_closed = true;
+                                        },
+                                        false -> {}
+                                    };
+                                    parse_layer_tokens(input, end, next)
+                                }
+                            },
+                        false -> {
+                            let parsed_len: |size|::Specified = |size|::parse_signed_length(tok);
+                            match parsed_len {
+                                |size|::Specified::Explicit { length } ->
+                                    match state.lengths_closed || state.len_count >= 4 || |size|::has_percent(length) {
+                                        true -> {
+                                            next.ok = false;
+                                            next
+                                        },
+                                        false ->
+                                            match state.len_count {
+                                                0 -> {
+                                                    next.layer.offset_x = length;
+                                                    next.len_count = 1;
+                                                    parse_layer_tokens(input, end, next)
+                                                },
+                                                1 -> {
+                                                    next.layer.offset_y = length;
+                                                    next.len_count = 2;
+                                                    parse_layer_tokens(input, end, next)
+                                                },
+                                                2 ->
+                                                    match (tok.length > 0 && tok[0] == 45) || is_negative_const_blur(length) {
+                                                        true -> {
+                                                            next.ok = false;
+                                                            next
+                                                        },
+                                                        false -> {
+                                                            next.layer.blur = length;
+                                                            next.len_count = 3;
+                                                            parse_layer_tokens(input, end, next)
+                                                        }
+                                                    },
+                                                _ -> {
+                                                    next.layer.spread = length;
+                                                    next.len_count = 4;
+                                                    parse_layer_tokens(input, end, next)
+                                                }
+                                            }
+                                    },
+                                _ ->
+                                    match state.color_seen {
+                                        true -> {
+                                            next.ok = false;
+                                            next
+                                        },
+                                        false ->
+                                            match |color|::parse(tok) {
+                                                |color|::Value::Rgba { value } -> {
+                                                    next.color_seen = true;
+                                                    next.layer.has_color = true;
+                                                    next.layer.color = value;
+                                                    match state.len_count > 0 {
+                                                        true -> {
+                                                            next.lengths_closed = true;
+                                                        },
+                                                        false -> {}
+                                                    };
+                                                    parse_layer_tokens(input, end, next)
+                                                },
+                                                |color|::Value::Current -> {
+                                                    next.color_seen = true;
+                                                    next.layer.has_color = false;
+                                                    next.layer.color = 0;
+                                                    match state.len_count > 0 {
+                                                        true -> {
+                                                            next.lengths_closed = true;
+                                                        },
+                                                        false -> {}
+                                                    };
+                                                    parse_layer_tokens(input, end, next)
+                                                },
+                                                _ -> {
+                                                    next.ok = false;
+                                                    next
+                                                }
+                                            }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+data LayersResult [copy] {
+    ok: bool8;
+    shadow: BoxShadow;
+}
+
+machine parse_layers_loop(
+    input: @[u8],
+    cursor: u64,
+    shadow: BoxShadow
+) -> LayersResult
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let comma: u64 = find_top_comma(input, cursor, 0);
+    let init: LayerState = LayerState {
+        ok: true,
+        inset_seen: false,
+        color_seen: false,
+        len_count: 0,
+        lengths_closed: false,
+        layer: empty_layer()
+    };
+    let parsed: LayerState = parse_layer_tokens(@input[cursor..comma], 0, init);
+    let result: LayersResult = match !parsed.ok || parsed.len_count < 2 || shadow.count >= 4 {
+        true -> LayersResult { ok: false, shadow: none_shadow() },
+        false -> {
+            mutable next_shadow: BoxShadow = shadow;
+            next_shadow.active = true;
+            let idx: u64 = shadow.count as u64;
+            next_shadow.layers[idx] = parsed.layer;
+            next_shadow.count = shadow.count + 1;
+            match comma == input.length {
+                true -> LayersResult { ok: true, shadow: next_shadow },
+                false -> {
+                    let after_comma: u64 = comma + 1;
+                    match skip_ws(input, after_comma) == input.length {
+                        true -> LayersResult { ok: false, shadow: none_shadow() },
+                        false -> parse_layers_loop(input, after_comma, next_shadow)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine parse_box_shadow(
+    value_slice: @[u8]
+) -> ParsedShadow
+    reaches none
+{
+    let bang: u64 = find_top_bang(value_slice, 0, 0);
+    let important: bool8 = bang < value_slice.length;
+    let body: @[u8] = @value_slice[..bang];
+    let first: u64 = skip_ws(body, 0);
+    let result: ParsedShadow = match {
+        important && !parse_priority(value_slice, bang) -> ParsedShadow { ok: false, value: SpecifiedShadow::Unset, important: false },
+        first == body.length -> ParsedShadow { ok: false, value: SpecifiedShadow::Unset, important: false },
+        _ -> {
+            let end: u64 = scan_component_end(body, first);
+            let after_first: u64 = skip_ws(body, end);
+            let tok: @[u8] = @body[first..end];
+            match {
+                after_first == body.length && equal_lower(tok, "inherit") -> ParsedShadow {
+                        ok: true,
+                        value: SpecifiedShadow::Inherit,
+                        important: important
+                    },
+                after_first == body.length && (equal_lower(tok, "initial") || equal_lower(tok, "unset") || equal_lower(tok, "none")) ->
+                    ParsedShadow {
+                        ok: true,
+                        value: SpecifiedShadow::NoneVal,
+                        important: important
+                    },
+                _ -> {
+                    let parsed: LayersResult = parse_layers_loop(body, first, none_shadow());
+                    match parsed.ok {
+                        true -> ParsedShadow {
+                                ok: true,
+                                value: SpecifiedShadow::Shadows { value: parsed.shadow },
+                                important: important
+                            },
+                        false -> ParsedShadow { ok: false, value: SpecifiedShadow::Unset, important: false }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine resolve_layer(
+    layer: Layer,
+    foreground: u32,
+    font_size: u32,
+    root_font_size: u32
+) -> Layer
+    reaches none
+{
+    let resolved_color: u32 = match layer.has_color {
+        true -> layer.color,
+        false -> foreground
+    };
+    Layer {
+        inset: layer.inset,
+        has_color: true,
+        color: resolved_color,
+        offset_x: |size|::resolve_signed_font_units(layer.offset_x, font_size, root_font_size),
+        offset_y: |size|::resolve_signed_font_units(layer.offset_y, font_size, root_font_size),
+        blur: |size|::resolve_font_units(layer.blur, font_size, root_font_size),
+        spread: |size|::resolve_signed_font_units(layer.spread, font_size, root_font_size)
+    }
+}
+
+public machine resolve(
+    spec: SpecifiedShadow,
+    parent: BoxShadow,
+    foreground: u32,
+    font_size: u32,
+    root_font_size: u32
+) -> BoxShadow
+    reaches none
+{
+    let resolved: BoxShadow = match spec {
+        SpecifiedShadow::Unset -> none_shadow(),
+        SpecifiedShadow::NoneVal -> none_shadow(),
+        SpecifiedShadow::Inherit -> parent,
+        SpecifiedShadow::Shadows { value } -> {
+            mutable out: BoxShadow = value;
+            out.layers[0] = resolve_layer(value.layers[0], foreground, font_size, root_font_size);
+            out.layers[1] = resolve_layer(value.layers[1], foreground, font_size, root_font_size);
+            out.layers[2] = resolve_layer(value.layers[2], foreground, font_size, root_font_size);
+            out.layers[3] = resolve_layer(value.layers[3], foreground, font_size, root_font_size);
+            out
+        }
+    };
+    resolved
+}
