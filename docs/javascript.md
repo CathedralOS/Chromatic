@@ -677,20 +677,32 @@ computed index access (`a[i]`, `a["0"]`, `a["length"]`, string indexing `"abc"[1
 `.length` reads on arrays and strings, and mutable element/length assignments
 (`a[i] = v`, `a[i] += v`, `a[i] ||= v`, `a.length = n` with truncation clearing)
 run on a bounded per-Script heap (`64` arrays, `1,024` element slots, max index
-`255`) in [heap.omg](../source/subsystems/javascript/runtime/heap.omg). Arrays
-preserve reference identity (`===`/`!==`/`==`/`!=`, `switch`), truthiness,
-`typeof [] === "object"`, and persistent UTF-16 element strings in `env_units`.
-Spread elements (`[...a]`), array destructuring assignment (`[a] = b`),
-prototype methods (`a.push`), non-canonical array keys, invalid `.length`
-values, and returning or throwing an uncaught array at Script exit fail closed
-with `Unsupported`, while exceeding heap capacity fails closed with `Limit`.
+`255`) in [heap.omg](../source/subsystems/javascript/runtime/heap.omg). Plain
+object literals (`{}`, `{ a: 1, "b": 2, 0: 3, if: 4, }`, shorthand `{ a }`,
+computed keys `{ [k]: v }`, nested objects/arrays), static and computed own
+property reads and writes (`o.p`, `o[k]`, `o.p = v`, `o[k] += v`, `o.p ||= v`),
+the `in` operator on objects and arrays (respecting sparse holes and `"length"`),
+and `delete` (`delete o.p`, `delete o[k]`, `delete a[i]`, and non-reference
+operands) share the same bounded heap (`64` objects, `512` live properties,
+`2,048` UTF-16 key units). Both arrays and plain objects preserve reference
+identity (`===`/`!==`/`==`/`!=`, `switch`), truthiness, `typeof v === "object"`,
+and persistent UTF-16 keys/values in `env_units`. The parser enforces
+ECMA-262 13.2.5.1 duplicate `__proto__:` early `SyntaxError`s and shorthand
+`IdentifierReference` validation, and fails closed (`Unsupported`) on object
+destructuring, spread properties (`{ ...o }`), methods, getters/setters,
+`__proto__` prototype mutation, absent `Object.prototype` built-in lookups
+(`toString`, `valueOf`, `hasOwnProperty`, `constructor`, etc.), strict-mode
+`delete`, `delete` of identifier bindings or `a.length`, array spread/destructuring,
+prototype methods, non-canonical array keys, invalid `.length` values, and
+returning or throwing an uncaught object or array at Script exit; exceeding heap
+capacity fails closed with `Limit`.
 Execution is bounded to 8,192 steps per Script so
 non-terminating loops and unbounded recursion fail closed with `Limit`. A later
 syntax error still prevents execution. Destructuring bindings, default/rest
 parameters, per-iteration `for (let ...)` closure environments, async arrow
-functions, generators, `for-in`/`for-of` loops, labeled jumps, plain objects,
-array prototype methods, error objects, event dispatch and page access remain
-unavailable.
+functions, generators, `for-in`/`for-of` loops, labeled jumps, prototypes and
+method `this` binding, array/object built-ins, error objects, event dispatch and
+page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
 separate build profile. It uses the expression wire format for normal

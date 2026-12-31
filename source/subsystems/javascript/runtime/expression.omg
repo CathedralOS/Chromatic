@@ -28,6 +28,12 @@ public data Frame [copy] {
     case PropAssignObj(parent: u64, base: u64, is_index: bool8, lhs_node: u64);
     case PropAssignKey(parent: u64, base: u64, obj: |primitive|::Value, lhs_node: u64);
     case PropAssignRhs(parent: u64, base: u64, arr_id: u64, key: |heap|::KeyKind, compound: bool8, left: |primitive|::Value);
+    case ObjectStatic(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, prop_node: u64);
+    case ObjectCompKey(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, prop_node: u64);
+    case ObjectCompVal(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, key_start: u64, key_stop: u64);
+    case ObjAssignRhs(parent: u64, base: u64, obj_id: u64, key_start: u64, key_stop: u64, compound: bool8, left: |primitive|::Value);
+    case DeleteIndexObj(parent: u64, base: u64);
+    case DeleteIndexKey(parent: u64, base: u64, obj: |primitive|::Value);
 }
 
 public data Result [copy] {
@@ -140,6 +146,268 @@ machine is_length_prop(
     mutable buf: [u8; 8];
     let len: u64 = |words|::ascii_value(raw, @mutable buf[..]);
     len == 6 && @buf[..len] == "length"
+}
+
+machine widen_ascii(
+    src: @[u8],
+    dst: @mutable [u16],
+    index: u64
+)
+    requires src.length <= dst.length, index <= src.length
+    terminates by src.length - index
+    reaches none
+{
+    let more: bool8 = index < src.length;
+    match more {
+        true -> {
+            dst[index] = src[index] as u16;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> widen_ascii(src, dst, index + 1),
+        false -> {}
+    }
+}
+
+machine decode_member_key(
+    raw: @[u8],
+    out: @mutable [u16]
+) -> |heap|::KeyBufResult
+    reaches none
+{
+    mutable ascii: [u8; 64];
+    let len: u64 = |words|::ascii_value(raw, @mutable ascii[..]);
+    let result: |heap|::KeyBufResult = match {
+        len == 0 -> |heap|::KeyBufResult::Unsupported,
+        len > out.length -> |heap|::KeyBufResult::Limit,
+        _ -> {
+            widen_ascii(@ascii[..len], out, 0);
+            |heap|::KeyBufResult::Ready { count: len }
+        }
+    };
+    result
+}
+
+machine decode_static_key<const Read: |text|::Decode>(
+    raw: @[u8],
+    out: @mutable [u16]
+) -> |heap|::KeyBufResult
+    reaches none
+{
+    mutable empty: [u16; 1];
+    let result: |heap|::KeyBufResult = match {
+        raw.length == 0 -> |heap|::KeyBufResult::Unsupported,
+        raw[0] == 34 || raw[0] == 39 -> {
+            let decoded: |quoted|::Result = |quoted|::decode::<Read>(raw, false, out);
+            match decoded.status {
+                |quoted|::Status::Ready -> |heap|::KeyBufResult::Ready { count: decoded.written },
+                |quoted|::Status::Full -> |heap|::KeyBufResult::Limit,
+                _ -> |heap|::KeyBufResult::Unsupported
+            }
+        },
+        (raw[0] >= 48 && raw[0] <= 57) || raw[0] == 46 -> {
+            let num: |primitive|::Value = |literal|::atom(raw);
+            |heap|::to_property_key(num, @empty[..0], out)
+        },
+        _ -> decode_member_key(raw, out)
+    };
+    result
+}
+
+machine save_key_units(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    key: @[u16]
+) -> |bindings|::ReadResult
+    reaches none
+{
+    |bindings|::save_value(env, env_units, |primitive|::Value::String { start: 0, stop: key.length }, key)
+}
+
+machine advance_object(
+    nodes: @[|tree|::Node],
+    parent: u64,
+    base: u64,
+    obj_id: u64,
+    prop_index: u64,
+    count: u64,
+    frame: @mutable Frame
+) -> Step
+    requires parent > 0, parent <= nodes.length, prop_index <= count
+    reaches none
+{
+    let step: Step = match prop_index == count {
+        true -> Step::Return { value: |primitive|::Value::Object { id: obj_id } },
+        false -> {
+            let prop_node: u64 = child_root(nodes, parent - 1, count - 1 - prop_index);
+            match {
+                prop_node == 0 || prop_node >= parent -> Step::Stop { result: Result::Limit },
+                nodes[prop_node].form in |tree|::Form::PropStatic -> {
+                    $frame = Frame::ObjectStatic {
+                        parent: parent,
+                        base: base,
+                        obj_id: obj_id,
+                        prop_index: prop_index,
+                        count: count,
+                        prop_node: prop_node
+                    };
+                    Step::Enter { index: prop_node - 1 }
+                },
+                nodes[prop_node].form in |tree|::Form::PropComputed -> {
+                    let val_first: u64 = nodes[prop_node - 1].first;
+                    match val_first == 0 || val_first >= prop_node {
+                        true -> Step::Stop { result: Result::Limit },
+                        false -> {
+                            $frame = Frame::ObjectCompKey {
+                                parent: parent,
+                                base: base,
+                                obj_id: obj_id,
+                                prop_index: prop_index,
+                                count: count,
+                                prop_node: prop_node
+                            };
+                            Step::Enter { index: val_first - 1 }
+                        }
+                    }
+                },
+                _ -> Step::Stop { result: Result::Limit }
+            }
+        }
+    };
+    step
+}
+
+machine read_object_prop(
+    env: @|bindings|::Environment,
+    env_units: @[u16],
+    obj_id: u64,
+    key: @[u16],
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    offset: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match |heap|::object_get(@env.heap, obj_id, key) {
+        |heap|::ReadResult::Value { value as stored } ->
+            match |bindings|::restore_value_at(env_units, stored, units, cursor) {
+                |bindings|::ReadResult::Value { value as restored } -> Step::Return { value: restored },
+                |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |bindings|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+            },
+        |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+        |heap|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+    };
+    step
+}
+
+machine prepare_obj_assign_rhs(
+    env: @|bindings|::Environment,
+    env_units: @[u16],
+    op: @[u8],
+    index: u64,
+    base: u64,
+    obj_id: u64,
+    key_start: u64,
+    key_stop: u64,
+    frame: @mutable Frame,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    offset: u64
+) -> Step
+    requires index > 0
+    reaches none
+{
+    let step: Step = match {
+        key_start > key_stop || key_stop > env_units.length -> Step::Stop { result: Result::Limit },
+        |heap|::is_proto_key(@env_units[key_start..key_stop]) -> Step::Stop { result: Result::Unsupported { offset: offset } },
+        op == "=" -> {
+            $frame = Frame::ObjAssignRhs {
+                parent: index,
+                base: base,
+                obj_id: obj_id,
+                key_start: key_start,
+                key_stop: key_stop,
+                compound: false,
+                left: |primitive|::Value::Undefined
+            };
+            Step::Enter { index: index - 1 }
+        },
+        op == "&&=" || op == "||=" || op == "??=" ->
+            match read_object_prop(env, env_units, obj_id, @env_units[key_start..key_stop], units, cursor, offset) {
+                Step::Return { value as current } -> {
+                    let keep: bool8 = match {
+                        op == "&&=" -> |primitive|::keep_left("&&", current),
+                        op == "||=" -> |primitive|::keep_left("||", current),
+                        _ -> |primitive|::keep_left("??", current)
+                    };
+                    match keep {
+                        true -> Step::Return { value: current },
+                        false -> {
+                            $cursor = base;
+                            $frame = Frame::ObjAssignRhs {
+                                parent: index,
+                                base: base,
+                                obj_id: obj_id,
+                                key_start: key_start,
+                                key_stop: key_stop,
+                                compound: false,
+                                left: |primitive|::Value::Undefined
+                            };
+                            Step::Enter { index: index - 1 }
+                        }
+                    }
+                },
+                other -> other
+            },
+        _ ->
+            match read_object_prop(env, env_units, obj_id, @env_units[key_start..key_stop], units, cursor, offset) {
+                Step::Return { value as current } -> {
+                    $frame = Frame::ObjAssignRhs {
+                        parent: index,
+                        base: base,
+                        obj_id: obj_id,
+                        key_start: key_start,
+                        key_stop: key_stop,
+                        compound: true,
+                        left: current
+                    };
+                    Step::Enter { index: index - 1 }
+                },
+                other -> other
+            }
+    };
+    step
+}
+
+machine write_object_prop(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    obj_id: u64,
+    key_start: u64,
+    key_stop: u64,
+    value: |primitive|::Value,
+    units: @[u16],
+    offset: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match key_start > key_stop || key_stop > env_units.length {
+        true -> Step::Stop { result: Result::Limit },
+        false ->
+            match |bindings|::save_value(env, env_units, value, units) {
+                |bindings|::ReadResult::Limit -> Step::Stop { result: Result::Limit },
+                |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |bindings|::ReadResult::Value { value as saved } ->
+                    match |heap|::object_set(@mutable env.heap, obj_id, @env_units[key_start..key_stop], saved) {
+                        |heap|::Outcome::Ready -> Step::Return { value: value },
+                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |heap|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                    }
+            }
+    };
+    step
 }
 
 machine advance_array(
@@ -456,6 +724,8 @@ machine enter<const Read: |text|::Decode>(
                 node.start > node.stop || node.stop > source.length -> limit,
                 node.form in |tree|::Form::Atom -> atom::<Read>(env, env_units, @source[node.start..node.stop], node.start, units, cursor),
                 node.form in |tree|::Form::Hole -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                (node.form in |tree|::Form::PropStatic) || (node.form in |tree|::Form::PropComputed) ->
+                    Step::Stop { result: Result::Unsupported { offset: node.start } },
                 node.form in |tree|::Form::Array ->
                     match node.form {
                         |tree|::Form::Array { count } ->
@@ -468,6 +738,23 @@ machine enter<const Read: |text|::Decode>(
                                             match index == 0 || depth >= frames.length {
                                                 true -> limit,
                                                 false -> advance_array(nodes, index, $cursor, id, 0, count, @mutable frames[depth])
+                                            }
+                                    }
+                            },
+                        _ -> limit
+                    },
+                node.form in |tree|::Form::Object ->
+                    match node.form {
+                        |tree|::Form::Object { count } ->
+                            match |heap|::alloc_object(@mutable env.heap) {
+                                |heap|::AllocResult::Limit -> limit,
+                                |heap|::AllocResult::Ready { id } ->
+                                    match count == 0 {
+                                        true -> Step::Return { value: |primitive|::Value::Object { id: id } },
+                                        false ->
+                                            match index == 0 || depth >= frames.length {
+                                                true -> limit,
+                                                false -> advance_object(nodes, index, $cursor, id, 0, count, @mutable frames[depth])
                                             }
                                     }
                             },
@@ -545,11 +832,60 @@ machine enter<const Read: |text|::Decode>(
                                 }
                             }
                         },
+                        |tree|::Form::Prefix ->
+                            match @source[node.start..node.stop] == "delete" {
+                                false -> {
+                                    frames[depth] = Frame::First { parent: index, base: $cursor };
+                                    Step::Enter { index: index - 1 }
+                                },
+                                true -> {
+                                    let child: |tree|::Node = nodes[index - 1];
+                                    match {
+                                        child.start > child.stop || child.stop > source.length -> limit,
+                                        child.form in |tree|::Form::Member ->
+                                            match index < 2 {
+                                                true -> limit,
+                                                false -> {
+                                                    frames[depth] = Frame::First { parent: index, base: $cursor };
+                                                    Step::Enter { index: index - 2 }
+                                                }
+                                            },
+                                        child.form in |tree|::Form::Index ->
+                                            match index < 2 {
+                                                true -> limit,
+                                                false -> {
+                                                    let key_first: u64 = nodes[index - 2].first;
+                                                    match key_first == 0 || key_first >= index - 1 {
+                                                        true -> limit,
+                                                        false -> {
+                                                            frames[depth] = Frame::DeleteIndexObj { parent: index, base: $cursor };
+                                                            Step::Enter { index: key_first - 1 }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        child.form in |tree|::Form::Atom -> {
+                                            let child_raw: @[u8] = @source[child.start..child.stop];
+                                            let is_lit: bool8 = (child_raw.length > 0 && (child_raw[0] == 34 || child_raw[0] == 39)) || !(|literal|::atom(child_raw) in |primitive|::Value::Unsupported);
+                                            match is_lit {
+                                                true -> {
+                                                    frames[depth] = Frame::First { parent: index, base: $cursor };
+                                                    Step::Enter { index: index - 1 }
+                                                },
+                                                false -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                            }
+                                        },
+                                        _ -> {
+                                            frames[depth] = Frame::First { parent: index, base: $cursor };
+                                            Step::Enter { index: index - 1 }
+                                        }
+                                    }
+                                }
+                            },
                         _ -> {
                             let right: u64 = nodes[index - 1].first;
                             frames[depth] = Frame::First { parent: index, base: $cursor };
                             match {
-                                node.form in |tree|::Form::Prefix -> Step::Enter { index: index - 1 },
                                 right == 0 || right >= index -> limit,
                                 node.form in |tree|::Form::Conditional -> {
                                     // The test precedes both contiguous arm subtrees.
@@ -706,7 +1042,7 @@ machine store_binding(
 
 // Complete a parent, or replace its first-child frame before entering
 // the right subtree. Unselected operands never reach literal conversion.
-machine resume(
+machine resume<const Read: |text|::Decode>(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
     source: @[u8],
@@ -732,7 +1068,13 @@ machine resume(
         Frame::IndexKey { parent,.. } -> parent,
         Frame::PropAssignObj { parent,.. } -> parent,
         Frame::PropAssignKey { parent,.. } -> parent,
-        Frame::PropAssignRhs { parent,.. } -> parent
+        Frame::PropAssignRhs { parent,.. } -> parent,
+        Frame::ObjectStatic { parent,.. } -> parent,
+        Frame::ObjectCompKey { parent,.. } -> parent,
+        Frame::ObjectCompVal { parent,.. } -> parent,
+        Frame::ObjAssignRhs { parent,.. } -> parent,
+        Frame::DeleteIndexObj { parent,.. } -> parent,
+        Frame::DeleteIndexKey { parent,.. } -> parent
     };
     let limit: Step = Step::Stop { result: Result::Limit };
     let step: Step = match {
@@ -744,6 +1086,143 @@ machine resume(
                 _ -> {
                     let op: @[u8] = @source[node.start..node.stop];
                     match saved {
+                        Frame::ObjectStatic { parent as _, base, obj_id, prop_index, count, prop_node } ->
+                            match prop_index >= count || prop_node >= nodes.length {
+                                true -> limit,
+                                false -> {
+                                    let pnode: |tree|::Node = nodes[prop_node];
+                                    match pnode.start > pnode.stop || pnode.stop > source.length {
+                                        true -> limit,
+                                        false -> {
+                                            mutable kbuf: [u16; 64];
+                                            match decode_static_key::<Read>(@source[pnode.start..pnode.stop], @mutable kbuf[..]) {
+                                                |heap|::KeyBufResult::Limit -> limit,
+                                                |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: pnode.start } },
+                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                    match klen > kbuf.length {
+                                                        true -> limit,
+                                                        false ->
+                                                            match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                                                |bindings|::ReadResult::Limit -> limit,
+                                                                |bindings|::ReadResult::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: pnode.start } },
+                                                                |bindings|::ReadResult::Value { value as saved_val } ->
+                                                                    match |heap|::object_set(@mutable env.heap, obj_id, @kbuf[..klen], saved_val) {
+                                                                        |heap|::Outcome::Limit -> limit,
+                                                                        |heap|::Outcome::Unsupported ->
+                                                                            Step::Stop { result: Result::Unsupported { offset: pnode.start } },
+                                                                        |heap|::Outcome::Ready -> {
+                                                                            $cursor = base;
+                                                                            advance_object(nodes, index, base, obj_id, prop_index + 1, count, frame)
+                                                                        }
+                                                                    }
+                                                            }
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        Frame::ObjectCompKey { parent as _, base, obj_id, prop_index, count, prop_node } ->
+                            match prop_node == 0 || prop_node >= index {
+                                true -> limit,
+                                false -> {
+                                    mutable kbuf: [u16; 64];
+                                    match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                        |heap|::KeyBufResult::Limit -> limit,
+                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                            match klen > kbuf.length {
+                                                true -> limit,
+                                                false ->
+                                                    match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                        |bindings|::ReadResult::Value { value as saved_key } ->
+                                                            match saved_key {
+                                                                |primitive|::Value::String { start as ks, stop as ke } -> {
+                                                                    $cursor = base;
+                                                                    $frame = Frame::ObjectCompVal {
+                                                                        parent: index,
+                                                                        base: base,
+                                                                        obj_id: obj_id,
+                                                                        prop_index: prop_index,
+                                                                        count: count,
+                                                                        key_start: ks,
+                                                                        key_stop: ke
+                                                                    };
+                                                                    Step::Enter { index: prop_node - 1 }
+                                                                },
+                                                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                                            },
+                                                        |bindings|::ReadResult::Limit -> limit,
+                                                        _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                                    }
+                                            }
+                                    }
+                                }
+                            },
+                        Frame::ObjectCompVal { parent as _, base, obj_id, prop_index, count, key_start, key_stop } ->
+                            match prop_index >= count || key_start > key_stop || key_stop > env_units.length {
+                                true -> limit,
+                                false ->
+                                    match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                        |bindings|::ReadResult::Limit -> limit,
+                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |bindings|::ReadResult::Value { value as saved_val } ->
+                                            match |heap|::object_set(@mutable env.heap, obj_id, @env_units[key_start..key_stop], saved_val) {
+                                                |heap|::Outcome::Limit -> limit,
+                                                |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                |heap|::Outcome::Ready -> {
+                                                    $cursor = base;
+                                                    advance_object(nodes, index, base, obj_id, prop_index + 1, count, frame)
+                                                }
+                                            }
+                                    }
+                            },
+                        Frame::DeleteIndexObj { parent as _, base } ->
+                            match index < 2 {
+                                true -> limit,
+                                false -> {
+                                    $frame = Frame::DeleteIndexKey { parent: index, base: base, obj: value };
+                                    Step::Enter { index: index - 2 }
+                                }
+                            },
+                        Frame::DeleteIndexKey { parent as _, base, obj } ->
+                            match obj {
+                                |primitive|::Value::Object { id } -> {
+                                    mutable kbuf: [u16; 64];
+                                    match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                        |heap|::KeyBufResult::Limit -> limit,
+                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                            match klen > kbuf.length {
+                                                true -> limit,
+                                                false ->
+                                                    match |heap|::object_delete(@mutable env.heap, id, @kbuf[..klen]) {
+                                                        |heap|::Outcome::Ready -> {
+                                                            $cursor = base;
+                                                            Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                                        },
+                                                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                        |heap|::Outcome::Limit -> limit
+                                                    }
+                                            }
+                                    }
+                                },
+                                |primitive|::Value::Array { id } ->
+                                    match |heap|::classify_key(value, @units[..]) {
+                                        |heap|::KeyKind::Index { index as elem_i } ->
+                                            match |heap|::array_delete(@mutable env.heap, id, elem_i) {
+                                                |heap|::Outcome::Ready -> {
+                                                    $cursor = base;
+                                                    Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                                },
+                                                |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                |heap|::Outcome::Limit -> limit
+                                            },
+                                        _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                    },
+                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                            },
                         Frame::Array { parent as _, base, arr_id, elem_index, count } ->
                             match elem_index >= count {
                                 true -> limit,
@@ -766,14 +1245,30 @@ machine resume(
                             $frame = Frame::IndexKey { parent: index, base: base, obj: value };
                             Step::Enter { index: index - 1 }
                         },
-                        Frame::IndexKey { parent as _, base, obj } -> {
-                            let key_kind: |heap|::KeyKind = |heap|::classify_key(value, @units[..]);
+                        Frame::IndexKey { parent as _, base, obj } ->
                             match obj {
+                                |primitive|::Value::Object { id } -> {
+                                    mutable kbuf: [u16; 64];
+                                    match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                        |heap|::KeyBufResult::Limit -> limit,
+                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                            match klen > kbuf.length {
+                                                true -> limit,
+                                                false -> {
+                                                    $cursor = base;
+                                                    read_object_prop(env, @env_units[..], id, @kbuf[..klen], units, cursor, node.start)
+                                                }
+                                            }
+                                    }
+                                },
                                 |primitive|::Value::Array { id } -> {
+                                    let key_kind: |heap|::KeyKind = |heap|::classify_key(value, @units[..]);
                                     $cursor = base;
                                     read_array_prop(env, @env_units[..], id, key_kind, units, cursor, node.start)
                                 },
-                                |primitive|::Value::String { start, stop } ->
+                                |primitive|::Value::String { start, stop } -> {
+                                    let key_kind: |heap|::KeyKind = |heap|::classify_key(value, @units[..]);
                                     match start > stop || stop > units.length {
                                         true -> limit,
                                         false ->
@@ -805,10 +1300,10 @@ machine resume(
                                                     },
                                                 |heap|::KeyKind::Other -> Step::Stop { result: Result::Unsupported { offset: node.start } }
                                             }
-                                    },
+                                    }
+                                },
                                 _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
-                            }
-                        },
+                            },
                         Frame::PropAssignObj { parent as _, base, is_index, lhs_node } ->
                             match value {
                                 |primitive|::Value::Array { id } -> {
@@ -850,20 +1345,116 @@ machine resume(
                                             }
                                     }
                                 },
+                                |primitive|::Value::Object { id } -> {
+                                    $cursor = base;
+                                    match is_index {
+                                        true ->
+                                            match lhs_node == 0 || lhs_node >= index {
+                                                true -> limit,
+                                                false -> {
+                                                    $frame = Frame::PropAssignKey { parent: index, base: base, obj: value, lhs_node: lhs_node };
+                                                    Step::Enter { index: lhs_node - 1 }
+                                                }
+                                            },
+                                        false ->
+                                            match lhs_node >= nodes.length {
+                                                true -> limit,
+                                                false -> {
+                                                    let lhs: |tree|::Node = nodes[lhs_node];
+                                                    match lhs.start > lhs.stop || lhs.stop > source.length {
+                                                        true -> limit,
+                                                        false -> {
+                                                            mutable kbuf: [u16; 64];
+                                                            match decode_member_key(@source[lhs.start..lhs.stop], @mutable kbuf[..]) {
+                                                                |heap|::KeyBufResult::Limit -> limit,
+                                                                |heap|::KeyBufResult::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: lhs.start } },
+                                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                                    match klen > kbuf.length {
+                                                                        true -> limit,
+                                                                        false ->
+                                                                            match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                                                |bindings|::ReadResult::Value { value as saved_key } ->
+                                                                                    match saved_key {
+                                                                                        |primitive|::Value::String { start as ks, stop as ke } ->
+                                                                                            prepare_obj_assign_rhs(
+                                                                                                env,
+                                                                                                @env_units[..],
+                                                                                                op,
+                                                                                                index,
+                                                                                                base,
+                                                                                                id,
+                                                                                                ks,
+                                                                                                ke,
+                                                                                                frame,
+                                                                                                units,
+                                                                                                cursor,
+                                                                                                node.start
+                                                                                            ),
+                                                                                        _ -> Step::Stop { result: Result::Unsupported { offset: lhs.start } }
+                                                                                    },
+                                                                                |bindings|::ReadResult::Limit -> limit,
+                                                                                _ -> Step::Stop { result: Result::Unsupported { offset: lhs.start } }
+                                                                            }
+                                                                    }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                    }
+                                },
                                 _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
                             },
-                        Frame::PropAssignKey { parent as _, base, obj, lhs_node as _ } -> {
-                            let key_kind: |heap|::KeyKind = |heap|::classify_key(value, @units[..]);
-                            $cursor = base;
+                        Frame::PropAssignKey { parent as _, base, obj, lhs_node as _ } ->
                             match obj {
-                                |primitive|::Value::Array { id } ->
+                                |primitive|::Value::Array { id } -> {
+                                    let key_kind: |heap|::KeyKind = |heap|::classify_key(value, @units[..]);
+                                    $cursor = base;
                                     match key_kind in |heap|::KeyKind::Other {
                                         true -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                         false -> prepare_prop_assign_rhs(env, @env_units[..], op, index, base, id, key_kind, frame, units, cursor, node.start)
-                                    },
+                                    }
+                                },
+                                |primitive|::Value::Object { id } -> {
+                                    mutable kbuf: [u16; 64];
+                                    match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                        |heap|::KeyBufResult::Limit -> limit,
+                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                            match klen > kbuf.length {
+                                                true -> limit,
+                                                false -> {
+                                                    $cursor = base;
+                                                    match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                        |bindings|::ReadResult::Value { value as saved_key } ->
+                                                            match saved_key {
+                                                                |primitive|::Value::String { start as ks, stop as ke } ->
+                                                                    prepare_obj_assign_rhs(
+                                                                        env,
+                                                                        @env_units[..],
+                                                                        op,
+                                                                        index,
+                                                                        base,
+                                                                        id,
+                                                                        ks,
+                                                                        ke,
+                                                                        frame,
+                                                                        units,
+                                                                        cursor,
+                                                                        node.start
+                                                                    ),
+                                                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                                            },
+                                                        |bindings|::ReadResult::Limit -> limit,
+                                                        _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                                    }
+                                                }
+                                            }
+                                    }
+                                },
                                 _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
-                            }
-                        },
+                            },
                         Frame::PropAssignRhs { parent as _, base, arr_id, key, compound as is_compound, left } -> {
                             let computed: Step = match is_compound {
                                 true -> compound(op, left, value, units, cursor, base, node.start),
@@ -871,6 +1462,17 @@ machine resume(
                             };
                             match computed {
                                 Step::Return { value as result_value } -> write_array_prop(env, env_units, arr_id, key, result_value, @units[..], node.start),
+                                _ -> computed
+                            }
+                        },
+                        Frame::ObjAssignRhs { parent as _, base, obj_id, key_start, key_stop, compound as is_compound, left } -> {
+                            let computed: Step = match is_compound {
+                                true -> compound(op, left, value, units, cursor, base, node.start),
+                                false -> Step::Return { value: value }
+                            };
+                            match computed {
+                                Step::Return { value as result_value } ->
+                                    write_object_prop(env, env_units, obj_id, key_start, key_stop, result_value, @units[..], node.start),
                                 _ -> computed
                             }
                         },
@@ -951,20 +1553,81 @@ machine resume(
                                 _ -> computed
                             }
                         },
-                        Frame::Second { base, left,.. } -> binary(op, left, value, units, cursor, base, node.start),
+                        Frame::Second { base, left,.. } ->
+                            match op == "in" {
+                                true ->
+                                    match value {
+                                        |primitive|::Value::Object { id } -> {
+                                            mutable kbuf: [u16; 64];
+                                            match |heap|::to_property_key(left, @units[..], @mutable kbuf[..]) {
+                                                |heap|::KeyBufResult::Limit -> limit,
+                                                |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                    match klen > kbuf.length {
+                                                        true -> limit,
+                                                        false -> {
+                                                            $cursor = base;
+                                                            match |heap|::object_has(@env.heap, id, @kbuf[..klen]) {
+                                                                |heap|::ReadResult::Value { value as res } -> Step::Return { value: res },
+                                                                |heap|::ReadResult::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                                |heap|::ReadResult::Limit -> limit
+                                                            }
+                                                        }
+                                                    }
+                                            }
+                                        },
+                                        |primitive|::Value::Array { id } ->
+                                            match |heap|::classify_key(left, @units[..]) {
+                                                |heap|::KeyKind::Length -> {
+                                                    $cursor = base;
+                                                    Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                                },
+                                                |heap|::KeyKind::Index { index as elem_i } -> {
+                                                    $cursor = base;
+                                                    match |heap|::array_has(@env.heap, id, elem_i) {
+                                                        |heap|::ReadResult::Value { value as res } -> Step::Return { value: res },
+                                                        |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                        |heap|::ReadResult::Limit -> limit
+                                                    }
+                                                },
+                                                |heap|::KeyKind::Other -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                            },
+                                        _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                    },
+                                false -> binary(op, left, value, units, cursor, base, node.start)
+                            },
                         Frame::First { base,.. } ->
                             match {
                                 base > units.length -> limit,
                                 node.form in |tree|::Form::Member ->
-                                    match !is_length_prop(op) {
-                                        true -> Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                        false ->
-                                            match value {
-                                                |primitive|::Value::Array { id } -> {
+                                    match value {
+                                        |primitive|::Value::Object { id } -> {
+                                            mutable kbuf: [u16; 64];
+                                            match decode_member_key(op, @mutable kbuf[..]) {
+                                                |heap|::KeyBufResult::Limit -> limit,
+                                                |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                    match klen > kbuf.length {
+                                                        true -> limit,
+                                                        false -> {
+                                                            $cursor = base;
+                                                            read_object_prop(env, @env_units[..], id, @kbuf[..klen], units, cursor, node.start)
+                                                        }
+                                                    }
+                                            }
+                                        },
+                                        |primitive|::Value::Array { id } ->
+                                            match is_length_prop(op) {
+                                                true -> {
                                                     $cursor = base;
                                                     read_array_prop(env, @env_units[..], id, |heap|::KeyKind::Length, units, cursor, node.start)
                                                 },
-                                                |primitive|::Value::String { start, stop } ->
+                                                false -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                            },
+                                        |primitive|::Value::String { start, stop } ->
+                                            match is_length_prop(op) {
+                                                true ->
                                                     match start <= stop && stop <= units.length {
                                                         true -> {
                                                             $cursor = base;
@@ -974,9 +1637,49 @@ machine resume(
                                                         },
                                                         false -> limit
                                                     },
+                                                false -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                            },
+                                        _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                    },
+                                (node.form in |tree|::Form::Prefix) && op == "delete" -> {
+                                    let child: |tree|::Node = nodes[index - 1];
+                                    match child.form in |tree|::Form::Member {
+                                        false -> {
+                                            $cursor = base;
+                                            Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                        },
+                                        true ->
+                                            match value {
+                                                |primitive|::Value::Object { id } ->
+                                                    match child.start > child.stop || child.stop > source.length {
+                                                        true -> limit,
+                                                        false -> {
+                                                            mutable kbuf: [u16; 64];
+                                                            match decode_member_key(@source[child.start..child.stop], @mutable kbuf[..]) {
+                                                                |heap|::KeyBufResult::Limit -> limit,
+                                                                |heap|::KeyBufResult::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: child.start } },
+                                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                                    match klen > kbuf.length {
+                                                                        true -> limit,
+                                                                        false ->
+                                                                            match |heap|::object_delete(@mutable env.heap, id, @kbuf[..klen]) {
+                                                                                |heap|::Outcome::Ready -> {
+                                                                                    $cursor = base;
+                                                                                    Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                                                                },
+                                                                                |heap|::Outcome::Unsupported ->
+                                                                                    Step::Stop { result: Result::Unsupported { offset: child.start } },
+                                                                                |heap|::Outcome::Limit -> limit
+                                                                            }
+                                                                    }
+                                                            }
+                                                        }
+                                                    },
                                                 _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
                                             }
-                                    },
+                                    }
+                                },
                                 (node.form in |tree|::Form::Prefix) && op == "typeof" ->
                                     publish(|string_result|::type_of(value, @mutable units[base..]), units.length, cursor, base, node.start),
                                 node.form in |tree|::Form::Prefix -> finish(|coercion|::prefix(op, value, @units[..]), node.start, cursor, base),
@@ -1110,7 +1813,7 @@ machine run<const Read: |text|::Decode>(
                     match {
                         depth == 0 -> StepResult::Ready { value: value },
                         _ -> {
-                            let next: Step = resume(env, env_units, source, nodes, value, @mutable frames[depth - 1], units, cursor, call_args);
+                            let next: Step = resume::<Read>(env, env_units, source, nodes, value, @mutable frames[depth - 1], units, cursor, call_args);
                             match next in Step::Enter {
                                 true ->
                                     run::<Read>(

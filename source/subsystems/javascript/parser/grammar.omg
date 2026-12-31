@@ -1,4 +1,5 @@
 use subsystems/javascript/source_text.omg as text;
+use subsystems/javascript/string_value.omg as quoted;
 use subsystems/javascript/parser/regexp/properties.omg;
 use subsystems/javascript/parser/regexp/pattern.omg;
 use subsystems/javascript/parser/operators.omg;
@@ -72,6 +73,10 @@ public data Phase [copy] {
     case Group;
     case ArrayElement;
     case ArrayEnd;
+    case ObjectKey;
+    case ObjectIdentKey(valid_ref: bool8, is_proto: bool8);
+    case ObjectPropKey(is_proto: bool8);
+    case ObjectEnd;
     case Property;
     case End;
     case StringStatement(start: u64);
@@ -222,6 +227,7 @@ machine primary<const Resolve: |properties|::Resolver, const Decode: |text|::Dec
             match {
                 raw == "(" -> Action::Advance { phase: Phase::Group },
                 raw == "[" -> Action::Advance { phase: Phase::ArrayElement },
+                raw == "{" && !statement -> Action::Advance { phase: Phase::ObjectKey },
                 raw == "=>" -> Action::Invalid,
                 _ -> Action::Unsupported
             },
@@ -339,6 +345,11 @@ machine target(
                 true -> Action::Unsupported,
                 false -> Action::Invalid
             },
+        Phase::ObjectEnd ->
+            match raw == "=" {
+                true -> Action::Unsupported,
+                false -> Action::Invalid
+            },
         _ -> Action::Invalid
     };
     action
@@ -362,6 +373,8 @@ public data Enclosure [copy] {
     case Import(options: bool8);
     case Member;
     case Array;
+    case Object(has_proto: bool8);
+    case ComputedKey;
     case Condition(kind: ConditionKind);
     case CaseExpr;
     case ForInit(has_decl: bool8, kind: DeclKind);
@@ -381,6 +394,7 @@ machine comma(
     let next: Phase = match enclosure {
         Enclosure::Call -> Phase::Arguments,
         Enclosure::Array -> Phase::ArrayElement,
+        Enclosure::Object { has_proto as _ } -> Phase::ObjectKey,
         Enclosure::Import { options } ->
             match options {
                 true -> Phase::CloseImport,
@@ -396,6 +410,32 @@ machine comma(
         _ -> Phase::Initializer
     };
     next
+}
+
+machine is_proto_ident(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable buf: [u8; 16];
+    let len: u64 = |words|::ascii_value(raw, @mutable buf[..]);
+    len == 9 && @buf[..len] == "__proto__"
+}
+
+machine is_proto_quoted<const Decode: |text|::Decode>(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable ubuf: [u16; 16];
+    let decoded: |quoted|::Result = |quoted|::decode::<Decode>(raw, false, @mutable ubuf[..]);
+    let eq: bool8 = match (decoded.status in |quoted|::Status::Ready) && decoded.written == 9 {
+        true ->
+            ubuf[0] == 95 && ubuf[1] == 95 && ubuf[2] == 112 && ubuf[3] == 114 && ubuf[4] == 111 && ubuf[5] == 116 && ubuf[6] == 111 && ubuf[7] == 95
+                && ubuf[8] == 95,
+        false -> false
+    };
+    eq
 }
 
 machine operand(
@@ -456,7 +496,13 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
 ) -> Action
     reaches none
 {
-    let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";" || raw == "}";
+    let object: bool8 = enclosure in Enclosure::Object;
+    let object_has_proto: bool8 = match enclosure {
+        Enclosure::Object { has_proto } -> has_proto,
+        _ -> false
+    };
+    let computed_key: bool8 = enclosure in Enclosure::ComputedKey;
+    let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";" || (raw == "}" && !object);
     let call: bool8 = enclosure in Enclosure::Call;
     let importing: bool8 = enclosure in Enclosure::Import;
     let member: bool8 = enclosure in Enclosure::Member;
@@ -469,7 +515,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let for_update: bool8 = enclosure in Enclosure::ForUpdate;
     let callee: bool8 = phase in Phase::Callee;
     let complete: bool8 = callee || (phase in Phase::Reference) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call)
-        || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::StringStatement);
+        || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::StringStatement);
     let complete_assign: bool8 = complete || (phase in Phase::ArrowEnd);
     let expect: bool8 = (phase in Phase::Statement) || (phase in Phase::Group) || (phase in Phase::Initializer) || (phase in Phase::Arguments)
         || (phase in Phase::ArrayElement) || (phase in Phase::Throw) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody);
@@ -817,7 +863,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 |operators|::Result::Limit -> Action::Unsupported
             },
-        expect && |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
+        expect && |operators|::prefix(raw) ->
+            match strict && raw == "delete" {
+                true -> Action::Unsupported,
+                false -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix))
+            },
         phase in Phase::Throw ->
             match {
                 terminator || raw == "," || raw == ")" || raw == "]" -> Action::Invalid,
@@ -837,7 +887,76 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 token.kind in |lex|::Kind::Private -> Action::Unsupported,
                 _ -> Action::Invalid
             },
-        (call || importing || member || group || condition || case_expr) && terminator -> Action::Invalid,
+        phase in Phase::ObjectKey ->
+            match {
+                raw == "}" -> Action::Advance { phase: Phase::ObjectEnd },
+                raw == "[" -> Action::Advance { phase: Phase::Initializer },
+                raw == "..." || raw == "*" -> Action::Unsupported,
+                token.kind in |lex|::Kind::Identifier ->
+                    match token.kind {
+                        |lex|::Kind::Identifier { escaped } -> {
+                            let word: |words|::Class = |words|::classify(raw, escaped);
+                            let valid_ref: bool8 = |words|::identifier_reference(word, context(strict));
+                            Action::Advance {
+                                phase: Phase::ObjectIdentKey { valid_ref: valid_ref, is_proto: is_proto_ident(raw) }
+                            }
+                        },
+                        _ -> Action::Invalid
+                    },
+                token.kind in |lex|::Kind::Quoted -> Action::Advance {
+                        phase: Phase::ObjectPropKey { is_proto: is_proto_quoted::<Decode>(raw) }
+                    },
+                token.kind in |lex|::Kind::Numeric ->
+                    match token.kind {
+                        |lex|::Kind::Numeric { form as _, bigint } ->
+                            match bigint {
+                                true -> Action::Unsupported,
+                                false -> Action::Advance { phase: Phase::ObjectPropKey { is_proto: false } }
+                            },
+                        _ -> Action::Invalid
+                    },
+                _ -> Action::Invalid
+            },
+        phase in Phase::ObjectIdentKey ->
+            match phase {
+                Phase::ObjectIdentKey { valid_ref, is_proto } ->
+                    match {
+                        raw == ":" ->
+                            match is_proto && object_has_proto {
+                                true -> Action::Invalid,
+                                false -> Action::Advance { phase: Phase::Initializer }
+                            },
+                        raw == "," ->
+                            match valid_ref {
+                                true -> Action::Advance { phase: Phase::ObjectKey },
+                                false -> Action::Invalid
+                            },
+                        raw == "}" ->
+                            match valid_ref {
+                                true -> Action::Advance { phase: Phase::ObjectEnd },
+                                false -> Action::Invalid
+                            },
+                        raw == "(" || raw == "=" || raw == "*" || raw == "[" || (token.kind in |lex|::Kind::Identifier) || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) ->
+                            Action::Unsupported,
+                        _ -> Action::Invalid
+                    },
+                _ -> Action::Invalid
+            },
+        phase in Phase::ObjectPropKey ->
+            match phase {
+                Phase::ObjectPropKey { is_proto } ->
+                    match {
+                        raw == ":" ->
+                            match is_proto && object_has_proto {
+                                true -> Action::Invalid,
+                                false -> Action::Advance { phase: Phase::Initializer }
+                            },
+                        raw == "(" -> Action::Unsupported,
+                        _ -> Action::Invalid
+                    },
+                _ -> Action::Invalid
+            },
+        (call || importing || member || array || object || computed_key || group || condition || case_expr) && terminator -> Action::Invalid,
         case_expr && (raw == ")" || raw == "]") -> Action::Invalid,
         importing && ((phase in Phase::Arguments) || (phase in Phase::Initializer)) && raw == "..." -> Action::Invalid,
         importing && raw == ")" && (complete_assign || (phase in Phase::Arguments)) -> Action::Advance { phase: Phase::End },
@@ -863,10 +982,13 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Unsupported
             },
-        (member || array) && raw == ")" -> Action::Invalid,
+        (member || array || object || computed_key) && raw == ")" -> Action::Invalid,
+        object && raw == "]" -> Action::Invalid,
+        object && complete_assign && raw == "}" -> Action::Advance { phase: Phase::ObjectEnd },
         raw == "]" ->
             match {
                 member && complete_assign -> Action::Advance { phase: Phase::Reference },
+                computed_key && complete_assign -> Action::Advance { phase: Phase::ObjectPropKey { is_proto: false } },
                 array && (complete_assign || (phase in Phase::ArrayElement)) -> Action::Advance { phase: Phase::ArrayEnd },
                 _ -> Action::Invalid
             },
@@ -890,7 +1012,8 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 _ -> arrow_primary::<Resolve,
                 Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
-        ((phase in Phase::Initializer) || (phase in Phase::ArrowExprBody)) && (terminator || raw == "," || raw == ")" || raw == "]") -> Action::Invalid,
+        ((phase in Phase::Initializer) || (phase in Phase::ArrowExprBody)) && (terminator || raw == "," || raw == ")" || raw == "]" || (object && raw == "}")) ->
+            Action::Invalid,
         bound_const && raw != "=" -> Action::Invalid,
         raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
         raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
@@ -958,7 +1081,7 @@ public machine separates(
         (phase in Phase::Reference) || (phase in Phase::Restricted) ->
             raw == "{" || raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || ((token.kind in |lex|::Kind::Identifier)
                 && (raw == "let" || asi_after_leading_let(raw))),
-        !((phase in Phase::StringStatement) || (phase in Phase::Callee) || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::Call) || (phase in Phase::Bound)) ->
+        !((phase in Phase::StringStatement) || (phase in Phase::Callee) || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::Call) || (phase in Phase::Bound)) ->
             false,
         raw == "{" || raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) -> true,
         token.kind in |lex|::Kind::Identifier -> raw != "in" && raw != "instanceof",

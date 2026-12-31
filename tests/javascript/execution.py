@@ -529,6 +529,80 @@ def controls():
     yield "[a] += 1", ["invalid", 4]
     yield "let a = []; a[256] = 1; 0", ["limit", 0]
     yield "for (let i = 0; i < 65; i = i + 1) { []; } 0", ["limit", 0]
+    # Plain object literals, own properties, shorthand/computed keys, in, delete, and limits
+    for source, number in [
+        ("let o = { a: 1, b: 2 }; o.a + o.b", 3),
+        ("let o = { a: 1, b: 2, }; o.a + o.b", 3),
+        ("let o = { 'x': 10, \"y\": 20, 0: 30, 0xff: 40 }; o.x + o['y'] + o[0] + o['255']", 100),
+        ("let o = { if: 5, true: 6, null: 7 }; o.if + o.true + o.null", 18),
+        ("let a = 10, b = 20; let o = { a, b }; o.a + o.b", 30),
+        ("let k = 'dyn'; let o = { [k]: 42, [1 + 1]: 8 }; o.dyn + o[2]", 50),
+        ("let o = { a: 1, a: 99 }; o.a", 99),
+        ("let o = { a: { b: { c: 7 } } }; o.a.b.c", 7),
+        ("({ a: 11 }).a", 11),
+        ("let o = { a: 1 }; o.\\u0061", 1),
+        ("function make(x, y) { return { x, y }; } let p = make(3, 4); p.x * p.x + p.y * p.y", 25),
+        ("let o = { f: x => x + 1, g: (a, b) => { return a * b; } }; o.f(o.g(3, 4))", 13),
+        ("let f = x => ({ val: x * 2 }); f(21).val", 42),
+        ("let n = 0; function bump(k) { n += 1; return k; } let o = { [bump('a')]: n, [bump('b')]: n }; o.a * 10 + o.b", 12),
+        ("let o = { a: 1 }; o.a = 5; o.b = 6; o.a + o.b", 11),
+        ("let o = { a: 10 }; o.a += 5; o['a'] -= 3; o.a", 12),
+        ("let o = { a: 0, b: 5 }; o.a ||= 7; o.b ||= 9; o.a * 10 + o.b", 75),
+        ("let o = { a: 0, b: 5 }; o.a &&= 7; o.b &&= 9; o.a * 10 + o.b", 9),
+        ("let o = { a: null, b: 0 }; o.a ??= 1; o.b ??= 2; o.c ??= 3; o.a * 100 + o.b * 10 + o.c", 103),
+        ("let o = { a: 1 }; let p = o; p.a = 88; o.a", 88),
+        ("if ({}) { 1 } else { 2 }", 1),
+        ("let o = {}; switch (o) { case {}: 1; break; case o: 2; break; default: 3; }", 2),
+        ("try { throw { code: 404 }; } catch (e) { e.code }", 404),
+        ("let o = { a: 1 }; let k = 'a'; o[k] = (k = 'b', 99); o.a * 10 + (o.b ?? 0)", 990),
+        ("let o = { toString: 42 }; o.toString", 42),
+    ]:
+        yield source, pack(">d", number).hex()
+    yield "let o = {}; o.missing", "undefined"
+    for source, flag in [
+        ("let o = {}; let p = {}; o === o && o !== p", "true"),
+        ("({}) == null || ({}) == undefined", "false"),
+        ("let o = { a: undefined }; 'a' in o", "true"),
+        ("let o = { a: 1 }; 'b' in o", "false"),
+        ("let o = { a: 1 }; delete o.a && !('a' in o) && o.a === undefined", "true"),
+        ("let o = { a: 1 }; delete o.missing", "true"),
+        ("let o = { a: 1 }; delete o['a']; o.a = 7; 'a' in o && o.a === 7", "true"),
+        ("0 in [undefined]", "true"),
+        ("0 in [,]", "false"),
+        ("'length' in []", "true"),
+        ("let a = [10, 20, 30]; delete a[1] && !(1 in a) && a[1] === undefined && a.length === 3", "true"),
+        ("delete (1 + 2)", "true"),
+        ("delete 42", "true"),
+    ]:
+        yield source, flag
+    for source, text in [
+        ("typeof ({})", "object"),
+        ("let o = { s: 'hi' }; o.s += ' there'; o.s", "hi there"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, offset in [
+        ("({ __proto__: null, __proto__: null })", 29),
+        ("({ '__proto__': null, \"__proto__\": null })", 33),
+        ("({ if })", 6),
+        ("({ 'a' })", 7),
+        ("({ a: })", 6),
+        ("({ a }) = {}", 8),
+        ("({ a } += 1)", 7),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("let o = {}; o.toString", 14),
+        ("let o = {}; 'toString' in o", 23),
+        ("let o = {}; o.__proto__", 14),
+        ("let o = { __proto__: null }; 0", 10),
+        ("let o = { ...a }; 0", 10),
+        ("({ a } = {})", 7),
+        ("let a = [1]; delete a.length", 13),
+        ("let x = 1; delete x", 11),
+        ("({})", 0),
+    ]:
+        yield source, ["unsupported", offset]
+    yield "for (let i = 0; i < 65; i = i + 1) { ({}); } 0", ["limit", 0]
 
 
 def summarize(cases, results, total):
