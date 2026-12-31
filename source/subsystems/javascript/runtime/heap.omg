@@ -1,11 +1,15 @@
 use subsystems/javascript/runtime/primitive.omg;
 use subsystems/javascript/runtime/string_number.omg;
+use subsystems/javascript/runtime/string_result.omg;
 use {omega}/language/core/float/float.omg as ieee;
 use {omega}/language/core/float/float_operations.omg;
 
 public const MAX_ARRAYS: u64 = 64;
 public const MAX_ELEMENTS: u64 = 1024;
 public const MAX_ARRAY_CAP: u64 = 256;
+public const MAX_OBJECTS: u64 = 64;
+public const MAX_PROPS: u64 = 512;
+public const MAX_KEY_UNITS: u64 = 2048;
 
 // One array element slot in the bounded heap. `present` distinguishes
 // an explicit `undefined` element from an elided/deleted hole.
@@ -21,11 +25,24 @@ data ArrayHeader [copy] {
     capacity: u64;
 }
 
+data PropEntry [copy] {
+    obj_id: u64;
+    key_start: u64;
+    key_stop: u64;
+    present: bool8;
+    value: |primitive|::Value;
+}
+
 public data Heap {
     arrays: [ArrayHeader; 64];
     array_count: u64;
     elements: [Elem; 1024];
     elem_used: u64;
+    object_count: u64;
+    props: [PropEntry; 512];
+    prop_count: u64;
+    key_units: [u16; 2048];
+    key_used: u64;
 }
 
 public data AllocResult [copy] {
@@ -54,6 +71,12 @@ public data KeyKind [copy] {
 public data LengthValue [copy] {
     case Valid(length: u64);
     case Invalid;
+}
+
+public data KeyBufResult [copy] {
+    case Ready(count: u64);
+    case Unsupported;
+    case Limit;
 }
 
 machine clear_elems(
@@ -385,6 +408,320 @@ public machine parse_length_value(
                 false -> LengthValue::Invalid
             },
         _ -> LengthValue::Invalid
+    };
+    result
+}
+
+public machine array_has(
+    heap: @Heap,
+    id: u64,
+    index: u64
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match id < heap.array_count && id < heap.arrays.length {
+        false -> ReadResult::Unsupported,
+        true -> {
+            let h: ArrayHeader = heap.arrays[id];
+            let has: bool8 = match index < h.length && index < h.capacity && h.start <= heap.elements.length && index < heap.elements.length - h.start {
+                true -> heap.elements[h.start + index].present,
+                false -> false
+            };
+            ReadResult::Value { value: |primitive|::Value::Boolean { flag: has } }
+        }
+    };
+    result
+}
+
+public machine array_delete(
+    heap: @mutable Heap,
+    id: u64,
+    index: u64
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match id < heap.array_count && id < heap.arrays.length {
+        false -> Outcome::Unsupported,
+        true -> {
+            let h: ArrayHeader = heap.arrays[id];
+            match index < h.length && index < h.capacity && h.start <= heap.elements.length && index < heap.elements.length - h.start {
+                true -> {
+                    heap.elements[h.start + index] = Elem { present: false, value: |primitive|::Value::Undefined };
+                },
+                false -> {}
+            };
+            Outcome::Ready
+        }
+    };
+    outcome
+}
+
+machine units_eq_ascii(
+    units: @[u16],
+    word: @[u8],
+    index: u64
+) -> bool8
+    requires index <= units.length
+    terminates by units.length - index
+    reaches none
+{
+    let eq: bool8 = match {
+        units.length != word.length -> false,
+        index == units.length -> true,
+        units[index] != (word[index] as u16) -> false,
+        _ -> units_eq_ascii(units, word, index + 1)
+    };
+    eq
+}
+
+machine units_eq(
+    left: @[u16],
+    right: @[u16],
+    index: u64
+) -> bool8
+    requires left.length == right.length, index <= left.length
+    terminates by left.length - index
+    reaches none
+{
+    let eq: bool8 = match {
+        index == left.length -> true,
+        left[index] != right[index] -> false,
+        _ -> units_eq(left, right, index + 1)
+    };
+    eq
+}
+
+machine copy_key_units(
+    src: @[u16],
+    dst: @mutable [u16],
+    index: u64
+)
+    requires src.length <= dst.length, index <= src.length
+    terminates by src.length - index
+    reaches none
+{
+    let more: bool8 = index < src.length;
+    match more {
+        true -> {
+            dst[index] = src[index];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_key_units(src, dst, index + 1),
+        false -> {}
+    }
+}
+
+public machine is_proto_key(
+    key: @[u16]
+) -> bool8
+    reaches none
+{
+    units_eq_ascii(key, "__proto__", 0)
+}
+
+machine is_object_proto_builtin(
+    key: @[u16]
+) -> bool8
+    reaches none
+{
+    units_eq_ascii(key, "__proto__", 0) || units_eq_ascii(key, "toString", 0) || units_eq_ascii(key, "valueOf", 0) || units_eq_ascii(key, "hasOwnProperty", 0)
+        || units_eq_ascii(key, "constructor", 0) || units_eq_ascii(key, "isPrototypeOf", 0) || units_eq_ascii(key, "propertyIsEnumerable", 0)
+        || units_eq_ascii(key, "toLocaleString", 0) || units_eq_ascii(key, "__defineGetter__", 0) || units_eq_ascii(key, "__defineSetter__", 0)
+        || units_eq_ascii(key, "__lookupGetter__", 0) || units_eq_ascii(key, "__lookupSetter__", 0)
+}
+
+machine find_prop(
+    heap: @Heap,
+    id: u64,
+    key: @[u16],
+    index: u64
+) -> u64
+    requires index <= heap.prop_count, heap.prop_count <= heap.props.length
+    ensures result <= heap.props.length
+    terminates by heap.prop_count - index
+    reaches none
+{
+    let found: u64 = match index == heap.prop_count {
+        true -> heap.props.length,
+        false -> {
+            let entry: PropEntry = heap.props[index];
+            let matched: bool8 = match entry.obj_id == id && entry.key_start <= entry.key_stop && entry.key_stop <= heap.key_units.length && entry.key_stop - entry.key_start == key.length {
+                true -> units_eq(@heap.key_units[entry.key_start..entry.key_stop], key, 0),
+                false -> false
+            };
+            match matched {
+                true -> index,
+                false -> find_prop(heap, id, key, index + 1)
+            }
+        }
+    };
+    found
+}
+
+public machine alloc_object(
+    heap: @mutable Heap
+) -> AllocResult
+    reaches none
+{
+    let id: u64 = heap.object_count;
+    let result: AllocResult = match id >= MAX_OBJECTS {
+        true -> AllocResult::Limit,
+        false -> {
+            heap.object_count = id + 1;
+            AllocResult::Ready { id: id }
+        }
+    };
+    result
+}
+
+public machine object_get(
+    heap: @Heap,
+    id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match {
+        id >= heap.object_count || is_proto_key(key) -> ReadResult::Unsupported,
+        heap.prop_count > heap.props.length -> ReadResult::Limit,
+        _ -> {
+            let slot: u64 = find_prop(heap, id, key, 0);
+            match slot < heap.props.length && heap.props[slot].present {
+                true -> ReadResult::Value { value: heap.props[slot].value },
+                false ->
+                    match is_object_proto_builtin(key) {
+                        true -> ReadResult::Unsupported,
+                        false -> ReadResult::Value { value: |primitive|::Value::Undefined }
+                    }
+            }
+        }
+    };
+    result
+}
+
+public machine object_has(
+    heap: @Heap,
+    id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match {
+        id >= heap.object_count || is_proto_key(key) -> ReadResult::Unsupported,
+        heap.prop_count > heap.props.length -> ReadResult::Limit,
+        _ -> {
+            let slot: u64 = find_prop(heap, id, key, 0);
+            match slot < heap.props.length && heap.props[slot].present {
+                true -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
+                false ->
+                    match is_object_proto_builtin(key) {
+                        true -> ReadResult::Unsupported,
+                        false -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: false } }
+                    }
+            }
+        }
+    };
+    result
+}
+
+public machine object_set(
+    heap: @mutable Heap,
+    id: u64,
+    key: @[u16],
+    value: |primitive|::Value
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match {
+        id >= heap.object_count || is_proto_key(key) -> Outcome::Unsupported,
+        heap.prop_count > heap.props.length || heap.key_used > heap.key_units.length -> Outcome::Limit,
+        _ -> {
+            let slot: u64 = find_prop(heap, id, key, 0);
+            match slot < heap.props.length {
+                true -> {
+                    heap.props[slot].present = true;
+                    heap.props[slot].value = value;
+                    Outcome::Ready
+                },
+                false -> {
+                    let count: u64 = heap.prop_count;
+                    let used: u64 = heap.key_used;
+                    match count >= heap.props.length || key.length > heap.key_units.length - used {
+                        true -> Outcome::Limit,
+                        false -> {
+                            copy_key_units(key, @mutable heap.key_units[used..used + key.length], 0);
+                            heap.props[count] = PropEntry {
+                                obj_id: id,
+                                key_start: used,
+                                key_stop: used + key.length,
+                                present: true,
+                                value: value
+                            };
+                            heap.prop_count = count + 1;
+                            heap.key_used = used + key.length;
+                            Outcome::Ready
+                        }
+                    }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+public machine object_delete(
+    heap: @mutable Heap,
+    id: u64,
+    key: @[u16]
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match {
+        id >= heap.object_count || is_proto_key(key) -> Outcome::Unsupported,
+        heap.prop_count > heap.props.length -> Outcome::Limit,
+        _ -> {
+            let slot: u64 = find_prop(heap, id, key, 0);
+            match slot < heap.props.length {
+                true -> {
+                    heap.props[slot].present = false;
+                    heap.props[slot].value = |primitive|::Value::Undefined;
+                },
+                false -> {}
+            };
+            Outcome::Ready
+        }
+    };
+    outcome
+}
+
+// Convert a primitive JS value to its UTF-16 property key representation (ToPropertyKey).
+// Objects, arrays, functions, and Unsupported fail closed.
+public machine to_property_key(
+    value: |primitive|::Value,
+    units: @[u16],
+    out: @mutable [u16]
+) -> KeyBufResult
+    reaches none
+{
+    let result: KeyBufResult = match value {
+        |primitive|::Value::String { start, stop } ->
+            match {
+                start > stop || stop > units.length -> KeyBufResult::Limit,
+                stop - start > out.length -> KeyBufResult::Limit,
+                _ -> {
+                    let count: u64 = stop - start;
+                    copy_key_units(@units[start..stop], @mutable out[..count], 0);
+                    KeyBufResult::Ready { count: count }
+                }
+            },
+        _ ->
+            match |string_result|::join(value, false, 0, out) {
+                |string_result|::Result::Written { count } -> KeyBufResult::Ready { count: count },
+                |string_result|::Result::Full -> KeyBufResult::Limit,
+                |string_result|::Result::Unsupported -> KeyBufResult::Unsupported
+            }
     };
     result
 }

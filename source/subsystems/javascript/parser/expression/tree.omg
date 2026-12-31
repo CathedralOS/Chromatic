@@ -8,6 +8,9 @@ public data Form [copy] {
     case Hole;
     case FuncExpr(pc: u64);
     case Array(count: u64);
+    case Object(count: u64);
+    case PropStatic;
+    case PropComputed;
     case Member;
     case Index;
     case Prefix;
@@ -30,6 +33,10 @@ public data Operator [copy] {
     case Group;
     case Call(first: u64, argc: u64);
     case Array(first: u64, count: u64);
+    case Object(first: u64, count: u64);
+    case PropStatic(first: u64);
+    case ComputedKey(first: u64);
+    case PropComputed(first: u64);
     case Index(first: u64);
     case Comma;
     case Assign;
@@ -42,6 +49,7 @@ public data Boundary [copy] {
     case End;
     case Close;
     case CloseBracket;
+    case CloseBrace;
     case Comma;
     case Assign;
     case Question;
@@ -199,6 +207,139 @@ public machine close_empty_array(
     ok
 }
 
+public machine open_object(
+    state: @mutable Builder,
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let first: u64 = state.count;
+    push(state, Operator::Object { first: first, count: 0 }, start, stop)
+}
+
+public machine close_empty_object(
+    state: @mutable Builder,
+    nodes: @mutable [Node]
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let n: u64 = state.count;
+    let ok: bool8 = match depth > 0 && depth <= state.pending.length && n < nodes.length {
+        true -> {
+            let top: Pending = state.pending[depth - 1];
+            match top.kind {
+                Operator::Object { first, count } -> {
+                    nodes[n] = Node {
+                        form: Form::Object { count: count },
+                        start: top.start,
+                        stop: top.stop,
+                        first: first
+                    };
+                    state.count = n + 1;
+                    state.depth = depth - 1;
+                    true
+                },
+                _ -> false
+            }
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine open_static_prop(
+    state: @mutable Builder,
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let first: u64 = state.count;
+    push(state, Operator::PropStatic { first: first }, start, stop)
+}
+
+public machine shorthand_prop(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let n: u64 = state.count;
+    let ok: bool8 = match depth > 0 && depth <= state.pending.length && nodes.length >= 2 && n <= nodes.length - 2 {
+        true ->
+            match state.pending[depth - 1].kind {
+                Operator::Object { first, count } ->
+                    match count < 0xffffffffffffffff {
+                        true -> {
+                            nodes[n] = Node { form: Form::Atom, start: start, stop: stop, first: n };
+                            nodes[n + 1] = Node { form: Form::PropStatic, start: start, stop: stop, first: n };
+                            state.count = n + 2;
+                            state.pending[depth - 1].kind = Operator::Object { first: first, count: count + 1 };
+                            true
+                        },
+                        false -> false
+                    },
+                _ -> false
+            },
+        false -> false
+    };
+    ok
+}
+
+public machine open_computed_key(
+    state: @mutable Builder,
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let first: u64 = state.count;
+    push(state, Operator::ComputedKey { first: first }, start, stop)
+}
+
+public machine is_object_top(
+    state: @Builder
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    depth > 0 && depth <= state.pending.length && (state.pending[depth - 1].kind in Operator::Object)
+}
+
+public machine is_computed_key_top(
+    state: @Builder
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    depth > 0 && depth <= state.pending.length && (state.pending[depth - 1].kind in Operator::ComputedKey)
+}
+
+public machine enter_computed_value(
+    state: @mutable Builder
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let ok: bool8 = match depth > 0 && depth <= state.pending.length {
+        true ->
+            match state.pending[depth - 1].kind {
+                Operator::ComputedKey { first } -> {
+                    state.pending[depth - 1].kind = Operator::PropComputed { first: first };
+                    true
+                },
+                _ -> false
+            },
+        false -> false
+    };
+    ok
+}
+
 public machine open_index(
     state: @mutable Builder,
     nodes: @[Node],
@@ -326,6 +467,14 @@ public machine push_comma(
                     match count < 0xffffffffffffffff {
                         true -> {
                             state.pending[depth - 1].kind = Operator::Array { first: first, count: count + 1 };
+                            true
+                        },
+                        false -> false
+                    },
+                Operator::Object { first, count } ->
+                    match count < 0xffffffffffffffff {
+                        true -> {
+                            state.pending[depth - 1].kind = Operator::Object { first: first, count: count + 1 };
                             true
                         },
                         false -> false
@@ -509,6 +658,80 @@ public machine reduce(
                                         true -> {
                                             nodes[n] = Node {
                                                 form: Form::Index,
+                                                start: top.start,
+                                                stop: top.stop,
+                                                first: first
+                                            };
+                                            state.count = n + 1;
+                                            state.depth = depth - 1;
+                                            true
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            },
+                        _ -> operand
+                    },
+                top.kind in Operator::ComputedKey ->
+                    match incoming {
+                        Boundary::CloseBracket -> true,
+                        _ -> operand
+                    },
+                top.kind in Operator::PropStatic ->
+                    match (incoming in Boundary::Comma) || (incoming in Boundary::CloseBrace) {
+                        true ->
+                            match top.kind {
+                                Operator::PropStatic { first } ->
+                                    match n < nodes.length {
+                                        true -> {
+                                            nodes[n] = Node {
+                                                form: Form::PropStatic,
+                                                start: top.start,
+                                                stop: top.stop,
+                                                first: first
+                                            };
+                                            state.count = n + 1;
+                                            state.depth = depth - 1;
+                                            reduce(state, nodes, incoming, remaining - 1)
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            },
+                        false -> operand
+                    },
+                top.kind in Operator::PropComputed ->
+                    match (incoming in Boundary::Comma) || (incoming in Boundary::CloseBrace) {
+                        true ->
+                            match top.kind {
+                                Operator::PropComputed { first } ->
+                                    match n < nodes.length {
+                                        true -> {
+                                            nodes[n] = Node {
+                                                form: Form::PropComputed,
+                                                start: top.start,
+                                                stop: top.stop,
+                                                first: first
+                                            };
+                                            state.count = n + 1;
+                                            state.depth = depth - 1;
+                                            reduce(state, nodes, incoming, remaining - 1)
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            },
+                        false -> operand
+                    },
+                top.kind in Operator::Object ->
+                    match incoming {
+                        Boundary::CloseBrace ->
+                            match top.kind {
+                                Operator::Object { first, count } ->
+                                    match n < nodes.length && count < 0xffffffffffffffff {
+                                        true -> {
+                                            nodes[n] = Node {
+                                                form: Form::Object { count: count + 1 },
                                                 start: top.start,
                                                 stop: top.stop,
                                                 first: first
