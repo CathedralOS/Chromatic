@@ -201,8 +201,26 @@ rounded `overflow: hidden`/`clip` clipping (including box fills, Ahem ink and
 DejaVu Sans glyph masks) use 4×4 subpixel supersampling in curved corner regions
 with a zero-overhead rectangular fast path for square boxes. Nested distinct
 rounded overflow clips and single-axis overflow clips with non-zero inner radii
-fail closed with exit 65. The `style` command still prints only colors and
-declaration status.
+fail closed with exit 65. CSS Images Level 3 `background-image` (`none`,
+`linear-gradient(...)`, `inherit`, `initial`, `unset`, `!important`, and `var()`)
+and the `background` shorthand (`<color>`, `<image>`, or `<color> <image>` in
+either order, resetting unspecified longhands to `transparent` / `none`) support
+angles (`deg`, `rad`, `grad`, `turn`, and unitless `0`), side and corner keywords
+(`to top`/`right`/`bottom`/`left` and orthogonal corners using the exact
+adjacent-corners perpendicular gradient line on non-square boxes), up to 8 color
+stops (including CSS Images 4 double-position stops, `currentcolor`, negative
+lengths/percentages, `em`/`rem`/`vw`/`vh`/`vmin`/`vmax`/physical units, and
+`calc()`), CSS Images 3 §3.4.3 monotonicity clamping and even distribution,
+premultiplied sRGB interpolation over `background-color`, `padding-box`
+positioning with `repeat` tiling (including root/body canvas propagation),
+rounded-corner `border-radius` clipping, and `opacity` group compositing
+([gradient.omg](../source/subsystems/css/gradient.omg),
+[gradient_paint.omg](../source/subsystems/graphics/gradient_paint.omg), and
+[raster.omg](../source/subsystems/graphics/raster.omg)). `radial-gradient()`,
+`conic-gradient()`, `repeating-linear-gradient()`, `url()`, multiple
+comma-separated background layers, color interpolation hints/spaces (`in oklch`),
+and more than 8 color stops fail closed with exit 65. The `style` command still
+prints only colors and declaration status.
 
 ### Compound selectors
 

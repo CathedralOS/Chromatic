@@ -522,6 +522,51 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(px(350, 130), b"\xcc\x66\x00")
         self.assertEqual(px(500, 20), WHITE)
 
+    def test_linear_gradient_rendering(self):
+        pixels = paint(
+            "<style>:root{--g:linear-gradient(to right, currentcolor, blue);}</style>"
+            + "<body style='margin:0;background:white'>"
+            + "<div style='width:200px;height:40px;background:linear-gradient(to right, red 0% 25%, lime 25% 75%, blue 75% 100%)'></div>"
+            + "<div style='width:200px;height:40px;background:lime linear-gradient(to right, rgba(255,0,0,1), rgba(0,0,255,0))'></div>"
+            + "<div style='width:200px;height:40px;color:rgb(255,128,0);background-image:var(--g)'></div>"
+            + "<div style='width:100px;height:100px;border:8px solid #222;border-radius:16px;background:linear-gradient(45deg, red, blue)'></div>"
+            + "</body>"
+        )
+        px = lambda buf, x, y: buf[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3]
+        # Hard double-position stops: red [0,50), lime [50,150), blue [150,200).
+        self.assertEqual(px(pixels, 25, 20), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 100, 20), b"\x00\xff\x00")
+        self.assertEqual(px(pixels, 175, 20), b"\x00\x00\xff")
+        # Premultiplied alpha fade red->transparent over lime: midpoint is ~(127, 128, 0), B=0.
+        r_mid, g_mid, b_mid = px(pixels, 100, 60)
+        self.assertLessEqual(abs(r_mid - 127), 2)
+        self.assertLessEqual(abs(g_mid - 128), 2)
+        self.assertEqual(b_mid, 0)
+        # var(--g) + currentcolor: left edge near (255, 128, 0), right edge near blue.
+        r_l, g_l, b_l = px(pixels, 0, 100)
+        self.assertGreater(r_l, 250)
+        self.assertLessEqual(abs(g_l - 128), 2)
+        self.assertLess(b_l, 5)
+        r_r, g_r, b_r = px(pixels, 199, 100)
+        self.assertLess(r_r, 5)
+        self.assertGreater(b_r, 250)
+        # Rounded bordered 45deg box: top-left corner clipped outside border stays white; center blends red+blue.
+        self.assertEqual(px(pixels, 0, 120), WHITE)
+        r_c, g_c, b_c = px(pixels, 58, 178)
+        self.assertLessEqual(abs(r_c - 128), 3)
+        self.assertEqual(g_c, 0)
+        self.assertLessEqual(abs(b_c - 128), 3)
+
+        # Canvas propagation & tiling from short body height=100px.
+        canvas_raw = paint(
+            "<html><body style='margin:0;height:100px;background:linear-gradient(to bottom, red, blue)'></body></html>"
+        )
+        self.assertGreater(px(canvas_raw, 50, 0)[0], 250)
+        self.assertGreater(px(canvas_raw, 50, 99)[2], 250)
+        # Tiled repeat at y=100 starts back at red.
+        self.assertGreater(px(canvas_raw, 50, 100)[0], 250)
+        self.assertGreater(px(canvas_raw, 50, 199)[2], 250)
+
     def test_reject_without_output(self):
         nested_layers = "<div style='opacity:0.5'>" * 9 + "</div>" * 9
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50ch'>",
@@ -557,6 +602,17 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='display:grid;grid-template-columns:100px'>hello</div>",
                        DOCTYPE + "<div style='display:grid;position:relative;grid-template-columns:100px 100px'><div style='position:absolute;grid-column:2;width:20px;height:20px'></div></div>",
                        DOCTYPE + "<div style='display:grid;grid-template-columns:200px'><div style='justify-self:center'><div style='width:40px;height:20px'></div></div></div>",
+                       DOCTYPE + "<div style='background-image:linear-gradient(red)'>",
+                       DOCTYPE + "<div style='background-image:linear-gradient(to top bottom, red, blue)'>",
+                       DOCTYPE + "<div style='background-image:linear-gradient(45, red, blue)'>",
+                       DOCTYPE + "<div style='background-image:radial-gradient(red, blue)'>",
+                       DOCTYPE + "<div style='background-image:repeating-linear-gradient(red, blue 10px)'>",
+                       DOCTYPE + "<div style='background-image:url(x.png)'>",
+                       DOCTYPE + "<div style='background-image:linear-gradient(red, blue), linear-gradient(lime, black)'>",
+                       DOCTYPE + "<div style='background-image:linear-gradient(red, 50%, blue)'>",
+                       DOCTYPE + "<div style='background-image:linear-gradient(in oklch, red, blue)'>",
+                       DOCTYPE + "<div style='background-image:linear-gradient(red, orange, yellow, green, blue, indigo, violet, white, black)'>",
+                       DOCTYPE + "<div style='background:red blue'>",
                        DOCTYPE + "<div style='position:sticky'>",
                        DOCTYPE + "<div style='top:-5px'>",
                        DOCTYPE + "<div style='z-index:1.5'>",
