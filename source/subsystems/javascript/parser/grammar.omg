@@ -13,6 +13,24 @@ public data DeclKind [copy] {
     case Const;
 }
 
+public data PatKind [copy] {
+    case Var;
+    case Let;
+    case Const;
+    case Param;
+    case Catch;
+}
+
+public data PatternOwner [copy] {
+    case Decl(kind: DeclKind);
+    case FuncParam(is_arrow: bool8);
+    case RestParam(is_arrow: bool8);
+    case CatchParam;
+    case ArrayElem(kind: PatKind);
+    case ArrayRest(kind: PatKind);
+    case ObjectProp(kind: PatKind);
+}
+
 public data Phase [copy] {
     case Statement;
     case If;
@@ -64,6 +82,18 @@ public data Phase [copy] {
     case ArrowEnd;
     case Binding(kind: DeclKind);
     case Bound(kind: DeclKind);
+    case BoundPattern(kind: DeclKind);
+    case PatArrayElem(kind: PatKind);
+    case PatArrayElemSep(kind: PatKind);
+    case PatArrayRest(kind: PatKind);
+    case PatArrayRestEnd;
+    case PatObjectKey(kind: PatKind);
+    case PatObjectIdentKey(kind: PatKind, valid_bind: bool8);
+    case PatObjectPropColon(kind: PatKind);
+    case PatObjectTarget(kind: PatKind);
+    case PatObjectPropSep(kind: PatKind);
+    case PatObjectRest(kind: PatKind);
+    case PatObjectRestEnd;
     case Initializer;
     case Throw;
     case Constructor;
@@ -433,7 +463,7 @@ public data Enclosure [copy] {
     case ComputedKey;
     case Condition(kind: ConditionKind);
     case CaseExpr;
-    case ForInit(has_decl: bool8, kind: DeclKind, multi: bool8, simple_ident: bool8, leading_async: bool8);
+    case ForInit(has_decl: bool8, kind: DeclKind, multi: bool8, simple_ident: bool8, leading_async: bool8, is_pattern: bool8);
     case ForTest;
     case ForUpdate;
     case ForInRhs;
@@ -441,6 +471,66 @@ public data Enclosure [copy] {
     case Group(composite: bool8);
     case TemplateExpr(tagged: bool8);
     case ParamDefault(is_arrow: bool8);
+    case PatArray(owner: PatternOwner, kind: PatKind);
+    case PatObject(owner: PatternOwner, kind: PatKind);
+    case PatComputedKey(kind: PatKind);
+    case PatDefault(in_object: bool8, kind: PatKind, owner: PatternOwner);
+}
+
+machine decl_to_pat(
+    decl: DeclKind
+) -> PatKind
+    reaches none
+{
+    transition decl {
+        DeclKind::Var -> PatKind::Var,
+        DeclKind::Let -> PatKind::Let,
+        DeclKind::Const -> PatKind::Const
+    }
+}
+
+machine pat_binding_valid(
+    pkind: PatKind,
+    kind: |lex|::Kind,
+    raw: @[u8],
+    strict: bool8
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match kind {
+        |lex|::Kind::Identifier { escaped } -> {
+            let word: |words|::Class = |words|::classify(raw, escaped);
+            let is_lex: bool8 = (pkind in PatKind::Let) || (pkind in PatKind::Const);
+            !(is_lex && is_let_name(raw, escaped)) && |words|::binding_identifier(word, context(strict))
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine close_pattern_phase(
+    owner: PatternOwner
+) -> Phase
+    reaches none
+{
+    let next: Phase = match owner {
+        PatternOwner::Decl { kind } -> Phase::BoundPattern { kind: kind },
+        PatternOwner::FuncParam { is_arrow } ->
+            match is_arrow {
+                true -> Phase::ArrowParamSep,
+                false -> Phase::FunctionParamSep
+            },
+        PatternOwner::RestParam { is_arrow } ->
+            match is_arrow {
+                true -> Phase::ArrowRestClose,
+                false -> Phase::FunctionRestClose
+            },
+        PatternOwner::CatchParam -> Phase::CatchParamEnd,
+        PatternOwner::ArrayElem { kind } -> Phase::PatArrayElemSep { kind: kind },
+        PatternOwner::ArrayRest { kind as _ } -> Phase::PatArrayRestEnd,
+        PatternOwner::ObjectProp { kind } -> Phase::PatObjectPropSep { kind: kind }
+    };
+    next
 }
 
 // A call consumes any number of arguments. ImportCall takes a
@@ -467,8 +557,13 @@ machine comma(
                 true -> Phase::ArrowParam,
                 false -> Phase::FunctionParam
             },
+        Enclosure::PatDefault { in_object, kind, owner as _ } ->
+            match in_object {
+                true -> Phase::PatObjectKey { kind: kind },
+                false -> Phase::PatArrayElem { kind: kind }
+            },
         Enclosure::Declaration { kind } -> Phase::Binding { kind: kind },
-        Enclosure::ForInit { has_decl, kind, multi as _, simple_ident as _, leading_async as _ } ->
+        Enclosure::ForInit { has_decl, kind, multi as _, simple_ident as _, leading_async as _, is_pattern as _ } ->
             match has_decl {
                 true -> Phase::Binding { kind: kind },
                 false -> Phase::Initializer
@@ -538,6 +633,141 @@ machine jump_label(
     action
 }
 
+machine is_pattern_phase(
+    phase: Phase
+) -> bool8
+    reaches none
+{
+    (phase in Phase::PatArrayElem) || (phase in Phase::PatArrayElemSep) || (phase in Phase::PatArrayRest) || (phase in Phase::PatArrayRestEnd)
+        || (phase in Phase::PatObjectKey) || (phase in Phase::PatObjectIdentKey) || (phase in Phase::PatObjectPropColon) || (phase in Phase::PatObjectTarget)
+        || (phase in Phase::PatObjectPropSep) || (phase in Phase::PatObjectRest) || (phase in Phase::PatObjectRestEnd)
+}
+
+machine step_pattern(
+    phase: Phase,
+    token: |lex|::Token,
+    raw: @[u8],
+    strict: bool8,
+    enclosure: Enclosure
+) -> Action
+    reaches none
+{
+    let close_arr: Action = match enclosure {
+        Enclosure::PatArray { owner, kind as _ } -> Action::Advance { phase: close_pattern_phase(owner) },
+        _ -> Action::Invalid
+    };
+    let close_obj: Action = match enclosure {
+        Enclosure::PatObject { owner, kind as _ } -> Action::Advance { phase: close_pattern_phase(owner) },
+        _ -> Action::Invalid
+    };
+    let action: Action = match phase {
+        Phase::PatArrayElem { kind } ->
+            match {
+                raw == "]" -> close_arr,
+                raw == "," -> Action::Advance { phase: Phase::PatArrayElem { kind: kind } },
+                raw == "..." -> Action::Advance { phase: Phase::PatArrayRest { kind: kind } },
+                raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: kind } },
+                raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: kind } },
+                pat_binding_valid(kind, token.kind, raw, strict) -> Action::Advance { phase: Phase::PatArrayElemSep { kind: kind } },
+                _ -> Action::Invalid
+            },
+        Phase::PatArrayElemSep { kind } ->
+            match {
+                raw == "=" -> Action::Advance { phase: Phase::Initializer },
+                raw == "," -> Action::Advance { phase: Phase::PatArrayElem { kind: kind } },
+                raw == "]" -> close_arr,
+                _ -> Action::Invalid
+            },
+        Phase::PatArrayRest { kind } ->
+            match {
+                raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: kind } },
+                raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: kind } },
+                pat_binding_valid(kind, token.kind, raw, strict) -> Action::Advance { phase: Phase::PatArrayRestEnd },
+                _ -> Action::Invalid
+            },
+        Phase::PatArrayRestEnd ->
+            match raw == "]" {
+                true -> close_arr,
+                false -> Action::Invalid
+            },
+        Phase::PatObjectKey { kind } ->
+            match {
+                raw == "}" -> close_obj,
+                raw == "..." -> Action::Advance { phase: Phase::PatObjectRest { kind: kind } },
+                raw == "[" -> Action::Advance { phase: Phase::Initializer },
+                token.kind in |lex|::Kind::Identifier ->
+                    Action::Advance {
+                        phase: Phase::PatObjectIdentKey {
+                            kind: kind,
+                            valid_bind: pat_binding_valid(kind, token.kind, raw, strict)
+                        }
+                    },
+                token.kind in |lex|::Kind::Quoted -> Action::Advance { phase: Phase::PatObjectPropColon { kind: kind } },
+                token.kind in |lex|::Kind::Numeric ->
+                    match token.kind {
+                        |lex|::Kind::Numeric { form as _, bigint } ->
+                            match bigint {
+                                true -> Action::Unsupported,
+                                false -> Action::Advance { phase: Phase::PatObjectPropColon { kind: kind } }
+                            },
+                        _ -> Action::Invalid
+                    },
+                _ -> Action::Invalid
+            },
+        Phase::PatObjectIdentKey { kind, valid_bind } ->
+            match {
+                raw == ":" -> Action::Advance { phase: Phase::PatObjectTarget { kind: kind } },
+                raw == "=" ->
+                    match valid_bind {
+                        true -> Action::Advance { phase: Phase::Initializer },
+                        false -> Action::Invalid
+                    },
+                raw == "," ->
+                    match valid_bind {
+                        true -> Action::Advance { phase: Phase::PatObjectKey { kind: kind } },
+                        false -> Action::Invalid
+                    },
+                raw == "}" ->
+                    match valid_bind {
+                        true -> close_obj,
+                        false -> Action::Invalid
+                    },
+                _ -> Action::Invalid
+            },
+        Phase::PatObjectPropColon { kind } ->
+            match raw == ":" {
+                true -> Action::Advance { phase: Phase::PatObjectTarget { kind: kind } },
+                false -> Action::Invalid
+            },
+        Phase::PatObjectTarget { kind } ->
+            match {
+                raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: kind } },
+                raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: kind } },
+                pat_binding_valid(kind, token.kind, raw, strict) -> Action::Advance { phase: Phase::PatObjectPropSep { kind: kind } },
+                _ -> Action::Invalid
+            },
+        Phase::PatObjectPropSep { kind } ->
+            match {
+                raw == "=" -> Action::Advance { phase: Phase::Initializer },
+                raw == "," -> Action::Advance { phase: Phase::PatObjectKey { kind: kind } },
+                raw == "}" -> close_obj,
+                _ -> Action::Invalid
+            },
+        Phase::PatObjectRest { kind } ->
+            match pat_binding_valid(kind, token.kind, raw, strict) {
+                true -> Action::Advance { phase: Phase::PatObjectRestEnd },
+                false -> Action::Invalid
+            },
+        Phase::PatObjectRestEnd ->
+            match raw == "}" {
+                true -> close_obj,
+                false -> Action::Invalid
+            },
+        _ -> Action::Invalid
+    };
+    action
+}
+
 public machine step<const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
     phase: Phase,
     token: |lex|::Token,
@@ -568,7 +798,15 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         _ -> false
     };
     let computed_key: bool8 = enclosure in Enclosure::ComputedKey;
-    let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";" || (raw == "}" && !object);
+    let pat_array: bool8 = enclosure in Enclosure::PatArray;
+    let pat_object: bool8 = enclosure in Enclosure::PatObject;
+    let pat_computed_key: bool8 = enclosure in Enclosure::PatComputedKey;
+    let pat_default: bool8 = enclosure in Enclosure::PatDefault;
+    let pat_default_in_obj: bool8 = match enclosure {
+        Enclosure::PatDefault { in_object,.. } -> in_object,
+        _ -> false
+    };
+    let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";" || (raw == "}" && !object && !pat_object && !pat_default_in_obj);
     let call: bool8 = enclosure in Enclosure::Call;
     let importing: bool8 = enclosure in Enclosure::Import;
     let member: bool8 = enclosure in Enclosure::Member;
@@ -595,6 +833,10 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     };
     let for_init_leading_async: bool8 = match enclosure {
         Enclosure::ForInit { leading_async,.. } -> leading_async,
+        _ -> false
+    };
+    let for_init_is_pattern: bool8 = match enclosure {
+        Enclosure::ForInit { is_pattern,.. } -> is_pattern,
         _ -> false
     };
     let for_test: bool8 = enclosure in Enclosure::ForTest;
@@ -624,6 +866,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let ops_active: bool8 = |operators|::active(operators, calls, keys, funcs);
     let bound_const: bool8 = match phase {
         Phase::Bound { kind } -> kind in DeclKind::Const,
+        Phase::BoundPattern { kind as _ } -> true,
         _ -> false
     };
     let leading_let_bind: bool8 = (phase in Phase::LeadingLet) && match token.kind {
@@ -632,6 +875,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     };
     let operator: |operators|::Family = |operators|::classify(raw);
     let action: Action = match {
+        is_pattern_phase(phase) -> step_pattern(phase, token, raw, strict, enclosure),
         // Block statements are distinct from object literals. A restricted
         // throw production never inserts a semicolon after the keyword.
         (phase in Phase::Statement) && raw == "{" -> Action::Advance { phase: Phase::Statement },
@@ -685,7 +929,8 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             match {
                 raw == ")" -> Action::Advance { phase: Phase::FunctionBodyOpen },
                 raw == "..." -> Action::Advance { phase: Phase::FunctionRestParam },
-                raw == "[" || raw == "{" -> Action::Unsupported,
+                raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Param } },
+                raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Param } },
                 _ ->
                     match binding(DeclKind::Var, token.kind, raw, strict) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionParamSep },
@@ -702,11 +947,16 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 _ -> Action::Invalid
             },
         phase in Phase::FunctionRestParam ->
-            match binding(DeclKind::Var, token.kind, raw, strict) {
-                Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionRestClose },
-                Action::Invalid -> Action::Invalid,
-                Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
-                Action::Unsupported -> Action::Unsupported
+            match {
+                raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Param } },
+                raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Param } },
+                _ ->
+                    match binding(DeclKind::Var, token.kind, raw, strict) {
+                        Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionRestClose },
+                        Action::Invalid -> Action::Invalid,
+                        Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                        Action::Unsupported -> Action::Unsupported
+                    }
             },
         phase in Phase::FunctionRestClose ->
             match raw == ")" {
@@ -723,6 +973,8 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == ")" -> Action::Advance { phase: Phase::ArrowArrow },
                 raw == "..." -> Action::Advance { phase: Phase::ArrowRestParam },
                 raw == "," -> Action::Invalid,
+                raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Param } },
+                raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Param } },
                 _ ->
                     match binding(DeclKind::Var, token.kind, raw, strict) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ArrowParamSep },
@@ -739,11 +991,16 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 _ -> Action::Invalid
             },
         phase in Phase::ArrowRestParam ->
-            match binding(DeclKind::Var, token.kind, raw, strict) {
-                Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ArrowRestClose },
-                Action::Invalid -> Action::Invalid,
-                Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
-                Action::Unsupported -> Action::Unsupported
+            match {
+                raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Param } },
+                raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Param } },
+                _ ->
+                    match binding(DeclKind::Var, token.kind, raw, strict) {
+                        Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ArrowRestClose },
+                        Action::Invalid -> Action::Invalid,
+                        Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                        Action::Unsupported -> Action::Unsupported
+                    }
             },
         phase in Phase::ArrowRestClose ->
             match raw == ")" {
@@ -809,11 +1066,16 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 _ -> Action::Invalid
             },
         phase in Phase::CatchParam ->
-            match binding(DeclKind::Var, token.kind, raw, strict) {
-                Action::Advance { phase as _ } -> Action::Advance { phase: Phase::CatchParamEnd },
-                Action::Invalid -> Action::Invalid,
-                Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
-                Action::Unsupported -> Action::Unsupported
+            match {
+                raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Catch } },
+                raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Catch } },
+                _ ->
+                    match binding(DeclKind::Var, token.kind, raw, strict) {
+                        Action::Advance { phase as _ } -> Action::Advance { phase: Phase::CatchParamEnd },
+                        Action::Invalid -> Action::Invalid,
+                        Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                        Action::Unsupported -> Action::Unsupported
+                    }
             },
         phase in Phase::CatchParamEnd ->
             match raw == ")" {
@@ -944,21 +1206,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Unsupported
             },
-        for_init && (complete || (phase in Phase::Bound)) && unescaped_ident && (raw == "in" || raw == "of") -> {
+        for_init && (complete || (phase in Phase::Bound) || (phase in Phase::BoundPattern)) && unescaped_ident && (raw == "in" || raw == "of") -> {
             let is_of: bool8 = raw == "of";
             let next_rhs: Phase = match is_of {
                 true -> Phase::ForOfRhs,
                 false -> Phase::ForInRhs
             };
             match {
-                phase in Phase::Bound ->
+                (phase in Phase::Bound) || (phase in Phase::BoundPattern) ->
                     match for_init_multi {
                         true -> Action::Invalid,
                         false -> Action::Advance { phase: next_rhs }
                     },
                 for_init_has_decl ->
                     match {
-                        is_of || strict || !for_init_is_var || for_init_multi -> Action::Invalid,
+                        is_of || strict || !for_init_is_var || for_init_multi || for_init_is_pattern -> Action::Invalid,
                         _ -> Action::Unsupported
                     },
                 ops_active || for_init_multi -> Action::Invalid,
@@ -978,6 +1240,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 false -> Action::Invalid
             },
         for_init && raw == ")" -> Action::Invalid,
+        for_init && (phase in Phase::BoundPattern) && raw != "=" -> Action::Invalid,
         for_init && (phase in Phase::Bound) && raw != "=" && raw != "," -> Action::Invalid,
         (for_in_rhs || for_of_rhs) && ((phase in Phase::ForInRhs) || (phase in Phase::ForOfRhs)) ->
             match {
@@ -1064,7 +1327,12 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         phase in Phase::Constructor -> constructor::<Resolve,
         Decode>(token, raw, strict, arrow_head), phase in Phase::Binding ->
             match phase {
-                Phase::Binding { kind } -> binding(kind, token.kind, raw, strict),
+                Phase::Binding { kind } ->
+                    match {
+                        raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: decl_to_pat(kind) } },
+                        raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: decl_to_pat(kind) } },
+                        _ -> binding(kind, token.kind, raw, strict)
+                    },
                 _ -> Action::Invalid
             },
         (phase in Phase::Property) || (phase in Phase::ConstructorProperty) ->
@@ -1143,7 +1411,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Invalid
             },
-        (call || importing || member || array || object || computed_key || group || condition || case_expr || template_expr || param_default) && terminator ->
+        (call || importing || member || array || object || computed_key || group || condition || case_expr || template_expr || param_default || pat_computed_key || pat_default) && terminator ->
             Action::Invalid,
         case_expr && (raw == ")" || raw == "]") -> Action::Invalid,
         importing && ((phase in Phase::Arguments) || (phase in Phase::Initializer)) && raw == "..." -> Action::Invalid,
@@ -1179,9 +1447,14 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Unsupported
             },
-        (member || array || object || computed_key || template_expr) && raw == ")" -> Action::Invalid,
-        (object || template_expr) && raw == "]" -> Action::Invalid,
+        (member || array || object || computed_key || template_expr || pat_computed_key || pat_default) && raw == ")" -> Action::Invalid,
+        (object || template_expr || (pat_default && pat_default_in_obj)) && raw == "]" -> Action::Invalid,
         object && complete_assign && raw == "}" -> Action::Advance { phase: Phase::ObjectEnd },
+        pat_default && pat_default_in_obj && complete_assign && raw == "}" ->
+            match enclosure {
+                Enclosure::PatDefault { in_object as _, kind as _, owner } -> Action::Advance { phase: close_pattern_phase(owner) },
+                _ -> Action::Invalid
+            },
         template_expr && is_template_cont ->
             match complete_assign {
                 true -> template_close(token.kind, template_tagged),
@@ -1192,6 +1465,16 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             match {
                 member && complete_assign -> Action::Advance { phase: Phase::Reference },
                 computed_key && complete_assign -> Action::Advance { phase: Phase::ObjectPropKey { is_proto: false } },
+                pat_computed_key && complete_assign ->
+                    match enclosure {
+                        Enclosure::PatComputedKey { kind } -> Action::Advance { phase: Phase::PatObjectPropColon { kind: kind } },
+                        _ -> Action::Invalid
+                    },
+                pat_default && !pat_default_in_obj && complete_assign ->
+                    match enclosure {
+                        Enclosure::PatDefault { in_object as _, kind as _, owner } -> Action::Advance { phase: close_pattern_phase(owner) },
+                        _ -> Action::Invalid
+                    },
                 array && (complete_assign || (phase in Phase::ArrayElement)) -> Action::Advance { phase: Phase::ArrayEnd },
                 _ -> Action::Invalid
             },
@@ -1216,7 +1499,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 _ -> arrow_primary::<Resolve,
                 Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
-        ((phase in Phase::Initializer) || (phase in Phase::ArrowExprBody)) && (terminator || raw == "," || raw == ")" || raw == "]" || (object && raw == "}")) ->
+        ((phase in Phase::Initializer) || (phase in Phase::ArrowExprBody)) && (terminator || raw == "," || raw == ")" || raw == "]" || ((object || (pat_default && pat_default_in_obj)) && raw == "}")) ->
             Action::Invalid,
         bound_const && raw != "=" -> Action::Invalid,
         raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
@@ -1224,7 +1507,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         raw == "}" && closing_arrow_expr -> Action::Advance { phase: Phase::ArrowEnd },
         raw == "}" && closing_fn_expr -> Action::Advance { phase: Phase::End },
         terminator -> Action::Advance { phase: Phase::Statement },
-        (phase in Phase::Bound) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
+        ((phase in Phase::Bound) || (phase in Phase::BoundPattern)) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
         (complete_assign || (phase in Phase::Bound)) && raw == "," -> Action::Advance { phase: comma(enclosure) },
         complete_assign && call && raw == ")" -> Action::Advance { phase: Phase::Call },
         phase in Phase::ArrowEnd -> Action::Invalid,
@@ -1252,7 +1535,8 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         callee && (raw == "[" || (token.kind in |lex|::Kind::Template)) -> Action::Unsupported,
         callee && raw == "." -> Action::Advance { phase: Phase::ConstructorProperty },
         complete && (token.kind in |lex|::Kind::Template) -> template(token.kind, true),
-        (phase in Phase::LeadingLet) && (raw == "[" || raw == "{") -> Action::Unsupported,
+        (phase in Phase::LeadingLet) && raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Let } },
+        (phase in Phase::LeadingLet) && raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Let } },
         complete && raw == "[" -> Action::Advance { phase: Phase::Initializer },
         complete && raw == "." -> Action::Advance { phase: Phase::Property },
         complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },

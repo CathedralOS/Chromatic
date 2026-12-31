@@ -51,12 +51,30 @@ machine update(
     result
 }
 
+machine record_pat_binding(
+    scopes: @mutable |scopes|::Stack,
+    pkind: |grammar|::PatKind,
+    raw: @[u8],
+    strict: bool8
+) -> |scopes|::Outcome
+    reaches none
+{
+    transition pkind {
+        |grammar|::PatKind::Var -> |scopes|::declare_var(scopes, raw),
+        |grammar|::PatKind::Let -> |scopes|::declare_lex(scopes, raw),
+        |grammar|::PatKind::Const -> |scopes|::declare_lex(scopes, raw),
+        |grammar|::PatKind::Param -> |scopes|::stage_function_param(scopes, raw, strict, true),
+        |grammar|::PatKind::Catch -> |scopes|::stage_catch_pat_binding(scopes, raw)
+    }
+}
+
 machine record_scope_step(
     scopes: @mutable |scopes|::Stack,
     stack: @|delimiters|::Stack,
     nesting: |delimiters|::Cursor,
     phase: |grammar|::Phase,
     raw: @[u8],
+    pat_key_raw: @[u8],
     next: |grammar|::Phase,
     strict: bool8,
     in_object: bool8
@@ -64,6 +82,8 @@ machine record_scope_step(
     reaches none
 {
     let single_arrow: bool8 = (next in |grammar|::Phase::ArrowArrow) && raw != ")";
+    let opens_param_pat: bool8 = (raw == "[" || raw == "{") && ((phase in |grammar|::Phase::FunctionParam) || (phase in |grammar|::Phase::FunctionRestParam)
+        || (phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam) || (phase in |grammar|::Phase::ArrowRestParam));
     let outcome: |scopes|::Outcome = match {
         (phase in |grammar|::Phase::FunctionName) && (next in |grammar|::Phase::FunctionOpen) -> |scopes|::declare_function(scopes, raw, strict),
         (phase in |grammar|::Phase::FuncExprName) && (next in |grammar|::Phase::FunctionOpen) -> |scopes|::stage_func_expr(scopes, true, raw),
@@ -73,12 +93,38 @@ machine record_scope_step(
             _ = |scopes|::stage_func_expr(scopes, false, raw);
             |scopes|::stage_function_param(scopes, raw, strict, true)
         },
+        opens_param_pat -> |scopes|::stage_param_default(scopes),
         (phase in |grammar|::Phase::FunctionParam) && (next in |grammar|::Phase::FunctionParamSep) -> |scopes|::stage_function_param(scopes, raw, strict, false),
         ((phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam)) && (next in |grammar|::Phase::ArrowParamSep) ->
             |scopes|::stage_function_param(scopes, raw, strict, true),
         ((phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::ArrowParamSep)) && raw == "=" -> |scopes|::stage_param_default(scopes),
         ((phase in |grammar|::Phase::FunctionRestParam) && (next in |grammar|::Phase::FunctionRestClose)) || ((phase in |grammar|::Phase::ArrowRestParam) && (next in |grammar|::Phase::ArrowRestClose)) ->
             |scopes|::stage_function_rest_param(scopes, raw, strict),
+        (phase in |grammar|::Phase::PatArrayElem) && (next in |grammar|::Phase::PatArrayElemSep) ->
+            match phase {
+                |grammar|::Phase::PatArrayElem { kind } -> record_pat_binding(scopes, kind, raw, strict),
+                _ -> |scopes|::Outcome::Ok
+            },
+        (phase in |grammar|::Phase::PatArrayRest) && (next in |grammar|::Phase::PatArrayRestEnd) ->
+            match phase {
+                |grammar|::Phase::PatArrayRest { kind } -> record_pat_binding(scopes, kind, raw, strict),
+                _ -> |scopes|::Outcome::Ok
+            },
+        (phase in |grammar|::Phase::PatObjectTarget) && (next in |grammar|::Phase::PatObjectPropSep) ->
+            match phase {
+                |grammar|::Phase::PatObjectTarget { kind } -> record_pat_binding(scopes, kind, raw, strict),
+                _ -> |scopes|::Outcome::Ok
+            },
+        (phase in |grammar|::Phase::PatObjectRest) && (next in |grammar|::Phase::PatObjectRestEnd) ->
+            match phase {
+                |grammar|::Phase::PatObjectRest { kind } -> record_pat_binding(scopes, kind, raw, strict),
+                _ -> |scopes|::Outcome::Ok
+            },
+        (phase in |grammar|::Phase::PatObjectIdentKey) && raw != ":" ->
+            match phase {
+                |grammar|::Phase::PatObjectIdentKey { kind, valid_bind as _ } -> record_pat_binding(scopes, kind, pat_key_raw, strict),
+                _ -> |scopes|::Outcome::Ok
+            },
         (phase in |grammar|::Phase::ArrowArrow) && (next in |grammar|::Phase::ArrowExprBody) -> {
             |scopes|::enter_function(scopes);
             |scopes|::Outcome::Ok
@@ -87,7 +133,7 @@ machine record_scope_step(
             |scopes|::enter_function(scopes);
             |scopes|::Outcome::Ok
         },
-        phase in |grammar|::Phase::CatchParam -> |scopes|::stage_catch_param(scopes, raw),
+        (phase in |grammar|::Phase::CatchParam) && (next in |grammar|::Phase::CatchParamEnd) -> |scopes|::stage_catch_param(scopes, raw),
         ((phase in |grammar|::Phase::Binding) || (phase in |grammar|::Phase::LeadingLet)) && (next in |grammar|::Phase::Bound) ->
             match next {
                 |grammar|::Phase::Bound { kind } ->
@@ -105,7 +151,7 @@ machine record_scope_step(
             |scopes|::exit(scopes);
             |scopes|::Outcome::Ok
         },
-        raw == "{" && !(next in |grammar|::Phase::ObjectKey) -> {
+        raw == "{" && !(next in |grammar|::Phase::ObjectKey) && !(next in |grammar|::Phase::PatObjectKey) -> {
             |scopes|::enter(scopes);
             |scopes|::Outcome::Ok
         },
@@ -425,15 +471,17 @@ machine scan_paren_arrow<const Read: |lex|::NameReader, const Check: |names|::Lo
         Check>(input, tok.next, strict, 2, 0, 0, 0, false, false, false, 0, true, has_unsupported, has_invalid || !has_unsupported), has_unsupported ->
             scan_paren_arrow::<Read,
         Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, next_re_expr, true, has_invalid), rest_state == 2 -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 2, false, false, true), rest_state == 1 && (raw == "[" || raw == "{") ->
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 2, false, false, true), rest_state == 1 && raw == "[" -> scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 1, 0, 0, false, false, false, 2, true, has_unsupported, has_invalid), rest_state == 1 && raw == "{" ->
             scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, true, true, false), rest_state == 1 && (tok.kind in |lex|::Kind::Identifier) ->
+        Check>(input, tok.next, strict, 1, 0, 1, 0, false, false, false, 2, true, has_unsupported, has_invalid), rest_state == 1 && (tok.kind in |lex|::Kind::Identifier) ->
             scan_paren_arrow::<Read,
         Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 2, false, false, has_invalid), rest_state == 1 -> scan_paren_arrow::<Read,
         Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 2, false, false, true), expect_param && raw == "..." -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 1, false, false, has_invalid), expect_param && (raw == "[" || raw == "{") ->
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 1, false, false, has_invalid), expect_param && raw == "[" -> scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 1, 0, 0, false, false, false, 0, true, has_unsupported, has_invalid), expect_param && raw == "{" ->
             scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, true, true, false), expect_param && (tok.kind in |lex|::Kind::Identifier) ->
+        Check>(input, tok.next, strict, 1, 0, 1, 0, false, false, false, 0, true, has_unsupported, has_invalid), expect_param && (tok.kind in |lex|::Kind::Identifier) ->
             scan_paren_arrow::<Read,
         Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, false, false, has_invalid), expect_param -> scan_paren_arrow::<Read,
         Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, false, false, true), raw == "," -> scan_paren_arrow::<Read,
@@ -603,6 +651,8 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
     input: @[u8],
     i: u64,
     previous: |grammar|::Phase,
+    pat_key_start: u64,
+    pat_key_stop: u64,
     stack: @mutable |delimiters|::Stack,
     operators: @mutable |operators|::Stack,
     scopes: @mutable |scopes|::Stack,
@@ -612,7 +662,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
     spans: @mutable [|list|::Span]
 ) -> Result
     requires nesting.calls <= i, nesting.
-    blocks <= i, i <= input.length, nesting.used <= stack.frames.length, nesting.frame_base <= nesting.used
+    blocks <= i, i <= input.length, pat_key_start <= pat_key_stop, pat_key_stop <= input.length, nesting.used <= stack.frames.length, nesting.frame_base <= nesting.used
     ensures result.next <= input.length
     terminates by input.length - i
     reaches none
@@ -686,7 +736,11 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
         true -> |delimiters|::enclosure(stack, active_nesting, binding_list),
         false -> |grammar|::Enclosure::Statement
     };
-    let in_object: bool8 = enclosure in |grammar|::Enclosure::Object;
+    let in_pat_default_obj: bool8 = match enclosure {
+        |grammar|::Enclosure::PatDefault { in_object as io,.. } -> io,
+        _ -> false
+    };
+    let in_object: bool8 = (enclosure in |grammar|::Enclosure::Object) || (enclosure in |grammar|::Enclosure::PatObject) || in_pat_default_obj;
     let in_switch_body: bool8 = |delimiters|::in_switch_body(stack, active_nesting);
     let switch_has_default: bool8 = |delimiters|::switch_has_default(stack, active_nesting);
     let closing_do: bool8 = !in_object && |delimiters|::closing_do(stack, active_nesting);
@@ -838,7 +892,18 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                             strict: body_state.strict
                         },
                     _ -> {
-                        let scope_check: |scopes|::Outcome = record_scope_step(scopes, stack, active_nesting, phase, raw, next, body_state.strict, in_object);
+                        let pat_key_raw: @[u8] = @input[pat_key_start..pat_key_stop];
+                        let scope_check: |scopes|::Outcome = record_scope_step(
+                            scopes,
+                            stack,
+                            active_nesting,
+                            phase,
+                            raw,
+                            pat_key_raw,
+                            next,
+                            body_state.strict,
+                            in_object
+                        );
                         match scope_check {
                             |scopes|::Outcome::Duplicate -> Result {
                                     status: Status::Invalid,
@@ -855,6 +920,11 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                                             true -> {
                                                 let closing_param_default: bool8 = !in_func_header && (enclosure in |grammar|::Enclosure::ParamDefault)
                                                     && (raw == "," || raw == ")");
+                                                let key_kind: u8 = match token.kind {
+                                                    |lex|::Kind::Quoted -> 1,
+                                                    |lex|::Kind::Numeric -> 2,
+                                                    _ -> 0
+                                                };
                                                 |list|::advance(
                                                     writer,
                                                     spans,
@@ -865,6 +935,8 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                                                     active_previous,
                                                     phase,
                                                     next,
+                                                    enclosure,
+                                                    key_kind,
                                                     raw == "}" && closing_fn_expr,
                                                     closing_param_default,
                                                     body_state.strict
@@ -889,6 +961,14 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                                                     raw == "}" && closing_fn -> saved_outer,
                                                     _ -> body_state
                                                 };
+                                                let next_pat_start: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
+                                                    true -> token.start,
+                                                    false -> pat_key_start
+                                                };
+                                                let next_pat_stop: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
+                                                    true -> token.next,
+                                                    false -> pat_key_stop
+                                                };
                                                 let after: |delimiters|::Cursor = |delimiters|::advance(
                                                     stack,
                                                     active_nesting,
@@ -908,6 +988,8 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                                                         input,
                                                         token.next,
                                                         next,
+                                                        next_pat_start,
+                                                        next_pat_stop,
                                                         stack,
                                                         operators,
                                                         scopes,
@@ -946,6 +1028,8 @@ public machine parse_with_unicode<const Read: |lex|::NameReader, const Check: |n
         input,
         0,
         |grammar|::Phase::Statement,
+        0,
+        0,
         @mutable stack,
         @mutable operators,
         @mutable scopes,
@@ -1000,6 +1084,8 @@ public machine statements(
         input,
         0,
         |grammar|::Phase::Statement,
+        0,
+        0,
         @mutable stack,
         @mutable operators,
         @mutable scopes,

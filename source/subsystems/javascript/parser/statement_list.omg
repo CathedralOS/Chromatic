@@ -40,6 +40,25 @@ public data Kind [copy] {
     case FuncBodyStart;
     case FuncEnd;
     case Return;
+    case DestructJump;
+    case DestructRhs;
+    case DestructArrayBegin;
+    case DestructArrayElem;
+    case DestructArrayElision;
+    case DestructArrayRest;
+    case DestructArrayEnd;
+    case DestructObjectBegin;
+    case DestructPropKey;
+    case DestructComputedKey;
+    case DestructObjectRest;
+    case DestructObjectEnd;
+    case DestructDefaultCheck;
+    case DestructDefaultExpr;
+    case DestructBindVar;
+    case DestructBindLex;
+    case PatLexDeclare;
+    case FuncDestructParam;
+    case FuncRestDestructParam;
 }
 
 public data Span [copy] {
@@ -105,6 +124,23 @@ data ScopeEntry [copy] {
     has_lex: bool8;
 }
 
+data PatFrame [copy] {
+    is_object: bool8;
+    pkind: |grammar|::PatKind;
+    owner_kind: u8;
+    skip_pat_slot: u64;
+    pat_start: u64;
+    has_pending_bind: bool8;
+    pending_is_pat: bool8;
+    pending_decl_slot: u64;
+    pending_check_slot: u64;
+    pending_sub_skip: u64;
+    pending_sub_start: u64;
+    pending_sub_done: u64;
+    pending_key_start: u64;
+    pending_key_stop: u64;
+}
+
 data PendingFunc [copy] {
     enter_slot: u64;
     param_count: u64;
@@ -112,6 +148,10 @@ data PendingFunc [copy] {
     is_arrow: bool8;
     has_defaults: bool8;
     last_param_slot: u64;
+    last_param_is_pat: bool8;
+    last_pat_skip: u64;
+    last_pat_start: u64;
+    last_pat_done: u64;
     saved_active: bool8;
     saved_kind: Kind;
     saved_start: u64;
@@ -133,6 +173,10 @@ data FuncEntry [copy] {
     saved_binding_decl_slot: u64;
     saved_awaiting_lex_init: bool8;
     saved_awaiting_param_default: bool8;
+    saved_awaiting_destruct_rhs: bool8;
+    saved_awaiting_destruct_default: bool8;
+    saved_awaiting_destruct_key: bool8;
+    saved_top_pat_done: u64;
     saved_awaiting_arrow_expr: bool8;
     saved_awaiting_condition: bool8;
     saved_awaiting_case_expr: bool8;
@@ -169,6 +213,14 @@ public data Writer {
     binding_decl_slot: u64;
     awaiting_lex_init: bool8;
     awaiting_param_default: bool8;
+    awaiting_destruct_rhs: bool8;
+    awaiting_destruct_default: bool8;
+    awaiting_destruct_key: bool8;
+    has_top_pat: bool8;
+    top_pat_skip: u64;
+    top_pat_start: u64;
+    top_pat_done: u64;
+    top_pat_kind: |grammar|::PatKind;
     awaiting_arrow_expr: bool8;
     awaiting_condition: bool8;
     awaiting_case_expr: bool8;
@@ -195,11 +247,15 @@ public data Writer {
     pending_try_slot: u64;
     pending_catch_start: u64;
     pending_catch_stop: u64;
+    pending_catch_is_pat: bool8;
+    pending_catch_skip: u64;
     awaiting_finally: bool8;
     finally_try_slot: u64;
     pending_switch_enter: u64;
     pending_funcs: [PendingFunc; 32];
     pending_func_count: u64;
+    pats: [PatFrame; 32];
+    pat_count: u64;
     consequent_depth: [u64; 128];
     consequent_branch: [u64; 128];
     consequent_count: u64;
@@ -634,6 +690,247 @@ machine is_bound_let(
     }
 }
 
+machine push_pat(
+    writer: @mutable Writer,
+    frame: PatFrame
+)
+    reaches none
+{
+    let used: u64 = writer.pat_count;
+    match used < writer.pats.length {
+        true -> {
+            writer.pats[used] = frame;
+            writer.pat_count = used + 1;
+        },
+        false -> {
+            writer.result = Result::Limit;
+        }
+    };
+}
+
+machine emit_pat_decl(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    pkind: |grammar|::PatKind,
+    start: u64,
+    stop: u64
+) -> u64
+    reaches none
+{
+    let slot: u64 = match pkind {
+        |grammar|::PatKind::Var -> emit(writer, spans, Span { kind: Kind::Declare, start: start, stop: stop, target: 0 }),
+        |grammar|::PatKind::Let -> {
+            let s: u64 = emit(writer, spans, Span { kind: Kind::LexDeclare, start: start, stop: stop, target: 0 });
+            mark_scope_lex(writer, spans);
+            s
+        },
+        |grammar|::PatKind::Const -> {
+            let s: u64 = emit(writer, spans, Span { kind: Kind::LexDeclare, start: start, stop: stop, target: 1 });
+            mark_scope_lex(writer, spans);
+            s
+        },
+        |grammar|::PatKind::Param -> emit(writer, spans, Span { kind: Kind::PatLexDeclare, start: start, stop: stop, target: 0 }),
+        |grammar|::PatKind::Catch -> emit(writer, spans, Span { kind: Kind::PatLexDeclare, start: start, stop: stop, target: 0 })
+    };
+    slot
+}
+
+machine emit_pat_bind(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    pkind: |grammar|::PatKind,
+    decl_slot: u64
+)
+    reaches none
+{
+    let bind_kind: Kind = match pkind in |grammar|::PatKind::Var {
+        true -> Kind::DestructBindVar,
+        false -> Kind::DestructBindLex
+    };
+    _ = emit(writer, spans, Span { kind: bind_kind, start: 0, stop: 0, target: decl_slot });
+}
+
+machine open_pat_frame(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    is_object: bool8,
+    phase: |grammar|::Phase,
+    next: |grammar|::Phase,
+    enclosure: |grammar|::Enclosure
+)
+    reaches none
+{
+    let pkind: |grammar|::PatKind = match next {
+        |grammar|::Phase::PatArrayElem { kind } -> kind,
+        |grammar|::Phase::PatObjectKey { kind } -> kind,
+        _ -> |grammar|::PatKind::Var
+    };
+    let owner_kind: u8 = match phase {
+        |grammar|::Phase::Binding { kind as _ } ->
+            match enclosure in |grammar|::Enclosure::ForInit {
+                true -> 1,
+                false -> 0
+            },
+        |grammar|::Phase::LeadingLet ->
+            match enclosure in |grammar|::Enclosure::ForInit {
+                true -> 1,
+                false -> 0
+            },
+        |grammar|::Phase::FunctionParam -> 2,
+        |grammar|::Phase::ArrowParamFirst -> 2,
+        |grammar|::Phase::ArrowParam -> 2,
+        |grammar|::Phase::FunctionRestParam -> 3,
+        |grammar|::Phase::ArrowRestParam -> 3,
+        |grammar|::Phase::CatchParam -> 4,
+        _ -> 5
+    };
+    match {
+        phase in |grammar|::Phase::PatArrayElem -> {
+            _ = emit(writer, spans, Span { kind: Kind::DestructArrayElem, start: 0, stop: 0, target: 0 });
+        },
+        owner_kind == 2 -> {
+            let used_pf: u64 = writer.pending_func_count;
+            match used_pf > 0 && used_pf <= writer.pending_funcs.length {
+                true -> {
+                    let p_idx: u64 = writer.pending_funcs[used_pf - 1].param_count;
+                    match p_idx < 0xffffffffffffffff {
+                        true -> {
+                            _ = emit(writer, spans, Span { kind: Kind::FuncDestructParam, start: 0, stop: 0, target: p_idx });
+                            writer.pending_funcs[used_pf - 1].param_count = p_idx + 1;
+                            writer.pending_funcs[used_pf - 1].has_defaults = true;
+                            writer.pending_funcs[used_pf - 1].last_param_is_pat = false;
+                        },
+                        false -> {
+                            writer.result = Result::Limit;
+                        }
+                    };
+                },
+                false -> {
+                    writer.result = Result::Limit;
+                }
+            };
+        },
+        owner_kind == 3 -> {
+            let used_pf: u64 = writer.pending_func_count;
+            match used_pf > 0 && used_pf <= writer.pending_funcs.length {
+                true -> {
+                    let p_idx: u64 = writer.pending_funcs[used_pf - 1].param_count;
+                    match p_idx < 0xffffffffffffffff {
+                        true -> {
+                            _ = emit(writer, spans, Span { kind: Kind::FuncRestDestructParam, start: 0, stop: 0, target: p_idx });
+                            writer.pending_funcs[used_pf - 1].param_count = p_idx + 1;
+                            writer.pending_funcs[used_pf - 1].has_defaults = true;
+                            writer.pending_funcs[used_pf - 1].last_param_is_pat = false;
+                        },
+                        false -> {
+                            writer.result = Result::Limit;
+                        }
+                    };
+                },
+                false -> {
+                    writer.result = Result::Limit;
+                }
+            };
+        },
+        _ -> {}
+    };
+    let skip_slot: u64 = emit(writer, spans, Span { kind: Kind::DestructJump, start: 0, stop: 0, target: 0 });
+    let pat_start: u64 = current_count(writer);
+    patch_target(spans, skip_slot, pat_start);
+    let begin_kind: Kind = match is_object {
+        true -> Kind::DestructObjectBegin,
+        false -> Kind::DestructArrayBegin
+    };
+    _ = emit(writer, spans, Span { kind: begin_kind, start: 0, stop: 0, target: 0 });
+    push_pat(
+        writer,
+        PatFrame {
+            is_object: is_object,
+            pkind: pkind,
+            owner_kind: owner_kind,
+            skip_pat_slot: skip_slot,
+            pat_start: pat_start,
+            has_pending_bind: false,
+            pending_is_pat: false,
+            pending_decl_slot: 0,
+            pending_check_slot: 0,
+            pending_sub_skip: 0,
+            pending_sub_start: 0,
+            pending_sub_done: 0,
+            pending_key_start: 0,
+            pending_key_stop: 0
+        }
+    );
+}
+
+machine close_pat_frame(
+    writer: @mutable Writer,
+    spans: @mutable [Span]
+)
+    reaches none
+{
+    let used: u64 = writer.pat_count;
+    match used > 0 && used <= writer.pats.length {
+        true -> {
+            let frame: PatFrame = writer.pats[used - 1];
+            writer.pat_count = used - 1;
+            let end_kind: Kind = match frame.is_object {
+                true -> Kind::DestructObjectEnd,
+                false -> Kind::DestructArrayEnd
+            };
+            _ = emit(writer, spans, Span { kind: end_kind, start: 0, stop: 0, target: 0 });
+            let done_slot: u64 = emit(writer, spans, Span { kind: Kind::DestructJump, start: 0, stop: 0, target: 0 });
+            patch_target(spans, done_slot, current_count(writer));
+            match frame.owner_kind {
+                5 ->
+                    match used >= 2 {
+                        true -> {
+                            writer.pats[used - 2].has_pending_bind = true;
+                            writer.pats[used - 2].pending_is_pat = true;
+                            writer.pats[used - 2].pending_sub_skip = frame.skip_pat_slot;
+                            writer.pats[used - 2].pending_sub_start = frame.pat_start;
+                            writer.pats[used - 2].pending_sub_done = done_slot;
+                        },
+                        false -> {
+                            writer.result = Result::Limit;
+                        }
+                    },
+                2 -> {
+                    let used_pf: u64 = writer.pending_func_count;
+                    match used_pf > 0 && used_pf <= writer.pending_funcs.length {
+                        true -> {
+                            writer.pending_funcs[used_pf - 1].last_param_is_pat = true;
+                            writer.pending_funcs[used_pf - 1].last_pat_skip = frame.skip_pat_slot;
+                            writer.pending_funcs[used_pf - 1].last_pat_start = frame.pat_start;
+                            writer.pending_funcs[used_pf - 1].last_pat_done = done_slot;
+                        },
+                        false -> {
+                            writer.result = Result::Limit;
+                        }
+                    };
+                },
+                3 -> {},
+                4 -> {
+                    writer.pending_catch_is_pat = true;
+                    writer.pending_catch_skip = frame.skip_pat_slot;
+                    writer.pending_catch_start = frame.pat_start;
+                    writer.pending_catch_stop = done_slot;
+                },
+                _ -> {
+                    writer.has_top_pat = true;
+                    writer.top_pat_skip = frame.skip_pat_slot;
+                    writer.top_pat_start = frame.pat_start;
+                    writer.top_pat_done = done_slot;
+                    writer.top_pat_kind = frame.pkind;
+                }
+            };
+        },
+        false -> {
+            writer.result = Result::Limit;
+        }
+    };
+}
+
 // A statement can end at the same transition that starts another.
 // Stop at the end of the previous token, before intervening trivia.
 // Keep recognizing after a lowering failure so syntax errors win.
@@ -647,6 +944,8 @@ public machine advance(
     previous: |grammar|::Phase,
     phase: |grammar|::Phase,
     next: |grammar|::Phase,
+    enclosure: |grammar|::Enclosure,
+    key_kind: u8,
     closing_fn_expr: bool8,
     closing_param_default: bool8,
     strict: bool8
@@ -671,10 +970,21 @@ public machine advance(
     let switch_block_starts: bool8 = next in |grammar|::Phase::SwitchBlock;
     let case_expr_starts: bool8 = next in |grammar|::Phase::CaseExpr;
     let default_colon_starts: bool8 = next in |grammar|::Phase::DefaultColon;
-    let leading_let_decl: bool8 = (phase in |grammar|::Phase::LeadingLet) && (next in |grammar|::Phase::Bound);
+    let leading_let_decl: bool8 = (phase in |grammar|::Phase::LeadingLet) && ((next in |grammar|::Phase::Bound) || (next in |grammar|::Phase::PatArrayElem)
+        || (next in |grammar|::Phase::PatObjectKey));
     let bound_let_no_init: bool8 = (is_bound_let(previous) && begins) || (is_bound_let(phase) && !(next in |grammar|::Phase::Initializer) && !for_iter_rhs_starts);
     let bare_return: bool8 = ((phase in |grammar|::Phase::Return) && (ends || after_try_starts || do_while_starts)) || ((previous in |grammar|::Phase::Return)
         && begins);
+    let pat_default_in_obj: bool8 = match enclosure {
+        |grammar|::Enclosure::PatDefault { in_object,.. } -> in_object,
+        _ -> false
+    };
+    let closing_pat_computed: bool8 = (enclosure in |grammar|::Enclosure::PatComputedKey) && raw == "]";
+    let closing_pat_default_container: bool8 = (enclosure in |grammar|::Enclosure::PatDefault) && ((pat_default_in_obj && raw == "}") || (!pat_default_in_obj
+        && raw == "]"));
+    let closing_pat_default: bool8 = (enclosure in |grammar|::Enclosure::PatDefault) && (raw == "," || closing_pat_default_container);
+    let opens_pat_array: bool8 = raw == "[" && (next in |grammar|::Phase::PatArrayElem);
+    let opens_pat_object: bool8 = raw == "{" && (next in |grammar|::Phase::PatObjectKey);
     match writer.result in Result::Ready {
         true -> {
             // 1. Close any active expression, throw, return, init, or condition span.
@@ -682,6 +992,50 @@ public machine advance(
                 writer.active && (writer.kind in Kind::FuncParamDefault) && closing_param_default -> {
                     _ = emit(writer, spans, Span { kind: Kind::FuncParamDefault, start: writer.start, stop: previous_end, target: writer.active_target });
                     writer.active = false;
+                },
+                writer.active && (writer.kind in Kind::DestructDefaultExpr) && closing_param_default -> {
+                    _ = emit(writer, spans, Span { kind: Kind::DestructDefaultExpr, start: writer.start, stop: previous_end, target: writer.active_target });
+                    writer.active = false;
+                    let used_pf: u64 = writer.pending_func_count;
+                    match used_pf > 0 && used_pf <= writer.pending_funcs.length {
+                        true -> {
+                            patch_target(spans, writer.pending_funcs[used_pf - 1].last_pat_done, current_count(writer));
+                        },
+                        false -> {}
+                    };
+                },
+                writer.active && (writer.kind in Kind::DestructComputedKey) && closing_pat_computed -> {
+                    _ = emit(writer, spans, Span { kind: Kind::DestructComputedKey, start: writer.start, stop: previous_end, target: 0 });
+                    writer.active = false;
+                },
+                writer.active && (writer.kind in Kind::DestructDefaultExpr) && closing_pat_default -> {
+                    _ = emit(writer, spans, Span { kind: Kind::DestructDefaultExpr, start: writer.start, stop: previous_end, target: writer.active_target });
+                    writer.active = false;
+                    let used_pat: u64 = writer.pat_count;
+                    match used_pat > 0 && used_pat <= writer.pats.length {
+                        true -> {
+                            let pf: PatFrame = writer.pats[used_pat - 1];
+                            match pf.pending_is_pat {
+                                false -> {
+                                    patch_target(spans, pf.pending_check_slot, current_count(writer));
+                                    emit_pat_bind(writer, spans, pf.pkind, pf.pending_decl_slot);
+                                },
+                                true -> {
+                                    patch_target(spans, pf.pending_sub_done, current_count(writer));
+                                }
+                            };
+                            writer.pats[used_pat - 1].has_pending_bind = false;
+                        },
+                        false -> {
+                            writer.result = Result::Limit;
+                        }
+                    };
+                    match closing_pat_default_container {
+                        true -> {
+                            close_pat_frame(writer, spans);
+                        },
+                        false -> {}
+                    };
                 },
                 writer.active && leading_let_decl -> {
                     writer.active = false;
@@ -702,6 +1056,12 @@ public machine advance(
                             target: writer.for_lhs_mode
                         }
                     );
+                    match writer.for_lhs_mode >= 3 {
+                        true -> {
+                            patch_target(spans, writer.for_lhs_stop, current_count(writer));
+                        },
+                        false -> {}
+                    };
                     writer.pending_branch = enter_slot;
                     writer.pending_has_test = true;
                     writer.pending_has_update = false;
@@ -734,11 +1094,18 @@ public machine advance(
                     writer.active = false;
                 },
                 writer.active && (begins || ends_expr || (next in |grammar|::Phase::Binding) || do_while_starts || for_test_starts || after_try_starts || case_expr_starts || default_colon_starts) -> {
-                    let span_target: u64 = match writer.kind in Kind::LexInit {
+                    let is_destruct_rhs: bool8 = writer.kind in Kind::DestructRhs;
+                    let span_target: u64 = match (writer.kind in Kind::LexInit) || is_destruct_rhs {
                         true -> writer.active_target,
                         false -> 0
                     };
                     _ = emit(writer, spans, Span { kind: writer.kind, start: writer.start, stop: previous_end, target: span_target });
+                    match is_destruct_rhs {
+                        true -> {
+                            patch_target(spans, writer.top_pat_done, current_count(writer));
+                        },
+                        false -> {}
+                    };
                     writer.active = false;
                 },
                 writer.active && (body_starts || while_body_starts || for_update_starts) -> {
@@ -816,6 +1183,198 @@ public machine advance(
             match writer.result in Result::Ready {
                 true -> {
                     match {
+                        closing_pat_default || closing_pat_computed -> {},
+                        opens_pat_array || opens_pat_object -> {
+                            open_pat_frame(writer, spans, opens_pat_object, phase, next, enclosure);
+                        },
+                        (phase in |grammar|::Phase::PatArrayElem) && raw == "," -> {
+                            _ = emit(writer, spans, Span { kind: Kind::DestructArrayElision, start: 0, stop: 0, target: 0 });
+                        },
+                        (phase in |grammar|::Phase::PatArrayElem) && raw == "..." -> {
+                            _ = emit(writer, spans, Span { kind: Kind::DestructArrayRest, start: 0, stop: 0, target: 0 });
+                        },
+                        (phase in |grammar|::Phase::PatArrayElem) && raw == "]" -> {
+                            close_pat_frame(writer, spans);
+                        },
+                        (phase in |grammar|::Phase::PatArrayElem) && (next in |grammar|::Phase::PatArrayElemSep) -> {
+                            let used_pat: u64 = writer.pat_count;
+                            match used_pat > 0 && used_pat <= writer.pats.length && raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
+                                true -> {
+                                    let pkind: |grammar|::PatKind = writer.pats[used_pat - 1].pkind;
+                                    _ = emit(writer, spans, Span { kind: Kind::DestructArrayElem, start: 0, stop: 0, target: 0 });
+                                    let decl_slot: u64 = emit_pat_decl(writer, spans, pkind, start, start + raw.length);
+                                    writer.pats[used_pat - 1].has_pending_bind = true;
+                                    writer.pats[used_pat - 1].pending_is_pat = false;
+                                    writer.pats[used_pat - 1].pending_decl_slot = decl_slot;
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        ((phase in |grammar|::Phase::PatArrayElemSep) || (phase in |grammar|::Phase::PatObjectPropSep)) && raw == "=" -> {
+                            let used_pat: u64 = writer.pat_count;
+                            match used_pat > 0 && used_pat <= writer.pats.length {
+                                true -> {
+                                    let pf: PatFrame = writer.pats[used_pat - 1];
+                                    match pf.pending_is_pat {
+                                        false -> {
+                                            let chk: u64 = emit(writer, spans, Span { kind: Kind::DestructDefaultCheck, start: 0, stop: 0, target: 0 });
+                                            writer.pats[used_pat - 1].pending_check_slot = chk;
+                                            writer.awaiting_destruct_default = true;
+                                            writer.active_target = 0;
+                                        },
+                                        true -> {
+                                            patch_target(spans, pf.pending_sub_skip, current_count(writer));
+                                            _ = emit(writer, spans, Span { kind: Kind::DestructDefaultCheck, start: 0, stop: 0, target: pf.pending_sub_start });
+                                            writer.awaiting_destruct_default = true;
+                                            writer.active_target = pf.pending_sub_start;
+                                        }
+                                    };
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        ((phase in |grammar|::Phase::PatArrayElemSep) && (raw == "," || raw == "]")) || ((phase in |grammar|::Phase::PatObjectPropSep) && (raw == "," || raw == "}")) -> {
+                            let used_pat: u64 = writer.pat_count;
+                            match used_pat > 0 && used_pat <= writer.pats.length {
+                                true -> {
+                                    let pf: PatFrame = writer.pats[used_pat - 1];
+                                    match pf.has_pending_bind && !pf.pending_is_pat {
+                                        true -> {
+                                            emit_pat_bind(writer, spans, pf.pkind, pf.pending_decl_slot);
+                                        },
+                                        false -> {}
+                                    };
+                                    writer.pats[used_pat - 1].has_pending_bind = false;
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                            match raw == "]" || raw == "}" {
+                                true -> {
+                                    close_pat_frame(writer, spans);
+                                },
+                                false -> {}
+                            };
+                        },
+                        (phase in |grammar|::Phase::PatArrayRest) && (next in |grammar|::Phase::PatArrayRestEnd) -> {
+                            let used_pat: u64 = writer.pat_count;
+                            match used_pat > 0 && used_pat <= writer.pats.length && raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
+                                true -> {
+                                    let pkind: |grammar|::PatKind = writer.pats[used_pat - 1].pkind;
+                                    let decl_slot: u64 = emit_pat_decl(writer, spans, pkind, start, start + raw.length);
+                                    emit_pat_bind(writer, spans, pkind, decl_slot);
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        (phase in |grammar|::Phase::PatArrayRestEnd) && raw == "]" -> {
+                            close_pat_frame(writer, spans);
+                        },
+                        (phase in |grammar|::Phase::PatObjectKey) && raw == "}" -> {
+                            close_pat_frame(writer, spans);
+                        },
+                        (phase in |grammar|::Phase::PatObjectKey) && raw == "..." -> {
+                            _ = emit(writer, spans, Span { kind: Kind::DestructObjectRest, start: 0, stop: 0, target: 0 });
+                        },
+                        (phase in |grammar|::Phase::PatObjectKey) && raw == "[" -> {
+                            writer.awaiting_destruct_key = true;
+                        },
+                        (phase in |grammar|::Phase::PatObjectKey) && ((next in |grammar|::Phase::PatObjectIdentKey) || (next in |grammar|::Phase::PatObjectPropColon)) -> {
+                            let used_pat: u64 = writer.pat_count;
+                            match used_pat > 0 && used_pat <= writer.pats.length && raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
+                                true -> {
+                                    _ = emit(
+                                        writer,
+                                        spans,
+                                        Span {
+                                            kind: Kind::DestructPropKey,
+                                            start: start,
+                                            stop: start + raw.length,
+                                            target: key_kind as u64
+                                        }
+                                    );
+                                    writer.pats[used_pat - 1].pending_key_start = start;
+                                    writer.pats[used_pat - 1].pending_key_stop = start + raw.length;
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        (phase in |grammar|::Phase::PatObjectIdentKey) && raw != ":" -> {
+                            let used_pat: u64 = writer.pat_count;
+                            match used_pat > 0 && used_pat <= writer.pats.length {
+                                true -> {
+                                    let pf: PatFrame = writer.pats[used_pat - 1];
+                                    let decl_slot: u64 = emit_pat_decl(writer, spans, pf.pkind, pf.pending_key_start, pf.pending_key_stop);
+                                    match raw == "=" {
+                                        true -> {
+                                            let chk: u64 = emit(writer, spans, Span { kind: Kind::DestructDefaultCheck, start: 0, stop: 0, target: 0 });
+                                            writer.pats[used_pat - 1].has_pending_bind = true;
+                                            writer.pats[used_pat - 1].pending_is_pat = false;
+                                            writer.pats[used_pat - 1].pending_decl_slot = decl_slot;
+                                            writer.pats[used_pat - 1].pending_check_slot = chk;
+                                            writer.awaiting_destruct_default = true;
+                                            writer.active_target = 0;
+                                        },
+                                        false -> {
+                                            emit_pat_bind(writer, spans, pf.pkind, decl_slot);
+                                            match raw == "}" {
+                                                true -> {
+                                                    close_pat_frame(writer, spans);
+                                                },
+                                                false -> {}
+                                            };
+                                        }
+                                    };
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        (phase in |grammar|::Phase::PatObjectTarget) && (next in |grammar|::Phase::PatObjectPropSep) -> {
+                            let used_pat: u64 = writer.pat_count;
+                            match used_pat > 0 && used_pat <= writer.pats.length && raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
+                                true -> {
+                                    let pkind: |grammar|::PatKind = writer.pats[used_pat - 1].pkind;
+                                    let decl_slot: u64 = emit_pat_decl(writer, spans, pkind, start, start + raw.length);
+                                    writer.pats[used_pat - 1].has_pending_bind = true;
+                                    writer.pats[used_pat - 1].pending_is_pat = false;
+                                    writer.pats[used_pat - 1].pending_decl_slot = decl_slot;
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        (phase in |grammar|::Phase::PatObjectRest) && (next in |grammar|::Phase::PatObjectRestEnd) -> {
+                            let used_pat: u64 = writer.pat_count;
+                            match used_pat > 0 && used_pat <= writer.pats.length && raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
+                                true -> {
+                                    let pkind: |grammar|::PatKind = writer.pats[used_pat - 1].pkind;
+                                    let decl_slot: u64 = emit_pat_decl(writer, spans, pkind, start, start + raw.length);
+                                    emit_pat_bind(writer, spans, pkind, decl_slot);
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        (phase in |grammar|::Phase::PatObjectRestEnd) && raw == "}" -> {
+                            close_pat_frame(writer, spans);
+                        },
+                        (phase in |grammar|::Phase::BoundPattern) && raw == "=" -> {
+                            patch_target(spans, writer.top_pat_skip, current_count(writer));
+                            writer.awaiting_destruct_rhs = true;
+                        },
                         (phase in |grammar|::Phase::FunctionName) && (next in |grammar|::Phase::FunctionOpen) ->
                             match raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
                                 true -> {
@@ -833,6 +1392,10 @@ public machine advance(
                                             is_arrow: false,
                                             has_defaults: false,
                                             last_param_slot: 0,
+                                            last_param_is_pat: false,
+                                            last_pat_skip: 0,
+                                            last_pat_start: 0,
+                                            last_pat_done: 0,
                                             saved_active: false,
                                             saved_kind: Kind::Expression,
                                             saved_start: 0,
@@ -872,6 +1435,7 @@ public machine advance(
                                             );
                                             writer.pending_funcs[used_pf - 1].param_count = p_idx + 1;
                                             writer.pending_funcs[used_pf - 1].last_param_slot = p_slot;
+                                            writer.pending_funcs[used_pf - 1].last_param_is_pat = false;
                                         },
                                         false -> {
                                             writer.result = Result::Limit;
@@ -887,16 +1451,28 @@ public machine advance(
                             let used_pf: u64 = writer.pending_func_count;
                             match used_pf > 0 && used_pf <= writer.pending_funcs.length {
                                 true -> {
-                                    let p_slot: u64 = writer.pending_funcs[used_pf - 1].last_param_slot;
-                                    match p_slot < spans.length {
+                                    let pf: PendingFunc = writer.pending_funcs[used_pf - 1];
+                                    match pf.last_param_is_pat {
                                         true -> {
-                                            spans[p_slot].kind = Kind::FuncParamWithDefault;
+                                            patch_target(spans, pf.last_pat_skip, current_count(writer));
+                                            _ = emit(writer, spans, Span { kind: Kind::DestructDefaultCheck, start: 0, stop: 0, target: pf.last_pat_start });
                                             writer.pending_funcs[used_pf - 1].has_defaults = true;
-                                            writer.awaiting_param_default = true;
-                                            writer.active_target = p_slot;
+                                            writer.awaiting_destruct_default = true;
+                                            writer.active_target = pf.last_pat_start;
                                         },
                                         false -> {
-                                            writer.result = Result::Limit;
+                                            let p_slot: u64 = pf.last_param_slot;
+                                            match p_slot < spans.length {
+                                                true -> {
+                                                    spans[p_slot].kind = Kind::FuncParamWithDefault;
+                                                    writer.pending_funcs[used_pf - 1].has_defaults = true;
+                                                    writer.awaiting_param_default = true;
+                                                    writer.active_target = p_slot;
+                                                },
+                                                false -> {
+                                                    writer.result = Result::Limit;
+                                                }
+                                            };
                                         }
                                     };
                                 },
@@ -954,6 +1530,10 @@ public machine advance(
                                             saved_binding_decl_slot: writer.binding_decl_slot,
                                             saved_awaiting_lex_init: writer.awaiting_lex_init,
                                             saved_awaiting_param_default: writer.awaiting_param_default,
+                                            saved_awaiting_destruct_rhs: writer.awaiting_destruct_rhs,
+                                            saved_awaiting_destruct_default: writer.awaiting_destruct_default,
+                                            saved_awaiting_destruct_key: writer.awaiting_destruct_key,
+                                            saved_top_pat_done: writer.top_pat_done,
                                             saved_awaiting_arrow_expr: writer.awaiting_arrow_expr,
                                             saved_awaiting_condition: writer.awaiting_condition,
                                             saved_awaiting_case_expr: writer.awaiting_case_expr,
@@ -981,6 +1561,9 @@ public machine advance(
                                     writer.active = false;
                                     writer.awaiting_lex_init = false;
                                     writer.awaiting_param_default = false;
+                                    writer.awaiting_destruct_rhs = false;
+                                    writer.awaiting_destruct_default = false;
+                                    writer.awaiting_destruct_key = false;
                                     writer.awaiting_arrow_expr = true;
                                     writer.awaiting_condition = false;
                                     writer.awaiting_case_expr = false;
@@ -1029,6 +1612,10 @@ public machine advance(
                                             saved_binding_decl_slot: writer.binding_decl_slot,
                                             saved_awaiting_lex_init: writer.awaiting_lex_init,
                                             saved_awaiting_param_default: writer.awaiting_param_default,
+                                            saved_awaiting_destruct_rhs: writer.awaiting_destruct_rhs,
+                                            saved_awaiting_destruct_default: writer.awaiting_destruct_default,
+                                            saved_awaiting_destruct_key: writer.awaiting_destruct_key,
+                                            saved_top_pat_done: writer.top_pat_done,
                                             saved_awaiting_arrow_expr: writer.awaiting_arrow_expr,
                                             saved_awaiting_condition: writer.awaiting_condition,
                                             saved_awaiting_case_expr: writer.awaiting_case_expr,
@@ -1058,6 +1645,9 @@ public machine advance(
                                             writer.active = false;
                                             writer.awaiting_lex_init = false;
                                             writer.awaiting_param_default = false;
+                                            writer.awaiting_destruct_rhs = false;
+                                            writer.awaiting_destruct_default = false;
+                                            writer.awaiting_destruct_key = false;
                                             writer.awaiting_arrow_expr = false;
                                             writer.awaiting_condition = false;
                                             writer.awaiting_case_expr = false;
@@ -1111,12 +1701,14 @@ public machine advance(
                         (phase in |grammar|::Phase::AfterTry) && (next in |grammar|::Phase::Catch) -> {
                             writer.pending_catch_start = 0;
                             writer.pending_catch_stop = 0;
+                            writer.pending_catch_is_pat = false;
                         },
                         (phase in |grammar|::Phase::CatchParam) && (next in |grammar|::Phase::CatchParamEnd) ->
                             match raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
                                 true -> {
                                     writer.pending_catch_start = start;
                                     writer.pending_catch_stop = start + raw.length;
+                                    writer.pending_catch_is_pat = false;
                                 },
                                 false -> {
                                     writer.result = Result::Limit;
@@ -1127,16 +1719,35 @@ public machine advance(
                                 true -> {
                                     let catch_pc: u64 = current_count(writer);
                                     patch_start(spans, writer.pending_try_slot, catch_pc);
-                                    _ = emit(
-                                        writer,
-                                        spans,
-                                        Span {
-                                            kind: Kind::CatchEnter,
-                                            start: writer.pending_catch_start,
-                                            stop: writer.pending_catch_stop,
-                                            target: 0
+                                    match writer.pending_catch_is_pat {
+                                        true -> {
+                                            patch_target(spans, writer.pending_catch_skip, catch_pc);
+                                            _ = emit(
+                                                writer,
+                                                spans,
+                                                Span {
+                                                    kind: Kind::CatchEnter,
+                                                    start: writer.pending_catch_start,
+                                                    stop: writer.pending_catch_stop,
+                                                    target: 1
+                                                }
+                                            );
+                                            patch_target(spans, writer.pending_catch_stop, current_count(writer));
+                                            writer.pending_catch_is_pat = false;
+                                        },
+                                        false -> {
+                                            _ = emit(
+                                                writer,
+                                                spans,
+                                                Span {
+                                                    kind: Kind::CatchEnter,
+                                                    start: writer.pending_catch_start,
+                                                    stop: writer.pending_catch_stop,
+                                                    target: 0
+                                                }
+                                            );
                                         }
-                                    );
+                                    };
                                     open_scope(writer, spans);
                                     match writer.result in Result::Ready {
                                         true -> {
@@ -1270,6 +1881,16 @@ public machine advance(
                                         |grammar|::DeclKind::Const -> 2
                                     };
                                 },
+                                |grammar|::Phase::BoundPattern { kind } -> {
+                                    patch_target(spans, writer.top_pat_skip, current_count(writer));
+                                    writer.for_lhs_start = writer.top_pat_start;
+                                    writer.for_lhs_stop = writer.top_pat_done;
+                                    writer.for_lhs_mode = match kind {
+                                        |grammar|::DeclKind::Var -> 3,
+                                        |grammar|::DeclKind::Let -> 4,
+                                        |grammar|::DeclKind::Const -> 5
+                                    };
+                                },
                                 _ -> {
                                     writer.for_lhs_mode = 0;
                                 }
@@ -1314,6 +1935,26 @@ public machine advance(
                             writer.active = true;
                             writer.kind = Kind::FuncParamDefault;
                             writer.start = start;
+                        },
+                        writer.awaiting_destruct_rhs -> {
+                            writer.awaiting_destruct_rhs = false;
+                            writer.active = true;
+                            writer.kind = Kind::DestructRhs;
+                            writer.start = start;
+                            writer.active_target = writer.top_pat_start;
+                        },
+                        writer.awaiting_destruct_default -> {
+                            writer.awaiting_destruct_default = false;
+                            writer.active = true;
+                            writer.kind = Kind::DestructDefaultExpr;
+                            writer.start = start;
+                        },
+                        writer.awaiting_destruct_key -> {
+                            writer.awaiting_destruct_key = false;
+                            writer.active = true;
+                            writer.kind = Kind::DestructComputedKey;
+                            writer.start = start;
+                            writer.active_target = 0;
                         },
                         writer.awaiting_arrow_expr -> {
                             writer.awaiting_arrow_expr = false;
@@ -1556,6 +2197,10 @@ public machine advance(
                                             writer.binding_decl_slot = top.saved_binding_decl_slot;
                                             writer.awaiting_lex_init = top.saved_awaiting_lex_init;
                                             writer.awaiting_param_default = top.saved_awaiting_param_default;
+                                            writer.awaiting_destruct_rhs = top.saved_awaiting_destruct_rhs;
+                                            writer.awaiting_destruct_default = top.saved_awaiting_destruct_default;
+                                            writer.awaiting_destruct_key = top.saved_awaiting_destruct_key;
+                                            writer.top_pat_done = top.saved_top_pat_done;
                                             writer.awaiting_arrow_expr = top.saved_awaiting_arrow_expr;
                                             writer.awaiting_condition = top.saved_awaiting_condition;
                                             writer.awaiting_case_expr = top.saved_awaiting_case_expr;
@@ -1773,6 +2418,10 @@ public machine advance(
                                     is_arrow: false,
                                     has_defaults: false,
                                     last_param_slot: 0,
+                                    last_param_is_pat: false,
+                                    last_pat_skip: 0,
+                                    last_pat_start: 0,
+                                    last_pat_done: 0,
                                     saved_active: writer.active,
                                     saved_kind: writer.kind,
                                     saved_start: writer.start,
@@ -1792,6 +2441,10 @@ public machine advance(
                                     is_arrow: true,
                                     has_defaults: false,
                                     last_param_slot: 0,
+                                    last_param_is_pat: false,
+                                    last_pat_skip: 0,
+                                    last_pat_start: 0,
+                                    last_pat_done: 0,
                                     saved_active: writer.active,
                                     saved_kind: writer.kind,
                                     saved_start: writer.start,
@@ -1814,6 +2467,10 @@ public machine advance(
                                             is_arrow: true,
                                             has_defaults: false,
                                             last_param_slot: p_slot,
+                                            last_param_is_pat: false,
+                                            last_pat_skip: 0,
+                                            last_pat_start: 0,
+                                            last_pat_done: 0,
                                             saved_active: writer.active,
                                             saved_kind: writer.kind,
                                             saved_start: writer.start,
@@ -1868,6 +2525,10 @@ public machine close_concise_arrow(
                     writer.binding_decl_slot = top.saved_binding_decl_slot;
                     writer.awaiting_lex_init = top.saved_awaiting_lex_init;
                     writer.awaiting_param_default = top.saved_awaiting_param_default;
+                    writer.awaiting_destruct_rhs = top.saved_awaiting_destruct_rhs;
+                    writer.awaiting_destruct_default = top.saved_awaiting_destruct_default;
+                    writer.awaiting_destruct_key = top.saved_awaiting_destruct_key;
+                    writer.top_pat_done = top.saved_top_pat_done;
                     writer.awaiting_arrow_expr = top.saved_awaiting_arrow_expr;
                     writer.awaiting_condition = top.saved_awaiting_condition;
                     writer.awaiting_case_expr = top.saved_awaiting_case_expr;
