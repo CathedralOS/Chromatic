@@ -179,3 +179,201 @@ public machine layout(
         false -> words(glyphs, width, 0, 0, 0)
     }
 }
+
+public const ALIGN_START: u8 = 0;
+public const ALIGN_END: u8 = 1;
+public const ALIGN_CENTER: u8 = 2;
+
+public data StyledResult [copy] {
+    ok: bool8;
+    height: u64;
+    last_baseline: u64;
+}
+
+public data IntrinsicWidth [copy] {
+    min_width: u64;
+    max_width: u64;
+}
+
+machine measure_intrinsic_loop(
+    glyphs: @[Glyph],
+    i: u64,
+    cur_word: u64,
+    best_word: u64,
+    total_w: u64
+) -> IntrinsicWidth
+    requires i <= glyphs.length, glyphs.length <= LIMIT, cur_word <= i * ADVANCE, best_word <= i * ADVANCE, total_w <= 2 * i * ADVANCE
+    terminates by glyphs.length - i
+    reaches none
+{
+    let result: IntrinsicWidth = match i == glyphs.length {
+        true -> {
+            let final_min: u64 = match cur_word > best_word {
+                true -> cur_word,
+                false -> best_word
+            };
+            IntrinsicWidth { min_width: final_min, max_width: total_w }
+        },
+        false -> {
+            let has_gap: bool8 = i != 0 && glyphs[i].gap;
+            let next_best: u64 = match has_gap && cur_word > best_word {
+                true -> cur_word,
+                false -> best_word
+            };
+            let next_word: u64 = match has_gap {
+                true -> ADVANCE,
+                false -> cur_word + ADVANCE
+            };
+            let next_total: u64 = match has_gap {
+                true -> total_w + 2 * ADVANCE,
+                false -> total_w + ADVANCE
+            };
+            measure_intrinsic_loop(glyphs, i + 1, next_word, next_best, next_total)
+        }
+    };
+    result
+}
+
+// Compute CSS min-content (longest word) and max-content (unwrapped line) widths in 1/64 px.
+public machine intrinsic_widths(
+    glyphs: @[Glyph]
+) -> IntrinsicWidth
+    requires glyphs.length <= LIMIT
+    reaches none
+{
+    measure_intrinsic_loop(glyphs, 0, 0, 0, 0)
+}
+
+machine shift_line_x(
+    glyphs: @mutable [Glyph],
+    delta: u64,
+    i: u64
+) -> bool8
+    requires i <= glyphs.length
+    terminates by glyphs.length - i
+    reaches none
+{
+    let ok: bool8 = match i == glyphs.length {
+        true -> true,
+        false ->
+            match glyphs[i].x > 2147483647 || delta > 2147483647 || glyphs[i].x > 2147483647 - delta {
+                true -> false,
+                false -> {
+                    glyphs[i].x = glyphs[i].x + delta;
+                    shift_line_x(glyphs, delta, i + 1)
+                }
+            }
+    };
+    ok
+}
+
+machine align_line(
+    glyphs: @mutable [Glyph],
+    width: u64,
+    line_width: u64,
+    align: u8
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        align == ALIGN_START || line_width >= width -> true,
+        align == ALIGN_END -> {
+            let delta: u64 = width - line_width;
+            match delta % 64 != 0 {
+                true -> false,
+                false -> shift_line_x(glyphs, delta, 0)
+            }
+        },
+        align == ALIGN_CENTER -> {
+            let free: u64 = width - line_width;
+            match free % 128 != 0 {
+                true -> false,
+                false -> shift_line_x(glyphs, free / 2, 0)
+            }
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine words_styled(
+    glyphs: @mutable [Glyph],
+    width: u64,
+    align: u8,
+    line_height: u64,
+    half_leading: u64,
+    line_start: u64,
+    i: u64,
+    cursor: u64,
+    top: u64
+) -> StyledResult
+    requires line_start <= i, i <= glyphs.length, glyphs.length <= LIMIT, cursor <= 2 * i * ADVANCE, line_height >= ADVANCE, line_height <= 1048576, half_leading <= line_height, top <= i * 1048576
+    terminates by glyphs.length - i
+    reaches none
+{
+    let result: StyledResult = match i == glyphs.length {
+        true ->
+            match !align_line(@mutable glyphs[line_start..i], width, cursor, align) {
+                true -> StyledResult { ok: false, height: 0, last_baseline: 0 },
+                false -> {
+                    let total_h: u64 = top + line_height;
+                    let base: u64 = top + half_leading + ASCENT;
+                    match total_h > 2147483647 || base > 2147483647 {
+                        true -> StyledResult { ok: false, height: 0, last_baseline: 0 },
+                        false -> StyledResult { ok: true, height: total_h, last_baseline: base }
+                    }
+                }
+            },
+        false -> {
+            let stop: u64 = word_end(glyphs, i + 1);
+            let size: u64 = (stop - i) * ADVANCE;
+            let wrap: bool8 = i != 0 && cursor + ADVANCE + size > width;
+            let aligned_prev: bool8 = match wrap {
+                true -> align_line(@mutable glyphs[line_start..i], width, cursor, align),
+                false -> true
+            };
+            match !aligned_prev {
+                true -> StyledResult { ok: false, height: 0, last_baseline: 0 },
+                false -> {
+                    let left: u64 = match i == 0 || wrap {
+                        true -> 0,
+                        false -> cursor + ADVANCE
+                    };
+                    let next_top: u64 = match wrap {
+                        true -> top + line_height,
+                        false -> top
+                    };
+                    let next_line_start: u64 = match wrap {
+                        true -> i,
+                        false -> line_start
+                    };
+                    position(@mutable glyphs[i..stop], left, next_top + half_leading, 0);
+                    words_styled(glyphs, width, align, line_height, half_leading, next_line_start, stop, left + size, next_top)
+                }
+            }
+        }
+    };
+    result
+}
+
+// Lay out Ahem glyphs with CSS text-align and line-height.
+// Fails closed if line-height < 20px, half-leading is non-integer, or text-align produces a fractional pixel origin.
+public machine layout_styled(
+    glyphs: @mutable [Glyph],
+    width: u64,
+    align: u8,
+    line_height: u64
+) -> StyledResult
+    requires glyphs.length <= LIMIT
+    reaches none
+{
+    let result: StyledResult = match {
+        glyphs.length == 0 -> StyledResult { ok: true, height: 0, last_baseline: 0 },
+        line_height < ADVANCE || line_height > 1048576 || (line_height - ADVANCE) % 128 != 0 -> StyledResult { ok: false, height: 0, last_baseline: 0 },
+        _ -> {
+            let half_leading: u64 = (line_height - ADVANCE) / 2;
+            words_styled(glyphs, width, align, line_height, half_leading, 0, 0, 0, 0)
+        }
+    };
+    result
+}

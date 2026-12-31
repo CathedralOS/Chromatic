@@ -1,0 +1,415 @@
+use subsystems/css/declarations.omg;
+
+// Pure bounded inline-block line packing and CSS 2.2 section 10.8.1 line-box sizing.
+// All coordinates and lengths are in 1/64 CSS pixel units.
+public const MAX_ITEMS: u64 = 128;
+public const MAX_LINES: u64 = 64;
+const LIMIT: u64 = 2147483647;
+
+public data Item [copy] {
+    node_id: u64;
+    outer_w: u64;
+    outer_h: u64;
+    baseline: u64;
+    margin_top: u64;
+    margin_left: u64;
+    valign: |declarations|::VerticalAlign;
+    line: u16;
+    x_offset: u64;
+    y_offset: u64;
+}
+
+public data Line [copy] {
+    start: u64;
+    count: u64;
+    width: u64;
+    height: u64;
+    max_above: u64;
+    max_below: u64;
+    max_top: u64;
+    max_bottom: u64;
+    x_offset: u64;
+    y_offset: u64;
+}
+
+public data PackResult [copy] {
+    ok: bool8;
+    line_count: u64;
+    total_height: u64;
+}
+
+machine clamp_sub(
+    value: u64,
+    amount: u64
+) -> u64
+    ensures result <= value
+    reaches none
+{
+    transition value <= amount {
+        true -> 0,
+        false -> value - amount
+    }
+}
+
+machine max_u64(
+    a: u64,
+    b: u64
+) -> u64
+    reaches none
+{
+    transition a >= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine align_offset(
+    avail_w: u64,
+    line_w: u64,
+    text_align: |declarations|::TextAlign
+) -> u64
+    reaches none
+{
+    let free: u64 = clamp_sub(avail_w, line_w);
+    transition text_align {
+        |declarations|::TextAlign::Start -> 0,
+        |declarations|::TextAlign::Left -> 0,
+        |declarations|::TextAlign::End -> free,
+        |declarations|::TextAlign::Right -> free,
+        |declarations|::TextAlign::Center -> free / 2
+    }
+}
+
+machine pack_loop(
+    items: @mutable [Item],
+    count: u64,
+    avail_w: u64,
+    text_align: |declarations|::TextAlign,
+    lines: @mutable [Line],
+    item_idx: u64,
+    line_idx: u64,
+    line_start: u64,
+    line_count: u64,
+    line_w: u64
+) -> PackResult
+    requires count <= items.length, lines.length == MAX_LINES, item_idx <= count, line_count <= item_idx, line_idx <= MAX_LINES, line_w <= LIMIT
+    terminates by count - item_idx
+    reaches none
+{
+    let result: PackResult = match item_idx == count {
+        true ->
+            match line_count == 0 {
+                true -> PackResult { ok: true, line_count: line_idx, total_height: 0 },
+                false ->
+                    match line_idx >= MAX_LINES {
+                        true -> PackResult { ok: false, line_count: 0, total_height: 0 },
+                        false -> {
+                            let x_off: u64 = align_offset(avail_w, line_w, text_align);
+                            lines[line_idx] = Line {
+                                start: line_start,
+                                count: line_count,
+                                width: line_w,
+                                height: 0,
+                                max_above: 0,
+                                max_below: 0,
+                                max_top: 0,
+                                max_bottom: 0,
+                                x_offset: x_off,
+                                y_offset: 0
+                            };
+                            PackResult { ok: true, line_count: line_idx + 1, total_height: 0 }
+                        }
+                    }
+            },
+        false -> {
+            let ow: u64 = items[item_idx].outer_w;
+            match ow > LIMIT {
+                true -> PackResult { ok: false, line_count: 0, total_height: 0 },
+                false -> {
+                    let fits: bool8 = line_count == 0 || (line_w <= LIMIT - ow && line_w + ow <= avail_w);
+                    match fits {
+                        true ->
+                            match line_w > LIMIT - ow || line_idx >= MAX_LINES {
+                                true -> PackResult { ok: false, line_count: 0, total_height: 0 },
+                                false -> {
+                                    items[item_idx].line = line_idx as u16;
+                                    items[item_idx].x_offset = line_w;
+                                    pack_loop(items, count, avail_w, text_align, lines, item_idx + 1, line_idx, line_start, line_count + 1, line_w + ow)
+                                }
+                            },
+                        false ->
+                            match line_idx + 1 >= MAX_LINES {
+                                true -> PackResult { ok: false, line_count: 0, total_height: 0 },
+                                false -> {
+                                    let x_off: u64 = align_offset(avail_w, line_w, text_align);
+                                    lines[line_idx] = Line {
+                                        start: line_start,
+                                        count: line_count,
+                                        width: line_w,
+                                        height: 0,
+                                        max_above: 0,
+                                        max_below: 0,
+                                        max_top: 0,
+                                        max_bottom: 0,
+                                        x_offset: x_off,
+                                        y_offset: 0
+                                    };
+                                    let next_line: u64 = line_idx + 1;
+                                    items[item_idx].line = next_line as u16;
+                                    items[item_idx].x_offset = 0;
+                                    pack_loop(items, count, avail_w, text_align, lines, item_idx + 1, next_line, item_idx, 1, ow)
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine apply_line_x_offsets(
+    items: @mutable [Item],
+    count: u64,
+    lines: @[Line],
+    line_count: u64,
+    index: u64
+) -> bool8
+    requires count <= items.length, line_count <= lines.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let ln: u64 = items[index].line as u64;
+            match ln >= line_count {
+                true -> false,
+                false -> {
+                    let base_x: u64 = lines[ln].x_offset;
+                    let rel_x: u64 = items[index].x_offset;
+                    match base_x > LIMIT || rel_x > LIMIT || base_x > LIMIT - rel_x {
+                        true -> false,
+                        false -> {
+                            items[index].x_offset = base_x + rel_x;
+                            apply_line_x_offsets(items, count, lines, line_count, index + 1)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Greedy left-to-right line packing with text-align horizontal offsets.
+public machine assign_lines(
+    items: @mutable [Item],
+    count: u64,
+    avail_w: u64,
+    text_align: |declarations|::TextAlign,
+    lines: @mutable [Line]
+) -> PackResult
+    requires count <= items.length, lines.length == MAX_LINES
+    reaches none
+{
+    let packed: PackResult = pack_loop(items, count, avail_w, text_align, lines, 0, 0, 0, 0, 0);
+    let result: PackResult = match !packed.ok || packed.line_count > MAX_LINES {
+        true -> PackResult { ok: false, line_count: 0, total_height: 0 },
+        false ->
+            match apply_line_x_offsets(items, count, @lines[..], packed.line_count, 0) {
+                true -> packed,
+                false -> PackResult { ok: false, line_count: 0, total_height: 0 }
+            }
+    };
+    result
+}
+
+machine init_lines_strut(
+    lines: @mutable [Line],
+    line_count: u64,
+    strut_above: u64,
+    strut_below: u64,
+    index: u64
+)
+    requires line_count <= lines.length, index <= line_count
+    terminates by line_count - index
+    reaches none
+{
+    match index < line_count {
+        true -> {
+            lines[index].max_above = strut_above;
+            lines[index].max_below = strut_below;
+            lines[index].max_top = 0;
+            lines[index].max_bottom = 0;
+            lines[index].height = 0;
+            lines[index].y_offset = 0;
+        },
+        false -> {}
+    };
+    transition index < line_count {
+        true -> init_lines_strut(lines, line_count, strut_above, strut_below, index + 1),
+        false -> {}
+    }
+}
+
+// Compute each item's vertical extent relative to the line baseline.
+machine accumulate_line_metrics(
+    items: @[Item],
+    count: u64,
+    lines: @mutable [Line],
+    line_count: u64,
+    half_x_height: u64,
+    index: u64
+) -> bool8
+    requires count <= items.length, line_count <= lines.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let it: Item = items[index];
+            let ln: u64 = it.line as u64;
+            match ln >= line_count || it.outer_h > LIMIT || it.baseline > it.outer_h || half_x_height > LIMIT {
+                true -> false,
+                false -> {
+                    match it.valign {
+                        |declarations|::VerticalAlign::Baseline -> {
+                            let above: u64 = it.baseline;
+                            let below: u64 = it.outer_h - it.baseline;
+                            lines[ln].max_above = max_u64(lines[ln].max_above, above);
+                            lines[ln].max_below = max_u64(lines[ln].max_below, below);
+                        },
+                        |declarations|::VerticalAlign::Middle -> {
+                            let half_h: u64 = it.outer_h / 2;
+                            let above: u64 = half_h + half_x_height;
+                            let below: u64 = clamp_sub(it.outer_h, above);
+                            lines[ln].max_above = max_u64(lines[ln].max_above, above);
+                            lines[ln].max_below = max_u64(lines[ln].max_below, below);
+                        },
+                        |declarations|::VerticalAlign::Top -> {
+                            lines[ln].max_top = max_u64(lines[ln].max_top, it.outer_h);
+                        },
+                        |declarations|::VerticalAlign::Bottom -> {
+                            lines[ln].max_bottom = max_u64(lines[ln].max_bottom, it.outer_h);
+                        }
+                    };
+                    accumulate_line_metrics(items, count, lines, line_count, half_x_height, index + 1)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine finalize_line_heights(
+    lines: @mutable [Line],
+    line_count: u64,
+    index: u64,
+    cursor_y: u64
+) -> PackResult
+    requires line_count <= lines.length, index <= line_count, cursor_y <= LIMIT
+    terminates by line_count - index
+    reaches none
+{
+    let result: PackResult = match index == line_count {
+        true -> PackResult { ok: true, line_count: line_count, total_height: cursor_y },
+        false -> {
+            let ln: Line = lines[index];
+            match ln.max_above > LIMIT || ln.max_below > LIMIT || ln.max_above > LIMIT - ln.max_below || ln.max_top > LIMIT || ln.max_bottom > LIMIT {
+                true -> PackResult { ok: false, line_count: 0, total_height: 0 },
+                false -> {
+                    let base_h: u64 = ln.max_above + ln.max_below;
+                    let line_h: u64 = max_u64(base_h, max_u64(ln.max_top, ln.max_bottom));
+                    match line_h > LIMIT - cursor_y {
+                        true -> PackResult { ok: false, line_count: 0, total_height: 0 },
+                        false -> {
+                            lines[index].height = line_h;
+                            lines[index].y_offset = cursor_y;
+                            finalize_line_heights(lines, line_count, index + 1, cursor_y + line_h)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine assign_item_y(
+    items: @mutable [Item],
+    count: u64,
+    lines: @[Line],
+    line_count: u64,
+    half_x_height: u64,
+    index: u64
+) -> bool8
+    requires count <= items.length, line_count <= lines.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let it: Item = items[index];
+            let ln_idx: u64 = it.line as u64;
+            match ln_idx >= line_count || it.outer_h > LIMIT || it.baseline > it.outer_h || half_x_height > LIMIT {
+                true -> false,
+                false -> {
+                    let ln: Line = lines[ln_idx];
+                    let rel_y: u64 = match it.valign {
+                        |declarations|::VerticalAlign::Baseline -> clamp_sub(ln.max_above, it.baseline),
+                        |declarations|::VerticalAlign::Middle -> clamp_sub(ln.max_above, it.outer_h / 2 + half_x_height),
+                        |declarations|::VerticalAlign::Top -> 0,
+                        |declarations|::VerticalAlign::Bottom -> clamp_sub(ln.height, it.outer_h)
+                    };
+                    match ln.y_offset > LIMIT || rel_y > LIMIT || ln.y_offset > LIMIT - rel_y {
+                        true -> false,
+                        false -> {
+                            items[index].y_offset = ln.y_offset + rel_y;
+                            assign_item_y(items, count, lines, line_count, half_x_height, index + 1)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Compute CSS 2.2 section 10.8.1 line heights and per-item vertical offsets.
+public machine measure_lines(
+    items: @mutable [Item],
+    count: u64,
+    lines: @mutable [Line],
+    line_count: u64,
+    strut_above: u64,
+    strut_below: u64,
+    half_x_height: u64
+) -> PackResult
+    requires count <= items.length, line_count <= lines.length
+    reaches none
+{
+    let result: PackResult = match strut_above > LIMIT || strut_below > LIMIT || half_x_height > LIMIT {
+        true -> PackResult { ok: false, line_count: 0, total_height: 0 },
+        false -> {
+            init_lines_strut(lines, line_count, strut_above, strut_below, 0);
+            match !accumulate_line_metrics(@items[..], count, lines, line_count, half_x_height, 0) {
+                true -> PackResult { ok: false, line_count: 0, total_height: 0 },
+                false -> {
+                    let finalized: PackResult = finalize_line_heights(lines, line_count, 0, 0);
+                    match !finalized.ok {
+                        true -> finalized,
+                        false ->
+                            match assign_item_y(items, count, @lines[..], line_count, half_x_height, 0) {
+                                true -> finalized,
+                                false -> PackResult { ok: false, line_count: 0, total_height: 0 }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    result
+}

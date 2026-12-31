@@ -37,6 +37,7 @@ public data Display [copy] {
     case Default;
     case None;
     case Block;
+    case InlineBlock;
     case Flex;
     case Grid;
 }
@@ -521,6 +522,88 @@ data RadiusSlot [copy] {
     specificity: u64;
 }
 
+public data TextAlign [copy] {
+    case Start;
+    case End;
+    case Left;
+    case Right;
+    case Center;
+}
+
+data SpecifiedTextAlign [copy] {
+    case Unset;
+    case Inherit;
+    case Start;
+    case End;
+    case Left;
+    case Right;
+    case Center;
+}
+
+data TextAlignSlot [copy] {
+    value: SpecifiedTextAlign;
+    important: bool8;
+    specificity: u64;
+}
+
+public data VerticalAlign [copy] {
+    case Baseline;
+    case Top;
+    case Middle;
+    case Bottom;
+}
+
+data SpecifiedVerticalAlign [copy] {
+    case Unset;
+    case Inherit;
+    case Baseline;
+    case Top;
+    case Middle;
+    case Bottom;
+}
+
+data VerticalAlignSlot [copy] {
+    value: SpecifiedVerticalAlign;
+    important: bool8;
+    specificity: u64;
+}
+
+public data LineHeight [copy] {
+    case Normal;
+    case Number(millionths: u32);
+    case Fixed(units: u32);
+}
+
+data SpecifiedLineHeight [copy] {
+    case Unset;
+    case Inherit;
+    case Normal;
+    case Number(millionths: u32);
+    case Length(length: |size|::Length);
+}
+
+data LineHeightSlot [copy] {
+    value: SpecifiedLineHeight;
+    important: bool8;
+    specificity: u64;
+}
+
+// Compute used line-height in 1/64 CSS px for font-size 0 or controlled Ahem.
+public machine used_line_height(
+    lh: LineHeight,
+    fs: FontSize
+) -> u64
+    reaches none
+{
+    let fs_units: u32 = font_size_units(fs);
+    let result: u64 = match lh {
+        LineHeight::Normal -> fs_units as u64,
+        LineHeight::Number { millionths } -> |size|::scale_font_units(fs_units, millionths) as u64,
+        LineHeight::Fixed { units } -> units as u64
+    };
+    result
+}
+
 public data Winners [copy] {
     display: DisplaySlot;
     visibility: VisibilitySlot;
@@ -548,6 +631,9 @@ public data Winners [copy] {
     overflow_y: OverflowSlot;
     font: FontSlot;
     font_size: Dimension;
+    line_height: LineHeightSlot;
+    text_align: TextAlignSlot;
+    vertical_align: VerticalAlignSlot;
     width: Dimension;
     min_width: Dimension;
     max_width: Dimension;
@@ -616,6 +702,9 @@ public data Style [copy] {
     overflow_y: Overflow;
     face: Face;
     font_size: FontSize;
+    line_height: LineHeight;
+    text_align: TextAlign;
+    vertical_align: VerticalAlign;
     width: |size|::Length;
     min_width: |size|::Length;
     max_width: |size|::Length;
@@ -921,6 +1010,7 @@ machine display(
     let value: Display = match {
         equal(token, "none") -> Display::None,
         equal(token, "block") -> Display::Block,
+        equal(token, "inline-block") -> Display::InlineBlock,
         equal(token, "flex") -> Display::Flex,
         equal(token, "grid") -> Display::Grid,
         _ -> Display::Default
@@ -2423,10 +2513,11 @@ machine margin_shorthand(
 
 // Only the controlled 20px/20px shorthand is supported. Read the
 // three tokens separately so comments cannot join split dimensions or names.
-// As a shorthand, font also sets font-size to 20px (1280 1/64px units).
+// As a shorthand, font also sets font-size and line-height to 20px (1280 1/64px units).
 machine fixture_font(
     slot: @mutable FontSlot,
     size_slot: @mutable Dimension,
+    lh_slot: @mutable LineHeightSlot,
     input: @[u8],
     size: @[u8],
     slash: u64
@@ -2460,12 +2551,161 @@ machine fixture_font(
                         false -> {}
                     };
                     apply_dimension(size_slot, |size|::Specified::Explicit { length: |size|::Length::Fixed { units: 1280 } }, important);
+                    match !lh_slot.important || important {
+                        true -> {
+                            lh_slot.value = SpecifiedLineHeight::Length { length: |size|::Length::Fixed { units: 1280 } };
+                            lh_slot.important = important;
+                        },
+                        false -> {}
+                    };
                     true
                 }
             }
         }
     };
     valid
+}
+
+machine line_height_prop(
+    slot: @mutable LineHeightSlot,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: SpecifiedLineHeight = match {
+        equal(token, "normal") || equal(token, "initial") -> SpecifiedLineHeight::Normal,
+        equal(token, "inherit") || equal(token, "unset") -> SpecifiedLineHeight::Inherit,
+        _ -> {
+            let num: |size|::Number = |size|::parse_number_component(token);
+            match num {
+                |size|::Number::Explicit { millionths } -> SpecifiedLineHeight::Number { millionths: millionths },
+                _ -> {
+                    let len: |size|::Specified = |size|::parse_line_height_length(token);
+                    match len {
+                        |size|::Specified::Explicit { length } -> SpecifiedLineHeight::Length { length: length },
+                        _ -> SpecifiedLineHeight::Unset
+                    }
+                }
+            }
+        }
+    };
+    let valid: bool8 = !(value in SpecifiedLineHeight::Unset);
+    match valid && (!slot.important || important) {
+        true -> {
+            slot.value = value;
+            slot.important = important;
+        },
+        false -> {}
+    };
+    valid
+}
+
+machine resolve_line_height(
+    value: SpecifiedLineHeight,
+    parent: LineHeight,
+    computed_fs: u32,
+    root_font_size: u32
+) -> LineHeight
+    reaches none
+{
+    let resolved: LineHeight = match value {
+        SpecifiedLineHeight::Unset -> parent,
+        SpecifiedLineHeight::Inherit -> parent,
+        SpecifiedLineHeight::Normal -> LineHeight::Normal,
+        SpecifiedLineHeight::Number { millionths } -> LineHeight::Number { millionths: millionths },
+        SpecifiedLineHeight::Length { length } ->
+            LineHeight::Fixed {
+                units: |size|::resolve_font_size(|size|::Specified::Explicit { length: length }, computed_fs, root_font_size)
+            }
+    };
+    resolved
+}
+
+machine text_align_prop(
+    slot: @mutable TextAlignSlot,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: SpecifiedTextAlign = match {
+        equal(token, "start") || equal(token, "initial") -> SpecifiedTextAlign::Start,
+        equal(token, "end") -> SpecifiedTextAlign::End,
+        equal(token, "left") -> SpecifiedTextAlign::Left,
+        equal(token, "right") -> SpecifiedTextAlign::Right,
+        equal(token, "center") -> SpecifiedTextAlign::Center,
+        equal(token, "inherit") || equal(token, "unset") -> SpecifiedTextAlign::Inherit,
+        _ -> SpecifiedTextAlign::Unset
+    };
+    let valid: bool8 = !(value in SpecifiedTextAlign::Unset);
+    match valid && (!slot.important || important) {
+        true -> {
+            slot.value = value;
+            slot.important = important;
+        },
+        false -> {}
+    };
+    valid
+}
+
+machine resolve_text_align(
+    value: SpecifiedTextAlign,
+    parent: TextAlign
+) -> TextAlign
+    reaches none
+{
+    transition value {
+        SpecifiedTextAlign::Start -> TextAlign::Start,
+        SpecifiedTextAlign::End -> TextAlign::End,
+        SpecifiedTextAlign::Left -> TextAlign::Left,
+        SpecifiedTextAlign::Right -> TextAlign::Right,
+        SpecifiedTextAlign::Center -> TextAlign::Center,
+        SpecifiedTextAlign::Inherit -> parent,
+        SpecifiedTextAlign::Unset -> parent
+    }
+}
+
+machine vertical_align_prop(
+    slot: @mutable VerticalAlignSlot,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: SpecifiedVerticalAlign = match {
+        equal(token, "baseline") || equal(token, "initial") || equal(token, "unset") -> SpecifiedVerticalAlign::Baseline,
+        equal(token, "top") -> SpecifiedVerticalAlign::Top,
+        equal(token, "middle") -> SpecifiedVerticalAlign::Middle,
+        equal(token, "bottom") -> SpecifiedVerticalAlign::Bottom,
+        equal(token, "inherit") -> SpecifiedVerticalAlign::Inherit,
+        _ -> SpecifiedVerticalAlign::Unset
+    };
+    let valid: bool8 = !(value in SpecifiedVerticalAlign::Unset);
+    match valid && (!slot.important || important) {
+        true -> {
+            slot.value = value;
+            slot.important = important;
+        },
+        false -> {}
+    };
+    valid
+}
+
+machine resolve_vertical_align(
+    value: SpecifiedVerticalAlign,
+    parent: VerticalAlign
+) -> VerticalAlign
+    reaches none
+{
+    transition value {
+        SpecifiedVerticalAlign::Baseline -> VerticalAlign::Baseline,
+        SpecifiedVerticalAlign::Top -> VerticalAlign::Top,
+        SpecifiedVerticalAlign::Middle -> VerticalAlign::Middle,
+        SpecifiedVerticalAlign::Bottom -> VerticalAlign::Bottom,
+        SpecifiedVerticalAlign::Inherit -> parent,
+        SpecifiedVerticalAlign::Unset -> VerticalAlign::Baseline
+    }
 }
 
 machine font_size_prop(
@@ -3553,7 +3793,8 @@ machine is_supported_property(
         "grid-column-start"
     ) || equal(property, "grid-column-end") || equal(property, "grid-row-start") || equal(property, "grid-row-end") || equal(property, "grid-column")
         || equal(property, "grid-row") || equal(property, "grid-area") || equal(property, "justify-items") || equal(property, "justify-self")
-        || equal(property, "place-items") || equal(property, "place-self") || equal(property, "place-content")
+        || equal(property, "place-items") || equal(property, "place-self") || equal(property, "place-content") || equal(property, "line-height")
+        || equal(property, "text-align") || equal(property, "vertical-align")
 }
 
 machine declaration_value(
@@ -3569,7 +3810,7 @@ machine declaration_value(
     let token: @[u8] = @value_slice[first..end];
     let important: bool8 = rest < value_slice.length;
     let ok: bool8 = match {
-        equal(property, "font") -> fixture_font(@mutable winners.font, @mutable winners.font_size, value_slice, token, rest),
+        equal(property, "font") -> fixture_font(@mutable winners.font, @mutable winners.font_size, @mutable winners.line_height, value_slice, token, rest),
         equal(property, "background-image") -> background_image_prop(@mutable winners.background_image, value_slice),
         equal(property, "background") -> background_shorthand(winners, value_slice),
         equal(property, "box-shadow") -> box_shadow_prop(@mutable winners.box_shadow, value_slice),
@@ -3647,6 +3888,9 @@ machine declaration_value(
         equal(property, "z-index") -> z_index_prop(@mutable winners.z_index, token, important),
         equal(property, "opacity") -> opacity_prop(@mutable winners.opacity, token, important),
         equal(property, "font-size") -> font_size_prop(@mutable winners.font_size, token, important),
+        equal(property, "line-height") -> line_height_prop(@mutable winners.line_height, token, important),
+        equal(property, "text-align") -> text_align_prop(@mutable winners.text_align, token, important),
+        equal(property, "vertical-align") -> vertical_align_prop(@mutable winners.vertical_align, token, important),
         equal(property, "top") -> dimension(@mutable winners.top, token, important),
         equal(property, "right") -> dimension(@mutable winners.right, token, important),
         equal(property, "bottom") -> dimension(@mutable winners.bottom, token, important),
@@ -4463,6 +4707,45 @@ public machine cascade(
         false -> {}
     };
     offer_size(@mutable winners.font_size, rule.font_size, specificity);
+    let lh_slot: LineHeightSlot = rule.line_height;
+    match !(lh_slot.value in SpecifiedLineHeight::Unset) && outranks(
+            lh_slot.important,
+            specificity,
+            winners.line_height.important,
+            winners.line_height.specificity
+        ) {
+        true -> {
+            winners.line_height = lh_slot;
+            winners.line_height.specificity = specificity;
+        },
+        false -> {}
+    };
+    let ta_slot: TextAlignSlot = rule.text_align;
+    match !(ta_slot.value in SpecifiedTextAlign::Unset) && outranks(
+            ta_slot.important,
+            specificity,
+            winners.text_align.important,
+            winners.text_align.specificity
+        ) {
+        true -> {
+            winners.text_align = ta_slot;
+            winners.text_align.specificity = specificity;
+        },
+        false -> {}
+    };
+    let va_slot: VerticalAlignSlot = rule.vertical_align;
+    match !(va_slot.value in SpecifiedVerticalAlign::Unset) && outranks(
+            va_slot.important,
+            specificity,
+            winners.vertical_align.important,
+            winners.vertical_align.specificity
+        ) {
+        true -> {
+            winners.vertical_align = va_slot;
+            winners.vertical_align.specificity = specificity;
+        },
+        false -> {}
+    };
     cascade_grid(@mutable winners.grid, rule.grid, specificity);
     winners.rejected = winners.rejected || rule.rejected;
 }
@@ -4786,6 +5069,9 @@ machine finish_margin(
                 false -> winners.font.value
             },
             font_size: FontSize::Fixed { units: computed_fs },
+            line_height: resolve_line_height(winners.line_height.value, parent.line_height, computed_fs, root_font_size),
+            text_align: resolve_text_align(winners.text_align.value, parent.text_align),
+            vertical_align: resolve_vertical_align(winners.vertical_align.value, parent.vertical_align),
             width: |size|::resolve_font_units(|size|::resolve(winners.width.value, parent.width), computed_fs, root_font_size),
             min_width: |size|::resolve_font_units(|size|::resolve(winners.min_width.value, parent.min_width), computed_fs, root_font_size),
             max_width: |size|::resolve_font_units(|size|::resolve(winners.max_width.value, parent.max_width), computed_fs, root_font_size),
