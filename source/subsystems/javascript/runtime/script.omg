@@ -1255,6 +1255,30 @@ machine unwind_jump(
     outcome
 }
 
+machine fill_rest_array(
+    heap: @mutable |heap|::Heap,
+    arr_id: u64,
+    call_args: @[|primitive|::Value],
+    slot: u64,
+    stop_slot: u64,
+    out_idx: u64
+) -> |heap|::Outcome
+    requires slot <= stop_slot, stop_slot <= call_args.length
+    terminates by stop_slot - slot
+    reaches none
+{
+    let outcome: |heap|::Outcome = match {
+        slot == stop_slot -> |heap|::Outcome::Ready,
+        out_idx >= |heap|::MAX_ARRAY_CAP -> |heap|::Outcome::Limit,
+        _ ->
+            match |heap|::array_set(heap, arr_id, out_idx, call_args[slot]) {
+                |heap|::Outcome::Ready -> fill_rest_array(heap, arr_id, call_args, slot + 1, stop_slot, out_idx + 1),
+                other -> other
+            }
+    };
+    outcome
+}
+
 machine bind_params(
     source: @[u8],
     pending: @[|list|::Span],
@@ -1271,8 +1295,7 @@ machine bind_params(
 {
     let outcome: BindParamsOutcome = match {
         index == stop_pc -> BindParamsOutcome::Ready { body_pc: index },
-        !(pending[index].kind in |list|::Kind::FuncParam) -> BindParamsOutcome::Ready { body_pc: index },
-        _ -> {
+        pending[index].kind in |list|::Kind::FuncParam -> {
             let item: |list|::Span = pending[index];
             let p_idx: u64 = item.target;
             match {
@@ -1289,7 +1312,41 @@ machine bind_params(
                     }
                 }
             }
-        }
+        },
+        pending[index].kind in |list|::Kind::FuncRestParam -> {
+            let item: |list|::Span = pending[index];
+            let p_idx: u64 = item.target;
+            match {
+                item.stop <= item.start || item.stop > source.length -> BindParamsOutcome::Limit,
+                arg_base > call_args.length || argc > call_args.length - arg_base -> BindParamsOutcome::Limit,
+                _ -> {
+                    let rest_count: u64 = match argc > p_idx {
+                        true -> argc - p_idx,
+                        false -> 0
+                    };
+                    match |heap|::alloc_array_blank(@mutable env.heap, rest_count) {
+                        |heap|::AllocResult::Limit -> BindParamsOutcome::Limit,
+                        |heap|::AllocResult::Ready { id as arr_id } -> {
+                            let filled: |heap|::Outcome = match argc > p_idx {
+                                true -> fill_rest_array(@mutable env.heap, arr_id, call_args, arg_base + p_idx, arg_base + argc, 0),
+                                false -> |heap|::Outcome::Ready
+                            };
+                            match filled {
+                                |heap|::Outcome::Limit -> BindParamsOutcome::Limit,
+                                |heap|::Outcome::Unsupported -> BindParamsOutcome::Unsupported { offset: item.start },
+                                |heap|::Outcome::Ready ->
+                                    match |bindings|::bind_param(env, @source[item.start..item.stop], |primitive|::Value::Array { id: arr_id }) {
+                                        |bindings|::Outcome::Ready -> bind_params(source, pending, index + 1, stop_pc, env, call_args, arg_base, argc),
+                                        |bindings|::Outcome::Unsupported -> BindParamsOutcome::Unsupported { offset: item.start },
+                                        |bindings|::Outcome::Limit -> BindParamsOutcome::Limit
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ -> BindParamsOutcome::Ready { body_pc: index }
     };
     outcome
 }
@@ -1936,6 +1993,25 @@ machine statements(
                                         fuel - 1
                                     ),
                                 |list|::Kind::FuncParam ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        pc + 1,
+                                        previous,
+                                        ExecMode::Fetch,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
+                                |list|::Kind::FuncRestParam ->
                                     statements(
                                         source,
                                         pending,

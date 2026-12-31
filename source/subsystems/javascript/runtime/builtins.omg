@@ -3160,6 +3160,115 @@ machine obj_assign_sources(
     res
 }
 
+machine obj_assign_copy_string(
+    heap: @mutable |heap|::Heap,
+    dst_id: u64,
+    s_start: u64,
+    s_len: u64,
+    index: u64
+) -> SplitCount
+    requires index <= s_len, s_start <= 0xffffffffffffffffu64 - s_len
+    terminates by s_len - index
+    reaches none
+{
+    let res: SplitCount = match index == s_len {
+        true -> SplitCount::Ready,
+        false -> {
+            mutable kbuf: [u16; 32];
+            let idx_val: |primitive|::Value = |primitive|::Value::Number { number: |float_operations|::F64::from_u64(index) };
+            match |string_result|::join(idx_val, false, 0, @mutable kbuf[..]) {
+                |string_result|::Result::Unsupported -> SplitCount::Unsupported,
+                |string_result|::Result::Full -> SplitCount::Limit,
+                |string_result|::Result::Written { count } ->
+                    match count <= kbuf.length {
+                        false -> SplitCount::Limit,
+                        true -> {
+                            let next_i: u64 = index + 1;
+                            match next_i <= s_len && s_start <= 0xffffffffffffffffu64 - next_i {
+                                false -> SplitCount::Limit,
+                                true -> {
+                                    let unit_val: |primitive|::Value = |primitive|::Value::String { start: s_start + index, stop: s_start + next_i };
+                                    match |heap|::object_set(heap, dst_id, @kbuf[..count], unit_val) {
+                                        |heap|::Outcome::Ready -> obj_assign_copy_string(heap, dst_id, s_start, s_len, next_i),
+                                        |heap|::Outcome::Unsupported -> SplitCount::Unsupported,
+                                        |heap|::Outcome::Limit -> SplitCount::Limit
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    res
+}
+
+// ES2018 CopyDataProperties for `{ ...src }` object spread: ignores null/undefined/primitives/functions,
+// copies own enumerable properties from Object (in OrdinaryOwnPropertyKeys order), Array (non-hole indices),
+// and String (UTF-16 code units).
+public machine copy_object_source(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    dst_id: u64,
+    src_val: |primitive|::Value,
+    units: @[u16]
+) -> |heap|::Outcome
+    reaches none
+{
+    let outcome: |heap|::Outcome = match src_val {
+        |primitive|::Value::Null -> |heap|::Outcome::Ready,
+        |primitive|::Value::Undefined -> |heap|::Outcome::Ready,
+        |primitive|::Value::Boolean { flag as _ } -> |heap|::Outcome::Ready,
+        |primitive|::Value::Number { number as _ } -> |heap|::Outcome::Ready,
+        |primitive|::Value::Function { .. } -> |heap|::Outcome::Ready,
+        |primitive|::Value::Object { id as src_id } -> {
+            mutable slots: [u64; 512];
+            let count: u64 = |heap|::object_ordered_slots(@env.heap, src_id, @mutable slots[..]);
+            match obj_assign_copy_slots(@mutable env.heap, dst_id, @slots[..count], 0) {
+                SplitCount::Ready -> |heap|::Outcome::Ready,
+                SplitCount::Unsupported -> |heap|::Outcome::Unsupported,
+                SplitCount::Limit -> |heap|::Outcome::Limit
+            }
+        },
+        |primitive|::Value::Array { id as src_id } ->
+            match |heap|::array_len_u64(@env.heap, src_id) {
+                |heap|::ArrayLenResult::Unsupported -> |heap|::Outcome::Unsupported,
+                |heap|::ArrayLenResult::Ready { length as len } -> {
+                    let stored_len: u64 = match len > |heap|::MAX_ARRAY_CAP {
+                        true -> |heap|::MAX_ARRAY_CAP,
+                        false -> len
+                    };
+                    match obj_assign_copy_array(@mutable env.heap, dst_id, src_id, 0, stored_len) {
+                        SplitCount::Ready -> |heap|::Outcome::Ready,
+                        SplitCount::Unsupported -> |heap|::Outcome::Unsupported,
+                        SplitCount::Limit -> |heap|::Outcome::Limit
+                    }
+                }
+            },
+        |primitive|::Value::String { start as _, stop as _ } ->
+            match |bindings|::save_value(env, env_units, src_val, units) {
+                |bindings|::ReadResult::Limit -> |heap|::Outcome::Limit,
+                |bindings|::ReadResult::Unsupported -> |heap|::Outcome::Unsupported,
+                |bindings|::ReadResult::Value { value as saved } ->
+                    match saved {
+                        |primitive|::Value::String { start as es, stop as ee } ->
+                            match es <= ee && ee <= env_units.length {
+                                false -> |heap|::Outcome::Limit,
+                                true ->
+                                    match obj_assign_copy_string(@mutable env.heap, dst_id, es, ee - es, 0) {
+                                        SplitCount::Ready -> |heap|::Outcome::Ready,
+                                        SplitCount::Unsupported -> |heap|::Outcome::Unsupported,
+                                        SplitCount::Limit -> |heap|::Outcome::Limit
+                                    }
+                            },
+                        _ -> |heap|::Outcome::Unsupported
+                    }
+            },
+        _ -> |heap|::Outcome::Unsupported
+    };
+    outcome
+}
+
 machine obj_assign(
     env: @mutable |bindings|::Environment,
     args: @[|primitive|::Value]

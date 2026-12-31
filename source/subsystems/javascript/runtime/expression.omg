@@ -43,6 +43,8 @@ public data Frame [copy] {
         base: u64,
         arg_index: u64,
         argc: u64,
+        written_argc: u64,
+        is_spread: bool8,
         callee: |primitive|::Value,
         arg_base: u64,
         has_receiver: bool8,
@@ -51,7 +53,7 @@ public data Frame [copy] {
     );
     case CallMethodObj(parent: u64, base: u64, argc: u64, arg_base: u64, is_index: bool8, callee_node: u64);
     case CallMethodKey(parent: u64, base: u64, argc: u64, arg_base: u64, receiver: |primitive|::Value);
-    case Array(parent: u64, base: u64, arr_id: u64, elem_index: u64, count: u64);
+    case Array(parent: u64, base: u64, arr_id: u64, elem_index: u64, count: u64, out_index: u64, is_spread: bool8);
     case Template(parent: u64, base: u64, acc_stop: u64, elem_index: u64, count: u64);
     case IndexObj(parent: u64, base: u64);
     case IndexKey(parent: u64, base: u64, obj: |primitive|::Value);
@@ -61,6 +63,7 @@ public data Frame [copy] {
     case ObjectStatic(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, prop_node: u64);
     case ObjectCompKey(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, prop_node: u64);
     case ObjectCompVal(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, key_start: u64, key_stop: u64);
+    case ObjectSpread(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64);
     case ObjAssignRhs(parent: u64, base: u64, obj_id: u64, key_start: u64, key_stop: u64, compound: bool8, left: |primitive|::Value);
     case DeleteIndexObj(parent: u64, base: u64);
     case DeleteIndexKey(parent: u64, base: u64, obj: |primitive|::Value);
@@ -426,6 +429,16 @@ machine advance_object(
                         }
                     }
                 },
+                nodes[prop_node].form in |tree|::Form::Spread -> {
+                    $frame = Frame::ObjectSpread {
+                        parent: parent,
+                        base: base,
+                        obj_id: obj_id,
+                        prop_index: prop_index,
+                        count: count
+                    };
+                    Step::Enter { index: prop_node - 1 }
+                },
                 _ -> Step::Stop { result: Result::Limit }
             }
         }
@@ -565,13 +578,245 @@ machine write_object_prop(
     step
 }
 
+data SpreadAppend [copy] {
+    case Ready(next_index: u64);
+    case Unsupported;
+    case Limit;
+}
+
+machine spread_array_into_array(
+    heap: @mutable |heap|::Heap,
+    src_id: u64,
+    dst_id: u64,
+    src_idx: u64,
+    src_len: u64,
+    out_idx: u64
+) -> SpreadAppend
+    requires src_idx <= src_len
+    terminates by src_len - src_idx
+    reaches none
+{
+    let result: SpreadAppend = match src_idx == src_len {
+        true -> SpreadAppend::Ready { next_index: out_idx },
+        false ->
+            match out_idx >= |heap|::MAX_ARRAY_CAP {
+                true -> SpreadAppend::Limit,
+                false ->
+                    match |heap|::array_get_elem(heap, src_id, src_idx) {
+                        |heap|::ElemResult::Unsupported -> SpreadAppend::Unsupported,
+                        |heap|::ElemResult::Ready { elem } -> {
+                            // ES6 ArrayIterator yields `undefined` for holes (becoming present elements).
+                            let val: |primitive|::Value = match elem.present {
+                                true -> elem.value,
+                                false -> |primitive|::Value::Undefined
+                            };
+                            match |heap|::array_set(heap, dst_id, out_idx, val) {
+                                |heap|::Outcome::Ready -> spread_array_into_array(heap, src_id, dst_id, src_idx + 1, src_len, out_idx + 1),
+                                |heap|::Outcome::Limit -> SpreadAppend::Limit,
+                                |heap|::Outcome::Unsupported -> SpreadAppend::Unsupported
+                            }
+                        }
+                    }
+            }
+    };
+    result
+}
+
+machine spread_string_into_array(
+    heap: @mutable |heap|::Heap,
+    env_units: @[u16],
+    dst_id: u64,
+    pos: u64,
+    stop: u64,
+    out_idx: u64
+) -> SpreadAppend
+    requires pos <= stop, stop <= env_units.length
+    terminates by stop - pos
+    reaches none
+{
+    let result: SpreadAppend = match pos == stop {
+        true -> SpreadAppend::Ready { next_index: out_idx },
+        false ->
+            match out_idx >= |heap|::MAX_ARRAY_CAP {
+                true -> SpreadAppend::Limit,
+                false -> {
+                    let u: u16 = env_units[pos];
+                    let is_pair: bool8 = u >= 0xd800u16 && u <= 0xdbffu16 && pos + 1 < stop && env_units[pos + 1] >= 0xdc00u16 && env_units[pos + 1] <= 0xdfffu16;
+                    let step_len: u64 = match is_pair {
+                        true -> 2,
+                        false -> 1
+                    };
+                    let ch_val: |primitive|::Value = |primitive|::Value::String { start: pos, stop: pos + step_len };
+                    match |heap|::array_set(heap, dst_id, out_idx, ch_val) {
+                        |heap|::Outcome::Ready -> spread_string_into_array(heap, env_units, dst_id, pos + step_len, stop, out_idx + 1),
+                        |heap|::Outcome::Limit -> SpreadAppend::Limit,
+                        |heap|::Outcome::Unsupported -> SpreadAppend::Unsupported
+                    }
+                }
+            }
+    };
+    result
+}
+
+machine spread_into_array(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    dst_id: u64,
+    out_idx: u64,
+    src_val: |primitive|::Value,
+    units: @[u16]
+) -> SpreadAppend
+    reaches none
+{
+    let result: SpreadAppend = match src_val {
+        |primitive|::Value::Array { id as src_id } ->
+            match |heap|::array_len_u64(@env.heap, src_id) {
+                |heap|::ArrayLenResult::Unsupported -> SpreadAppend::Unsupported,
+                |heap|::ArrayLenResult::Ready { length as len } ->
+                    match len > |heap|::MAX_ARRAY_CAP {
+                        true -> SpreadAppend::Limit,
+                        false -> spread_array_into_array(@mutable env.heap, src_id, dst_id, 0, len, out_idx)
+                    }
+            },
+        |primitive|::Value::String { start as _, stop as _ } ->
+            match |bindings|::save_value(env, env_units, src_val, units) {
+                |bindings|::ReadResult::Limit -> SpreadAppend::Limit,
+                |bindings|::ReadResult::Unsupported -> SpreadAppend::Unsupported,
+                |bindings|::ReadResult::Value { value as saved } ->
+                    match saved {
+                        |primitive|::Value::String { start as es, stop as ee } ->
+                            match es <= ee && ee <= env_units.length {
+                                true -> spread_string_into_array(@mutable env.heap, @env_units[..], dst_id, es, ee, out_idx),
+                                false -> SpreadAppend::Limit
+                            },
+                        _ -> SpreadAppend::Unsupported
+                    }
+            },
+        _ -> SpreadAppend::Unsupported
+    };
+    result
+}
+
+machine spread_array_into_call(
+    heap: @|heap|::Heap,
+    src_id: u64,
+    src_idx: u64,
+    src_len: u64,
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64,
+    written: u64
+) -> SpreadAppend
+    requires src_idx <= src_len, arg_base <= call_args.length
+    terminates by src_len - src_idx
+    reaches none
+{
+    let result: SpreadAppend = match src_idx == src_len {
+        true -> SpreadAppend::Ready { next_index: written },
+        false ->
+            match written >= call_args.length - arg_base {
+                true -> SpreadAppend::Limit,
+                false ->
+                    match |heap|::array_get_elem(heap, src_id, src_idx) {
+                        |heap|::ElemResult::Unsupported -> SpreadAppend::Unsupported,
+                        |heap|::ElemResult::Ready { elem } -> {
+                            let val: |primitive|::Value = match elem.present {
+                                true -> elem.value,
+                                false -> |primitive|::Value::Undefined
+                            };
+                            call_args[arg_base + written] = val;
+                            spread_array_into_call(heap, src_id, src_idx + 1, src_len, call_args, arg_base, written + 1)
+                        }
+                    }
+            }
+    };
+    result
+}
+
+machine spread_string_into_call(
+    env_units: @[u16],
+    pos: u64,
+    stop: u64,
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64,
+    written: u64
+) -> SpreadAppend
+    requires pos <= stop, stop <= env_units.length, arg_base <= call_args.length
+    terminates by stop - pos
+    reaches none
+{
+    let result: SpreadAppend = match pos == stop {
+        true -> SpreadAppend::Ready { next_index: written },
+        false ->
+            match written >= call_args.length - arg_base {
+                true -> SpreadAppend::Limit,
+                false -> {
+                    let u: u16 = env_units[pos];
+                    let is_pair: bool8 = u >= 0xd800u16 && u <= 0xdbffu16 && pos + 1 < stop && env_units[pos + 1] >= 0xdc00u16 && env_units[pos + 1] <= 0xdfffu16;
+                    let step_len: u64 = match is_pair {
+                        true -> 2,
+                        false -> 1
+                    };
+                    call_args[arg_base + written] = |primitive|::Value::String { start: pos, stop: pos + step_len };
+                    spread_string_into_call(env_units, pos + step_len, stop, call_args, arg_base, written + 1)
+                }
+            }
+    };
+    result
+}
+
+machine spread_into_call(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64,
+    written: u64,
+    src_val: |primitive|::Value,
+    units: @[u16]
+) -> SpreadAppend
+    reaches none
+{
+    let result: SpreadAppend = match arg_base > call_args.length {
+        true -> SpreadAppend::Limit,
+        false ->
+            match src_val {
+                |primitive|::Value::Array { id as src_id } ->
+                    match |heap|::array_len_u64(@env.heap, src_id) {
+                        |heap|::ArrayLenResult::Unsupported -> SpreadAppend::Unsupported,
+                        |heap|::ArrayLenResult::Ready { length as len } ->
+                            match len > call_args.length - arg_base {
+                                true -> SpreadAppend::Limit,
+                                false -> spread_array_into_call(@env.heap, src_id, 0, len, call_args, arg_base, written)
+                            }
+                    },
+                |primitive|::Value::String { start as _, stop as _ } ->
+                    match |bindings|::save_value(env, env_units, src_val, units) {
+                        |bindings|::ReadResult::Limit -> SpreadAppend::Limit,
+                        |bindings|::ReadResult::Unsupported -> SpreadAppend::Unsupported,
+                        |bindings|::ReadResult::Value { value as saved } ->
+                            match saved {
+                                |primitive|::Value::String { start as es, stop as ee } ->
+                                    match es <= ee && ee <= env_units.length {
+                                        true -> spread_string_into_call(@env_units[..], es, ee, call_args, arg_base, written),
+                                        false -> SpreadAppend::Limit
+                                    },
+                                _ -> SpreadAppend::Unsupported
+                            }
+                    },
+                _ -> SpreadAppend::Unsupported
+            }
+    };
+    result
+}
+
 machine advance_array(
+    env: @mutable |bindings|::Environment,
     nodes: @[|tree|::Node],
     parent: u64,
     base: u64,
     arr_id: u64,
     elem_index: u64,
     count: u64,
+    out_index: u64,
     frame: @mutable Frame
 ) -> Step
     requires parent > 0, parent <= nodes.length, elem_index <= count
@@ -584,14 +829,43 @@ machine advance_array(
             let child_idx: u64 = child_root(nodes, parent - 1, count - 1 - elem_index);
             match {
                 child_idx >= parent -> Step::Stop { result: Result::Limit },
-                nodes[child_idx].form in |tree|::Form::Hole -> advance_array(nodes, parent, base, arr_id, elem_index + 1, count, frame),
+                nodes[child_idx].form in |tree|::Form::Hole ->
+                    match out_index >= |heap|::MAX_ARRAY_CAP {
+                        true -> Step::Stop { result: Result::Limit },
+                        false ->
+                            match |heap|::array_set_length(@mutable env.heap, arr_id, out_index + 1) {
+                                |heap|::Outcome::Ready -> advance_array(env, nodes, parent, base, arr_id, elem_index + 1, count, out_index + 1, frame),
+                                |heap|::Outcome::Limit -> Step::Stop { result: Result::Limit },
+                                |heap|::Outcome::Unsupported -> Step::Stop {
+                                        result: Result::Unsupported { offset: nodes[child_idx].start }
+                                    }
+                            }
+                    },
+                nodes[child_idx].form in |tree|::Form::Spread ->
+                    match child_idx == 0 {
+                        true -> Step::Stop { result: Result::Limit },
+                        false -> {
+                            $frame = Frame::Array {
+                                parent: parent,
+                                base: base,
+                                arr_id: arr_id,
+                                elem_index: elem_index,
+                                count: count,
+                                out_index: out_index,
+                                is_spread: true
+                            };
+                            Step::Enter { index: child_idx - 1 }
+                        }
+                    },
                 _ -> {
                     $frame = Frame::Array {
                         parent: parent,
                         base: base,
                         arr_id: arr_id,
                         elem_index: elem_index,
-                        count: count
+                        count: count,
+                        out_index: out_index,
+                        is_spread: false
                     };
                     Step::Enter { index: child_idx }
                 }
@@ -1127,12 +1401,13 @@ machine enter<const Read: |text|::Decode>(
                         _ -> limit
                     },
                 node.form in |tree|::Form::Hole -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                node.form in |tree|::Form::Spread -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                 (node.form in |tree|::Form::PropStatic) || (node.form in |tree|::Form::PropComputed) ->
                     Step::Stop { result: Result::Unsupported { offset: node.start } },
                 node.form in |tree|::Form::Array ->
                     match node.form {
                         |tree|::Form::Array { count } ->
-                            match |heap|::alloc_array_blank(@mutable env.heap, count) {
+                            match |heap|::alloc_array_blank(@mutable env.heap, 0) {
                                 |heap|::AllocResult::Limit -> limit,
                                 |heap|::AllocResult::Ready { id } ->
                                     match count == 0 {
@@ -1140,7 +1415,7 @@ machine enter<const Read: |text|::Decode>(
                                         false ->
                                             match index == 0 || depth >= frames.length {
                                                 true -> limit,
-                                                false -> advance_array(nodes, index, $cursor, id, 0, count, @mutable frames[depth])
+                                                false -> advance_array(env, nodes, index, $cursor, id, 0, count, 0, @mutable frames[depth])
                                             }
                                     }
                             },
@@ -1196,7 +1471,7 @@ machine enter<const Read: |text|::Decode>(
                         |tree|::Form::Call { argc } -> {
                             let arg_base: u64 = $call_arg_count;
                             match {
-                                argc > 16 || arg_base > call_args.length || argc > call_args.length - arg_base -> limit,
+                                arg_base > call_args.length -> limit,
                                 _ -> {
                                     let callee_idx: u64 = child_root(nodes, index - 1, argc);
                                     match callee_idx < index {
@@ -1208,7 +1483,6 @@ machine enter<const Read: |text|::Decode>(
                                                     match callee_idx == 0 {
                                                         true -> limit,
                                                         false -> {
-                                                            $call_arg_count = arg_base + argc;
                                                             frames[depth] = Frame::CallMethodObj {
                                                                 parent: index,
                                                                 base: $cursor,
@@ -1228,7 +1502,6 @@ machine enter<const Read: |text|::Decode>(
                                                             match key_first == 0 || key_first >= callee_idx {
                                                                 true -> limit,
                                                                 false -> {
-                                                                    $call_arg_count = arg_base + argc;
                                                                     frames[depth] = Frame::CallMethodObj {
                                                                         parent: index,
                                                                         base: $cursor,
@@ -1243,12 +1516,13 @@ machine enter<const Read: |text|::Decode>(
                                                         }
                                                     },
                                                 _ -> {
-                                                    $call_arg_count = arg_base + argc;
                                                     frames[depth] = Frame::Call {
                                                         parent: index,
                                                         base: $cursor,
                                                         arg_index: 0,
                                                         argc: argc,
+                                                        written_argc: 0,
+                                                        is_spread: false,
                                                         callee: |primitive|::Value::Undefined,
                                                         arg_base: arg_base,
                                                         has_receiver: false,
@@ -2333,21 +2607,46 @@ machine start_call_args(
         false -> {
             let next_idx: u64 = child_root(nodes, index - 1, argc - 1);
             match next_idx < index {
-                true -> {
-                    $frame = Frame::Call {
-                        parent: index,
-                        base: base,
-                        arg_index: 1,
-                        argc: argc,
-                        callee: callee,
-                        arg_base: arg_base,
-                        has_receiver: has_receiver,
-                        receiver: receiver,
-                        builtin: builtin
-                    };
-                    Step::Enter { index: next_idx }
-                },
-                false -> Step::Stop { result: Result::Limit }
+                false -> Step::Stop { result: Result::Limit },
+                true ->
+                    match nodes[next_idx].form in |tree|::Form::Spread {
+                        true ->
+                            match next_idx == 0 {
+                                true -> Step::Stop { result: Result::Limit },
+                                false -> {
+                                    $frame = Frame::Call {
+                                        parent: index,
+                                        base: base,
+                                        arg_index: 1,
+                                        argc: argc,
+                                        written_argc: 0,
+                                        is_spread: true,
+                                        callee: callee,
+                                        arg_base: arg_base,
+                                        has_receiver: has_receiver,
+                                        receiver: receiver,
+                                        builtin: builtin
+                                    };
+                                    Step::Enter { index: next_idx - 1 }
+                                }
+                            },
+                        false -> {
+                            $frame = Frame::Call {
+                                parent: index,
+                                base: base,
+                                arg_index: 1,
+                                argc: argc,
+                                written_argc: 0,
+                                is_spread: false,
+                                callee: callee,
+                                arg_base: arg_base,
+                                has_receiver: has_receiver,
+                                receiver: receiver,
+                                builtin: builtin
+                            };
+                            Step::Enter { index: next_idx }
+                        }
+                    }
             }
         }
     };
@@ -2563,6 +2862,7 @@ machine resume<const Read: |text|::Decode>(
         Frame::ObjectStatic { parent,.. } -> parent,
         Frame::ObjectCompKey { parent,.. } -> parent,
         Frame::ObjectCompVal { parent,.. } -> parent,
+        Frame::ObjectSpread { parent,.. } -> parent,
         Frame::ObjAssignRhs { parent,.. } -> parent,
         Frame::DeleteIndexObj { parent,.. } -> parent,
         Frame::DeleteIndexKey { parent,.. } -> parent,
@@ -2670,6 +2970,19 @@ machine resume<const Read: |text|::Decode>(
                                                     advance_object(nodes, index, base, obj_id, prop_index + 1, count, frame)
                                                 }
                                             }
+                                    }
+                            },
+                        Frame::ObjectSpread { parent as _, base, obj_id, prop_index, count } ->
+                            match prop_index >= count {
+                                true -> limit,
+                                false ->
+                                    match |builtins|::copy_object_source(env, env_units, obj_id, value, @units[..]) {
+                                        |heap|::Outcome::Limit -> limit,
+                                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |heap|::Outcome::Ready -> {
+                                            $cursor = base;
+                                            advance_object(nodes, index, base, obj_id, prop_index + 1, count, frame)
+                                        }
                                     }
                             },
                         Frame::DeleteIndexObj { parent as _, base } ->
@@ -2817,21 +3130,38 @@ machine resume<const Read: |text|::Decode>(
                                 _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
                             }
                         },
-                        Frame::Array { parent as _, base, arr_id, elem_index, count } ->
+                        Frame::Array { parent as _, base, arr_id, elem_index, count, out_index, is_spread } ->
                             match elem_index >= count {
                                 true -> limit,
                                 false ->
-                                    match |bindings|::save_value(env, env_units, value, @units[..]) {
-                                        |bindings|::ReadResult::Limit -> limit,
-                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                        |bindings|::ReadResult::Value { value as saved_elem } ->
-                                            match |heap|::array_set(@mutable env.heap, arr_id, elem_index, saved_elem) {
-                                                |heap|::Outcome::Limit -> limit,
-                                                |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                                |heap|::Outcome::Ready -> {
+                                    match is_spread {
+                                        true ->
+                                            match spread_into_array(env, env_units, arr_id, out_index, value, @units[..]) {
+                                                SpreadAppend::Limit -> limit,
+                                                SpreadAppend::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                SpreadAppend::Ready { next_index as next_out } -> {
                                                     $cursor = base;
-                                                    advance_array(nodes, index, base, arr_id, elem_index + 1, count, frame)
+                                                    advance_array(env, nodes, index, base, arr_id, elem_index + 1, count, next_out, frame)
                                                 }
+                                            },
+                                        false ->
+                                            match out_index >= |heap|::MAX_ARRAY_CAP {
+                                                true -> limit,
+                                                false ->
+                                                    match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                                        |bindings|::ReadResult::Limit -> limit,
+                                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                        |bindings|::ReadResult::Value { value as saved_elem } ->
+                                                            match |heap|::array_set(@mutable env.heap, arr_id, out_index, saved_elem) {
+                                                                |heap|::Outcome::Limit -> limit,
+                                                                |heap|::Outcome::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                                |heap|::Outcome::Ready -> {
+                                                                    $cursor = base;
+                                                                    advance_array(env, nodes, index, base, arr_id, elem_index + 1, count, out_index + 1, frame)
+                                                                }
+                                                            }
+                                                    }
                                             }
                                     }
                             },
@@ -3227,7 +3557,7 @@ machine resume<const Read: |text|::Decode>(
                                     }
                             }
                         },
-                        Frame::Call { parent as _, base, arg_index, argc, callee, arg_base, has_receiver, receiver, builtin } ->
+                        Frame::Call { parent as _, base, arg_index, argc, written_argc, is_spread, callee, arg_base, has_receiver, receiver, builtin } ->
                             match {
                                 arg_index == 0 -> {
                                     let call_builtin: |builtins|::BuiltinKind = match value {
@@ -3254,76 +3584,122 @@ machine resume<const Read: |text|::Decode>(
                                         node.start
                                     )
                                 },
-                                arg_index > argc || arg_base > call_args.length || arg_index - 1 >= call_args.length - arg_base -> limit,
-                                _ ->
-                                    match |bindings|::save_value(env, env_units, value, @units[..]) {
-                                        |bindings|::ReadResult::Limit -> limit,
-                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                        |bindings|::ReadResult::Value { value as saved_arg } -> {
-                                            call_args[arg_base + (arg_index - 1)] = saved_arg;
-                                            $cursor = base;
-                                            match arg_index < argc {
-                                                true -> {
-                                                    let next_slot: u64 = arg_index + 1;
-                                                    let next_idx: u64 = child_root(nodes, index - 1, argc - next_slot);
-                                                    match next_idx < index {
-                                                        true -> {
-                                                            $frame = Frame::Call {
-                                                                parent: index,
-                                                                base: base,
-                                                                arg_index: next_slot,
-                                                                argc: argc,
-                                                                callee: callee,
-                                                                arg_base: arg_base,
-                                                                has_receiver: has_receiver,
-                                                                receiver: receiver,
-                                                                builtin: builtin
-                                                            };
-                                                            Step::Enter { index: next_idx }
-                                                        },
-                                                        false -> limit
-                                                    }
-                                                },
+                                arg_index > argc || arg_base > call_args.length -> limit,
+                                _ -> {
+                                    let appended: SpreadAppend = match is_spread {
+                                        true -> spread_into_call(env, env_units, call_args, arg_base, written_argc, value, @units[..]),
+                                        false ->
+                                            match written_argc >= call_args.length - arg_base {
+                                                true -> SpreadAppend::Limit,
                                                 false ->
-                                                    match |builtins|::is_array_iter(builtin) {
-                                                        true ->
-                                                            start_array_iter(
-                                                                env,
-                                                                env_units,
-                                                                index,
-                                                                base,
-                                                                builtin,
-                                                                receiver,
-                                                                frame,
-                                                                call_args,
-                                                                call_arg_count,
-                                                                arg_base,
-                                                                argc,
-                                                                units,
-                                                                cursor,
-                                                                node.start
-                                                            ),
-                                                        false ->
-                                                            finish_call_step(
-                                                                env,
-                                                                env_units,
-                                                                callee,
-                                                                has_receiver,
-                                                                receiver,
-                                                                builtin,
-                                                                @call_args[..],
-                                                                call_arg_count,
-                                                                arg_base,
-                                                                argc,
-                                                                units,
-                                                                cursor,
-                                                                base,
-                                                                node.start
-                                                            )
+                                                    match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                                        |bindings|::ReadResult::Limit -> SpreadAppend::Limit,
+                                                        |bindings|::ReadResult::Unsupported -> SpreadAppend::Unsupported,
+                                                        |bindings|::ReadResult::Value { value as saved_arg } -> {
+                                                            call_args[arg_base + written_argc] = saved_arg;
+                                                            SpreadAppend::Ready { next_index: written_argc + 1 }
+                                                        }
                                                     }
                                             }
-                                        }
+                                    };
+                                    match appended {
+                                        SpreadAppend::Limit -> limit,
+                                        SpreadAppend::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        SpreadAppend::Ready { next_index as next_written } ->
+                                            match next_written > call_args.length - arg_base {
+                                                true -> limit,
+                                                false -> {
+                                                    $call_arg_count = arg_base + next_written;
+                                                    $cursor = base;
+                                                    match arg_index < argc {
+                                                        true -> {
+                                                            let next_slot: u64 = arg_index + 1;
+                                                            let next_idx: u64 = child_root(nodes, index - 1, argc - next_slot);
+                                                            match next_idx < index {
+                                                                false -> limit,
+                                                                true ->
+                                                                    match nodes[next_idx].form in |tree|::Form::Spread {
+                                                                        true ->
+                                                                            match next_idx == 0 {
+                                                                                true -> limit,
+                                                                                false -> {
+                                                                                    $frame = Frame::Call {
+                                                                                        parent: index,
+                                                                                        base: base,
+                                                                                        arg_index: next_slot,
+                                                                                        argc: argc,
+                                                                                        written_argc: next_written,
+                                                                                        is_spread: true,
+                                                                                        callee: callee,
+                                                                                        arg_base: arg_base,
+                                                                                        has_receiver: has_receiver,
+                                                                                        receiver: receiver,
+                                                                                        builtin: builtin
+                                                                                    };
+                                                                                    Step::Enter { index: next_idx - 1 }
+                                                                                }
+                                                                            },
+                                                                        false -> {
+                                                                            $frame = Frame::Call {
+                                                                                parent: index,
+                                                                                base: base,
+                                                                                arg_index: next_slot,
+                                                                                argc: argc,
+                                                                                written_argc: next_written,
+                                                                                is_spread: false,
+                                                                                callee: callee,
+                                                                                arg_base: arg_base,
+                                                                                has_receiver: has_receiver,
+                                                                                receiver: receiver,
+                                                                                builtin: builtin
+                                                                            };
+                                                                            Step::Enter { index: next_idx }
+                                                                        }
+                                                                    }
+                                                            }
+                                                        },
+                                                        false ->
+                                                            match |builtins|::is_array_iter(builtin) {
+                                                                true ->
+                                                                    start_array_iter(
+                                                                        env,
+                                                                        env_units,
+                                                                        index,
+                                                                        base,
+                                                                        builtin,
+                                                                        receiver,
+                                                                        frame,
+                                                                        call_args,
+                                                                        call_arg_count,
+                                                                        arg_base,
+                                                                        next_written,
+                                                                        units,
+                                                                        cursor,
+                                                                        node.start
+                                                                    ),
+                                                                false ->
+                                                                    finish_call_step(
+                                                                        env,
+                                                                        env_units,
+                                                                        callee,
+                                                                        has_receiver,
+                                                                        receiver,
+                                                                        builtin,
+                                                                        @call_args[..],
+                                                                        call_arg_count,
+                                                                        arg_base,
+                                                                        next_written,
+                                                                        units,
+                                                                        cursor,
+                                                                        base,
+                                                                        node.start
+                                                                    )
+                                                            }
+                                                    }
+                                                }
+                                            }
                                     }
+                                }
                             },
                         Frame::ArrayIter { parent as _, base, mode, arr_id, out_id, out_len, callback, has_this, this_arg, pos, len, cur_index, cur_elem, acc, has_acc, arg_base } ->
                             match apply_iter_cb_result(env, env_units, mode, out_id, out_len, cur_index, cur_elem, acc, has_acc, value, units, cursor, base) {
