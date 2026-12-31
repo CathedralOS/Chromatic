@@ -18,15 +18,22 @@ data Slot [copy] {
     value: |primitive|::Value;
     initialized: bool8;
     immutable: bool8;
+    owner_env: u64;
 }
 
 // Bounded, caller-owned variable storage for one isolated Script.
 // String values stored in slots index into the caller's env_units pool.
+// Environment 0 is the global environment; function calls allocate child
+// environments linked to their lexical declaration parent.
 public data Environment {
     scope: Scope;
     slots: [Slot; 64];
     count: u64;
     string_used: u64;
+    current_env: u64;
+    next_env: u64;
+    env_parent: [u64; 1024];
+    env_alive: [bool8; 1024];
 }
 
 public data Outcome [copy] {
@@ -39,6 +46,78 @@ public data ReadResult [copy] {
     case Value(value: |primitive|::Value);
     case Unsupported;
     case Limit;
+}
+
+public machine init_global(
+    env: @mutable Environment,
+    scope: Scope
+)
+    reaches none
+{
+    env.scope = scope;
+    env.current_env = 0;
+    env.next_env = 1;
+    env.env_parent[0] = 0;
+    env.env_alive[0] = true;
+}
+
+public machine is_env_alive(
+    env: @Environment,
+    env_id: u64
+) -> bool8
+    reaches none
+{
+    let alive: bool8 = match env_id == 0 {
+        true -> true,
+        false ->
+            match env_id < env.env_alive.length {
+                true -> env.env_alive[env_id],
+                false -> false
+            }
+    };
+    alive
+}
+
+public machine enter_env(
+    env: @mutable Environment,
+    parent_env: u64
+) -> Outcome
+    reaches none
+{
+    let next_id: u64 = match env.next_env == 0 {
+        true -> 1,
+        false -> env.next_env
+    };
+    let outcome: Outcome = match {
+        !is_env_alive(env, parent_env) -> Outcome::Unsupported,
+        next_id >= env.env_parent.length || next_id >= env.env_alive.length -> Outcome::Limit,
+        _ -> {
+            env.env_parent[next_id] = parent_env;
+            env.env_alive[next_id] = true;
+            env.current_env = next_id;
+            env.next_env = next_id + 1;
+            Outcome::Ready
+        }
+    };
+    outcome
+}
+
+public machine exit_env(
+    env: @mutable Environment,
+    closing_env: u64,
+    restore_env: u64,
+    slot_mark: u64
+)
+    reaches none
+{
+    match closing_env > 0 && closing_env < env.env_alive.length {
+        true -> {
+            env.env_alive[closing_env] = false;
+        },
+        false -> {}
+    };
+    env.current_env = restore_env;
+    pop_to(env, slot_mark);
 }
 
 machine is_global_value(
@@ -93,11 +172,11 @@ machine copy_units(
     }
 }
 
-// Search from innermost to outermost slot so lexical block and catch bindings
-// shadow outer bindings without mutating them.
-machine find_slot(
+// Search from innermost to outermost slot within one lexical environment ID.
+machine find_slot_in_env(
     env: @Environment,
     name: @[u8],
+    target_env: u64,
     remaining: u64
 ) -> u64
     requires remaining <= env.count, env.count <= env.slots.length
@@ -107,11 +186,49 @@ machine find_slot(
 {
     let found: u64 = match {
         remaining == 0 -> env.slots.length,
-        env.slots[remaining - 1].name_length == name.length && name.length <= env.slots[remaining - 1].name.length && @env.slots[remaining - 1].name[..name.length] == name ->
+        env.slots[remaining - 1].owner_env == target_env && env.slots[remaining - 1].name_length == name.length && name.length <= env.slots[remaining - 1].name.length && @env.slots[remaining - 1].name[..name.length] == name ->
             remaining - 1,
-        _ -> find_slot(env, name, remaining - 1)
+        _ -> find_slot_in_env(env, name, target_env, remaining - 1)
     };
     found
+}
+
+// Walk the lexical parent chain from current_env up to global env 0.
+machine find_slot_chain(
+    env: @Environment,
+    name: @[u8],
+    env_id: u64,
+    budget: u64
+) -> u64
+    requires env.count <= env.slots.length
+    ensures result <= env.slots.length
+    terminates by budget
+    reaches none
+{
+    let found: u64 = match {
+        budget == 0 -> env.slots.length,
+        _ -> {
+            let local: u64 = find_slot_in_env(env, name, env_id, env.count);
+            match {
+                local < env.slots.length -> local,
+                env_id == 0 || env_id >= env.env_parent.length -> env.slots.length,
+                _ -> find_slot_chain(env, name, env.env_parent[env_id], budget - 1)
+            }
+        }
+    };
+    found
+}
+
+machine find_slot(
+    env: @Environment,
+    name: @[u8],
+    remaining: u64
+) -> u64
+    requires remaining <= env.count, env.count <= env.slots.length
+    ensures result <= env.slots.length
+    reaches none
+{
+    find_slot_chain(env, name, env.current_env, 64)
 }
 
 // A miss is unsupported. The absence of a model for a name does not
@@ -140,8 +257,9 @@ public machine lookup(
     result
 }
 
-// Declare a hoisted var binding initialized to undefined. Re-declaring
-// an existing binding preserves its slot and current value.
+// Declare a hoisted var binding initialized to undefined in the current
+// lexical environment. Re-declaring an existing binding in the same
+// environment preserves its slot and current value.
 public machine declare(
     env: @mutable Environment,
     raw: @[u8]
@@ -156,7 +274,7 @@ public machine declare(
         is_global_value(name) -> Outcome::Unsupported,
         env.count > env.slots.length -> Outcome::Limit,
         _ -> {
-            let existing: u64 = find_slot(env, name, env.count);
+            let existing: u64 = find_slot_in_env(env, name, env.current_env, env.count);
             match {
                 existing < env.slots.length -> Outcome::Ready,
                 env.count == env.slots.length -> Outcome::Limit,
@@ -167,6 +285,93 @@ public machine declare(
                     env.slots[slot_index].value = |primitive|::Value::Undefined;
                     env.slots[slot_index].initialized = true;
                     env.slots[slot_index].immutable = false;
+                    env.slots[slot_index].owner_env = env.current_env;
+                    env.count = slot_index + 1;
+                    Outcome::Ready
+                }
+            }
+        }
+    };
+    outcome
+}
+
+// Bind a hoisted function declaration in the current environment. Later
+// declarations of the same name overwrite the binding value.
+public machine declare_function(
+    env: @mutable Environment,
+    raw: @[u8],
+    func_pc: u64
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let value: |primitive|::Value = |primitive|::Value::Function { pc: func_pc, env_id: env.current_env };
+    let outcome: Outcome = match {
+        length == 0 -> Outcome::Unsupported,
+        is_global_value(name) -> Outcome::Unsupported,
+        env.count > env.slots.length -> Outcome::Limit,
+        _ -> {
+            let existing: u64 = find_slot_in_env(env, name, env.current_env, env.count);
+            match {
+                existing < env.slots.length -> {
+                    env.slots[existing].value = value;
+                    env.slots[existing].initialized = true;
+                    Outcome::Ready
+                },
+                env.count == env.slots.length -> Outcome::Limit,
+                _ -> {
+                    let slot_index: u64 = env.count;
+                    copy_bytes(name, @mutable env.slots[slot_index].name[..], 0);
+                    env.slots[slot_index].name_length = length;
+                    env.slots[slot_index].value = value;
+                    env.slots[slot_index].initialized = true;
+                    env.slots[slot_index].immutable = false;
+                    env.slots[slot_index].owner_env = env.current_env;
+                    env.count = slot_index + 1;
+                    Outcome::Ready
+                }
+            }
+        }
+    };
+    outcome
+}
+
+// Bind a formal parameter in the current function environment to a value
+// already saved in env_units. For duplicate sloppy parameter names, the
+// later parameter overwrites the earlier slot.
+public machine bind_param(
+    env: @mutable Environment,
+    raw: @[u8],
+    stored: |primitive|::Value
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let outcome: Outcome = match {
+        length == 0 || is_global_value(name) -> Outcome::Unsupported,
+        stored in |primitive|::Value::Unsupported -> Outcome::Unsupported,
+        env.count > env.slots.length -> Outcome::Limit,
+        _ -> {
+            let existing: u64 = find_slot_in_env(env, name, env.current_env, env.count);
+            match {
+                existing < env.slots.length -> {
+                    env.slots[existing].value = stored;
+                    env.slots[existing].initialized = true;
+                    Outcome::Ready
+                },
+                env.count == env.slots.length -> Outcome::Limit,
+                _ -> {
+                    let slot_index: u64 = env.count;
+                    copy_bytes(name, @mutable env.slots[slot_index].name[..], 0);
+                    env.slots[slot_index].name_length = length;
+                    env.slots[slot_index].value = stored;
+                    env.slots[slot_index].initialized = true;
+                    env.slots[slot_index].immutable = false;
+                    env.slots[slot_index].owner_env = env.current_env;
                     env.count = slot_index + 1;
                     Outcome::Ready
                 }
@@ -177,7 +382,7 @@ public machine declare(
 }
 
 // Copy any scratch string value into env_units so it survives scratch reuse
-// across catch parameters and nested finally blocks.
+// across catch parameters, call arguments, returns, and nested finally blocks.
 public machine save_value(
     env: @mutable Environment,
     env_units: @mutable [u16],
@@ -233,6 +438,37 @@ public machine restore_value(
     result
 }
 
+// Copy a saved string value from env_units back to units[base..base+count],
+// updating cursor to base+count. Used when resuming a caller expression after a call.
+public machine restore_value_at(
+    env_units: @[u16],
+    stored: |primitive|::Value,
+    units: @mutable [u16],
+    cursor: @mutable u64
+) -> ReadResult
+    reaches none
+{
+    let base: u64 = $cursor;
+    let result: ReadResult = match stored {
+        |primitive|::Value::Unsupported -> ReadResult::Unsupported,
+        |primitive|::Value::String { start, stop } ->
+            match {
+                start > stop || stop > env_units.length -> ReadResult::Limit,
+                base > units.length || stop - start > units.length - base -> ReadResult::Limit,
+                _ -> {
+                    let count: u64 = stop - start;
+                    copy_units(@env_units[start..stop], @mutable units[base..base + count], 0);
+                    $cursor = base + count;
+                    ReadResult::Value {
+                        value: |primitive|::Value::String { start: base, stop: base + count }
+                    }
+                }
+            },
+        _ -> ReadResult::Value { value: stored }
+    };
+    result
+}
+
 // Push a shadowing lexical binding (for catch parameters) holding a value
 // already saved into env_units.
 public machine push_local(
@@ -256,6 +492,7 @@ public machine push_local(
             env.slots[slot_index].value = stored;
             env.slots[slot_index].initialized = true;
             env.slots[slot_index].immutable = false;
+            env.slots[slot_index].owner_env = env.current_env;
             env.count = slot_index + 1;
             Outcome::Ready
         }
@@ -284,6 +521,7 @@ public machine push_lexical(
             env.slots[slot_index].value = |primitive|::Value::Undefined;
             env.slots[slot_index].initialized = false;
             env.slots[slot_index].immutable = immutable;
+            env.slots[slot_index].owner_env = env.current_env;
             env.count = slot_index + 1;
             Outcome::Ready
         }
@@ -309,7 +547,7 @@ public machine init_lexical(
         value in |primitive|::Value::Unsupported -> Outcome::Unsupported,
         env.count > env.slots.length -> Outcome::Limit,
         _ -> {
-            let slot_index: u64 = find_slot(env, name, env.count);
+            let slot_index: u64 = find_slot_in_env(env, name, env.current_env, env.count);
             match slot_index < env.slots.length && !env.slots[slot_index].initialized {
                 false -> Outcome::Unsupported,
                 true ->

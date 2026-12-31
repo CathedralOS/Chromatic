@@ -16,34 +16,89 @@ public data Result [copy] {
     case Limit;
 }
 
-// GlobalDeclarationInstantiation for var declarations: hoist every
-// declared binding across all branches to undefined before execution.
-machine hoist(
+// Hoist var declarations within [index..stop_pc), skipping nested function bodies.
+machine hoist_vars(
     source: @[u8],
     pending: @[|list|::Span],
     index: u64,
+    stop_pc: u64,
     env: @mutable |bindings|::Environment
 ) -> Result
-    requires index <= pending.length
-    terminates by pending.length - index
+    requires index <= stop_pc, stop_pc <= pending.length
+    terminates by stop_pc - index
     reaches none
 {
     let result: Result = match {
-        index == pending.length -> Result::Normal { value: |primitive|::Value::Undefined },
+        index == stop_pc -> Result::Normal { value: |primitive|::Value::Undefined },
         _ -> {
             let item: |list|::Span = pending[index];
             match item.kind {
+                |list|::Kind::FuncEnter ->
+                    match item.target > index && item.target <= stop_pc {
+                        true -> hoist_vars(source, pending, item.target, stop_pc, env),
+                        false -> Result::Limit
+                    },
+                |list|::Kind::BlockFuncEnter ->
+                    match item.target > index && item.target <= stop_pc {
+                        true -> hoist_vars(source, pending, item.target, stop_pc, env),
+                        false -> Result::Limit
+                    },
                 |list|::Kind::Declare ->
                     match {
                         item.stop <= item.start || item.stop > source.length -> Result::Limit,
                         _ ->
                             match |bindings|::declare(env, @source[item.start..item.stop]) {
-                                |bindings|::Outcome::Ready -> hoist(source, pending, index + 1, env),
+                                |bindings|::Outcome::Ready -> hoist_vars(source, pending, index + 1, stop_pc, env),
                                 |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
                                 |bindings|::Outcome::Limit -> Result::Limit
                             }
                     },
-                _ -> hoist(source, pending, index + 1, env)
+                _ -> hoist_vars(source, pending, index + 1, stop_pc, env)
+            }
+        }
+    };
+    result
+}
+
+// Hoist top-level or direct-function-body FunctionDeclarations within
+// [index..stop_pc), skipping nested blocks and nested function bodies.
+machine hoist_funcs(
+    source: @[u8],
+    pending: @[|list|::Span],
+    index: u64,
+    stop_pc: u64,
+    env: @mutable |bindings|::Environment
+) -> Result
+    requires index <= stop_pc, stop_pc <= pending.length
+    terminates by stop_pc - index
+    reaches none
+{
+    let result: Result = match {
+        index == stop_pc -> Result::Normal { value: |primitive|::Value::Undefined },
+        _ -> {
+            let item: |list|::Span = pending[index];
+            match item.kind {
+                |list|::Kind::ScopeEnter ->
+                    match item.target > index && item.target <= stop_pc {
+                        true -> hoist_funcs(source, pending, item.target, stop_pc, env),
+                        false -> Result::Limit
+                    },
+                |list|::Kind::BlockFuncEnter ->
+                    match item.target > index && item.target <= stop_pc {
+                        true -> hoist_funcs(source, pending, item.target, stop_pc, env),
+                        false -> Result::Limit
+                    },
+                |list|::Kind::FuncEnter ->
+                    match {
+                        item.stop <= item.start || item.stop > source.length || item.target <= index || item.target > stop_pc -> Result::Limit,
+                        _ ->
+                            match |bindings|::declare_function(env, @source[item.start..item.stop], index) {
+                                |bindings|::Outcome::Ready -> hoist_funcs(source, pending, item.target, stop_pc, env),
+                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                |bindings|::Outcome::Limit -> Result::Limit
+                            }
+                    },
+                _ -> hoist_funcs(source, pending, index + 1, stop_pc, env)
             }
         }
     };
@@ -52,7 +107,7 @@ machine hoist(
 
 // GlobalDeclarationInstantiation / BlockDeclarationInstantiation for lexical
 // let/const declarations in one scope range [index..stop_pc), skipping nested
-// ScopeEnter..ScopeExit sub-scopes.
+// ScopeEnter..ScopeExit sub-scopes and nested function bodies.
 machine hoist_scope(
     source: @[u8],
     pending: @[|list|::Span],
@@ -70,6 +125,16 @@ machine hoist_scope(
             let item: |list|::Span = pending[index];
             match item.kind {
                 |list|::Kind::ScopeEnter ->
+                    match item.target > index && item.target <= stop_pc {
+                        true -> hoist_scope(source, pending, item.target, stop_pc, env),
+                        false -> Result::Limit
+                    },
+                |list|::Kind::FuncEnter ->
+                    match item.target > index && item.target <= stop_pc {
+                        true -> hoist_scope(source, pending, item.target, stop_pc, env),
+                        false -> Result::Limit
+                    },
+                |list|::Kind::BlockFuncEnter ->
                     match item.target > index && item.target <= stop_pc {
                         true -> hoist_scope(source, pending, item.target, stop_pc, env),
                         false -> Result::Limit
@@ -104,6 +169,7 @@ data PendingKind [copy] {
     case Normal;
     case Throw;
     case Jump;
+    case Return;
 }
 
 data Handler [copy] {
@@ -148,11 +214,55 @@ data ScopeStack {
     count: u64;
 }
 
+data CallFrame [copy] {
+    pc: u64;
+    caller_previous: |primitive|::Value;
+    node_base: u64;
+    node_count: u64;
+    frame_base: u64;
+    expr_depth: u64;
+    expr_cursor: u64;
+    caller_unit_base: u64;
+    expr_unit_base: u64;
+    arg_base: u64;
+    caller_env_id: u64;
+    callee_env_id: u64;
+    env_mark: u64;
+    handler_mark: u64;
+    switch_mark: u64;
+    scope_mark: u64;
+}
+
+data CallStack {
+    items: [CallFrame; 32];
+    count: u64;
+}
+
+data VmPools {
+    node_base: u64;
+    frame_base: u64;
+    unit_base: u64;
+    call_args: [|primitive|::Value; 64];
+    call_arg_count: u64;
+}
+
+data ExecMode [copy] {
+    case Fetch;
+    case ResumeCall(saved_ret: |primitive|::Value);
+}
+
 data UnwindOutcome [copy] {
     case Jump(pc: u64, value: |primitive|::Value);
+    case ReturnFrame(saved_ret: |primitive|::Value);
     case Thrown(value: |primitive|::Value);
     case Limit;
     case Unsupported;
+}
+
+data BindParamsOutcome [copy] {
+    case Ready(body_pc: u64);
+    case Unsupported(offset: u64);
+    case Limit;
 }
 
 machine pop_switches_to(
@@ -174,20 +284,21 @@ machine pop_switches_to(
 machine next_switch_count(
     switches: @SwitchStack,
     count: u64,
+    min_count: u64,
     target: u64
 ) -> u64
-    requires count <= switches.items.length
+    requires min_count <= count, count <= switches.items.length
     ensures result <= count
-    terminates by count
+    terminates by count - min_count
     reaches none
 {
-    let remaining: u64 = match count == 0 {
-        true -> 0,
+    let remaining: u64 = match count == min_count {
+        true -> min_count,
         false -> {
             let top: SwitchFrame = switches.items[count - 1];
             match target >= top.enter_pc && target < top.exit_pc {
                 true -> count,
-                false -> next_switch_count(switches, count - 1, target)
+                false -> next_switch_count(switches, count - 1, min_count, target)
             }
         }
     };
@@ -196,13 +307,14 @@ machine next_switch_count(
 
 machine pop_switches_for_jump(
     switches: @mutable SwitchStack,
+    min_count: u64,
     target: u64
 )
-    requires switches.count <= switches.items.length
+    requires min_count <= switches.count, switches.count <= switches.items.length
     ensures switches.count <= switches.items.length
     reaches none
 {
-    switches.count = next_switch_count(switches, switches.count, target);
+    switches.count = next_switch_count(switches, switches.count, min_count, target);
 }
 
 machine pop_scopes_to(
@@ -227,20 +339,21 @@ machine pop_scopes_to(
 machine next_scope_count(
     scopes: @ScopeStack,
     count: u64,
+    min_count: u64,
     target: u64
 ) -> u64
-    requires count <= scopes.items.length
+    requires min_count <= count, count <= scopes.items.length
     ensures result <= count
-    terminates by count
+    terminates by count - min_count
     reaches none
 {
-    let remaining: u64 = match count == 0 {
-        true -> 0,
+    let remaining: u64 = match count == min_count {
+        true -> min_count,
         false -> {
             let top: ScopeFrame = scopes.items[count - 1];
             match target >= top.enter_pc && target < top.exit_pc {
                 true -> count,
-                false -> next_scope_count(scopes, count - 1, target)
+                false -> next_scope_count(scopes, count - 1, min_count, target)
             }
         }
     };
@@ -250,14 +363,48 @@ machine next_scope_count(
 machine pop_scopes_for_jump(
     scopes: @mutable ScopeStack,
     env: @mutable |bindings|::Environment,
+    min_count: u64,
     target: u64
 )
-    requires scopes.count <= scopes.items.length
+    requires min_count <= scopes.count, scopes.count <= scopes.items.length
     ensures scopes.count <= scopes.items.length
     reaches none
 {
-    let keep: u64 = next_scope_count(scopes, scopes.count, target);
+    let keep: u64 = next_scope_count(scopes, scopes.count, min_count, target);
     pop_scopes_to(scopes, env, keep);
+}
+
+machine current_handler_mark(
+    calls: @CallStack
+) -> u64
+    reaches none
+{
+    transition calls.count > 0 && calls.count <= calls.items.length {
+        true -> calls.items[calls.count - 1].handler_mark,
+        false -> 0
+    }
+}
+
+machine current_switch_mark(
+    calls: @CallStack
+) -> u64
+    reaches none
+{
+    transition calls.count > 0 && calls.count <= calls.items.length {
+        true -> calls.items[calls.count - 1].switch_mark,
+        false -> 0
+    }
+}
+
+machine current_scope_mark(
+    calls: @CallStack
+) -> u64
+    reaches none
+{
+    transition calls.count > 0 && calls.count <= calls.items.length {
+        true -> calls.items[calls.count - 1].scope_mark,
+        false -> 0
+    }
 }
 
 machine units_equal(
@@ -310,32 +457,40 @@ machine strict_equal_saved(
                     },
                 _ -> false
             },
+        |primitive|::Value::Function { pc as lp, env_id as le } ->
+            match current {
+                |primitive|::Value::Function { pc as rp, env_id as re } -> lp == rp && le == re,
+                _ -> false
+            },
         _ -> false
     };
     equal
 }
 
-// Unwind active try/catch/finally handlers on a thrown value.
-// Any thrown string value lives in scratch units; when parked in a handler
-// for catch or finally, it is copied into env_units so scratch can be reused.
-machine unwind_throw(
+// Unwind active try/catch/finally handlers AND function call frames on a thrown value
+// already saved in env_units. On uncaught top-level throw, restores the string into units[0..].
+machine unwind_throw_saved(
     pending_length: u64,
-    thrown: |primitive|::Value,
+    saved_thrown: |primitive|::Value,
     env: @mutable |bindings|::Environment,
-    env_units: @mutable [u16],
-    units: @[u16],
+    env_units: @[u16],
+    units: @mutable [u16],
     handlers: @mutable HandlerStack,
     switches: @mutable SwitchStack,
-    scopes: @mutable ScopeStack
+    scopes: @mutable ScopeStack,
+    calls: @mutable CallStack,
+    pools: @mutable VmPools,
+    budget: u64
 ) -> UnwindOutcome
-    requires handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length
-    ensures handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length
-    terminates by handlers.count
+    requires handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    ensures handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    terminates by budget
     reaches none
 {
-    let outcome: UnwindOutcome = match handlers.count == 0 {
-        true -> UnwindOutcome::Thrown { value: thrown },
-        false -> {
+    let h_mark: u64 = current_handler_mark(calls);
+    let outcome: UnwindOutcome = match {
+        budget == 0 -> UnwindOutcome::Limit,
+        handlers.count > h_mark -> {
             let top_index: u64 = handlers.count - 1;
             let top: Handler = handlers.items[top_index];
             match top.phase {
@@ -343,44 +498,34 @@ machine unwind_throw(
                     match {
                         top.catch_pc != 0 ->
                             match top.catch_pc <= pending_length {
-                                true ->
-                                    match |bindings|::save_value(env, env_units, thrown, units) {
-                                        |bindings|::ReadResult::Value { value as saved } -> {
-                                            pop_scopes_to(scopes, env, top.scope_mark);
-                                            pop_switches_to(switches, top.switch_mark);
-                                            handlers.items[top_index].phase = HandlerPhase::InCatch;
-                                            handlers.items[top_index].env_mark = env.count;
-                                            handlers.items[top_index].scope_mark = scopes.count;
-                                            handlers.items[top_index].pending_value = saved;
-                                            UnwindOutcome::Jump { pc: top.catch_pc, value: |primitive|::Value::Undefined }
-                                        },
-                                        |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
-                                        |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
-                                    },
+                                true -> {
+                                    pop_scopes_to(scopes, env, top.scope_mark);
+                                    pop_switches_to(switches, top.switch_mark);
+                                    handlers.items[top_index].phase = HandlerPhase::InCatch;
+                                    handlers.items[top_index].env_mark = env.count;
+                                    handlers.items[top_index].scope_mark = scopes.count;
+                                    handlers.items[top_index].pending_value = saved_thrown;
+                                    UnwindOutcome::Jump { pc: top.catch_pc, value: |primitive|::Value::Undefined }
+                                },
                                 false -> UnwindOutcome::Limit
                             },
                         top.finally_pc != 0 ->
                             match top.finally_pc <= pending_length {
-                                true ->
-                                    match |bindings|::save_value(env, env_units, thrown, units) {
-                                        |bindings|::ReadResult::Value { value as saved } -> {
-                                            pop_scopes_to(scopes, env, top.scope_mark);
-                                            pop_switches_to(switches, top.switch_mark);
-                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                            handlers.items[top_index].pending_kind = PendingKind::Throw;
-                                            handlers.items[top_index].pending_value = saved;
-                                            UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
-                                        },
-                                        |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
-                                        |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
-                                    },
+                                true -> {
+                                    pop_scopes_to(scopes, env, top.scope_mark);
+                                    pop_switches_to(switches, top.switch_mark);
+                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                    handlers.items[top_index].pending_kind = PendingKind::Throw;
+                                    handlers.items[top_index].pending_value = saved_thrown;
+                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                },
                                 false -> UnwindOutcome::Limit
                             },
                         _ -> {
                             pop_scopes_to(scopes, env, top.scope_mark);
                             pop_switches_to(switches, top.switch_mark);
                             handlers.count = top_index;
-                            unwind_throw(pending_length, thrown, env, env_units, units, handlers, switches, scopes)
+                            unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
                         }
                     },
                 HandlerPhase::InCatch -> {
@@ -389,24 +534,19 @@ machine unwind_throw(
                     match top.finally_pc != 0 {
                         true ->
                             match top.finally_pc <= pending_length {
-                                true ->
-                                    match |bindings|::save_value(env, env_units, thrown, units) {
-                                        |bindings|::ReadResult::Value { value as saved } -> {
-                                            pop_switches_to(switches, top.switch_mark);
-                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                            handlers.items[top_index].pending_kind = PendingKind::Throw;
-                                            handlers.items[top_index].pending_value = saved;
-                                            UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
-                                        },
-                                        |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
-                                        |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
-                                    },
+                                true -> {
+                                    pop_switches_to(switches, top.switch_mark);
+                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                    handlers.items[top_index].pending_kind = PendingKind::Throw;
+                                    handlers.items[top_index].pending_value = saved_thrown;
+                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                },
                                 false -> UnwindOutcome::Limit
                             },
                         false -> {
                             pop_switches_to(switches, top.switch_mark);
                             handlers.count = top_index;
-                            unwind_throw(pending_length, thrown, env, env_units, units, handlers, switches, scopes)
+                            unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
                         }
                     }
                 },
@@ -414,7 +554,109 @@ machine unwind_throw(
                     pop_scopes_to(scopes, env, top.scope_mark);
                     pop_switches_to(switches, top.switch_mark);
                     handlers.count = top_index;
-                    unwind_throw(pending_length, thrown, env, env_units, units, handlers, switches, scopes)
+                    unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
+                }
+            }
+        },
+        calls.count > 0 -> {
+            let cf_index: u64 = calls.count - 1;
+            let cf: CallFrame = calls.items[cf_index];
+            calls.count = cf_index;
+            pop_scopes_to(scopes, env, cf.scope_mark);
+            pop_switches_to(switches, cf.switch_mark);
+            |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
+            pools.node_base = cf.node_base;
+            pools.frame_base = cf.frame_base;
+            pools.unit_base = cf.caller_unit_base;
+            pools.call_arg_count = cf.arg_base;
+            unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
+        },
+        _ ->
+            match saved_thrown in |primitive|::Value::Function {
+                true -> UnwindOutcome::Unsupported,
+                false ->
+                    match |bindings|::restore_value(env_units, saved_thrown, units) {
+                        |bindings|::ReadResult::Value { value as restored } -> UnwindOutcome::Thrown { value: restored },
+                        |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
+                        |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
+                    }
+            }
+    };
+    outcome
+}
+
+// Unwind active try/finally handlers inside the current function on return.
+// Runs any enclosing finally blocks inside the function before popping the CallFrame.
+machine unwind_return_saved(
+    pending_length: u64,
+    saved_ret: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    handlers: @mutable HandlerStack,
+    switches: @mutable SwitchStack,
+    scopes: @mutable ScopeStack,
+    calls: @CallStack
+) -> UnwindOutcome
+    requires handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    ensures handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length
+    terminates by handlers.count
+    reaches none
+{
+    let h_mark: u64 = current_handler_mark(calls);
+    let outcome: UnwindOutcome = match {
+        calls.count == 0 -> UnwindOutcome::Limit,
+        handlers.count <= h_mark -> UnwindOutcome::ReturnFrame { saved_ret: saved_ret },
+        _ -> {
+            let top_index: u64 = handlers.count - 1;
+            let top: Handler = handlers.items[top_index];
+            match top.phase {
+                HandlerPhase::InTry ->
+                    match top.finally_pc != 0 {
+                        true ->
+                            match top.finally_pc <= pending_length {
+                                true -> {
+                                    pop_scopes_to(scopes, env, top.scope_mark);
+                                    pop_switches_to(switches, top.switch_mark);
+                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                    handlers.items[top_index].pending_kind = PendingKind::Return;
+                                    handlers.items[top_index].pending_value = saved_ret;
+                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                },
+                                false -> UnwindOutcome::Limit
+                            },
+                        false -> {
+                            pop_scopes_to(scopes, env, top.scope_mark);
+                            pop_switches_to(switches, top.switch_mark);
+                            handlers.count = top_index;
+                            unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls)
+                        }
+                    },
+                HandlerPhase::InCatch -> {
+                    pop_scopes_to(scopes, env, top.scope_mark);
+                    |bindings|::pop_to(env, top.env_mark);
+                    match top.finally_pc != 0 {
+                        true ->
+                            match top.finally_pc <= pending_length {
+                                true -> {
+                                    pop_switches_to(switches, top.switch_mark);
+                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                    handlers.items[top_index].pending_kind = PendingKind::Return;
+                                    handlers.items[top_index].pending_value = saved_ret;
+                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                },
+                                false -> UnwindOutcome::Limit
+                            },
+                        false -> {
+                            pop_switches_to(switches, top.switch_mark);
+                            handlers.count = top_index;
+                            unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls)
+                        }
+                    }
+                },
+                HandlerPhase::InFinally -> {
+                    pop_scopes_to(scopes, env, top.scope_mark);
+                    pop_switches_to(switches, top.switch_mark);
+                    handlers.count = top_index;
+                    unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls)
                 }
             }
         }
@@ -433,17 +675,20 @@ machine unwind_jump(
     units: @[u16],
     handlers: @mutable HandlerStack,
     switches: @mutable SwitchStack,
-    scopes: @mutable ScopeStack
+    scopes: @mutable ScopeStack,
+    h_mark: u64,
+    sw_mark: u64,
+    sc_mark: u64
 ) -> UnwindOutcome
-    requires target <= pending_length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length
+    requires target <= pending_length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, sw_mark <= switches.count, sc_mark <= scopes.count
     ensures handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length
     terminates by handlers.count
     reaches none
 {
-    let outcome: UnwindOutcome = match handlers.count == 0 {
+    let outcome: UnwindOutcome = match handlers.count <= h_mark {
         true -> {
-            pop_scopes_for_jump(scopes, env, target);
-            pop_switches_for_jump(switches, target);
+            pop_scopes_for_jump(scopes, env, sc_mark, target);
+            pop_switches_for_jump(switches, sw_mark, target);
             UnwindOutcome::Jump { pc: target, value: previous }
         },
         false -> {
@@ -451,8 +696,8 @@ machine unwind_jump(
             let top: Handler = handlers.items[top_index];
             match target >= top.enter_pc && target < top.exit_pc {
                 true -> {
-                    pop_scopes_for_jump(scopes, env, target);
-                    pop_switches_for_jump(switches, target);
+                    pop_scopes_for_jump(scopes, env, sc_mark, target);
+                    pop_switches_for_jump(switches, sw_mark, target);
                     UnwindOutcome::Jump { pc: target, value: previous }
                 },
                 false ->
@@ -481,7 +726,24 @@ machine unwind_jump(
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
                                     handlers.count = top_index;
-                                    unwind_jump(pending_length, target, previous, env, env_units, units, handlers, switches, scopes)
+                                    match sw_mark <= switches.count && sc_mark <= scopes.count {
+                                        true ->
+                                            unwind_jump(
+                                                pending_length,
+                                                target,
+                                                previous,
+                                                env,
+                                                env_units,
+                                                units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                h_mark,
+                                                sw_mark,
+                                                sc_mark
+                                            ),
+                                        false -> UnwindOutcome::Limit
+                                    }
                                 }
                             },
                         HandlerPhase::InCatch -> {
@@ -508,7 +770,24 @@ machine unwind_jump(
                                 false -> {
                                     pop_switches_to(switches, top.switch_mark);
                                     handlers.count = top_index;
-                                    unwind_jump(pending_length, target, previous, env, env_units, units, handlers, switches, scopes)
+                                    match sw_mark <= switches.count && sc_mark <= scopes.count {
+                                        true ->
+                                            unwind_jump(
+                                                pending_length,
+                                                target,
+                                                previous,
+                                                env,
+                                                env_units,
+                                                units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                h_mark,
+                                                sw_mark,
+                                                sc_mark
+                                            ),
+                                        false -> UnwindOutcome::Limit
+                                    }
                                 }
                             }
                         },
@@ -516,7 +795,11 @@ machine unwind_jump(
                             pop_scopes_to(scopes, env, top.scope_mark);
                             pop_switches_to(switches, top.switch_mark);
                             handlers.count = top_index;
-                            unwind_jump(pending_length, target, previous, env, env_units, units, handlers, switches, scopes)
+                            match sw_mark <= switches.count && sc_mark <= scopes.count {
+                                true ->
+                                    unwind_jump(pending_length, target, previous, env, env_units, units, handlers, switches, scopes, h_mark, sw_mark, sc_mark),
+                                false -> UnwindOutcome::Limit
+                            }
                         }
                     }
             }
@@ -525,596 +808,799 @@ machine unwind_jump(
     outcome
 }
 
-// A normal completion carries the most recent nonempty value. Only a
-// successful expression or if/loop/try/switch statement replaces it; var/let/const
-// initializers and loop conditions preserve the previous completion value and its live
-// string units. Control flow is bounded by an explicit step budget so loops
-// terminate statically and infinite loops fail closed with Result::Limit.
-machine statements(
+machine bind_params(
+    source: @[u8],
+    pending: @[|list|::Span],
+    index: u64,
+    stop_pc: u64,
+    env: @mutable |bindings|::Environment,
+    call_args: @[|primitive|::Value],
+    arg_base: u64,
+    argc: u64
+) -> BindParamsOutcome
+    requires index <= stop_pc, stop_pc <= pending.length
+    terminates by stop_pc - index
+    reaches none
+{
+    let outcome: BindParamsOutcome = match {
+        index == stop_pc -> BindParamsOutcome::Ready { body_pc: index },
+        !(pending[index].kind in |list|::Kind::FuncParam) -> BindParamsOutcome::Ready { body_pc: index },
+        _ -> {
+            let item: |list|::Span = pending[index];
+            let p_idx: u64 = item.target;
+            match {
+                item.stop <= item.start || item.stop > source.length -> BindParamsOutcome::Limit,
+                _ -> {
+                    let arg_val: |primitive|::Value = match p_idx < argc && arg_base <= call_args.length && p_idx < call_args.length - arg_base {
+                        true -> call_args[arg_base + p_idx],
+                        false -> |primitive|::Value::Undefined
+                    };
+                    match |bindings|::bind_param(env, @source[item.start..item.stop], arg_val) {
+                        |bindings|::Outcome::Ready -> bind_params(source, pending, index + 1, stop_pc, env, call_args, arg_base, argc),
+                        |bindings|::Outcome::Unsupported -> BindParamsOutcome::Unsupported { offset: item.start },
+                        |bindings|::Outcome::Limit -> BindParamsOutcome::Limit
+                    }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+// Compute the scratch offset in units[unit_base..] for evaluating statement item's expression.
+// Statements that preserve previous keep previous's live string in units[unit_base..expr_unit_base].
+machine expr_unit_offset(
+    kind: |list|::Kind,
+    previous: |primitive|::Value,
+    unit_base: u64
+) -> u64
+    reaches none
+{
+    let preserve: bool8 = (kind in |list|::Kind::LexInit) || (kind in |list|::Kind::Init) || (kind in |list|::Kind::LoopBranch) || (kind in |list|::Kind::LoopBack);
+    let extra: u64 = match preserve {
+        true ->
+            match previous {
+                |primitive|::Value::String { start as _, stop as end } -> end,
+                _ -> 0
+            },
+        false -> 0
+    };
+    transition extra <= 0xffffffffffffffff - unit_base {
+        true -> unit_base + extra,
+        false -> 0xffffffffffffffff
+    }
+}
+
+data ExprDone [copy] {
+    case Next(pc: u64, previous: |primitive|::Value);
+    case ReturnFrame(saved_ret: |primitive|::Value);
+    case Finish(result: Result);
+}
+
+// Complete a statement after its expression finished evaluating to current (in units[expr_unit_base..]).
+machine complete_expr(
     source: @[u8],
     pending: @[|list|::Span],
     pc: u64,
     previous: |primitive|::Value,
+    current: |primitive|::Value,
+    expr_unit_base: u64,
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
     handlers: @mutable HandlerStack,
     switches: @mutable SwitchStack,
     scopes: @mutable ScopeStack,
-    nodes: @mutable [|tree|::Node],
-    frames: @mutable [|expression|::Frame],
-    units: @mutable [u16],
-    fuel: u64
-) -> Result
-    requires pc <= pending.length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length
-    terminates by fuel
+    calls: @mutable CallStack,
+    pools: @mutable VmPools,
+    units: @mutable [u16]
+) -> ExprDone
+    requires pc < pending.length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    ensures handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
     reaches none
 {
-    let limit: Result = Result::Limit;
-    let result: Result = match {
-        pc == pending.length -> Result::Normal { value: previous },
-        fuel == 0 -> limit,
-        _ -> {
-            let item: |list|::Span = pending[pc];
+    let item: |list|::Span = pending[pc];
+    let limit: ExprDone = ExprDone::Finish { result: Result::Limit };
+    let done: ExprDone = match expr_unit_base > units.length {
+        true -> limit,
+        false ->
             match item.kind {
-                |list|::Kind::Declare ->
-                    statements(source, pending, pc + 1, previous, env, env_units, handlers, switches, scopes, nodes, frames, units, fuel - 1),
-                |list|::Kind::LexDeclare ->
-                    statements(source, pending, pc + 1, previous, env, env_units, handlers, switches, scopes, nodes, frames, units, fuel - 1),
-                |list|::Kind::ScopeEnter ->
-                    match item.start == 0 {
-                        true -> statements(source, pending, pc + 1, previous, env, env_units, handlers, switches, scopes, nodes, frames, units, fuel - 1),
-                        false ->
-                            match {
-                                item.target <= pc || item.target > pending.length || scopes.count >= scopes.items.length -> limit,
-                                _ -> {
-                                    let slot: u64 = scopes.count;
-                                    scopes.items[slot] = ScopeFrame { enter_pc: pc, exit_pc: item.target, env_mark: env.count };
-                                    scopes.count = slot + 1;
-                                    let hoisted: Result = hoist_scope(source, pending, pc + 1, item.target, env);
-                                    match hoisted in Result::Normal {
-                                        true ->
-                                            statements(
-                                                source,
-                                                pending,
-                                                pc + 1,
-                                                previous,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            ),
-                                        false -> hoisted
-                                    }
-                                }
-                            }
-                    },
-                |list|::Kind::ScopeExit ->
-                    match item.start == 0 {
-                        true -> statements(source, pending, pc + 1, previous, env, env_units, handlers, switches, scopes, nodes, frames, units, fuel - 1),
-                        false ->
-                            match scopes.count == 0 {
-                                true -> limit,
-                                false -> {
-                                    pop_scopes_to(scopes, env, scopes.count - 1);
-                                    statements(source, pending, pc + 1, previous, env, env_units, handlers, switches, scopes, nodes, frames, units, fuel - 1)
-                                }
-                            }
-                    },
+                |list|::Kind::Expression -> ExprDone::Next { pc: pc + 1, previous: current },
+                |list|::Kind::Init -> ExprDone::Next { pc: pc + 1, previous: previous },
                 |list|::Kind::LexInit ->
                     match item.target >= pending.length {
                         true -> limit,
                         false -> {
                             let decl: |list|::Span = pending[item.target];
-                            match {
-                                decl.stop <= decl.start || decl.stop > source.length -> limit,
-                                item.start == 0 && item.stop == 0 ->
-                                    match |bindings|::init_lexical(env, env_units, @source[decl.start..decl.stop], |primitive|::Value::Undefined, @units[..]) {
-                                        |bindings|::Outcome::Ready ->
-                                            statements(
-                                                source,
-                                                pending,
-                                                pc + 1,
-                                                previous,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            ),
-                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: decl.start },
+                            match decl.stop <= decl.start || decl.stop > source.length {
+                                true -> limit,
+                                false ->
+                                    match |bindings|::init_lexical(env, env_units, @source[decl.start..decl.stop], current, @units[expr_unit_base..]) {
+                                        |bindings|::Outcome::Ready -> ExprDone::Next { pc: pc + 1, previous: previous },
+                                        |bindings|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: decl.start } },
                                         |bindings|::Outcome::Limit -> limit
-                                    },
-                                _ -> {
-                                    let start: u64 = item.start;
-                                    let stop: u64 = item.stop;
-                                    let scratch_start: u64 = match previous {
-                                        |primitive|::Value::String { start as _, stop as end } -> end,
-                                        _ -> 0
-                                    };
-                                    match {
-                                        stop <= start || stop > source.length || scratch_start > units.length -> limit,
-                                        _ ->
-                                            match |expression|::evaluate_env::<|text|::defer>(
-                                                    env,
-                                                    env_units,
-                                                    @source[start..stop],
-                                                    nodes,
-                                                    frames,
-                                                    @mutable units[scratch_start..]
-                                                ) {
-                                                |expression|::Result::Ready { value as current } ->
-                                                    match |bindings|::init_lexical(
-                                                            env,
-                                                            env_units,
-                                                            @source[decl.start..decl.stop],
-                                                            current,
-                                                            @units[scratch_start..]
-                                                        ) {
-                                                        |bindings|::Outcome::Ready ->
-                                                            statements(
-                                                                source,
-                                                                pending,
-                                                                pc + 1,
-                                                                previous,
-                                                                env,
-                                                                env_units,
-                                                                handlers,
-                                                                switches,
-                                                                scopes,
-                                                                nodes,
-                                                                frames,
-                                                                units,
-                                                                fuel - 1
-                                                            ),
-                                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: decl.start },
-                                                        |bindings|::Outcome::Limit -> limit
-                                                    },
-                                                |expression|::Result::Limit -> limit,
-                                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
-                                                |expression|::Result::Unsupported { offset } ->
-                                                    match offset <= stop - start {
-                                                        true -> Result::Unsupported { offset: start + offset },
-                                                        false -> limit
-                                                    }
-                                            }
                                     }
-                                }
                             }
                         }
                     },
-                |list|::Kind::Clear ->
-                    statements(
-                        source,
-                        pending,
-                        pc + 1,
-                        |primitive|::Value::Undefined,
-                        env,
-                        env_units,
-                        handlers,
-                        switches,
-                        scopes,
-                        nodes,
-                        frames,
-                        units,
-                        fuel - 1
-                    ),
-                |list|::Kind::Jump ->
+                |list|::Kind::Branch ->
+                    match {
+                        item.target <= pc || item.target > pending.length -> limit,
+                        |primitive|::truthy(current) -> ExprDone::Next { pc: pc + 1, previous: |primitive|::Value::Undefined },
+                        _ -> ExprDone::Next { pc: item.target, previous: |primitive|::Value::Undefined }
+                    },
+                |list|::Kind::LoopBranch ->
                     match {
                         item.target > pending.length -> limit,
+                        |primitive|::truthy(current) -> ExprDone::Next { pc: pc + 1, previous: previous },
+                        _ -> ExprDone::Next { pc: item.target, previous: previous }
+                    },
+                |list|::Kind::LoopBack ->
+                    match {
+                        item.target > pending.length -> limit,
+                        |primitive|::truthy(current) -> ExprDone::Next { pc: item.target, previous: previous },
+                        _ -> ExprDone::Next { pc: pc + 1, previous: previous }
+                    },
+                |list|::Kind::SwitchEnter ->
+                    match {
+                        item.target > pending.length || switches.count >= switches.items.length -> limit,
                         _ ->
-                            match unwind_jump(pending.length, item.target, previous, env, env_units, @units[..], handlers, switches, scopes) {
-                                UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
-                                    match next_pc <= pending.length {
-                                        true ->
-                                            statements(
-                                                source,
-                                                pending,
-                                                next_pc,
-                                                next_value,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            ),
-                                        false -> limit
-                                    },
-                                UnwindOutcome::Thrown { value as thrown } -> Result::Thrown { value: thrown },
-                                UnwindOutcome::Unsupported -> Result::Unsupported { offset: item.start },
-                                UnwindOutcome::Limit -> limit
+                            match |bindings|::save_value(env, env_units, current, @units[expr_unit_base..]) {
+                                |bindings|::ReadResult::Value { value as saved } -> {
+                                    let slot: u64 = switches.count;
+                                    switches.items[slot] = SwitchFrame {
+                                        enter_pc: pc,
+                                        exit_pc: item.target,
+                                        value: saved,
+                                        matching: true
+                                    };
+                                    switches.count = slot + 1;
+                                    ExprDone::Next { pc: pc + 1, previous: |primitive|::Value::Undefined }
+                                },
+                                |bindings|::ReadResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                |bindings|::ReadResult::Limit -> limit
                             }
                     },
-                |list|::Kind::SwitchEnter -> {
-                    let start: u64 = item.start;
-                    let stop: u64 = item.stop;
-                    match {
-                        stop <= start || stop > source.length || item.target > pending.length || switches.count >= switches.items.length -> limit,
-                        _ ->
-                            match |expression|::evaluate_env::<|text|::defer>(env, env_units, @source[start..stop], nodes, frames, units) {
-                                |expression|::Result::Ready { value as current } ->
-                                    match |bindings|::save_value(env, env_units, current, @units[..]) {
-                                        |bindings|::ReadResult::Value { value as saved } -> {
-                                            let slot: u64 = switches.count;
-                                            switches.items[slot] = SwitchFrame {
-                                                enter_pc: pc,
-                                                exit_pc: item.target,
-                                                value: saved,
-                                                matching: true
-                                            };
-                                            switches.count = slot + 1;
-                                            statements(
-                                                source,
-                                                pending,
-                                                pc + 1,
-                                                |primitive|::Value::Undefined,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            )
-                                        },
-                                        |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: start },
-                                        |bindings|::ReadResult::Limit -> limit
-                                    },
-                                |expression|::Result::Limit -> limit,
-                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
-                                |expression|::Result::Unsupported { offset } ->
-                                    match offset <= stop - start {
-                                        true -> Result::Unsupported { offset: start + offset },
-                                        false -> limit
-                                    }
-                            }
-                    }
-                },
                 |list|::Kind::SwitchCase ->
-                    match switches.count == 0 {
+                    match switches.count == 0 || item.target > pending.length {
                         true -> limit,
                         false -> {
                             let top_index: u64 = switches.count - 1;
-                            match switches.items[top_index].matching {
-                                false ->
-                                    statements(source, pending, pc + 1, previous, env, env_units, handlers, switches, scopes, nodes, frames, units, fuel - 1),
+                            match strict_equal_saved(switches.items[top_index].value, @env_units[..], current, @units[expr_unit_base..]) {
                                 true -> {
-                                    let start: u64 = item.start;
-                                    let stop: u64 = item.stop;
-                                    match {
-                                        stop <= start || stop > source.length || item.target > pending.length -> limit,
-                                        _ ->
-                                            match |expression|::evaluate_env::<|text|::defer>(env, env_units, @source[start..stop], nodes, frames, units) {
-                                                |expression|::Result::Ready { value as current } ->
-                                                    match strict_equal_saved(switches.items[top_index].value, @env_units[..], current, @units[..]) {
-                                                        true -> {
-                                                            switches.items[top_index].matching = false;
-                                                            statements(
-                                                                source,
-                                                                pending,
-                                                                pc + 1,
-                                                                |primitive|::Value::Undefined,
-                                                                env,
-                                                                env_units,
-                                                                handlers,
-                                                                switches,
-                                                                scopes,
-                                                                nodes,
-                                                                frames,
-                                                                units,
-                                                                fuel - 1
-                                                            )
-                                                        },
-                                                        false ->
-                                                            statements(
-                                                                source,
-                                                                pending,
-                                                                item.target,
-                                                                |primitive|::Value::Undefined,
-                                                                env,
-                                                                env_units,
-                                                                handlers,
-                                                                switches,
-                                                                scopes,
-                                                                nodes,
-                                                                frames,
-                                                                units,
-                                                                fuel - 1
-                                                            )
-                                                    },
-                                                |expression|::Result::Limit -> limit,
-                                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
-                                                |expression|::Result::Unsupported { offset } ->
-                                                    match offset <= stop - start {
-                                                        true -> Result::Unsupported { offset: start + offset },
-                                                        false -> limit
-                                                    }
-                                            }
-                                    }
-                                }
+                                    switches.items[top_index].matching = false;
+                                    ExprDone::Next { pc: pc + 1, previous: |primitive|::Value::Undefined }
+                                },
+                                false -> ExprDone::Next { pc: item.target, previous: |primitive|::Value::Undefined }
                             }
                         }
                     },
-                |list|::Kind::SwitchDefault ->
-                    match switches.count == 0 {
-                        true -> limit,
-                        false -> {
-                            switches.items[switches.count - 1].matching = false;
-                            statements(source, pending, pc + 1, previous, env, env_units, handlers, switches, scopes, nodes, frames, units, fuel - 1)
-                        }
+                |list|::Kind::Throw ->
+                    match |bindings|::save_value(env, env_units, current, @units[expr_unit_base..]) {
+                        |bindings|::ReadResult::Value { value as saved_thrown } ->
+                            match unwind_throw_saved(pending.length, saved_thrown, env, @env_units[..], units, handlers, switches, scopes, calls, pools, 128) {
+                                UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                    match next_pc <= pending.length {
+                                        true -> ExprDone::Next { pc: next_pc, previous: next_value },
+                                        false -> limit
+                                    },
+                                UnwindOutcome::Thrown { value as thrown } -> ExprDone::Finish { result: Result::Thrown { value: thrown } },
+                                UnwindOutcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                _ -> limit
+                            },
+                        |bindings|::ReadResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                        |bindings|::ReadResult::Limit -> limit
                     },
-                |list|::Kind::SwitchEnd ->
-                    match switches.count == 0 {
-                        true -> limit,
-                        false -> {
-                            switches.count = switches.count - 1;
-                            statements(source, pending, pc + 1, previous, env, env_units, handlers, switches, scopes, nodes, frames, units, fuel - 1)
-                        }
+                |list|::Kind::Return ->
+                    match |bindings|::save_value(env, env_units, current, @units[expr_unit_base..]) {
+                        |bindings|::ReadResult::Value { value as saved_ret } ->
+                            match unwind_return_saved(pending.length, saved_ret, env, handlers, switches, scopes, calls) {
+                                UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                    match next_pc <= pending.length {
+                                        true -> ExprDone::Next { pc: next_pc, previous: next_value },
+                                        false -> limit
+                                    },
+                                UnwindOutcome::ReturnFrame { saved_ret as ret_val } -> ExprDone::ReturnFrame { saved_ret: ret_val },
+                                UnwindOutcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                _ -> limit
+                            },
+                        |bindings|::ReadResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                        |bindings|::ReadResult::Limit -> limit
                     },
-                |list|::Kind::TryEnter ->
-                    match {
-                        handlers.count >= handlers.items.length || item.start > pending.length || item.stop > pending.length || item.target > pending.length ->
-                            limit,
-                        _ -> {
-                            let slot: u64 = handlers.count;
-                            handlers.items[slot] = Handler {
-                                phase: HandlerPhase::InTry,
-                                enter_pc: pc,
-                                catch_pc: item.start,
-                                finally_pc: item.stop,
-                                exit_pc: item.target,
-                                env_mark: env.count,
-                                switch_mark: switches.count,
-                                scope_mark: scopes.count,
-                                pending_kind: PendingKind::None,
-                                pending_value: |primitive|::Value::Undefined,
-                                pending_target: 0
-                            };
-                            handlers.count = slot + 1;
+                _ -> limit
+            }
+    };
+    done
+}
+
+// Handle the outcome of start_expr or resume_expr: either enter a callee function,
+// complete the statement, or fail closed.
+machine dispatch_expr(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    expr_unit_base: u64,
+    stepped: |expression|::StepResult,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    handlers: @mutable HandlerStack,
+    switches: @mutable SwitchStack,
+    scopes: @mutable ScopeStack,
+    calls: @mutable CallStack,
+    pools: @mutable VmPools,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [|expression|::Frame],
+    units: @mutable [u16],
+    fuel: u64
+) -> Result
+    requires pc < pending.length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    terminates by fuel
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let limit: Result = Result::Limit;
+    let result: Result = match {
+        fuel == 0 -> limit,
+        _ ->
+            match stepped {
+                |expression|::StepResult::Ready { value as current } ->
+                    match complete_expr(source, pending, pc, previous, current, expr_unit_base, env, env_units, handlers, switches, scopes, calls, pools, units) {
+                        ExprDone::Next { pc as next_pc, previous as next_prev } ->
+                            match next_pc <= pending.length {
+                                true ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        next_pc,
+                                        next_prev,
+                                        ExecMode::Fetch,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
+                                false -> limit
+                            },
+                        ExprDone::ReturnFrame { saved_ret } ->
                             statements(
                                 source,
                                 pending,
-                                pc + 1,
+                                pc,
                                 |primitive|::Value::Undefined,
+                                ExecMode::ResumeCall { saved_ret: saved_ret },
                                 env,
                                 env_units,
                                 handlers,
                                 switches,
                                 scopes,
+                                calls,
+                                pools,
                                 nodes,
                                 frames,
                                 units,
                                 fuel - 1
-                            )
-                        }
+                            ),
+                        ExprDone::Finish { result as finished } -> finished
                     },
-                |list|::Kind::TryEnd ->
-                    match handlers.count == 0 {
+                |expression|::StepResult::Call { callee, arg_base, argc, node_count, depth, cursor, offset } ->
+                    match callee {
+                        |primitive|::Value::Function { pc as fn_pc, env_id as decl_env } ->
+                            match {
+                                fn_pc >= pending.length || !(pending[fn_pc].kind in |list|::Kind::FuncEnter) -> limit,
+                                pending[fn_pc].target <= fn_pc || pending[fn_pc].target > pending.length -> limit,
+                                pending[fn_pc].target -1 <= fn_pc -> limit,
+                                calls.count >= calls.items.length -> limit,
+                                pools.node_base > nodes.length || node_count > nodes.length - pools.node_base -> limit,
+                                pools.frame_base > frames.length || depth > frames.length - pools.frame_base -> limit,
+                                expr_unit_base > units.length || cursor > units.length - expr_unit_base -> limit,
+                                !|bindings|::is_env_alive(env, decl_env) ->
+                                    match item.stop >= item.start && item.stop <= source.length && offset <= item.stop - item.start {
+                                        true -> Result::Unsupported { offset: item.start + offset },
+                                        false -> Result::Unsupported { offset: item.start }
+                                    },
+                                _ -> {
+                                    let caller_env_id: u64 = env.current_env;
+                                    let env_mark: u64 = env.count;
+                                    match |bindings|::enter_env(env, decl_env) {
+                                        |bindings|::Outcome::Ready -> {
+                                            let callee_env_id: u64 = env.current_env;
+                                            let cf_slot: u64 = calls.count;
+                                            calls.items[cf_slot] = CallFrame {
+                                                pc: pc,
+                                                caller_previous: previous,
+                                                node_base: pools.node_base,
+                                                node_count: node_count,
+                                                frame_base: pools.frame_base,
+                                                expr_depth: depth,
+                                                expr_cursor: cursor,
+                                                caller_unit_base: pools.unit_base,
+                                                expr_unit_base: expr_unit_base,
+                                                arg_base: arg_base,
+                                                caller_env_id: caller_env_id,
+                                                callee_env_id: callee_env_id,
+                                                env_mark: env_mark,
+                                                handler_mark: handlers.count,
+                                                switch_mark: switches.count,
+                                                scope_mark: scopes.count
+                                            };
+                                            calls.count = cf_slot + 1;
+                                            pools.node_base = pools.node_base + node_count;
+                                            pools.frame_base = pools.frame_base + depth;
+                                            pools.unit_base = expr_unit_base + cursor;
+                                            let func_end_pc: u64 = pending[fn_pc].target -1;
+                                            match bind_params(source, pending, fn_pc + 1, func_end_pc, env, @pools.call_args[..], arg_base, argc) {
+                                                BindParamsOutcome::Ready { body_pc } ->
+                                                    match body_pc <= func_end_pc {
+                                                        true -> {
+                                                            let v_hoist: Result = hoist_vars(source, pending, body_pc, func_end_pc, env);
+                                                            match v_hoist in Result::Normal {
+                                                                true -> {
+                                                                    let f_hoist: Result = hoist_funcs(source, pending, body_pc, func_end_pc, env);
+                                                                    match f_hoist in Result::Normal {
+                                                                        true -> {
+                                                                            let l_hoist: Result = hoist_scope(source, pending, body_pc, func_end_pc, env);
+                                                                            match l_hoist in Result::Normal {
+                                                                                true ->
+                                                                                    statements(
+                                                                                        source,
+                                                                                        pending,
+                                                                                        body_pc,
+                                                                                        |primitive|::Value::Undefined,
+                                                                                        ExecMode::Fetch,
+                                                                                        env,
+                                                                                        env_units,
+                                                                                        handlers,
+                                                                                        switches,
+                                                                                        scopes,
+                                                                                        calls,
+                                                                                        pools,
+                                                                                        nodes,
+                                                                                        frames,
+                                                                                        units,
+                                                                                        fuel - 1
+                                                                                    ),
+                                                                                false -> l_hoist
+                                                                            }
+                                                                        },
+                                                                        false -> f_hoist
+                                                                    }
+                                                                },
+                                                                false -> v_hoist
+                                                            }
+                                                        },
+                                                        false -> limit
+                                                    },
+                                                BindParamsOutcome::Unsupported { offset as p_off } -> Result::Unsupported { offset: p_off },
+                                                BindParamsOutcome::Limit -> limit
+                                            }
+                                        },
+                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                        |bindings|::Outcome::Limit -> limit
+                                    }
+                                }
+                            },
+                        _ ->
+                            match item.stop >= item.start && item.stop <= source.length && offset <= item.stop - item.start {
+                                true -> Result::Unsupported { offset: item.start + offset },
+                                false -> Result::Unsupported { offset: item.start }
+                            }
+                    },
+                |expression|::StepResult::Limit -> limit,
+                // Only whole-Script recognition owns syntax errors.
+                // A statement boundary we cannot lower is a gap.
+                |expression|::StepResult::Invalid { offset as _ } -> Result::Unsupported { offset: item.start },
+                |expression|::StepResult::Unsupported { offset } ->
+                    match item.stop >= item.start && offset <= item.stop - item.start {
+                        true -> Result::Unsupported { offset: item.start + offset },
+                        false -> limit
+                    }
+            }
+    };
+    result
+}
+
+// A normal completion carries the most recent nonempty value. Only a
+// successful expression or if/loop/try/switch statement replaces it; var/let/const
+// initializers and loop conditions preserve the previous completion value and its live
+// string units. Control flow is bounded by an explicit step budget so loops and
+// recursion terminate statically and fail closed with Result::Limit.
+machine statements(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    mode: ExecMode,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    handlers: @mutable HandlerStack,
+    switches: @mutable SwitchStack,
+    scopes: @mutable ScopeStack,
+    calls: @mutable CallStack,
+    pools: @mutable VmPools,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [|expression|::Frame],
+    units: @mutable [u16],
+    fuel: u64
+) -> Result
+    requires pc <= pending.length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    terminates by fuel
+    reaches none
+{
+    let limit: Result = Result::Limit;
+    let result: Result = match fuel == 0 {
+        true -> limit,
+        false ->
+            match mode {
+                ExecMode::ResumeCall { saved_ret } ->
+                    match calls.count == 0 {
                         true -> limit,
                         false -> {
-                            let top_index: u64 = handlers.count - 1;
-                            let top: Handler = handlers.items[top_index];
-                            match top.phase in HandlerPhase::InTry {
-                                false -> limit,
-                                true ->
-                                    match top.finally_pc != 0 {
-                                        true ->
-                                            match top.finally_pc <= pending.length {
-                                                true ->
-                                                    match |bindings|::save_value(env, env_units, previous, @units[..]) {
-                                                        |bindings|::ReadResult::Value { value as saved } -> {
-                                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                                            handlers.items[top_index].pending_kind = PendingKind::Normal;
-                                                            handlers.items[top_index].pending_value = saved;
-                                                            statements(
-                                                                source,
-                                                                pending,
-                                                                top.finally_pc,
-                                                                |primitive|::Value::Undefined,
-                                                                env,
-                                                                env_units,
-                                                                handlers,
-                                                                switches,
-                                                                scopes,
-                                                                nodes,
-                                                                frames,
-                                                                units,
-                                                                fuel - 1
-                                                            )
-                                                        },
-                                                        |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
-                                                        |bindings|::ReadResult::Limit -> limit
-                                                    },
-                                                false -> limit
-                                            },
-                                        false ->
-                                            match top.exit_pc <= pending.length {
-                                                true -> {
-                                                    handlers.count = top_index;
-                                                    statements(
+                            let cf_index: u64 = calls.count - 1;
+                            let cf: CallFrame = calls.items[cf_index];
+                            calls.count = cf_index;
+                            pop_scopes_to(scopes, env, cf.scope_mark);
+                            pop_switches_to(switches, cf.switch_mark);
+                            |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
+                            pools.node_base = cf.node_base;
+                            pools.frame_base = cf.frame_base;
+                            pools.unit_base = cf.caller_unit_base;
+                            pools.call_arg_count = cf.arg_base;
+                            match {
+                                cf.pc >= pending.length || cf.node_base > nodes.length || cf.node_count > nodes.length - cf.node_base -> limit,
+                                cf.frame_base > frames.length || cf.expr_unit_base > units.length -> limit,
+                                _ -> {
+                                    let caller_item: |list|::Span = pending[cf.pc];
+                                    match caller_item.stop <= caller_item.start || caller_item.stop > source.length {
+                                        true -> limit,
+                                        false -> {
+                                            mutable cursor: u64 = cf.expr_cursor;
+                                            match |bindings|::restore_value_at(@env_units[..], saved_ret, @mutable units[cf.expr_unit_base..], @mutable cursor) {
+                                                |bindings|::ReadResult::Value { value as restored_ret } -> {
+                                                    let stepped: |expression|::StepResult = |expression|::resume_expr::<|text|::defer>(
+                                                        env,
+                                                        env_units,
+                                                        @source[caller_item.start..caller_item.stop],
+                                                        @nodes[cf.node_base..cf.node_base + cf.node_count],
+                                                        @mutable frames[cf.frame_base..],
+                                                        @mutable units[cf.expr_unit_base..],
+                                                        cursor,
+                                                        @mutable pools.call_args[..],
+                                                        @mutable pools.call_arg_count,
+                                                        cf.expr_depth,
+                                                        restored_ret
+                                                    );
+                                                    dispatch_expr(
                                                         source,
                                                         pending,
-                                                        top.exit_pc,
-                                                        previous,
+                                                        cf.pc,
+                                                        cf.caller_previous,
+                                                        cf.expr_unit_base,
+                                                        stepped,
                                                         env,
                                                         env_units,
                                                         handlers,
                                                         switches,
                                                         scopes,
+                                                        calls,
+                                                        pools,
                                                         nodes,
                                                         frames,
                                                         units,
                                                         fuel - 1
                                                     )
                                                 },
-                                                false -> limit
+                                                |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: caller_item.start },
+                                                |bindings|::ReadResult::Limit -> limit
                                             }
-                                    }
-                            }
-                        }
-                    },
-                |list|::Kind::CatchEnter ->
-                    match handlers.count == 0 {
-                        true -> limit,
-                        false -> {
-                            let top_index: u64 = handlers.count - 1;
-                            let top: Handler = handlers.items[top_index];
-                            match top.phase in HandlerPhase::InCatch {
-                                false -> limit,
-                                true ->
-                                    match item.stop > item.start {
-                                        true ->
-                                            match item.stop <= source.length {
-                                                true ->
-                                                    match |bindings|::push_local(env, @source[item.start..item.stop], top.pending_value) {
-                                                        |bindings|::Outcome::Ready ->
-                                                            statements(
-                                                                source,
-                                                                pending,
-                                                                pc + 1,
-                                                                |primitive|::Value::Undefined,
-                                                                env,
-                                                                env_units,
-                                                                handlers,
-                                                                switches,
-                                                                scopes,
-                                                                nodes,
-                                                                frames,
-                                                                units,
-                                                                fuel - 1
-                                                            ),
-                                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
-                                                        |bindings|::Outcome::Limit -> limit
-                                                    },
-                                                false -> limit
-                                            },
-                                        false ->
-                                            statements(
-                                                source,
-                                                pending,
-                                                pc + 1,
-                                                |primitive|::Value::Undefined,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            )
-                                    }
-                            }
-                        }
-                    },
-                |list|::Kind::CatchEnd ->
-                    match handlers.count == 0 {
-                        true -> limit,
-                        false -> {
-                            let top_index: u64 = handlers.count - 1;
-                            let top: Handler = handlers.items[top_index];
-                            match top.phase in HandlerPhase::InCatch {
-                                false -> limit,
-                                true -> {
-                                    |bindings|::pop_to(env, top.env_mark);
-                                    match top.finally_pc != 0 {
-                                        true ->
-                                            match top.finally_pc <= pending.length {
-                                                true ->
-                                                    match |bindings|::save_value(env, env_units, previous, @units[..]) {
-                                                        |bindings|::ReadResult::Value { value as saved } -> {
-                                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                                            handlers.items[top_index].pending_kind = PendingKind::Normal;
-                                                            handlers.items[top_index].pending_value = saved;
-                                                            statements(
-                                                                source,
-                                                                pending,
-                                                                top.finally_pc,
-                                                                |primitive|::Value::Undefined,
-                                                                env,
-                                                                env_units,
-                                                                handlers,
-                                                                switches,
-                                                                scopes,
-                                                                nodes,
-                                                                frames,
-                                                                units,
-                                                                fuel - 1
-                                                            )
-                                                        },
-                                                        |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
-                                                        |bindings|::ReadResult::Limit -> limit
-                                                    },
-                                                false -> limit
-                                            },
-                                        false ->
-                                            match top.exit_pc <= pending.length {
-                                                true -> {
-                                                    handlers.count = top_index;
-                                                    statements(
-                                                        source,
-                                                        pending,
-                                                        top.exit_pc,
-                                                        previous,
-                                                        env,
-                                                        env_units,
-                                                        handlers,
-                                                        switches,
-                                                        scopes,
-                                                        nodes,
-                                                        frames,
-                                                        units,
-                                                        fuel - 1
-                                                    )
-                                                },
-                                                false -> limit
-                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     },
-                |list|::Kind::FinallyEnd ->
-                    match handlers.count == 0 {
-                        true -> limit,
+                ExecMode::Fetch ->
+                    match pc == pending.length {
+                        true ->
+                            match previous in |primitive|::Value::Function {
+                                true -> Result::Unsupported { offset: 0 },
+                                false -> Result::Normal { value: previous }
+                            },
                         false -> {
-                            let top_index: u64 = handlers.count - 1;
-                            let top: Handler = handlers.items[top_index];
-                            match top.phase in HandlerPhase::InFinally {
-                                false -> limit,
-                                true -> {
-                                    handlers.count = top_index;
-                                    match |bindings|::restore_value(@env_units[..], top.pending_value, units) {
-                                        |bindings|::ReadResult::Value { value as restored } ->
-                                            match top.pending_kind {
-                                                PendingKind::Normal ->
-                                                    match top.exit_pc <= pending.length {
+                            let item: |list|::Span = pending[pc];
+                            match item.kind {
+                                |list|::Kind::Declare ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        pc + 1,
+                                        previous,
+                                        ExecMode::Fetch,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
+                                |list|::Kind::LexDeclare ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        pc + 1,
+                                        previous,
+                                        ExecMode::Fetch,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
+                                |list|::Kind::FuncParam ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        pc + 1,
+                                        previous,
+                                        ExecMode::Fetch,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
+                                |list|::Kind::FuncEnter ->
+                                    match item.target > pc && item.target <= pending.length {
+                                        true ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                item.target,
+                                                previous,
+                                                ExecMode::Fetch,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
+                                        false -> limit
+                                    },
+                                |list|::Kind::BlockFuncEnter -> Result::Unsupported { offset: item.start },
+                                |list|::Kind::FuncEnd ->
+                                    match unwind_return_saved(pending.length, |primitive|::Value::Undefined, env, handlers, switches, scopes, calls) {
+                                        UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                            match next_pc <= pending.length {
+                                                true ->
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        next_pc,
+                                                        next_value,
+                                                        ExecMode::Fetch,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    ),
+                                                false -> limit
+                                            },
+                                        UnwindOutcome::ReturnFrame { saved_ret } ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc,
+                                                |primitive|::Value::Undefined,
+                                                ExecMode::ResumeCall { saved_ret: saved_ret },
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
+                                        UnwindOutcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                        _ -> limit
+                                    },
+                                |list|::Kind::ScopeEnter ->
+                                    match item.start == 0 {
+                                        true ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc + 1,
+                                                previous,
+                                                ExecMode::Fetch,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
+                                        false ->
+                                            match {
+                                                item.target <= pc || item.target > pending.length || scopes.count >= scopes.items.length -> limit,
+                                                _ -> {
+                                                    let slot: u64 = scopes.count;
+                                                    scopes.items[slot] = ScopeFrame { enter_pc: pc, exit_pc: item.target, env_mark: env.count };
+                                                    scopes.count = slot + 1;
+                                                    let hoisted: Result = hoist_scope(source, pending, pc + 1, item.target, env);
+                                                    match hoisted in Result::Normal {
                                                         true ->
                                                             statements(
                                                                 source,
                                                                 pending,
-                                                                top.exit_pc,
-                                                                restored,
+                                                                pc + 1,
+                                                                previous,
+                                                                ExecMode::Fetch,
                                                                 env,
                                                                 env_units,
                                                                 handlers,
                                                                 switches,
                                                                 scopes,
+                                                                calls,
+                                                                pools,
+                                                                nodes,
+                                                                frames,
+                                                                units,
+                                                                fuel - 1
+                                                            ),
+                                                        false -> hoisted
+                                                    }
+                                                }
+                                            }
+                                    },
+                                |list|::Kind::ScopeExit ->
+                                    match item.start == 0 {
+                                        true ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc + 1,
+                                                previous,
+                                                ExecMode::Fetch,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
+                                        false ->
+                                            match scopes.count == 0 {
+                                                true -> limit,
+                                                false -> {
+                                                    pop_scopes_to(scopes, env, scopes.count - 1);
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        pc + 1,
+                                                        previous,
+                                                        ExecMode::Fetch,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    )
+                                                }
+                                            }
+                                    },
+                                |list|::Kind::Clear ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        pc + 1,
+                                        |primitive|::Value::Undefined,
+                                        ExecMode::Fetch,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
+                                |list|::Kind::Jump -> {
+                                    let h_mark: u64 = current_handler_mark(calls);
+                                    let sw_mark: u64 = current_switch_mark(calls);
+                                    let sc_mark: u64 = current_scope_mark(calls);
+                                    match {
+                                        item.target > pending.length || pools.unit_base > units.length || sw_mark > switches.count || sc_mark > scopes.count ->
+                                            limit,
+                                        _ ->
+                                            match unwind_jump(
+                                                    pending.length,
+                                                    item.target,
+                                                    previous,
+                                                    env,
+                                                    env_units,
+                                                    @units[pools.unit_base..],
+                                                    handlers,
+                                                    switches,
+                                                    scopes,
+                                                    h_mark,
+                                                    sw_mark,
+                                                    sc_mark
+                                                ) {
+                                                UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                                    match next_pc <= pending.length {
+                                                        true ->
+                                                            statements(
+                                                                source,
+                                                                pending,
+                                                                next_pc,
+                                                                next_value,
+                                                                ExecMode::Fetch,
+                                                                env,
+                                                                env_units,
+                                                                handlers,
+                                                                switches,
+                                                                scopes,
+                                                                calls,
+                                                                pools,
                                                                 nodes,
                                                                 frames,
                                                                 units,
@@ -1122,45 +1608,378 @@ machine statements(
                                                             ),
                                                         false -> limit
                                                     },
-                                                PendingKind::Throw ->
-                                                    match unwind_throw(pending.length, restored, env, env_units, @units[..], handlers, switches, scopes) {
-                                                        UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
-                                                            match next_pc <= pending.length {
+                                                UnwindOutcome::Thrown { value as thrown } -> Result::Thrown { value: thrown },
+                                                UnwindOutcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                _ -> limit
+                                            }
+                                    }
+                                },
+                                |list|::Kind::SwitchDefault ->
+                                    match switches.count == 0 {
+                                        true -> limit,
+                                        false -> {
+                                            switches.items[switches.count - 1].matching = false;
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc + 1,
+                                                previous,
+                                                ExecMode::Fetch,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            )
+                                        }
+                                    },
+                                |list|::Kind::SwitchEnd ->
+                                    match switches.count == 0 {
+                                        true -> limit,
+                                        false -> {
+                                            switches.count = switches.count - 1;
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc + 1,
+                                                previous,
+                                                ExecMode::Fetch,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            )
+                                        }
+                                    },
+                                |list|::Kind::TryEnter ->
+                                    match {
+                                        handlers.count >= handlers.items.length || item.start > pending.length || item.stop > pending.length || item.target > pending.length ->
+                                            limit,
+                                        _ -> {
+                                            let slot: u64 = handlers.count;
+                                            handlers.items[slot] = Handler {
+                                                phase: HandlerPhase::InTry,
+                                                enter_pc: pc,
+                                                catch_pc: item.start,
+                                                finally_pc: item.stop,
+                                                exit_pc: item.target,
+                                                env_mark: env.count,
+                                                switch_mark: switches.count,
+                                                scope_mark: scopes.count,
+                                                pending_kind: PendingKind::None,
+                                                pending_value: |primitive|::Value::Undefined,
+                                                pending_target: 0
+                                            };
+                                            handlers.count = slot + 1;
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc + 1,
+                                                |primitive|::Value::Undefined,
+                                                ExecMode::Fetch,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            )
+                                        }
+                                    },
+                                |list|::Kind::TryEnd ->
+                                    match handlers.count == 0 || pools.unit_base > units.length {
+                                        true -> limit,
+                                        false -> {
+                                            let top_index: u64 = handlers.count - 1;
+                                            let top: Handler = handlers.items[top_index];
+                                            match top.phase in HandlerPhase::InTry {
+                                                false -> limit,
+                                                true ->
+                                                    match top.finally_pc != 0 {
+                                                        true ->
+                                                            match top.finally_pc <= pending.length {
                                                                 true ->
+                                                                    match |bindings|::save_value(env, env_units, previous, @units[pools.unit_base..]) {
+                                                                        |bindings|::ReadResult::Value { value as saved } -> {
+                                                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                                                            handlers.items[top_index].pending_kind = PendingKind::Normal;
+                                                                            handlers.items[top_index].pending_value = saved;
+                                                                            statements(
+                                                                                source,
+                                                                                pending,
+                                                                                top.finally_pc,
+                                                                                |primitive|::Value::Undefined,
+                                                                                ExecMode::Fetch,
+                                                                                env,
+                                                                                env_units,
+                                                                                handlers,
+                                                                                switches,
+                                                                                scopes,
+                                                                                calls,
+                                                                                pools,
+                                                                                nodes,
+                                                                                frames,
+                                                                                units,
+                                                                                fuel - 1
+                                                                            )
+                                                                        },
+                                                                        |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                        |bindings|::ReadResult::Limit -> limit
+                                                                    },
+                                                                false -> limit
+                                                            },
+                                                        false ->
+                                                            match top.exit_pc <= pending.length {
+                                                                true -> {
+                                                                    handlers.count = top_index;
                                                                     statements(
                                                                         source,
                                                                         pending,
-                                                                        next_pc,
-                                                                        next_value,
+                                                                        top.exit_pc,
+                                                                        previous,
+                                                                        ExecMode::Fetch,
                                                                         env,
                                                                         env_units,
                                                                         handlers,
                                                                         switches,
                                                                         scopes,
+                                                                        calls,
+                                                                        pools,
+                                                                        nodes,
+                                                                        frames,
+                                                                        units,
+                                                                        fuel - 1
+                                                                    )
+                                                                },
+                                                                false -> limit
+                                                            }
+                                                    }
+                                            }
+                                        }
+                                    },
+                                |list|::Kind::CatchEnter ->
+                                    match handlers.count == 0 {
+                                        true -> limit,
+                                        false -> {
+                                            let top_index: u64 = handlers.count - 1;
+                                            let top: Handler = handlers.items[top_index];
+                                            match top.phase in HandlerPhase::InCatch {
+                                                false -> limit,
+                                                true ->
+                                                    match item.stop > item.start {
+                                                        true ->
+                                                            match item.stop <= source.length {
+                                                                true ->
+                                                                    match |bindings|::push_local(env, @source[item.start..item.stop], top.pending_value) {
+                                                                        |bindings|::Outcome::Ready ->
+                                                                            statements(
+                                                                                source,
+                                                                                pending,
+                                                                                pc + 1,
+                                                                                |primitive|::Value::Undefined,
+                                                                                ExecMode::Fetch,
+                                                                                env,
+                                                                                env_units,
+                                                                                handlers,
+                                                                                switches,
+                                                                                scopes,
+                                                                                calls,
+                                                                                pools,
+                                                                                nodes,
+                                                                                frames,
+                                                                                units,
+                                                                                fuel - 1
+                                                                            ),
+                                                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                        |bindings|::Outcome::Limit -> limit
+                                                                    },
+                                                                false -> limit
+                                                            },
+                                                        false ->
+                                                            statements(
+                                                                source,
+                                                                pending,
+                                                                pc + 1,
+                                                                |primitive|::Value::Undefined,
+                                                                ExecMode::Fetch,
+                                                                env,
+                                                                env_units,
+                                                                handlers,
+                                                                switches,
+                                                                scopes,
+                                                                calls,
+                                                                pools,
+                                                                nodes,
+                                                                frames,
+                                                                units,
+                                                                fuel - 1
+                                                            )
+                                                    }
+                                            }
+                                        }
+                                    },
+                                |list|::Kind::CatchEnd ->
+                                    match handlers.count == 0 || pools.unit_base > units.length {
+                                        true -> limit,
+                                        false -> {
+                                            let top_index: u64 = handlers.count - 1;
+                                            let top: Handler = handlers.items[top_index];
+                                            match top.phase in HandlerPhase::InCatch {
+                                                false -> limit,
+                                                true -> {
+                                                    |bindings|::pop_to(env, top.env_mark);
+                                                    match top.finally_pc != 0 {
+                                                        true ->
+                                                            match top.finally_pc <= pending.length {
+                                                                true ->
+                                                                    match |bindings|::save_value(env, env_units, previous, @units[pools.unit_base..]) {
+                                                                        |bindings|::ReadResult::Value { value as saved } -> {
+                                                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                                                            handlers.items[top_index].pending_kind = PendingKind::Normal;
+                                                                            handlers.items[top_index].pending_value = saved;
+                                                                            statements(
+                                                                                source,
+                                                                                pending,
+                                                                                top.finally_pc,
+                                                                                |primitive|::Value::Undefined,
+                                                                                ExecMode::Fetch,
+                                                                                env,
+                                                                                env_units,
+                                                                                handlers,
+                                                                                switches,
+                                                                                scopes,
+                                                                                calls,
+                                                                                pools,
+                                                                                nodes,
+                                                                                frames,
+                                                                                units,
+                                                                                fuel - 1
+                                                                            )
+                                                                        },
+                                                                        |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                        |bindings|::ReadResult::Limit -> limit
+                                                                    },
+                                                                false -> limit
+                                                            },
+                                                        false ->
+                                                            match top.exit_pc <= pending.length {
+                                                                true -> {
+                                                                    handlers.count = top_index;
+                                                                    statements(
+                                                                        source,
+                                                                        pending,
+                                                                        top.exit_pc,
+                                                                        previous,
+                                                                        ExecMode::Fetch,
+                                                                        env,
+                                                                        env_units,
+                                                                        handlers,
+                                                                        switches,
+                                                                        scopes,
+                                                                        calls,
+                                                                        pools,
+                                                                        nodes,
+                                                                        frames,
+                                                                        units,
+                                                                        fuel - 1
+                                                                    )
+                                                                },
+                                                                false -> limit
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                |list|::Kind::FinallyEnd ->
+                                    match handlers.count == 0 || pools.unit_base > units.length {
+                                        true -> limit,
+                                        false -> {
+                                            let top_index: u64 = handlers.count - 1;
+                                            let top: Handler = handlers.items[top_index];
+                                            match top.phase in HandlerPhase::InFinally {
+                                                false -> limit,
+                                                true -> {
+                                                    handlers.count = top_index;
+                                                    match top.pending_kind {
+                                                        PendingKind::Return ->
+                                                            match unwind_return_saved(pending.length, top.pending_value, env, handlers, switches, scopes, calls) {
+                                                                UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                                                    match next_pc <= pending.length {
+                                                                        true ->
+                                                                            statements(
+                                                                                source,
+                                                                                pending,
+                                                                                next_pc,
+                                                                                next_value,
+                                                                                ExecMode::Fetch,
+                                                                                env,
+                                                                                env_units,
+                                                                                handlers,
+                                                                                switches,
+                                                                                scopes,
+                                                                                calls,
+                                                                                pools,
+                                                                                nodes,
+                                                                                frames,
+                                                                                units,
+                                                                                fuel - 1
+                                                                            ),
+                                                                        false -> limit
+                                                                    },
+                                                                UnwindOutcome::ReturnFrame { saved_ret } ->
+                                                                    statements(
+                                                                        source,
+                                                                        pending,
+                                                                        pc,
+                                                                        |primitive|::Value::Undefined,
+                                                                        ExecMode::ResumeCall { saved_ret: saved_ret },
+                                                                        env,
+                                                                        env_units,
+                                                                        handlers,
+                                                                        switches,
+                                                                        scopes,
+                                                                        calls,
+                                                                        pools,
                                                                         nodes,
                                                                         frames,
                                                                         units,
                                                                         fuel - 1
                                                                     ),
-                                                                false -> limit
+                                                                UnwindOutcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                _ -> limit
                                                             },
-                                                        UnwindOutcome::Thrown { value as thrown } -> Result::Thrown { value: thrown },
-                                                        UnwindOutcome::Unsupported -> Result::Unsupported { offset: item.start },
-                                                        UnwindOutcome::Limit -> limit
-                                                    },
-                                                PendingKind::Jump ->
-                                                    match top.pending_target <= pending.length {
-                                                        true ->
-                                                            match unwind_jump(
+                                                        PendingKind::Throw ->
+                                                            match unwind_throw_saved(
                                                                     pending.length,
-                                                                    top.pending_target,
-                                                                    restored,
+                                                                    top.pending_value,
                                                                     env,
-                                                                    env_units,
-                                                                    @units[..],
+                                                                    @env_units[..],
+                                                                    units,
                                                                     handlers,
                                                                     switches,
-                                                                    scopes
+                                                                    scopes,
+                                                                    calls,
+                                                                    pools,
+                                                                    128
                                                                 ) {
                                                                 UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
                                                                     match next_pc <= pending.length {
@@ -1170,11 +1989,14 @@ machine statements(
                                                                                 pending,
                                                                                 next_pc,
                                                                                 next_value,
+                                                                                ExecMode::Fetch,
                                                                                 env,
                                                                                 env_units,
                                                                                 handlers,
                                                                                 switches,
                                                                                 scopes,
+                                                                                calls,
+                                                                                pools,
                                                                                 nodes,
                                                                                 frames,
                                                                                 units,
@@ -1184,200 +2006,190 @@ machine statements(
                                                                     },
                                                                 UnwindOutcome::Thrown { value as thrown } -> Result::Thrown { value: thrown },
                                                                 UnwindOutcome::Unsupported -> Result::Unsupported { offset: item.start },
-                                                                UnwindOutcome::Limit -> limit
+                                                                _ -> limit
                                                             },
-                                                        false -> limit
-                                                    },
-                                                PendingKind::None -> limit
+                                                        PendingKind::Normal ->
+                                                            match |bindings|::restore_value(
+                                                                    @env_units[..],
+                                                                    top.pending_value,
+                                                                    @mutable units[pools.unit_base..]
+                                                                ) {
+                                                                |bindings|::ReadResult::Value { value as restored } ->
+                                                                    match top.exit_pc <= pending.length {
+                                                                        true ->
+                                                                            statements(
+                                                                                source,
+                                                                                pending,
+                                                                                top.exit_pc,
+                                                                                restored,
+                                                                                ExecMode::Fetch,
+                                                                                env,
+                                                                                env_units,
+                                                                                handlers,
+                                                                                switches,
+                                                                                scopes,
+                                                                                calls,
+                                                                                pools,
+                                                                                nodes,
+                                                                                frames,
+                                                                                units,
+                                                                                fuel - 1
+                                                                            ),
+                                                                        false -> limit
+                                                                    },
+                                                                |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                |bindings|::ReadResult::Limit -> limit
+                                                            },
+                                                        PendingKind::Jump -> {
+                                                            let h_mark: u64 = current_handler_mark(calls);
+                                                            let sw_mark: u64 = current_switch_mark(calls);
+                                                            let sc_mark: u64 = current_scope_mark(calls);
+                                                            match top.pending_target <= pending.length && sw_mark <= switches.count && sc_mark <= scopes.count {
+                                                                true ->
+                                                                    match |bindings|::restore_value(
+                                                                            @env_units[..],
+                                                                            top.pending_value,
+                                                                            @mutable units[pools.unit_base..]
+                                                                        ) {
+                                                                        |bindings|::ReadResult::Value { value as restored } ->
+                                                                            match unwind_jump(
+                                                                                    pending.length,
+                                                                                    top.pending_target,
+                                                                                    restored,
+                                                                                    env,
+                                                                                    env_units,
+                                                                                    @units[pools.unit_base..],
+                                                                                    handlers,
+                                                                                    switches,
+                                                                                    scopes,
+                                                                                    h_mark,
+                                                                                    sw_mark,
+                                                                                    sc_mark
+                                                                                ) {
+                                                                                UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                                                                    match next_pc <= pending.length {
+                                                                                        true ->
+                                                                                            statements(
+                                                                                                source,
+                                                                                                pending,
+                                                                                                next_pc,
+                                                                                                next_value,
+                                                                                                ExecMode::Fetch,
+                                                                                                env,
+                                                                                                env_units,
+                                                                                                handlers,
+                                                                                                switches,
+                                                                                                scopes,
+                                                                                                calls,
+                                                                                                pools,
+                                                                                                nodes,
+                                                                                                frames,
+                                                                                                units,
+                                                                                                fuel - 1
+                                                                                            ),
+                                                                                        false -> limit
+                                                                                    },
+                                                                                UnwindOutcome::Thrown { value as thrown } -> Result::Thrown { value: thrown },
+                                                                                UnwindOutcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                                _ -> limit
+                                                                            },
+                                                                        |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                        |bindings|::ReadResult::Limit -> limit
+                                                                    },
+                                                                false -> limit
+                                                            }
+                                                        },
+                                                        PendingKind::None -> limit
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                |list|::Kind::LexInit ->
+                                    match item.start == 0 && item.stop == 0 {
+                                        true ->
+                                            match item.target >= pending.length {
+                                                true -> limit,
+                                                false -> {
+                                                    let decl: |list|::Span = pending[item.target];
+                                                    match decl.stop <= decl.start || decl.stop > source.length {
+                                                        true -> limit,
+                                                        false ->
+                                                            match |bindings|::init_lexical(
+                                                                    env,
+                                                                    env_units,
+                                                                    @source[decl.start..decl.stop],
+                                                                    |primitive|::Value::Undefined,
+                                                                    @units[..]
+                                                                ) {
+                                                                |bindings|::Outcome::Ready ->
+                                                                    statements(
+                                                                        source,
+                                                                        pending,
+                                                                        pc + 1,
+                                                                        previous,
+                                                                        ExecMode::Fetch,
+                                                                        env,
+                                                                        env_units,
+                                                                        handlers,
+                                                                        switches,
+                                                                        scopes,
+                                                                        calls,
+                                                                        pools,
+                                                                        nodes,
+                                                                        frames,
+                                                                        units,
+                                                                        fuel - 1
+                                                                    ),
+                                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: decl.start },
+                                                                |bindings|::Outcome::Limit -> limit
+                                                            }
+                                                    }
+                                                }
                                             },
-                                        |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
-                                        |bindings|::ReadResult::Limit -> limit
-                                    }
-                                }
-                            }
-                        }
-                    },
-                |list|::Kind::Init -> {
-                    let start: u64 = item.start;
-                    let stop: u64 = item.stop;
-                    let scratch_start: u64 = match previous {
-                        |primitive|::Value::String { start as _, stop as end } -> end,
-                        _ -> 0
-                    };
-                    match {
-                        stop <= start || stop > source.length || scratch_start > units.length -> limit,
-                        _ -> {
-                            let value: |expression|::Result = |expression|::evaluate_env::<|text|::defer>(
-                                env,
-                                env_units,
-                                @source[start..stop],
-                                nodes,
-                                frames,
-                                @mutable units[scratch_start..]
-                            );
-                            match value {
-                                |expression|::Result::Ready { value as _ } ->
-                                    statements(source, pending, pc + 1, previous, env, env_units, handlers, switches, scopes, nodes, frames, units, fuel - 1),
-                                |expression|::Result::Limit -> limit,
-                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
-                                |expression|::Result::Unsupported { offset } ->
-                                    match offset <= stop - start {
-                                        true -> Result::Unsupported { offset: start + offset },
-                                        false -> limit
-                                    }
-                            }
-                        }
-                    }
-                },
-                |list|::Kind::LoopBranch -> {
-                    let start: u64 = item.start;
-                    let stop: u64 = item.stop;
-                    let scratch_start: u64 = match previous {
-                        |primitive|::Value::String { start as _, stop as end } -> end,
-                        _ -> 0
-                    };
-                    match {
-                        stop <= start || stop > source.length || scratch_start > units.length || item.target > pending.length -> limit,
-                        _ -> {
-                            let value: |expression|::Result = |expression|::evaluate_env::<|text|::defer>(
-                                env,
-                                env_units,
-                                @source[start..stop],
-                                nodes,
-                                frames,
-                                @mutable units[scratch_start..]
-                            );
-                            match value {
-                                |expression|::Result::Ready { value as current } ->
-                                    match |primitive|::truthy(current) {
-                                        true ->
-                                            statements(
-                                                source,
-                                                pending,
-                                                pc + 1,
-                                                previous,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            ),
-                                        false ->
-                                            statements(
-                                                source,
-                                                pending,
-                                                item.target,
-                                                previous,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            )
+                                        false -> {
+                                            let expr_unit_base: u64 = expr_unit_offset(item.kind, previous, pools.unit_base);
+                                            match {
+                                                item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
+                                                    limit,
+                                                _ -> {
+                                                    let stepped: |expression|::StepResult = |expression|::start_expr::<|text|::defer>(
+                                                        env,
+                                                        env_units,
+                                                        @source[item.start..item.stop],
+                                                        @mutable nodes[pools.node_base..],
+                                                        @mutable frames[pools.frame_base..],
+                                                        @mutable units[expr_unit_base..],
+                                                        @mutable pools.call_args[..],
+                                                        @mutable pools.call_arg_count
+                                                    );
+                                                    dispatch_expr(
+                                                        source,
+                                                        pending,
+                                                        pc,
+                                                        previous,
+                                                        expr_unit_base,
+                                                        stepped,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    )
+                                                }
+                                            }
+                                        }
                                     },
-                                |expression|::Result::Limit -> limit,
-                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
-                                |expression|::Result::Unsupported { offset } ->
-                                    match offset <= stop - start {
-                                        true -> Result::Unsupported { offset: start + offset },
-                                        false -> limit
-                                    }
-                            }
-                        }
-                    }
-                },
-                |list|::Kind::LoopBack -> {
-                    let start: u64 = item.start;
-                    let stop: u64 = item.stop;
-                    let scratch_start: u64 = match previous {
-                        |primitive|::Value::String { start as _, stop as end } -> end,
-                        _ -> 0
-                    };
-                    match {
-                        stop <= start || stop > source.length || scratch_start > units.length || item.target > pending.length -> limit,
-                        _ -> {
-                            let value: |expression|::Result = |expression|::evaluate_env::<|text|::defer>(
-                                env,
-                                env_units,
-                                @source[start..stop],
-                                nodes,
-                                frames,
-                                @mutable units[scratch_start..]
-                            );
-                            match value {
-                                |expression|::Result::Ready { value as current } ->
-                                    match |primitive|::truthy(current) {
+                                |list|::Kind::Return ->
+                                    match item.start == 0 && item.stop == 0 {
                                         true ->
-                                            statements(
-                                                source,
-                                                pending,
-                                                item.target,
-                                                previous,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            ),
-                                        false ->
-                                            statements(
-                                                source,
-                                                pending,
-                                                pc + 1,
-                                                previous,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            )
-                                    },
-                                |expression|::Result::Limit -> limit,
-                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
-                                |expression|::Result::Unsupported { offset } ->
-                                    match offset <= stop - start {
-                                        true -> Result::Unsupported { offset: start + offset },
-                                        false -> limit
-                                    }
-                            }
-                        }
-                    }
-                },
-                _ -> {
-                    let start: u64 = item.start;
-                    let stop: u64 = item.stop;
-                    match {
-                        stop <= start || stop > source.length -> limit,
-                        _ -> {
-                            let value: |expression|::Result = |expression|::evaluate_env::<|text|::defer>(
-                                env,
-                                env_units,
-                                @source[start..stop],
-                                nodes,
-                                frames,
-                                units
-                            );
-                            match value {
-                                |expression|::Result::Ready { value as current } ->
-                                    match item.kind {
-                                        |list|::Kind::Throw ->
-                                            match unwind_throw(pending.length, current, env, env_units, @units[..], handlers, switches, scopes) {
+                                            match unwind_return_saved(pending.length, |primitive|::Value::Undefined, env, handlers, switches, scopes, calls) {
                                                 UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
                                                     match next_pc <= pending.length {
                                                         true ->
@@ -1386,11 +2198,14 @@ machine statements(
                                                                 pending,
                                                                 next_pc,
                                                                 next_value,
+                                                                ExecMode::Fetch,
                                                                 env,
                                                                 env_units,
                                                                 handlers,
                                                                 switches,
                                                                 scopes,
+                                                                calls,
+                                                                pools,
                                                                 nodes,
                                                                 frames,
                                                                 units,
@@ -1398,87 +2213,181 @@ machine statements(
                                                             ),
                                                         false -> limit
                                                     },
-                                                UnwindOutcome::Thrown { value as thrown } -> Result::Thrown { value: thrown },
-                                                UnwindOutcome::Unsupported -> Result::Unsupported { offset: start },
-                                                UnwindOutcome::Limit -> limit
-                                            },
-                                        |list|::Kind::Expression ->
-                                            statements(
-                                                source,
-                                                pending,
-                                                pc + 1,
-                                                current,
-                                                env,
-                                                env_units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                nodes,
-                                                frames,
-                                                units,
-                                                fuel - 1
-                                            ),
-                                        |list|::Kind::Branch ->
-                                            match {
-                                                item.target <= pc || item.target > pending.length -> limit,
-                                                |primitive|::truthy(current) ->
+                                                UnwindOutcome::ReturnFrame { saved_ret } ->
                                                     statements(
                                                         source,
                                                         pending,
-                                                        pc + 1,
+                                                        pc,
                                                         |primitive|::Value::Undefined,
+                                                        ExecMode::ResumeCall { saved_ret: saved_ret },
                                                         env,
                                                         env_units,
                                                         handlers,
                                                         switches,
                                                         scopes,
+                                                        calls,
+                                                        pools,
                                                         nodes,
                                                         frames,
                                                         units,
                                                         fuel - 1
                                                     ),
-                                                _ ->
-                                                    statements(
+                                                UnwindOutcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                _ -> limit
+                                            },
+                                        false -> {
+                                            let expr_unit_base: u64 = pools.unit_base;
+                                            match {
+                                                item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
+                                                    limit,
+                                                _ -> {
+                                                    let stepped: |expression|::StepResult = |expression|::start_expr::<|text|::defer>(
+                                                        env,
+                                                        env_units,
+                                                        @source[item.start..item.stop],
+                                                        @mutable nodes[pools.node_base..],
+                                                        @mutable frames[pools.frame_base..],
+                                                        @mutable units[expr_unit_base..],
+                                                        @mutable pools.call_args[..],
+                                                        @mutable pools.call_arg_count
+                                                    );
+                                                    dispatch_expr(
                                                         source,
                                                         pending,
-                                                        item.target,
-                                                        |primitive|::Value::Undefined,
+                                                        pc,
+                                                        previous,
+                                                        expr_unit_base,
+                                                        stepped,
                                                         env,
                                                         env_units,
                                                         handlers,
                                                         switches,
                                                         scopes,
+                                                        calls,
+                                                        pools,
                                                         nodes,
                                                         frames,
                                                         units,
                                                         fuel - 1
                                                     )
-                                            },
-                                        _ -> limit
+                                                }
+                                            }
+                                        }
                                     },
-                                |expression|::Result::Limit -> limit,
-                                // Only whole-Script recognition owns syntax errors.
-                                // A statement boundary we cannot lower is a gap.
-                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
-                                |expression|::Result::Unsupported { offset } ->
-                                    match offset <= stop - start {
-                                        true -> Result::Unsupported { offset: start + offset },
-                                        false -> limit
+                                |list|::Kind::SwitchCase ->
+                                    match switches.count == 0 {
+                                        true -> limit,
+                                        false ->
+                                            match switches.items[switches.count - 1].matching {
+                                                false ->
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        pc + 1,
+                                                        previous,
+                                                        ExecMode::Fetch,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    ),
+                                                true -> {
+                                                    let expr_unit_base: u64 = pools.unit_base;
+                                                    match {
+                                                        item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
+                                                            limit,
+                                                        _ -> {
+                                                            let stepped: |expression|::StepResult = |expression|::start_expr::<|text|::defer>(
+                                                                env,
+                                                                env_units,
+                                                                @source[item.start..item.stop],
+                                                                @mutable nodes[pools.node_base..],
+                                                                @mutable frames[pools.frame_base..],
+                                                                @mutable units[expr_unit_base..],
+                                                                @mutable pools.call_args[..],
+                                                                @mutable pools.call_arg_count
+                                                            );
+                                                            dispatch_expr(
+                                                                source,
+                                                                pending,
+                                                                pc,
+                                                                previous,
+                                                                expr_unit_base,
+                                                                stepped,
+                                                                env,
+                                                                env_units,
+                                                                handlers,
+                                                                switches,
+                                                                scopes,
+                                                                calls,
+                                                                pools,
+                                                                nodes,
+                                                                frames,
+                                                                units,
+                                                                fuel - 1
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                    },
+                                _ -> {
+                                    // Expression, Throw, Branch, Init, LoopBranch, LoopBack, SwitchEnter
+                                    let expr_unit_base: u64 = expr_unit_offset(item.kind, previous, pools.unit_base);
+                                    match {
+                                        item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
+                                            limit,
+                                        _ -> {
+                                            let stepped: |expression|::StepResult = |expression|::start_expr::<|text|::defer>(
+                                                env,
+                                                env_units,
+                                                @source[item.start..item.stop],
+                                                @mutable nodes[pools.node_base..],
+                                                @mutable frames[pools.frame_base..],
+                                                @mutable units[expr_unit_base..],
+                                                @mutable pools.call_args[..],
+                                                @mutable pools.call_arg_count
+                                            );
+                                            dispatch_expr(
+                                                source,
+                                                pending,
+                                                pc,
+                                                previous,
+                                                expr_unit_base,
+                                                stepped,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            )
+                                        }
                                     }
+                                }
                             }
                         }
                     }
-                }
             }
-        }
     };
     result
 }
 
-// Isolated Script evaluation with bounded var/let/const bindings, lexical block
-// scopes, TDZ checks, exception handlers, switch frames, and no callbacks, host
-// objects or page capabilities. Each call starts with a fresh initial scope and
-// an empty completion.
+// Isolated Script evaluation with bounded var/let/const bindings, hoisted function
+// declarations, lexical scoping, recursion, return/throw unwinding across frames,
+// exception handlers, switch frames, and no callbacks, host objects or page capabilities.
 public machine evaluate(
     source: @[u8],
     spans: @mutable [|list|::Span],
@@ -1496,36 +2405,47 @@ public machine evaluate(
             match count <= spans.length {
                 true -> {
                     mutable env: |bindings|::Environment;
-                    env.scope = |bindings|::Scope::InitialValues;
+                    |bindings|::init_global(@mutable env, |bindings|::Scope::InitialValues);
                     mutable env_units: [u16; 8192];
                     mutable handlers: HandlerStack;
                     mutable switches: SwitchStack;
                     mutable scopes: ScopeStack;
-                    let hoisted: Result = hoist(source, @spans[..count], 0, @mutable env);
-                    match hoisted in Result::Normal {
+                    mutable calls: CallStack;
+                    mutable pools: VmPools;
+                    let v_hoisted: Result = hoist_vars(source, @spans[..count], 0, count, @mutable env);
+                    match v_hoisted in Result::Normal {
                         true -> {
-                            let lex_hoisted: Result = hoist_scope(source, @spans[..count], 0, count, @mutable env);
-                            match lex_hoisted in Result::Normal {
-                                true ->
-                                    statements(
-                                        source,
-                                        @spans[..count],
-                                        0,
-                                        |primitive|::Value::Undefined,
-                                        @mutable env,
-                                        @mutable env_units[..],
-                                        @mutable handlers,
-                                        @mutable switches,
-                                        @mutable scopes,
-                                        nodes,
-                                        frames,
-                                        units,
-                                        MAX_STEPS
-                                    ),
-                                false -> lex_hoisted
+                            let f_hoisted: Result = hoist_funcs(source, @spans[..count], 0, count, @mutable env);
+                            match f_hoisted in Result::Normal {
+                                true -> {
+                                    let lex_hoisted: Result = hoist_scope(source, @spans[..count], 0, count, @mutable env);
+                                    match lex_hoisted in Result::Normal {
+                                        true ->
+                                            statements(
+                                                source,
+                                                @spans[..count],
+                                                0,
+                                                |primitive|::Value::Undefined,
+                                                ExecMode::Fetch,
+                                                @mutable env,
+                                                @mutable env_units[..],
+                                                @mutable handlers,
+                                                @mutable switches,
+                                                @mutable scopes,
+                                                @mutable calls,
+                                                @mutable pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                MAX_STEPS
+                                            ),
+                                        false -> lex_hoisted
+                                    }
+                                },
+                                false -> f_hoisted
                             }
                         },
-                        false -> hoisted
+                        false -> v_hoisted
                     }
                 },
                 false -> Result::Limit

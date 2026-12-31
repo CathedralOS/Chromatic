@@ -280,6 +280,60 @@ def controls():
     yield "let x = 1; let x = 2;", ["invalid", 15]
     yield "let x = 1; { var x = 2; }", ["invalid", 17]
     yield "try {} catch (e) { let e = 1; }", ["invalid", 23]
+    # Function declarations, parameters, return, calls, recursion, lexical scope, unwinding.
+    yield "function f() { return 42; } f()", pack(">d", 42).hex()
+    yield "function f() {} f()", "undefined"
+    yield "function f() { return; } f()", "undefined"
+    yield "function f() { return\n42; } f()", "undefined"
+    yield "function add(a, b) { return a + b; } add(19, 23)", pack(">d", 42).hex()
+    yield "function add(a, b) { return a + b; } add(5)", "NaN"
+    yield "function add(a, b) { return a + b; } add(1, 2, 3)", pack(">d", 3).hex()
+    yield "function add(a, b,) { return a + b; } add(3, 4,)", pack(">d", 7).hex()
+    yield "f(); function f() { return 7; }", pack(">d", 7).hex()
+    yield "function f() { return 1; } function f() { return 2; } f()", pack(">d", 2).hex()
+    yield "var f = 1; function f() { return 2; } typeof f", "s:" + "number".encode("utf-16be").hex()
+    yield "function f() { return 2; } var f = 1; f", pack(">d", 1).hex()
+    yield "function fact(n) { if (n <= 1) { return 1; } return n * fact(n - 1); } fact(7)", pack(">d", 5040).hex()
+    yield "function fib(n) { if (n <= 1) { return n; } return fib(n - 1) + fib(n - 2); } fib(10)", pack(">d", 55).hex()
+    yield "function even(n) { if (n === 0) { return true; } return odd(n - 1); } function odd(n) { if (n === 0) { return false; } return even(n - 1); } even(10)", "true"
+    yield "let x = 1; function f() { return x; } function g() { let x = 2; return f(); } g()", pack(">d", 1).hex()
+    yield "let x = 10; function outer(a) { let y = 20; function inner(b) { return x + y + a + b; } return inner(5); } outer(3)", pack(">d", 38).hex()
+    yield "function outer() { let c = 0; function inc(n) { c += n; return c; } inc(3); inc(4); return c; } outer()", pack(">d", 7).hex()
+    yield "function f(a, a) { return a; } f(1, 2)", pack(">d", 2).hex()
+    yield "function f(a, a) { return a; } f(1)", "undefined"
+    yield "function f(a) { var a = 9; return a; } f(1)", pack(">d", 9).hex()
+    yield "function f(a) { var a; return a; } f(5)", pack(">d", 5).hex()
+    yield "function f() { var x = 10; return x; } var x = 1; f() + x", pack(">d", 11).hex()
+    yield "function f() { return 'hel' + 'lo'; } f() + '!'", "s:" + "hello!".encode("utf-16be").hex()
+    yield "function wrap(s) { return '[' + s + ']'; } wrap(wrap('ok'))", "s:" + "[[ok]]".encode("utf-16be").hex()
+    yield "function f() {} typeof f", "s:" + "function".encode("utf-16be").hex()
+    yield "function f() {} !f", "false"
+    yield "function f() {} function g() {} (f === f) && (f !== g)", "true"
+    yield "function f() {} (f == null) || (f == undefined) || (f != f)", "false"
+    yield "function f(x) { return x * 2; } let h = f; h(21)", pack(">d", 42).hex()
+    yield "function apply(fn, v) { return fn(v) + 1; } function sq(n) { return n * n; } apply(sq, 6)", pack(">d", 37).hex()
+    yield "function f(x) { return x + 1; } f(f(f(1)))", pack(">d", 4).hex()
+    yield "function f() { try { return 1; } finally { 99; } } f()", pack(">d", 1).hex()
+    yield "function f() { try { return 1; } finally { return 2; } } f()", pack(">d", 2).hex()
+    yield "function f() { try { throw 1; } finally { return 7; } } f()", pack(">d", 7).hex()
+    yield "function f() { try { return 1; } finally { throw 'err'; } } try { f(); } catch (e) { e; }", "s:" + "err".encode("utf-16be").hex()
+    yield "function boom(x) { if (x > 0) { return boom(x - 1); } throw 'deep'; } try { boom(4); } catch (e) { e; }", "s:" + "deep".encode("utf-16be").hex()
+    yield "var log = ''; function inner() { try { throw 'X'; } finally { log += 'i'; } } function outer() { try { inner(); } finally { log += 'o'; } } try { outer(); } catch (e) { log += e; } log;", "s:" + "ioX".encode("utf-16be").hex()
+    yield "function f() { for (let i = 0; i < 10; i += 1) { if (i === 5) { return i * 2; } } return -1; } f()", pack(">d", 10).hex()
+    yield "function f(x) { switch (x) { case 1: return 'one'; case 2: return 'two'; default: return 'other'; } } f(2)", "s:" + "two".encode("utf-16be").hex()
+    yield "function f() { 'use strict'; let x = 3; return x + 4; } f()", pack(">d", 7).hex()
+    yield "let x = 1; function f() { var x = 2; return x; } f() * 10 + x", pack(">d", 21).hex()
+    yield "1; function f() {}", pack(">d", 1).hex()
+    yield "function id(x) { return x; } var log = ''; id(log += 'a') + id(log += 'b') + ':' + log", "s:" + "aab:ab".encode("utf-16be").hex()
+    yield "function outer() { let x = 1; function inner() { return x; } return inner; } let g = outer(); g()", ["unsupported", 95]
+    yield "let x = 1; x()", ["unsupported", 12]
+    yield "{ function f() {} }", ["unsupported", 11]
+    yield "function f() {} f", ["unsupported", 0]
+    yield "function f() { return f(); } f()", ["limit", 0]
+    yield "return 1;", ["invalid", 0]
+    yield "function f(a, a) { 'use strict'; }", ["invalid", 31]
+    yield "function f(a) { let a = 1; }", ["invalid", 20]
+    yield "{ function f() {} var f; }", ["invalid", 22]
     for source, value in [
         ("throw undefined", "undefined"), ("throw null", "null"),
         ("throw false", "false"), ("throw /**/ true", "true"),

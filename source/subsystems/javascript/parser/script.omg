@@ -56,11 +56,18 @@ machine record_scope_step(
     nesting: |delimiters|::Cursor,
     phase: |grammar|::Phase,
     raw: @[u8],
-    next: |grammar|::Phase
+    next: |grammar|::Phase,
+    strict: bool8
 ) -> |scopes|::Outcome
     reaches none
 {
     let outcome: |scopes|::Outcome = match {
+        (phase in |grammar|::Phase::FunctionName) && (next in |grammar|::Phase::FunctionOpen) -> |scopes|::declare_function(scopes, raw, strict),
+        (phase in |grammar|::Phase::FunctionParam) && (next in |grammar|::Phase::FunctionParamSep) -> |scopes|::stage_function_param(scopes, raw, strict),
+        (phase in |grammar|::Phase::FunctionBodyOpen) && raw == "{" -> {
+            |scopes|::enter_function(scopes);
+            |scopes|::Outcome::Ok
+        },
         phase in |grammar|::Phase::CatchParam -> |scopes|::stage_catch_param(scopes, raw),
         ((phase in |grammar|::Phase::Binding) || (phase in |grammar|::Phase::LeadingLet)) && (next in |grammar|::Phase::Bound) ->
             match next {
@@ -83,16 +90,23 @@ machine record_scope_step(
             |scopes|::enter(scopes);
             |scopes|::Outcome::Ok
         },
-        raw == "}" -> {
-            |scopes|::exit(scopes);
-            match |delimiters|::closing_for(stack, nesting) {
+        raw == "}" ->
+            match |delimiters|::closing_function(stack, nesting) {
                 true -> {
-                    |scopes|::exit(scopes);
+                    |scopes|::exit_function(scopes);
+                    |scopes|::Outcome::Ok
                 },
-                false -> {}
-            };
-            |scopes|::Outcome::Ok
-        },
+                false -> {
+                    |scopes|::exit(scopes);
+                    match |delimiters|::closing_for(stack, nesting) {
+                        true -> {
+                            |scopes|::exit(scopes);
+                        },
+                        false -> {}
+                    };
+                    |scopes|::Outcome::Ok
+                }
+            },
         _ -> |scopes|::Outcome::Ok
     };
     outcome
@@ -134,6 +148,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
         |grammar|::Phase::CaseExpr -> |punct|::Goal::RegExp,
         |grammar|::Phase::Break -> |punct|::Goal::RegExp,
         |grammar|::Phase::Continue -> |punct|::Goal::RegExp,
+        |grammar|::Phase::Return -> |punct|::Goal::RegExp,
         |grammar|::Phase::Constructor -> |punct|::Goal::RegExp,
         |grammar|::Phase::Throw -> |punct|::Goal::RegExp,
         |grammar|::Phase::Initializer -> |punct|::Goal::RegExp,
@@ -141,13 +156,18 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
         |grammar|::Phase::Arguments -> |punct|::Goal::RegExp,
         _ -> |punct|::Goal::Div
     };
+    let in_function: bool8 = |delimiters|::in_function(nesting);
+    let in_loop: bool8 = |delimiters|::in_loop(stack, nesting);
+    let in_switch: bool8 = |delimiters|::in_switch(stack, nesting);
     let look: |lex|::Token = |lex|::scan_with::<Read, Check>(input, i, |trivia|::Goal::Script, goal, before.strict);
     let look_raw: @[u8] = @input[look.start..look.next];
-    let break_asi: bool8 = (previous in |grammar|::Phase::Break) && look.line && (nesting.loops > 0 || nesting.switches > 0) && !(look.kind in |lex|::Kind::End)
-        && look_raw != ";" && look_raw != "}";
-    let cont_asi: bool8 = (previous in |grammar|::Phase::Continue) && look.line && nesting.loops > 0 && !(look.kind in |lex|::Kind::End) && look_raw != ";"
+    let break_asi: bool8 = (previous in |grammar|::Phase::Break) && look.line && (in_loop || in_switch) && !(look.kind in |lex|::Kind::End) && look_raw != ";"
         && look_raw != "}";
-    let insert: bool8 = depth == 0 && used == 0 && (break_asi || cont_asi || |grammar|::separates(previous, look, look_raw));
+    let cont_asi: bool8 = (previous in |grammar|::Phase::Continue) && look.line && in_loop && !(look.kind in |lex|::Kind::End) && look_raw != ";"
+        && look_raw != "}";
+    let return_asi: bool8 = (previous in |grammar|::Phase::Return) && look.line && in_function && !(look.kind in |lex|::Kind::End) && look_raw != ";"
+        && look_raw != "}";
+    let insert: bool8 = depth == 0 && used == 0 && (break_asi || cont_asi || return_asi || |grammar|::separates(previous, look, look_raw));
     let phase: |grammar|::Phase = match insert {
         true -> |grammar|::Phase::Statement,
         false -> previous
@@ -156,19 +176,23 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
     // Nested calls never replace this state.
     let binding_list: bool8 = nesting.declaration && !(phase in |grammar|::Phase::Statement);
     let enclosure: |grammar|::Enclosure = |delimiters|::enclosure(stack, nesting, binding_list);
-    let in_loop: bool8 = nesting.loops > 0;
-    let in_switch: bool8 = nesting.switches > 0;
     let in_switch_body: bool8 = |delimiters|::in_switch_body(stack, nesting);
     let switch_has_default: bool8 = |delimiters|::switch_has_default(stack, nesting);
     let closing_do: bool8 = |delimiters|::closing_do(stack, nesting);
     let closing_try: bool8 = |delimiters|::closing_try(stack, nesting);
+    let closing_fn: bool8 = |delimiters|::closing_function(stack, nesting);
     let scope: |directives|::Prologue = match insert {
         true -> update(input, i, previous, |grammar|::Phase::Statement, before),
         false -> before
     };
+    let became_strict_asi: bool8 = scope.strict && !before.strict;
+    let asi_strict_check: |scopes|::Outcome = match became_strict_asi {
+        true -> |scopes|::become_strict(scopes),
+        false -> |scopes|::Outcome::Ok
+    };
     // The first token after a strict directive may itself contain
     // a legacy escape or a leading-zero number. Rescan before use.
-    let token: |lex|::Token = match scope.strict != before.strict {
+    let token: |lex|::Token = match became_strict_asi {
         true -> |lex|::scan_with::<Read,
         Check>(input, i, |trivia|::Goal::Script, |punct|::Goal::RegExp, scope.strict), false -> look
     };
@@ -196,6 +220,11 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                     },
                 _ -> unsupported
             },
+        asi_strict_check in |scopes|::Outcome::Duplicate -> Result {
+                status: Status::Invalid,
+                next: token.start,
+                strict: scope.strict
+            },
         token.kind in |lex|::Kind::Invalid -> Result {
                 status: Status::Invalid,
                 next: token.next,
@@ -216,6 +245,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
             raw,
             scope.strict,
             enclosure,
+            in_function,
             in_loop,
             in_switch,
             in_switch_body,
@@ -237,41 +267,70 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                 strict: scope.strict
             },
             |grammar|::Action::Advance { phase as next } -> {
-                let scope_check: |scopes|::Outcome = record_scope_step(scopes, stack, nesting, phase, raw, next);
-                match scope_check {
-                    |scopes|::Outcome::Duplicate -> Result {
+                // Evaluate directive updates BEFORE exiting a function scope on '}',
+                // so a trailing "use strict" without semicolon still checks params/name.
+                let body_state: |directives|::Prologue = update(input, i, phase, next, scope);
+                let became_strict_step: bool8 = body_state.strict && !scope.strict;
+                let step_strict_check: |scopes|::Outcome = match became_strict_step {
+                    true -> |scopes|::become_strict(scopes),
+                    false -> |scopes|::Outcome::Ok
+                };
+                match {
+                    body_state.phase in |directives|::Phase::Invalid ->
+                        match body_state.phase {
+                            |directives|::Phase::Invalid { offset } ->
+                                match offset <= input.length {
+                                    true -> Result {
+                                            status: Status::Invalid,
+                                            next: offset,
+                                            strict: body_state.strict
+                                        },
+                                    false -> unsupported
+                                },
+                            _ -> unsupported
+                        },
+                    step_strict_check in |scopes|::Outcome::Duplicate -> Result {
                             status: Status::Invalid,
                             next: token.start,
-                            strict: scope.strict
+                            strict: body_state.strict
                         },
-                    |scopes|::Outcome::Unsupported -> unsupported,
-                    |scopes|::Outcome::Limit -> unsupported,
-                    |scopes|::Outcome::Ok ->
-                        match scopes.limit {
-                            true -> unsupported,
-                            false -> {
-                                match writer.enabled {
-                                    true -> {
-                                        |list|::advance(writer, spans, i, token.start, raw, blocks, previous, phase, next);
-                                    },
-                                    false -> {}
-                                };
-                                let state: |directives|::Prologue = update(input, i, phase, next, scope);
-                                match state.phase {
-                                    |directives|::Phase::Invalid { offset } ->
-                                        match offset <= input.length {
-                                            true -> Result { status: Status::Invalid, next: offset, strict: state.strict },
-                                            false -> unsupported
-                                        },
-                                    _ ->
+                    _ -> {
+                        let scope_check: |scopes|::Outcome = record_scope_step(scopes, stack, nesting, phase, raw, next, body_state.strict);
+                        match scope_check {
+                            |scopes|::Outcome::Duplicate -> Result {
+                                    status: Status::Invalid,
+                                    next: token.start,
+                                    strict: body_state.strict
+                                },
+                            |scopes|::Outcome::Unsupported -> unsupported,
+                            |scopes|::Outcome::Limit -> unsupported,
+                            |scopes|::Outcome::Ok ->
+                                match scopes.limit {
+                                    true -> unsupported,
+                                    false -> {
+                                        match writer.enabled {
+                                            true -> {
+                                                |list|::advance(writer, spans, i, token.start, raw, blocks, previous, phase, next);
+                                            },
+                                            false -> {}
+                                        };
                                         match {
                                             token.kind in |lex|::Kind::End -> Result {
                                                     status: Status::Accepted,
                                                     next: input.length,
-                                                    strict: state.strict
+                                                    strict: body_state.strict
                                                 },
                                             token.next == i -> unsupported,
                                             _ -> {
+                                                let saved_outer: |directives|::Prologue = match raw == "}" && closing_fn {
+                                                    true -> |delimiters|::outer_prologue(stack, nesting),
+                                                    false -> body_state
+                                                };
+                                                let next_prologue: |directives|::Prologue = match {
+                                                    (phase in |grammar|::Phase::FunctionBodyOpen) && raw == "{" -> |directives|::begin(body_state.strict),
+                                                    raw == "}" && closing_fn -> saved_outer,
+                                                    _ -> body_state
+                                                };
                                                 let after: |delimiters|::Cursor = |delimiters|::advance(
                                                     stack,
                                                     nesting,
@@ -280,19 +339,32 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                                                     phase,
                                                     raw,
                                                     next,
-                                                    token.next
+                                                    token.next,
+                                                    body_state
                                                 );
                                                 match {
                                                     after.limit || after.calls > token.next || after.blocks > token.next || after.used > stack.frames.length ->
                                                         unsupported,
                                                     _ -> run::<Read,
-                                                    Check, Resolve, Decode>(input, token.next, next, stack, operators, scopes, after, state, writer, spans)
+                                                    Check, Resolve, Decode>(
+                                                        input,
+                                                        token.next,
+                                                        next,
+                                                        stack,
+                                                        operators,
+                                                        scopes,
+                                                        after,
+                                                        next_prologue,
+                                                        writer,
+                                                        spans
+                                                    )
                                                 }
                                             }
                                         }
+                                    }
                                 }
-                            }
                         }
+                    }
                 }
             }
         }

@@ -12,6 +12,7 @@ public data Value [copy] {
     case Number(number: f64);
     // A span in the evaluation's caller-owned UTF-16 buffer.
     case String(start: u64, stop: u64);
+    case Function(pc: u64, env_id: u64);
 }
 
 public machine truthy(
@@ -23,6 +24,7 @@ public machine truthy(
         Value::Boolean { flag } -> flag,
         Value::String { start, stop } -> start < stop,
         Value::Number { number } -> number != 0.0f64 && number == number,
+        Value::Function { pc as _, env_id as _ } -> true,
         _ -> false
     }
 }
@@ -36,10 +38,11 @@ machine numeric(
 {
     let result: f64 = match value {
         Value::Null -> 0.0f64,
-        Value::Boolean { flag } -> match flag {
-            true -> 1.0f64,
-            false -> 0.0f64
-        },
+        Value::Boolean { flag } ->
+            match flag {
+                true -> 1.0f64,
+                false -> 0.0f64
+            },
         Value::Number { number } -> number,
         _ -> |ieee|::quiet_nan::<f64>()
     };
@@ -56,7 +59,7 @@ public machine prefix(
         value in Value::Unsupported -> Value::Unsupported,
         op == "void" -> Value::Undefined,
         op == "!" -> Value::Boolean { flag: !truthy(value) },
-        value in Value::String -> Value::Unsupported,
+        (value in Value::String) || (value in Value::Function) -> Value::Unsupported,
         op == "~" -> Value::Number { number: |bitwise|::complement(numeric(value)) },
         op == "+" -> Value::Number { number: numeric(value) },
         op == "-" -> Value::Number { number: -numeric(value) },
@@ -88,6 +91,56 @@ machine equal(
         nullish(right) -> false,
         strict && ((left in Value::Number) != (right in Value::Number)) -> false,
         _ -> numeric(left) == numeric(right)
+    };
+    result
+}
+
+machine functions(
+    op: @[u8],
+    left: Value,
+    right: Value
+) -> Value
+    reaches none
+{
+    let result: Value = match {
+        op == "===" || op == "!==" -> {
+            let same: bool8 = match left {
+                Value::Function { pc as lp, env_id as le } ->
+                    match right {
+                        Value::Function { pc as rp, env_id as re } -> lp == rp && le == re,
+                        _ -> false
+                    },
+                _ -> false
+            };
+            Value::Boolean {
+                flag: match op == "===" {
+                    true -> same,
+                    false -> !same
+                }
+            }
+        },
+        op == "==" || op == "!=" ->
+            match {
+                (left in Value::Function) && (right in Value::Function) -> {
+                    let same: bool8 = match left {
+                        Value::Function { pc as lp, env_id as le } ->
+                            match right {
+                                Value::Function { pc as rp, env_id as re } -> lp == rp && le == re,
+                                _ -> false
+                            },
+                        _ -> false
+                    };
+                    Value::Boolean {
+                        flag: match op == "==" {
+                            true -> same,
+                            false -> !same
+                        }
+                    }
+                },
+                nullish(left) || nullish(right) -> Value::Boolean { flag: op == "!=" },
+                _ -> Value::Unsupported
+            },
+        _ -> Value::Unsupported
     };
     result
 }
@@ -166,18 +219,20 @@ machine strings(
         _ -> Value::Unsupported
     };
     let result: Value = match left {
-        Value::String { start as a, stop as b } -> match right {
-            Value::String { start as c, stop as d } -> match {
-                a > b || b > units.length || c > d || d > units.length -> Value::Unsupported,
-                // Postorder evaluation leaves the two live strings adjacent.
-                // Join them by widening the span, with no code unit copies.
-                op == "+" && b == c -> Value::String { start: a, stop: d },
-                _ -> {
-                    compare_units(op, @units[a..b], @units[c..d])
-                }
+        Value::String { start as a, stop as b } ->
+            match right {
+                Value::String { start as c, stop as d } ->
+                    match {
+                        a > b || b > units.length || c > d || d > units.length -> Value::Unsupported,
+                        // Postorder evaluation leaves the two live strings adjacent.
+                        // Join them by widening the span, with no code unit copies.
+                        op == "+" && b == c -> Value::String { start: a, stop: d },
+                        _ -> {
+                            compare_units(op, @units[a..b], @units[c..d])
+                        }
+                    },
+                _ -> mixed
             },
-            _ -> mixed
-        },
         _ -> mixed
     };
     result
@@ -196,6 +251,7 @@ public machine binary(
         keep_left(op, left) -> left,
         right in Value::Unsupported -> Value::Unsupported,
         op == "&&" || op == "||" || op == "??" -> right,
+        (left in Value::Function) || (right in Value::Function) -> functions(op, left, right),
         (left in Value::String) || (right in Value::String) -> strings(op, left, right, units),
         op == "==" || op == "===" -> Value::Boolean { flag: equal(left, right, op == "===") },
         op == "!=" || op == "!==" -> Value::Boolean { flag: !equal(left, right, op == "!==") },
@@ -212,7 +268,9 @@ public machine binary(
                 op == "|" -> Value::Number { number: |bitwise|::apply(|bitwise|::Operation::Or, x, y) },
                 op == "^" -> Value::Number { number: |bitwise|::apply(|bitwise|::Operation::Xor, x, y) },
                 op == "<<" -> Value::Number { number: |bitwise|::apply(|bitwise|::Operation::Left, x, y) },
-                op == ">>>" -> Value::Number { number: |bitwise|::apply(|bitwise|::Operation::UnsignedRight, x, y) },
+                op == ">>>" -> Value::Number {
+                        number: |bitwise|::apply(|bitwise|::Operation::UnsignedRight, x, y)
+                    },
                 op == ">>" -> Value::Number { number: |bitwise|::apply(|bitwise|::Operation::Right, x, y) },
                 op == "<" -> Value::Boolean { flag: x < y },
                 op == ">" -> Value::Boolean { flag: x > y },

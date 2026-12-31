@@ -17,6 +17,7 @@ data LexEntry [copy] {
     name_length: u64;
     depth: u64;
     catch_param: bool8;
+    block_func: bool8;
 }
 
 data VarEntry [copy] {
@@ -25,12 +26,36 @@ data VarEntry [copy] {
     depth: u64;
 }
 
+data ParamEntry [copy] {
+    name: [u8; 64];
+    name_length: u64;
+}
+
+data FnScope [copy] {
+    base_depth: u64;
+    lex_base: u64;
+    var_base: u64;
+    param_base: u64;
+    has_dup_param: bool8;
+    has_strict_bad_name: bool8;
+    prev_has_non_ascii_var: bool8;
+    prev_var_overflow: bool8;
+}
+
 public data Stack {
     depth: u64;
     lex_entries: [LexEntry; 128];
     lex_count: u64;
     var_entries: [VarEntry; 128];
     var_count: u64;
+    params: [ParamEntry; 128];
+    param_count: u64;
+    fn_scopes: [FnScope; 64];
+    fn_count: u64;
+    pending_fn_param_base: u64;
+    pending_fn_dup_param: bool8;
+    pending_fn_strict_bad: bool8;
+    pending_fn_active: bool8;
     has_pending_catch: bool8;
     pending_catch: [u8; 64];
     pending_catch_length: u64;
@@ -61,22 +86,99 @@ machine copy_bytes(
     }
 }
 
+machine fn_base_depth(
+    stack: @Stack
+) -> u64
+    reaches none
+{
+    transition stack.fn_count > 0 && stack.fn_count <= stack.fn_scopes.length {
+        true -> stack.fn_scopes[stack.fn_count - 1].base_depth,
+        false -> 0
+    }
+}
+
+machine fn_lex_base(
+    stack: @Stack
+) -> u64
+    ensures result <= stack.lex_entries.length
+    reaches none
+{
+    transition stack.fn_count > 0 && stack.fn_count <= stack.fn_scopes.length && stack.fn_scopes[stack.fn_count - 1].lex_base <= stack.lex_entries.length {
+        true -> stack.fn_scopes[stack.fn_count - 1].lex_base,
+        false -> 0
+    }
+}
+
+machine fn_var_base(
+    stack: @Stack
+) -> u64
+    ensures result <= stack.var_entries.length
+    reaches none
+{
+    transition stack.fn_count > 0 && stack.fn_count <= stack.fn_scopes.length && stack.fn_scopes[stack.fn_count - 1].var_base <= stack.var_entries.length {
+        true -> stack.fn_scopes[stack.fn_count - 1].var_base,
+        false -> 0
+    }
+}
+
+machine fn_param_base(
+    stack: @Stack
+) -> u64
+    ensures result <= stack.params.length
+    reaches none
+{
+    transition stack.fn_count > 0 && stack.fn_count <= stack.fn_scopes.length && stack.fn_scopes[stack.fn_count - 1].param_base <= stack.params.length {
+        true -> stack.fn_scopes[stack.fn_count - 1].param_base,
+        false -> 0
+    }
+}
+
+machine is_strict_bad_name(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    let word: |words|::Class = |words|::classify(raw, true);
+    !|words|::binding_identifier(word, |words|::Context { strict: true, module_code: false, yield_parameter: false, await_parameter: false })
+}
+
+machine has_param_in_range(
+    stack: @Stack,
+    name: @[u8],
+    base: u64,
+    remaining: u64
+) -> bool8
+    requires base <= remaining, remaining <= stack.param_count, stack.param_count <= stack.params.length
+    terminates by remaining - base
+    reaches none
+{
+    let found: bool8 = match {
+        remaining == base -> false,
+        stack.params[remaining - 1].name_length == name.length && name.length <= stack.params[remaining - 1].name.length && @stack.params[remaining - 1].name[..name.length] == name ->
+            true,
+        _ -> has_param_in_range(stack, name, base, remaining - 1)
+    };
+    found
+}
+
 machine has_lex_at_depth(
     stack: @Stack,
     name: @[u8],
     depth: u64,
-    remaining: u64
+    base: u64,
+    remaining: u64,
+    skip_block_func: bool8
 ) -> bool8
-    requires remaining <= stack.lex_count, stack.lex_count <= stack.lex_entries.length
-    terminates by remaining
+    requires base <= remaining, remaining <= stack.lex_count, stack.lex_count <= stack.lex_entries.length
+    terminates by remaining - base
     reaches none
 {
     let found: bool8 = match {
-        remaining == 0 -> false,
+        remaining == base -> false,
         stack.lex_entries[remaining - 1].depth < depth -> false,
-        stack.lex_entries[remaining - 1].depth == depth && stack.lex_entries[remaining - 1].name_length == name.length && name.length <= stack.lex_entries[remaining - 1].name.length && @stack.lex_entries[remaining - 1].name[..name.length] == name ->
+        stack.lex_entries[remaining - 1].depth == depth && (!skip_block_func || !stack.lex_entries[remaining - 1].block_func) && stack.lex_entries[remaining - 1].name_length == name.length && name.length <= stack.lex_entries[remaining - 1].name.length && @stack.lex_entries[remaining - 1].name[..name.length] == name ->
             true,
-        _ -> has_lex_at_depth(stack, name, depth, remaining - 1)
+        _ -> has_lex_at_depth(stack, name, depth, base, remaining - 1, skip_block_func)
     };
     found
 }
@@ -84,17 +186,18 @@ machine has_lex_at_depth(
 machine has_non_catch_lex(
     stack: @Stack,
     name: @[u8],
+    base: u64,
     remaining: u64
 ) -> bool8
-    requires remaining <= stack.lex_count, stack.lex_count <= stack.lex_entries.length
-    terminates by remaining
+    requires base <= remaining, remaining <= stack.lex_count, stack.lex_count <= stack.lex_entries.length
+    terminates by remaining - base
     reaches none
 {
     let found: bool8 = match {
-        remaining == 0 -> false,
+        remaining == base -> false,
         !stack.lex_entries[remaining - 1].catch_param && stack.lex_entries[remaining - 1].name_length == name.length && name.length <= stack.lex_entries[remaining - 1].name.length && @stack.lex_entries[remaining - 1].name[..name.length] == name ->
             true,
-        _ -> has_non_catch_lex(stack, name, remaining - 1)
+        _ -> has_non_catch_lex(stack, name, base, remaining - 1)
     };
     found
 }
@@ -103,36 +206,38 @@ machine has_var_at_depth(
     stack: @Stack,
     name: @[u8],
     depth: u64,
+    base: u64,
     remaining: u64
 ) -> bool8
-    requires remaining <= stack.var_count, stack.var_count <= stack.var_entries.length
-    terminates by remaining
+    requires base <= remaining, remaining <= stack.var_count, stack.var_count <= stack.var_entries.length
+    terminates by remaining - base
     reaches none
 {
     let found: bool8 = match {
-        remaining == 0 -> false,
+        remaining == base -> false,
         stack.var_entries[remaining - 1].depth == depth && stack.var_entries[remaining - 1].name_length == name.length && name.length <= stack.var_entries[remaining - 1].name.length && @stack.var_entries[remaining - 1].name[..name.length] == name ->
             true,
-        _ -> has_var_at_depth(stack, name, depth, remaining - 1)
+        _ -> has_var_at_depth(stack, name, depth, base, remaining - 1)
     };
     found
 }
 
 machine pop_lex_count(
     stack: @Stack,
+    base: u64,
     count: u64,
     depth: u64
 ) -> u64
-    requires count <= stack.lex_entries.length
+    requires base <= count, count <= stack.lex_entries.length
     ensures result <= count
-    terminates by count
+    terminates by count - base
     reaches none
 {
-    let remaining: u64 = match count == 0 {
-        true -> 0,
+    let remaining: u64 = match count == base {
+        true -> base,
         false ->
             match stack.lex_entries[count - 1].depth >= depth {
-                true -> pop_lex_count(stack, count - 1, depth),
+                true -> pop_lex_count(stack, base, count - 1, depth),
                 false -> count
             }
     };
@@ -186,6 +291,171 @@ public machine stage_catch_param(
     outcome
 }
 
+public machine declare_function(
+    stack: @mutable Stack,
+    raw: @[u8],
+    strict: bool8
+) -> Outcome
+    reaches none
+{
+    let base_depth: u64 = fn_base_depth(stack);
+    let strict_bad: bool8 = is_strict_bad_name(raw);
+    stack.pending_fn_param_base = stack.param_count;
+    stack.pending_fn_dup_param = false;
+    stack.pending_fn_strict_bad = strict_bad;
+    stack.pending_fn_active = true;
+    let outcome: Outcome = match {
+        stack.depth == base_depth -> declare_var(stack, raw),
+        strict -> declare_lex(stack, raw),
+        _ -> {
+            // Sloppy block-level function (Annex B B.3.2.4): conflicts with let/const
+            // and block-contained var at the same depth, while allowing duplicate block functions.
+            mutable buffer: [u8; 64];
+            let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+            let name: @[u8] = @buffer[..length];
+            let lex_base: u64 = fn_lex_base(stack);
+            let var_base: u64 = fn_var_base(stack);
+            match {
+                length == 0 || stack.has_non_ascii_var -> Outcome::Unsupported,
+                stack.var_overflow || stack.lex_count > stack.lex_entries.length || stack.var_count > stack.var_entries.length || lex_base > stack.lex_count || var_base > stack.var_count ->
+                    Outcome::Limit,
+                has_lex_at_depth(stack, name, stack.depth, lex_base, stack.lex_count, true) -> Outcome::Duplicate,
+                has_var_at_depth(stack, name, stack.depth, var_base, stack.var_count) -> Outcome::Duplicate,
+                stack.lex_count == stack.lex_entries.length -> Outcome::Limit,
+                _ -> {
+                    let slot: u64 = stack.lex_count;
+                    copy_bytes(name, @mutable stack.lex_entries[slot].name[..], 0);
+                    stack.lex_entries[slot].name_length = length;
+                    stack.lex_entries[slot].depth = stack.depth;
+                    stack.lex_entries[slot].catch_param = false;
+                    stack.lex_entries[slot].block_func = true;
+                    stack.lex_count = slot + 1;
+                    Outcome::Ok
+                }
+            }
+        }
+    };
+    outcome
+}
+
+public machine stage_function_param(
+    stack: @mutable Stack,
+    raw: @[u8],
+    strict: bool8
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let base: u64 = stack.pending_fn_param_base;
+    let strict_bad: bool8 = is_strict_bad_name(raw);
+    match strict_bad {
+        true -> {
+            stack.pending_fn_strict_bad = true;
+        },
+        false -> {}
+    };
+    let outcome: Outcome = match {
+        length == 0 -> Outcome::Unsupported,
+        stack.param_count > stack.params.length || base > stack.param_count -> Outcome::Limit,
+        has_param_in_range(stack, name, base, stack.param_count) ->
+            match strict {
+                true -> Outcome::Duplicate,
+                false -> {
+                    stack.pending_fn_dup_param = true;
+                    Outcome::Ok
+                }
+            },
+        stack.param_count == stack.params.length -> Outcome::Limit,
+        _ -> {
+            let slot: u64 = stack.param_count;
+            copy_bytes(name, @mutable stack.params[slot].name[..], 0);
+            stack.params[slot].name_length = length;
+            stack.param_count = slot + 1;
+            Outcome::Ok
+        }
+    };
+    outcome
+}
+
+public machine enter_function(
+    stack: @mutable Stack
+)
+    reaches none
+{
+    let count: u64 = stack.fn_count;
+    match stack.depth < 128 && count < stack.fn_scopes.length {
+        true -> {
+            let next_depth: u64 = stack.depth + 1;
+            stack.depth = next_depth;
+            stack.fn_scopes[count] = FnScope {
+                base_depth: next_depth,
+                lex_base: stack.lex_count,
+                var_base: stack.var_count,
+                param_base: stack.pending_fn_param_base,
+                has_dup_param: stack.pending_fn_dup_param,
+                has_strict_bad_name: stack.pending_fn_strict_bad,
+                prev_has_non_ascii_var: stack.has_non_ascii_var,
+                prev_var_overflow: stack.var_overflow
+            };
+            stack.fn_count = count + 1;
+            stack.pending_fn_active = false;
+            stack.has_non_ascii_var = false;
+            stack.var_overflow = false;
+        },
+        false -> {
+            stack.limit = true;
+        }
+    };
+}
+
+public machine become_strict(
+    stack: @mutable Stack
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match stack.fn_count > 0 && stack.fn_count <= stack.fn_scopes.length {
+        true -> {
+            let top: FnScope = stack.fn_scopes[stack.fn_count - 1];
+            match top.has_dup_param || top.has_strict_bad_name {
+                true -> Outcome::Duplicate,
+                false -> Outcome::Ok
+            }
+        },
+        false -> Outcome::Ok
+    };
+    outcome
+}
+
+public machine exit_function(
+    stack: @mutable Stack
+)
+    reaches none
+{
+    match stack.fn_count > 0 && stack.fn_count <= stack.fn_scopes.length {
+        true -> {
+            let top: FnScope = stack.fn_scopes[stack.fn_count - 1];
+            stack.fn_count = stack.fn_count - 1;
+            match top.lex_base <= stack.lex_entries.length && top.var_base <= stack.var_entries.length && top.param_base <= stack.params.length
+                    && top.base_depth > 0 {
+                true -> {
+                    stack.lex_count = top.lex_base;
+                    stack.var_count = top.var_base;
+                    stack.param_count = top.param_base;
+                    stack.depth = top.base_depth - 1;
+                    stack.has_non_ascii_var = top.prev_has_non_ascii_var;
+                    stack.var_overflow = top.prev_var_overflow;
+                },
+                false -> {
+                    stack.limit = true;
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
 public machine enter(
     stack: @mutable Stack
 )
@@ -208,6 +478,7 @@ public machine enter(
                             stack.lex_entries[count].name_length = length;
                             stack.lex_entries[count].depth = next_depth;
                             stack.lex_entries[count].catch_param = true;
+                            stack.lex_entries[count].block_func = false;
                             stack.lex_count = count + 1;
                         },
                         false -> {
@@ -229,12 +500,14 @@ public machine exit(
 )
     reaches none
 {
-    match stack.depth > 0 && stack.lex_count <= stack.lex_entries.length && stack.var_count <= stack.var_entries.length {
+    let lex_base: u64 = fn_lex_base(stack);
+    let var_base: u64 = fn_var_base(stack);
+    match stack.depth > 0 && lex_base <= stack.lex_count && stack.lex_count <= stack.lex_entries.length && var_base <= stack.var_count && stack.var_count <= stack.var_entries.length {
         true -> {
             let leaving: u64 = stack.depth;
             let parent: u64 = leaving - 1;
-            stack.lex_count = pop_lex_count(stack, stack.lex_count, leaving);
-            lower_vars(stack, 0, parent);
+            stack.lex_count = pop_lex_count(stack, lex_base, stack.lex_count, leaving);
+            lower_vars(stack, var_base, parent);
             stack.depth = parent;
         },
         false -> {}
@@ -250,11 +523,18 @@ public machine declare_lex(
     mutable buffer: [u8; 64];
     let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
     let name: @[u8] = @buffer[..length];
+    let base_depth: u64 = fn_base_depth(stack);
+    let lex_base: u64 = fn_lex_base(stack);
+    let var_base: u64 = fn_var_base(stack);
+    let param_base: u64 = fn_param_base(stack);
+    let at_fn_root: bool8 = stack.fn_count > 0 && stack.depth == base_depth;
     let outcome: Outcome = match {
         length == 0 || stack.has_non_ascii_var -> Outcome::Unsupported,
-        stack.var_overflow || stack.lex_count > stack.lex_entries.length || stack.var_count > stack.var_entries.length -> Outcome::Limit,
-        has_lex_at_depth(stack, name, stack.depth, stack.lex_count) -> Outcome::Duplicate,
-        has_var_at_depth(stack, name, stack.depth, stack.var_count) -> Outcome::Duplicate,
+        stack.var_overflow || stack.lex_count > stack.lex_entries.length || stack.var_count > stack.var_entries.length || stack.param_count > stack.params.length || lex_base > stack.lex_count || var_base > stack.var_count || param_base > stack.param_count ->
+            Outcome::Limit,
+        at_fn_root && has_param_in_range(stack, name, param_base, stack.param_count) -> Outcome::Duplicate,
+        has_lex_at_depth(stack, name, stack.depth, lex_base, stack.lex_count, false) -> Outcome::Duplicate,
+        has_var_at_depth(stack, name, stack.depth, var_base, stack.var_count) -> Outcome::Duplicate,
         stack.lex_count == stack.lex_entries.length -> Outcome::Limit,
         _ -> {
             let slot: u64 = stack.lex_count;
@@ -262,6 +542,7 @@ public machine declare_lex(
             stack.lex_entries[slot].name_length = length;
             stack.lex_entries[slot].depth = stack.depth;
             stack.lex_entries[slot].catch_param = false;
+            stack.lex_entries[slot].block_func = false;
             stack.lex_count = slot + 1;
             Outcome::Ok
         }
@@ -278,20 +559,23 @@ public machine declare_var(
     mutable buffer: [u8; 64];
     let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
     let name: @[u8] = @buffer[..length];
+    let lex_base: u64 = fn_lex_base(stack);
+    let var_base: u64 = fn_var_base(stack);
     let outcome: Outcome = match {
         length == 0 ->
-            match stack.lex_count > 0 {
+            match stack.lex_count > lex_base {
                 true -> Outcome::Unsupported,
                 false -> {
                     stack.has_non_ascii_var = true;
                     Outcome::Ok
                 }
             },
-        stack.lex_count > stack.lex_entries.length || stack.var_count > stack.var_entries.length -> Outcome::Limit,
-        has_non_catch_lex(stack, name, stack.lex_count) -> Outcome::Duplicate,
-        has_var_at_depth(stack, name, stack.depth, stack.var_count) -> Outcome::Ok,
+        stack.lex_count > stack.lex_entries.length || stack.var_count > stack.var_entries.length || lex_base > stack.lex_count || var_base > stack.var_count ->
+            Outcome::Limit,
+        has_non_catch_lex(stack, name, lex_base, stack.lex_count) -> Outcome::Duplicate,
+        has_var_at_depth(stack, name, stack.depth, var_base, stack.var_count) -> Outcome::Ok,
         stack.var_count == stack.var_entries.length ->
-            match stack.lex_count > 0 {
+            match stack.lex_count > lex_base {
                 true -> Outcome::Limit,
                 false -> {
                     stack.var_overflow = true;
