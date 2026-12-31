@@ -115,20 +115,63 @@ machine push_step(
     result
 }
 
+machine paint_first(
+    nodes: @[|tree|::Node],
+    boxes: @[|blocks|::Box],
+    id: u64
+) -> u64
+    requires nodes.length == boxes.length
+    reaches none
+{
+    transition {
+        id >= nodes.length -> 0,
+        boxes[id].has_order_chain -> boxes[id].order_first,
+        _ -> nodes[id].first
+    }
+}
+
+machine paint_next(
+    nodes: @[|tree|::Node],
+    boxes: @[|blocks|::Box],
+    id: u64
+) -> u64
+    requires nodes.length == boxes.length
+    reaches none
+{
+    let next: u64 = match id >= nodes.length {
+        true -> 0,
+        false -> {
+            let parent: u64 = nodes[id].parent;
+            match parent < boxes.length && boxes[parent].has_order_chain {
+                true -> boxes[id].order_next,
+                false -> nodes[id].next
+            }
+        }
+    };
+    next
+}
+
 // Next node in preorder inside `stop_root`, skipping the subtree rooted at `cur`.
 machine subtree_skip(
     nodes: @[|tree|::Node],
+    boxes: @[|blocks|::Box],
     cur: u64,
     stop_root: u64,
     remaining: u64
 ) -> u64
+    requires nodes.length == boxes.length
     terminates by remaining
     reaches none
 {
     let next: u64 = match {
         cur == 0 || cur == stop_root || cur >= nodes.length || remaining == 0 -> 0,
-        nodes[cur].next != 0 -> nodes[cur].next,
-        _ -> subtree_skip(nodes, nodes[cur].parent, stop_root, remaining - 1)
+        _ -> {
+            let sib: u64 = paint_next(nodes, boxes, cur);
+            match sib != 0 {
+                true -> sib,
+                false -> subtree_skip(nodes, boxes, nodes[cur].parent, stop_root, remaining - 1)
+            }
+        }
     };
     next
 }
@@ -136,15 +179,22 @@ machine subtree_skip(
 // Next node in preorder inside `stop_root`, descending into `cur`'s first child if present.
 machine subtree_enter(
     nodes: @[|tree|::Node],
+    boxes: @[|blocks|::Box],
     cur: u64,
     stop_root: u64
 ) -> u64
+    requires nodes.length == boxes.length
     reaches none
 {
     let next: u64 = match {
         cur == 0 || cur >= nodes.length -> 0,
-        nodes[cur].first != 0 -> nodes[cur].first,
-        _ -> subtree_skip(nodes, cur, stop_root, nodes.length)
+        _ -> {
+            let child: u64 = paint_first(nodes, boxes, cur);
+            match child != 0 {
+                true -> child,
+                false -> subtree_skip(nodes, boxes, cur, stop_root, nodes.length)
+            }
+        }
     };
     next
 }
@@ -168,16 +218,16 @@ machine collect_sc(
     let total: u64 = match {
         cur == 0 -> top,
         cur >= nodes.length || remaining == 0 -> fail,
-        !boxes[cur].visible -> collect_sc(nodes, styles, boxes, subtree_skip(nodes, cur, stop_root, nodes.length), stop_root, pool, top, remaining - 1),
+        !boxes[cur].visible -> collect_sc(nodes, styles, boxes, subtree_skip(nodes, boxes, cur, stop_root, nodes.length), stop_root, pool, top, remaining - 1),
         creates_sc(nodes, styles, boxes, cur) ->
             match top >= MAX_POOL {
                 true -> fail,
                 false -> {
                     pool[top] = ScEntry { id: cur, z: sc_z_value(styles[cur].style, boxes[cur]) };
-                    collect_sc(nodes, styles, boxes, subtree_skip(nodes, cur, stop_root, nodes.length), stop_root, pool, top + 1, remaining - 1)
+                    collect_sc(nodes, styles, boxes, subtree_skip(nodes, boxes, cur, stop_root, nodes.length), stop_root, pool, top + 1, remaining - 1)
                 }
             },
-        _ -> collect_sc(nodes, styles, boxes, subtree_enter(nodes, cur, stop_root), stop_root, pool, top, remaining - 1)
+        _ -> collect_sc(nodes, styles, boxes, subtree_enter(nodes, boxes, cur, stop_root), stop_root, pool, top, remaining - 1)
     };
     total
 }
@@ -254,7 +304,7 @@ machine emit_inflow_boxes(
                 nodes,
                 styles,
                 boxes,
-                subtree_skip(nodes, cur, stop_root, nodes.length),
+                subtree_skip(nodes, boxes, cur, stop_root, nodes.length),
                 stop_root,
                 skip_bg_id,
                 steps,
@@ -275,7 +325,7 @@ machine emit_inflow_boxes(
                         nodes,
                         styles,
                         boxes,
-                        subtree_enter(nodes, cur, stop_root),
+                        subtree_enter(nodes, boxes, cur, stop_root),
                         stop_root,
                         skip_bg_id,
                         steps,
@@ -309,7 +359,17 @@ machine emit_inflow_text(
         cur == 0 -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
         cur >= nodes.length || remaining == 0 -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
         !boxes[cur].visible || creates_sc(nodes, styles, boxes, cur) || is_positioned(styles[cur].style) ->
-            emit_inflow_text(nodes, styles, boxes, subtree_skip(nodes, cur, stop_root, nodes.length), stop_root, steps, count, max_layer_depth, remaining - 1),
+            emit_inflow_text(
+                nodes,
+                styles,
+                boxes,
+                subtree_skip(nodes, boxes, cur, stop_root, nodes.length),
+                stop_root,
+                steps,
+                count,
+                max_layer_depth,
+                remaining - 1
+            ),
         _ -> {
             let p1: Plan = match boxes[cur].glyph_start < boxes[cur].glyph_end {
                 true -> push_step(steps, count, max_layer_depth, cur, Kind::Text),
@@ -318,7 +378,17 @@ machine emit_inflow_text(
             match !p1.ok {
                 true -> p1,
                 false ->
-                    emit_inflow_text(nodes, styles, boxes, subtree_enter(nodes, cur, stop_root), stop_root, steps, p1.count, max_layer_depth, remaining - 1)
+                    emit_inflow_text(
+                        nodes,
+                        styles,
+                        boxes,
+                        subtree_enter(nodes, boxes, cur, stop_root),
+                        stop_root,
+                        steps,
+                        p1.count,
+                        max_layer_depth,
+                        remaining - 1
+                    )
             }
         }
     };
@@ -415,7 +485,16 @@ machine drive(
                                                     )
                                                 },
                                                 false -> {
-                                                    let next_top: u64 = collect_sc(nodes, styles, boxes, nodes[f.id].first, f.id, pool, pool_top, nodes.length);
+                                                    let next_top: u64 = collect_sc(
+                                                        nodes,
+                                                        styles,
+                                                        boxes,
+                                                        paint_first(nodes, boxes, f.id),
+                                                        f.id,
+                                                        pool,
+                                                        pool_top,
+                                                        nodes.length
+                                                    );
                                                     match next_top > MAX_POOL || next_top < pool_top {
                                                         true -> Plan { ok: false, count: p1.count, max_layer_depth: next_max },
                                                         false -> {
@@ -528,7 +607,8 @@ machine drive(
                     }
                 },
                 f.stage == 2 -> {
-                    let p1: Plan = emit_inflow_boxes(nodes, styles, boxes, nodes[f.id].first, f.id, skip_bg_id, steps, count, max_layer_depth, nodes.length);
+                    let first_child: u64 = paint_first(nodes, boxes, f.id);
+                    let p1: Plan = emit_inflow_boxes(nodes, styles, boxes, first_child, f.id, skip_bg_id, steps, count, max_layer_depth, nodes.length);
                     let p2: Plan = match !p1.ok {
                         true -> p1,
                         false ->
@@ -539,12 +619,12 @@ machine drive(
                     };
                     let p3: Plan = match !p2.ok {
                         true -> p2,
-                        false -> emit_inflow_text(nodes, styles, boxes, nodes[f.id].first, f.id, steps, p2.count, max_layer_depth, nodes.length)
+                        false -> emit_inflow_text(nodes, styles, boxes, first_child, f.id, steps, p2.count, max_layer_depth, nodes.length)
                     };
                     match !p3.ok {
                         true -> p3,
                         false -> {
-                            frames[f_idx].cursor = nodes[f.id].first;
+                            frames[f_idx].cursor = first_child;
                             frames[f_idx].stage = 3;
                             drive(nodes, styles, boxes, skip_bg_id, steps, p3.count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
                         }
@@ -579,11 +659,11 @@ machine drive(
                             },
                         c >= nodes.length -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                         !boxes[c].visible -> {
-                            frames[f_idx].cursor = subtree_skip(nodes, c, f.id, nodes.length);
+                            frames[f_idx].cursor = subtree_skip(nodes, boxes, c, f.id, nodes.length);
                             drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
                         },
                         creates_sc(nodes, styles, boxes, c) -> {
-                            frames[f_idx].cursor = subtree_skip(nodes, c, f.id, nodes.length);
+                            frames[f_idx].cursor = subtree_skip(nodes, boxes, c, f.id, nodes.length);
                             match sc_z_value(styles[c].style, boxes[c]) == 0 {
                                 false ->
                                     drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1),
@@ -625,7 +705,7 @@ machine drive(
                             match sp >= MAX_DEPTH {
                                 true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                 false -> {
-                                    frames[f_idx].cursor = subtree_skip(nodes, c, f.id, nodes.length);
+                                    frames[f_idx].cursor = subtree_skip(nodes, boxes, c, f.id, nodes.length);
                                     frames[sp] = Frame {
                                         id: c,
                                         is_sc: false,
@@ -655,7 +735,7 @@ machine drive(
                                 }
                             },
                         _ -> {
-                            frames[f_idx].cursor = subtree_enter(nodes, c, f.id);
+                            frames[f_idx].cursor = subtree_enter(nodes, boxes, c, f.id);
                             drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
                         }
                     }

@@ -536,8 +536,13 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<div style='overflow-x:hidden'>",
                        DOCTYPE + "<div style='overflow-y:hidden'>",
                        DOCTYPE + "<div style='overflow:inherit clip'>",
-                       DOCTYPE + "<div style='display:flex;flex-wrap:wrap'>",
+                       DOCTYPE + "<div style='display:flex;flex-wrap:sideways'>",
+                       DOCTYPE + "<div style='display:flex;flex-flow:row column'>",
+                       DOCTYPE + "<div style='display:flex;flex-flow:wrap wrap'>",
+                       DOCTYPE + "<div style='display:flex;align-content:baseline'>",
                        DOCTYPE + "<div style='display:flex;align-items:baseline'>",
+                       DOCTYPE + "<div style='order:1.5'>",
+                       DOCTYPE + "<div style='order:auto'>",
                        DOCTYPE + "<div style='display:flex;flex-direction:sideways'>",
                        DOCTYPE + "<div style='display:flex;gap:-5px'>",
                        DOCTYPE + "<div style='flex-grow:-1'>",
@@ -546,6 +551,9 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;justify-content:space-around'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;flex-direction:row-reverse'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;width:200px;height:50px;align-items:center'><div style='width:50px;height:80px'></div></div></body>",
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-wrap:wrap-reverse;width:100px;height:50px'><div style='width:80px;height:40px'></div><div style='width:80px;height:40px'></div></div></body>",
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-wrap:wrap;align-content:flex-end;width:100px;height:50px'><div style='width:80px;height:40px'></div><div style='width:80px;height:40px'></div></div></body>",
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-direction:column;flex-wrap:wrap;width:200px;height:80px'><div style='width:50px'><div style='height:30px'></div></div></div></body>",
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-direction:column;width:200px;align-items:flex-start'><div><div style='height:20px'></div></div></div></body>",
                        DOCTYPE + "<div style='position:sticky'>",
                        DOCTYPE + "<div style='top:-5px'>",
@@ -559,6 +567,75 @@ class BlockTests(unittest.TestCase):
                 result = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT,
                              input=source.encode(), stdout=PIPE, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
+
+    def test_flexbox_multiline_and_order(self):
+        source = DOCTYPE + """
+            <style>
+              body { margin: 0 }
+              #w1 { display: flex; flex-wrap: wrap; width: 200px; height: 120px }
+              #w1 > div { width: 80px; height: 30px }
+              #w2 { display: flex; flex-flow: row wrap-reverse; align-content: flex-start; align-items: flex-start; width: 200px; height: 120px }
+              #w2a { width: 80px; height: 20px }
+              #w2b { width: 80px; height: 40px }
+              #w2c { width: 80px; height: 30px }
+              #w3 { display: flex; flex-flow: column wrap; width: 200px; height: 80px; row-gap: 10px; column-gap: 15px }
+              #w3 > div { width: 80px; height: 30px }
+              #w4 { display: flex; flex-wrap: wrap; width: 120px }
+              #w4a { order: 3; width: 60px; height: 20px }
+              #w4b { order: 1; width: 60px; height: 30px }
+              #w4c { order: 2; width: 60px; height: 25px }
+            </style>
+            <div id=w1><div></div><div></div><div></div></div>
+            <div id=w2><div id=w2a></div><div id=w2b></div><div id=w2c></div></div>
+            <div id=w3><div></div><div></div><div></div></div>
+            <div id=w4><div id=w4a></div><div id=w4b></div><div id=w4c></div></div>
+        """
+        # Total body height = 120 + 120 + 80 + 50 = 370px = 23680.
+        expected = [
+            ["html", 0, 0, 51200, 23680],
+            ["body", 0, 0, 51200, 23680],
+            ["div", 0, 0, 12800, 7680],
+            ["div", 0, 0, 5120, 1920],
+            ["div", 5120, 0, 5120, 1920],
+            ["div", 0, 3840, 5120, 1920],
+            ["div", 0, 7680, 12800, 7680],
+            ["div", 0, 14080, 5120, 1280],
+            ["div", 5120, 12800, 5120, 2560],
+            ["div", 0, 10880, 5120, 1920],
+            ["div", 0, 15360, 12800, 5120],
+            ["div", 0, 15360, 5120, 1920],
+            ["div", 0, 17920, 5120, 1920],
+            ["div", 6880, 15360, 5120, 1920],
+            ["div", 0, 20480, 7680, 3200],
+            ["div", 0, 22400, 3840, 1280],
+            ["div", 0, 20480, 3840, 1920],
+            ["div", 3840, 20480, 3840, 1600],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+        # Verify all 6 non-stretch align-content distribution modes.
+        ac_doc = DOCTYPE + (
+            "<style>body{margin:0}.c{display:flex;flex-wrap:wrap;width:200px;height:120px}"
+            ".c>div{width:80px;height:30px}"
+            "#s{align-content:flex-start}#e{align-content:flex-end}#m{align-content:center}"
+            "#b{align-content:space-between}#a{align-content:space-around}#v{align-content:space-evenly}"
+            "</style>"
+            "<div id=s class=c><div></div><div></div><div></div></div>"
+            "<div id=e class=c><div></div><div></div><div></div></div>"
+            "<div id=m class=c><div></div><div></div><div></div></div>"
+            "<div id=b class=c><div></div><div></div><div></div></div>"
+            "<div id=a class=c><div></div><div></div><div></div></div>"
+            "<div id=v class=c><div></div><div></div><div></div></div>"
+        )
+        rows = boxes(ac_doc)[2:]
+        # Line-0 and line-1 top offsets relative to each 120px (7680) container:
+        # start: 0, 1920; end: 3840, 5760; center: 1920, 3840;
+        # between: 0, 5760; around: 960, 4800; evenly: 1280, 4480.
+        expected_rel = [(0, 1920), (3840, 5760), (1920, 3840), (0, 5760), (960, 4800), (1280, 4480)]
+        for i, (y0, y1) in enumerate(expected_rel):
+            base = rows[i * 4][2]
+            self.assertEqual((rows[i * 4 + 1][2] - base, rows[i * 4 + 3][2] - base), (y0, y1))
 
 
 if __name__ == "__main__":

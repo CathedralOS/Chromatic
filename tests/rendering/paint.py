@@ -423,6 +423,40 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(px(clipped, 70, 40), BLUE)
         self.assertEqual(px(clipped, 70, 90), b"\xee\xee\xee")
 
+    def test_flexbox_multiline_and_order_paint(self):
+        pixels = paint("""<style>
+            body { margin: 0; background: white }
+            #cards { display: flex; flex-flow: row wrap; align-content: space-between; width: 160px; height: 90px; background: rgb(240,240,240) }
+            #c1 { order: 3; width: 60px; height: 25px; background: red }
+            #c2 { order: 1; width: 60px; height: 35px; background: rgb(0,128,0) }
+            #c3 { order: 2; width: 60px; height: 20px; background: blue }
+            #rel { display: flex; width: 120px; height: 40px }
+            #a1 { order: 2; width: 60px; height: 40px; background: red; position: relative; right: 30px }
+            #b1 { order: 1; width: 60px; height: 40px; background: blue; position: relative }
+            #zbox { display: flex; width: 120px; height: 40px }
+            #a2 { order: 2; width: 60px; height: 40px; background: red; position: relative; right: 30px; z-index: 1 }
+            #b2 { order: 1; width: 60px; height: 40px; background: blue; position: relative; z-index: 1 }
+            </style>
+            <div id=cards><div id=c1></div><div id=c2></div><div id=c3></div></div>
+            <div id=rel><div id=a1></div><div id=b1></div></div>
+            <div id=zbox><div id=a2></div><div id=b2></div></div>""")
+        def px(x, y):
+            off = (y * WIDTH + x) * 3
+            return pixels[off:off + 3]
+        # Line 0: #c2 (green, x=0..60, y=0..35) then #c3 (blue, x=60..120, y=0..20).
+        self.assertEqual(px(10, 10), b"\x00\x80\x00")
+        self.assertEqual(px(70, 10), BLUE)
+        self.assertEqual(px(70, 30), b"\xf0\xf0\xf0")
+        # Line 1 pushed to bottom by align-content: space-between -> #c1 (red, x=0..60, y=65..90).
+        self.assertEqual(px(10, 50), b"\xf0\xf0\xf0")
+        self.assertEqual(px(10, 75), RED)
+        # CSS Flexbox 1 §5.4: order modifies paint order for both positioned items and equal z-index SCs.
+        # In both #rel (y=90..130) and #zbox (y=130..170), #b (order 1) paints first, #a (order 2) paints on top -> RED at x=45.
+        self.assertEqual(px(10, 110), BLUE)
+        self.assertEqual(px(45, 110), RED)
+        self.assertEqual(px(10, 150), BLUE)
+        self.assertEqual(px(45, 150), RED)
+
     def test_reject_without_output(self):
         nested_layers = "<div style='opacity:0.5'>" * 9 + "</div>" * 9
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
@@ -441,8 +475,11 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='overflow:auto'>",
                        DOCTYPE + "<div style='overflow:hidden visible'>",
                        DOCTYPE + "<div style='overflow-x:hidden'>",
-                       DOCTYPE + "<div style='display:flex;flex-wrap:wrap'>",
+                       DOCTYPE + "<div style='display:flex;flex-wrap:sideways'>",
+                       DOCTYPE + "<div style='display:flex;flex-flow:row column'>",
+                       DOCTYPE + "<div style='display:flex;align-content:baseline'>",
                        DOCTYPE + "<div style='display:flex;align-items:baseline'>",
+                       DOCTYPE + "<div style='order:1.5'>",
                        DOCTYPE + "<div style='flex-grow:-1'>",
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;justify-content:center'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
                        DOCTYPE + "<div style='position:sticky'>",

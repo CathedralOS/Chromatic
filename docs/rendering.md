@@ -53,13 +53,16 @@ lengths in units of 1/64 CSS pixel, or relative lengths (`%`, `vw`, `vh` up to
 shorthands) for `none`, `hidden` and `solid` borders, and `box-sizing` accepts
 `content-box` (initial) or `border-box`. Flexbox properties accept
 `display: flex`, `flex-direction` (`row`, `row-reverse`, `column`,
-`column-reverse`), `flex-wrap: nowrap`, `justify-content` (`flex-start`,
+`column-reverse`), `flex-wrap` (`nowrap`, `wrap`, `wrap-reverse`), `flex-flow`
+(1- or 2-value shorthand in either order), `justify-content` (`flex-start`,
 `flex-end`, `center`, `space-between`, `space-around`, `space-evenly`),
-`align-items` (`stretch`, `flex-start`, `flex-end`, `center`), `align-self`
-(`auto`, `stretch`, `flex-start`, `flex-end`, `center`), `gap` (1–2 values),
-`row-gap`, `column-gap`, `flex-grow`, `flex-shrink`, `flex-basis` and the
-`flex` shorthand (`none`, `auto`, `initial`, `inherit`, `unset`, and 1- to
-3-token forms per CSS Flexbox Level 1 §7.1.1). Supported length inputs include
+`align-content` (`normal`, `stretch`, `flex-start`, `flex-end`, `center`,
+`space-between`, `space-around`, `space-evenly`), `align-items` (`stretch`,
+`flex-start`, `flex-end`, `center`), `align-self` (`auto`, `stretch`,
+`flex-start`, `flex-end`, `center`), `order` (signed 32-bit integer), `gap`
+(1–2 values), `row-gap`, `column-gap`, `flex-grow`, `flex-shrink`, `flex-basis`
+and the `flex` shorthand (`none`, `auto`, `initial`, `inherit`, `unset`, and
+1- to 3-token forms per CSS Flexbox Level 1 §7.1.1). Supported length inputs include
 decimal `px`, `%`, `vw`, `vh`, unitless zero, `inherit`, `initial` and `unset`;
 `max-width` and `max-height` accept `none` and reject `auto`, while `min-width`
 and `min-height` accept `auto` and reject `none`;
@@ -85,16 +88,20 @@ self-collapse) while tracking border-box
 coordinates (`x`, `y`, `width`, `height`) alongside content-box origin and
 width (`content_x`, `content_y`, `content_width`) so backgrounds and
 non-overlapping solid border strips paint the border box while child blocks and
-text lay out inside the content box. Single-line Flexbox containers
-([flex.omg](../source/subsystems/layout/flex.omg) and
+text lay out inside the content box. Single-line and multi-line Flexbox
+containers ([flex.omg](../source/subsystems/layout/flex.omg) and
 [blocks.omg](../source/subsystems/layout/blocks.omg)) establish a flex
 formatting context (suppressing container self-collapse and item margin
-collapse), run CSS Flexbox Level 1 §9.7 flexible length resolution with exact
-1/64px subpixel residual distribution for up to 128 items per container,
-propagate finalized nested container heights top-down, and apply main-axis
-`auto` margins, `justify-content`, `gap` and cross-axis `align-items`/`align-self`
-alignment. Multi-line `flex-wrap: wrap`/`wrap-reverse`, `align-items: baseline`,
-`order`, intrinsic max-content auto-width sizing of non-empty flex items, and
+collapse), sort items stably by `order` (propagating CSS Flexbox Level 1 §5.4
+order-modified document order into [paint_order.omg](../source/subsystems/graphics/paint_order.omg)),
+collect items into up to 128 flex lines per §9.3, run §9.7 flexible length
+resolution with exact 1/64px subpixel residual distribution for up to 128 items
+per container, distribute multi-line cross space per `align-content` and
+`wrap-reverse`, propagate finalized nested container heights top-down, and
+apply main-axis `auto` margins, `justify-content`, `gap` and cross-axis
+`align-items`/`align-self` alignment. Multi-line `column` containers with a
+definite height and non-empty `height: auto` items, `align-items: baseline`,
+intrinsic max-content auto-width sizing of non-empty flex items, and
 negative-coordinate overflow alignments fail closed with exit 65. CSS Overflow
 Level 3 `overflow` (1- and 2-value shorthand), `overflow-x` and `overflow-y`
 accept `visible`, `hidden`, `clip`, `inherit`, `initial` and `unset`. Non-root
@@ -933,10 +940,10 @@ properties are `color`, `background-color`, single-color `background`, `width`,
 side longhands), `padding` (and side longhands), `box-sizing`, solid `border`
 (and side/component longhands), `overflow` (`visible`, `hidden`, `clip`),
 `position` (`static`, `relative`, `absolute`, `fixed`), `top`/`right`/`bottom`/`left`/`inset`,
-`z-index`, `display` (`none`, `block`, `flex`), single-line Flexbox properties
-(`flex-direction`, `flex-wrap: nowrap`, `justify-content`, `align-items`,
-`align-self`, `gap`, `row-gap`, `column-gap`, `flex-grow`, `flex-shrink`,
-`flex-basis`, `flex`), and CSS Custom Properties (`--*` declarations and
+`z-index`, `display` (`none`, `block`, `flex`), single-line and multi-line Flexbox
+properties (`flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`,
+`align-content`, `align-items`, `align-self`, `order`, `gap`, `row-gap`,
+`column-gap`, `flex-grow`, `flex-shrink`, `flex-basis`, `flex`), and CSS Custom Properties (`--*` declarations and
 `var()` substitution with fallbacks, computed-value inheritance, cycle
 detection, and invalid-at-computed-value-time `unset` semantics per CSS
 Variables Level 1, implemented in [variables.omg](../source/subsystems/css/variables.omg)

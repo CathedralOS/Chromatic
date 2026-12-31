@@ -57,6 +57,7 @@ public data Box [copy] {
     flex_stretch_h: bool8;
     flex_col_sized: bool8;
     flex_has_basis_h: bool8;
+    has_order_chain: bool8;
     out_of_flow: bool8;
     abs_auto_h_cb: bool8;
     abs_clamped_w: bool8;
@@ -64,7 +65,11 @@ public data Box [copy] {
     margin_bottom_auto: bool8;
     margin_left_auto: bool8;
     margin_right_auto: bool8;
+    flex_line: u16;
+    flex_line_count: u16;
     cb_id: u64;
+    order_first: u64;
+    order_next: u64;
     x: u64;
     y: u64;
     width: u64;
@@ -1579,6 +1584,279 @@ machine gather_flex_children(
     total
 }
 
+data OrderEntry [copy] {
+    id: u64;
+    ord: i32;
+}
+
+machine item_order(
+    styles: @[|computed|::Row],
+    id: u64
+) -> i32
+    reaches none
+{
+    transition id < styles.length {
+        true -> styles[id].style.order,
+        false -> 0
+    }
+}
+
+machine insert_flex_item_meta(
+    styles: @[|computed|::Row],
+    items: @mutable [|flex|::Item],
+    metas: @mutable [FlexMeta],
+    index: u64,
+    key_item: |flex|::Item,
+    key_meta: FlexMeta,
+    key_ord: i32
+)
+    requires index < items.length, index < metas.length
+    terminates by index
+    reaches none
+{
+    let place: bool8 = index == 0 || item_order(styles, items[index - 1].node_id) <= key_ord;
+    match place {
+        true -> {
+            items[index] = key_item;
+            metas[index] = key_meta;
+        },
+        false -> {
+            items[index] = items[index - 1];
+            metas[index] = metas[index - 1];
+        }
+    };
+    transition place {
+        true -> {},
+        false -> insert_flex_item_meta(styles, items, metas, index - 1, key_item, key_meta, key_ord)
+    }
+}
+
+machine sort_flex_items_metas(
+    styles: @[|computed|::Row],
+    items: @mutable [|flex|::Item],
+    metas: @mutable [FlexMeta],
+    count: u64,
+    index: u64
+)
+    requires count <= items.length, count <= metas.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    match index < count {
+        false -> {},
+        true -> {
+            let ki: |flex|::Item = items[index];
+            let km: FlexMeta = metas[index];
+            let ko: i32 = item_order(styles, ki.node_id);
+            insert_flex_item_meta(styles, items, metas, index, ki, km, ko);
+        }
+    };
+    transition index < count {
+        false -> {},
+        true -> sort_flex_items_metas(styles, items, metas, count, index + 1)
+    }
+}
+
+machine insert_flex_item(
+    styles: @[|computed|::Row],
+    items: @mutable [|flex|::Item],
+    index: u64,
+    key_item: |flex|::Item,
+    key_ord: i32
+)
+    requires index < items.length
+    terminates by index
+    reaches none
+{
+    let place: bool8 = index == 0 || item_order(styles, items[index - 1].node_id) <= key_ord;
+    match place {
+        true -> {
+            items[index] = key_item;
+        },
+        false -> {
+            items[index] = items[index - 1];
+        }
+    };
+    transition place {
+        true -> {},
+        false -> insert_flex_item(styles, items, index - 1, key_item, key_ord)
+    }
+}
+
+machine sort_flex_items(
+    styles: @[|computed|::Row],
+    items: @mutable [|flex|::Item],
+    count: u64,
+    index: u64
+)
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    match index < count {
+        false -> {},
+        true -> {
+            let ki: |flex|::Item = items[index];
+            let ko: i32 = item_order(styles, ki.node_id);
+            insert_flex_item(styles, items, index, ki, ko);
+        }
+    };
+    transition index < count {
+        false -> {},
+        true -> sort_flex_items(styles, items, count, index + 1)
+    }
+}
+
+machine any_nonzero_order(
+    styles: @[|computed|::Row],
+    items: @[|flex|::Item],
+    count: u64,
+    index: u64
+) -> bool8
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let found: bool8 = match {
+        index == count -> false,
+        item_order(styles, items[index].node_id) != 0 -> true,
+        _ -> any_nonzero_order(styles, items, count, index + 1)
+    };
+    found
+}
+
+machine collect_order_entries(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[Box],
+    child: u64,
+    entries: @mutable [OrderEntry],
+    count: u64,
+    remaining: u64
+) -> u64
+    requires nodes.length == styles.length, nodes.length == boxes.length, entries.length == |flex|::MAX_ITEMS
+    terminates by remaining
+    reaches none
+{
+    let fail: u64 = |flex|::MAX_ITEMS + 1;
+    let total: u64 = match {
+        child == 0 -> count,
+        child >= nodes.length || remaining == 0 || count >= |flex|::MAX_ITEMS -> fail,
+        _ -> {
+            let ord: i32 = match boxes[child].flex_item && !boxes[child].out_of_flow {
+                true -> styles[child].style.order,
+                false -> 0
+            };
+            entries[count] = OrderEntry { id: child, ord: ord };
+            collect_order_entries(nodes, styles, boxes, nodes[child].next, entries, count + 1, remaining - 1)
+        }
+    };
+    total
+}
+
+machine insert_order_entry(
+    entries: @mutable [OrderEntry],
+    index: u64,
+    key: OrderEntry
+)
+    requires index < entries.length
+    terminates by index
+    reaches none
+{
+    let place: bool8 = index == 0 || entries[index - 1].ord <= key.ord;
+    match place {
+        true -> {
+            entries[index] = key;
+        },
+        false -> {
+            entries[index] = entries[index - 1];
+        }
+    };
+    transition place {
+        true -> {},
+        false -> insert_order_entry(entries, index - 1, key)
+    }
+}
+
+machine sort_order_entries(
+    entries: @mutable [OrderEntry],
+    count: u64,
+    index: u64
+)
+    requires count <= entries.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    match index < count {
+        false -> {},
+        true -> {
+            let key: OrderEntry = entries[index];
+            insert_order_entry(entries, index, key);
+        }
+    };
+    transition index < count {
+        false -> {},
+        true -> sort_order_entries(entries, count, index + 1)
+    }
+}
+
+machine link_order_entries(
+    boxes: @mutable [Box],
+    entries: @[OrderEntry],
+    count: u64,
+    index: u64
+) -> bool8
+    requires count <= entries.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let id: u64 = entries[index].id;
+            match id >= boxes.length {
+                true -> false,
+                false -> {
+                    let next_id: u64 = match index + 1 < count {
+                        true -> entries[index + 1].id,
+                        false -> 0
+                    };
+                    boxes[id].order_next = next_id;
+                    link_order_entries(boxes, entries, count, index + 1)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine build_flex_order_chain(
+    container_id: u64,
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box]
+) -> bool8
+    requires container_id < nodes.length, nodes.length == styles.length, nodes.length == boxes.length
+    reaches none
+{
+    mutable entries: [OrderEntry; 128];
+    let count: u64 = collect_order_entries(nodes, styles, @boxes[..], nodes[container_id].first, @mutable entries[..], 0, nodes.length);
+    let ok: bool8 = match {
+        count > |flex|::MAX_ITEMS -> false,
+        count == 0 -> true,
+        _ -> {
+            match count > 1 {
+                true -> sort_order_entries(@mutable entries[..], count, 1),
+                false -> {}
+            };
+            boxes[container_id].has_order_chain = true;
+            boxes[container_id].order_first = entries[0].id;
+            link_order_entries(boxes, @entries[..], count, 0)
+        }
+    };
+    ok
+}
+
 machine setup_row_items(
     styles: @[|computed|::Row],
     items: @mutable [|flex|::Item],
@@ -1688,7 +1966,9 @@ machine commit_row_items(
     items: @[|flex|::Item],
     metas: @[FlexMeta],
     count: u64,
-    index: u64
+    index: u64,
+    line_index: u16,
+    is_multi: bool8
 ) -> bool8
     requires container_id < boxes.length, styles.length == boxes.length, count <= items.length, count <= metas.length, index <= count
     terminates by count - index
@@ -1717,11 +1997,12 @@ machine commit_row_items(
                                 m.mt_auto,
                                 m.mb_auto
                             );
+                            boxes[id].flex_line = line_index;
                             boxes[id].width = cw + m.inset_h;
                             boxes[id].content_width = cw;
                             boxes[id].x = x;
                             boxes[id].content_x = x + m.inset_left;
-                            match c_box.definite_height && stretch_h {
+                            match !is_multi && c_box.definite_height && stretch_h {
                                 true ->
                                     match c_box.content_height > LIMIT || m.mt > LIMIT || m.mb > LIMIT || m.inset_v > LIMIT || m.min_h > LIMIT
                                             || m.max_h > LIMIT {
@@ -1732,14 +2013,14 @@ machine commit_row_items(
                                             boxes[id].definite_height = true;
                                             boxes[id].content_height = ch;
                                             boxes[id].flex_stretch_h = false;
-                                            commit_row_items(container_id, styles, boxes, items, metas, count, index + 1)
+                                            commit_row_items(container_id, styles, boxes, items, metas, count, index + 1, line_index, is_multi)
                                         }
                                     },
                                 false -> {
                                     boxes[id].definite_height = m.definite_h;
                                     boxes[id].content_height = m.content_h;
                                     boxes[id].flex_stretch_h = stretch_h;
-                                    commit_row_items(container_id, styles, boxes, items, metas, count, index + 1)
+                                    commit_row_items(container_id, styles, boxes, items, metas, count, index + 1, line_index, is_multi)
                                 }
                             }
                         }
@@ -1908,6 +2189,486 @@ machine write_col_definite_heights(
     ok
 }
 
+machine sum_line_hyp(
+    items: @[|flex|::Item],
+    count: u64,
+    index: u64,
+    acc: u64
+) -> u64
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let result: u64 = match {
+        acc > LIMIT -> LIMIT + 1,
+        index == count -> acc,
+        _ -> {
+            let item: |flex|::Item = items[index];
+            match item.base > LIMIT || item.min_size > LIMIT || item.max_size > LIMIT || item.inset > LIMIT || item.margin_start > LIMIT || item.margin_end > LIMIT {
+                true -> LIMIT + 1,
+                false -> {
+                    let hyp: u64 = clamp_bounds(item.base, item.min_size, item.has_max, item.max_size);
+                    let outer: u64 = hyp + item.inset + item.margin_start + item.margin_end;
+                    match outer > LIMIT || acc > LIMIT - outer {
+                        true -> LIMIT + 1,
+                        false -> sum_line_hyp(items, count, index + 1, acc + outer)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine solve_row_lines(
+    container_id: u64,
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    items: @mutable [|flex|::Item],
+    metas: @[FlexMeta],
+    count: u64,
+    lines: @[|flex|::Line],
+    line_count: u64,
+    li: u64,
+    avail_w: u64,
+    col_gap: u64,
+    origin_x: u64,
+    is_multi: bool8
+) -> bool8
+    requires container_id < boxes.length, styles.length == boxes.length, count <= items.length, count <= metas.length, count <= |flex|::MAX_ITEMS, line_count <= lines.length, line_count <= |flex|::MAX_LINES, li <= line_count, avail_w <= LIMIT, col_gap <= LIMIT, origin_x <= LIMIT
+    terminates by line_count - li
+    reaches none
+{
+    let ok: bool8 = match li == line_count {
+        true -> true,
+        false -> {
+            let ln: |flex|::Line = lines[li];
+            let start: u64 = ln.start;
+            let l_count: u64 = ln.count;
+            match l_count == 0 || start > count || l_count > count - start || l_count > |flex|::MAX_ITEMS {
+                true -> false,
+                false -> {
+                    let stop: u64 = start + l_count;
+                    let gap_count: u64 = l_count - 1;
+                    match gap_count > 0 && col_gap > LIMIT / gap_count {
+                        true -> false,
+                        false -> {
+                            let total_gaps: u64 = gap_count * col_gap;
+                            let hyp_sum: u64 = sum_line_hyp(@items[start..stop], l_count, 0, 0);
+                            match hyp_sum > LIMIT || total_gaps > LIMIT - hyp_sum {
+                                true -> false,
+                                false -> {
+                                    let shrinking: bool8 = hyp_sum + total_gaps > avail_w;
+                                    match shrinking && !check_row_shrink_auto_min(styles, @items[start..stop], @metas[start..stop], l_count, 0) {
+                                        true -> false,
+                                        false -> {
+                                            let c_style: |declarations|::Style = styles[container_id].style;
+                                            let line_ok: bool8 = |flex|::resolve_lengths(@mutable items[start..stop], l_count, avail_w, col_gap)
+                                                && |flex|::place_main(
+                                                @mutable items[start..stop],
+                                                l_count,
+                                                avail_w,
+                                                col_gap,
+                                                origin_x,
+                                                c_style.justify_content,
+                                                is_reverse_dir(c_style.flex_direction)
+                                            ) && commit_row_items(
+                                                container_id,
+                                                styles,
+                                                boxes,
+                                                @items[start..stop],
+                                                @metas[start..stop],
+                                                l_count,
+                                                0,
+                                                li as u16,
+                                                is_multi
+                                            );
+                                            match line_ok {
+                                                false -> false,
+                                                true ->
+                                                    solve_row_lines(
+                                                        container_id,
+                                                        styles,
+                                                        boxes,
+                                                        items,
+                                                        metas,
+                                                        count,
+                                                        lines,
+                                                        line_count,
+                                                        li + 1,
+                                                        avail_w,
+                                                        col_gap,
+                                                        origin_x,
+                                                        is_multi
+                                                    )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine setup_multi_col_items(
+    styles: @[|computed|::Row],
+    items: @mutable [|flex|::Item],
+    metas: @[FlexMeta],
+    base_widths: @mutable [u64],
+    count: u64,
+    index: u64,
+    avail_w: u64,
+    viewport_width: u64,
+    viewport_height: u64,
+    all_definite: bool8
+) -> u64
+    requires count <= items.length, count <= metas.length, count <= base_widths.length, index <= count, avail_w <= LIMIT, viewport_width <= LIMIT, viewport_height <= LIMIT
+    terminates by count - index
+    reaches none
+{
+    // Return 0 on failure, 1 when all items have definite vertical base, 2 otherwise.
+    let result: u64 = match index == count {
+        true ->
+            match all_definite {
+                true -> 1,
+                false -> 2
+            },
+        false -> {
+            let id: u64 = items[index].node_id;
+            match id >= styles.length {
+                true -> 0,
+                false -> {
+                    let s: |declarations|::Style = styles[id].style;
+                    let m: FlexMeta = metas[index];
+                    let border_box: bool8 = s.box_sizing in |declarations|::BoxSizing::BorderBox;
+                    let width_auto: bool8 = s.width in |size|::Length::Auto;
+                    match {
+                        m.min_w > LIMIT || m.max_w > LIMIT || m.inset_left > LIMIT || m.inset_h > LIMIT || m.ml > LIMIT || m.mr > LIMIT -> 0,
+                        width_auto && !m.is_empty -> 0,
+                        _ -> {
+                            let raw_w: u64 = match width_auto {
+                                true -> 0,
+                                false -> resolve_length(s.width, avail_w, viewport_width, viewport_height)
+                            };
+                            match raw_w > LIMIT {
+                                true -> 0,
+                                false -> {
+                                    let tentative_w: u64 = match {
+                                        width_auto -> 0,
+                                        border_box -> clamp_sub(raw_w, m.inset_h),
+                                        _ -> raw_w
+                                    };
+                                    let cw: u64 = clamp_bounds(tentative_w, m.min_w, m.has_max_w, m.max_w);
+                                    match cw + m.inset_h > LIMIT {
+                                        true -> 0,
+                                        false -> {
+                                            base_widths[index] = cw;
+                                            let has_def: bool8 = m.has_basis_h || m.definite_h;
+                                            let base_h: u64 = match {
+                                                m.has_basis_h -> m.basis_h,
+                                                m.definite_h -> m.content_h,
+                                                _ -> 0
+                                            };
+                                            items[index].base = base_h;
+                                            items[index].min_size = m.min_h;
+                                            items[index].has_max = m.has_max_h;
+                                            items[index].max_size = m.max_h;
+                                            items[index].inset = m.inset_v;
+                                            items[index].margin_start = m.mt;
+                                            items[index].margin_end = m.mb;
+                                            items[index].margin_start_auto = m.mt_auto;
+                                            items[index].margin_end_auto = m.mb_auto;
+                                            let next_def: bool8 = all_definite && has_def && (m.is_empty || !(s.min_height in |size|::Length::Auto));
+                                            setup_multi_col_items(
+                                                styles,
+                                                items,
+                                                metas,
+                                                base_widths,
+                                                count,
+                                                index + 1,
+                                                avail_w,
+                                                viewport_width,
+                                                viewport_height,
+                                                next_def
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine line_max_col_width(
+    metas: @[FlexMeta],
+    base_widths: @[u64],
+    count: u64,
+    index: u64,
+    best: u64
+) -> u64
+    requires count <= metas.length, count <= base_widths.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let result: u64 = match {
+        best > LIMIT -> LIMIT + 1,
+        index == count -> best,
+        _ -> {
+            let cw: u64 = base_widths[index];
+            let m: FlexMeta = metas[index];
+            match cw > LIMIT || m.inset_h > LIMIT || m.ml > LIMIT || m.mr > LIMIT {
+                true -> LIMIT + 1,
+                false -> {
+                    let outer: u64 = cw + m.inset_h + m.ml + m.mr;
+                    match outer > LIMIT {
+                        true -> LIMIT + 1,
+                        false -> {
+                            let next_best: u64 = match outer > best {
+                                true -> outer,
+                                false -> best
+                            };
+                            line_max_col_width(metas, base_widths, count, index + 1, next_best)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine solve_multi_col_lines(
+    boxes: @mutable [Box],
+    items: @mutable [|flex|::Item],
+    metas: @[FlexMeta],
+    base_widths: @[u64],
+    count: u64,
+    lines: @mutable [|flex|::Line],
+    line_count: u64,
+    li: u64,
+    avail_h: u64,
+    row_gap: u64,
+    resolve_h: bool8
+) -> bool8
+    requires count <= items.length, count <= metas.length, count <= base_widths.length, count <= |flex|::MAX_ITEMS, line_count <= lines.length, li <= line_count, avail_h <= LIMIT, row_gap <= LIMIT
+    terminates by line_count - li
+    reaches none
+{
+    let ok: bool8 = match li == line_count {
+        true -> true,
+        false -> {
+            let ln: |flex|::Line = lines[li];
+            let start: u64 = ln.start;
+            let l_count: u64 = ln.count;
+            match l_count == 0 || start > count || l_count > count - start || l_count > |flex|::MAX_ITEMS {
+                true -> false,
+                false -> {
+                    let stop: u64 = start + l_count;
+                    let h_ok: bool8 = match resolve_h {
+                        false -> true,
+                        true ->
+                            |flex|::resolve_lengths(@mutable items[start..stop], l_count, avail_h, row_gap) && write_col_definite_heights(
+                                boxes,
+                                @items[start..stop],
+                                l_count,
+                                0
+                            )
+                    };
+                    let max_w: u64 = line_max_col_width(@metas[start..stop], @base_widths[start..stop], l_count, 0, 0);
+                    match !h_ok || max_w > LIMIT {
+                        true -> false,
+                        false -> {
+                            lines[li].cross_size = max_w;
+                            solve_multi_col_lines(boxes, items, metas, base_widths, count, lines, line_count, li + 1, avail_h, row_gap, resolve_h)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine commit_multi_col_line(
+    container_id: u64,
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    items: @[|flex|::Item],
+    metas: @[FlexMeta],
+    base_widths: @[u64],
+    count: u64,
+    index: u64,
+    line_index: u16,
+    line_cross: u64,
+    line_x: u64,
+    wrap_reverse: bool8,
+    pre_sized: bool8
+) -> bool8
+    requires container_id < boxes.length, styles.length == boxes.length, count <= items.length, count <= metas.length, count <= base_widths.length, index <= count, line_cross <= LIMIT, line_x <= LIMIT
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let id: u64 = items[index].node_id;
+            match id >= boxes.length {
+                true -> false,
+                false -> {
+                    let c_style: |declarations|::Style = styles[container_id].style;
+                    let s: |declarations|::Style = styles[id].style;
+                    let m: FlexMeta = metas[index];
+                    let width_auto: bool8 = s.width in |size|::Length::Auto;
+                    let stretch_w: bool8 = |flex|::wants_stretch(c_style.align_items, s.align_self, width_auto, m.ml_auto, m.mr_auto);
+                    match m.min_w > LIMIT || m.max_w > LIMIT || m.inset_left > LIMIT || m.inset_h > LIMIT || m.ml > LIMIT || m.mr > LIMIT {
+                        true -> false,
+                        false -> {
+                            let cw: u64 = match stretch_w {
+                                true -> clamp_bounds(clamp_sub(clamp_sub(line_cross, m.ml + m.mr), m.inset_h), m.min_w, m.has_max_w, m.max_w),
+                                false -> base_widths[index]
+                            };
+                            match cw > LIMIT || cw + m.inset_h > LIMIT {
+                                true -> false,
+                                false -> {
+                                    let bw: u64 = cw + m.inset_h;
+                                    let cross: |flex|::CrossPos = |flex|::align_cross_dir(
+                                        line_cross,
+                                        bw,
+                                        m.ml,
+                                        m.mr,
+                                        m.ml_auto,
+                                        m.mr_auto,
+                                        c_style.align_items,
+                                        s.align_self,
+                                        wrap_reverse
+                                    );
+                                    match !cross.ok || cross.offset > LIMIT || line_x + cross.offset > LIMIT {
+                                        true -> false,
+                                        false -> {
+                                            let x: u64 = line_x + cross.offset;
+                                            match x + m.inset_left > LIMIT {
+                                                true -> false,
+                                                false -> {
+                                                    boxes[id].flex_line = line_index;
+                                                    boxes[id].width = bw;
+                                                    boxes[id].content_width = cw;
+                                                    boxes[id].x = x;
+                                                    boxes[id].content_x = x + m.inset_left;
+                                                    match !pre_sized {
+                                                        true -> {
+                                                            boxes[id].definite_height = m.definite_h;
+                                                            boxes[id].content_height = m.content_h;
+                                                        },
+                                                        false -> {}
+                                                    };
+                                                    commit_multi_col_line(
+                                                        container_id,
+                                                        styles,
+                                                        boxes,
+                                                        items,
+                                                        metas,
+                                                        base_widths,
+                                                        count,
+                                                        index + 1,
+                                                        line_index,
+                                                        line_cross,
+                                                        line_x,
+                                                        wrap_reverse,
+                                                        pre_sized
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine commit_multi_col_lines(
+    container_id: u64,
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    items: @[|flex|::Item],
+    metas: @[FlexMeta],
+    base_widths: @[u64],
+    count: u64,
+    lines: @[|flex|::Line],
+    line_count: u64,
+    li: u64,
+    wrap_reverse: bool8,
+    pre_sized: bool8
+) -> bool8
+    requires container_id < boxes.length, styles.length == boxes.length, count <= items.length, count <= metas.length, count <= base_widths.length, line_count <= lines.length, line_count <= |flex|::MAX_LINES, li <= line_count
+    terminates by line_count - li
+    reaches none
+{
+    let ok: bool8 = match li == line_count {
+        true -> true,
+        false -> {
+            let ln: |flex|::Line = lines[li];
+            let start: u64 = ln.start;
+            let l_count: u64 = ln.count;
+            match l_count == 0 || start > count || l_count > count - start || ln.cross_size > LIMIT || ln.cross_pos > LIMIT {
+                true -> false,
+                false -> {
+                    let stop: u64 = start + l_count;
+                    let line_ok: bool8 = commit_multi_col_line(
+                        container_id,
+                        styles,
+                        boxes,
+                        @items[start..stop],
+                        @metas[start..stop],
+                        @base_widths[start..stop],
+                        l_count,
+                        0,
+                        li as u16,
+                        ln.cross_size,
+                        ln.cross_pos,
+                        wrap_reverse,
+                        pre_sized
+                    );
+                    match line_ok {
+                        false -> false,
+                        true ->
+                            commit_multi_col_lines(
+                                container_id,
+                                styles,
+                                boxes,
+                                items,
+                                metas,
+                                base_widths,
+                                count,
+                                lines,
+                                line_count,
+                                li + 1,
+                                wrap_reverse,
+                                pre_sized
+                            )
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
 machine prepare_flex_children(
     container_id: u64,
     nodes: @[|tree|::Node],
@@ -1940,6 +2701,8 @@ machine prepare_flex_children(
     );
     let c_style: |declarations|::Style = styles[container_id].style;
     let c_box: Box = boxes[container_id];
+    let is_multi: bool8 = !(c_style.flex_wrap in |declarations|::FlexWrap::NoWrap);
+    let wrap_reverse: bool8 = c_style.flex_wrap in |declarations|::FlexWrap::WrapReverse;
     let row_gap: u64 = match c_style.row_gap {
         |size|::Length::Percent { millionths as _ } ->
             match c_box.definite_height && c_box.content_height <= LIMIT {
@@ -1952,12 +2715,22 @@ machine prepare_flex_children(
         count > |flex|::MAX_ITEMS || row_gap > LIMIT || c_box.content_width > LIMIT || c_box.content_x > LIMIT -> false,
         _ -> {
             boxes[container_id].flex_row_gap = row_gap;
+            let ordered_ok: bool8 = match count > 0 && any_nonzero_order(styles, @items[..], count, 0) {
+                true -> {
+                    match count > 1 {
+                        true -> sort_flex_items_metas(styles, @mutable items[..], @mutable metas[..], count, 1),
+                        false -> {}
+                    };
+                    build_flex_order_chain(container_id, nodes, styles, boxes)
+                },
+                false -> true
+            };
             match {
+                !ordered_ok -> false,
                 count == 0 -> true,
                 is_row_dir(c_style.flex_direction) -> {
                     let col_gap: u64 = resolve_length(c_style.column_gap, c_box.content_width, viewport_width, viewport_height);
-                    let gap_count: u64 = count - 1;
-                    match col_gap > LIMIT || (gap_count > 0 && col_gap > LIMIT / gap_count) {
+                    match col_gap > LIMIT {
                         true -> false,
                         false -> {
                             let hyp_sum: u64 = setup_row_items(
@@ -1971,30 +2744,38 @@ machine prepare_flex_children(
                                 viewport_height,
                                 0
                             );
-                            let total_gaps: u64 = gap_count * col_gap;
-                            match hyp_sum > LIMIT || hyp_sum + total_gaps > LIMIT {
+                            match hyp_sum > LIMIT {
                                 true -> false,
                                 false -> {
-                                    let shrinking: bool8 = hyp_sum + total_gaps > c_box.content_width;
-                                    match shrinking && !check_row_shrink_auto_min(styles, @items[..], @metas[..], count, 0) {
+                                    mutable lines: [|flex|::Line; 128];
+                                    let line_count: u64 = |flex|::break_lines(@items[..], count, c_box.content_width, col_gap, is_multi, @mutable lines[..]);
+                                    match line_count > |flex|::MAX_LINES {
                                         true -> false,
-                                        false ->
-                                            |flex|::resolve_lengths(@mutable items[..], count, c_box.content_width, col_gap) && |flex|::place_main(
+                                        false -> {
+                                            boxes[container_id].flex_line_count = line_count as u16;
+                                            solve_row_lines(
+                                                container_id,
+                                                styles,
+                                                boxes,
                                                 @mutable items[..],
+                                                @metas[..],
                                                 count,
+                                                @lines[..],
+                                                line_count,
+                                                0,
                                                 c_box.content_width,
                                                 col_gap,
                                                 c_box.content_x,
-                                                c_style.justify_content,
-                                                is_reverse_dir(c_style.flex_direction)
-                                            ) && commit_row_items(container_id, styles, boxes, @items[..], @metas[..], count, 0)
+                                                is_multi
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 },
-                _ -> {
+                !is_multi -> {
                     let col_mode: u64 = commit_col_widths(
                         container_id,
                         styles,
@@ -2021,6 +2802,78 @@ machine prepare_flex_children(
                                 false -> false
                             },
                         _ -> true
+                    }
+                },
+                _ -> {
+                    let col_gap: u64 = resolve_length(c_style.column_gap, c_box.content_width, viewport_width, viewport_height);
+                    mutable base_widths: [u64; 128];
+                    let col_mode: u64 = setup_multi_col_items(
+                        styles,
+                        @mutable items[..],
+                        @metas[..],
+                        @mutable base_widths[..],
+                        count,
+                        0,
+                        c_box.content_width,
+                        viewport_width,
+                        viewport_height,
+                        true
+                    );
+                    let parent_id: u64 = nodes[container_id].parent;
+                    let col_h_final: bool8 = !c_box.flex_item || (parent_id < nodes.length && (is_row_dir(styles[parent_id].style.flex_direction)
+                        || boxes[parent_id].flex_col_sized));
+                    match {
+                        col_gap > LIMIT || col_mode == 0 -> false,
+                        c_box.definite_height && (!col_h_final || col_mode != 1 || c_box.content_height > LIMIT) -> false,
+                        _ -> {
+                            mutable lines: [|flex|::Line; 128];
+                            let avail_h: u64 = match c_box.definite_height && c_box.content_height <= LIMIT {
+                                true -> c_box.content_height,
+                                false -> 0
+                            };
+                            let line_count: u64 = |flex|::break_lines(@items[..], count, avail_h, row_gap, c_box.definite_height, @mutable lines[..]);
+                            match line_count > |flex|::MAX_LINES {
+                                true -> false,
+                                false -> {
+                                    boxes[container_id].flex_line_count = line_count as u16;
+                                    boxes[container_id].flex_col_sized = c_box.definite_height;
+                                    solve_multi_col_lines(
+                                        boxes,
+                                        @mutable items[..],
+                                        @metas[..],
+                                        @base_widths[..],
+                                        count,
+                                        @mutable lines[..],
+                                        line_count,
+                                        0,
+                                        avail_h,
+                                        row_gap,
+                                        c_box.definite_height
+                                    ) && |flex|::align_lines(
+                                        @mutable lines[..],
+                                        line_count,
+                                        c_box.content_width,
+                                        col_gap,
+                                        c_box.content_x,
+                                        c_style.align_content,
+                                        wrap_reverse
+                                    ) && commit_multi_col_lines(
+                                        container_id,
+                                        styles,
+                                        boxes,
+                                        @items[..],
+                                        @metas[..],
+                                        @base_widths[..],
+                                        count,
+                                        @lines[..],
+                                        line_count,
+                                        0,
+                                        wrap_reverse,
+                                        c_box.definite_height
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2451,6 +3304,67 @@ machine commit_col_heights(
     ok
 }
 
+machine gather_row_line_cross(
+    nodes: @[|tree|::Node],
+    boxes: @[Box],
+    child: u64,
+    lines: @mutable [|flex|::Line],
+    line_count: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == boxes.length, line_count <= lines.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        child == 0 -> true,
+        child >= nodes.length || remaining == 0 -> false,
+        !boxes[child].visible || !boxes[child].flex_item -> gather_row_line_cross(nodes, boxes, nodes[child].next, lines, line_count, remaining - 1),
+        _ -> {
+            let b: Box = boxes[child];
+            let li: u64 = b.flex_line as u64;
+            match li >= line_count || b.height > LIMIT || b.margin_top > LIMIT || b.margin_bottom > LIMIT {
+                true -> false,
+                false -> {
+                    let outer: u64 = b.height + b.margin_top + b.margin_bottom;
+                    match outer > LIMIT {
+                        true -> false,
+                        false -> {
+                            match outer > lines[li].cross_size {
+                                true -> {
+                                    lines[li].cross_size = outer;
+                                },
+                                false -> {}
+                            };
+                            gather_row_line_cross(nodes, boxes, nodes[child].next, lines, line_count, remaining - 1)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine sum_row_lines_cross(
+    lines: @[|flex|::Line],
+    line_count: u64,
+    index: u64,
+    acc: u64
+) -> u64
+    requires line_count <= lines.length, index <= line_count
+    terminates by line_count - index
+    reaches none
+{
+    let result: u64 = match {
+        acc > LIMIT -> LIMIT + 1,
+        index == line_count -> acc,
+        lines[index].cross_size > LIMIT || acc > LIMIT - lines[index].cross_size -> LIMIT + 1,
+        _ -> sum_row_lines_cross(lines, line_count, index + 1, acc + lines[index].cross_size)
+    };
+    result
+}
+
 machine finish_flex_heights(
     id: u64,
     nodes: @[|tree|::Node],
@@ -2462,6 +3376,7 @@ machine finish_flex_heights(
 {
     let box: Box = boxes[id];
     let s: |declarations|::Style = styles[id].style;
+    let is_multi: bool8 = !(s.flex_wrap in |declarations|::FlexWrap::NoWrap);
     let b_top: u64 = s.border_top_width as u64;
     let b_bottom: u64 = s.border_bottom_width as u64;
     let ok: bool8 = match {
@@ -2474,19 +3389,43 @@ machine finish_flex_heights(
                 false ->
                     match is_row_dir(s.flex_direction) {
                         true -> {
-                            let max_cross: u64 = row_max_cross(nodes, @boxes[..], nodes[id].first, 0, nodes.length);
-                            match max_cross > LIMIT {
+                            let natural_cross: u64 = match !is_multi {
+                                true -> row_max_cross(nodes, @boxes[..], nodes[id].first, 0, nodes.length),
+                                false -> {
+                                    let line_count: u64 = box.flex_line_count as u64;
+                                    match {
+                                        line_count == 0 -> 0,
+                                        line_count > |flex|::MAX_LINES -> LIMIT + 1,
+                                        _ -> {
+                                            mutable lines: [|flex|::Line; 128];
+                                            let gap_count: u64 = line_count - 1;
+                                            match (gap_count > 0 && box.flex_row_gap > LIMIT / gap_count) || !gather_row_line_cross(
+                                                    nodes,
+                                                    @boxes[..],
+                                                    nodes[id].first,
+                                                    @mutable lines[..],
+                                                    line_count,
+                                                    nodes.length
+                                                ) {
+                                                true -> LIMIT + 1,
+                                                false -> sum_row_lines_cross(@lines[..], line_count, 0, gap_count * box.flex_row_gap)
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            match natural_cross > LIMIT {
                                 true -> false,
                                 false -> {
                                     let content_h: u64 = match box.definite_height {
                                         true -> box.content_height,
-                                        false -> clamp_bounds(max_cross, box.min_content_height, box.has_max_height, box.max_content_height)
+                                        false -> clamp_bounds(natural_cross, box.min_content_height, box.has_max_height, box.max_content_height)
                                     };
                                     match content_h + inset_v > LIMIT {
                                         true -> false,
                                         false -> {
                                             boxes[id].content_height = content_h;
-                                            boxes[id].auto_content_height = max_cross;
+                                            boxes[id].auto_content_height = natural_cross;
                                             boxes[id].height = content_h + inset_v;
                                             true
                                         }
@@ -2844,6 +3783,176 @@ machine commit_col_offsets(
     ok
 }
 
+machine place_multi_row_children(
+    container_id: u64,
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    lines: @[|flex|::Line],
+    line_count: u64,
+    wrap_reverse: bool8,
+    child: u64,
+    remaining: u64
+) -> bool8
+    requires container_id < boxes.length, nodes.length == styles.length, nodes.length == boxes.length, line_count <= lines.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        child == 0 -> true,
+        child >= nodes.length || remaining == 0 -> false,
+        !boxes[child].visible || !boxes[child].flex_item ->
+            place_multi_row_children(container_id, nodes, styles, boxes, lines, line_count, wrap_reverse, nodes[child].next, remaining - 1),
+        _ -> {
+            let c_style: |declarations|::Style = styles[container_id].style;
+            let b: Box = boxes[child];
+            let s: |declarations|::Style = styles[child].style;
+            let li: u64 = b.flex_line as u64;
+            let b_top: u64 = s.border_top_width as u64;
+            let b_bottom: u64 = s.border_bottom_width as u64;
+            match li >= line_count || b.pad_top > LIMIT || b.pad_bottom > LIMIT || b_top > LIMIT || b_bottom > LIMIT || b.margin_top > LIMIT || b.margin_bottom > LIMIT
+                    || b.min_content_height > LIMIT || b.max_content_height > LIMIT || b.height > LIMIT {
+                true -> false,
+                false -> {
+                    let ln: |flex|::Line = lines[li];
+                    let inset_top: u64 = b.pad_top + b_top;
+                    let inset_v: u64 = inset_top + b.pad_bottom + b_bottom;
+                    match ln.cross_size > LIMIT || ln.cross_pos > LIMIT || inset_top > LIMIT || inset_v > LIMIT {
+                        true -> false,
+                        false -> {
+                            let final_h: u64 = match b.flex_stretch_h {
+                                false -> b.height,
+                                true -> {
+                                    let target: u64 = clamp_sub(ln.cross_size, b.margin_top + b.margin_bottom + inset_v);
+                                    let ch: u64 = clamp_bounds(target, b.min_content_height, b.has_max_height, b.max_content_height);
+                                    match ch + inset_v <= LIMIT {
+                                        true -> {
+                                            boxes[child].content_height = ch;
+                                            boxes[child].height = ch + inset_v;
+                                            ch + inset_v
+                                        },
+                                        false -> LIMIT + 1
+                                    }
+                                }
+                            };
+                            match final_h > LIMIT {
+                                true -> false,
+                                false -> {
+                                    let cross: |flex|::CrossPos = |flex|::align_cross_dir(
+                                        ln.cross_size,
+                                        final_h,
+                                        b.margin_top,
+                                        b.margin_bottom,
+                                        b.margin_top_auto,
+                                        b.margin_bottom_auto,
+                                        c_style.align_items,
+                                        s.align_self,
+                                        wrap_reverse
+                                    );
+                                    match !cross.ok || cross.offset > LIMIT || ln.cross_pos + cross.offset > LIMIT {
+                                        true -> false,
+                                        false -> {
+                                            let y: u64 = ln.cross_pos + cross.offset;
+                                            match y + inset_top > LIMIT || y + final_h > LIMIT {
+                                                true -> false,
+                                                false -> {
+                                                    boxes[child].y = y;
+                                                    boxes[child].content_y = y + inset_top;
+                                                    place_multi_row_children(
+                                                        container_id,
+                                                        nodes,
+                                                        styles,
+                                                        boxes,
+                                                        lines,
+                                                        line_count,
+                                                        wrap_reverse,
+                                                        nodes[child].next,
+                                                        remaining - 1
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine col_line_end(
+    boxes: @[Box],
+    items: @[|flex|::Item],
+    count: u64,
+    index: u64,
+    target_line: u16
+) -> u64
+    requires count <= items.length, index <= count
+    ensures index <= result, result <= count
+    terminates by count - index
+    reaches none
+{
+    transition {
+        index == count -> count,
+        items[index].node_id >= boxes.length || boxes[items[index].node_id].flex_line != target_line -> index,
+        _ -> col_line_end(boxes, items, count, index + 1, target_line)
+    }
+}
+
+machine place_multi_col_lines(
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    items: @mutable [|flex|::Item],
+    count: u64,
+    start: u64,
+    avail_h: u64,
+    row_gap: u64,
+    origin_y: u64,
+    justify: |declarations|::JustifyContent,
+    reverse: bool8,
+    pre_sized: bool8
+) -> bool8
+    requires styles.length == boxes.length, count <= items.length, count <= |flex|::MAX_ITEMS, start <= count, avail_h <= LIMIT, row_gap <= LIMIT, origin_y <= LIMIT
+    terminates by count - start
+    reaches none
+{
+    let ok: bool8 = match start == count {
+        true -> true,
+        false -> {
+            let first_id: u64 = items[start].node_id;
+            match first_id >= boxes.length {
+                true -> false,
+                false -> {
+                    let target_line: u16 = boxes[first_id].flex_line;
+                    let stop: u64 = col_line_end(@boxes[..], @items[..], count, start + 1, target_line);
+                    let l_count: u64 = stop - start;
+                    let sized_ok: bool8 = match pre_sized {
+                        true -> true,
+                        false ->
+                            |flex|::resolve_lengths(@mutable items[start..stop], l_count, avail_h, row_gap) && commit_col_heights(
+                                boxes,
+                                @items[start..stop],
+                                l_count,
+                                0
+                            )
+                    };
+                    let line_ok: bool8 = sized_ok && |flex|::place_main(@mutable items[start..stop], l_count, avail_h, row_gap, origin_y, justify, reverse)
+                        && commit_col_offsets(styles, boxes, @items[start..stop], l_count, 0);
+                    match line_ok {
+                        false -> false,
+                        true -> place_multi_col_lines(styles, boxes, items, count, stop, avail_h, row_gap, origin_y, justify, reverse, pre_sized)
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
 machine place_flex_offsets(
     id: u64,
     nodes: @[|tree|::Node],
@@ -2855,19 +3964,43 @@ machine place_flex_offsets(
 {
     let c_style: |declarations|::Style = styles[id].style;
     let c_box: Box = boxes[id];
+    let is_multi: bool8 = !(c_style.flex_wrap in |declarations|::FlexWrap::NoWrap);
+    let wrap_reverse: bool8 = c_style.flex_wrap in |declarations|::FlexWrap::WrapReverse;
     let ok: bool8 = match is_row_dir(c_style.flex_direction) {
         true ->
-            match c_box.content_height > LIMIT {
-                true -> false,
-                false ->
-                    stretch_row_children(nodes, styles, boxes, nodes[id].first, c_box.content_height, nodes.length) && place_row_cross_offsets(
-                        id,
-                        nodes,
-                        styles,
-                        boxes,
-                        nodes[id].first,
-                        nodes.length
-                    )
+            match !is_multi {
+                true ->
+                    match c_box.content_height > LIMIT {
+                        true -> false,
+                        false ->
+                            stretch_row_children(nodes, styles, boxes, nodes[id].first, c_box.content_height, nodes.length) && place_row_cross_offsets(
+                                id,
+                                nodes,
+                                styles,
+                                boxes,
+                                nodes[id].first,
+                                nodes.length
+                            )
+                    },
+                false -> {
+                    let line_count: u64 = c_box.flex_line_count as u64;
+                    match {
+                        line_count == 0 -> true,
+                        line_count > |flex|::MAX_LINES || c_box.content_height > LIMIT || c_box.flex_row_gap > LIMIT || c_box.content_y > LIMIT -> false,
+                        _ -> {
+                            mutable lines: [|flex|::Line; 128];
+                            gather_row_line_cross(nodes, @boxes[..], nodes[id].first, @mutable lines[..], line_count, nodes.length) && |flex|::align_lines(
+                                @mutable lines[..],
+                                line_count,
+                                c_box.content_height,
+                                c_box.flex_row_gap,
+                                c_box.content_y,
+                                c_style.align_content,
+                                wrap_reverse
+                            ) && place_multi_row_children(id, nodes, styles, boxes, @lines[..], line_count, wrap_reverse, nodes[id].first, nodes.length)
+                        }
+                    }
+                }
             },
         false -> {
             mutable items: [|flex|::Item; 128];
@@ -2875,25 +4008,47 @@ machine place_flex_offsets(
             match count > |flex|::MAX_ITEMS || c_box.content_height > LIMIT || c_box.flex_row_gap > LIMIT || c_box.content_y > LIMIT {
                 true -> false,
                 false -> {
-                    let sized_ok: bool8 = match c_box.flex_col_sized {
-                        true -> true,
-                        false ->
-                            |flex|::resolve_lengths(@mutable items[..], count, c_box.content_height, c_box.flex_row_gap) && commit_col_heights(
-                                boxes,
-                                @items[..],
-                                count,
-                                0
-                            )
+                    match count > 1 && any_nonzero_order(styles, @items[..], count, 0) {
+                        true -> sort_flex_items(styles, @mutable items[..], count, 1),
+                        false -> {}
                     };
-                    sized_ok && |flex|::place_main(
-                        @mutable items[..],
-                        count,
-                        c_box.content_height,
-                        c_box.flex_row_gap,
-                        c_box.content_y,
-                        c_style.justify_content,
-                        is_reverse_dir(c_style.flex_direction)
-                    ) && commit_col_offsets(styles, boxes, @items[..], count, 0)
+                    match !is_multi {
+                        true -> {
+                            let sized_ok: bool8 = match c_box.flex_col_sized {
+                                true -> true,
+                                false ->
+                                    |flex|::resolve_lengths(@mutable items[..], count, c_box.content_height, c_box.flex_row_gap) && commit_col_heights(
+                                        boxes,
+                                        @items[..],
+                                        count,
+                                        0
+                                    )
+                            };
+                            sized_ok && |flex|::place_main(
+                                @mutable items[..],
+                                count,
+                                c_box.content_height,
+                                c_box.flex_row_gap,
+                                c_box.content_y,
+                                c_style.justify_content,
+                                is_reverse_dir(c_style.flex_direction)
+                            ) && commit_col_offsets(styles, boxes, @items[..], count, 0)
+                        },
+                        false ->
+                            place_multi_col_lines(
+                                styles,
+                                boxes,
+                                @mutable items[..],
+                                count,
+                                0,
+                                c_box.content_height,
+                                c_box.flex_row_gap,
+                                c_box.content_y,
+                                c_style.justify_content,
+                                is_reverse_dir(c_style.flex_direction),
+                                c_box.flex_col_sized
+                            )
+                    }
                 }
             }
         }
