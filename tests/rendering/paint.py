@@ -488,6 +488,40 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(px(p2, 2, 2), b"\x22\x44\x66")
         self.assertEqual(px(p2, 100, 100), b"\x22\x44\x66")
 
+    def test_css_grid_paint(self):
+        pixels = paint("""
+            <style>
+              html, body { margin: 0; background: #ffffff; }
+              .g { display: grid; width: 400px; grid-template-columns: repeat(4, 1fr);
+                   grid-auto-rows: 40px; gap: 10px; background: #eeeeee; padding: 10px; }
+              .hdr { grid-column: 1 / -1; background: #222244; }
+              .side { grid-column: 1 / 2; grid-row: 2 / span 2; background: #228844; }
+              .main { grid-column: 2 / span 3; grid-row: 2 / 3; background: #884422; }
+              .sub1 { grid-area: 3 / 2 / 4 / 4; background: #442288; }
+              .sub2 { background: #cc6600; }
+            </style>
+            <div class=g>
+              <div class=hdr></div><div class=side></div><div class=main></div>
+              <div class=sub1></div><div class=sub2></div>
+            </div>""")
+        px = lambda x, y: pixels[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3]
+        # Content box starts at (10, 10); 4 cols = (400 - 30) / 4 = 92.5px each.
+        # Header spans all 4 cols: (10..410, 10..50).
+        self.assertEqual(px(5, 5), b"\xee\xee\xee")
+        self.assertEqual(px(20, 20), b"\x22\x22\x44")
+        self.assertEqual(px(405, 45), b"\x22\x22\x44")
+        # Row gap at y=55 is container #eeeeee.
+        self.assertEqual(px(20, 55), b"\xee\xee\xee")
+        # Sidebar spans rows 2..3 (y=60..150), col 1 (x=10..102).
+        self.assertEqual(px(50, 80), b"\x22\x88\x44")
+        self.assertEqual(px(50, 130), b"\x22\x88\x44")
+        # Main spans cols 2..4 (x=113..410), row 2 (y=60..100).
+        self.assertEqual(px(200, 80), b"\x88\x44\x22")
+        # sub1 in row 3, cols 2..3 (x=113..307, y=110..150); sub2 auto-placed in col 4 (x=318..410, y=110..150).
+        self.assertEqual(px(200, 130), b"\x44\x22\x88")
+        self.assertEqual(px(350, 130), b"\xcc\x66\x00")
+        self.assertEqual(px(500, 20), WHITE)
+
     def test_reject_without_output(self):
         nested_layers = "<div style='opacity:0.5'>" * 9 + "</div>" * 9
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50ch'>",
@@ -513,6 +547,16 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='order:1.5'>",
                        DOCTYPE + "<div style='flex-grow:-1'>",
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;justify-content:center'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
+                       DOCTYPE + "<div style='display:inline-grid'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:minmax(1fr,100px)'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:repeat(0,1fr)'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:repeat(auto-fill,100px)'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:[a] 100px [b]'>",
+                       DOCTYPE + "<div style='display:grid'><div style='grid-column:0'></div></div>",
+                       DOCTYPE + "<div style='display:grid'><div style='grid-row:span 0'></div></div>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:100px'>hello</div>",
+                       DOCTYPE + "<div style='display:grid;position:relative;grid-template-columns:100px 100px'><div style='position:absolute;grid-column:2;width:20px;height:20px'></div></div>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:200px'><div style='justify-self:center'><div style='width:40px;height:20px'></div></div></div>",
                        DOCTYPE + "<div style='position:sticky'>",
                        DOCTYPE + "<div style='top:-5px'>",
                        DOCTYPE + "<div style='z-index:1.5'>",

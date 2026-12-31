@@ -1,0 +1,2088 @@
+use subsystems/css/grid_tracks.omg;
+
+// Pure CSS Grid Layout Level 1 (sections 8.5, 11.5, 11.7, 11.8) solver over
+// caller-owned fixed-capacity item and track arrays. All coordinates and
+// lengths use 1/64 CSS pixel units bounded by LIMIT.
+public const LIMIT: u64 = 2147483647;
+public const MAX_ITEMS: u64 = 128;
+public const MAX_TRACKS: u64 = 32;
+
+const MAX_WEIGHT: u64 = 0x3fffffffffffffff;
+
+public data Item [copy] {
+    node_id: u64;
+    col_start_spec: |grid_tracks|::GridLine;
+    col_end_spec: |grid_tracks|::GridLine;
+    row_start_spec: |grid_tracks|::GridLine;
+    row_end_spec: |grid_tracks|::GridLine;
+    col_start: u64;
+    col_end: u64;
+    row_start: u64;
+    row_end: u64;
+    placed: bool8;
+    outer_size: u64;
+}
+
+public data Track [copy] {
+    base: u64;
+    limit: u64;
+    has_limit: bool8;
+    is_auto: bool8;
+    min_is_auto: bool8;
+    is_fr: bool8;
+    fr: u64;
+    frozen: bool8;
+    pos: u64;
+}
+
+public data GridDims [copy] {
+    ok: bool8;
+    cols: u64;
+    rows: u64;
+}
+
+data AxisSpec [copy] {
+    ok: bool8;
+    has_pos: bool8;
+    start: u64;
+    span: u64;
+}
+
+data LinePos [copy] {
+    ok: bool8;
+    pos: u64;
+}
+
+data DivMod [copy] {
+    quotient: u64;
+    remainder: u64;
+}
+
+public data ContentAlign [copy] {
+    case Start;
+    case End;
+    case Center;
+    case SpaceBetween;
+    case SpaceAround;
+    case SpaceEvenly;
+}
+
+public data SelfAlign [copy] {
+    case Stretch;
+    case Start;
+    case End;
+    case Center;
+}
+
+machine clamp_sub(
+    value: u64,
+    amount: u64
+) -> u64
+    ensures result <= value
+    reaches none
+{
+    transition value <= amount {
+        true -> 0,
+        false -> value - amount
+    }
+}
+
+machine max_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result >= a, result >= b
+    reaches none
+{
+    transition a >= b {
+        true -> a,
+        false -> b
+    }
+}
+
+// Exact binary division computing floor((a * b) / d) without intermediate overflow.
+machine mul_div_bits(
+    a: u64,
+    b: u64,
+    d: u64,
+    bit: u64,
+    quot: u64,
+    rem: u64
+) -> DivMod
+    requires a <= LIMIT, b <= d, d > 0, d <= MAX_WEIGHT, bit <= 31, rem < d, quot <= LIMIT
+    terminates by bit
+    reaches none
+{
+    let result: DivMod = match bit == 0 {
+        true -> DivMod { quotient: quot, remainder: rem },
+        false -> {
+            let next_bit: u64 = bit - 1;
+            let doubled: u64 = rem + rem;
+            let q1: u64 = match doubled >= d {
+                true -> quot + quot + 1,
+                false -> quot + quot
+            };
+            let r1: u64 = match doubled >= d {
+                true -> doubled - d,
+                false -> doubled
+            };
+            let mask: u64 = 1u64 << next_bit;
+            let set: bool8 = (a & mask) != 0;
+            let added: u64 = match set {
+                true -> r1 + b,
+                false -> r1
+            };
+            let q2: u64 = match added >= d {
+                true -> q1 + 1,
+                false -> q1
+            };
+            let r2: u64 = match added >= d {
+                true -> added - d,
+                false -> added
+            };
+            match q2 <= LIMIT {
+                true -> mul_div_bits(a, b, d, next_bit, q2, r2),
+                false -> DivMod { quotient: LIMIT, remainder: 0 }
+            }
+        }
+    };
+    result
+}
+
+machine mul_div_floor(
+    a: u64,
+    b: u64,
+    d: u64
+) -> u64
+    requires a <= LIMIT, d > 0, d <= MAX_WEIGHT
+    ensures result <= LIMIT
+    reaches none
+{
+    let res: u64 = match {
+        b == 0 -> 0,
+        b >= d -> a,
+        _ -> {
+            let dm: DivMod = mul_div_bits(a, b, d, 31, 0, 0);
+            match dm.quotient <= LIMIT {
+                true -> dm.quotient,
+                false -> LIMIT
+            }
+        }
+    };
+    res
+}
+
+machine resolve_ratio(
+    base: u64,
+    millionths: u32
+) -> u64
+    requires base <= LIMIT
+    ensures result <= LIMIT + 1
+    reaches none
+{
+    let scaled: u64 = (base * (millionths as u64)) / 100000000;
+    transition scaled > LIMIT {
+        true -> LIMIT + 1,
+        false -> scaled
+    }
+}
+
+machine resolve_line_num(
+    raw: i32,
+    explicit_count: u64
+) -> LinePos
+    requires explicit_count <= MAX_TRACKS
+    reaches none
+{
+    let res: LinePos = match {
+        raw > 0 -> {
+            let idx: u64 = (raw as u64) - 1;
+            match idx <= MAX_TRACKS {
+                true -> LinePos { ok: true, pos: idx },
+                false -> LinePos { ok: false, pos: 0 }
+            }
+        },
+        raw < 0 -> {
+            let mag: u64 = (0i64 - (raw as i64)) as u64;
+            let total_lines: u64 = explicit_count + 1;
+            match mag == 0 || mag > total_lines {
+                true -> LinePos { ok: false, pos: 0 },
+                false -> LinePos { ok: true, pos: total_lines - mag }
+            }
+        },
+        _ -> LinePos { ok: false, pos: 0 }
+    };
+    res
+}
+
+machine resolve_axis_spec(
+    start_spec: |grid_tracks|::GridLine,
+    end_spec: |grid_tracks|::GridLine,
+    explicit_count: u64
+) -> AxisSpec
+    requires explicit_count <= MAX_TRACKS
+    reaches none
+{
+    let bad: AxisSpec = AxisSpec { ok: false, has_pos: false, start: 0, span: 1 };
+    let sk: u8 = start_spec.kind;
+    let ek: u8 = end_spec.kind;
+    let res: AxisSpec = match {
+        sk == |grid_tracks|::LINE_NUM && ek == |grid_tracks|::LINE_NUM -> {
+            let s: LinePos = resolve_line_num(start_spec.value, explicit_count);
+            let e: LinePos = resolve_line_num(end_spec.value, explicit_count);
+            match !s.ok || !e.ok {
+                true -> bad,
+                false -> {
+                    let lo: u64 = match s.pos <= e.pos {
+                        true -> s.pos,
+                        false -> e.pos
+                    };
+                    let hi: u64 = match s.pos <= e.pos {
+                        true -> e.pos,
+                        false -> s.pos
+                    };
+                    let span: u64 = match hi == lo {
+                        true -> 1,
+                        false -> hi - lo
+                    };
+                    match lo > MAX_TRACKS || span > MAX_TRACKS - lo {
+                        true -> bad,
+                        false -> AxisSpec { ok: true, has_pos: true, start: lo, span: span }
+                    }
+                }
+            }
+        },
+        sk == |grid_tracks|::LINE_NUM && ek == |grid_tracks|::LINE_SPAN -> {
+            let s: LinePos = resolve_line_num(start_spec.value, explicit_count);
+            let sp: i32 = end_spec.value;
+            match !s.ok || sp <= 0 {
+                true -> bad,
+                false -> {
+                    let span: u64 = sp as u64;
+                    match span > MAX_TRACKS || s.pos > MAX_TRACKS - span {
+                        true -> bad,
+                        false -> AxisSpec { ok: true, has_pos: true, start: s.pos, span: span }
+                    }
+                }
+            }
+        },
+        sk == |grid_tracks|::LINE_NUM -> {
+            let s: LinePos = resolve_line_num(start_spec.value, explicit_count);
+            match !s.ok || s.pos >= MAX_TRACKS {
+                true -> bad,
+                false -> AxisSpec { ok: true, has_pos: true, start: s.pos, span: 1 }
+            }
+        },
+        sk == |grid_tracks|::LINE_SPAN && ek == |grid_tracks|::LINE_NUM -> {
+            let e: LinePos = resolve_line_num(end_spec.value, explicit_count);
+            let sp: i32 = start_spec.value;
+            match !e.ok || sp <= 0 {
+                true -> bad,
+                false -> {
+                    let span: u64 = sp as u64;
+                    match span > e.pos || e.pos > MAX_TRACKS {
+                        true -> bad,
+                        false -> AxisSpec { ok: true, has_pos: true, start: e.pos - span, span: span }
+                    }
+                }
+            }
+        },
+        ek == |grid_tracks|::LINE_NUM -> {
+            let e: LinePos = resolve_line_num(end_spec.value, explicit_count);
+            match !e.ok || e.pos == 0 || e.pos > MAX_TRACKS {
+                true -> bad,
+                false -> AxisSpec { ok: true, has_pos: true, start: e.pos - 1, span: 1 }
+            }
+        },
+        sk == |grid_tracks|::LINE_SPAN -> {
+            let sp: i32 = start_spec.value;
+            match sp <= 0 || (sp as u64) > MAX_TRACKS {
+                true -> bad,
+                false -> AxisSpec { ok: true, has_pos: false, start: 0, span: sp as u64 }
+            }
+        },
+        ek == |grid_tracks|::LINE_SPAN -> {
+            let sp: i32 = end_spec.value;
+            match sp <= 0 || (sp as u64) > MAX_TRACKS {
+                true -> bad,
+                false -> AxisSpec { ok: true, has_pos: false, start: 0, span: sp as u64 }
+            }
+        },
+        _ -> AxisSpec { ok: true, has_pos: false, start: 0, span: 1 }
+    };
+    res
+}
+
+machine col_mask(
+    c0: u64,
+    c1: u64
+) -> u32
+    requires c0 < c1, c1 <= MAX_TRACKS
+    reaches none
+{
+    let hi: u64 = 1u64 << c1;
+    let lo: u64 = 1u64 << c0;
+    let res: u32 = match hi >= lo {
+        true -> {
+            let diff: u64 = hi - lo;
+            match diff <= 0xffffffffu64 {
+                true -> diff as u32,
+                false -> 0xffffffffu32
+            }
+        },
+        false -> 0u32
+    };
+    res
+}
+
+machine area_free(
+    occ: @[u32],
+    r0: u64,
+    r1: u64,
+    mask: u32
+) -> bool8
+    requires occ.length == MAX_TRACKS, r0 <= r1, r1 <= MAX_TRACKS
+    terminates by r1 - r0
+    reaches none
+{
+    transition {
+        r0 == r1 -> true,
+        (occ[r0] & mask) != 0 -> false,
+        _ -> area_free(occ, r0 + 1, r1, mask)
+    }
+}
+
+machine mark_area(
+    occ: @mutable [u32],
+    r0: u64,
+    r1: u64,
+    mask: u32
+)
+    requires occ.length == MAX_TRACKS, r0 <= r1, r1 <= MAX_TRACKS
+    terminates by r1 - r0
+    reaches none
+{
+    let more: bool8 = r0 < r1;
+    match more {
+        true -> {
+            occ[r0] = occ[r0] | mask;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> mark_area(occ, r0 + 1, r1, mask),
+        false -> {}
+    }
+}
+
+machine find_free_col(
+    occ: @[u32],
+    r0: u64,
+    r1: u64,
+    c: u64,
+    c_span: u64,
+    col_limit: u64
+) -> u64
+    requires occ.length == MAX_TRACKS, r0 < r1, r1 <= MAX_TRACKS, c_span > 0, c_span <= MAX_TRACKS, col_limit <= MAX_TRACKS, c <= col_limit
+    ensures result <= MAX_TRACKS
+    terminates by col_limit - c
+    reaches none
+{
+    let res: u64 = match {
+        c + c_span > col_limit -> MAX_TRACKS,
+        area_free(occ, r0, r1, col_mask(c, c + c_span)) -> c,
+        _ -> find_free_col(occ, r0, r1, c + 1, c_span, col_limit)
+    };
+    res
+}
+
+machine find_free_row(
+    occ: @[u32],
+    r: u64,
+    r_span: u64,
+    c0: u64,
+    c1: u64,
+    row_limit: u64
+) -> u64
+    requires occ.length == MAX_TRACKS, c0 < c1, c1 <= MAX_TRACKS, r_span > 0, r_span <= MAX_TRACKS, row_limit <= MAX_TRACKS, r <= row_limit
+    ensures result <= MAX_TRACKS
+    terminates by row_limit - r
+    reaches none
+{
+    let res: u64 = match {
+        r + r_span > row_limit -> MAX_TRACKS,
+        area_free(occ, r, r + r_span, col_mask(c0, c1)) -> r,
+        _ -> find_free_row(occ, r + 1, r_span, c0, c1, row_limit)
+    };
+    res
+}
+
+data AutoPos [copy] {
+    ok: bool8;
+    row: u64;
+    col: u64;
+}
+
+machine search_auto_row_flow(
+    occ: @[u32],
+    r: u64,
+    c: u64,
+    r_span: u64,
+    c_span: u64,
+    grid_cols: u64,
+    fuel: u64
+) -> AutoPos
+    requires occ.length == MAX_TRACKS, r_span > 0, r_span <= MAX_TRACKS, c_span > 0, c_span <= grid_cols, grid_cols <= MAX_TRACKS, r <= MAX_TRACKS, c <= grid_cols
+    terminates by fuel
+    reaches none
+{
+    let res: AutoPos = match {
+        fuel == 0 || r + r_span > MAX_TRACKS -> AutoPos { ok: false, row: 0, col: 0 },
+        c + c_span > grid_cols -> search_auto_row_flow(occ, r + 1, 0, r_span, c_span, grid_cols, fuel - 1),
+        area_free(occ, r, r + r_span, col_mask(c, c + c_span)) -> AutoPos { ok: true, row: r, col: c },
+        _ -> search_auto_row_flow(occ, r, c + 1, r_span, c_span, grid_cols, fuel - 1)
+    };
+    res
+}
+
+machine search_auto_col_flow(
+    occ: @[u32],
+    c: u64,
+    r: u64,
+    r_span: u64,
+    c_span: u64,
+    grid_rows: u64,
+    fuel: u64
+) -> AutoPos
+    requires occ.length == MAX_TRACKS, c_span > 0, c_span <= MAX_TRACKS, r_span > 0, r_span <= grid_rows, grid_rows <= MAX_TRACKS, c <= MAX_TRACKS, r <= grid_rows
+    terminates by fuel
+    reaches none
+{
+    let res: AutoPos = match {
+        fuel == 0 || c + c_span > MAX_TRACKS -> AutoPos { ok: false, row: 0, col: 0 },
+        r + r_span > grid_rows -> search_auto_col_flow(occ, c + 1, 0, r_span, c_span, grid_rows, fuel - 1),
+        area_free(occ, r, r + r_span, col_mask(c, c + c_span)) -> AutoPos { ok: true, row: r, col: c },
+        _ -> search_auto_col_flow(occ, c, r + 1, r_span, c_span, grid_rows, fuel - 1)
+    };
+    res
+}
+
+machine resolve_all_specs(
+    items: @[Item],
+    count: u64,
+    explicit_cols: u64,
+    explicit_rows: u64,
+    col_specs: @mutable [AxisSpec],
+    row_specs: @mutable [AxisSpec],
+    index: u64
+) -> bool8
+    requires count <= items.length, count <= col_specs.length, count <= row_specs.length, explicit_cols <= MAX_TRACKS, explicit_rows <= MAX_TRACKS, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let cs: AxisSpec = resolve_axis_spec(items[index].col_start_spec, items[index].col_end_spec, explicit_cols);
+            let rs: AxisSpec = resolve_axis_spec(items[index].row_start_spec, items[index].row_end_spec, explicit_rows);
+            match !cs.ok || !rs.ok {
+                true -> false,
+                false -> {
+                    col_specs[index] = cs;
+                    row_specs[index] = rs;
+                    resolve_all_specs(items, count, explicit_cols, explicit_rows, col_specs, row_specs, index + 1)
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Step 1: Place items with definite row AND definite column positions.
+machine place_step1(
+    items: @mutable [Item],
+    count: u64,
+    col_specs: @[AxisSpec],
+    row_specs: @[AxisSpec],
+    occ: @mutable [u32],
+    index: u64
+)
+    requires count <= items.length, count <= col_specs.length, count <= row_specs.length, occ.length == MAX_TRACKS, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            let cs: AxisSpec = col_specs[index];
+            let rs: AxisSpec = row_specs[index];
+            match cs.has_pos && rs.has_pos && cs.span > 0 && rs.span > 0 && cs.start <= MAX_TRACKS && cs.span <= MAX_TRACKS - cs.start && rs.start <= MAX_TRACKS
+                    && rs.span <= MAX_TRACKS - rs.start {
+                true -> {
+                    items[index].col_start = cs.start;
+                    items[index].col_end = cs.start + cs.span;
+                    items[index].row_start = rs.start;
+                    items[index].row_end = rs.start + rs.span;
+                    items[index].placed = true;
+                    mark_area(occ, rs.start, rs.start + rs.span, col_mask(cs.start, cs.start + cs.span));
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> place_step1(items, count, col_specs, row_specs, occ, index + 1),
+        false -> {}
+    }
+}
+
+// Step 2 (row flow): Place items with definite row and auto column.
+machine place_step2_row(
+    items: @mutable [Item],
+    count: u64,
+    col_specs: @[AxisSpec],
+    row_specs: @[AxisSpec],
+    occ: @mutable [u32],
+    row_cursor: @mutable [u64],
+    dense: bool8,
+    index: u64
+) -> bool8
+    requires count <= items.length, count <= col_specs.length, count <= row_specs.length, occ.length == MAX_TRACKS, row_cursor.length == MAX_TRACKS, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let cs: AxisSpec = col_specs[index];
+            let rs: AxisSpec = row_specs[index];
+            match !items[index].placed && rs.has_pos && !cs.has_pos {
+                false -> place_step2_row(items, count, col_specs, row_specs, occ, row_cursor, dense, index + 1),
+                true ->
+                    match rs.span == 0 || cs.span == 0 || rs.start >= MAX_TRACKS || rs.span > MAX_TRACKS - rs.start || cs.span > MAX_TRACKS {
+                        true -> false,
+                        false -> {
+                            let raw_c: u64 = row_cursor[rs.start];
+                            let start_c: u64 = match dense || raw_c > MAX_TRACKS {
+                                true ->
+                                    match dense {
+                                        true -> 0,
+                                        false -> MAX_TRACKS
+                                    },
+                                false -> raw_c
+                            };
+                            let found: u64 = find_free_col(@occ[..], rs.start, rs.start + rs.span, start_c, cs.span, MAX_TRACKS);
+                            match found >= MAX_TRACKS || cs.span > MAX_TRACKS - found {
+                                true -> false,
+                                false -> {
+                                    items[index].col_start = found;
+                                    items[index].col_end = found + cs.span;
+                                    items[index].row_start = rs.start;
+                                    items[index].row_end = rs.start + rs.span;
+                                    items[index].placed = true;
+                                    mark_area(occ, rs.start, rs.start + rs.span, col_mask(found, found + cs.span));
+                                    match !dense {
+                                        true -> {
+                                            row_cursor[rs.start] = found + cs.span;
+                                        },
+                                        false -> {}
+                                    };
+                                    place_step2_row(items, count, col_specs, row_specs, occ, row_cursor, dense, index + 1)
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    ok
+}
+
+// Step 2 (column flow): Place items with definite column and auto row.
+machine place_step2_col(
+    items: @mutable [Item],
+    count: u64,
+    col_specs: @[AxisSpec],
+    row_specs: @[AxisSpec],
+    occ: @mutable [u32],
+    col_cursor: @mutable [u64],
+    dense: bool8,
+    index: u64
+) -> bool8
+    requires count <= items.length, count <= col_specs.length, count <= row_specs.length, occ.length == MAX_TRACKS, col_cursor.length == MAX_TRACKS, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let cs: AxisSpec = col_specs[index];
+            let rs: AxisSpec = row_specs[index];
+            match !items[index].placed && cs.has_pos && !rs.has_pos {
+                false -> place_step2_col(items, count, col_specs, row_specs, occ, col_cursor, dense, index + 1),
+                true ->
+                    match cs.span == 0 || rs.span == 0 || cs.start >= MAX_TRACKS || cs.span > MAX_TRACKS - cs.start || rs.span > MAX_TRACKS {
+                        true -> false,
+                        false -> {
+                            let raw_r: u64 = col_cursor[cs.start];
+                            let start_r: u64 = match dense || raw_r > MAX_TRACKS {
+                                true ->
+                                    match dense {
+                                        true -> 0,
+                                        false -> MAX_TRACKS
+                                    },
+                                false -> raw_r
+                            };
+                            let found: u64 = find_free_row(@occ[..], start_r, rs.span, cs.start, cs.start + cs.span, MAX_TRACKS);
+                            match found >= MAX_TRACKS || rs.span > MAX_TRACKS - found {
+                                true -> false,
+                                false -> {
+                                    items[index].col_start = cs.start;
+                                    items[index].col_end = cs.start + cs.span;
+                                    items[index].row_start = found;
+                                    items[index].row_end = found + rs.span;
+                                    items[index].placed = true;
+                                    mark_area(occ, found, found + rs.span, col_mask(cs.start, cs.start + cs.span));
+                                    match !dense {
+                                        true -> {
+                                            col_cursor[cs.start] = found + rs.span;
+                                        },
+                                        false -> {}
+                                    };
+                                    place_step2_col(items, count, col_specs, row_specs, occ, col_cursor, dense, index + 1)
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine scan_bound_cols(
+    items: @[Item],
+    col_specs: @[AxisSpec],
+    count: u64,
+    index: u64,
+    best: u64
+) -> u64
+    requires count <= items.length, count <= col_specs.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let res: u64 = match index == count {
+        true -> best,
+        false -> {
+            let cs: AxisSpec = col_specs[index];
+            let need: u64 = match {
+                items[index].placed -> items[index].col_end,
+                cs.has_pos ->
+                    match cs.start <= MAX_TRACKS && cs.span <= MAX_TRACKS - cs.start {
+                        true -> cs.start + cs.span,
+                        false -> MAX_TRACKS + 1
+                    },
+                _ -> cs.span
+            };
+            scan_bound_cols(items, col_specs, count, index + 1, max_u64(best, need))
+        }
+    };
+    res
+}
+
+machine scan_bound_rows(
+    items: @[Item],
+    row_specs: @[AxisSpec],
+    count: u64,
+    index: u64,
+    best: u64
+) -> u64
+    requires count <= items.length, count <= row_specs.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let res: u64 = match index == count {
+        true -> best,
+        false -> {
+            let rs: AxisSpec = row_specs[index];
+            let need: u64 = match {
+                items[index].placed -> items[index].row_end,
+                rs.has_pos ->
+                    match rs.start <= MAX_TRACKS && rs.span <= MAX_TRACKS - rs.start {
+                        true -> rs.start + rs.span,
+                        false -> MAX_TRACKS + 1
+                    },
+                _ -> rs.span
+            };
+            scan_bound_rows(items, row_specs, count, index + 1, max_u64(best, need))
+        }
+    };
+    res
+}
+
+// Step 4 (row flow): Place remaining items (either definite-col/auto-row or fully auto).
+machine place_step4_row(
+    items: @mutable [Item],
+    count: u64,
+    col_specs: @[AxisSpec],
+    row_specs: @[AxisSpec],
+    occ: @mutable [u32],
+    grid_cols: u64,
+    dense: bool8,
+    cur_r: u64,
+    cur_c: u64,
+    index: u64
+) -> bool8
+    requires count <= items.length, count <= col_specs.length, count <= row_specs.length, occ.length == MAX_TRACKS, grid_cols > 0, grid_cols <= MAX_TRACKS, cur_r <= MAX_TRACKS, cur_c <= grid_cols, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false ->
+            match items[index].placed {
+                true -> place_step4_row(items, count, col_specs, row_specs, occ, grid_cols, dense, cur_r, cur_c, index + 1),
+                false -> {
+                    let cs: AxisSpec = col_specs[index];
+                    let rs: AxisSpec = row_specs[index];
+                    match rs.span == 0 || cs.span == 0 || rs.span > MAX_TRACKS || cs.span > grid_cols {
+                        true -> false,
+                        false ->
+                            match cs.has_pos {
+                                true ->
+                                    match cs.start > grid_cols || cs.span > grid_cols - cs.start {
+                                        true -> false,
+                                        false -> {
+                                            let start_r: u64 = match {
+                                                dense -> 0,
+                                                cs.start < cur_c ->
+                                                    match cur_r < MAX_TRACKS {
+                                                        true -> cur_r + 1,
+                                                        false -> MAX_TRACKS
+                                                    },
+                                                _ -> cur_r
+                                            };
+                                            let found_r: u64 = find_free_row(@occ[..], start_r, rs.span, cs.start, cs.start + cs.span, MAX_TRACKS);
+                                            match found_r >= MAX_TRACKS || rs.span > MAX_TRACKS - found_r {
+                                                true -> false,
+                                                false -> {
+                                                    items[index].col_start = cs.start;
+                                                    items[index].col_end = cs.start + cs.span;
+                                                    items[index].row_start = found_r;
+                                                    items[index].row_end = found_r + rs.span;
+                                                    items[index].placed = true;
+                                                    mark_area(occ, found_r, found_r + rs.span, col_mask(cs.start, cs.start + cs.span));
+                                                    let next_r: u64 = match dense {
+                                                        true -> cur_r,
+                                                        false -> found_r
+                                                    };
+                                                    let next_c: u64 = match dense {
+                                                        true -> cur_c,
+                                                        false -> cs.start + cs.span
+                                                    };
+                                                    place_step4_row(items, count, col_specs, row_specs, occ, grid_cols, dense, next_r, next_c, index + 1)
+                                                }
+                                            }
+                                        }
+                                    },
+                                false -> {
+                                    let sr: u64 = match dense {
+                                        true -> 0,
+                                        false -> cur_r
+                                    };
+                                    let sc: u64 = match dense {
+                                        true -> 0,
+                                        false -> cur_c
+                                    };
+                                    let pos: AutoPos = search_auto_row_flow(@occ[..], sr, sc, rs.span, cs.span, grid_cols, 1088);
+                                    match !pos.ok || pos.row > MAX_TRACKS || rs.span > MAX_TRACKS - pos.row || pos.col > grid_cols || cs.span > grid_cols - pos.col {
+                                        true -> false,
+                                        false -> {
+                                            items[index].col_start = pos.col;
+                                            items[index].col_end = pos.col + cs.span;
+                                            items[index].row_start = pos.row;
+                                            items[index].row_end = pos.row + rs.span;
+                                            items[index].placed = true;
+                                            mark_area(occ, pos.row, pos.row + rs.span, col_mask(pos.col, pos.col + cs.span));
+                                            let next_r: u64 = match dense {
+                                                true -> cur_r,
+                                                false -> pos.row
+                                            };
+                                            let next_c: u64 = match dense {
+                                                true -> cur_c,
+                                                false -> pos.col + cs.span
+                                            };
+                                            place_step4_row(items, count, col_specs, row_specs, occ, grid_cols, dense, next_r, next_c, index + 1)
+                                        }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+    };
+    ok
+}
+
+// Step 4 (column flow): Place remaining items (either definite-row/auto-col or fully auto).
+machine place_step4_col(
+    items: @mutable [Item],
+    count: u64,
+    col_specs: @[AxisSpec],
+    row_specs: @[AxisSpec],
+    occ: @mutable [u32],
+    grid_rows: u64,
+    dense: bool8,
+    cur_c: u64,
+    cur_r: u64,
+    index: u64
+) -> bool8
+    requires count <= items.length, count <= col_specs.length, count <= row_specs.length, occ.length == MAX_TRACKS, grid_rows > 0, grid_rows <= MAX_TRACKS, cur_c <= MAX_TRACKS, cur_r <= grid_rows, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false ->
+            match items[index].placed {
+                true -> place_step4_col(items, count, col_specs, row_specs, occ, grid_rows, dense, cur_c, cur_r, index + 1),
+                false -> {
+                    let cs: AxisSpec = col_specs[index];
+                    let rs: AxisSpec = row_specs[index];
+                    match rs.span == 0 || cs.span == 0 || cs.span > MAX_TRACKS || rs.span > grid_rows {
+                        true -> false,
+                        false ->
+                            match rs.has_pos {
+                                true ->
+                                    match rs.start > grid_rows || rs.span > grid_rows - rs.start {
+                                        true -> false,
+                                        false -> {
+                                            let start_c: u64 = match {
+                                                dense -> 0,
+                                                rs.start < cur_r ->
+                                                    match cur_c < MAX_TRACKS {
+                                                        true -> cur_c + 1,
+                                                        false -> MAX_TRACKS
+                                                    },
+                                                _ -> cur_c
+                                            };
+                                            let found_c: u64 = find_free_col(@occ[..], rs.start, rs.start + rs.span, start_c, cs.span, MAX_TRACKS);
+                                            match found_c >= MAX_TRACKS || cs.span > MAX_TRACKS - found_c {
+                                                true -> false,
+                                                false -> {
+                                                    items[index].col_start = found_c;
+                                                    items[index].col_end = found_c + cs.span;
+                                                    items[index].row_start = rs.start;
+                                                    items[index].row_end = rs.start + rs.span;
+                                                    items[index].placed = true;
+                                                    mark_area(occ, rs.start, rs.start + rs.span, col_mask(found_c, found_c + cs.span));
+                                                    let next_c: u64 = match dense {
+                                                        true -> cur_c,
+                                                        false -> found_c
+                                                    };
+                                                    let next_r: u64 = match dense {
+                                                        true -> cur_r,
+                                                        false -> rs.start + rs.span
+                                                    };
+                                                    place_step4_col(items, count, col_specs, row_specs, occ, grid_rows, dense, next_c, next_r, index + 1)
+                                                }
+                                            }
+                                        }
+                                    },
+                                false -> {
+                                    let sc: u64 = match dense {
+                                        true -> 0,
+                                        false -> cur_c
+                                    };
+                                    let sr: u64 = match dense {
+                                        true -> 0,
+                                        false -> cur_r
+                                    };
+                                    let pos: AutoPos = search_auto_col_flow(@occ[..], sc, sr, rs.span, cs.span, grid_rows, 1088);
+                                    match !pos.ok || pos.col > MAX_TRACKS || cs.span > MAX_TRACKS - pos.col || pos.row > grid_rows || rs.span > grid_rows - pos.row {
+                                        true -> false,
+                                        false -> {
+                                            items[index].col_start = pos.col;
+                                            items[index].col_end = pos.col + cs.span;
+                                            items[index].row_start = pos.row;
+                                            items[index].row_end = pos.row + rs.span;
+                                            items[index].placed = true;
+                                            mark_area(occ, pos.row, pos.row + rs.span, col_mask(pos.col, pos.col + cs.span));
+                                            let next_c: u64 = match dense {
+                                                true -> cur_c,
+                                                false -> pos.col
+                                            };
+                                            let next_r: u64 = match dense {
+                                                true -> cur_r,
+                                                false -> pos.row + rs.span
+                                            };
+                                            place_step4_col(items, count, col_specs, row_specs, occ, grid_rows, dense, next_c, next_r, index + 1)
+                                        }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+    };
+    ok
+}
+
+machine scan_final_cols(
+    items: @[Item],
+    count: u64,
+    index: u64,
+    best: u64
+) -> u64
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let res: u64 = match index == count {
+        true -> best,
+        false -> scan_final_cols(items, count, index + 1, max_u64(best, items[index].col_end))
+    };
+    res
+}
+
+machine scan_final_rows(
+    items: @[Item],
+    count: u64,
+    index: u64,
+    best: u64
+) -> u64
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let res: u64 = match index == count {
+        true -> best,
+        false -> scan_final_rows(items, count, index + 1, max_u64(best, items[index].row_end))
+    };
+    res
+}
+
+// CSS Grid 1 section 8.5 item placement.
+public machine place_items(
+    items: @mutable [Item],
+    count: u64,
+    explicit_cols: u64,
+    explicit_rows: u64,
+    flow: |grid_tracks|::GridAutoFlow
+) -> GridDims
+    requires count <= items.length, count <= MAX_ITEMS
+    reaches none
+{
+    let fail: GridDims = GridDims { ok: false, cols: 0, rows: 0 };
+    let res: GridDims = match explicit_cols > MAX_TRACKS || explicit_rows > MAX_TRACKS {
+        true -> fail,
+        false ->
+            match count == 0 {
+                true -> GridDims { ok: true, cols: explicit_cols, rows: explicit_rows },
+                false -> {
+                    mutable col_specs: [AxisSpec; 128];
+                    mutable row_specs: [AxisSpec; 128];
+                    match !resolve_all_specs(@items[..], count, explicit_cols, explicit_rows, @mutable col_specs[..], @mutable row_specs[..], 0) {
+                        true -> fail,
+                        false -> {
+                            mutable occ: [u32; 32];
+                            place_step1(items, count, @col_specs[..], @row_specs[..], @mutable occ[..], 0);
+                            let col_flow: bool8 = (flow in |grid_tracks|::GridAutoFlow::Column) || (flow in |grid_tracks|::GridAutoFlow::ColumnDense);
+                            let dense: bool8 = (flow in |grid_tracks|::GridAutoFlow::RowDense) || (flow in |grid_tracks|::GridAutoFlow::ColumnDense);
+                            mutable line_cursor: [u64; 32];
+                            let step2_ok: bool8 = match col_flow {
+                                false -> place_step2_row(items, count, @col_specs[..], @row_specs[..], @mutable occ[..], @mutable line_cursor[..], dense, 0),
+                                true -> place_step2_col(items, count, @col_specs[..], @row_specs[..], @mutable occ[..], @mutable line_cursor[..], dense, 0)
+                            };
+                            match !step2_ok {
+                                true -> fail,
+                                false -> {
+                                    let step4_ok: bool8 = match col_flow {
+                                        false -> {
+                                            let grid_cols: u64 = max_u64(1, scan_bound_cols(@items[..], @col_specs[..], count, 0, explicit_cols));
+                                            match grid_cols > MAX_TRACKS {
+                                                true -> false,
+                                                false ->
+                                                    place_step4_row(items, count, @col_specs[..], @row_specs[..], @mutable occ[..], grid_cols, dense, 0, 0, 0)
+                                            }
+                                        },
+                                        true -> {
+                                            let grid_rows: u64 = max_u64(1, scan_bound_rows(@items[..], @row_specs[..], count, 0, explicit_rows));
+                                            match grid_rows > MAX_TRACKS {
+                                                true -> false,
+                                                false ->
+                                                    place_step4_col(items, count, @col_specs[..], @row_specs[..], @mutable occ[..], grid_rows, dense, 0, 0, 0)
+                                            }
+                                        }
+                                    };
+                                    match !step4_ok {
+                                        true -> fail,
+                                        false -> {
+                                            let final_cols: u64 = scan_final_cols(@items[..], count, 0, explicit_cols);
+                                            let final_rows: u64 = scan_final_rows(@items[..], count, 0, explicit_rows);
+                                            match final_cols > MAX_TRACKS || final_rows > MAX_TRACKS {
+                                                true -> fail,
+                                                false -> GridDims { ok: true, cols: final_cols, rows: final_rows }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    res
+}
+
+data ResolvedBreadth [copy] {
+    ok: bool8;
+    definite: bool8;
+    is_fr: bool8;
+    size: u64;
+    fr: u64;
+}
+
+machine resolve_breadth(
+    kind: u8,
+    val: u32,
+    container_size: u64,
+    definite_container: bool8,
+    vw: u64,
+    vh: u64
+) -> ResolvedBreadth
+    requires container_size <= LIMIT, vw <= LIMIT, vh <= LIMIT
+    reaches none
+{
+    let bad: ResolvedBreadth = ResolvedBreadth { ok: false, definite: false, is_fr: false, size: 0, fr: 0 };
+    let auto_r: ResolvedBreadth = ResolvedBreadth { ok: true, definite: false, is_fr: false, size: 0, fr: 0 };
+    let res: ResolvedBreadth = match {
+        kind == |grid_tracks|::TRACK_AUTO -> auto_r,
+        kind == |grid_tracks|::TRACK_FIXED -> {
+            let s: u64 = val as u64;
+            match s > LIMIT {
+                true -> bad,
+                false -> ResolvedBreadth { ok: true, definite: true, is_fr: false, size: s, fr: 0 }
+            }
+        },
+        kind == |grid_tracks|::TRACK_PERCENT ->
+            match !definite_container {
+                true -> auto_r,
+                false -> {
+                    let s: u64 = resolve_ratio(container_size, val);
+                    match s > LIMIT {
+                        true -> bad,
+                        false -> ResolvedBreadth { ok: true, definite: true, is_fr: false, size: s, fr: 0 }
+                    }
+                }
+            },
+        kind == |grid_tracks|::TRACK_FR -> ResolvedBreadth {
+                ok: true,
+                definite: false,
+                is_fr: true,
+                size: 0,
+                fr: val as u64
+            },
+        kind == |grid_tracks|::TRACK_VW -> {
+            let s: u64 = resolve_ratio(vw, val);
+            match s > LIMIT {
+                true -> bad,
+                false -> ResolvedBreadth { ok: true, definite: true, is_fr: false, size: s, fr: 0 }
+            }
+        },
+        kind == |grid_tracks|::TRACK_VH -> {
+            let s: u64 = resolve_ratio(vh, val);
+            match s > LIMIT {
+                true -> bad,
+                false -> ResolvedBreadth { ok: true, definite: true, is_fr: false, size: s, fr: 0 }
+            }
+        },
+        kind == |grid_tracks|::TRACK_VMIN -> {
+            let base: u64 = match vw <= vh {
+                true -> vw,
+                false -> vh
+            };
+            let s: u64 = resolve_ratio(base, val);
+            match s > LIMIT {
+                true -> bad,
+                false -> ResolvedBreadth { ok: true, definite: true, is_fr: false, size: s, fr: 0 }
+            }
+        },
+        kind == |grid_tracks|::TRACK_VMAX -> {
+            let base: u64 = match vw >= vh {
+                true -> vw,
+                false -> vh
+            };
+            let s: u64 = resolve_ratio(base, val);
+            match s > LIMIT {
+                true -> bad,
+                false -> ResolvedBreadth { ok: true, definite: true, is_fr: false, size: s, fr: 0 }
+            }
+        },
+        _ -> bad
+    };
+    res
+}
+
+machine init_tracks(
+    tracks: @mutable [Track],
+    count: u64,
+    template: @|grid_tracks|::GridTrackList,
+    auto_spec: |grid_tracks|::GridTrack,
+    container_size: u64,
+    definite_container: bool8,
+    vw: u64,
+    vh: u64,
+    index: u64
+) -> bool8
+    requires count <= tracks.length, count <= MAX_TRACKS, (template.count as u64) <= |grid_tracks|::MAX_EXPLICIT_TRACKS, container_size <= LIMIT, vw <= LIMIT, vh <= LIMIT, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let spec: |grid_tracks|::GridTrack = match index < (template.count as u64) {
+                true -> template.tracks[index],
+                false -> auto_spec
+            };
+            let hi: ResolvedBreadth = resolve_breadth(spec.kind, spec.val, container_size, definite_container, vw, vh);
+            match !hi.ok {
+                true -> false,
+                false ->
+                    match !spec.has_min {
+                        true -> {
+                            tracks[index] = Track {
+                                base: match hi.definite {
+                                    true -> hi.size,
+                                    false -> 0
+                                },
+                                limit: match hi.definite {
+                                    true -> hi.size,
+                                    false -> 0
+                                },
+                                has_limit: hi.definite,
+                                is_auto: !hi.definite && !hi.is_fr,
+                                min_is_auto: !hi.definite,
+                                is_fr: hi.is_fr,
+                                fr: hi.fr,
+                                frozen: false,
+                                pos: 0
+                            };
+                            init_tracks(tracks, count, template, auto_spec, container_size, definite_container, vw, vh, index + 1)
+                        },
+                        false -> {
+                            let lo: ResolvedBreadth = resolve_breadth(spec.min_kind, spec.min_val, container_size, definite_container, vw, vh);
+                            match !lo.ok || lo.is_fr {
+                                true -> false,
+                                false -> {
+                                    let base_v: u64 = match lo.definite {
+                                        true -> lo.size,
+                                        false -> 0
+                                    };
+                                    let lim_v: u64 = match hi.definite {
+                                        true -> max_u64(base_v, hi.size),
+                                        false -> 0
+                                    };
+                                    tracks[index] = Track {
+                                        base: base_v,
+                                        limit: lim_v,
+                                        has_limit: hi.definite,
+                                        is_auto: !hi.definite && !hi.is_fr,
+                                        min_is_auto: !lo.definite,
+                                        is_fr: hi.is_fr,
+                                        fr: hi.fr,
+                                        frozen: false,
+                                        pos: 0
+                                    };
+                                    init_tracks(tracks, count, template, auto_spec, container_size, definite_container, vw, vh, index + 1)
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine sum_track_bases(
+    tracks: @[Track],
+    start: u64,
+    stop: u64,
+    acc: u64
+) -> u64
+    requires start <= stop, stop <= tracks.length, acc <= LIMIT + 1
+    ensures result <= LIMIT + 1
+    terminates by stop - start
+    reaches none
+{
+    transition {
+        start == stop -> acc,
+        acc > LIMIT || tracks[start].base > LIMIT - acc -> LIMIT + 1,
+        _ -> sum_track_bases(tracks, start + 1, stop, acc + tracks[start].base)
+    }
+}
+
+machine grow_single_span_items(
+    tracks: @mutable [Track],
+    track_count: u64,
+    items: @[Item],
+    item_count: u64,
+    is_row: bool8,
+    index: u64
+)
+    requires track_count <= tracks.length, item_count <= items.length, index <= item_count
+    terminates by item_count - index
+    reaches none
+{
+    let more: bool8 = index < item_count;
+    match more {
+        true -> {
+            let it: Item = items[index];
+            let s: u64 = match is_row {
+                true -> it.row_start,
+                false -> it.col_start
+            };
+            let e: u64 = match is_row {
+                true -> it.row_end,
+                false -> it.col_end
+            };
+            match s < track_count && e == s + 1 && it.outer_size <= LIMIT {
+                true -> {
+                    let tr: Track = tracks[s];
+                    match tr.min_is_auto || tr.is_auto {
+                        true -> {
+                            let target: u64 = match tr.has_limit && it.outer_size > tr.limit {
+                                true -> tr.limit,
+                                false -> it.outer_size
+                            };
+                            match target > tr.base {
+                                true -> {
+                                    tracks[s].base = target;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> grow_single_span_items(tracks, track_count, items, item_count, is_row, index + 1),
+        false -> {}
+    }
+}
+
+machine count_growable_in_span(
+    tracks: @[Track],
+    s: u64,
+    e: u64,
+    acc: u64
+) -> u64
+    requires s <= e, e <= tracks.length, acc <= s
+    terminates by e - s
+    reaches none
+{
+    let res: u64 = match s == e {
+        true -> acc,
+        false -> {
+            let tr: Track = tracks[s];
+            let elig: bool8 = (tr.is_auto || tr.min_is_auto) && (!tr.has_limit || tr.base < tr.limit);
+            let next: u64 = match elig {
+                true -> acc + 1,
+                false -> acc
+            };
+            count_growable_in_span(tracks, s + 1, e, next)
+        }
+    };
+    res
+}
+
+machine add_extra_to_span(
+    tracks: @mutable [Track],
+    s: u64,
+    e: u64,
+    rem_extra: u64,
+    rem_count: u64
+)
+    requires s <= e, e <= tracks.length, rem_extra <= LIMIT
+    terminates by e - s
+    reaches none
+{
+    let more: bool8 = s < e && rem_extra > 0 && rem_count > 0;
+    mutable next_extra: u64 = rem_extra;
+    mutable next_count: u64 = rem_count;
+    match more {
+        true -> {
+            let tr: Track = tracks[s];
+            let elig: bool8 = (tr.is_auto || tr.min_is_auto) && (!tr.has_limit || tr.base < tr.limit) && tr.base <= LIMIT;
+            match elig {
+                true -> {
+                    let share: u64 = rem_extra / rem_count;
+                    let room: u64 = match tr.has_limit {
+                        true -> clamp_sub(tr.limit, tr.base),
+                        false -> clamp_sub(LIMIT, tr.base)
+                    };
+                    let add0: u64 = match share <= room {
+                        true -> share,
+                        false -> room
+                    };
+                    let max_add: u64 = LIMIT - tr.base;
+                    let add1: u64 = match add0 <= max_add {
+                        true -> add0,
+                        false -> max_add
+                    };
+                    let add: u64 = match add1 <= rem_extra {
+                        true -> add1,
+                        false -> rem_extra
+                    };
+                    tracks[s].base = tr.base + add;
+                    next_extra = rem_extra - add;
+                    next_count = rem_count - 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more && next_extra <= LIMIT {
+        true -> add_extra_to_span(tracks, s + 1, e, next_extra, next_count),
+        false -> {}
+    }
+}
+
+machine grow_multi_span_items(
+    tracks: @mutable [Track],
+    track_count: u64,
+    items: @[Item],
+    item_count: u64,
+    is_row: bool8,
+    gap: u64,
+    index: u64
+)
+    requires track_count <= tracks.length, track_count <= MAX_TRACKS, item_count <= items.length, gap <= LIMIT, index <= item_count
+    terminates by item_count - index
+    reaches none
+{
+    let more: bool8 = index < item_count;
+    match more {
+        true -> {
+            let it: Item = items[index];
+            let s: u64 = match is_row {
+                true -> it.row_start,
+                false -> it.col_start
+            };
+            let e: u64 = match is_row {
+                true -> it.row_end,
+                false -> it.col_end
+            };
+            match s < e && e <= track_count && e - s > 1 && it.outer_size <= LIMIT {
+                true -> {
+                    let span: u64 = e - s;
+                    let gap_sum: u64 = (span - 1) * gap;
+                    let cur: u64 = sum_track_bases(@tracks[..], s, e, 0);
+                    match cur <= LIMIT && gap_sum <= LIMIT && cur + gap_sum < it.outer_size {
+                        true -> {
+                            let extra: u64 = it.outer_size - (cur + gap_sum);
+                            let elig: u64 = count_growable_in_span(@tracks[..], s, e, 0);
+                            match elig > 0 && extra <= LIMIT {
+                                true -> {
+                                    add_extra_to_span(tracks, s, e, extra, elig);
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> grow_multi_span_items(tracks, track_count, items, item_count, is_row, gap, index + 1),
+        false -> {}
+    }
+}
+
+machine count_minmax_growable(
+    tracks: @[Track],
+    count: u64,
+    index: u64,
+    acc: u64
+) -> u64
+    requires count <= tracks.length, index <= count, acc <= index
+    terminates by count - index
+    reaches none
+{
+    let res: u64 = match index == count {
+        true -> acc,
+        false -> {
+            let tr: Track = tracks[index];
+            let next: u64 = match tr.has_limit && tr.base < tr.limit {
+                true -> acc + 1,
+                false -> acc
+            };
+            count_minmax_growable(tracks, count, index + 1, next)
+        }
+    };
+    res
+}
+
+machine maximize_tracks_step(
+    tracks: @mutable [Track],
+    count: u64,
+    free: u64,
+    rem_grow: u64,
+    index: u64
+) -> u64
+    requires count <= tracks.length, free <= LIMIT, index <= count
+    ensures result <= free
+    terminates by count - index
+    reaches none
+{
+    let left: u64 = match index == count || free == 0 || rem_grow == 0 {
+        true -> free,
+        false -> {
+            let tr: Track = tracks[index];
+            match tr.has_limit && tr.base < tr.limit && tr.limit <= LIMIT {
+                true -> {
+                    let share: u64 = free / rem_grow;
+                    let room: u64 = tr.limit - tr.base;
+                    let add0: u64 = match share <= room {
+                        true -> share,
+                        false -> room
+                    };
+                    let add: u64 = match add0 <= free {
+                        true -> add0,
+                        false -> free
+                    };
+                    tracks[index].base = tr.base + add;
+                    maximize_tracks_step(tracks, count, free - add, rem_grow - 1, index + 1)
+                },
+                false -> maximize_tracks_step(tracks, count, free, rem_grow, index + 1)
+            }
+        }
+    };
+    left
+}
+
+machine maximize_tracks(
+    tracks: @mutable [Track],
+    count: u64,
+    free: u64,
+    rounds: u64
+)
+    requires count <= tracks.length, free <= LIMIT
+    terminates by rounds
+    reaches none
+{
+    let grow_n: u64 = count_minmax_growable(@tracks[..], count, 0, 0);
+    let cont: bool8 = rounds > 0 && free > 0 && grow_n > 0;
+    let rem: u64 = match cont {
+        true -> maximize_tracks_step(tracks, count, free, grow_n, 0),
+        false -> free
+    };
+    transition cont && rem < free {
+        true -> maximize_tracks(tracks, count, rem, rounds - 1),
+        false -> {}
+    }
+}
+
+machine has_any_fr(
+    tracks: @[Track],
+    count: u64,
+    index: u64
+) -> bool8
+    requires count <= tracks.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    transition {
+        index == count -> false,
+        tracks[index].is_fr -> true,
+        _ -> has_any_fr(tracks, count, index + 1)
+    }
+}
+
+machine sum_fr_and_fixed(
+    tracks: @[Track],
+    count: u64,
+    index: u64,
+    fixed_acc: u64
+) -> u64
+    requires count <= tracks.length, index <= count, fixed_acc <= LIMIT + 1
+    ensures result <= LIMIT + 1
+    terminates by count - index
+    reaches none
+{
+    transition {
+        index == count -> fixed_acc,
+        tracks[index].is_fr && !tracks[index].frozen -> sum_fr_and_fixed(tracks, count, index + 1, fixed_acc),
+        fixed_acc > LIMIT || tracks[index].base > LIMIT - fixed_acc -> LIMIT + 1,
+        _ -> sum_fr_and_fixed(tracks, count, index + 1, fixed_acc + tracks[index].base)
+    }
+}
+
+machine sum_unfrozen_fr(
+    tracks: @[Track],
+    count: u64,
+    index: u64,
+    acc: u64
+) -> u64
+    requires count <= tracks.length, index <= count, acc <= MAX_WEIGHT
+    ensures result <= MAX_WEIGHT
+    terminates by count - index
+    reaches none
+{
+    transition {
+        index == count -> acc,
+        !(tracks[index].is_fr && !tracks[index].frozen) -> sum_unfrozen_fr(tracks, count, index + 1, acc),
+        tracks[index].fr > MAX_WEIGHT - acc -> MAX_WEIGHT,
+        _ -> sum_unfrozen_fr(tracks, count, index + 1, acc + tracks[index].fr)
+    }
+}
+
+machine freeze_violating_fr(
+    tracks: @mutable [Track],
+    count: u64,
+    free: u64,
+    divisor: u64,
+    index: u64,
+    changed: bool8
+) -> bool8
+    requires count <= tracks.length, free <= LIMIT, divisor > 0, divisor <= MAX_WEIGHT, index <= count
+    terminates by count - index
+    reaches none
+{
+    let res: bool8 = match index == count {
+        true -> changed,
+        false -> {
+            let tr: Track = tracks[index];
+            match tr.is_fr && !tr.frozen {
+                true -> {
+                    let share: u64 = mul_div_floor(free, tr.fr, divisor);
+                    match tr.base > share {
+                        true -> {
+                            tracks[index].frozen = true;
+                            freeze_violating_fr(tracks, count, free, divisor, index + 1, true)
+                        },
+                        false -> freeze_violating_fr(tracks, count, free, divisor, index + 1, changed)
+                    }
+                },
+                false -> freeze_violating_fr(tracks, count, free, divisor, index + 1, changed)
+            }
+        }
+    };
+    res
+}
+
+machine assign_fr_running(
+    tracks: @mutable [Track],
+    count: u64,
+    rem_free: u64,
+    rem_fr: u64,
+    fixed_div_1000: bool8,
+    orig_free: u64,
+    index: u64
+)
+    requires count <= tracks.length, rem_free <= LIMIT, orig_free <= LIMIT, rem_fr <= MAX_WEIGHT, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    mutable next_free: u64 = rem_free;
+    mutable next_fr: u64 = rem_fr;
+    match more {
+        true -> {
+            let tr: Track = tracks[index];
+            match tr.is_fr && !tr.frozen {
+                true ->
+                    match fixed_div_1000 {
+                        true -> {
+                            let share: u64 = mul_div_floor(orig_free, tr.fr, 1000);
+                            tracks[index].base = max_u64(tr.base, share);
+                        },
+                        false -> {
+                            let share: u64 = match rem_fr == 0 || tr.fr == 0 {
+                                true -> 0,
+                                false -> mul_div_floor(rem_free, tr.fr, rem_fr)
+                            };
+                            let used: u64 = match share <= rem_free {
+                                true -> share,
+                                false -> rem_free
+                            };
+                            tracks[index].base = max_u64(tr.base, used);
+                            next_free = rem_free - used;
+                            next_fr = clamp_sub(rem_fr, tr.fr);
+                        }
+                    },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more && next_free <= LIMIT && next_fr <= MAX_WEIGHT {
+        true -> assign_fr_running(tracks, count, next_free, next_fr, fixed_div_1000, orig_free, index + 1),
+        false -> {}
+    }
+}
+
+machine solve_fr_definite(
+    tracks: @mutable [Track],
+    count: u64,
+    container_size: u64,
+    total_gaps: u64,
+    rounds: u64
+)
+    requires count <= tracks.length, container_size <= LIMIT, total_gaps <= LIMIT
+    terminates by rounds
+    reaches none
+{
+    let used: u64 = sum_fr_and_fixed(@tracks[..], count, 0, total_gaps);
+    let free: u64 = match used > LIMIT {
+        true -> 0,
+        false -> clamp_sub(container_size, used)
+    };
+    let total_fr: u64 = sum_unfrozen_fr(@tracks[..], count, 0, 0);
+    let active: bool8 = rounds > 0 && total_fr > 0;
+    let froze: bool8 = match active {
+        false -> false,
+        true -> {
+            let divisor: u64 = match total_fr >= 1000 {
+                true -> total_fr,
+                false -> 1000
+            };
+            let changed: bool8 = freeze_violating_fr(tracks, count, free, divisor, 0, false);
+            match !changed {
+                true -> {
+                    assign_fr_running(tracks, count, free, total_fr, total_fr < 1000, free, 0);
+                },
+                false -> {}
+            };
+            changed
+        }
+    };
+    transition active && froze {
+        true -> solve_fr_definite(tracks, count, container_size, total_gaps, rounds - 1),
+        false -> {}
+    }
+}
+
+machine max_fr_unit_indefinite(
+    tracks: @[Track],
+    count: u64,
+    index: u64,
+    best: u64
+) -> u64
+    requires count <= tracks.length, index <= count, best <= LIMIT
+    ensures result <= LIMIT
+    terminates by count - index
+    reaches none
+{
+    let res: u64 = match index == count {
+        true -> best,
+        false -> {
+            let tr: Track = tracks[index];
+            let cand: u64 = match tr.is_fr && tr.fr > 0 && tr.fr <= MAX_WEIGHT && tr.base <= LIMIT {
+                true -> {
+                    // ceil(base * 1000 / fr)
+                    let num: u64 = tr.base * 1000 + (tr.fr - 1);
+                    let q: u64 = num / tr.fr;
+                    match q > LIMIT {
+                        true -> LIMIT,
+                        false -> q
+                    }
+                },
+                false -> 0
+            };
+            let next_best: u64 = match cand > best {
+                true -> cand,
+                false -> best
+            };
+            max_fr_unit_indefinite(tracks, count, index + 1, next_best)
+        }
+    };
+    res
+}
+
+machine apply_fr_indefinite(
+    tracks: @mutable [Track],
+    count: u64,
+    unit: u64,
+    index: u64
+)
+    requires count <= tracks.length, unit <= LIMIT, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            let tr: Track = tracks[index];
+            match tr.is_fr && tr.fr > 0 && tr.fr <= MAX_WEIGHT {
+                true -> {
+                    let whole_fr: u64 = tr.fr / 1000;
+                    let rem_fr: u64 = tr.fr % 1000;
+                    let frac_part: u64 = mul_div_floor(unit, rem_fr, 1000);
+                    let scaled: u64 = match whole_fr == 0 {
+                        true -> frac_part,
+                        false ->
+                            match whole_fr > 1000000 || unit > LIMIT / whole_fr {
+                                true -> LIMIT,
+                                false -> {
+                                    let base_part: u64 = unit * whole_fr;
+                                    match base_part >= LIMIT || frac_part > LIMIT - base_part {
+                                        true -> LIMIT,
+                                        false -> base_part + frac_part
+                                    }
+                                }
+                            }
+                    };
+                    tracks[index].base = max_u64(tr.base, scaled);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> apply_fr_indefinite(tracks, count, unit, index + 1),
+        false -> {}
+    }
+}
+
+machine count_auto_tracks(
+    tracks: @[Track],
+    count: u64,
+    index: u64,
+    acc: u64
+) -> u64
+    requires count <= tracks.length, index <= count, acc <= index
+    terminates by count - index
+    reaches none
+{
+    let res: u64 = match index == count {
+        true -> acc,
+        false -> {
+            let next: u64 = match tracks[index].is_auto && !tracks[index].has_limit {
+                true -> acc + 1,
+                false -> acc
+            };
+            count_auto_tracks(tracks, count, index + 1, next)
+        }
+    };
+    res
+}
+
+machine stretch_auto_tracks(
+    tracks: @mutable [Track],
+    count: u64,
+    rem_free: u64,
+    rem_auto: u64,
+    index: u64
+)
+    requires count <= tracks.length, rem_free <= LIMIT, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count && rem_free > 0 && rem_auto > 0;
+    mutable next_free: u64 = rem_free;
+    mutable next_auto: u64 = rem_auto;
+    match more {
+        true -> {
+            let cur_base: u64 = tracks[index].base;
+            match tracks[index].is_auto && !tracks[index].has_limit && cur_base <= LIMIT {
+                true -> {
+                    let share: u64 = rem_free / rem_auto;
+                    let room: u64 = LIMIT - cur_base;
+                    let add0: u64 = match share <= room {
+                        true -> share,
+                        false -> room
+                    };
+                    let add: u64 = match add0 <= rem_free {
+                        true -> add0,
+                        false -> rem_free
+                    };
+                    tracks[index].base = cur_base + add;
+                    next_free = rem_free - add;
+                    next_auto = rem_auto - 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more && next_free <= LIMIT {
+        true -> stretch_auto_tracks(tracks, count, next_free, next_auto, index + 1),
+        false -> {}
+    }
+}
+
+// CSS Grid 1 section 11.5 track sizing for either column or row axis.
+public machine size_tracks(
+    tracks: @mutable [Track],
+    count: u64,
+    template: @|grid_tracks|::GridTrackList,
+    auto_spec: |grid_tracks|::GridTrack,
+    items: @[Item],
+    item_count: u64,
+    is_row: bool8,
+    container_size: u64,
+    definite_container: bool8,
+    gap: u64,
+    vw: u64,
+    vh: u64,
+    stretch_auto: bool8,
+    use_item_sizes: bool8
+) -> bool8
+    requires count <= tracks.length, count <= MAX_TRACKS, (template.count as u64) <= |grid_tracks|::MAX_EXPLICIT_TRACKS, item_count <= items.length, container_size <= LIMIT, gap <= LIMIT, vw <= LIMIT, vh <= LIMIT
+    reaches none
+{
+    let ok: bool8 = match count == 0 {
+        true -> true,
+        false -> {
+            let total_gaps: u64 = (count - 1) * gap;
+            match total_gaps > LIMIT {
+                true -> false,
+                false ->
+                    match !init_tracks(tracks, count, template, auto_spec, container_size, definite_container, vw, vh, 0) {
+                        true -> false,
+                        false -> {
+                            match use_item_sizes {
+                                true -> {
+                                    grow_single_span_items(tracks, count, items, item_count, is_row, 0);
+                                    grow_multi_span_items(tracks, count, items, item_count, is_row, gap, 0);
+                                },
+                                false -> {}
+                            };
+                            match definite_container {
+                                true -> {
+                                    let used0: u64 = sum_track_bases(@tracks[..], 0, count, total_gaps);
+                                    let free0: u64 = match used0 > LIMIT {
+                                        true -> 0,
+                                        false -> clamp_sub(container_size, used0)
+                                    };
+                                    maximize_tracks(tracks, count, free0, count + 1);
+                                },
+                                false -> {}
+                            };
+                            let any_fr: bool8 = has_any_fr(@tracks[..], count, 0);
+                            match {
+                                any_fr && definite_container -> {
+                                    solve_fr_definite(tracks, count, container_size, total_gaps, count + 1);
+                                },
+                                any_fr && !definite_container -> {
+                                    let unit: u64 = max_fr_unit_indefinite(@tracks[..], count, 0, 0);
+                                    apply_fr_indefinite(tracks, count, unit, 0);
+                                },
+                                definite_container && stretch_auto -> {
+                                    let used1: u64 = sum_track_bases(@tracks[..], 0, count, total_gaps);
+                                    let free1: u64 = match used1 > LIMIT {
+                                        true -> 0,
+                                        false -> clamp_sub(container_size, used1)
+                                    };
+                                    let auto_n: u64 = count_auto_tracks(@tracks[..], count, 0, 0);
+                                    stretch_auto_tracks(tracks, count, free1, auto_n, 0);
+                                },
+                                _ -> {}
+                            };
+                            let final_sum: u64 = sum_track_bases(@tracks[..], 0, count, total_gaps);
+                            final_sum <= LIMIT
+                        }
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine content_align_extra(
+    align: ContentAlign,
+    free: u64,
+    count: u64,
+    index: u64
+) -> u64
+    requires free <= LIMIT, count > 0, count <= MAX_TRACKS, index < count
+    ensures result <= free
+    reaches none
+{
+    let off: u64 = match align {
+        ContentAlign::Start -> 0,
+        ContentAlign::End -> free,
+        ContentAlign::Center -> free / 2,
+        ContentAlign::SpaceBetween ->
+            match count <= 1 {
+                true -> 0,
+                false -> (index * free) / (count - 1)
+            },
+        ContentAlign::SpaceAround -> ((2 * index + 1) * free) / (2 * count),
+        ContentAlign::SpaceEvenly -> ((index + 1) * free) / (count + 1)
+    };
+    transition off <= free {
+        true -> off,
+        false -> free
+    }
+}
+
+machine place_tracks_loop(
+    tracks: @mutable [Track],
+    count: u64,
+    gap: u64,
+    free: u64,
+    align: ContentAlign,
+    index: u64,
+    cursor: u64
+) -> bool8
+    requires count <= tracks.length, count <= MAX_TRACKS, gap <= LIMIT, free <= LIMIT, index <= count, cursor <= LIMIT
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let extra: u64 = content_align_extra(align, free, count, index);
+            match cursor > LIMIT - extra {
+                true -> false,
+                false -> {
+                    let p: u64 = cursor + extra;
+                    tracks[index].pos = p;
+                    let sz: u64 = tracks[index].base;
+                    match sz > LIMIT || cursor > LIMIT - sz {
+                        true -> false,
+                        false -> {
+                            let step: u64 = cursor + sz;
+                            let next_cur: u64 = match index + 1 < count {
+                                true ->
+                                    match gap > LIMIT - step {
+                                        true -> LIMIT + 1,
+                                        false -> step + gap
+                                    },
+                                false -> step
+                            };
+                            match next_cur > LIMIT {
+                                true -> false,
+                                false -> place_tracks_loop(tracks, count, gap, free, align, index + 1, next_cur)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Compute track start positions relative to container content edge.
+public machine distribute_tracks(
+    tracks: @mutable [Track],
+    count: u64,
+    container_size: u64,
+    definite_container: bool8,
+    gap: u64,
+    align: ContentAlign
+) -> bool8
+    requires count <= tracks.length, count <= MAX_TRACKS, container_size <= LIMIT, gap <= LIMIT
+    reaches none
+{
+    let ok: bool8 = match count == 0 {
+        true -> true,
+        false -> {
+            let total_gaps: u64 = (count - 1) * gap;
+            match total_gaps > LIMIT {
+                true -> false,
+                false -> {
+                    let total: u64 = sum_track_bases(@tracks[..], 0, count, total_gaps);
+                    match total > LIMIT {
+                        true -> false,
+                        false -> {
+                            let free: u64 = match definite_container && container_size > total {
+                                true -> container_size - total,
+                                false -> 0
+                            };
+                            place_tracks_loop(tracks, count, gap, free, align, 0, 0)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine total_tracks_size(
+    tracks: @[Track],
+    count: u64,
+    gap: u64
+) -> u64
+    requires count <= tracks.length, count <= MAX_TRACKS, gap <= LIMIT
+    ensures result <= LIMIT + 1
+    reaches none
+{
+    let res: u64 = match count == 0 {
+        true -> 0,
+        false -> {
+            let total_gaps: u64 = (count - 1) * gap;
+            match total_gaps > LIMIT {
+                true -> LIMIT + 1,
+                false -> sum_track_bases(tracks, 0, count, total_gaps)
+            }
+        }
+    };
+    res
+}
+
+public machine span_extent(
+    tracks: @[Track],
+    start: u64,
+    stop: u64
+) -> u64
+    requires start < stop, stop <= tracks.length
+    ensures result <= LIMIT + 1
+    reaches none
+{
+    let p0: u64 = tracks[start].pos;
+    let p1: u64 = tracks[stop - 1].pos;
+    let sz1: u64 = tracks[stop - 1].base;
+    let res: u64 = match p1 > LIMIT || sz1 > LIMIT || p1 > LIMIT - sz1 || p0 > p1 + sz1 {
+        true -> LIMIT + 1,
+        false -> (p1 + sz1) - p0
+    };
+    res
+}
+
+// Compute item border-box offset inside its grid area [0, area_size)
+// honoring auto margins and self-alignment.
+public machine align_in_area(
+    area_size: u64,
+    item_size: u64,
+    margin_start: u64,
+    margin_end: u64,
+    margin_start_auto: bool8,
+    margin_end_auto: bool8,
+    align: SelfAlign
+) -> u64
+    requires area_size <= LIMIT, item_size <= LIMIT, margin_start <= LIMIT, margin_end <= LIMIT
+    reaches none
+{
+    let used_m: u64 = margin_start + margin_end;
+    let outer: u64 = item_size + used_m;
+    let free: u64 = clamp_sub(area_size, outer);
+    let offset: u64 = match {
+        margin_start_auto && margin_end_auto -> free / 2,
+        margin_start_auto -> free,
+        margin_end_auto -> margin_start,
+        align in SelfAlign::End -> margin_start + free,
+        align in SelfAlign::Center -> margin_start + free / 2,
+        _ -> margin_start
+    };
+    offset
+}

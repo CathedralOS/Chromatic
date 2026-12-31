@@ -128,7 +128,30 @@ apply main-axis `auto` margins, `justify-content`, `gap` and cross-axis
 `align-items`/`align-self` alignment. Multi-line `column` containers with a
 definite height and non-empty `height: auto` items, `align-items: baseline`,
 intrinsic max-content auto-width sizing of non-empty flex items, and
-negative-coordinate overflow alignments fail closed with exit 65. CSS Overflow
+negative-coordinate overflow alignments fail closed with exit 65. CSS Grid
+Layout Level 1 ([grid_tracks.omg](../source/subsystems/css/grid_tracks.omg),
+[grid.omg](../source/subsystems/layout/grid.omg) and
+[blocks.omg](../source/subsystems/layout/blocks.omg)) supports `display: grid`,
+`grid-template-columns`, `grid-template-rows` (`none`, `auto`, lengths including
+`em`/`rem`/`vw`/`vh`/`vmin`/`vmax`, `%`, `<flex>` `fr` tracks, `minmax(min, max)`
+with `<flex>` forbidden as `<min>`, and integer `repeat(N, <track-list>)`, up to
+16 explicit tracks per axis), `grid-auto-rows`, `grid-auto-columns`,
+`grid-auto-flow` (`row`, `column`, `row dense`, `column dense`), explicit item
+placement and spanning (`grid-column-start`, `grid-column-end`, `grid-row-start`,
+`grid-row-end`, `grid-column`, `grid-row`, `grid-area` 1–4-part shorthands with
+positive/negative non-zero lines and `span N`), `justify-items`, `justify-self`,
+`place-items`, `place-self`, `place-content`, `justify-content` (with `normal`
+and `stretch` stretching `auto` column tracks while `start`/`flex-start` keeps
+intrinsic track sizes), `align-content`, `align-items`, `align-self`, `gap` /
+`row-gap` / `column-gap`, `order`, `margin: auto` cell alignment, percentage item
+sizing against the grid area, CSS Custom Properties (`var()`), and nested
+Grid/Flex/Block containers (bounded to 32 tracks per axis and 128 items per
+grid). `display: inline-grid`, named grid lines/areas (`[name]`,
+`grid-template-areas`), `repeat(auto-fill|auto-fit, ...)`, `subgrid`,
+`min-content`/`max-content`/`fit-content()`, direct non-whitespace text children
+inside a grid container, shrink-to-fit `width: auto` on non-empty grid items with
+non-stretch inline alignment, and positioned grid-line placement on `position:
+absolute`/`fixed` children fail closed with exit 65. CSS Overflow
 Level 3 `overflow` (1- and 2-value shorthand), `overflow-x` and `overflow-y`
 accept `visible`, `hidden`, `clip`, `inherit`, `initial` and `unset`. Non-root
 boxes (and `body` when `html` has non-visible overflow) clip descendant
@@ -967,10 +990,15 @@ properties are `color`, `background-color`, single-color `background`, `width`,
 side longhands), `padding` (and side longhands), `box-sizing`, solid `border`
 (and side/component longhands), `overflow` (`visible`, `hidden`, `clip`),
 `position` (`static`, `relative`, `absolute`, `fixed`), `top`/`right`/`bottom`/`left`/`inset`,
-`z-index`, `display` (`none`, `block`, `flex`), single-line and multi-line Flexbox
+`z-index`, `display` (`none`, `block`, `flex`, `grid`), single-line and multi-line Flexbox
 properties (`flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`,
 `align-content`, `align-items`, `align-self`, `order`, `gap`, `row-gap`,
-`column-gap`, `flex-grow`, `flex-shrink`, `flex-basis`, `flex`), and CSS Custom Properties (`--*` declarations and
+`column-gap`, `flex-grow`, `flex-shrink`, `flex-basis`, `flex`), CSS Grid Level 1
+properties (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
+`grid-auto-columns`, `grid-auto-flow`, `grid-column-start`, `grid-column-end`,
+`grid-row-start`, `grid-row-end`, `grid-column`, `grid-row`, `grid-area`,
+`justify-items`, `justify-self`, `place-items`, `place-self`, `place-content`),
+and CSS Custom Properties (`--*` declarations and
 `var()` substitution with fallbacks, computed-value inheritance, cycle
 detection, and invalid-at-computed-value-time `unset` semantics per CSS
 Variables Level 1, implemented in [variables.omg](../source/subsystems/css/variables.omg)

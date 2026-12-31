@@ -503,7 +503,7 @@ class BlockTests(unittest.TestCase):
                 self.assertEqual(boxes(source, psi=psi), expected)
 
     def test_unsupported(self):
-        for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
+        for source in (DOCTYPE + "<div style='display:inline-grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
                        DOCTYPE + "<div style='background:url(x)'>", DOCTYPE + "<link rel='match stylesheet'>", DOCTYPE + "<link rel=preload>",
                        DOCTYPE + "<link rel='canonical preload'>", DOCTYPE + "<link rel='ICON stylesheet'>",
@@ -724,6 +724,53 @@ class BlockTests(unittest.TestCase):
             ["div", 768, 7680, 12800, 6656],
             ["div", 1792, 8704, 7680, 3072],
             ["div", 768, 15104, 7296, 2880],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi)[2:], expected_divs)
+
+    def test_css_grid_layout(self):
+        source = DOCTYPE + """
+            <style>
+              html, body { margin: 0; padding: 0; font-size: 16px; }
+              :root { --cols: 1fr 2fr; }
+              #g1 { display: grid; width: 400px; grid-template-columns: repeat(4, 1fr);
+                    grid-auto-rows: 40px; gap: 10px; padding: 10px; }
+              #hdr { grid-column: 1 / -1; }
+              #side { grid-column: 1 / 2; grid-row: 2 / span 2; }
+              #main { grid-column: 2 / span 3; grid-row: 2 / 3; }
+              #sub1 { grid-area: 3 / 2 / 4 / 4; }
+              #g2 { display: grid; width: 300px; height: 200px;
+                    grid-template-columns: 25% 1fr; grid-template-rows: 1fr 2fr;
+                    row-gap: 10px; column-gap: 20px; }
+              #p1 { height: 50%; }
+              #p2 { width: 50%; height: 50%; margin: auto; }
+              #g3 { display: grid; width: 300px; grid-template-columns: var(--cols);
+                    grid-template-rows: 1fr 2fr; gap: 10px; }
+              #i1 { height: 30px; }
+              #i2 { height: 40px; }
+            </style>
+            <div id=g1><div id=hdr></div><div id=side></div><div id=main></div><div id=sub1></div><div id=sub2></div></div>
+            <div id=g2><div id=a></div><div id=p1></div><div id=c></div><div id=p2></div></div>
+            <div id=g3><div id=i1></div><div id=j1></div><div id=i2></div><div id=j2></div></div>"""
+        # Expected border-box coordinates in 1/64 CSS px (exact 0.000000px match to Chrome 158):
+        expected_divs = [
+            ["div", 0, 0, 26880, 10240],
+            ["div", 640, 640, 25600, 2560],
+            ["div", 640, 3840, 5920, 5760],
+            ["div", 7200, 3840, 19040, 2560],
+            ["div", 7200, 7040, 12480, 2560],
+            ["div", 20320, 7040, 5920, 2560],
+            ["div", 0, 10240, 19200, 12800],
+            ["div", 0, 10240, 4800, 4053],
+            ["div", 6080, 10240, 13120, 2026],
+            ["div", 0, 14933, 4800, 8107],
+            ["div", 9360, 16960, 6560, 4053],
+            ["div", 0, 23040, 19200, 6400],
+            ["div", 0, 23040, 6186, 1920],
+            ["div", 6826, 23040, 12374, 1920],
+            ["div", 0, 25600, 6186, 2560],
+            ["div", 6826, 25600, 12374, 3840],
         ]
         for psi in (False, True):
             with self.subTest(psi=psi):
