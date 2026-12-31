@@ -31,14 +31,15 @@ python3 -m tests.css.colors
 The [runner](../tests/css/colors.py) reads 685 data rows from five pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local color checks, 73 declaration
+as the fixtures. Each executable also runs 37 local color checks, 180 declaration
 checks and 24 sizing checks.
 The declaration tests exercise inline `color`, `background-color`, `display`,
-`box-sizing`, `margin`, `padding`, `border` and Flexbox values, source order, `!important`,
+`box-sizing`, `margin`, `padding`, `border`, Flexbox, `overflow`, `position`,
+`top`/`right`/`bottom`/`left`/`inset` and `z-index` values, source order, `!important`,
 inheritance and recovery after invalid syntax. A flag reports rejected
 declarations. Recovery stops beyond 64 nested blocks.
 
-### Inline dimensions, margins, padding, borders, box-sizing and Flexbox
+### Inline dimensions, margins, padding, borders, box-sizing, Flexbox, overflow and positioning
 
 Computed rows retain `width`, `min-width`, `max-width`, `height`, `min-height`,
 `max-height`, `margin-{top,right,bottom,left}` (plus
@@ -104,7 +105,24 @@ used axis is `hidden` (while `clip` does not establish a BFC). `overflow`
 values propagated from `html` (or from `body` when `html` is `visible`) apply
 to the viewport rather than clipping the element's own box. Scrollable
 containers (`scroll`, `auto`, and mixed `hidden`+`visible` pairs whose visible
-axis computes to `auto`) fail closed with exit 65. Adjacent
+axis computes to `auto`) fail closed with exit 65. CSS Positioned Layout Level 3
+adds `position` (`static`, `relative`, `absolute`, `fixed`), `top`, `right`,
+`bottom`, `left`, the 1- to 4-value `inset` shorthand and `z-index` (`auto` or
+signed 32-bit integer). `position: relative` offsets the box and its descendants
+without perturbing in-flow siblings or parent margin collapse. `position: absolute`
+and `position: fixed` remove the box from normal and flex flow, resolve sizes,
+margins (`margin: auto` centering) and insets against the nearest positioned
+ancestor's padding box (or the 800×600 viewport for `fixed`, including deferred
+percentage resolution against `auto`-height containing blocks and Flexbox §4.1
+static positioning inside flex containers), and inherit overflow clips from
+their containing block rather than intermediate DOM ancestors. The paint planner
+([paint_order.omg](../source/subsystems/graphics/paint_order.omg)) orders
+backgrounds, borders, in-flow text and stacking contexts per CSS 2.1 Appendix E
+(creating stacking contexts on `html`, `position: fixed`, and positioned elements
+or flex items with integer `z-index`, up to 64 nested contexts and 512 entries).
+`position: sticky`, negative inset lengths, non-integer `z-index`, negative
+final box coordinates and shrink-to-fit auto-width absolutely positioned boxes
+with non-empty content fail closed with exit 65. Adjacent
 nonzero borders of different colors fail closed on PNG output until antialiased
 miter joins are implemented. The `style` command still prints only colors and
 declaration status.

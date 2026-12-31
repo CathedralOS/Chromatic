@@ -37,8 +37,14 @@ public data Box [copy] {
     flex_stretch_h: bool8;
     flex_col_sized: bool8;
     flex_has_basis_h: bool8;
+    out_of_flow: bool8;
+    abs_auto_h_cb: bool8;
+    abs_clamped_w: bool8;
     margin_top_auto: bool8;
     margin_bottom_auto: bool8;
+    margin_left_auto: bool8;
+    margin_right_auto: bool8;
+    cb_id: u64;
     x: u64;
     y: u64;
     width: u64;
@@ -56,6 +62,9 @@ public data Box [copy] {
     pad_bottom: u64;
     margin_top: u64;
     margin_bottom: u64;
+    margin_left: u64;
+    margin_right: u64;
+    shift_x: i64;
     out_top: u64;
     out_bottom: u64;
     self_top: u64;
@@ -274,7 +283,10 @@ machine prepare(
                                         false -> 0,
                                         true -> resolve_length(style.style.max_height, parent.content_height, viewport_width, viewport_height)
                                     };
-                                    match raw_w > LIMIT || raw_min_w > LIMIT || raw_max_w > LIMIT || raw_h > LIMIT || raw_min_h > LIMIT || raw_max_h > LIMIT {
+                                    let deferred_pct_h: bool8 = parent.abs_auto_h_cb && ((style.style.height in |size|::Length::Percent) || (style.style.min_height in |size|::Length::Percent)
+                                        || (style.style.max_height in |size|::Length::Percent));
+                                    match deferred_pct_h || raw_w > LIMIT || raw_min_w > LIMIT || raw_max_w > LIMIT || raw_h > LIMIT || raw_min_h > LIMIT
+                                            || raw_max_h > LIMIT {
                                         true -> false,
                                         false -> {
                                             let tentative_w: u64 = match width_auto {
@@ -400,6 +412,38 @@ machine is_reverse_dir(
     (direction in |declarations|::FlexDirection::RowReverse) || (direction in |declarations|::FlexDirection::ColumnReverse)
 }
 
+machine is_out_of_flow(
+    position: |declarations|::Position
+) -> bool8
+    reaches none
+{
+    (position in |declarations|::Position::Absolute) || (position in |declarations|::Position::Fixed)
+}
+
+machine find_cb(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    id: u64,
+    remaining: u64
+) -> u64
+    requires nodes.length == styles.length
+    terminates by remaining
+    reaches none
+{
+    let cb: u64 = match {
+        id == 0 || id >= nodes.length || remaining == 0 -> 0,
+        _ -> {
+            let parent: u64 = nodes[id].parent;
+            match {
+                parent == 0 || parent >= styles.length -> 0,
+                !(styles[parent].style.position in |declarations|::Position::Static) -> parent,
+                _ -> find_cb(nodes, styles, parent, remaining - 1)
+            }
+        }
+    };
+    cb
+}
+
 machine is_empty_element(
     nodes: @[|tree|::Node],
     bytes: @[u8],
@@ -420,7 +464,8 @@ machine is_empty_element(
                 node.start > node.stop || node.stop > bytes.length -> false,
                 node.kind in |tree|::Kind::Comment -> true,
                 node.kind in |tree|::Kind::Text -> |ascii|::all_space(@bytes[node.start..node.stop], 0),
-                node.kind in |tree|::Kind::Element -> styles[child].style.display in |declarations|::Display::None,
+                node.kind in |tree|::Kind::Element ->
+                    (styles[child].style.display in |declarations|::Display::None) || is_out_of_flow(styles[child].style.position),
                 _ -> false
             };
             match skip {
@@ -430,6 +475,255 @@ machine is_empty_element(
         }
     };
     empty
+}
+
+// Prepare an absolutely or fixed positioned box against its containing block
+// padding box (or viewport when cb_id == 0). Final x, y and any deferred
+// auto-height-CB vertical sizing are committed in offsets().
+machine prepare_abs(
+    id: u64,
+    cb_id: u64,
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    parent_visible: bool8,
+    cb_box: Box,
+    cb_style: |declarations|::Style,
+    viewport_width: u64,
+    viewport_height: u64,
+    fixture: |declarations|::Face,
+    box: @mutable Box
+) -> bool8
+    requires id < nodes.length, nodes.length == styles.length, viewport_width <= LIMIT, viewport_height <= LIMIT
+    reaches none
+{
+    let node: |tree|::Node = nodes[id];
+    let style: |computed|::Row = styles[id];
+    let ok: bool8 = match {
+        node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> false,
+        !(node.kind in |tree|::Kind::Element) || !(node.space in |tree|::Space::Html) || node.name_end == node.stop -> false,
+        _ -> {
+            let name: @[u8] = @bytes[node.start..node.name_end];
+            let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
+            let body: bool8 = name == "body";
+            let forced_box: bool8 = (style.style.display in |declarations|::Display::Block) || (style.style.display in |declarations|::Display::Flex);
+            match {
+                name == "link" -> (style.loaded_sheet || |relations|::ignored(attrs)) && !forced_box,
+                name == "template" -> |tree|::empty_template_host(node) && !forced_box,
+                name == "head" || name == "meta" || name == "title" || name == "style" -> !forced_box,
+                !parent_visible -> true,
+                style.rejected || (!(style.style.face in |declarations|::Face::Default) && !matches(style.style.face, fixture)) -> false,
+                style.style.display in |declarations|::Display::None -> {
+                    box.suppressed_canvas = body || name == "html";
+                    true
+                },
+                |fields|::value(attrs, "hidden", 0) < attrs.length || |fields|::value(attrs, "dir", 0) < attrs.length -> false,
+                !body && name != "html" && !block(name) -> false,
+                cb_box.width > LIMIT || cb_box.height > LIMIT || cb_box.content_height > LIMIT || cb_box.pad_top > LIMIT || cb_box.pad_bottom > LIMIT -> false,
+                _ -> {
+                    let cb_bl: u64 = match cb_id == 0 {
+                        true -> 0,
+                        false -> cb_style.border_left_width as u64
+                    };
+                    let cb_br: u64 = match cb_id == 0 {
+                        true -> 0,
+                        false -> cb_style.border_right_width as u64
+                    };
+                    let cb_w: u64 = match cb_id == 0 {
+                        true -> viewport_width,
+                        false -> clamp_sub(cb_box.width, cb_bl + cb_br)
+                    };
+                    let cb_h_def: bool8 = cb_id == 0 || cb_box.definite_height;
+                    let cb_h_raw: u64 = match {
+                        cb_id == 0 -> viewport_height,
+                        cb_box.definite_height -> cb_box.content_height + cb_box.pad_top + cb_box.pad_bottom,
+                        _ -> 0
+                    };
+                    match cb_w > LIMIT || cb_h_raw > LIMIT {
+                        true -> false,
+                        false -> {
+                            let ml_auto: bool8 = style.style.margin_left in |size|::Length::Auto;
+                            let mr_auto: bool8 = style.style.margin_right in |size|::Length::Auto;
+                            let mt_auto: bool8 = style.style.margin_top in |size|::Length::Auto;
+                            let mb_auto: bool8 = style.style.margin_bottom in |size|::Length::Auto;
+                            let ml: u64 = resolve_length(style.style.margin_left, cb_w, viewport_width, viewport_height);
+                            let mr: u64 = resolve_length(style.style.margin_right, cb_w, viewport_width, viewport_height);
+                            let mt: u64 = resolve_length(style.style.margin_top, cb_w, viewport_width, viewport_height);
+                            let mb: u64 = resolve_length(style.style.margin_bottom, cb_w, viewport_width, viewport_height);
+                            let pad_left: u64 = resolve_length(style.style.padding_left, cb_w, viewport_width, viewport_height);
+                            let pad_right: u64 = resolve_length(style.style.padding_right, cb_w, viewport_width, viewport_height);
+                            let pad_top: u64 = resolve_length(style.style.padding_top, cb_w, viewport_width, viewport_height);
+                            let pad_bottom: u64 = resolve_length(style.style.padding_bottom, cb_w, viewport_width, viewport_height);
+                            let b_left: u64 = style.style.border_left_width as u64;
+                            let b_right: u64 = style.style.border_right_width as u64;
+                            let b_top: u64 = style.style.border_top_width as u64;
+                            let b_bottom: u64 = style.style.border_bottom_width as u64;
+                            let left_set: bool8 = !(style.style.left in |size|::Length::Auto);
+                            let right_set: bool8 = !(style.style.right in |size|::Length::Auto);
+                            let top_set: bool8 = !(style.style.top in |size|::Length::Auto);
+                            let bottom_set: bool8 = !(style.style.bottom in |size|::Length::Auto);
+                            let left_val: u64 = resolve_length(style.style.left, cb_w, viewport_width, viewport_height);
+                            let right_val: u64 = resolve_length(style.style.right, cb_w, viewport_width, viewport_height);
+                            match {
+                                ml > LIMIT || mr > LIMIT || mt > LIMIT || mb > LIMIT || left_val > LIMIT || right_val > LIMIT -> false,
+                                pad_left > LIMIT || pad_right > LIMIT || pad_top > LIMIT || pad_bottom > LIMIT -> false,
+                                b_left > LIMIT || b_right > LIMIT || b_top > LIMIT || b_bottom > LIMIT -> false,
+                                pad_left + b_left > LIMIT || pad_right + b_right > LIMIT || pad_top + b_top > LIMIT || pad_bottom + b_bottom > LIMIT -> false,
+                                _ -> {
+                                    let inset_left: u64 = pad_left + b_left;
+                                    let inset_right: u64 = pad_right + b_right;
+                                    let inset_top: u64 = pad_top + b_top;
+                                    let inset_bottom: u64 = pad_bottom + b_bottom;
+                                    match inset_left + inset_right > LIMIT || inset_top + inset_bottom > LIMIT {
+                                        true -> false,
+                                        false -> {
+                                            let inset_h: u64 = inset_left + inset_right;
+                                            let inset_v: u64 = inset_top + inset_bottom;
+                                            let border_box: bool8 = style.style.box_sizing in |declarations|::BoxSizing::BorderBox;
+                                            let width_auto: bool8 = style.style.width in |size|::Length::Auto;
+                                            let shrink_w: bool8 = width_auto && (!left_set || !right_set);
+                                            let shrink_ok: bool8 = !shrink_w || is_empty_element(nodes, bytes, styles, node.first, nodes.length);
+                                            let raw_w: u64 = resolve_length(style.style.width, cb_w, viewport_width, viewport_height);
+                                            let has_min_w: bool8 = !(style.style.min_width in |size|::Length::Auto);
+                                            let raw_min_w: u64 = match has_min_w {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.min_width, cb_w, viewport_width, viewport_height)
+                                            };
+                                            let has_max_w: bool8 = !(style.style.max_width in |size|::Length::Auto);
+                                            let raw_max_w: u64 = match has_max_w {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.max_width, cb_w, viewport_width, viewport_height)
+                                            };
+                                            let abs_auto_h_cb: bool8 = !cb_h_def && ((style.style.height in |size|::Length::Percent) || (style.style.min_height in |size|::Length::Percent)
+                                                || (style.style.max_height in |size|::Length::Percent) || ((style.style.height in |size|::Length::Auto)
+                                                && top_set && bottom_set));
+                                            let explicit_h: bool8 = !(style.style.height in |size|::Length::Auto) && (cb_h_def || !(style.style.height in |size|::Length::Percent));
+                                            let stretch_h_now: bool8 = (style.style.height in |size|::Length::Auto) && cb_h_def && top_set && bottom_set;
+                                            let definite_h: bool8 = explicit_h || stretch_h_now;
+                                            let top_val_now: u64 = match cb_h_def {
+                                                true -> resolve_length(style.style.top, cb_h_raw, viewport_width, viewport_height),
+                                                false -> 0
+                                            };
+                                            let bot_val_now: u64 = match cb_h_def {
+                                                true -> resolve_length(style.style.bottom, cb_h_raw, viewport_width, viewport_height),
+                                                false -> 0
+                                            };
+                                            let raw_h: u64 = match explicit_h {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.height, cb_h_raw, viewport_width, viewport_height)
+                                            };
+                                            let has_min_h: bool8 = !(style.style.min_height in |size|::Length::Auto) && (cb_h_def || !(style.style.min_height in |size|::Length::Percent));
+                                            let raw_min_h: u64 = match has_min_h {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.min_height, cb_h_raw, viewport_width, viewport_height)
+                                            };
+                                            let has_max_h: bool8 = !(style.style.max_height in |size|::Length::Auto) && (cb_h_def || !(style.style.max_height in |size|::Length::Percent));
+                                            let raw_max_h: u64 = match has_max_h {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.max_height, cb_h_raw, viewport_width, viewport_height)
+                                            };
+                                            match !shrink_ok || raw_w > LIMIT || raw_min_w > LIMIT || raw_max_w > LIMIT || raw_h > LIMIT || raw_min_h > LIMIT
+                                                    || raw_max_h > LIMIT || top_val_now > LIMIT || bot_val_now > LIMIT {
+                                                true -> false,
+                                                false -> {
+                                                    let tentative_w: u64 = match {
+                                                        shrink_w -> 0,
+                                                        width_auto -> clamp_sub(clamp_sub(cb_w, left_val + right_val + ml + mr), inset_h),
+                                                        border_box -> clamp_sub(raw_w, inset_h),
+                                                        _ -> raw_w
+                                                    };
+                                                    let min_content_w: u64 = match has_min_w {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_min_w, inset_h),
+                                                                false -> raw_min_w
+                                                            }
+                                                    };
+                                                    let max_content_w: u64 = match has_max_w {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_max_w, inset_h),
+                                                                false -> raw_max_w
+                                                            }
+                                                    };
+                                                    let content_width: u64 = clamp_bounds(tentative_w, min_content_w, has_max_w, max_content_w);
+                                                    let clamped_w: bool8 = !width_auto || content_width != tentative_w;
+                                                    let min_content_h: u64 = match has_min_h {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_min_h, inset_v),
+                                                                false -> raw_min_h
+                                                            }
+                                                    };
+                                                    let max_content_h: u64 = match has_max_h {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_max_h, inset_v),
+                                                                false -> raw_max_h
+                                                            }
+                                                    };
+                                                    let raw_content_h: u64 = match {
+                                                        explicit_h ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_h, inset_v),
+                                                                false -> raw_h
+                                                            },
+                                                        stretch_h_now -> clamp_sub(clamp_sub(cb_h_raw, top_val_now + bot_val_now + mt + mb), inset_v),
+                                                        _ -> 0
+                                                    };
+                                                    let content_height: u64 = match definite_h {
+                                                        false -> 0,
+                                                        true -> clamp_bounds(raw_content_h, min_content_h, has_max_h, max_content_h)
+                                                    };
+                                                    match content_width + inset_h > LIMIT || content_height + inset_v > LIMIT || min_content_h + inset_v > LIMIT {
+                                                        true -> false,
+                                                        false -> {
+                                                            box.width = content_width + inset_h;
+                                                            box.content_width = content_width;
+                                                            box.definite_height = definite_h;
+                                                            box.content_height = content_height;
+                                                            box.min_content_height = min_content_h;
+                                                            box.has_max_height = has_max_h;
+                                                            box.max_content_height = max_content_h;
+                                                            box.pad_top = pad_top;
+                                                            box.pad_bottom = pad_bottom;
+                                                            box.margin_top = mt;
+                                                            box.margin_bottom = mb;
+                                                            box.margin_left = ml;
+                                                            box.margin_right = mr;
+                                                            box.margin_top_auto = mt_auto;
+                                                            box.margin_bottom_auto = mb_auto;
+                                                            box.margin_left_auto = ml_auto;
+                                                            box.margin_right_auto = mr_auto;
+                                                            box.out_of_flow = true;
+                                                            box.abs_auto_h_cb = abs_auto_h_cb;
+                                                            box.abs_clamped_w = clamped_w;
+                                                            box.cb_id = cb_id;
+                                                            box.body = body;
+                                                            box.visible = true;
+                                                            box.is_flex = style.style.display in |declarations|::Display::Flex;
+                                                            box.x = 0;
+                                                            box.content_x = inset_left;
+                                                            inset_left <= LIMIT
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
 }
 
 data FlexMeta [copy] {
@@ -615,6 +909,24 @@ machine gather_flex_children(
                                 remaining - 1
                             )
                         },
+                        is_out_of_flow(style.style.position) ->
+                            gather_flex_children(
+                                container_id,
+                                nodes,
+                                bytes,
+                                styles,
+                                boxes,
+                                items,
+                                metas,
+                                node.next,
+                                count,
+                                viewport_width,
+                                viewport_height,
+                                fixture,
+                                remaining - 1
+                            ),
+                        parent.abs_auto_h_cb && ((style.style.height in |size|::Length::Percent) || (style.style.min_height in |size|::Length::Percent) || (style.style.max_height in |size|::Length::Percent) || (style.style.flex_basis in |size|::Length::Percent)) ->
+                            fail,
                         |fields|::value(attrs, "hidden", 0) < attrs.length || |fields|::value(attrs, "dir", 0) < attrs.length -> fail,
                         !body && name != "html" && !block(name) -> fail,
                         count >= |flex|::MAX_ITEMS || parent.content_x > LIMIT || parent.content_width > LIMIT || parent.content_height > LIMIT -> fail,
@@ -1305,9 +1617,36 @@ machine widths(
                 true -> {
                     let parent: Box = boxes[node.parent];
                     boxes[id].previous = previous;
-                    let prepared: bool8 = match boxes[id].flex_item {
-                        true -> true,
-                        false -> prepare(node, bytes, styles[id], parent, viewport_width, viewport_height, fixture, @mutable boxes[id])
+                    let out_of_flow: bool8 = (node.kind in |tree|::Kind::Element) && is_out_of_flow(styles[id].style.position);
+                    let prepared: bool8 = match {
+                        boxes[id].flex_item -> true,
+                        out_of_flow -> {
+                            let cb_id: u64 = match styles[id].style.position in |declarations|::Position::Fixed {
+                                true -> 0,
+                                false -> find_cb(nodes, styles, id, nodes.length)
+                            };
+                            match cb_id < boxes.length {
+                                false -> false,
+                                true -> {
+                                    let cb_box: Box = boxes[cb_id];
+                                    prepare_abs(
+                                        id,
+                                        cb_id,
+                                        nodes,
+                                        bytes,
+                                        styles,
+                                        parent.visible,
+                                        cb_box,
+                                        styles[cb_id].style,
+                                        viewport_width,
+                                        viewport_height,
+                                        fixture,
+                                        @mutable boxes[id]
+                                    )
+                                }
+                            }
+                        },
+                        _ -> prepare(node, bytes, styles[id], parent, viewport_width, viewport_height, fixture, @mutable boxes[id])
                     };
                     let flex_ok: bool8 = match prepared && boxes[id].visible && boxes[id].is_flex {
                         true -> prepare_flex_children(id, nodes, bytes, styles, boxes, viewport_width, viewport_height, fixture),
@@ -1461,7 +1800,7 @@ machine row_max_cross(
         best > LIMIT -> LIMIT + 1,
         child == 0 -> best,
         child >= nodes.length || remaining == 0 -> LIMIT + 1,
-        !boxes[child].visible -> row_max_cross(nodes, boxes, nodes[child].next, best, remaining - 1),
+        !boxes[child].visible || !boxes[child].flex_item -> row_max_cross(nodes, boxes, nodes[child].next, best, remaining - 1),
         _ -> {
             let b: Box = boxes[child];
             match b.height > LIMIT || b.margin_top > LIMIT || b.margin_bottom > LIMIT {
@@ -1500,7 +1839,8 @@ machine stretch_row_children(
     let ok: bool8 = match {
         child == 0 -> true,
         child >= nodes.length || remaining == 0 -> false,
-        !boxes[child].visible || !boxes[child].flex_stretch_h -> stretch_row_children(nodes, styles, boxes, nodes[child].next, line_cross, remaining - 1),
+        !boxes[child].visible || !boxes[child].flex_item || !boxes[child].flex_stretch_h ->
+            stretch_row_children(nodes, styles, boxes, nodes[child].next, line_cross, remaining - 1),
         _ -> {
             let b: Box = boxes[child];
             let b_top: u64 = styles[child].style.border_top_width as u64;
@@ -1550,7 +1890,7 @@ machine gather_col_items(
     let total: u64 = match {
         child == 0 -> count,
         child >= nodes.length || remaining == 0 -> fail,
-        !boxes[child].visible -> gather_col_items(nodes, styles, boxes, items, nodes[child].next, count, pre_sized, remaining - 1),
+        !boxes[child].visible || !boxes[child].flex_item -> gather_col_items(nodes, styles, boxes, items, nodes[child].next, count, pre_sized, remaining - 1),
         count >= |flex|::MAX_ITEMS -> fail,
         _ -> {
             let b: Box = boxes[child];
@@ -1829,7 +2169,7 @@ machine heights(
             let box: Box = boxes[id];
             let parent: u64 = nodes[id].parent;
             let is_root: bool8 = parent == 0;
-            let skip_fold: bool8 = is_root || box.flex_item;
+            let skip_fold: bool8 = is_root || box.flex_item || box.out_of_flow;
             let is_bfc: bool8 = skip_fold || establishes_overflow_bfc(nodes, styles, @boxes[..], id);
             let mt: u64 = box.margin_top;
             let mb: u64 = box.margin_bottom;
@@ -1979,7 +2319,7 @@ machine place_row_cross_offsets(
     let ok: bool8 = match {
         child == 0 -> true,
         child >= nodes.length || remaining == 0 -> false,
-        !boxes[child].visible -> place_row_cross_offsets(container_id, nodes, styles, boxes, nodes[child].next, remaining - 1),
+        !boxes[child].visible || !boxes[child].flex_item -> place_row_cross_offsets(container_id, nodes, styles, boxes, nodes[child].next, remaining - 1),
         _ -> {
             let c_box: Box = boxes[container_id];
             let c_style: |declarations|::Style = styles[container_id].style;
@@ -2121,6 +2461,387 @@ machine place_flex_offsets(
     ok
 }
 
+data RelDelta [copy] {
+    ok: bool8;
+    dx: i64;
+    dy: i64;
+}
+
+machine relative_delta(
+    style: |declarations|::Style,
+    cb_box: Box,
+    viewport_width: u64,
+    viewport_height: u64
+) -> RelDelta
+    requires viewport_width <= LIMIT, viewport_height <= LIMIT
+    reaches none
+{
+    let result: RelDelta = match !(style.position in |declarations|::Position::Relative) {
+        true -> RelDelta { ok: true, dx: 0, dy: 0 },
+        false ->
+            match cb_box.content_width > LIMIT || cb_box.content_height > LIMIT {
+                true -> RelDelta { ok: false, dx: 0, dy: 0 },
+                false -> {
+                    let left_set: bool8 = !(style.left in |size|::Length::Auto);
+                    let right_set: bool8 = !(style.right in |size|::Length::Auto);
+                    let top_set: bool8 = !(style.top in |size|::Length::Auto) && (cb_box.definite_height || !(style.top in |size|::Length::Percent));
+                    let bottom_set: bool8 = !(style.bottom in |size|::Length::Auto) && (cb_box.definite_height || !(style.bottom in |size|::Length::Percent));
+                    let dx_mag: u64 = match {
+                        left_set -> resolve_length(style.left, cb_box.content_width, viewport_width, viewport_height),
+                        right_set -> resolve_length(style.right, cb_box.content_width, viewport_width, viewport_height),
+                        _ -> 0
+                    };
+                    let dy_mag: u64 = match {
+                        top_set -> resolve_length(style.top, cb_box.content_height, viewport_width, viewport_height),
+                        bottom_set -> resolve_length(style.bottom, cb_box.content_height, viewport_width, viewport_height),
+                        _ -> 0
+                    };
+                    match dx_mag > LIMIT || dy_mag > LIMIT {
+                        true -> RelDelta { ok: false, dx: 0, dy: 0 },
+                        false -> {
+                            let dx: i64 = match {
+                                left_set -> dx_mag as i64,
+                                right_set -> 0 - (dx_mag as i64),
+                                _ -> 0
+                            };
+                            let dy: i64 = match {
+                                top_set -> dy_mag as i64,
+                                bottom_set -> 0 - (dy_mag as i64),
+                                _ -> 0
+                            };
+                            RelDelta { ok: true, dx: dx, dy: dy }
+                        }
+                    }
+                }
+            }
+    };
+    result
+}
+
+data StaticPos [copy] {
+    x: i64;
+    y: i64;
+}
+
+machine flex_static_pos(
+    parent_box: Box,
+    parent_style: |declarations|::Style,
+    child_style: |declarations|::Style,
+    outer_w: u64,
+    outer_h: u64
+) -> StaticPos
+    requires parent_box.content_x <= LIMIT, parent_box.content_y <= LIMIT, parent_box.content_width <= LIMIT, parent_box.content_height <= LIMIT, outer_w <= LIMIT, outer_h <= LIMIT
+    reaches none
+{
+    let row: bool8 = is_row_dir(parent_style.flex_direction);
+    let rev: bool8 = is_reverse_dir(parent_style.flex_direction);
+    let main_avail: i64 = match row {
+        true -> parent_box.content_width as i64,
+        false -> parent_box.content_height as i64
+    };
+    let cross_avail: i64 = match row {
+        true -> parent_box.content_height as i64,
+        false -> parent_box.content_width as i64
+    };
+    let main_child: i64 = match row {
+        true -> outer_w as i64,
+        false -> outer_h as i64
+    };
+    let cross_child: i64 = match row {
+        true -> outer_h as i64,
+        false -> outer_w as i64
+    };
+    let main_free: i64 = main_avail - main_child;
+    let cross_free: i64 = cross_avail - cross_child;
+    let main_off: i64 = match parent_style.justify_content {
+        |declarations|::JustifyContent::FlexStart ->
+            match rev {
+                true -> main_free,
+                false -> 0
+            },
+        |declarations|::JustifyContent::SpaceBetween ->
+            match rev {
+                true -> main_free,
+                false -> 0
+            },
+        |declarations|::JustifyContent::FlexEnd ->
+            match rev {
+                true -> 0,
+                false -> main_free
+            },
+        _ -> main_free / 2
+    };
+    let cross_off: i64 = match child_style.align_self {
+        |declarations|::AlignSelf::FlexEnd -> cross_free,
+        |declarations|::AlignSelf::Center -> cross_free / 2,
+        |declarations|::AlignSelf::FlexStart -> 0,
+        |declarations|::AlignSelf::Stretch -> 0,
+        |declarations|::AlignSelf::Auto ->
+            match parent_style.align_items {
+                |declarations|::AlignItems::FlexEnd -> cross_free,
+                |declarations|::AlignItems::Center -> cross_free / 2,
+                _ -> 0
+            }
+    };
+    let sx: i64 = match row {
+        true -> (parent_box.content_x as i64) + main_off,
+        false -> (parent_box.content_x as i64) + cross_off
+    };
+    let sy: i64 = match row {
+        true -> (parent_box.content_y as i64) + cross_off,
+        false -> (parent_box.content_y as i64) + main_off
+    };
+    StaticPos { x: sx, y: sy }
+}
+
+// Finalize geometry and placement for an absolutely or fixed positioned box
+// per CSS 2.1 sections 10.3.7 and 10.6.4 after its containing block is placed.
+machine place_abs_offsets(
+    id: u64,
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box]
+) -> bool8
+    requires id < nodes.length, nodes.length == styles.length, nodes.length == boxes.length
+    reaches none
+{
+    let parent: u64 = nodes[id].parent;
+    let box: Box = boxes[id];
+    let cb_id: u64 = box.cb_id;
+    let vw: u64 = boxes[0].width;
+    let vh: u64 = boxes[0].height;
+    let ok: bool8 = match {
+        parent >= boxes.length || cb_id >= boxes.length || vw > LIMIT || vh > LIMIT -> false,
+        box.width > LIMIT || box.height > LIMIT || box.content_x > LIMIT || box.pad_top > LIMIT || box.pad_bottom > LIMIT -> false,
+        box.margin_left > LIMIT || box.margin_right > LIMIT || box.margin_top > LIMIT || box.margin_bottom > LIMIT -> false,
+        box.auto_content_height > LIMIT || box.min_content_height > LIMIT || box.max_content_height > LIMIT -> false,
+        _ -> {
+            let s: |declarations|::Style = styles[id].style;
+            let cb_box: Box = boxes[cb_id];
+            let cb_style: |declarations|::Style = styles[cb_id].style;
+            let b_left: u64 = s.border_left_width as u64;
+            let b_top: u64 = s.border_top_width as u64;
+            let b_bottom: u64 = s.border_bottom_width as u64;
+            let cb_bl: u64 = match cb_id == 0 {
+                true -> 0,
+                false -> cb_style.border_left_width as u64
+            };
+            let cb_br: u64 = match cb_id == 0 {
+                true -> 0,
+                false -> cb_style.border_right_width as u64
+            };
+            let cb_bt: u64 = match cb_id == 0 {
+                true -> 0,
+                false -> cb_style.border_top_width as u64
+            };
+            let cb_bb: u64 = match cb_id == 0 {
+                true -> 0,
+                false -> cb_style.border_bottom_width as u64
+            };
+            match {
+                cb_box.x > LIMIT || cb_box.y > LIMIT || cb_box.width > LIMIT || cb_box.height > LIMIT -> false,
+                cb_bl > LIMIT || cb_br > LIMIT || cb_bt > LIMIT || cb_bb > LIMIT -> false,
+                b_left > LIMIT || b_top > LIMIT || b_bottom > LIMIT -> false,
+                box.pad_top + b_top > LIMIT || box.pad_bottom + b_bottom > LIMIT -> false,
+                _ -> {
+                    let cb_x: u64 = match cb_id == 0 {
+                        true -> 0,
+                        false -> cb_box.x + cb_bl
+                    };
+                    let cb_y: u64 = match cb_id == 0 {
+                        true -> 0,
+                        false -> cb_box.y + cb_bt
+                    };
+                    let cb_w: u64 = match cb_id == 0 {
+                        true -> vw,
+                        false -> clamp_sub(cb_box.width, cb_bl + cb_br)
+                    };
+                    let cb_h: u64 = match cb_id == 0 {
+                        true -> vh,
+                        false -> clamp_sub(cb_box.height, cb_bt + cb_bb)
+                    };
+                    let inset_top: u64 = box.pad_top + b_top;
+                    let inset_v: u64 = inset_top + box.pad_bottom + b_bottom;
+                    match cb_x > LIMIT || cb_y > LIMIT || cb_w > LIMIT || cb_h > LIMIT || inset_v > LIMIT {
+                        true -> false,
+                        false -> {
+                            let left_set: bool8 = !(s.left in |size|::Length::Auto);
+                            let right_set: bool8 = !(s.right in |size|::Length::Auto);
+                            let top_set: bool8 = !(s.top in |size|::Length::Auto);
+                            let bottom_set: bool8 = !(s.bottom in |size|::Length::Auto);
+                            let left_val: u64 = resolve_length(s.left, cb_w, vw, vh);
+                            let right_val: u64 = resolve_length(s.right, cb_w, vw, vh);
+                            let top_val: u64 = resolve_length(s.top, cb_h, vw, vh);
+                            let bottom_val: u64 = resolve_length(s.bottom, cb_h, vw, vh);
+                            let border_box: bool8 = s.box_sizing in |declarations|::BoxSizing::BorderBox;
+                            let h_auto: bool8 = s.height in |size|::Length::Auto;
+                            let raw_h: u64 = match h_auto {
+                                true -> 0,
+                                false -> resolve_length(s.height, cb_h, vw, vh)
+                            };
+                            let has_min_h: bool8 = !(s.min_height in |size|::Length::Auto);
+                            let raw_min_h: u64 = match has_min_h {
+                                false -> 0,
+                                true -> resolve_length(s.min_height, cb_h, vw, vh)
+                            };
+                            let has_max_h: bool8 = !(s.max_height in |size|::Length::Auto);
+                            let raw_max_h: u64 = match has_max_h {
+                                false -> 0,
+                                true -> resolve_length(s.max_height, cb_h, vw, vh)
+                            };
+                            match left_val > LIMIT || right_val > LIMIT || top_val > LIMIT || bottom_val > LIMIT || raw_h > LIMIT || raw_min_h > LIMIT
+                                    || raw_max_h > LIMIT {
+                                true -> false,
+                                false -> {
+                                    let min_ch: u64 = match has_min_h {
+                                        false -> 0,
+                                        true ->
+                                            match border_box {
+                                                true -> clamp_sub(raw_min_h, inset_v),
+                                                false -> raw_min_h
+                                            }
+                                    };
+                                    let max_ch: u64 = match has_max_h {
+                                        false -> 0,
+                                        true ->
+                                            match border_box {
+                                                true -> clamp_sub(raw_max_h, inset_v),
+                                                false -> raw_max_h
+                                            }
+                                    };
+                                    let tentative_ch: u64 = match {
+                                        !h_auto ->
+                                            match border_box {
+                                                true -> clamp_sub(raw_h, inset_v),
+                                                false -> raw_h
+                                            },
+                                        top_set && bottom_set -> clamp_sub(clamp_sub(cb_h, top_val + bottom_val + box.margin_top + box.margin_bottom), inset_v),
+                                        _ -> box.auto_content_height
+                                    };
+                                    let content_h: u64 = clamp_bounds(tentative_ch, min_ch, has_max_h, max_ch);
+                                    let clamped_h: bool8 = !h_auto || content_h != tentative_ch;
+                                    match content_h > LIMIT || content_h + inset_v > LIMIT {
+                                        true -> false,
+                                        false -> {
+                                            let border_h: u64 = content_h + inset_v;
+                                            let border_w: u64 = box.width;
+                                            let p_box: Box = boxes[parent];
+                                            match p_box.content_x > LIMIT || p_box.content_y > LIMIT || p_box.content_width > LIMIT || p_box.content_height > LIMIT
+                                                    || p_box.cursor > LIMIT || p_box.pending_margin > LIMIT || border_w + box.margin_left + box.margin_right > LIMIT
+                                                    || border_h + box.margin_top + box.margin_bottom > LIMIT {
+                                                true -> false,
+                                                false -> {
+                                                    let stat: StaticPos = match p_box.is_flex {
+                                                        true ->
+                                                            flex_static_pos(
+                                                                p_box,
+                                                                styles[parent].style,
+                                                                s,
+                                                                border_w + box.margin_left + box.margin_right,
+                                                                border_h + box.margin_top + box.margin_bottom
+                                                            ),
+                                                        false -> {
+                                                            let sy: u64 = match !p_box.placed && p_box.collapse_top {
+                                                                true -> p_box.content_y,
+                                                                false -> p_box.cursor + p_box.pending_margin
+                                                            };
+                                                            StaticPos { x: p_box.content_x as i64, y: sy as i64 }
+                                                        }
+                                                    };
+                                                    let stat_ok: bool8 = stat.x >= -4294967296 && stat.x <= 4294967296 && stat.y >= -4294967296
+                                                        && stat.y <= 4294967296;
+                                                    match !stat_ok {
+                                                        true -> false,
+                                                        false -> {
+                                                            let new_x_i: i64 = match {
+                                                                left_set && right_set && box.abs_clamped_w -> {
+                                                                    let rem_x: i64 = (cb_w as i64) - (left_val as i64) - (right_val as i64) - (border_w as i64);
+                                                                    let used_ml: i64 = match {
+                                                                        box.margin_left_auto && box.margin_right_auto ->
+                                                                            match rem_x >= 0 {
+                                                                                true -> rem_x / 2,
+                                                                                false -> 0
+                                                                            },
+                                                                        box.margin_left_auto -> rem_x - (box.margin_right as i64),
+                                                                        _ -> box.margin_left as i64
+                                                                    };
+                                                                    (cb_x as i64) + (left_val as i64) + used_ml
+                                                                },
+                                                                left_set -> (cb_x as i64) + (left_val as i64) + (box.margin_left as i64),
+                                                                right_set ->
+                                                                    (cb_x as i64) + (cb_w as i64) - (right_val as i64) - (box.margin_right as i64) - (border_w as i64),
+                                                                _ -> stat.x + (box.margin_left as i64)
+                                                            };
+                                                            let new_y_i: i64 = match {
+                                                                top_set && bottom_set && clamped_h -> {
+                                                                    let rem_y: i64 = (cb_h as i64) - (top_val as i64) - (bottom_val as i64) - (border_h as i64);
+                                                                    let used_mt: i64 = match {
+                                                                        box.margin_top_auto && box.margin_bottom_auto -> rem_y / 2,
+                                                                        box.margin_top_auto -> rem_y - (box.margin_bottom as i64),
+                                                                        _ -> box.margin_top as i64
+                                                                    };
+                                                                    (cb_y as i64) + (top_val as i64) + used_mt
+                                                                },
+                                                                top_set -> (cb_y as i64) + (top_val as i64) + (box.margin_top as i64),
+                                                                bottom_set ->
+                                                                    (cb_y as i64) + (cb_h as i64) - (bottom_val as i64) - (box.margin_bottom as i64) - (border_h as i64),
+                                                                _ -> stat.y + (box.margin_top as i64)
+                                                            };
+                                                            match new_x_i < 0 || new_x_i >(LIMIT as i64) || new_y_i < 0 || new_y_i >(LIMIT as i64) {
+                                                                true -> false,
+                                                                false -> {
+                                                                    let new_x: u64 = new_x_i as u64;
+                                                                    let new_y: u64 = new_y_i as u64;
+                                                                    // box.content_x holds inset_left from prepare_abs.
+                                                                    let inset_left: u64 = box.content_x;
+                                                                    match new_x + inset_left > LIMIT || new_x + border_w > LIMIT || new_y + inset_top > LIMIT
+                                                                            || new_y + border_h > LIMIT {
+                                                                        true -> false,
+                                                                        false -> {
+                                                                            let new_content_x: u64 = new_x + inset_left;
+                                                                            let new_content_y: u64 = new_y + inset_top;
+                                                                            match box.glyph_start == box.glyph_end || (new_content_x % 64 == 0
+                                                                                    && new_content_y % 64 == 0) {
+                                                                                false -> false,
+                                                                                true -> {
+                                                                                    boxes[id].x = new_x;
+                                                                                    boxes[id].content_x = new_content_x;
+                                                                                    boxes[id].shift_x = (new_content_x as i64) - (box.content_x as i64);
+                                                                                    boxes[id].y = new_y;
+                                                                                    boxes[id].content_y = new_content_y;
+                                                                                    boxes[id].height = border_h;
+                                                                                    boxes[id].content_height = content_h;
+                                                                                    boxes[id].cursor = new_content_y;
+                                                                                    boxes[id].placed = false;
+                                                                                    boxes[id].pending_margin = 0;
+                                                                                    boxes[id].collapse_top = false;
+                                                                                    match boxes[id].is_flex {
+                                                                                        true -> place_flex_offsets(id, nodes, styles, boxes),
+                                                                                        false -> true
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
 machine offsets(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
@@ -2136,28 +2857,75 @@ machine offsets(
         id == 0 -> true,
         id >= nodes.length || remaining == 0 -> false,
         !boxes[id].visible -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
-        boxes[id].flex_item ->
-            match boxes[id].glyph_start == boxes[id].glyph_end || (boxes[id].content_x % 64 == 0 && boxes[id].content_y % 64 == 0) {
-                false -> false,
-                true -> {
-                    boxes[id].cursor = boxes[id].content_y;
-                    boxes[id].placed = false;
-                    boxes[id].pending_margin = 0;
-                    boxes[id].collapse_top = false;
-                    let flex_ok: bool8 = match boxes[id].is_flex {
-                        true -> place_flex_offsets(id, nodes, styles, boxes),
-                        false -> true
-                    };
-                    match flex_ok {
-                        true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
-                        false -> false
+        boxes[id].out_of_flow ->
+            match place_abs_offsets(id, nodes, styles, boxes) {
+                true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
+                false -> false
+            },
+        boxes[id].flex_item -> {
+            let parent: u64 = nodes[id].parent;
+            let vw: u64 = boxes[0].width;
+            let vh: u64 = boxes[0].height;
+            match parent >= boxes.length || vw > LIMIT || vh > LIMIT || boxes[id].x > LIMIT || boxes[id].y > LIMIT || boxes[id].content_x > LIMIT
+                    || boxes[id].content_y > LIMIT || boxes[id].width > LIMIT || boxes[id].height > LIMIT {
+                true -> false,
+                false -> {
+                    let p_shift_x: i64 = boxes[parent].shift_x;
+                    let rel: RelDelta = relative_delta(styles[id].style, boxes[parent], vw, vh);
+                    match !rel.ok || p_shift_x < -2147483647 || p_shift_x > 2147483647 || rel.dx < -2147483647 || rel.dx > 2147483647 || rel.dy < -2147483647
+                            || rel.dy > 2147483647 {
+                        true -> false,
+                        false -> {
+                            let total_dx: i64 = p_shift_x + rel.dx;
+                            let nx_i: i64 = (boxes[id].x as i64) + total_dx;
+                            let ncx_i: i64 = (boxes[id].content_x as i64) + total_dx;
+                            let ny_i: i64 = (boxes[id].y as i64) + rel.dy;
+                            let ncy_i: i64 = (boxes[id].content_y as i64) + rel.dy;
+                            match nx_i < 0 || nx_i >(LIMIT as i64) || ncx_i < 0 || ncx_i >(LIMIT as i64) || ny_i < 0 || ny_i >(LIMIT as i64) || ncy_i < 0
+                                    || ncy_i >(LIMIT as i64) {
+                                true -> false,
+                                false -> {
+                                    let nx: u64 = nx_i as u64;
+                                    let ncx: u64 = ncx_i as u64;
+                                    let ny: u64 = ny_i as u64;
+                                    let ncy: u64 = ncy_i as u64;
+                                    match {
+                                        nx + boxes[id].width > LIMIT || ny + boxes[id].height > LIMIT -> false,
+                                        !(boxes[id].glyph_start == boxes[id].glyph_end || (ncx % 64 == 0 && ncy % 64 == 0)) -> false,
+                                        _ -> {
+                                            boxes[id].x = nx;
+                                            boxes[id].content_x = ncx;
+                                            boxes[id].shift_x = total_dx;
+                                            boxes[id].y = ny;
+                                            boxes[id].content_y = ncy;
+                                            boxes[id].cursor = ncy;
+                                            boxes[id].placed = false;
+                                            boxes[id].pending_margin = 0;
+                                            boxes[id].collapse_top = false;
+                                            let flex_ok: bool8 = match boxes[id].is_flex {
+                                                true -> place_flex_offsets(id, nodes, styles, boxes),
+                                                false -> true
+                                            };
+                                            match flex_ok {
+                                                true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
+                                                false -> false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            },
+            }
+        },
         _ -> {
             let parent: u64 = nodes[id].parent;
             let is_root: bool8 = parent == 0;
+            let vw: u64 = boxes[0].width;
+            let vh: u64 = boxes[0].height;
             let height: u64 = boxes[id].height;
+            let width: u64 = boxes[id].width;
             let through: bool8 = boxes[id].through;
             let out_top: u64 = boxes[id].out_top;
             let out_bottom: u64 = boxes[id].out_bottom;
@@ -2165,7 +2933,9 @@ machine offsets(
             let pad_top: u64 = boxes[id].pad_top;
             let b_top: u64 = styles[id].style.border_top_width as u64;
             match {
-                parent >= boxes.length || height > LIMIT || out_top > LIMIT || out_bottom > LIMIT || self_top > LIMIT -> false,
+                parent >= boxes.length || vw > LIMIT || vh > LIMIT || width > LIMIT || height > LIMIT || out_top > LIMIT || out_bottom > LIMIT || self_top > LIMIT ->
+                    false,
+                boxes[id].x > LIMIT || boxes[id].content_x > LIMIT -> false,
                 boxes[parent].cursor > LIMIT || boxes[parent].content_y > LIMIT || boxes[parent].pending_margin > LIMIT -> false,
                 pad_top > LIMIT || b_top > LIMIT || pad_top + b_top > LIMIT -> false,
                 _ -> {
@@ -2175,45 +2945,68 @@ machine offsets(
                     let p_placed: bool8 = boxes[parent].placed;
                     let p_collapse_top: bool8 = boxes[parent].collapse_top;
                     let p_pending: u64 = boxes[parent].pending_margin;
-                    let y: u64 = match {
+                    let p_shift_x: i64 = boxes[parent].shift_x;
+                    let flow_y: u64 = match {
                         is_root -> out_top,
                         !p_placed && p_collapse_top -> p_content_y,
                         through -> p_cursor + max_margin(p_pending, self_top),
                         _ -> p_cursor + max_margin(p_pending, out_top)
                     };
-                    match y > LIMIT || y + inset_top > LIMIT || y + height > LIMIT {
+                    let rel: RelDelta = relative_delta(styles[id].style, boxes[parent], vw, vh);
+                    match !rel.ok || flow_y > LIMIT || flow_y + height > LIMIT || p_shift_x < -2147483647 || p_shift_x > 2147483647 || rel.dx < -2147483647
+                            || rel.dx > 2147483647 || rel.dy < -2147483647 || rel.dy > 2147483647 {
                         true -> false,
                         false -> {
-                            let content_y: u64 = y + inset_top;
-                            match boxes[id].glyph_start == boxes[id].glyph_end || (boxes[id].content_x % 64 == 0 && content_y % 64 == 0) {
-                                false -> false,
-                                true -> {
-                                    let overflow_bfc: bool8 = establishes_overflow_bfc(nodes, styles, @boxes[..], id);
-                                    let is_flex_box: bool8 = boxes[id].is_flex;
-                                    boxes[id].y = y;
-                                    boxes[id].content_y = content_y;
-                                    boxes[id].cursor = content_y;
-                                    boxes[id].placed = false;
-                                    boxes[id].pending_margin = 0;
-                                    boxes[id].collapse_top = !is_root && !is_flex_box && !overflow_bfc && inset_top == 0;
-                                    match {
-                                        is_root -> {},
-                                        through -> {
-                                            boxes[parent].pending_margin = max_margin(p_pending, out_bottom);
-                                        },
-                                        _ -> {
-                                            boxes[parent].placed = true;
-                                            boxes[parent].cursor = y + height;
-                                            boxes[parent].pending_margin = out_bottom;
+                            let total_dx: i64 = p_shift_x + rel.dx;
+                            let nx_i: i64 = (boxes[id].x as i64) + total_dx;
+                            let ncx_i: i64 = (boxes[id].content_x as i64) + total_dx;
+                            let ny_i: i64 = (flow_y as i64) + rel.dy;
+                            match nx_i < 0 || nx_i >(LIMIT as i64) || ncx_i < 0 || ncx_i >(LIMIT as i64) || ny_i < 0 || ny_i >(LIMIT as i64) {
+                                true -> false,
+                                false -> {
+                                    let nx: u64 = nx_i as u64;
+                                    let ncx: u64 = ncx_i as u64;
+                                    let ny: u64 = ny_i as u64;
+                                    match nx + width > LIMIT || ny + inset_top > LIMIT || ny + height > LIMIT {
+                                        true -> false,
+                                        false -> {
+                                            let content_y: u64 = ny + inset_top;
+                                            match boxes[id].glyph_start == boxes[id].glyph_end || (ncx % 64 == 0 && content_y % 64 == 0) {
+                                                false -> false,
+                                                true -> {
+                                                    let overflow_bfc: bool8 = establishes_overflow_bfc(nodes, styles, @boxes[..], id);
+                                                    let is_flex_box: bool8 = boxes[id].is_flex;
+                                                    boxes[id].x = nx;
+                                                    boxes[id].content_x = ncx;
+                                                    boxes[id].shift_x = total_dx;
+                                                    boxes[id].y = ny;
+                                                    boxes[id].content_y = content_y;
+                                                    boxes[id].cursor = content_y;
+                                                    boxes[id].placed = false;
+                                                    boxes[id].pending_margin = 0;
+                                                    boxes[id].collapse_top = !is_root && !is_flex_box && !overflow_bfc && inset_top == 0;
+                                                    match {
+                                                        is_root -> {},
+                                                        through -> {
+                                                            boxes[parent].pending_margin = max_margin(p_pending, out_bottom);
+                                                        },
+                                                        _ -> {
+                                                            boxes[parent].placed = true;
+                                                            boxes[parent].cursor = flow_y + height;
+                                                            boxes[parent].pending_margin = out_bottom;
+                                                        }
+                                                    };
+                                                    let flex_ok: bool8 = match boxes[id].is_flex {
+                                                        true -> place_flex_offsets(id, nodes, styles, boxes),
+                                                        false -> true
+                                                    };
+                                                    match flex_ok {
+                                                        true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
+                                                        false -> false
+                                                    }
+                                                }
+                                            }
                                         }
-                                    };
-                                    let flex_ok: bool8 = match boxes[id].is_flex {
-                                        true -> place_flex_offsets(id, nodes, styles, boxes),
-                                        false -> true
-                                    };
-                                    match flex_ok {
-                                        true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
-                                        false -> false
                                     }
                                 }
                             }
@@ -2342,7 +3135,8 @@ machine box_content_clip(
 }
 
 // Propagate padding-box overflow clips in document preorder after all box
-// geometry (including deferred flex offsets) is finalized.
+// geometry (including deferred flex offsets and positioning) is finalized.
+// Out-of-flow boxes inherit clips from their containing block, not DOM parent.
 machine clips(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
@@ -2359,12 +3153,15 @@ machine clips(
         id >= nodes.length || remaining == 0 -> false,
         !boxes[id].visible -> clips(nodes, styles, boxes, styles[id].next, remaining - 1),
         _ -> {
-            let parent: u64 = nodes[id].parent;
             let box: Box = boxes[id];
-            match parent >= boxes.length || box.x > LIMIT || box.y > LIMIT || box.width > LIMIT || box.height > LIMIT {
+            let clip_parent: u64 = match box.out_of_flow {
+                true -> box.cb_id,
+                false -> nodes[id].parent
+            };
+            match clip_parent >= boxes.length || box.x > LIMIT || box.y > LIMIT || box.width > LIMIT || box.height > LIMIT {
                 true -> false,
                 false -> {
-                    let parent_clip: Clip = boxes[parent].content_clip;
+                    let parent_clip: Clip = boxes[clip_parent].content_clip;
                     let content_clip: Clip = match propagates_overflow(nodes, styles, @boxes[..], id) {
                         true -> parent_clip,
                         false -> box_content_clip(parent_clip, box, styles[id].style)

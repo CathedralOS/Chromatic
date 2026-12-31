@@ -5,6 +5,7 @@ use {chromatic_engine}/application/frame.omg;
 use {chromatic_engine}/application/session.omg;
 use {chromatic_engine}/subsystems/dom/input_state.omg;
 use {chromatic_engine}/application/boxes.omg;
+use {chromatic_engine}/subsystems/graphics/paint_order.omg;
 use {chromatic_engine}/subsystems/graphics/raster.omg;
 use latin_paint.omg;
 use {chromatic_engine}/application/screenshot.omg;
@@ -29,7 +30,42 @@ data Mode [copy] {
     case Session;
 }
 
+machine run_steps(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    page: @|latin|::Page,
+    font: @[u8; 759720],
+    steps: @[|paint_order|::Step],
+    index: u64,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64
+) -> bool8
+    requires index <= steps.length
+    terminates by steps.length - index
+    reaches none
+{
+    let ok: bool8 = match index == steps.length {
+        true -> true,
+        false -> {
+            let step: |paint_order|::Step = steps[index];
+            let step_ok: bool8 = match step.kind {
+                |paint_order|::Kind::Canvas -> |raster|::paint_canvas(styles, step.id, pixels, width, height),
+                |paint_order|::Kind::BorderOnly -> |raster|::paint_border_only(styles, boxes, step.id, pixels, width, height),
+                |paint_order|::Kind::Box -> |raster|::paint_box(styles, boxes, step.id, pixels, width, height),
+                |paint_order|::Kind::Text -> |latin_paint|::paint_box(styles, boxes, page, font, step.id, pixels, width, height)
+            };
+            match step_ok {
+                true -> run_steps(styles, boxes, page, font, steps, index + 1, pixels, width, height),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
 machine screenshot(
+    nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
     boxes: @[|blocks|::Box],
     page: @|latin|::Page,
@@ -40,17 +76,20 @@ machine screenshot(
 {
     let width: u64 = |screenshot|::WIDTH;
     let height: u64 = |screenshot|::HEIGHT;
-    let status: i32 = match |raster|::borders_supported(styles, boxes) {
-        false -> 65,
-        true ->
+    mutable steps: [|paint_order|::Step; 514];
+    let plan: |paint_order|::Plan = |paint_order|::build(nodes, styles, boxes, @mutable steps[..]);
+    let status: i32 = match {
+        !|raster|::borders_supported(styles, boxes) -> 65,
+        !plan.ok || plan.count > steps.length -> 65,
+        _ ->
             match |buffer|::allocate_zeroed::<u8>(width * height * 3) {
                 |buffer|::CreateOutcome::Failed -> 71,
                 |buffer|::CreateOutcome::Ok { buffer as owned } -> {
                     mutable surface: |buffer|::DynamicBuffer<u8> = move owned;
                     let pixels: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable surface);
                     let code: i32 = match {
-                        !|raster|::paint(styles, boxes, pixels, width, height) -> 70,
-                        !|latin_paint|::paint(styles, boxes, page, font, pixels, width, height) -> 70,
+                        !|raster|::clear(pixels, width, height) -> 70,
+                        !run_steps(styles, boxes, page, font, @steps[..plan.count], 0, pixels, width, height) -> 70,
                         _ -> |screenshot|::write(pixels, framed)
                     };
                     |buffer|::release::<u8>(move surface);
@@ -80,7 +119,7 @@ machine present(
         n == 0 || n > 256 -> 65,
         !|computed|::resolve(nodes, bytes, @mutable rows[..n], rules, 0x000000ff) -> 70,
         !(blocks? |latin|::layout(store, @rows[..n], @mutable boxes[..n], @mutable page, font, |screenshot|::WIDTH * 64, |screenshot|::HEIGHT * 64)) -> 65,
-        !(mode in Mode::Boxes) -> screenshot(@rows[..n], @boxes[..n], @page, font, mode in Mode::Session),
+        !(mode in Mode::Boxes) -> screenshot(nodes, @rows[..n], @boxes[..n], @page, font, mode in Mode::Session),
         _ -> |boxes|::print_rows(nodes, bytes, @rows[..n], @boxes[..n], rows[0].next, n)
     };
     status

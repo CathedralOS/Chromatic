@@ -215,6 +215,68 @@ class BackgroundTests(unittest.TestCase):
                 expected_body[offset:offset + 3] = BLUE
         self.assertEqual(pixels_body, bytes(expected_body))
 
+    def test_positioning_and_stacking_context_paint(self):
+        # 1) Stacking contexts & z-index ordering:
+        #    - z-index: -1 paints behind in-flow static block (and above canvas)
+        #    - position: fixed creates a stacking context even with z-index: auto,
+        #      trapping inner z-index: 99 below sibling z-index: 1
+        #    - position: absolute; z-index: auto does NOT create a stacking context,
+        #      so inner z-index: 10 paints above sibling z-index: 2
+        GREEN = b"\x00\x80\x00"
+        pixels = paint(
+            "<style>"
+            "body{margin:0}"
+            "#neg{position:absolute;top:0;left:0;width:40px;height:20px;background:red;z-index:-1}"
+            "#flow{width:20px;height:20px;background:blue}"
+            "#fix{position:fixed;top:30px;left:0;width:40px;height:20px;background:red}"
+            "#fix_in{position:relative;z-index:99;width:40px;height:20px;background:red}"
+            "#over_fix{position:absolute;top:30px;left:0;width:20px;height:20px;background:blue;z-index:1}"
+            "#pass{position:absolute;top:60px;left:0;width:40px;height:20px}"
+            "#pass_in{position:relative;z-index:10;width:20px;height:20px;background:green}"
+            "#under_pass{position:absolute;top:60px;left:0;width:40px;height:20px;background:red;z-index:2}"
+            "</style>"
+            "<div id=neg></div><div id=flow></div>"
+            "<div id=fix><div id=fix_in></div></div><div id=over_fix></div>"
+            "<div id=pass><div id=pass_in></div></div><div id=under_pass></div>"
+        )
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        def fill(x0, y0, w, h, color):
+            for y in range(y0, y0 + h):
+                for x in range(x0, x0 + w):
+                    off = (y * WIDTH + x) * 3
+                    expected[off:off + 3] = color
+        fill(0, 0, 40, 20, RED)
+        fill(0, 0, 20, 20, BLUE)
+        fill(0, 30, 40, 20, RED)
+        fill(0, 30, 20, 20, BLUE)
+        fill(0, 60, 40, 20, RED)
+        fill(0, 60, 20, 20, GREEN)
+        self.assertEqual(pixels, bytes(expected))
+
+        # 2) CB-based overflow clipping:
+        #    - abspos child escapes intermediate non-CB overflow: hidden, clipped by positioned CB
+        #    - fixed child escapes all ancestor overflow: hidden
+        pixels_clip = paint(
+            "<style>"
+            "body{margin:0}"
+            "#cb{position:relative;width:50px;height:50px;overflow:hidden}"
+            "#mid{width:10px;height:10px;overflow:hidden}"
+            "#abs{position:absolute;top:0;left:0;width:80px;height:20px;background:blue}"
+            "#fix{position:fixed;top:30px;left:0;width:80px;height:20px;background:red}"
+            "</style>"
+            "<div id=cb><div id=mid><div id=abs></div><div id=fix></div></div></div>"
+        )
+        expected_clip = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(20):
+            for x in range(50):
+                off = (y * WIDTH + x) * 3
+                expected_clip[off:off + 3] = BLUE
+        for y in range(30, 50):
+            for x in range(80):
+                off = (y * WIDTH + x) * 3
+                expected_clip[off:off + 3] = RED
+        self.assertEqual(pixels_clip, bytes(expected_clip))
+
     def test_reject_without_output(self):
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
                        DOCTYPE + "<div style='margin:-2px'>",
@@ -229,7 +291,12 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='display:flex;flex-wrap:wrap'>",
                        DOCTYPE + "<div style='display:flex;align-items:baseline'>",
                        DOCTYPE + "<div style='flex-grow:-1'>",
-                       DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;justify-content:center'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>"):
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;justify-content:center'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
+                       DOCTYPE + "<div style='position:sticky'>",
+                       DOCTYPE + "<div style='top:-5px'>",
+                       DOCTYPE + "<div style='z-index:1.5'>",
+                       DOCTYPE + "<body style='margin:0'><div style='position:relative;right:10px;width:20px;height:20px'></div></body>",
+                       DOCTYPE + "<body style='margin:0'><div style='position:absolute;top:0;left:0'><div style='width:20px;height:20px'></div></div></body>"):
             with self.subTest(source=source):
                 result = invoke(source)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
