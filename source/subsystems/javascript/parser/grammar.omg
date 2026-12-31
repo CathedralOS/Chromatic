@@ -73,6 +73,7 @@ public data Phase [copy] {
     case Call;
     case Arguments;
     case Group;
+    case TemplateExpr;
     case ArrayElement;
     case ArrayEnd;
     case ObjectKey;
@@ -164,19 +165,52 @@ machine template(
 ) -> Action
     reaches none
 {
-    let complete: Action = Action::Advance { phase: Phase::End };
     let action: Action = match kind {
-        |lex|::Kind::Template { form, cooking } ->
+        |lex|::Kind::Template { form, cooking } -> {
+            let next_phase: Phase = match form {
+                |templates|::Form::Whole -> Phase::End,
+                |templates|::Form::Head -> Phase::TemplateExpr,
+                _ -> Phase::End
+            };
             match {
-                !(form in |templates|::Form::Whole) -> Action::Unsupported,
-                tagged -> complete,
+                !((form in |templates|::Form::Whole) || (form in |templates|::Form::Head)) -> Action::Invalid,
+                tagged -> Action::Advance { phase: next_phase },
                 _ ->
                     match cooking {
                         |templates|::Cooking::Undefined { offset } -> Action::InvalidAt { offset: offset },
-                        |templates|::Cooking::Valid -> complete
+                        |templates|::Cooking::Valid -> Action::Advance { phase: next_phase }
                     }
-            },
+            }
+        },
         _ -> Action::Unsupported
+    };
+    action
+}
+
+machine template_close(
+    kind: |lex|::Kind,
+    tagged: bool8
+) -> Action
+    reaches none
+{
+    let action: Action = match kind {
+        |lex|::Kind::Template { form, cooking } -> {
+            let next_phase: Phase = match form {
+                |templates|::Form::Middle -> Phase::TemplateExpr,
+                |templates|::Form::Tail -> Phase::End,
+                _ -> Phase::End
+            };
+            match {
+                !((form in |templates|::Form::Middle) || (form in |templates|::Form::Tail)) -> Action::Invalid,
+                tagged -> Action::Advance { phase: next_phase },
+                _ ->
+                    match cooking {
+                        |templates|::Cooking::Undefined { offset } -> Action::InvalidAt { offset: offset },
+                        |templates|::Cooking::Valid -> Action::Advance { phase: next_phase }
+                    }
+            }
+        },
+        _ -> Action::Invalid
     };
     action
 }
@@ -401,6 +435,7 @@ public data Enclosure [copy] {
     case ForInRhs;
     case ForOfRhs;
     case Group(composite: bool8);
+    case TemplateExpr(tagged: bool8);
 }
 
 // A call consumes any number of arguments. ImportCall takes a
@@ -421,6 +456,7 @@ machine comma(
                 false -> Phase::Arguments
             },
         Enclosure::Group { composite as _ } -> Phase::Group,
+        Enclosure::TemplateExpr { tagged as _ } -> Phase::TemplateExpr,
         Enclosure::Declaration { kind } -> Phase::Binding { kind: kind },
         Enclosure::ForInit { has_decl, kind, multi as _, simple_ident as _, leading_async as _ } ->
             match has_decl {
@@ -555,6 +591,15 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let for_update: bool8 = enclosure in Enclosure::ForUpdate;
     let for_in_rhs: bool8 = enclosure in Enclosure::ForInRhs;
     let for_of_rhs: bool8 = enclosure in Enclosure::ForOfRhs;
+    let template_expr: bool8 = enclosure in Enclosure::TemplateExpr;
+    let template_tagged: bool8 = match enclosure {
+        Enclosure::TemplateExpr { tagged } -> tagged,
+        _ -> false
+    };
+    let is_template_cont: bool8 = match token.kind {
+        |lex|::Kind::Template { form, cooking as _ } -> (form in |templates|::Form::Middle) || (form in |templates|::Form::Tail),
+        _ -> false
+    };
     let unescaped_ident: bool8 = match token.kind {
         |lex|::Kind::Identifier { escaped } -> !escaped,
         _ -> false
@@ -563,8 +608,8 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let complete: bool8 = callee || (phase in Phase::Reference) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call)
         || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::StringStatement);
     let complete_assign: bool8 = complete || (phase in Phase::ArrowEnd);
-    let expect: bool8 = (phase in Phase::Statement) || (phase in Phase::Group) || (phase in Phase::Initializer) || (phase in Phase::Arguments)
-        || (phase in Phase::ArrayElement) || (phase in Phase::Throw) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody);
+    let expect: bool8 = (phase in Phase::Statement) || (phase in Phase::Group) || (phase in Phase::TemplateExpr) || (phase in Phase::Initializer)
+        || (phase in Phase::Arguments) || (phase in Phase::ArrayElement) || (phase in Phase::Throw) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody);
     let ops_active: bool8 = |operators|::active(operators, calls, keys, funcs);
     let bound_const: bool8 = match phase {
         Phase::Bound { kind } -> kind in DeclKind::Const,
@@ -1060,7 +1105,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Invalid
             },
-        (call || importing || member || array || object || computed_key || group || condition || case_expr) && terminator -> Action::Invalid,
+        (call || importing || member || array || object || computed_key || group || condition || case_expr || template_expr) && terminator -> Action::Invalid,
         case_expr && (raw == ")" || raw == "]") -> Action::Invalid,
         importing && ((phase in Phase::Arguments) || (phase in Phase::Initializer)) && raw == "..." -> Action::Invalid,
         importing && raw == ")" && (complete_assign || (phase in Phase::Arguments)) -> Action::Advance { phase: Phase::End },
@@ -1086,9 +1131,15 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Unsupported
             },
-        (member || array || object || computed_key) && raw == ")" -> Action::Invalid,
-        object && raw == "]" -> Action::Invalid,
+        (member || array || object || computed_key || template_expr) && raw == ")" -> Action::Invalid,
+        (object || template_expr) && raw == "]" -> Action::Invalid,
         object && complete_assign && raw == "}" -> Action::Advance { phase: Phase::ObjectEnd },
+        template_expr && is_template_cont ->
+            match complete_assign {
+                true -> template_close(token.kind, template_tagged),
+                false -> Action::Invalid
+            },
+        is_template_cont -> Action::Invalid,
         raw == "]" ->
             match {
                 member && complete_assign -> Action::Advance { phase: Phase::Reference },
@@ -1096,7 +1147,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 array && (complete_assign || (phase in Phase::ArrayElement)) -> Action::Advance { phase: Phase::ArrayEnd },
                 _ -> Action::Invalid
             },
-        phase in Phase::Group ->
+        (phase in Phase::Group) || (phase in Phase::TemplateExpr) ->
             match raw == "," {
                 true -> Action::Invalid,
                 false -> arrow_primary::<Resolve,

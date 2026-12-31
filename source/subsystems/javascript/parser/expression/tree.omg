@@ -6,6 +6,8 @@ use subsystems/javascript/parser/operators.omg;
 public data Form [copy] {
     case Atom;
     case Hole;
+    case TemplatePart;
+    case Template(count: u64);
     case FuncExpr(pc: u64);
     case Array(count: u64);
     case Object(count: u64);
@@ -33,6 +35,7 @@ public data Node [copy] {
 // Only the question mark supplies a source span.
 public data Operator [copy] {
     case Group;
+    case Template(first: u64, count: u64);
     case Call(first: u64, argc: u64);
     case Array(first: u64, count: u64);
     case Object(first: u64, count: u64);
@@ -53,6 +56,7 @@ public data Boundary [copy] {
     case Close;
     case CloseBracket;
     case CloseBrace;
+    case Template;
     case Comma;
     case Assign;
     case Question;
@@ -147,6 +151,154 @@ public machine open_array(
 {
     let first: u64 = state.count;
     push(state, Operator::Array { first: first, count: 0 }, start, stop)
+}
+
+public machine template_part(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = state.count;
+    let ok: bool8 = match n < nodes.length {
+        true -> {
+            nodes[n] = Node { form: Form::TemplatePart, start: start, stop: stop, first: n };
+            state.count = n + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine open_template(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let first: u64 = state.count;
+    template_part(state, nodes, start, stop) && push(state, Operator::Template { first: first, count: 1 }, start, stop)
+}
+
+public machine continue_template(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64,
+    budget: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match !reduce(state, nodes, Boundary::Template, budget) {
+        true -> false,
+        false -> {
+            let depth: u64 = state.depth;
+            let n: u64 = state.count;
+            match depth > 0 && depth <= state.pending.length && n < nodes.length {
+                true ->
+                    match state.pending[depth - 1].kind {
+                        Operator::Template { first, count } ->
+                            match count <= 0xfffffffffffffffd {
+                                true -> {
+                                    nodes[n] = Node { form: Form::TemplatePart, start: start, stop: stop, first: n };
+                                    state.count = n + 1;
+                                    state.pending[depth - 1].kind = Operator::Template { first: first, count: count + 2 };
+                                    true
+                                },
+                                false -> false
+                            },
+                        _ -> false
+                    },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+public machine close_template(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64,
+    budget: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match !reduce(state, nodes, Boundary::Template, budget) {
+        true -> false,
+        false -> {
+            let depth: u64 = state.depth;
+            let n: u64 = state.count;
+            match depth > 0 && depth <= state.pending.length && nodes.length >= 2 && n < nodes.length - 1 {
+                true -> {
+                    let top: Pending = state.pending[depth - 1];
+                    match top.kind {
+                        Operator::Template { first, count } ->
+                            match count <= 0xfffffffffffffffd {
+                                true -> {
+                                    nodes[n] = Node { form: Form::TemplatePart, start: start, stop: stop, first: n };
+                                    nodes[n + 1] = Node {
+                                        form: Form::Template { count: count + 2 },
+                                        start: top.start,
+                                        stop: stop,
+                                        first: first
+                                    };
+                                    state.count = n + 2;
+                                    state.depth = depth - 1;
+                                    true
+                                },
+                                false -> false
+                            },
+                        _ -> false
+                    }
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine in_template_expr_at(
+    state: @Builder,
+    depth: u64
+) -> bool8
+    requires depth <= state.pending.length
+    terminates by depth
+    reaches none
+{
+    let res: bool8 = match depth == 0 {
+        true -> false,
+        false ->
+            match state.pending[depth - 1].kind {
+                Operator::Template { first as _, count as _ } -> true,
+                Operator::Group -> false,
+                Operator::Call { first as _, argc as _ } -> false,
+                Operator::Array { first as _, count as _ } -> false,
+                Operator::Object { first as _, count as _ } -> false,
+                Operator::ComputedKey { first as _ } -> false,
+                Operator::Index { first as _ } -> false,
+                _ -> in_template_expr_at(state, depth - 1)
+            }
+    };
+    res
+}
+
+public machine in_template_expr(
+    state: @Builder
+) -> bool8
+    reaches none
+{
+    transition state.depth <= state.pending.length {
+        true -> in_template_expr_at(state, state.depth),
+        false -> false
+    }
 }
 
 public machine array_hole(
@@ -634,6 +786,11 @@ public machine reduce(
                             state.depth = depth - 1;
                             true
                         },
+                        _ -> operand
+                    },
+                top.kind in Operator::Template ->
+                    match incoming {
+                        Boundary::Template -> true,
                         _ -> operand
                     },
                 top.kind in Operator::Call ->

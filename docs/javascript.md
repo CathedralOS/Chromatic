@@ -406,10 +406,16 @@ prologue. It has no access to a page, realm or external services.
   escaped spellings. Properties with those names are valid targets.
   An assignment can start another assignment on the right. Defer
   destructuring and direct assignments to call results.
-- A [template](#template-literals) without substitutions can start
-  an expression or follow a tag, even across a line break. Only an
-  untagged template rejects an invalid escape. Report the byte offset
-  of its first bad backslash. Defer templates with substitutions.
+- A [template](#template-literals) (substitution-free or with nested
+  `${...}` interpolations) can start an expression or follow a tag, even across
+  a line break. Only an untagged template rejects an invalid cooked escape
+  across head, middle and tail spans, reporting the byte offset of its first
+  bad backslash; tagged templates admit undefined cooked escapes per the
+  ECMAScript 2018 Template Literal Revision. Expression lowering and the
+  runtime evaluator evaluate untagged templates (including nested templates,
+  CR/CRLF normalization, cooked escapes, and primitive `ToString` coercion)
+  while failing closed as `Unsupported` on tagged template calls and
+  non-primitive interpolation coercions.
 - End a statement at a semicolon, a closing block brace or EOF. A line break after a literal,
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
