@@ -8,13 +8,20 @@ data Frame [copy] {
     kind: |grammar|::Enclosure;
 }
 
+data LoopFrame [copy] {
+    block: u64;
+    is_do: bool8;
+}
+
 public data Stack {
     frames: [Frame; 128];
     consequents: [u64; 128];
+    loops: [LoopFrame; 128];
 }
 
 public data Cursor [copy] {
     branches: u64;
+    loops: u64;
     eligible: bool8;
     calls: u64;
     blocks: u64;
@@ -42,6 +49,18 @@ public machine enclosure(
     result
 }
 
+// Report whether a closing brace at statement level finishes the body of
+// an enclosing do-while statement rather than an ordinary or if/while block.
+public machine closing_do(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.calls == 0 && current.used == 0 && current.loops > 0 && current.loops <= stack.loops.length && stack.loops[current.loops - 1].block == current.blocks
+        && stack.loops[current.loops - 1].is_do
+}
+
 // Advance after the grammar has accepted the token. Within a group
 // only a single reference can remain assignable. Commas, assignment
 // operators and binary operators produce values at the current level.
@@ -60,12 +79,15 @@ public machine advance(
 {
     mutable after: Cursor = current;
     // Only the very next token after a consequent can be its else.
-    // Remember block depths solely for braced consequents. Ordinary
-    // blocks, alternatives and empty statements need no slots.
+    // Remember block depths solely for braced consequents and loop bodies.
+    // Ordinary blocks, alternatives and empty statements need no slots.
     let count: u64 = current.branches;
+    let loop_count: u64 = current.loops;
     let body: bool8 = phase in |grammar|::Phase::Body;
+    let while_body: bool8 = phase in |grammar|::Phase::WhileBody;
+    let do_body: bool8 = phase in |grammar|::Phase::Do;
     after.eligible = body && raw == ";";
-    after.declaration = declaration || (next in |grammar|::Phase::Binding);
+    after.declaration = !(next in |grammar|::Phase::Statement) && !(next in |grammar|::Phase::DoWhile) && (declaration || (next in |grammar|::Phase::Binding));
     let n: u64 = current.used;
     let group: bool8 = context in |grammar|::Enclosure::Group;
     let importing: bool8 = context in |grammar|::Enclosure::Import;
@@ -78,7 +100,9 @@ public machine advance(
                         raw == "[" -> |grammar|::Enclosure::Member,
                         phase in |grammar|::Phase::Import -> |grammar|::Enclosure::Import { options: false },
                         next in |grammar|::Phase::Group -> |grammar|::Enclosure::Group { composite: false },
-                        _ -> |grammar|::Enclosure::Condition
+                        phase in |grammar|::Phase::While -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::While },
+                        phase in |grammar|::Phase::DoConditionOpen -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::Do },
+                        _ -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::If }
                     };
                     stack.frames[n] = Frame { calls: current.calls, kind: kind };
                     after.used = n + 1;
@@ -99,14 +123,27 @@ public machine advance(
         raw == "{" && current.blocks < stop -> {
             after.blocks = current.blocks + 1;
             match {
-                !body -> {},
-                count < stack.consequents.length -> {
-                    stack.consequents[count] = after.blocks;
-                    after.branches = count + 1;
-                },
-                _ -> {
-                    after.limit = true;
-                }
+                body ->
+                    match count < stack.consequents.length {
+                        true -> {
+                            stack.consequents[count] = after.blocks;
+                            after.branches = count + 1;
+                        },
+                        false -> {
+                            after.limit = true;
+                        }
+                    },
+                while_body || do_body ->
+                    match loop_count < stack.loops.length {
+                        true -> {
+                            stack.loops[loop_count] = LoopFrame { block: after.blocks, is_do: do_body };
+                            after.loops = loop_count + 1;
+                        },
+                        false -> {
+                            after.limit = true;
+                        }
+                    },
+                _ -> {}
             };
         },
         raw == "}" && current.blocks > 0 -> {
@@ -115,6 +152,12 @@ public machine advance(
                 true -> {
                     after.branches = count - 1;
                     after.eligible = true;
+                },
+                false -> {}
+            };
+            match loop_count > 0 && loop_count <= stack.loops.length && stack.loops[loop_count - 1].block == current.blocks {
+                true -> {
+                    after.loops = loop_count - 1;
                 },
                 false -> {}
             };
