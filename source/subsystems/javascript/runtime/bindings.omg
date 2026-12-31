@@ -9,7 +9,7 @@ public data Scope [copy] {
     case InitialValues;
 }
 
-public const MAX_SLOTS: u64 = 64;
+public const MAX_SLOTS: u64 = 256;
 public const MAX_NAME: u64 = 64;
 
 data Slot [copy] {
@@ -23,17 +23,22 @@ data Slot [copy] {
 
 // Bounded, caller-owned variable storage for one isolated Script.
 // String values stored in slots index into the caller's env_units pool.
-// Environment 0 is the global environment; function calls allocate child
-// environments linked to their lexical declaration parent.
+// Environment 0 is the global environment; function calls, lexical blocks,
+// catch clauses, and named function expressions allocate child environments
+// linked to their lexical parent. Any environment captured by a closure stays
+// alive past exit_env while uncaptured environments reclaim slots in O(1).
 public data Environment {
     scope: Scope;
-    slots: [Slot; 64];
+    slots: [Slot; 256];
     count: u64;
+    retained_high_water: u64;
     string_used: u64;
     current_env: u64;
     next_env: u64;
+    next_fn_id: u64;
     env_parent: [u64; 1024];
     env_alive: [bool8; 1024];
+    env_captured: [bool8; 1024];
 }
 
 public data Outcome [copy] {
@@ -55,10 +60,13 @@ public machine init_global(
     reaches none
 {
     env.scope = scope;
+    env.retained_high_water = 0;
     env.current_env = 0;
     env.next_env = 1;
+    env.next_fn_id = 1;
     env.env_parent[0] = 0;
     env.env_alive[0] = true;
+    env.env_captured[0] = true;
 }
 
 public machine is_env_alive(
@@ -78,6 +86,61 @@ public machine is_env_alive(
     alive
 }
 
+machine mark_captured_chain(
+    env: @mutable Environment,
+    env_id: u64,
+    budget: u64
+)
+    terminates by budget
+    reaches none
+{
+    let more: bool8 = budget > 0 && env_id > 0 && env_id < env.env_captured.length && env_id < env.env_parent.length && !env.env_captured[env_id];
+    let parent: u64 = match more {
+        true -> {
+            env.env_captured[env_id] = true;
+            env.env_parent[env_id]
+        },
+        false -> 0
+    };
+    transition more {
+        true -> mark_captured_chain(env, parent, budget - 1),
+        false -> {}
+    }
+}
+
+public machine capture_env(
+    env: @mutable Environment,
+    env_id: u64
+)
+    reaches none
+{
+    mark_captured_chain(env, env_id, 64);
+    match env.count > env.retained_high_water {
+        true -> {
+            env.retained_high_water = env.count;
+        },
+        false -> {}
+    };
+}
+
+machine alloc_fn_id(
+    env: @mutable Environment
+) -> u64
+    reaches none
+{
+    let id: u64 = match env.next_fn_id == 0 {
+        true -> 1,
+        false -> env.next_fn_id
+    };
+    match id < 0xffffffffffffffff {
+        true -> {
+            env.next_fn_id = id + 1;
+        },
+        false -> {}
+    };
+    id
+}
+
 public machine enter_env(
     env: @mutable Environment,
     parent_env: u64
@@ -90,10 +153,11 @@ public machine enter_env(
     };
     let outcome: Outcome = match {
         !is_env_alive(env, parent_env) -> Outcome::Unsupported,
-        next_id >= env.env_parent.length || next_id >= env.env_alive.length -> Outcome::Limit,
+        next_id >= env.env_parent.length || next_id >= env.env_alive.length || next_id >= env.env_captured.length -> Outcome::Limit,
         _ -> {
             env.env_parent[next_id] = parent_env;
             env.env_alive[next_id] = true;
+            env.env_captured[next_id] = false;
             env.current_env = next_id;
             env.next_env = next_id + 1;
             Outcome::Ready
@@ -110,14 +174,27 @@ public machine exit_env(
 )
     reaches none
 {
-    match closing_env > 0 && closing_env < env.env_alive.length {
-        true -> {
-            env.env_alive[closing_env] = false;
-        },
-        false -> {}
-    };
+    let retained: bool8 = closing_env > 0 && closing_env < env.env_captured.length && env.env_captured[closing_env];
     env.current_env = restore_env;
-    pop_to(env, slot_mark);
+    match retained {
+        true -> {
+            match env.count > env.retained_high_water {
+                true -> {
+                    env.retained_high_water = env.count;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            match closing_env > 0 && closing_env < env.env_alive.length {
+                true -> {
+                    env.env_alive[closing_env] = false;
+                },
+                false -> {}
+            };
+            pop_to(env, slot_mark);
+        }
+    };
 }
 
 machine is_global_value(
@@ -307,17 +384,19 @@ public machine declare_function(
     mutable buffer: [u8; 64];
     let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
     let name: @[u8] = @buffer[..length];
-    let value: |primitive|::Value = |primitive|::Value::Function { pc: func_pc, env_id: env.current_env };
     let outcome: Outcome = match {
         length == 0 -> Outcome::Unsupported,
         is_global_value(name) -> Outcome::Unsupported,
         env.count > env.slots.length -> Outcome::Limit,
         _ -> {
+            let fn_id: u64 = alloc_fn_id(env);
+            let value: |primitive|::Value = |primitive|::Value::Function { pc: func_pc, env_id: env.current_env, id: fn_id };
             let existing: u64 = find_slot_in_env(env, name, env.current_env, env.count);
             match {
                 existing < env.slots.length -> {
                     env.slots[existing].value = value;
                     env.slots[existing].initialized = true;
+                    capture_env(env, env.current_env);
                     Outcome::Ready
                 },
                 env.count == env.slots.length -> Outcome::Limit,
@@ -330,12 +409,69 @@ public machine declare_function(
                     env.slots[slot_index].immutable = false;
                     env.slots[slot_index].owner_env = env.current_env;
                     env.count = slot_index + 1;
+                    capture_env(env, env.current_env);
                     Outcome::Ready
                 }
             }
         }
     };
     outcome
+}
+
+// Evaluate a FunctionExpression, capturing the current lexical environment chain.
+// For a named FunctionExpression (ECMA-262 15.2.5), allocates an intermediate
+// immutable lexical environment binding the function's own name to itself.
+public machine make_closure(
+    env: @mutable Environment,
+    func_pc: u64,
+    has_name: bool8,
+    name_raw: @[u8]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match has_name {
+        false -> {
+            let fn_id: u64 = alloc_fn_id(env);
+            let captured_env: u64 = env.current_env;
+            capture_env(env, captured_env);
+            ReadResult::Value {
+                value: |primitive|::Value::Function { pc: func_pc, env_id: captured_env, id: fn_id }
+            }
+        },
+        true -> {
+            mutable buffer: [u8; 64];
+            let length: u64 = |words|::ascii_value(name_raw, @mutable buffer[..]);
+            let name: @[u8] = @buffer[..length];
+            match {
+                length == 0 || is_global_value(name) -> ReadResult::Unsupported,
+                env.count >= env.slots.length -> ReadResult::Limit,
+                _ -> {
+                    let outer_env: u64 = env.current_env;
+                    match enter_env(env, outer_env) {
+                        Outcome::Unsupported -> ReadResult::Unsupported,
+                        Outcome::Limit -> ReadResult::Limit,
+                        Outcome::Ready -> {
+                            let func_env: u64 = env.current_env;
+                            let fn_id: u64 = alloc_fn_id(env);
+                            let fn_val: |primitive|::Value = |primitive|::Value::Function { pc: func_pc, env_id: func_env, id: fn_id };
+                            let slot_index: u64 = env.count;
+                            copy_bytes(name, @mutable env.slots[slot_index].name[..], 0);
+                            env.slots[slot_index].name_length = length;
+                            env.slots[slot_index].value = fn_val;
+                            env.slots[slot_index].initialized = true;
+                            env.slots[slot_index].immutable = true;
+                            env.slots[slot_index].owner_env = func_env;
+                            env.count = slot_index + 1;
+                            capture_env(env, func_env);
+                            env.current_env = outer_env;
+                            ReadResult::Value { value: fn_val }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
 }
 
 // Bind a formal parameter in the current function environment to a value
@@ -585,9 +721,13 @@ public machine pop_to(
 )
     reaches none
 {
-    match mark <= env.count {
+    let effective: u64 = match mark < env.retained_high_water {
+        true -> env.retained_high_water,
+        false -> mark
+    };
+    match effective <= env.count {
         true -> {
-            env.count = mark;
+            env.count = effective;
         },
         false -> {}
     };

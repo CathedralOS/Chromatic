@@ -643,29 +643,35 @@ exits while saving and restoring live string completion values in `env_units`,
 and abrupt completions in `finally` override pending completions. Destructuring
 catch parameters remain `Unsupported`.
 
-Hoisted `function` declarations with simple identifier parameter lists,
-postfix call expressions (`f()`, `f(a, b,)`, nested and chained calls),
-`return` statements (including `[no LineTerminator here]` ASI), direct and
-mutual recursion, first-class function values (`typeof f === "function"`,
-`===`/`!==`, `==`/`!=`), per-function `"use strict"` directive prologues, and
-stack-disciplined lexical environments are supported up to 32 active call
-frames and 1,024 monotonic environment IDs. Static checking in
+Hoisted `function` declarations, anonymous and named `function` expressions
+(including IIFEs and immutable per-expression NFE self-bindings per
+ECMA-262 15.2.5) with simple identifier parameter lists, postfix call
+expressions (`f()`, `f(a, b,)`, nested and chained calls), `return` statements
+(including `[no LineTerminator here]` ASI), direct and mutual recursion,
+first-class function values (`typeof f === "function"`, unique per-evaluation
+identity for `===`/`!==`/`==`/`!=`), per-function `"use strict"` directive
+prologues, and heap-retained lexical closures (across function, block, and
+`catch` environments) are supported up to 32 active call frames, 256 live
+binding slots, and 1,024 monotonic environment IDs. Uncaptured environments
+reclaim slots in O(1) on exit while environments captured by a closure remain
+live behind a retained high-water mark. Static checking in
 [scopes.omg](../source/subsystems/javascript/parser/scopes.omg) enforces
 ECMA-262 early errors for top-level `return`, `break`/`continue` across
 function boundaries, duplicate strict parameters (including retroactive
-`"use strict"` prologues), `eval`/`arguments` strict names and parameters,
-`let`/`const` colliding with formal parameters, and block-scoped `function`
-declarations colliding with `let`/`const` or block-contained `var`. Returning
-from inside `try`/`finally` executes in-frame `finally` blocks (allowing
-`finally` to override the return or throw), and uncaught throws unwind across
-call frames into enclosing caller handlers. Invoking a closure whose captured
-lexical environment has already exited, invoking a non-function, executing a
-block-nested `function` declaration, or ending a Script with a function value
-fail closed with `Unsupported`. Execution is bounded to 8,192 steps per
-Script so non-terminating loops and unbounded recursion fail closed with
-`Limit`. A later syntax error still prevents execution. Destructuring
-bindings, default/rest parameters, function expressions, arrow functions,
-escaping closures, `for-in`/`for-of` loops, labeled jumps, objects, arrays,
+`"use strict"` prologues), `eval`/`arguments` strict names and parameters
+(including named function expressions), `let`/`const` colliding with formal
+parameters, and block-scoped `function` declarations colliding with
+`let`/`const` or block-contained `var`. Returning from inside `try`/`finally`
+executes in-frame `finally` blocks (allowing `finally` to override the return
+or throw), and uncaught throws unwind across call frames into enclosing caller
+handlers. Assigning to an NFE's immutable self-binding, invoking a
+non-function, constructing with `new function() {}`, executing a block-nested
+`function` declaration, or ending a Script with a function value fail closed
+with `Unsupported`. Execution is bounded to 8,192 steps per Script so
+non-terminating loops and unbounded recursion fail closed with `Limit`. A later
+syntax error still prevents execution. Destructuring bindings, default/rest
+parameters, per-iteration `for (let ...)` closure environments, arrow
+functions, generators, `for-in`/`for-of` loops, labeled jumps, objects, arrays,
 error objects, event dispatch and page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
