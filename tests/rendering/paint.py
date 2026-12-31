@@ -144,13 +144,47 @@ class BackgroundTests(unittest.TestCase):
                 expected[offset:offset + 3] = color
         self.assertEqual(pixels, bytes(expected))
 
+    def test_flexbox_layout_paint(self):
+        pixels = paint("""<style>
+            body { margin: 0 }
+            #shell { display: flex; flex-direction: column; width: 100px; height: 80px; gap: 10px }
+            #hdr { display: flex; justify-content: space-between; align-items: center; height: 20px; background: blue }
+            #l { width: 10px; height: 10px; background: red }
+            #r { width: 20px; height: 10px; background: red }
+            #body { display: flex; flex: 1; gap: 10px }
+            #side { width: 30px; background: red }
+            #main { flex: 1; background: blue }
+            </style><div id=shell><div id=hdr><div id=l></div><div id=r></div></div>
+            <div id=body><div id=side></div><div id=main></div></div></div>""")
+        # #hdr: x=[0,100), y=[0,20) blue; #l: x=[0,10), y=[5,15) red; #r: x=[80,100), y=[5,15) red.
+        # gap 10px: y=[20,30) white.
+        # #body: y=[30,80) (height 50); #side: x=[0,30), y=[30,80) red; gap x=[30,40) white; #main: x=[40,100), y=[30,80) blue.
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(20):
+            for x in range(100):
+                in_red = 5 <= y < 15 and (x < 10 or x >= 80)
+                offset = (y * WIDTH + x) * 3
+                expected[offset:offset + 3] = RED if in_red else BLUE
+        for y in range(30, 80):
+            for x in range(30):
+                offset = (y * WIDTH + x) * 3
+                expected[offset:offset + 3] = RED
+            for x in range(40, 100):
+                offset = (y * WIDTH + x) * 3
+                expected[offset:offset + 3] = BLUE
+        self.assertEqual(pixels, bytes(expected))
+
     def test_reject_without_output(self):
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
                        DOCTYPE + "<div style='margin:-2px'>",
                        DOCTYPE + "<div style='padding:-2px'>",
                        DOCTYPE + "<div style='box-sizing:invalid'>",
                        DOCTYPE + "<div style='border-style:dotted'>",
-                       DOCTYPE + "<div style='width:20px;height:20px;border-top:2px solid red;border-left:2px solid blue'>"):
+                       DOCTYPE + "<div style='width:20px;height:20px;border-top:2px solid red;border-left:2px solid blue'>",
+                       DOCTYPE + "<div style='display:flex;flex-wrap:wrap'>",
+                       DOCTYPE + "<div style='display:flex;align-items:baseline'>",
+                       DOCTYPE + "<div style='flex-grow:-1'>",
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;justify-content:center'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>"):
             with self.subTest(source=source):
                 result = invoke(source)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))

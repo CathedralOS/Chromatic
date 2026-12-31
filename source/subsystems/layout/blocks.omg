@@ -6,6 +6,7 @@ use subsystems/dom/fields.omg;
 use subsystems/html/navigation/relations.omg;
 use subsystems/css/computed.omg;
 use subsystems/css/size.omg;
+use subsystems/layout/flex.omg;
 
 // Coordinates and lengths in 1/64 CSS pixel units. Constrain each
 // individual dimension and vertical offset to the signed layout range.
@@ -22,6 +23,13 @@ public data Box [copy] {
     collapse_top: bool8;
     definite_height: bool8;
     has_max_height: bool8;
+    is_flex: bool8;
+    flex_item: bool8;
+    flex_stretch_h: bool8;
+    flex_col_sized: bool8;
+    flex_has_basis_h: bool8;
+    margin_top_auto: bool8;
+    margin_bottom_auto: bool8;
     x: u64;
     y: u64;
     width: u64;
@@ -30,8 +38,11 @@ public data Box [copy] {
     content_y: u64;
     content_width: u64;
     content_height: u64;
+    auto_content_height: u64;
     min_content_height: u64;
     max_content_height: u64;
+    flex_row_gap: u64;
+    flex_basis_h: u64;
     pad_top: u64;
     pad_bottom: u64;
     margin_top: u64;
@@ -167,10 +178,11 @@ machine prepare(
             let name: @[u8] = @bytes[node.start..node.name_end];
             let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
             let body: bool8 = name == "body";
+            let forced_box: bool8 = (style.style.display in |declarations|::Display::Block) || (style.style.display in |declarations|::Display::Flex);
             match {
-                name == "link" -> (style.loaded_sheet || |relations|::ignored(attrs)) && !(style.style.display in |declarations|::Display::Block),
-                name == "template" -> |tree|::empty_template_host(node) && !(style.style.display in |declarations|::Display::Block),
-                name == "head" || name == "meta" || name == "title" || name == "style" -> !(style.style.display in |declarations|::Display::Block),
+                name == "link" -> (style.loaded_sheet || |relations|::ignored(attrs)) && !forced_box,
+                name == "template" -> |tree|::empty_template_host(node) && !forced_box,
+                name == "head" || name == "meta" || name == "title" || name == "style" -> !forced_box,
                 !parent.visible -> true,
                 style.rejected || (!(style.style.face in |declarations|::Face::Default) && !matches(style.style.face, fixture)) -> false,
                 style.style.display in |declarations|::Display::None -> {
@@ -340,6 +352,7 @@ machine prepare(
                                                             box.margin_bottom = mb;
                                                             box.body = body;
                                                             box.visible = true;
+                                                            box.is_flex = style.style.display in |declarations|::Display::Flex;
                                                             box.x = x;
                                                             box.content_x = content_x;
                                                             content_x <= LIMIT
@@ -352,6 +365,899 @@ machine prepare(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine is_row_dir(
+    direction: |declarations|::FlexDirection
+) -> bool8
+    reaches none
+{
+    (direction in |declarations|::FlexDirection::Row) || (direction in |declarations|::FlexDirection::RowReverse)
+}
+
+machine is_reverse_dir(
+    direction: |declarations|::FlexDirection
+) -> bool8
+    reaches none
+{
+    (direction in |declarations|::FlexDirection::RowReverse) || (direction in |declarations|::FlexDirection::ColumnReverse)
+}
+
+machine is_empty_element(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    child: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length
+    terminates by remaining
+    reaches none
+{
+    let empty: bool8 = match {
+        child == 0 -> true,
+        child >= nodes.length || remaining == 0 -> false,
+        _ -> {
+            let node: |tree|::Node = nodes[child];
+            let skip: bool8 = match {
+                node.start > node.stop || node.stop > bytes.length -> false,
+                node.kind in |tree|::Kind::Comment -> true,
+                node.kind in |tree|::Kind::Text -> |ascii|::all_space(@bytes[node.start..node.stop], 0),
+                node.kind in |tree|::Kind::Element -> styles[child].style.display in |declarations|::Display::None,
+                _ -> false
+            };
+            match skip {
+                true -> is_empty_element(nodes, bytes, styles, node.next, remaining - 1),
+                false -> false
+            }
+        }
+    };
+    empty
+}
+
+data FlexMeta [copy] {
+    inset_left: u64;
+    inset_h: u64;
+    inset_v: u64;
+    ml: u64;
+    mr: u64;
+    mt: u64;
+    mb: u64;
+    ml_auto: bool8;
+    mr_auto: bool8;
+    mt_auto: bool8;
+    mb_auto: bool8;
+    min_w: u64;
+    has_max_w: bool8;
+    max_w: u64;
+    min_h: u64;
+    has_max_h: bool8;
+    max_h: u64;
+    is_empty: bool8;
+    definite_h: bool8;
+    content_h: u64;
+    has_basis_h: bool8;
+    basis_h: u64;
+}
+
+machine gather_flex_children(
+    container_id: u64,
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    items: @mutable [|flex|::Item],
+    metas: @mutable [FlexMeta],
+    child: u64,
+    count: u64,
+    viewport_width: u64,
+    viewport_height: u64,
+    fixture: |declarations|::Face,
+    remaining: u64
+) -> u64
+    requires container_id < boxes.length, nodes.length == styles.length, nodes.length == boxes.length, items.length == |flex|::MAX_ITEMS, metas.length == |flex|::MAX_ITEMS, viewport_width <= LIMIT, viewport_height <= LIMIT
+    terminates by remaining
+    reaches none
+{
+    let fail: u64 = |flex|::MAX_ITEMS + 1;
+    let total: u64 = match {
+        child == 0 -> count,
+        child >= nodes.length || remaining == 0 || !styles[child].visited -> fail,
+        _ -> {
+            let node: |tree|::Node = nodes[child];
+            let style: |computed|::Row = styles[child];
+            let parent: Box = boxes[container_id];
+            match {
+                node.parent != container_id || node.start > node.name_end || node.name_end > node.stop || node.stop > bytes.length -> fail,
+                node.kind in |tree|::Kind::Comment ->
+                    gather_flex_children(
+                        container_id,
+                        nodes,
+                        bytes,
+                        styles,
+                        boxes,
+                        items,
+                        metas,
+                        node.next,
+                        count,
+                        viewport_width,
+                        viewport_height,
+                        fixture,
+                        remaining - 1
+                    ),
+                node.kind in |tree|::Kind::Text ->
+                    match |ascii|::all_space(@bytes[node.start..node.stop], 0) {
+                        true ->
+                            gather_flex_children(
+                                container_id,
+                                nodes,
+                                bytes,
+                                styles,
+                                boxes,
+                                items,
+                                metas,
+                                node.next,
+                                count,
+                                viewport_width,
+                                viewport_height,
+                                fixture,
+                                remaining - 1
+                            ),
+                        false -> fail
+                    },
+                !(node.kind in |tree|::Kind::Element) || !(node.space in |tree|::Space::Html) || node.name_end == node.stop -> fail,
+                _ -> {
+                    let name: @[u8] = @bytes[node.start..node.name_end];
+                    let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
+                    let body: bool8 = name == "body";
+                    let forced_box: bool8 = (style.style.display in |declarations|::Display::Block) || (style.style.display in |declarations|::Display::Flex);
+                    match {
+                        name == "link" ->
+                            match (style.loaded_sheet || |relations|::ignored(attrs)) && !forced_box {
+                                true -> {
+                                    boxes[child].flex_item = true;
+                                    gather_flex_children(
+                                        container_id,
+                                        nodes,
+                                        bytes,
+                                        styles,
+                                        boxes,
+                                        items,
+                                        metas,
+                                        node.next,
+                                        count,
+                                        viewport_width,
+                                        viewport_height,
+                                        fixture,
+                                        remaining - 1
+                                    )
+                                },
+                                false -> fail
+                            },
+                        name == "template" ->
+                            match |tree|::empty_template_host(node) && !forced_box {
+                                true -> {
+                                    boxes[child].flex_item = true;
+                                    gather_flex_children(
+                                        container_id,
+                                        nodes,
+                                        bytes,
+                                        styles,
+                                        boxes,
+                                        items,
+                                        metas,
+                                        node.next,
+                                        count,
+                                        viewport_width,
+                                        viewport_height,
+                                        fixture,
+                                        remaining - 1
+                                    )
+                                },
+                                false -> fail
+                            },
+                        name == "head" || name == "meta" || name == "title" || name == "style" ->
+                            match !forced_box {
+                                true -> {
+                                    boxes[child].flex_item = true;
+                                    gather_flex_children(
+                                        container_id,
+                                        nodes,
+                                        bytes,
+                                        styles,
+                                        boxes,
+                                        items,
+                                        metas,
+                                        node.next,
+                                        count,
+                                        viewport_width,
+                                        viewport_height,
+                                        fixture,
+                                        remaining - 1
+                                    )
+                                },
+                                false -> fail
+                            },
+                        style.rejected || (!(style.style.face in |declarations|::Face::Default) && !matches(style.style.face, fixture)) -> fail,
+                        style.style.display in |declarations|::Display::None -> {
+                            boxes[child].flex_item = true;
+                            boxes[child].suppressed_canvas = body || name == "html";
+                            gather_flex_children(
+                                container_id,
+                                nodes,
+                                bytes,
+                                styles,
+                                boxes,
+                                items,
+                                metas,
+                                node.next,
+                                count,
+                                viewport_width,
+                                viewport_height,
+                                fixture,
+                                remaining - 1
+                            )
+                        },
+                        |fields|::value(attrs, "hidden", 0) < attrs.length || |fields|::value(attrs, "dir", 0) < attrs.length -> fail,
+                        !body && name != "html" && !block(name) -> fail,
+                        count >= |flex|::MAX_ITEMS || parent.content_x > LIMIT || parent.content_width > LIMIT || parent.content_height > LIMIT -> fail,
+                        _ -> {
+                            let avail: u64 = parent.content_width;
+                            let ml_auto: bool8 = style.style.margin_left in |size|::Length::Auto;
+                            let mr_auto: bool8 = style.style.margin_right in |size|::Length::Auto;
+                            let mt_auto: bool8 = style.style.margin_top in |size|::Length::Auto;
+                            let mb_auto: bool8 = style.style.margin_bottom in |size|::Length::Auto;
+                            let ml: u64 = resolve_length(style.style.margin_left, avail, viewport_width, viewport_height);
+                            let mr: u64 = resolve_length(style.style.margin_right, avail, viewport_width, viewport_height);
+                            let mt: u64 = resolve_length(style.style.margin_top, avail, viewport_width, viewport_height);
+                            let mb: u64 = resolve_length(style.style.margin_bottom, avail, viewport_width, viewport_height);
+                            let pad_left: u64 = resolve_length(style.style.padding_left, avail, viewport_width, viewport_height);
+                            let pad_right: u64 = resolve_length(style.style.padding_right, avail, viewport_width, viewport_height);
+                            let pad_top: u64 = resolve_length(style.style.padding_top, avail, viewport_width, viewport_height);
+                            let pad_bottom: u64 = resolve_length(style.style.padding_bottom, avail, viewport_width, viewport_height);
+                            let b_left: u64 = style.style.border_left_width as u64;
+                            let b_right: u64 = style.style.border_right_width as u64;
+                            let b_top: u64 = style.style.border_top_width as u64;
+                            let b_bottom: u64 = style.style.border_bottom_width as u64;
+                            match {
+                                ml > LIMIT || mr > LIMIT || mt > LIMIT || mb > LIMIT -> fail,
+                                pad_left > LIMIT || pad_right > LIMIT || pad_top > LIMIT || pad_bottom > LIMIT -> fail,
+                                b_left > LIMIT || b_right > LIMIT || b_top > LIMIT || b_bottom > LIMIT -> fail,
+                                pad_left + b_left > LIMIT || pad_right + b_right > LIMIT || pad_top + b_top > LIMIT || pad_bottom + b_bottom > LIMIT -> fail,
+                                _ -> {
+                                    let inset_left: u64 = pad_left + b_left;
+                                    let inset_right: u64 = pad_right + b_right;
+                                    let inset_top: u64 = pad_top + b_top;
+                                    let inset_bottom: u64 = pad_bottom + b_bottom;
+                                    match inset_left + inset_right > LIMIT || inset_top + inset_bottom > LIMIT {
+                                        true -> fail,
+                                        false -> {
+                                            let inset_h: u64 = inset_left + inset_right;
+                                            let inset_v: u64 = inset_top + inset_bottom;
+                                            let border_box: bool8 = style.style.box_sizing in |declarations|::BoxSizing::BorderBox;
+                                            let has_min_w: bool8 = !(style.style.min_width in |size|::Length::Auto);
+                                            let raw_min_w: u64 = match has_min_w {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.min_width, avail, viewport_width, viewport_height)
+                                            };
+                                            let has_max_w: bool8 = !(style.style.max_width in |size|::Length::Auto);
+                                            let raw_max_w: u64 = match has_max_w {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.max_width, avail, viewport_width, viewport_height)
+                                            };
+                                            let definite_h: bool8 = match style.style.height {
+                                                |size|::Length::Auto -> false,
+                                                |size|::Length::Percent { millionths as _ } -> parent.definite_height,
+                                                _ -> true
+                                            };
+                                            let raw_h: u64 = match definite_h {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.height, parent.content_height, viewport_width, viewport_height)
+                                            };
+                                            let has_min_h: bool8 = match style.style.min_height {
+                                                |size|::Length::Auto -> false,
+                                                |size|::Length::Percent { millionths as _ } -> parent.definite_height,
+                                                _ -> true
+                                            };
+                                            let raw_min_h: u64 = match has_min_h {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.min_height, parent.content_height, viewport_width, viewport_height)
+                                            };
+                                            let has_max_h: bool8 = match style.style.max_height {
+                                                |size|::Length::Auto -> false,
+                                                |size|::Length::Percent { millionths as _ } -> parent.definite_height,
+                                                _ -> true
+                                            };
+                                            let raw_max_h: u64 = match has_max_h {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.max_height, parent.content_height, viewport_width, viewport_height)
+                                            };
+                                            let has_basis_h: bool8 = match style.style.flex_basis {
+                                                |size|::Length::Auto -> false,
+                                                |size|::Length::Percent { millionths as _ } -> parent.definite_height,
+                                                _ -> true
+                                            };
+                                            let raw_basis_h: u64 = match has_basis_h {
+                                                false -> 0,
+                                                true -> resolve_length(style.style.flex_basis, parent.content_height, viewport_width, viewport_height)
+                                            };
+                                            match raw_min_w > LIMIT || raw_max_w > LIMIT || raw_h > LIMIT || raw_min_h > LIMIT || raw_max_h > LIMIT
+                                                    || raw_basis_h > LIMIT {
+                                                true -> fail,
+                                                false -> {
+                                                    let min_w: u64 = match has_min_w {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_min_w, inset_h),
+                                                                false -> raw_min_w
+                                                            }
+                                                    };
+                                                    let max_w: u64 = match has_max_w {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_max_w, inset_h),
+                                                                false -> raw_max_w
+                                                            }
+                                                    };
+                                                    let min_h: u64 = match has_min_h {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_min_h, inset_v),
+                                                                false -> raw_min_h
+                                                            }
+                                                    };
+                                                    let max_h: u64 = match has_max_h {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_max_h, inset_v),
+                                                                false -> raw_max_h
+                                                            }
+                                                    };
+                                                    let raw_content_h: u64 = match definite_h {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_h, inset_v),
+                                                                false -> raw_h
+                                                            }
+                                                    };
+                                                    let content_h: u64 = match definite_h {
+                                                        false -> 0,
+                                                        true -> clamp_bounds(raw_content_h, min_h, has_max_h, max_h)
+                                                    };
+                                                    let basis_h: u64 = match has_basis_h {
+                                                        false -> 0,
+                                                        true ->
+                                                            match border_box {
+                                                                true -> clamp_sub(raw_basis_h, inset_v),
+                                                                false -> raw_basis_h
+                                                            }
+                                                    };
+                                                    let empty_child: bool8 = is_empty_element(nodes, bytes, styles, node.first, nodes.length);
+                                                    boxes[child].visible = true;
+                                                    boxes[child].flex_item = true;
+                                                    boxes[child].is_flex = style.style.display in |declarations|::Display::Flex;
+                                                    boxes[child].body = body;
+                                                    boxes[child].pad_top = pad_top;
+                                                    boxes[child].pad_bottom = pad_bottom;
+                                                    boxes[child].margin_top = mt;
+                                                    boxes[child].margin_bottom = mb;
+                                                    boxes[child].margin_top_auto = mt_auto;
+                                                    boxes[child].margin_bottom_auto = mb_auto;
+                                                    boxes[child].min_content_height = min_h;
+                                                    boxes[child].has_max_height = has_max_h;
+                                                    boxes[child].max_content_height = max_h;
+                                                    boxes[child].flex_has_basis_h = has_basis_h;
+                                                    boxes[child].flex_basis_h = basis_h;
+                                                    items[count].node_id = child;
+                                                    items[count].grow = style.style.flex_grow as u64;
+                                                    items[count].shrink = style.style.flex_shrink as u64;
+                                                    metas[count] = FlexMeta {
+                                                        inset_left: inset_left,
+                                                        inset_h: inset_h,
+                                                        inset_v: inset_v,
+                                                        ml: ml,
+                                                        mr: mr,
+                                                        mt: mt,
+                                                        mb: mb,
+                                                        ml_auto: ml_auto,
+                                                        mr_auto: mr_auto,
+                                                        mt_auto: mt_auto,
+                                                        mb_auto: mb_auto,
+                                                        min_w: min_w,
+                                                        has_max_w: has_max_w,
+                                                        max_w: max_w,
+                                                        min_h: min_h,
+                                                        has_max_h: has_max_h,
+                                                        max_h: max_h,
+                                                        is_empty: empty_child,
+                                                        definite_h: definite_h,
+                                                        content_h: content_h,
+                                                        has_basis_h: has_basis_h,
+                                                        basis_h: basis_h
+                                                    };
+                                                    gather_flex_children(
+                                                        container_id,
+                                                        nodes,
+                                                        bytes,
+                                                        styles,
+                                                        boxes,
+                                                        items,
+                                                        metas,
+                                                        node.next,
+                                                        count + 1,
+                                                        viewport_width,
+                                                        viewport_height,
+                                                        fixture,
+                                                        remaining - 1
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    total
+}
+
+machine setup_row_items(
+    styles: @[|computed|::Row],
+    items: @mutable [|flex|::Item],
+    metas: @[FlexMeta],
+    count: u64,
+    index: u64,
+    avail_w: u64,
+    viewport_width: u64,
+    viewport_height: u64,
+    hyp_sum: u64
+) -> u64
+    requires count <= items.length, count <= metas.length, index <= count, avail_w <= LIMIT, viewport_width <= LIMIT, viewport_height <= LIMIT
+    terminates by count - index
+    reaches none
+{
+    let result: u64 = match {
+        hyp_sum > LIMIT -> LIMIT + 1,
+        index == count -> hyp_sum,
+        _ -> {
+            let id: u64 = items[index].node_id;
+            match id >= styles.length {
+                true -> LIMIT + 1,
+                false -> {
+                    let s: |declarations|::Style = styles[id].style;
+                    let m: FlexMeta = metas[index];
+                    let border_box: bool8 = s.box_sizing in |declarations|::BoxSizing::BorderBox;
+                    let basis_auto: bool8 = s.flex_basis in |size|::Length::Auto;
+                    let width_auto: bool8 = s.width in |size|::Length::Auto;
+                    match basis_auto && width_auto && !m.is_empty {
+                        true -> LIMIT + 1,
+                        false -> {
+                            let raw_base: u64 = match {
+                                !basis_auto -> resolve_length(s.flex_basis, avail_w, viewport_width, viewport_height),
+                                !width_auto -> resolve_length(s.width, avail_w, viewport_width, viewport_height),
+                                _ -> 0
+                            };
+                            match raw_base > LIMIT || m.min_w > LIMIT || m.max_w > LIMIT || m.inset_h > LIMIT || m.ml > LIMIT || m.mr > LIMIT {
+                                true -> LIMIT + 1,
+                                false -> {
+                                    let base_w: u64 = match {
+                                        basis_auto && width_auto -> 0,
+                                        border_box -> clamp_sub(raw_base, m.inset_h),
+                                        _ -> raw_base
+                                    };
+                                    let hyp: u64 = clamp_bounds(base_w, m.min_w, m.has_max_w, m.max_w);
+                                    let outer: u64 = hyp + m.inset_h + m.ml + m.mr;
+                                    items[index].base = base_w;
+                                    items[index].min_size = m.min_w;
+                                    items[index].has_max = m.has_max_w;
+                                    items[index].max_size = m.max_w;
+                                    items[index].inset = m.inset_h;
+                                    items[index].margin_start = m.ml;
+                                    items[index].margin_end = m.mr;
+                                    items[index].margin_start_auto = m.ml_auto;
+                                    items[index].margin_end_auto = m.mr_auto;
+                                    match outer > LIMIT || hyp_sum + outer > LIMIT {
+                                        true -> LIMIT + 1,
+                                        false ->
+                                            setup_row_items(styles, items, metas, count, index + 1, avail_w, viewport_width, viewport_height, hyp_sum + outer)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine check_row_shrink_auto_min(
+    styles: @[|computed|::Row],
+    items: @[|flex|::Item],
+    metas: @[FlexMeta],
+    count: u64,
+    index: u64
+) -> bool8
+    requires count <= items.length, count <= metas.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let id: u64 = items[index].node_id;
+            match id >= styles.length {
+                true -> false,
+                false -> {
+                    let s: |declarations|::Style = styles[id].style;
+                    let m: FlexMeta = metas[index];
+                    match !m.is_empty && (s.min_width in |size|::Length::Auto) && items[index].shrink > 0 {
+                        true -> false,
+                        false -> check_row_shrink_auto_min(styles, items, metas, count, index + 1)
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine commit_row_items(
+    container_id: u64,
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    items: @[|flex|::Item],
+    metas: @[FlexMeta],
+    count: u64,
+    index: u64
+) -> bool8
+    requires container_id < boxes.length, styles.length == boxes.length, count <= items.length, count <= metas.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let id: u64 = items[index].node_id;
+            match id >= boxes.length {
+                true -> false,
+                false -> {
+                    let c_style: |declarations|::Style = styles[container_id].style;
+                    let c_box: Box = boxes[container_id];
+                    let s: |declarations|::Style = styles[id].style;
+                    let m: FlexMeta = metas[index];
+                    let cw: u64 = items[index].final_size;
+                    let x: u64 = items[index].position;
+                    match cw > LIMIT || m.inset_h > LIMIT || cw + m.inset_h > LIMIT || x > LIMIT || m.inset_left > LIMIT || x + m.inset_left > LIMIT {
+                        true -> false,
+                        false -> {
+                            let stretch_h: bool8 = |flex|::wants_stretch(
+                                c_style.align_items,
+                                s.align_self,
+                                s.height in |size|::Length::Auto,
+                                m.mt_auto,
+                                m.mb_auto
+                            );
+                            boxes[id].width = cw + m.inset_h;
+                            boxes[id].content_width = cw;
+                            boxes[id].x = x;
+                            boxes[id].content_x = x + m.inset_left;
+                            match c_box.definite_height && stretch_h {
+                                true ->
+                                    match c_box.content_height > LIMIT || m.mt > LIMIT || m.mb > LIMIT || m.inset_v > LIMIT || m.min_h > LIMIT
+                                            || m.max_h > LIMIT {
+                                        true -> false,
+                                        false -> {
+                                            let target_h: u64 = clamp_sub(c_box.content_height, m.mt + m.mb + m.inset_v);
+                                            let ch: u64 = clamp_bounds(target_h, m.min_h, m.has_max_h, m.max_h);
+                                            boxes[id].definite_height = true;
+                                            boxes[id].content_height = ch;
+                                            boxes[id].flex_stretch_h = false;
+                                            commit_row_items(container_id, styles, boxes, items, metas, count, index + 1)
+                                        }
+                                    },
+                                false -> {
+                                    boxes[id].definite_height = m.definite_h;
+                                    boxes[id].content_height = m.content_h;
+                                    boxes[id].flex_stretch_h = stretch_h;
+                                    commit_row_items(container_id, styles, boxes, items, metas, count, index + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine commit_col_widths(
+    container_id: u64,
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    items: @mutable [|flex|::Item],
+    metas: @[FlexMeta],
+    count: u64,
+    index: u64,
+    viewport_width: u64,
+    viewport_height: u64,
+    all_definite: bool8
+) -> u64
+    requires container_id < boxes.length, styles.length == boxes.length, count <= items.length, count <= metas.length, index <= count, viewport_width <= LIMIT, viewport_height <= LIMIT
+    terminates by count - index
+    reaches none
+{
+    // Return 0 on failure, 1 when all items have definite vertical base, 2 otherwise.
+    let result: u64 = match index == count {
+        true ->
+            match all_definite {
+                true -> 1,
+                false -> 2
+            },
+        false -> {
+            let id: u64 = items[index].node_id;
+            match id >= boxes.length {
+                true -> 0,
+                false -> {
+                    let c_style: |declarations|::Style = styles[container_id].style;
+                    let c_box: Box = boxes[container_id];
+                    let avail_w: u64 = c_box.content_width;
+                    let s: |declarations|::Style = styles[id].style;
+                    let m: FlexMeta = metas[index];
+                    let border_box: bool8 = s.box_sizing in |declarations|::BoxSizing::BorderBox;
+                    let width_auto: bool8 = s.width in |size|::Length::Auto;
+                    let stretch_w: bool8 = |flex|::wants_stretch(c_style.align_items, s.align_self, width_auto, m.ml_auto, m.mr_auto);
+                    match {
+                        avail_w > LIMIT || c_box.content_x > LIMIT -> 0,
+                        m.min_w > LIMIT || m.max_w > LIMIT || m.inset_left > LIMIT || m.inset_h > LIMIT || m.ml > LIMIT || m.mr > LIMIT -> 0,
+                        width_auto && !stretch_w && !m.is_empty -> 0,
+                        _ -> {
+                            let raw_w: u64 = match width_auto {
+                                true -> 0,
+                                false -> resolve_length(s.width, avail_w, viewport_width, viewport_height)
+                            };
+                            match raw_w > LIMIT {
+                                true -> 0,
+                                false -> {
+                                    let tentative_w: u64 = match {
+                                        !width_auto ->
+                                            match border_box {
+                                                true -> clamp_sub(raw_w, m.inset_h),
+                                                false -> raw_w
+                                            },
+                                        stretch_w -> clamp_sub(clamp_sub(avail_w, m.ml + m.mr), m.inset_h),
+                                        _ -> 0
+                                    };
+                                    let cw: u64 = clamp_bounds(tentative_w, m.min_w, m.has_max_w, m.max_w);
+                                    match cw + m.inset_h > LIMIT {
+                                        true -> 0,
+                                        false -> {
+                                            let bw: u64 = cw + m.inset_h;
+                                            let cross: |flex|::CrossPos = |flex|::align_cross(
+                                                avail_w,
+                                                bw,
+                                                m.ml,
+                                                m.mr,
+                                                m.ml_auto,
+                                                m.mr_auto,
+                                                c_style.align_items,
+                                                s.align_self
+                                            );
+                                            match !cross.ok || cross.offset > LIMIT || c_box.content_x + cross.offset > LIMIT {
+                                                true -> 0,
+                                                false -> {
+                                                    let x: u64 = c_box.content_x + cross.offset;
+                                                    match x + m.inset_left > LIMIT {
+                                                        true -> 0,
+                                                        false -> {
+                                                            boxes[id].width = bw;
+                                                            boxes[id].content_width = cw;
+                                                            boxes[id].x = x;
+                                                            boxes[id].content_x = x + m.inset_left;
+                                                            let has_def: bool8 = m.has_basis_h || m.definite_h;
+                                                            let base_h: u64 = match {
+                                                                m.has_basis_h -> m.basis_h,
+                                                                m.definite_h -> m.content_h,
+                                                                _ -> 0
+                                                            };
+                                                            items[index].base = base_h;
+                                                            items[index].min_size = m.min_h;
+                                                            items[index].has_max = m.has_max_h;
+                                                            items[index].max_size = m.max_h;
+                                                            items[index].inset = m.inset_v;
+                                                            items[index].margin_start = m.mt;
+                                                            items[index].margin_end = m.mb;
+                                                            items[index].margin_start_auto = m.mt_auto;
+                                                            items[index].margin_end_auto = m.mb_auto;
+                                                            boxes[id].definite_height = m.definite_h;
+                                                            boxes[id].content_height = m.content_h;
+                                                            let next_def: bool8 = all_definite && has_def && (m.is_empty || !(s.min_height in |size|::Length::Auto));
+                                                            commit_col_widths(
+                                                                container_id,
+                                                                styles,
+                                                                boxes,
+                                                                items,
+                                                                metas,
+                                                                count,
+                                                                index + 1,
+                                                                viewport_width,
+                                                                viewport_height,
+                                                                next_def
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine write_col_definite_heights(
+    boxes: @mutable [Box],
+    items: @[|flex|::Item],
+    count: u64,
+    index: u64
+) -> bool8
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let id: u64 = items[index].node_id;
+            match id >= boxes.length {
+                true -> false,
+                false -> {
+                    boxes[id].definite_height = true;
+                    boxes[id].content_height = items[index].final_size;
+                    write_col_definite_heights(boxes, items, count, index + 1)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine prepare_flex_children(
+    container_id: u64,
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    viewport_width: u64,
+    viewport_height: u64,
+    fixture: |declarations|::Face
+) -> bool8
+    requires container_id < nodes.length, nodes.length == styles.length, nodes.length == boxes.length, viewport_width <= LIMIT, viewport_height <= LIMIT
+    reaches none
+{
+    mutable items: [|flex|::Item; 128];
+    mutable metas: [FlexMeta; 128];
+    let count: u64 = gather_flex_children(
+        container_id,
+        nodes,
+        bytes,
+        styles,
+        boxes,
+        @mutable items[..],
+        @mutable metas[..],
+        nodes[container_id].first,
+        0,
+        viewport_width,
+        viewport_height,
+        fixture,
+        nodes.length
+    );
+    let c_style: |declarations|::Style = styles[container_id].style;
+    let c_box: Box = boxes[container_id];
+    let row_gap: u64 = match c_style.row_gap {
+        |size|::Length::Percent { millionths as _ } ->
+            match c_box.definite_height && c_box.content_height <= LIMIT {
+                true -> resolve_length(c_style.row_gap, c_box.content_height, viewport_width, viewport_height),
+                false -> 0
+            },
+        _ -> resolve_length(c_style.row_gap, 0, viewport_width, viewport_height)
+    };
+    let ok: bool8 = match {
+        count > |flex|::MAX_ITEMS || row_gap > LIMIT || c_box.content_width > LIMIT || c_box.content_x > LIMIT -> false,
+        _ -> {
+            boxes[container_id].flex_row_gap = row_gap;
+            match {
+                count == 0 -> true,
+                is_row_dir(c_style.flex_direction) -> {
+                    let col_gap: u64 = resolve_length(c_style.column_gap, c_box.content_width, viewport_width, viewport_height);
+                    let gap_count: u64 = count - 1;
+                    match col_gap > LIMIT || (gap_count > 0 && col_gap > LIMIT / gap_count) {
+                        true -> false,
+                        false -> {
+                            let hyp_sum: u64 = setup_row_items(
+                                styles,
+                                @mutable items[..],
+                                @metas[..],
+                                count,
+                                0,
+                                c_box.content_width,
+                                viewport_width,
+                                viewport_height,
+                                0
+                            );
+                            let total_gaps: u64 = gap_count * col_gap;
+                            match hyp_sum > LIMIT || hyp_sum + total_gaps > LIMIT {
+                                true -> false,
+                                false -> {
+                                    let shrinking: bool8 = hyp_sum + total_gaps > c_box.content_width;
+                                    match shrinking && !check_row_shrink_auto_min(styles, @items[..], @metas[..], count, 0) {
+                                        true -> false,
+                                        false ->
+                                            |flex|::resolve_lengths(@mutable items[..], count, c_box.content_width, col_gap) && |flex|::place_main(
+                                                @mutable items[..],
+                                                count,
+                                                c_box.content_width,
+                                                col_gap,
+                                                c_box.content_x,
+                                                c_style.justify_content,
+                                                is_reverse_dir(c_style.flex_direction)
+                                            ) && commit_row_items(container_id, styles, boxes, @items[..], @metas[..], count, 0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ -> {
+                    let col_mode: u64 = commit_col_widths(
+                        container_id,
+                        styles,
+                        boxes,
+                        @mutable items[..],
+                        @metas[..],
+                        count,
+                        0,
+                        viewport_width,
+                        viewport_height,
+                        true
+                    );
+                    let parent_id: u64 = nodes[container_id].parent;
+                    let col_h_final: bool8 = !c_box.flex_item || (parent_id < nodes.length && (is_row_dir(styles[parent_id].style.flex_direction)
+                        || boxes[parent_id].flex_col_sized));
+                    match {
+                        col_mode == 0 -> false,
+                        col_mode == 1 && c_box.definite_height && col_h_final && c_box.content_height <= LIMIT ->
+                            match |flex|::resolve_lengths(@mutable items[..], count, c_box.content_height, row_gap) {
+                                true -> {
+                                    boxes[container_id].flex_col_sized = true;
+                                    write_col_definite_heights(boxes, @items[..], count, 0)
+                                },
+                                false -> false
+                            },
+                        _ -> true
                     }
                 }
             }
@@ -388,7 +1294,15 @@ machine widths(
                 true -> {
                     let parent: Box = boxes[node.parent];
                     boxes[id].previous = previous;
-                    match prepare(node, bytes, styles[id], parent, viewport_width, viewport_height, fixture, @mutable boxes[id]) {
+                    let prepared: bool8 = match boxes[id].flex_item {
+                        true -> true,
+                        false -> prepare(node, bytes, styles[id], parent, viewport_width, viewport_height, fixture, @mutable boxes[id])
+                    };
+                    let flex_ok: bool8 = match prepared && boxes[id].visible && boxes[id].is_flex {
+                        true -> prepare_flex_children(id, nodes, bytes, styles, boxes, viewport_width, viewport_height, fixture),
+                        false -> prepared
+                    };
+                    match flex_ok {
                         true -> widths(nodes, bytes, styles, boxes, styles[id].next, id, viewport_width, viewport_height, fixture, remaining - 1),
                         false -> 0
                     }
@@ -521,6 +1435,342 @@ machine fold_into_parent(
     ok
 }
 
+machine row_max_cross(
+    nodes: @[|tree|::Node],
+    boxes: @[Box],
+    child: u64,
+    best: u64,
+    remaining: u64
+) -> u64
+    requires nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let result: u64 = match {
+        best > LIMIT -> LIMIT + 1,
+        child == 0 -> best,
+        child >= nodes.length || remaining == 0 -> LIMIT + 1,
+        !boxes[child].visible -> row_max_cross(nodes, boxes, nodes[child].next, best, remaining - 1),
+        _ -> {
+            let b: Box = boxes[child];
+            match b.height > LIMIT || b.margin_top > LIMIT || b.margin_bottom > LIMIT {
+                true -> LIMIT + 1,
+                false -> {
+                    let outer: u64 = b.height + b.margin_top + b.margin_bottom;
+                    match outer > LIMIT {
+                        true -> LIMIT + 1,
+                        false -> {
+                            let next_best: u64 = match outer > best {
+                                true -> outer,
+                                false -> best
+                            };
+                            row_max_cross(nodes, boxes, nodes[child].next, next_best, remaining - 1)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine stretch_row_children(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    child: u64,
+    line_cross: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length, nodes.length == boxes.length, line_cross <= LIMIT
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        child == 0 -> true,
+        child >= nodes.length || remaining == 0 -> false,
+        !boxes[child].visible || !boxes[child].flex_stretch_h -> stretch_row_children(nodes, styles, boxes, nodes[child].next, line_cross, remaining - 1),
+        _ -> {
+            let b: Box = boxes[child];
+            let b_top: u64 = styles[child].style.border_top_width as u64;
+            let b_bottom: u64 = styles[child].style.border_bottom_width as u64;
+            match b.pad_top > LIMIT || b.pad_bottom > LIMIT || b_top > LIMIT || b_bottom > LIMIT || b.margin_top > LIMIT || b.margin_bottom > LIMIT
+                    || b.min_content_height > LIMIT || b.max_content_height > LIMIT {
+                true -> false,
+                false -> {
+                    let inset_v: u64 = b.pad_top + b_top + b.pad_bottom + b_bottom;
+                    match inset_v > LIMIT {
+                        true -> false,
+                        false -> {
+                            let target: u64 = clamp_sub(line_cross, b.margin_top + b.margin_bottom + inset_v);
+                            let ch: u64 = clamp_bounds(target, b.min_content_height, b.has_max_height, b.max_content_height);
+                            match ch + inset_v > LIMIT {
+                                true -> false,
+                                false -> {
+                                    boxes[child].content_height = ch;
+                                    boxes[child].height = ch + inset_v;
+                                    stretch_row_children(nodes, styles, boxes, nodes[child].next, line_cross, remaining - 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine gather_col_items(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[Box],
+    items: @mutable [|flex|::Item],
+    child: u64,
+    count: u64,
+    pre_sized: bool8,
+    remaining: u64
+) -> u64
+    requires nodes.length == styles.length, nodes.length == boxes.length, items.length == |flex|::MAX_ITEMS
+    terminates by remaining
+    reaches none
+{
+    let fail: u64 = |flex|::MAX_ITEMS + 1;
+    let total: u64 = match {
+        child == 0 -> count,
+        child >= nodes.length || remaining == 0 -> fail,
+        !boxes[child].visible -> gather_col_items(nodes, styles, boxes, items, nodes[child].next, count, pre_sized, remaining - 1),
+        count >= |flex|::MAX_ITEMS -> fail,
+        _ -> {
+            let b: Box = boxes[child];
+            let s: |declarations|::Style = styles[child].style;
+            let b_top: u64 = s.border_top_width as u64;
+            let b_bottom: u64 = s.border_bottom_width as u64;
+            match b.height > LIMIT || b.content_height > LIMIT || b.auto_content_height > LIMIT || b.min_content_height > LIMIT || b.max_content_height > LIMIT
+                    || b.flex_basis_h > LIMIT || b.pad_top > LIMIT || b.pad_bottom > LIMIT || b_top > LIMIT || b_bottom > LIMIT || b.margin_top > LIMIT
+                    || b.margin_bottom > LIMIT {
+                true -> fail,
+                false -> {
+                    let inset_v: u64 = b.pad_top + b_top + b.pad_bottom + b_bottom;
+                    match inset_v > LIMIT {
+                        true -> fail,
+                        false -> {
+                            let base_h: u64 = match {
+                                pre_sized -> clamp_sub(b.height, inset_v),
+                                b.flex_has_basis_h -> b.flex_basis_h,
+                                b.definite_height -> b.content_height,
+                                _ -> clamp_sub(b.height, inset_v)
+                            };
+                            let auto_min_raw: u64 = match b.definite_height && b.content_height < b.auto_content_height {
+                                true -> b.content_height,
+                                false -> b.auto_content_height
+                            };
+                            let auto_min: u64 = match b.has_max_height && auto_min_raw > b.max_content_height {
+                                true -> b.max_content_height,
+                                false -> auto_min_raw
+                            };
+                            let min_h: u64 = match !pre_sized && (s.min_height in |size|::Length::Auto) {
+                                true -> auto_min,
+                                false -> b.min_content_height
+                            };
+                            items[count] = |flex|::Item {
+                                node_id: child,
+                                base: base_h,
+                                min_size: min_h,
+                                has_max: b.has_max_height,
+                                max_size: b.max_content_height,
+                                grow: s.flex_grow as u64,
+                                shrink: s.flex_shrink as u64,
+                                inset: inset_v,
+                                margin_start: b.margin_top,
+                                margin_end: b.margin_bottom,
+                                margin_start_auto: b.margin_top_auto,
+                                margin_end_auto: b.margin_bottom_auto,
+                                frozen: false,
+                                violation: items[count].violation,
+                                final_size: clamp_sub(b.height, inset_v),
+                                position: 0
+                            };
+                            gather_col_items(nodes, styles, boxes, items, nodes[child].next, count + 1, pre_sized, remaining - 1)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    total
+}
+
+machine sum_col_hypothetical(
+    items: @[|flex|::Item],
+    count: u64,
+    index: u64,
+    total: u64
+) -> u64
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let result: u64 = match {
+        total > LIMIT -> LIMIT + 1,
+        index == count -> total,
+        _ -> {
+            let item: |flex|::Item = items[index];
+            match item.base > LIMIT || item.min_size > LIMIT || item.max_size > LIMIT || item.inset > LIMIT || item.margin_start > LIMIT || item.margin_end > LIMIT {
+                true -> LIMIT + 1,
+                false -> {
+                    let hyp: u64 = clamp_bounds(item.base, item.min_size, item.has_max, item.max_size);
+                    let outer: u64 = hyp + item.inset + item.margin_start + item.margin_end;
+                    match outer > LIMIT || total > LIMIT - outer {
+                        true -> LIMIT + 1,
+                        false -> sum_col_hypothetical(items, count, index + 1, total + outer)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine commit_col_heights(
+    boxes: @mutable [Box],
+    items: @[|flex|::Item],
+    count: u64,
+    index: u64
+) -> bool8
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let item: |flex|::Item = items[index];
+            let id: u64 = item.node_id;
+            match id >= boxes.length || item.final_size > LIMIT || item.inset > LIMIT || item.final_size + item.inset > LIMIT {
+                true -> false,
+                false -> {
+                    boxes[id].content_height = item.final_size;
+                    boxes[id].height = item.final_size + item.inset;
+                    commit_col_heights(boxes, items, count, index + 1)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine finish_flex_heights(
+    id: u64,
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box]
+) -> bool8
+    requires id < nodes.length, nodes.length == styles.length, nodes.length == boxes.length
+    reaches none
+{
+    let box: Box = boxes[id];
+    let s: |declarations|::Style = styles[id].style;
+    let b_top: u64 = s.border_top_width as u64;
+    let b_bottom: u64 = s.border_bottom_width as u64;
+    let ok: bool8 = match {
+        box.pad_top > LIMIT || box.pad_bottom > LIMIT || b_top > LIMIT || b_bottom > LIMIT -> false,
+        box.content_height > LIMIT || box.min_content_height > LIMIT || box.max_content_height > LIMIT || box.flex_row_gap > LIMIT -> false,
+        _ -> {
+            let inset_v: u64 = box.pad_top + b_top + box.pad_bottom + b_bottom;
+            match inset_v > LIMIT {
+                true -> false,
+                false ->
+                    match is_row_dir(s.flex_direction) {
+                        true -> {
+                            let max_cross: u64 = row_max_cross(nodes, @boxes[..], nodes[id].first, 0, nodes.length);
+                            match max_cross > LIMIT {
+                                true -> false,
+                                false -> {
+                                    let content_h: u64 = match box.definite_height {
+                                        true -> box.content_height,
+                                        false -> clamp_bounds(max_cross, box.min_content_height, box.has_max_height, box.max_content_height)
+                                    };
+                                    match content_h + inset_v > LIMIT {
+                                        true -> false,
+                                        false -> {
+                                            boxes[id].content_height = content_h;
+                                            boxes[id].auto_content_height = max_cross;
+                                            boxes[id].height = content_h + inset_v;
+                                            true
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        false -> {
+                            mutable items: [|flex|::Item; 128];
+                            let count: u64 = gather_col_items(
+                                nodes,
+                                styles,
+                                @boxes[..],
+                                @mutable items[..],
+                                nodes[id].first,
+                                0,
+                                box.flex_col_sized,
+                                nodes.length
+                            );
+                            match count > |flex|::MAX_ITEMS {
+                                true -> false,
+                                false -> {
+                                    let gap_count: u64 = match count > 0 {
+                                        true -> count - 1,
+                                        false -> 0
+                                    };
+                                    match gap_count > 0 && box.flex_row_gap > LIMIT / gap_count {
+                                        true -> false,
+                                        false -> {
+                                            let total_gaps: u64 = gap_count * box.flex_row_gap;
+                                            match box.flex_col_sized {
+                                                true ->
+                                                    match box.content_height + inset_v > LIMIT {
+                                                        true -> false,
+                                                        false -> {
+                                                            boxes[id].auto_content_height = box.content_height;
+                                                            boxes[id].height = box.content_height + inset_v;
+                                                            true
+                                                        }
+                                                    },
+                                                false -> {
+                                                    let hyp_sum: u64 = sum_col_hypothetical(@items[..], count, 0, total_gaps);
+                                                    match hyp_sum > LIMIT {
+                                                        true -> false,
+                                                        false -> {
+                                                            let content_h: u64 = match box.definite_height {
+                                                                true -> box.content_height,
+                                                                false ->
+                                                                    clamp_bounds(hyp_sum, box.min_content_height, box.has_max_height, box.max_content_height)
+                                                            };
+                                                            match content_h + inset_v > LIMIT {
+                                                                true -> false,
+                                                                false -> {
+                                                                    boxes[id].content_height = content_h;
+                                                                    boxes[id].auto_content_height = hyp_sum;
+                                                                    boxes[id].height = content_h + inset_v;
+                                                                    true
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    ok
+}
+
 machine heights(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
@@ -540,6 +1790,7 @@ machine heights(
             let box: Box = boxes[id];
             let parent: u64 = nodes[id].parent;
             let is_root: bool8 = parent == 0;
+            let is_bfc: bool8 = is_root || box.flex_item;
             let mt: u64 = box.margin_top;
             let mb: u64 = box.margin_bottom;
             let pad_top: u64 = box.pad_top;
@@ -552,6 +1803,24 @@ machine heights(
                 pad_top + b_top > LIMIT || pad_bottom + b_bottom > LIMIT -> false,
                 box.height > LIMIT || box.content_height > LIMIT || box.min_content_height > LIMIT || box.max_content_height > LIMIT || box.in_height > LIMIT || box.in_carry > LIMIT || box.in_trail > LIMIT ->
                     false,
+                box.is_flex ->
+                    match finish_flex_heights(id, nodes, styles, boxes) {
+                        false -> false,
+                        true -> {
+                            boxes[id].through = false;
+                            boxes[id].out_top = mt;
+                            boxes[id].out_bottom = mb;
+                            boxes[id].self_top = mt;
+                            let folded: bool8 = match is_bfc {
+                                true -> true,
+                                false -> fold_into_parent(@mutable boxes[parent], boxes[id].height, false, mt, mb)
+                            };
+                            match folded {
+                                true -> heights(nodes, styles, boxes, box.previous, remaining - 1),
+                                false -> false
+                            }
+                        }
+                    },
                 _ -> {
                     let inset_top: u64 = pad_top + b_top;
                     let inset_bottom: u64 = pad_bottom + b_bottom;
@@ -578,21 +1847,21 @@ machine heights(
                                 true -> box.height,
                                 false -> box.in_height
                             };
-                            let join_top: bool8 = !is_root && inset_top == 0;
+                            let join_top: bool8 = !is_bfc && inset_top == 0;
                             let top_in: u64 = match join_top {
                                 true -> 0,
                                 false -> lead
                             };
-                            let through: bool8 = !has_content && !is_root && inset_top == 0 && inset_bottom == 0 && min_content_h == 0 && (height_auto
+                            let through: bool8 = !has_content && !is_bfc && inset_top == 0 && inset_bottom == 0 && min_content_h == 0 && (height_auto
                                 || fixed_content_h == 0);
                             let auto_joined_h: u64 = match {
                                 through -> 0,
                                 has_content -> top_in + inner_h,
-                                is_root -> lead,
+                                is_bfc -> lead,
                                 _ -> 0
                             };
                             let clamped_by_max: bool8 = has_max_h && auto_joined_h > max_content_h;
-                            let join_bottom: bool8 = !is_root && inset_bottom == 0 && height_auto && min_content_h == 0 && !clamped_by_max;
+                            let join_bottom: bool8 = !is_bfc && inset_bottom == 0 && height_auto && min_content_h == 0 && !clamped_by_max;
                             let self_top: u64 = match join_top {
                                 true -> max_margin(mt, lead),
                                 false -> mt
@@ -613,7 +1882,7 @@ machine heights(
                             let raw_auto_h: u64 = match {
                                 through -> 0,
                                 has_content -> top_in + inner_h + bot_in,
-                                is_root || (!join_top && !join_bottom) -> lead,
+                                is_bfc || (!join_top && !join_bottom) -> lead,
                                 _ -> 0
                             };
                             match raw_auto_h > LIMIT {
@@ -628,12 +1897,13 @@ machine heights(
                                         true -> false,
                                         false -> {
                                             let height: u64 = content_h + inset_v;
+                                            boxes[id].auto_content_height = raw_auto_h;
                                             boxes[id].height = height;
                                             boxes[id].through = through;
                                             boxes[id].out_top = out_top;
                                             boxes[id].out_bottom = out_bottom;
                                             boxes[id].self_top = self_top;
-                                            let folded: bool8 = match is_root {
+                                            let folded: bool8 = match is_bfc {
                                                 true -> true,
                                                 false -> fold_into_parent(@mutable boxes[parent], height, through, out_top, out_bottom)
                                             };
@@ -647,6 +1917,163 @@ machine heights(
                             }
                         }
                     }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine place_row_cross_offsets(
+    container_id: u64,
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    child: u64,
+    remaining: u64
+) -> bool8
+    requires container_id < boxes.length, nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        child == 0 -> true,
+        child >= nodes.length || remaining == 0 -> false,
+        !boxes[child].visible -> place_row_cross_offsets(container_id, nodes, styles, boxes, nodes[child].next, remaining - 1),
+        _ -> {
+            let c_box: Box = boxes[container_id];
+            let c_style: |declarations|::Style = styles[container_id].style;
+            let b: Box = boxes[child];
+            let s: |declarations|::Style = styles[child].style;
+            let b_top: u64 = s.border_top_width as u64;
+            match c_box.content_y > LIMIT || c_box.content_height > LIMIT || b.height > LIMIT || b.margin_top > LIMIT || b.margin_bottom > LIMIT
+                    || b.pad_top > LIMIT || b_top > LIMIT || b.pad_top + b_top > LIMIT {
+                true -> false,
+                false -> {
+                    let cross: |flex|::CrossPos = |flex|::align_cross(
+                        c_box.content_height,
+                        b.height,
+                        b.margin_top,
+                        b.margin_bottom,
+                        b.margin_top_auto,
+                        b.margin_bottom_auto,
+                        c_style.align_items,
+                        s.align_self
+                    );
+                    let inset_top: u64 = b.pad_top + b_top;
+                    match !cross.ok || cross.offset > LIMIT || c_box.content_y + cross.offset > LIMIT {
+                        true -> false,
+                        false -> {
+                            let y: u64 = c_box.content_y + cross.offset;
+                            match y + inset_top > LIMIT || y + b.height > LIMIT {
+                                true -> false,
+                                false -> {
+                                    boxes[child].y = y;
+                                    boxes[child].content_y = y + inset_top;
+                                    place_row_cross_offsets(container_id, nodes, styles, boxes, nodes[child].next, remaining - 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine commit_col_offsets(
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    items: @[|flex|::Item],
+    count: u64,
+    index: u64
+) -> bool8
+    requires styles.length == boxes.length, count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let item: |flex|::Item = items[index];
+            let id: u64 = item.node_id;
+            match id >= boxes.length {
+                true -> false,
+                false -> {
+                    let b: Box = boxes[id];
+                    let b_top: u64 = styles[id].style.border_top_width as u64;
+                    match item.position > LIMIT || b.height > LIMIT || b.pad_top > LIMIT || b_top > LIMIT || b.pad_top + b_top > LIMIT {
+                        true -> false,
+                        false -> {
+                            let inset_top: u64 = b.pad_top + b_top;
+                            match item.position + inset_top > LIMIT || item.position + b.height > LIMIT {
+                                true -> false,
+                                false -> {
+                                    boxes[id].y = item.position;
+                                    boxes[id].content_y = item.position + inset_top;
+                                    commit_col_offsets(styles, boxes, items, count, index + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine place_flex_offsets(
+    id: u64,
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box]
+) -> bool8
+    requires id < nodes.length, nodes.length == styles.length, nodes.length == boxes.length
+    reaches none
+{
+    let c_style: |declarations|::Style = styles[id].style;
+    let c_box: Box = boxes[id];
+    let ok: bool8 = match is_row_dir(c_style.flex_direction) {
+        true ->
+            match c_box.content_height > LIMIT {
+                true -> false,
+                false ->
+                    stretch_row_children(nodes, styles, boxes, nodes[id].first, c_box.content_height, nodes.length) && place_row_cross_offsets(
+                        id,
+                        nodes,
+                        styles,
+                        boxes,
+                        nodes[id].first,
+                        nodes.length
+                    )
+            },
+        false -> {
+            mutable items: [|flex|::Item; 128];
+            let count: u64 = gather_col_items(nodes, styles, @boxes[..], @mutable items[..], nodes[id].first, 0, c_box.flex_col_sized, nodes.length);
+            match count > |flex|::MAX_ITEMS || c_box.content_height > LIMIT || c_box.flex_row_gap > LIMIT || c_box.content_y > LIMIT {
+                true -> false,
+                false -> {
+                    let sized_ok: bool8 = match c_box.flex_col_sized {
+                        true -> true,
+                        false ->
+                            |flex|::resolve_lengths(@mutable items[..], count, c_box.content_height, c_box.flex_row_gap) && commit_col_heights(
+                                boxes,
+                                @items[..],
+                                count,
+                                0
+                            )
+                    };
+                    sized_ok && |flex|::place_main(
+                        @mutable items[..],
+                        count,
+                        c_box.content_height,
+                        c_box.flex_row_gap,
+                        c_box.content_y,
+                        c_style.justify_content,
+                        is_reverse_dir(c_style.flex_direction)
+                    ) && commit_col_offsets(styles, boxes, @items[..], count, 0)
                 }
             }
         }
@@ -669,6 +2096,24 @@ machine offsets(
         id == 0 -> true,
         id >= nodes.length || remaining == 0 -> false,
         !boxes[id].visible -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
+        boxes[id].flex_item ->
+            match boxes[id].glyph_start == boxes[id].glyph_end || (boxes[id].content_x % 64 == 0 && boxes[id].content_y % 64 == 0) {
+                false -> false,
+                true -> {
+                    boxes[id].cursor = boxes[id].content_y;
+                    boxes[id].placed = false;
+                    boxes[id].pending_margin = 0;
+                    boxes[id].collapse_top = false;
+                    let flex_ok: bool8 = match boxes[id].is_flex {
+                        true -> place_flex_offsets(id, nodes, styles, boxes),
+                        false -> true
+                    };
+                    match flex_ok {
+                        true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
+                        false -> false
+                    }
+                }
+            },
         _ -> {
             let parent: u64 = nodes[id].parent;
             let is_root: bool8 = parent == 0;
@@ -708,7 +2153,7 @@ machine offsets(
                                     boxes[id].cursor = content_y;
                                     boxes[id].placed = false;
                                     boxes[id].pending_margin = 0;
-                                    boxes[id].collapse_top = !is_root && inset_top == 0;
+                                    boxes[id].collapse_top = !is_root && !boxes[id].is_flex && inset_top == 0;
                                     match {
                                         is_root -> {},
                                         through -> {
@@ -720,7 +2165,14 @@ machine offsets(
                                             boxes[parent].pending_margin = out_bottom;
                                         }
                                     };
-                                    offsets(nodes, styles, boxes, styles[id].next, remaining - 1)
+                                    let flex_ok: bool8 = match boxes[id].is_flex {
+                                        true -> place_flex_offsets(id, nodes, styles, boxes),
+                                        false -> true
+                                    };
+                                    match flex_ok {
+                                        true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
+                                        false -> false
+                                    }
                                 }
                             }
                         }

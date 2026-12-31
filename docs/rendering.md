@@ -34,11 +34,11 @@ on native and Psi. The computed-value examples use the same red parent color
 as the fixtures. Each executable also runs 37 local color checks, 73 declaration
 checks and 24 sizing checks.
 The declaration tests exercise inline `color`, `background-color`, `display`,
-`box-sizing`, `margin`, `padding` and `border` values, source order, `!important`,
+`box-sizing`, `margin`, `padding`, `border` and Flexbox values, source order, `!important`,
 inheritance and recovery after invalid syntax. A flag reports rejected
 declarations. Recovery stops beyond 64 nested blocks.
 
-### Inline dimensions, margins, padding, borders and box-sizing
+### Inline dimensions, margins, padding, borders, box-sizing and Flexbox
 
 Computed rows retain `width`, `min-width`, `max-width`, `height`, `min-height`,
 `max-height`, `margin-{top,right,bottom,left}` (plus
@@ -50,7 +50,15 @@ lengths in units of 1/64 CSS pixel, or relative lengths (`%`, `vw`, `vh` up to
 `border-{top,right,bottom,left}-{width,style,color}` (plus the `border-width`,
 `border-style`, `border-color`, `border-{top,right,bottom,left}` and `border`
 shorthands) for `none`, `hidden` and `solid` borders, and `box-sizing` accepts
-`content-box` (initial) or `border-box`. Supported length inputs include
+`content-box` (initial) or `border-box`. Flexbox properties accept
+`display: flex`, `flex-direction` (`row`, `row-reverse`, `column`,
+`column-reverse`), `flex-wrap: nowrap`, `justify-content` (`flex-start`,
+`flex-end`, `center`, `space-between`, `space-around`, `space-evenly`),
+`align-items` (`stretch`, `flex-start`, `flex-end`, `center`), `align-self`
+(`auto`, `stretch`, `flex-start`, `flex-end`, `center`), `gap` (1–2 values),
+`row-gap`, `column-gap`, `flex-grow`, `flex-shrink`, `flex-basis` and the
+`flex` shorthand (`none`, `auto`, `initial`, `inherit`, `unset`, and 1- to
+3-token forms per CSS Flexbox Level 1 §7.1.1). Supported length inputs include
 decimal `px`, `%`, `vw`, `vh`, unitless zero, `inherit`, `initial` and `unset`;
 `max-width` and `max-height` accept `none` and reject `auto`, while `min-width`
 and `min-height` accept `auto` and reject `none`;
@@ -76,9 +84,20 @@ self-collapse) while tracking border-box
 coordinates (`x`, `y`, `width`, `height`) alongside content-box origin and
 width (`content_x`, `content_y`, `content_width`) so backgrounds and
 non-overlapping solid border strips paint the border box while child blocks and
-text lay out inside the content box. Adjacent nonzero borders of different
-colors fail closed on PNG output until antialiased miter joins are implemented.
-The `style` command still prints only colors and declaration status.
+text lay out inside the content box. Single-line Flexbox containers
+([flex.omg](../source/subsystems/layout/flex.omg) and
+[blocks.omg](../source/subsystems/layout/blocks.omg)) establish a flex
+formatting context (suppressing container self-collapse and item margin
+collapse), run CSS Flexbox Level 1 §9.7 flexible length resolution with exact
+1/64px subpixel residual distribution for up to 128 items per container,
+propagate finalized nested container heights top-down, and apply main-axis
+`auto` margins, `justify-content`, `gap` and cross-axis `align-items`/`align-self`
+alignment. Multi-line `flex-wrap: wrap`/`wrap-reverse`, `align-items: baseline`,
+`order`, intrinsic max-content auto-width sizing of non-empty flex items, and
+negative-coordinate overflow alignments fail closed with exit 65. Adjacent
+nonzero borders of different colors fail closed on PNG output until antialiased
+miter joins are implemented. The `style` command still prints only colors and
+declaration status.
 
 ### Compound selectors
 
@@ -861,9 +880,13 @@ and up to 1,024 flat rules in total. Rules support compound selectors as well
 as complex selectors combining descendant (whitespace), child (`>`), adjacent
 sibling (`+`) and subsequent sibling (`~`) combinators (up to 128 compounds per
 complex rule). The supported properties are `color`, `background-color`,
-single-color `background`, `width`, `height`, `margin` (and side longhands),
-`padding` (and side longhands), `box-sizing`, solid `border` (and
-side/component longhands) and `display` with `none` or `block`. Each property is selected by importance, inline priority,
+single-color `background`, `width`, `min-width`, `max-width`, `height`,
+`min-height`, `max-height`, `margin` (and side longhands), `padding` (and side
+longhands), `box-sizing`, solid `border` (and side/component longhands),
+`display` (`none`, `block`, `flex`), and single-line Flexbox properties
+(`flex-direction`, `flex-wrap: nowrap`, `justify-content`, `align-items`,
+`align-self`, `gap`, `row-gap`, `column-gap`, `flex-grow`, `flex-shrink`,
+`flex-basis`, `flex`). Each property is selected by importance, inline priority,
 selector specificity and document order. Later sheets can style earlier
 elements. A quoted selector operand such as `[title="}"]` can contain braces
 and comment markers. Escaped braces inside a class or ID also leave the rule
