@@ -257,8 +257,28 @@ explicit box display, negative `line-height`, `text-align: justify`,
 unsupported `vertical-align` values (`sub`/`super`/lengths), Ahem `line-height`
 `< 20px` or odd half-leading, fractional Ahem `text-align` pixel origins, and
 non-default `text-align` or non-20px `line-height` on DejaVu Sans Latin text
-runs fail closed with exit 65. The `style` command still prints only colors and
-declaration status.
+runs fail closed with exit 65. CSS Transforms Level 1/2 `transform` (`none`,
+`inherit`, `initial`, `unset`, `!important`, `var()`, and up to 8 chained
+functions: `translate()`, `translateX()`, `translateY()`, `translate3d(..., 0)`,
+non-negative `scale()`/`scaleX()`/`scaleY()` with numbers or percentages, and
+axis-aligned `matrix(a, 0, 0, d, e, f)`) and `transform-origin` (1-, 2-, and
+zero-Z 3-value keywords, lengths, percentages, `em`/`rem`, and `calc()`) are
+supported across declarations ([transform.omg](../source/subsystems/css/transform.omg)),
+layout ([blocks.omg](../source/subsystems/layout/blocks.omg)), paint order
+([paint_order.omg](../source/subsystems/graphics/paint_order.omg)), and rasterization
+([raster.omg](../source/subsystems/graphics/raster.omg)). Non-`none` transforms
+establish a stacking context and act as the containing block for both
+`position: absolute` and `position: fixed` descendants; chained and nested
+axis-aligned affine transforms compose in exact fixed-point without altering
+surrounding flow layout, `scale(0)` collapses boxes and suppresses subtree
+painting, and pure translations support borders, `border-radius`, `box-shadow`,
+`linear-gradient()`, `overflow: hidden`, `opacity`, and integer-aligned text.
+Winning `rotate*()`, `skew*()`, `perspective()`, 3D Z transforms or origins,
+negative scales, non-axis-aligned `matrix()`, more than 8 transform functions,
+negative visual coordinates, and non-unit scaling of text, `border-radius`,
+`box-shadow`, `linear-gradient()`, or fractional scaled borders fail closed
+with exit 65. The `style` command still prints only colors and declaration
+status.
 
 ### Compound selectors
 

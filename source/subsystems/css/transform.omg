@@ -1,0 +1,1168 @@
+use subsystems/css/size.omg;
+use subsystems/css/syntax.omg;
+use subsystems/infra/ascii.omg;
+
+// Pure-Omega CSS Transforms Level 1/2 `transform` and `transform-origin`
+// parser and font-unit resolver. Supports axis-aligned 2D translate, scale,
+// and matrix operations bounded to 8 operations per list; unsupported
+// transforms (rotation, skew, perspective, 3D, negative scale) produce an
+// explicit Unsupported value so they participate in the cascade and fail
+// closed if they win.
+
+public const SCALE_ONE: i64 = 1000000;
+const MAX_NUM_MILLIONTHS: i64 = 1000000000000;
+
+public data OpKind [copy] {
+    case Translate;
+    case Scale;
+    case Matrix;
+}
+
+public data Op [copy] {
+    kind: OpKind;
+    tx: |size|::Length;
+    ty: |size|::Length;
+    sx: i64;
+    sy: i64;
+    mtx: i64;
+    mty: i64;
+}
+
+public data TransformList [copy] {
+    active: bool8;
+    count: u8;
+    ops: [Op; 8];
+}
+
+public data SpecifiedTransform [copy] {
+    case Unset;
+    case Inherit;
+    case NoneVal;
+    case Ops(value: TransformList);
+    case Unsupported;
+}
+
+public data ParsedTransform [copy] {
+    ok: bool8;
+    value: SpecifiedTransform;
+    important: bool8;
+}
+
+public data Origin [copy] {
+    x: |size|::Length;
+    y: |size|::Length;
+}
+
+public data SpecifiedOrigin [copy] {
+    case Unset;
+    case Inherit;
+    case Explicit(value: Origin);
+    case Unsupported;
+}
+
+public data ParsedOrigin [copy] {
+    ok: bool8;
+    value: SpecifiedOrigin;
+    important: bool8;
+}
+
+public machine empty_op(
+) -> Op
+    reaches none
+{
+    Op {
+        kind: OpKind::Translate,
+        tx: |size|::Length::Fixed { units: 0 },
+        ty: |size|::Length::Fixed { units: 0 },
+        sx: SCALE_ONE,
+        sy: SCALE_ONE,
+        mtx: 0,
+        mty: 0
+    }
+}
+
+public machine none_transform(
+) -> TransformList
+    reaches none
+{
+    let zero: Op = empty_op();
+    TransformList {
+        active: false,
+        count: 0,
+        ops: [zero, zero, zero, zero, zero, zero, zero, zero]
+    }
+}
+
+public machine default_origin(
+) -> Origin
+    reaches none
+{
+    Origin {
+        x: |size|::Length::Percent { millionths: 50000000 },
+        y: |size|::Length::Percent { millionths: 50000000 }
+    }
+}
+
+machine equal_lower(
+    token: @[u8],
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    |ascii|::matches_lower(token, expected, 0)
+}
+
+machine find_top_bang(
+    input: @[u8],
+    index: u64,
+    depth: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let pos: u64 = match {
+        index == input.length -> input.length,
+        depth == 0 && input[index] == 33 -> index,
+        input[index] == 47 && index + 1 < input.length && input[index + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, index);
+            match after > index {
+                true -> find_top_bang(input, after, depth),
+                false -> input.length
+            }
+        },
+        input[index] == 40 ->
+            match depth < 64 {
+                true -> find_top_bang(input, index + 1, depth + 1),
+                false -> input.length
+            },
+        input[index] == 41 ->
+            match depth > 0 {
+                true -> find_top_bang(input, index + 1, depth - 1),
+                false -> find_top_bang(input, index + 1, 0)
+            },
+        _ -> find_top_bang(input, index + 1, depth)
+    };
+    pos
+}
+
+data BangSplit [copy] {
+    ok: bool8;
+    body_end: u64;
+    important: bool8;
+}
+
+machine split_important(
+    input: @[u8]
+) -> BangSplit
+    ensures result.body_end <= input.length
+    reaches none
+{
+    let bang: u64 = find_top_bang(input, 0, 0);
+    let result: BangSplit = match bang == input.length {
+        true -> BangSplit { ok: true, body_end: input.length, important: false },
+        false -> {
+            let after_bang: u64 = |syntax|::skip(input, bang + 1);
+            let word_end: u64 = scan_word_end(input, after_bang);
+            let tail: u64 = |syntax|::skip(input, word_end);
+            match tail == input.length && equal_lower(@input[after_bang..word_end], "important") {
+                true -> BangSplit { ok: true, body_end: bang, important: true },
+                false -> BangSplit { ok: false, body_end: 0, important: false }
+            }
+        }
+    };
+    result
+}
+
+machine scan_word_end(
+    input: @[u8],
+    index: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let stop: u64 = match {
+        index == input.length -> index,
+        input[index] == 32 || input[index] == 9 || input[index] == 10 || input[index] == 12 || input[index] == 13 || input[index] == 40 || input[index] == 41 || input[index] == 44 || input[index] == 33 ->
+            index,
+        input[index] == 47 && index + 1 < input.length && input[index + 1] == 42 -> index,
+        _ -> scan_word_end(input, index + 1)
+    };
+    stop
+}
+
+machine scan_paren_end(
+    input: @[u8],
+    index: u64,
+    depth: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let stop: u64 = match {
+        index == input.length || depth == 0 -> index,
+        input[index] == 40 ->
+            match depth < 64 {
+                true -> scan_paren_end(input, index + 1, depth + 1),
+                false -> input.length
+            },
+        input[index] == 41 -> scan_paren_end(input, index + 1, depth - 1),
+        _ -> scan_paren_end(input, index + 1, depth)
+    };
+    stop
+}
+
+machine scan_component_end(
+    input: @[u8],
+    index: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let stop: u64 = match {
+        index == input.length -> index,
+        input[index] == 32 || input[index] == 9 || input[index] == 10 || input[index] == 12 || input[index] == 13 || input[index] == 44 || input[index] == 33 ->
+            index,
+        input[index] == 47 && index + 1 < input.length && input[index + 1] == 42 -> index,
+        input[index] == 40 -> scan_paren_end(input, index + 1, 1),
+        _ -> scan_component_end(input, index + 1)
+    };
+    stop
+}
+
+machine trim_end(
+    input: @[u8],
+    stop: u64
+) -> u64
+    requires stop <= input.length
+    ensures result <= stop
+    terminates by stop
+    reaches none
+{
+    let next: u64 = match {
+        stop == 0 -> 0,
+        input[stop - 1] == 32 || input[stop - 1] == 9 || input[stop - 1] == 10 || input[stop - 1] == 12 || input[stop - 1] == 13 -> trim_end(input, stop - 1),
+        _ -> stop
+    };
+    next
+}
+
+// Find the next top-level comma inside an argument list (outside nested parens).
+machine find_comma(
+    input: @[u8],
+    index: u64,
+    depth: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let pos: u64 = match {
+        index == input.length -> input.length,
+        depth == 0 && input[index] == 44 -> index,
+        input[index] == 47 && index + 1 < input.length && input[index + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, index);
+            match after > index {
+                true -> find_comma(input, after, depth),
+                false -> input.length
+            }
+        },
+        input[index] == 40 ->
+            match depth < 64 {
+                true -> find_comma(input, index + 1, depth + 1),
+                false -> input.length
+            },
+        input[index] == 41 ->
+            match depth > 0 {
+                true -> find_comma(input, index + 1, depth - 1),
+                false -> input.length
+            },
+        _ -> find_comma(input, index + 1, depth)
+    };
+    pos
+}
+
+data NumResult [copy] {
+    ok: bool8;
+    value: i64;
+}
+
+machine parse_decimal_digits(
+    input: @[u8],
+    index: u64,
+    whole: i64,
+    frac: i64,
+    frac_scale: i64,
+    saw_dot: bool8,
+    saw_digit: bool8,
+    negative: bool8
+) -> NumResult
+    requires index <= input.length, whole >= 0, whole <= 1000000, frac >= 0, frac <= 1000000, frac_scale >= 0, frac_scale <= 100000
+    terminates by input.length - index
+    reaches none
+{
+    let result: NumResult = match {
+        index == input.length ->
+            match !saw_digit {
+                true -> NumResult { ok: false, value: 0 },
+                false -> {
+                    let mag: i64 = whole * 1000000 + frac;
+                    match mag > MAX_NUM_MILLIONTHS {
+                        true -> NumResult { ok: false, value: 0 },
+                        false ->
+                            match negative {
+                                true -> NumResult { ok: true, value: 0 - mag },
+                                false -> NumResult { ok: true, value: mag }
+                            }
+                    }
+                }
+            },
+        input[index] == 46 ->
+            match saw_dot {
+                true -> NumResult { ok: false, value: 0 },
+                false -> parse_decimal_digits(input, index + 1, whole, frac, frac_scale, true, saw_digit, negative)
+            },
+        input[index] >= 48 && input[index] <= 57 -> {
+            let d: i64 = (input[index] - 48) as i64;
+            match saw_dot {
+                false ->
+                    match whole > 99999 {
+                        true -> NumResult { ok: false, value: 0 },
+                        false -> parse_decimal_digits(input, index + 1, whole * 10 + d, frac, frac_scale, false, true, negative)
+                    },
+                true -> {
+                    let next_frac: i64 = match frac_scale > 0 && frac + d * frac_scale <= 1000000 {
+                        true -> frac + d * frac_scale,
+                        false -> frac
+                    };
+                    let next_scale: i64 = frac_scale / 10;
+                    parse_decimal_digits(input, index + 1, whole, next_frac, next_scale, true, true, negative)
+                }
+            }
+        },
+        _ -> NumResult { ok: false, value: 0 }
+    };
+    result
+}
+
+// Parse a CSS <number> into signed millionths (1.0 = 1_000_000).
+machine parse_signed_number(
+    input: @[u8]
+) -> NumResult
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, 0);
+    let stop: u64 = trim_end(input, input.length);
+    let result: NumResult = match start >= stop {
+        true -> NumResult { ok: false, value: 0 },
+        false -> {
+            let slice: @[u8] = @input[start..stop];
+            match {
+                slice[0] == 45 -> parse_decimal_digits(slice, 1, 0, 0, 100000, false, false, true),
+                slice[0] == 43 -> parse_decimal_digits(slice, 1, 0, 0, 100000, false, false, false),
+                _ -> parse_decimal_digits(slice, 0, 0, 0, 100000, false, false, false)
+            }
+        }
+    };
+    result
+}
+
+// Parse a CSS <number> or <percentage> for scale() (50% = 500_000).
+machine parse_scale_arg(
+    input: @[u8]
+) -> NumResult
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, 0);
+    let stop: u64 = trim_end(input, input.length);
+    let result: NumResult = match start >= stop {
+        true -> NumResult { ok: false, value: 0 },
+        false -> {
+            let slice: @[u8] = @input[start..stop];
+            match slice.length >= 2 && slice[slice.length - 1] == 37 {
+                true -> {
+                    let parsed: NumResult = parse_signed_number(@slice[..slice.length - 1]);
+                    match parsed.ok {
+                        true -> NumResult { ok: true, value: parsed.value / 100 },
+                        false -> NumResult { ok: false, value: 0 }
+                    }
+                },
+                false -> parse_signed_number(slice)
+            }
+        }
+    };
+    result
+}
+
+machine parse_signed_length_trimmed(
+    input: @[u8]
+) -> |size|::Specified
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, 0);
+    let stop: u64 = trim_end(input, input.length);
+    let result: |size|::Specified = match start >= stop {
+        true -> |size|::Specified::Invalid,
+        false -> {
+            let slice: @[u8] = @input[start..stop];
+            match slice.length >= 2 && slice[0] == 43 && slice[1] != 43 && slice[1] != 45 {
+                true -> |size|::parse_signed_length(@slice[1..]),
+                false -> |size|::parse_signed_length(slice)
+            }
+        }
+    };
+    result
+}
+
+machine is_zero_non_percent_length(
+    len: |size|::Length
+) -> i8
+    reaches none
+{
+    // 1 = valid zero length, 0 = valid non-zero length (unsupported Z), -1 = percentage (invalid Z)
+    let state: i8 = match len {
+        |size|::Length::Fixed { units } ->
+            match units == 0 {
+                true -> 1,
+                false -> 0
+            },
+        |size|::Length::Percent { millionths as _ } -> -1,
+        |size|::Length::Vw { millionths } ->
+            match millionths == 0 {
+                true -> 1,
+                false -> 0
+            },
+        |size|::Length::Vh { millionths } ->
+            match millionths == 0 {
+                true -> 1,
+                false -> 0
+            },
+        |size|::Length::Vmin { millionths } ->
+            match millionths == 0 {
+                true -> 1,
+                false -> 0
+            },
+        |size|::Length::Vmax { millionths } ->
+            match millionths == 0 {
+                true -> 1,
+                false -> 0
+            },
+        |size|::Length::Em { millionths } ->
+            match millionths == 0 {
+                true -> 1,
+                false -> 0
+            },
+        |size|::Length::Rem { millionths } ->
+            match millionths == 0 {
+                true -> 1,
+                false -> 0
+            },
+        |size|::Length::Calc { px, pct, vw, vh, vmin, vmax, em, rem } ->
+            match {
+                pct != 0 -> -1,
+                px == 0 && vw == 0 && vh == 0 && vmin == 0 && vmax == 0 && em == 0 && rem == 0 -> 1,
+                _ -> 0
+            },
+        _ -> -1
+    };
+    state
+}
+
+data OpParse [copy] {
+    case Ready(op: Op);
+    case Unsupported;
+    case Invalid;
+}
+
+machine is_known_unsupported_fn(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    equal_lower(name, "rotate") || equal_lower(name, "rotatex") || equal_lower(name, "rotatey") || equal_lower(name, "rotatez") || equal_lower(name, "rotate3d")
+        || equal_lower(name, "skew") || equal_lower(name, "skewx") || equal_lower(name, "skewy") || equal_lower(name, "perspective") || equal_lower(
+        name,
+        "translatez"
+    ) || equal_lower(name, "scalez") || equal_lower(name, "scale3d") || equal_lower(name, "matrix3d")
+}
+
+machine parse_matrix_args(
+    args: @[u8]
+) -> OpParse
+    reaches none
+{
+    let c1: u64 = find_comma(args, 0, 0);
+    let result: OpParse = match c1 >= args.length {
+        true -> OpParse::Invalid,
+        false -> {
+            let c2: u64 = find_comma(args, c1 + 1, 0);
+            match c2 >= args.length {
+                true -> OpParse::Invalid,
+                false -> {
+                    let c3: u64 = find_comma(args, c2 + 1, 0);
+                    match c3 >= args.length {
+                        true -> OpParse::Invalid,
+                        false -> {
+                            let c4: u64 = find_comma(args, c3 + 1, 0);
+                            match c4 >= args.length {
+                                true -> OpParse::Invalid,
+                                false -> {
+                                    let c5: u64 = find_comma(args, c4 + 1, 0);
+                                    match c5 >= args.length {
+                                        true -> OpParse::Invalid,
+                                        false -> {
+                                            let c6: u64 = find_comma(args, c5 + 1, 0);
+                                            match c6 < args.length {
+                                                true -> OpParse::Invalid,
+                                                false -> {
+                                                    let a: NumResult = parse_signed_number(@args[0..c1]);
+                                                    let b: NumResult = parse_signed_number(@args[c1 + 1..c2]);
+                                                    let c: NumResult = parse_signed_number(@args[c2 + 1..c3]);
+                                                    let d: NumResult = parse_signed_number(@args[c3 + 1..c4]);
+                                                    let e: NumResult = parse_signed_number(@args[c4 + 1..c5]);
+                                                    let f: NumResult = parse_signed_number(@args[c5 + 1..]);
+                                                    match {
+                                                        !a.ok || !b.ok || !c.ok || !d.ok || !e.ok || !f.ok -> OpParse::Invalid,
+                                                        b.value != 0 || c.value != 0 || a.value < 0 || d.value < 0 -> OpParse::Unsupported,
+                                                        _ ->
+                                                            OpParse::Ready {
+                                                                op: Op {
+                                                                    kind: OpKind::Matrix,
+                                                                    tx: |size|::Length::Fixed { units: 0 },
+                                                                    ty: |size|::Length::Fixed { units: 0 },
+                                                                    sx: a.value,
+                                                                    sy: d.value,
+                                                                    mtx: e.value,
+                                                                    mty: f.value
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine parse_one_fn(
+    name: @[u8],
+    args: @[u8]
+) -> OpParse
+    reaches none
+{
+    let trimmed_start: u64 = |syntax|::skip(args, 0);
+    let trimmed_end: u64 = trim_end(args, args.length);
+    let result: OpParse = match {
+        trimmed_start >= trimmed_end -> OpParse::Invalid,
+        equal_lower(name, "translate") -> {
+            let c1: u64 = find_comma(args, 0, 0);
+            match c1 == args.length {
+                true ->
+                    match parse_signed_length_trimmed(args) {
+                        |size|::Specified::Explicit { length as lx } ->
+                            OpParse::Ready {
+                                op: Op {
+                                    kind: OpKind::Translate,
+                                    tx: lx,
+                                    ty: |size|::Length::Fixed { units: 0 },
+                                    sx: SCALE_ONE,
+                                    sy: SCALE_ONE,
+                                    mtx: 0,
+                                    mty: 0
+                                }
+                            },
+                        _ -> OpParse::Invalid
+                    },
+                false -> {
+                    let c2: u64 = find_comma(args, c1 + 1, 0);
+                    match c2 < args.length {
+                        true -> OpParse::Invalid,
+                        false ->
+                            match parse_signed_length_trimmed(@args[0..c1]) {
+                                |size|::Specified::Explicit { length as lx } ->
+                                    match parse_signed_length_trimmed(@args[c1 + 1..]) {
+                                        |size|::Specified::Explicit { length as ly } ->
+                                            OpParse::Ready {
+                                                op: Op {
+                                                    kind: OpKind::Translate,
+                                                    tx: lx,
+                                                    ty: ly,
+                                                    sx: SCALE_ONE,
+                                                    sy: SCALE_ONE,
+                                                    mtx: 0,
+                                                    mty: 0
+                                                }
+                                            },
+                                        _ -> OpParse::Invalid
+                                    },
+                                _ -> OpParse::Invalid
+                            }
+                    }
+                }
+            }
+        },
+        equal_lower(name, "translatex") -> {
+            let c1: u64 = find_comma(args, 0, 0);
+            match c1 < args.length {
+                true -> OpParse::Invalid,
+                false ->
+                    match parse_signed_length_trimmed(args) {
+                        |size|::Specified::Explicit { length as lx } ->
+                            OpParse::Ready {
+                                op: Op {
+                                    kind: OpKind::Translate,
+                                    tx: lx,
+                                    ty: |size|::Length::Fixed { units: 0 },
+                                    sx: SCALE_ONE,
+                                    sy: SCALE_ONE,
+                                    mtx: 0,
+                                    mty: 0
+                                }
+                            },
+                        _ -> OpParse::Invalid
+                    }
+            }
+        },
+        equal_lower(name, "translatey") -> {
+            let c1: u64 = find_comma(args, 0, 0);
+            match c1 < args.length {
+                true -> OpParse::Invalid,
+                false ->
+                    match parse_signed_length_trimmed(args) {
+                        |size|::Specified::Explicit { length as ly } ->
+                            OpParse::Ready {
+                                op: Op {
+                                    kind: OpKind::Translate,
+                                    tx: |size|::Length::Fixed { units: 0 },
+                                    ty: ly,
+                                    sx: SCALE_ONE,
+                                    sy: SCALE_ONE,
+                                    mtx: 0,
+                                    mty: 0
+                                }
+                            },
+                        _ -> OpParse::Invalid
+                    }
+            }
+        },
+        equal_lower(name, "translate3d") -> {
+            let c1: u64 = find_comma(args, 0, 0);
+            match c1 >= args.length {
+                true -> OpParse::Invalid,
+                false -> {
+                    let c2: u64 = find_comma(args, c1 + 1, 0);
+                    match c2 >= args.length {
+                        true -> OpParse::Invalid,
+                        false -> {
+                            let c3: u64 = find_comma(args, c2 + 1, 0);
+                            match c3 < args.length {
+                                true -> OpParse::Invalid,
+                                false ->
+                                    match parse_signed_length_trimmed(@args[0..c1]) {
+                                        |size|::Specified::Explicit { length as lx } ->
+                                            match parse_signed_length_trimmed(@args[c1 + 1..c2]) {
+                                                |size|::Specified::Explicit { length as ly } ->
+                                                    match parse_signed_length_trimmed(@args[c2 + 1..]) {
+                                                        |size|::Specified::Explicit { length as lz } -> {
+                                                            let z_state: i8 = is_zero_non_percent_length(lz);
+                                                            match {
+                                                                z_state == 1 ->
+                                                                    OpParse::Ready {
+                                                                        op: Op {
+                                                                            kind: OpKind::Translate,
+                                                                            tx: lx,
+                                                                            ty: ly,
+                                                                            sx: SCALE_ONE,
+                                                                            sy: SCALE_ONE,
+                                                                            mtx: 0,
+                                                                            mty: 0
+                                                                        }
+                                                                    },
+                                                                z_state == 0 -> OpParse::Unsupported,
+                                                                _ -> OpParse::Invalid
+                                                            }
+                                                        },
+                                                        _ -> OpParse::Invalid
+                                                    },
+                                                _ -> OpParse::Invalid
+                                            },
+                                        _ -> OpParse::Invalid
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        equal_lower(name, "scale") -> {
+            let c1: u64 = find_comma(args, 0, 0);
+            match c1 == args.length {
+                true -> {
+                    let s: NumResult = parse_scale_arg(args);
+                    match {
+                        !s.ok -> OpParse::Invalid,
+                        s.value < 0 -> OpParse::Unsupported,
+                        _ ->
+                            OpParse::Ready {
+                                op: Op {
+                                    kind: OpKind::Scale,
+                                    tx: |size|::Length::Fixed { units: 0 },
+                                    ty: |size|::Length::Fixed { units: 0 },
+                                    sx: s.value,
+                                    sy: s.value,
+                                    mtx: 0,
+                                    mty: 0
+                                }
+                            }
+                    }
+                },
+                false -> {
+                    let c2: u64 = find_comma(args, c1 + 1, 0);
+                    match c2 < args.length {
+                        true -> OpParse::Invalid,
+                        false -> {
+                            let sx: NumResult = parse_scale_arg(@args[0..c1]);
+                            let sy: NumResult = parse_scale_arg(@args[c1 + 1..]);
+                            match {
+                                !sx.ok || !sy.ok -> OpParse::Invalid,
+                                sx.value < 0 || sy.value < 0 -> OpParse::Unsupported,
+                                _ ->
+                                    OpParse::Ready {
+                                        op: Op {
+                                            kind: OpKind::Scale,
+                                            tx: |size|::Length::Fixed { units: 0 },
+                                            ty: |size|::Length::Fixed { units: 0 },
+                                            sx: sx.value,
+                                            sy: sy.value,
+                                            mtx: 0,
+                                            mty: 0
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        equal_lower(name, "scalex") -> {
+            let c1: u64 = find_comma(args, 0, 0);
+            match c1 < args.length {
+                true -> OpParse::Invalid,
+                false -> {
+                    let sx: NumResult = parse_scale_arg(args);
+                    match {
+                        !sx.ok -> OpParse::Invalid,
+                        sx.value < 0 -> OpParse::Unsupported,
+                        _ ->
+                            OpParse::Ready {
+                                op: Op {
+                                    kind: OpKind::Scale,
+                                    tx: |size|::Length::Fixed { units: 0 },
+                                    ty: |size|::Length::Fixed { units: 0 },
+                                    sx: sx.value,
+                                    sy: SCALE_ONE,
+                                    mtx: 0,
+                                    mty: 0
+                                }
+                            }
+                    }
+                }
+            }
+        },
+        equal_lower(name, "scaley") -> {
+            let c1: u64 = find_comma(args, 0, 0);
+            match c1 < args.length {
+                true -> OpParse::Invalid,
+                false -> {
+                    let sy: NumResult = parse_scale_arg(args);
+                    match {
+                        !sy.ok -> OpParse::Invalid,
+                        sy.value < 0 -> OpParse::Unsupported,
+                        _ ->
+                            OpParse::Ready {
+                                op: Op {
+                                    kind: OpKind::Scale,
+                                    tx: |size|::Length::Fixed { units: 0 },
+                                    ty: |size|::Length::Fixed { units: 0 },
+                                    sx: SCALE_ONE,
+                                    sy: sy.value,
+                                    mtx: 0,
+                                    mty: 0
+                                }
+                            }
+                    }
+                }
+            }
+        },
+        equal_lower(name, "matrix") -> parse_matrix_args(args),
+        is_known_unsupported_fn(name) -> OpParse::Unsupported,
+        _ -> OpParse::Invalid
+    };
+    result
+}
+
+// Returns: 0 = invalid, 1 = ready, 2 = unsupported
+machine parse_fn_list(
+    input: @[u8],
+    index: u64,
+    out: @mutable TransformList,
+    saw_unsupported: bool8
+) -> u8
+    requires index <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, index);
+    let status: u8 = match start == input.length {
+        true ->
+            match {
+                !out.active && !saw_unsupported -> 0,
+                saw_unsupported -> 2,
+                _ -> 1
+            },
+        false -> {
+            let name_end: u64 = scan_word_end(input, start);
+            match name_end == start || name_end >= input.length || input[name_end] != 40 {
+                true -> 0,
+                false -> {
+                    let close_after: u64 = scan_paren_end(input, name_end + 1, 1);
+                    match close_after <= name_end + 1 || close_after > input.length || input[close_after - 1] != 41 {
+                        true -> 0,
+                        false -> {
+                            let name: @[u8] = @input[start..name_end];
+                            let args: @[u8] = @input[name_end + 1..close_after - 1];
+                            match parse_one_fn(name, args) {
+                                OpParse::Invalid -> 0,
+                                OpParse::Unsupported -> parse_fn_list(input, close_after, out, true),
+                                OpParse::Ready { op } -> {
+                                    let count: u64 = out.count as u64;
+                                    match count >= 8 {
+                                        true -> parse_fn_list(input, close_after, out, true),
+                                        false -> {
+                                            out.ops[count] = op;
+                                            out.count = (count + 1) as u8;
+                                            out.active = true;
+                                            parse_fn_list(input, close_after, out, saw_unsupported)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+public machine parse_transform(
+    input: @[u8]
+) -> ParsedTransform
+    reaches none
+{
+    let split: BangSplit = split_important(input);
+    let result: ParsedTransform = match !split.ok {
+        true -> ParsedTransform {
+                ok: false,
+                value: SpecifiedTransform::Unset,
+                important: false
+            },
+        false -> {
+            let body: @[u8] = @input[..split.body_end];
+            let start: u64 = |syntax|::skip(body, 0);
+            let stop: u64 = trim_end(body, body.length);
+            match start >= stop {
+                true -> ParsedTransform {
+                        ok: false,
+                        value: SpecifiedTransform::Unset,
+                        important: false
+                    },
+                false -> {
+                    let trimmed: @[u8] = @body[start..stop];
+                    match {
+                        equal_lower(trimmed, "none") || equal_lower(trimmed, "initial") || equal_lower(trimmed, "unset") ->
+                            ParsedTransform {
+                                ok: true,
+                                value: SpecifiedTransform::NoneVal,
+                                important: split.important
+                            },
+                        equal_lower(trimmed, "inherit") -> ParsedTransform {
+                                ok: true,
+                                value: SpecifiedTransform::Inherit,
+                                important: split.important
+                            },
+                        _ -> {
+                            mutable list: TransformList = none_transform();
+                            let status: u8 = parse_fn_list(trimmed, 0, @mutable list, false);
+                            match status {
+                                1 -> ParsedTransform {
+                                        ok: true,
+                                        value: SpecifiedTransform::Ops { value: list },
+                                        important: split.important
+                                    },
+                                2 -> ParsedTransform {
+                                        ok: true,
+                                        value: SpecifiedTransform::Unsupported,
+                                        important: split.important
+                                    },
+                                _ -> ParsedTransform {
+                                        ok: false,
+                                        value: SpecifiedTransform::Unset,
+                                        important: false
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Origin token classification:
+// 0 = invalid, 1 = left, 2 = right, 3 = top, 4 = bottom, 5 = center, 6 = length/pct
+data OriginToken [copy] {
+    kind: u8;
+    length: |size|::Length;
+}
+
+machine classify_origin_token(
+    tok: @[u8]
+) -> OriginToken
+    reaches none
+{
+    let result: OriginToken = match {
+        equal_lower(tok, "left") -> OriginToken { kind: 1, length: |size|::Length::Percent { millionths: 0 } },
+        equal_lower(tok, "right") -> OriginToken {
+                kind: 2,
+                length: |size|::Length::Percent { millionths: 100000000 }
+            },
+        equal_lower(tok, "top") -> OriginToken { kind: 3, length: |size|::Length::Percent { millionths: 0 } },
+        equal_lower(tok, "bottom") -> OriginToken {
+                kind: 4,
+                length: |size|::Length::Percent { millionths: 100000000 }
+            },
+        equal_lower(tok, "center") -> OriginToken {
+                kind: 5,
+                length: |size|::Length::Percent { millionths: 50000000 }
+            },
+        _ ->
+            match parse_signed_length_trimmed(tok) {
+                |size|::Specified::Explicit { length } -> OriginToken { kind: 6, length: length },
+                _ -> OriginToken { kind: 0, length: |size|::Length::Fixed { units: 0 } }
+            }
+    };
+    result
+}
+
+machine combine_origin_pair(
+    first: OriginToken,
+    second: OriginToken
+) -> SpecifiedOrigin
+    reaches none
+{
+    let is_h1: bool8 = first.kind == 1 || first.kind == 2;
+    let is_v1: bool8 = first.kind == 3 || first.kind == 4;
+    let is_h2: bool8 = second.kind == 1 || second.kind == 2;
+    let is_v2: bool8 = second.kind == 3 || second.kind == 4;
+    let result: SpecifiedOrigin = match {
+        first.kind == 0 || second.kind == 0 -> SpecifiedOrigin::Unset,
+        (is_h1 && is_h2) || (is_v1 && is_v2) -> SpecifiedOrigin::Unset,
+        is_v1 && (is_h2 || second.kind == 5) -> SpecifiedOrigin::Explicit { value: Origin { x: second.length, y: first.length } },
+        is_v1 -> SpecifiedOrigin::Unset,
+        is_h2 ->
+            match first.kind == 5 {
+                true -> SpecifiedOrigin::Explicit { value: Origin { x: second.length, y: first.length } },
+                false -> SpecifiedOrigin::Unset
+            },
+        _ -> SpecifiedOrigin::Explicit { value: Origin { x: first.length, y: second.length } }
+    };
+    result
+}
+
+public machine parse_origin(
+    input: @[u8]
+) -> ParsedOrigin
+    reaches none
+{
+    let split: BangSplit = split_important(input);
+    let result: ParsedOrigin = match !split.ok {
+        true -> ParsedOrigin { ok: false, value: SpecifiedOrigin::Unset, important: false },
+        false -> {
+            let body: @[u8] = @input[..split.body_end];
+            let s1: u64 = |syntax|::skip(body, 0);
+            let e1: u64 = scan_component_end(body, s1);
+            match s1 >= e1 {
+                true -> ParsedOrigin { ok: false, value: SpecifiedOrigin::Unset, important: false },
+                false -> {
+                    let t1: @[u8] = @body[s1..e1];
+                    let s2: u64 = |syntax|::skip(body, e1);
+                    match s2 == body.length {
+                        true ->
+                            match {
+                                equal_lower(t1, "initial") || equal_lower(t1, "unset") ->
+                                    ParsedOrigin {
+                                        ok: true,
+                                        value: SpecifiedOrigin::Explicit { value: default_origin() },
+                                        important: split.important
+                                    },
+                                equal_lower(t1, "inherit") -> ParsedOrigin {
+                                        ok: true,
+                                        value: SpecifiedOrigin::Inherit,
+                                        important: split.important
+                                    },
+                                _ -> {
+                                    let tok1: OriginToken = classify_origin_token(t1);
+                                    match {
+                                        tok1.kind == 0 -> ParsedOrigin { ok: false, value: SpecifiedOrigin::Unset, important: false },
+                                        tok1.kind == 3 || tok1.kind == 4 ->
+                                            ParsedOrigin {
+                                                ok: true,
+                                                value: SpecifiedOrigin::Explicit {
+                                                    value: Origin {
+                                                        x: |size|::Length::Percent { millionths: 50000000 },
+                                                        y: tok1.length
+                                                    }
+                                                },
+                                                important: split.important
+                                            },
+                                        _ ->
+                                            ParsedOrigin {
+                                                ok: true,
+                                                value: SpecifiedOrigin::Explicit {
+                                                    value: Origin {
+                                                        x: tok1.length,
+                                                        y: |size|::Length::Percent { millionths: 50000000 }
+                                                    }
+                                                },
+                                                important: split.important
+                                            }
+                                    }
+                                }
+                            },
+                        false -> {
+                            let e2: u64 = scan_component_end(body, s2);
+                            match e2 <= s2 {
+                                true -> ParsedOrigin { ok: false, value: SpecifiedOrigin::Unset, important: false },
+                                false -> {
+                                    let t2: @[u8] = @body[s2..e2];
+                                    let s3: u64 = |syntax|::skip(body, e2);
+                                    let pair: SpecifiedOrigin = combine_origin_pair(classify_origin_token(t1), classify_origin_token(t2));
+                                    match pair {
+                                        SpecifiedOrigin::Unset -> ParsedOrigin { ok: false, value: SpecifiedOrigin::Unset, important: false },
+                                        _ ->
+                                            match s3 == body.length {
+                                                true -> ParsedOrigin { ok: true, value: pair, important: split.important },
+                                                false -> {
+                                                    let e3: u64 = scan_component_end(body, s3);
+                                                    let tail: u64 = |syntax|::skip(body, e3);
+                                                    match e3 <= s3 || tail < body.length {
+                                                        true -> ParsedOrigin { ok: false, value: SpecifiedOrigin::Unset, important: false },
+                                                        false ->
+                                                            match parse_signed_length_trimmed(@body[s3..e3]) {
+                                                                |size|::Specified::Explicit { length as lz } -> {
+                                                                    let z_state: i8 = is_zero_non_percent_length(lz);
+                                                                    match {
+                                                                        z_state == 1 -> ParsedOrigin { ok: true, value: pair, important: split.important },
+                                                                        z_state == 0 ->
+                                                                            ParsedOrigin {
+                                                                                ok: true,
+                                                                                value: SpecifiedOrigin::Unsupported,
+                                                                                important: split.important
+                                                                            },
+                                                                        _ -> ParsedOrigin { ok: false, value: SpecifiedOrigin::Unset, important: false }
+                                                                    }
+                                                                },
+                                                                _ -> ParsedOrigin { ok: false, value: SpecifiedOrigin::Unset, important: false }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine resolve_ops_font(
+    list: @mutable TransformList,
+    index: u64,
+    font_size: u32,
+    root_font_size: u32
+)
+    requires index <= 8
+    terminates by 8 - index
+    reaches none
+{
+    let more: bool8 = index < (list.count as u64) && index < 8;
+    match more {
+        true -> {
+            match list.ops[index].kind {
+                OpKind::Translate -> {
+                    list.ops[index].tx = |size|::resolve_signed_font_units(list.ops[index].tx, font_size, root_font_size);
+                    list.ops[index].ty = |size|::resolve_signed_font_units(list.ops[index].ty, font_size, root_font_size);
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> resolve_ops_font(list, index + 1, font_size, root_font_size),
+        false -> {}
+    }
+}
+
+public machine resolve_transform_font(
+    value: TransformList,
+    font_size: u32,
+    root_font_size: u32
+) -> TransformList
+    reaches none
+{
+    mutable out: TransformList = value;
+    match out.active {
+        true -> {
+            resolve_ops_font(@mutable out, 0, font_size, root_font_size);
+        },
+        false -> {}
+    };
+    out
+}
+
+public machine resolve_origin_font(
+    value: Origin,
+    font_size: u32,
+    root_font_size: u32
+) -> Origin
+    reaches none
+{
+    Origin {
+        x: |size|::resolve_signed_font_units(value.x, font_size, root_font_size),
+        y: |size|::resolve_signed_font_units(value.y, font_size, root_font_size)
+    }
+}

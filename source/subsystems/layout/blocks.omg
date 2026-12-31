@@ -7,6 +7,7 @@ use subsystems/html/navigation/relations.omg;
 use subsystems/css/computed.omg;
 use subsystems/css/size.omg;
 use subsystems/css/grid_tracks.omg;
+use subsystems/css/transform.omg;
 use subsystems/layout/flex.omg;
 use subsystems/layout/grid.omg;
 use subsystems/layout/inline_block.omg;
@@ -47,6 +48,12 @@ public data Clip [copy] {
 public data Box [copy] {
     visible: bool8;
     suppressed_canvas: bool8;
+    has_transform: bool8;
+    collapsed_transform: bool8;
+    tf_sx: i64;
+    tf_sy: i64;
+    tf_tx: i64;
+    tf_ty: i64;
     body: bool8;
     nonempty: bool8;
     through: bool8;
@@ -176,6 +183,7 @@ machine resolve_ratio(
     millionths: u32
 ) -> u64
     requires base <= LIMIT
+    ensures result <= 100000000000
     reaches none
 {
     (base * (millionths as u64)) / 100000000
@@ -955,8 +963,34 @@ machine find_cb(
             let parent: u64 = nodes[id].parent;
             match {
                 parent == 0 || parent >= styles.length -> 0,
-                !(styles[parent].style.position in |declarations|::Position::Static) -> parent,
+                !(styles[parent].style.position in |declarations|::Position::Static) || styles[parent].style.transform.active -> parent,
                 _ -> find_cb(nodes, styles, parent, remaining - 1)
+            }
+        }
+    };
+    cb
+}
+
+// Per CSS Transforms Level 1 section 2, any ancestor with a non-none transform
+// acts as the containing block for position: fixed descendants.
+machine find_fixed_cb(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    id: u64,
+    remaining: u64
+) -> u64
+    requires nodes.length == styles.length
+    terminates by remaining
+    reaches none
+{
+    let cb: u64 = match {
+        id == 0 || id >= nodes.length || remaining == 0 -> 0,
+        _ -> {
+            let parent: u64 = nodes[id].parent;
+            match {
+                parent == 0 || parent >= styles.length -> 0,
+                styles[parent].style.transform.active -> parent,
+                _ -> find_fixed_cb(nodes, styles, parent, remaining - 1)
             }
         }
     };
@@ -5124,7 +5158,7 @@ machine widths(
                         boxes[id].flex_item || boxes[id].grid_item || boxes[id].ib_item -> true,
                         out_of_flow -> {
                             let cb_id: u64 = match styles[id].style.position in |declarations|::Position::Fixed {
-                                true -> 0,
+                                true -> find_fixed_cb(nodes, styles, id, nodes.length),
                                 false -> find_cb(nodes, styles, id, nodes.length)
                             };
                             match cb_id < boxes.length {
@@ -6906,6 +6940,37 @@ machine snap_far_edge(
     }
 }
 
+machine scaled_clip_border(
+    width_units: u32,
+    scale_m: i64,
+    has_transform: bool8
+) -> u64
+    ensures result <= 67108864
+    reaches none
+{
+    let result: u64 = match !has_transform || scale_m == 1000000 {
+        true -> (width_units / 64) as u64,
+        false ->
+            match scale_m <= 0 || scale_m > 100000000 || width_units > 42949672 {
+                true -> 0,
+                false -> {
+                    let scaled_u: i64 = ((width_units as i64) * scale_m + 500000) / 1000000;
+                    match scaled_u <= 0 {
+                        true -> 0,
+                        false -> {
+                            let px: u64 = ((scaled_u as u64) + 32) / 64;
+                            match px > 67108864 {
+                                true -> 67108864,
+                                false -> px
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    result
+}
+
 // Intersect a box's padding-box device-pixel clip with its inherited clip.
 machine box_content_clip(
     base: Clip,
@@ -6934,10 +6999,10 @@ machine box_content_clip(
                 true -> outer_b - outer_t,
                 false -> 0
             };
-            let bt: u64 = (style.border_top_width / 64) as u64;
-            let br: u64 = (style.border_right_width / 64) as u64;
-            let bb: u64 = (style.border_bottom_width / 64) as u64;
-            let bl: u64 = (style.border_left_width / 64) as u64;
+            let bt: u64 = scaled_clip_border(style.border_top_width, box.tf_sy, box.has_transform);
+            let br: u64 = scaled_clip_border(style.border_right_width, box.tf_sx, box.has_transform);
+            let bb: u64 = scaled_clip_border(style.border_bottom_width, box.tf_sy, box.has_transform);
+            let bl: u64 = scaled_clip_border(style.border_left_width, box.tf_sx, box.has_transform);
             let inner_l: u64 = match bl < span_w {
                 true -> outer_l + bl,
                 false -> outer_r
@@ -7019,8 +7084,446 @@ machine box_content_clip(
     result
 }
 
+const TF_SCALE_ONE: i64 = 1000000;
+const TF_SCALE_MAX: i64 = 100000000;
+const TF_TX_MAX: i64 = 10000000000;
+
+data Affine2D [copy] {
+    ok: bool8;
+    sx: i64;
+    sy: i64;
+    tx: i64;
+    ty: i64;
+}
+
+machine scale_mul_div(
+    value: i64,
+    scale_m: i64
+) -> i64
+    requires value >= -TF_TX_MAX, value <= TF_TX_MAX, scale_m >= 0, scale_m <= TF_SCALE_MAX
+    reaches none
+{
+    let prod: i64 = value * scale_m;
+    transition prod >= 0 {
+        true -> (prod + 500000) / 1000000,
+        false -> (prod - 500000) / 1000000
+    }
+}
+
+machine resolve_signed_subpixels(
+    length: |size|::Length,
+    percent_base: u64,
+    viewport_width: u64,
+    viewport_height: u64
+) -> i64
+    requires percent_base <= LIMIT, viewport_width <= LIMIT, viewport_height <= LIMIT
+    reaches none
+{
+    let vmin_base: u64 = match viewport_width <= viewport_height {
+        true -> viewport_width,
+        false -> viewport_height
+    };
+    let vmax_base: u64 = match viewport_width >= viewport_height {
+        true -> viewport_width,
+        false -> viewport_height
+    };
+    let result: i64 = match length {
+        |size|::Length::Fixed { units } -> units as i64,
+        |size|::Length::Percent { millionths } -> (resolve_ratio(percent_base, millionths)) as i64,
+        |size|::Length::Vw { millionths } -> (resolve_ratio(viewport_width, millionths)) as i64,
+        |size|::Length::Vh { millionths } -> (resolve_ratio(viewport_height, millionths)) as i64,
+        |size|::Length::Vmin { millionths } -> (resolve_ratio(vmin_base, millionths)) as i64,
+        |size|::Length::Vmax { millionths } -> (resolve_ratio(vmax_base, millionths)) as i64,
+        |size|::Length::Calc { px, pct, vw, vh, vmin, vmax, em as _, rem as _ } -> {
+            let p1: i64 = (px as i64) + resolve_signed_ratio(percent_base, pct);
+            let p2: i64 = resolve_signed_ratio(viewport_width, vw) + resolve_signed_ratio(viewport_height, vh);
+            let p3: i64 = resolve_signed_ratio(vmin_base, vmin) + resolve_signed_ratio(vmax_base, vmax);
+            p1 + p2 + p3
+        },
+        _ -> 0
+    };
+    result
+}
+
+machine eval_transform_ops(
+    list: |transform|::TransformList,
+    index: u64,
+    acc: Affine2D,
+    box_w: u64,
+    box_h: u64,
+    vw: u64,
+    vh: u64
+) -> Affine2D
+    requires index <= 8, box_w <= LIMIT, box_h <= LIMIT, vw <= LIMIT, vh <= LIMIT
+    terminates by 8 - index
+    reaches none
+{
+    let more: bool8 = acc.ok && index < (list.count as u64) && index < 8;
+    let result: Affine2D = match more {
+        false -> acc,
+        true ->
+            match acc.sx < 0 || acc.sx > TF_SCALE_MAX || acc.sy < 0 || acc.sy > TF_SCALE_MAX || acc.tx < -TF_TX_MAX || acc.tx > TF_TX_MAX || acc.ty < -TF_TX_MAX
+                    || acc.ty > TF_TX_MAX {
+                true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                false -> {
+                    let op: |transform|::Op = list.ops[index];
+                    let next: Affine2D = match op.kind {
+                        |transform|::OpKind::Translate -> {
+                            let dx: i64 = resolve_signed_subpixels(op.tx, box_w, vw, vh);
+                            let dy: i64 = resolve_signed_subpixels(op.ty, box_h, vw, vh);
+                            match dx < -TF_TX_MAX || dx > TF_TX_MAX || dy < -TF_TX_MAX || dy > TF_TX_MAX {
+                                true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                false -> {
+                                    let sdx: i64 = scale_mul_div(dx, acc.sx);
+                                    let sdy: i64 = scale_mul_div(dy, acc.sy);
+                                    match sdx < -TF_TX_MAX || sdx > TF_TX_MAX || sdy < -TF_TX_MAX || sdy > TF_TX_MAX {
+                                        true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                        false -> {
+                                            let ntx: i64 = acc.tx + sdx;
+                                            let nty: i64 = acc.ty + sdy;
+                                            match ntx < -TF_TX_MAX || ntx > TF_TX_MAX || nty < -TF_TX_MAX || nty > TF_TX_MAX {
+                                                true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                                false -> Affine2D { ok: true, sx: acc.sx, sy: acc.sy, tx: ntx, ty: nty }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        |transform|::OpKind::Scale ->
+                            match op.sx < 0 || op.sx > TF_SCALE_MAX || op.sy < 0 || op.sy > TF_SCALE_MAX {
+                                true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                false -> {
+                                    let nsx: i64 = (acc.sx * op.sx + 500000) / 1000000;
+                                    let nsy: i64 = (acc.sy * op.sy + 500000) / 1000000;
+                                    match nsx < 0 || nsx > TF_SCALE_MAX || nsy < 0 || nsy > TF_SCALE_MAX {
+                                        true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                        false -> Affine2D { ok: true, sx: nsx, sy: nsy, tx: acc.tx, ty: acc.ty }
+                                    }
+                                }
+                            },
+                        |transform|::OpKind::Matrix ->
+                            match op.sx < 0 || op.sx > TF_SCALE_MAX || op.sy < 0 || op.sy > TF_SCALE_MAX || op.mtx < -100000000000000 || op.mtx > 100000000000000
+                                    || op.mty < -100000000000000 || op.mty > 100000000000000 {
+                                true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                false -> {
+                                    let dx: i64 = (op.mtx * 64) / 1000000;
+                                    let dy: i64 = (op.mty * 64) / 1000000;
+                                    let sdx: i64 = scale_mul_div(dx, acc.sx);
+                                    let sdy: i64 = scale_mul_div(dy, acc.sy);
+                                    let nsx: i64 = (acc.sx * op.sx + 500000) / 1000000;
+                                    let nsy: i64 = (acc.sy * op.sy + 500000) / 1000000;
+                                    match sdx < -TF_TX_MAX || sdx > TF_TX_MAX || sdy < -TF_TX_MAX || sdy > TF_TX_MAX || nsx < 0 || nsx > TF_SCALE_MAX
+                                            || nsy < 0 || nsy > TF_SCALE_MAX {
+                                        true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                        false -> {
+                                            let ntx: i64 = acc.tx + sdx;
+                                            let nty: i64 = acc.ty + sdy;
+                                            match ntx < -TF_TX_MAX || ntx > TF_TX_MAX || nty < -TF_TX_MAX || nty > TF_TX_MAX {
+                                                true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                                false -> Affine2D { ok: true, sx: nsx, sy: nsy, tx: ntx, ty: nty }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                    };
+                    eval_transform_ops(list, index + 1, next, box_w, box_h, vw, vh)
+                }
+            }
+    };
+    result
+}
+
+data MappedCoord [copy] {
+    ok: bool8;
+    val: u64;
+}
+
+machine map_affine_coord(
+    coord: u64,
+    scale_m: i64,
+    tx: i64
+) -> MappedCoord
+    requires coord <= LIMIT + LIMIT, scale_m >= 0, scale_m <= TF_SCALE_MAX, tx >= -TF_TX_MAX, tx <= TF_TX_MAX
+    ensures result.val <= LIMIT
+    reaches none
+{
+    let scaled: i64 = ((coord as i64) * scale_m + 500000) / 1000000;
+    let mapped: i64 = scaled + tx;
+    let result: MappedCoord = match mapped < 0 || mapped >(LIMIT as i64) {
+        true -> MappedCoord { ok: false, val: 0 },
+        false -> MappedCoord { ok: true, val: mapped as u64 }
+    };
+    result
+}
+
+machine corner_has_radius(
+    c: |declarations|::CornerRadius
+) -> bool8
+    reaches none
+{
+    let rx_nz: bool8 = match c.x {
+        |size|::Length::Fixed { units } -> units != 0,
+        _ -> true
+    };
+    let ry_nz: bool8 = match c.y {
+        |size|::Length::Fixed { units } -> units != 0,
+        _ -> true
+    };
+    rx_nz || ry_nz
+}
+
+machine style_has_any_radius(
+    style: |declarations|::Style
+) -> bool8
+    reaches none
+{
+    corner_has_radius(style.border_top_left_radius) || corner_has_radius(style.border_top_right_radius) || corner_has_radius(style.border_bottom_right_radius)
+        || corner_has_radius(style.border_bottom_left_radius)
+}
+
+machine scaled_border_is_integral(
+    width_units: u32,
+    scale_m: i64
+) -> bool8
+    requires scale_m >= 0, scale_m <= TF_SCALE_MAX
+    reaches none
+{
+    let ok: bool8 = match width_units == 0 {
+        true -> true,
+        false ->
+            match width_units > 42949672 {
+                true -> false,
+                false -> {
+                    let scaled_u: i64 = ((width_units as i64) * scale_m + 500000) / 1000000;
+                    scaled_u >= 0 && scaled_u <= (LIMIT as i64) && (scaled_u % 64 == 0)
+                }
+            }
+    };
+    ok
+}
+
+// Apply CSS 2D axis-aligned transforms in document preorder after layout
+// offsets are finalized and before overflow clips are computed.
+machine transforms(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> true,
+        id >= nodes.length || remaining == 0 -> false,
+        !boxes[id].visible -> transforms(nodes, styles, boxes, styles[id].next, remaining - 1),
+        _ -> {
+            let parent: u64 = nodes[id].parent;
+            let style: |declarations|::Style = styles[id].style;
+            match parent >= boxes.length {
+                true -> false,
+                false -> {
+                    let parent_has_tf: bool8 = parent != 0 && boxes[parent].has_transform;
+                    match !style.transform.active && !parent_has_tf {
+                        true -> transforms(nodes, styles, boxes, styles[id].next, remaining - 1),
+                        false -> {
+                            let box: Box = boxes[id];
+                            let vw: u64 = boxes[0].width;
+                            let vh: u64 = boxes[0].height;
+                            match box.x > LIMIT || box.y > LIMIT || box.width > LIMIT || box.height > LIMIT || box.content_x > LIMIT || box.content_y > LIMIT
+                                    || box.content_width > LIMIT || box.content_height > LIMIT || vw > LIMIT || vh > LIMIT {
+                                true -> false,
+                                false -> {
+                                    let psx: i64 = match parent_has_tf {
+                                        true -> boxes[parent].tf_sx,
+                                        false -> TF_SCALE_ONE
+                                    };
+                                    let psy: i64 = match parent_has_tf {
+                                        true -> boxes[parent].tf_sy,
+                                        false -> TF_SCALE_ONE
+                                    };
+                                    let ptx: i64 = match parent_has_tf {
+                                        true -> boxes[parent].tf_tx,
+                                        false -> 0
+                                    };
+                                    let pty: i64 = match parent_has_tf {
+                                        true -> boxes[parent].tf_ty,
+                                        false -> 0
+                                    };
+                                    let p_collapsed: bool8 = parent_has_tf && boxes[parent].collapsed_transform;
+                                    match psx < 0 || psx > TF_SCALE_MAX || psy < 0 || psy > TF_SCALE_MAX || ptx < -TF_TX_MAX || ptx > TF_TX_MAX
+                                            || pty < -TF_TX_MAX || pty > TF_TX_MAX {
+                                        true -> false,
+                                        false -> {
+                                            let self_tf: Affine2D = match style.transform.active {
+                                                false -> Affine2D { ok: true, sx: psx, sy: psy, tx: ptx, ty: pty },
+                                                true -> {
+                                                    let ident: Affine2D = Affine2D { ok: true, sx: TF_SCALE_ONE, sy: TF_SCALE_ONE, tx: 0, ty: 0 };
+                                                    let local: Affine2D = eval_transform_ops(style.transform, 0, ident, box.width, box.height, vw, vh);
+                                                    match !local.ok || local.sx < 0 || local.sx > TF_SCALE_MAX || local.sy < 0 || local.sy > TF_SCALE_MAX
+                                                            || local.tx < -TF_TX_MAX || local.tx > TF_TX_MAX || local.ty < -TF_TX_MAX || local.ty > TF_TX_MAX {
+                                                        true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                                        false -> {
+                                                            let ox: i64 = resolve_signed_subpixels(style.transform_origin.x, box.width, vw, vh);
+                                                            let oy: i64 = resolve_signed_subpixels(style.transform_origin.y, box.height, vw, vh);
+                                                            match ox < -TF_TX_MAX || ox > TF_TX_MAX || oy < -TF_TX_MAX || oy > TF_TX_MAX {
+                                                                true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                                                false -> {
+                                                                    let px: i64 = (box.x as i64) + ox;
+                                                                    let py: i64 = (box.y as i64) + oy;
+                                                                    match px < -TF_TX_MAX || px > TF_TX_MAX || py < -TF_TX_MAX || py > TF_TX_MAX {
+                                                                        true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                                                        false -> {
+                                                                            let spx: i64 = scale_mul_div(px, local.sx);
+                                                                            let spy: i64 = scale_mul_div(py, local.sy);
+                                                                            match spx < -TF_TX_MAX || spx > TF_TX_MAX || spy < -TF_TX_MAX || spy > TF_TX_MAX {
+                                                                                true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                                                                false -> {
+                                                                                    let ml_tx: i64 = px - spx + local.tx;
+                                                                                    let ml_ty: i64 = py - spy + local.ty;
+                                                                                    match ml_tx < -TF_TX_MAX || ml_tx > TF_TX_MAX || ml_ty < -TF_TX_MAX
+                                                                                            || ml_ty > TF_TX_MAX {
+                                                                                        true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                                                                        false -> {
+                                                                                            let nsx: i64 = (psx * local.sx + 500000) / 1000000;
+                                                                                            let nsy: i64 = (psy * local.sy + 500000) / 1000000;
+                                                                                            let ntx_part: i64 = scale_mul_div(ml_tx, psx);
+                                                                                            let nty_part: i64 = scale_mul_div(ml_ty, psy);
+                                                                                            match nsx < 0 || nsx > TF_SCALE_MAX || nsy < 0 || nsy > TF_SCALE_MAX
+                                                                                                    || ntx_part < -TF_TX_MAX || ntx_part > TF_TX_MAX
+                                                                                                    || nty_part < -TF_TX_MAX || nty_part > TF_TX_MAX {
+                                                                                                true -> Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                                                                                false -> {
+                                                                                                    let ntx: i64 = ntx_part + ptx;
+                                                                                                    let nty: i64 = nty_part + pty;
+                                                                                                    match ntx < -TF_TX_MAX || ntx > TF_TX_MAX
+                                                                                                            || nty < -TF_TX_MAX || nty > TF_TX_MAX {
+                                                                                                        true ->
+                                                                                                            Affine2D { ok: false, sx: 0, sy: 0, tx: 0, ty: 0 },
+                                                                                                        false ->
+                                                                                                            Affine2D {
+                                                                                                                ok: true,
+                                                                                                                sx: nsx,
+                                                                                                                sy: nsy,
+                                                                                                                tx: ntx,
+                                                                                                                ty: nty
+                                                                                                            }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            match !self_tf.ok || self_tf.sx < 0 || self_tf.sx > TF_SCALE_MAX || self_tf.sy < 0 || self_tf.sy > TF_SCALE_MAX
+                                                    || self_tf.tx < -TF_TX_MAX || self_tf.tx > TF_TX_MAX || self_tf.ty < -TF_TX_MAX || self_tf.ty > TF_TX_MAX {
+                                                true -> false,
+                                                false -> {
+                                                    boxes[id].has_transform = true;
+                                                    boxes[id].tf_sx = self_tf.sx;
+                                                    boxes[id].tf_sy = self_tf.sy;
+                                                    boxes[id].tf_tx = self_tf.tx;
+                                                    boxes[id].tf_ty = self_tf.ty;
+                                                    let collapsed: bool8 = p_collapsed || self_tf.sx == 0 || self_tf.sy == 0;
+                                                    match collapsed {
+                                                        true -> {
+                                                            let nx_r: MappedCoord = map_affine_coord(box.x, self_tf.sx, self_tf.tx);
+                                                            let ny_r: MappedCoord = map_affine_coord(box.y, self_tf.sy, self_tf.ty);
+                                                            match !nx_r.ok || !ny_r.ok {
+                                                                true -> false,
+                                                                false -> {
+                                                                    boxes[id].collapsed_transform = true;
+                                                                    boxes[id].x = nx_r.val;
+                                                                    boxes[id].y = ny_r.val;
+                                                                    boxes[id].width = 0;
+                                                                    boxes[id].height = 0;
+                                                                    boxes[id].content_x = nx_r.val;
+                                                                    boxes[id].content_y = ny_r.val;
+                                                                    boxes[id].content_width = 0;
+                                                                    boxes[id].content_height = 0;
+                                                                    transforms(nodes, styles, boxes, styles[id].next, remaining - 1)
+                                                                }
+                                                            }
+                                                        },
+                                                        false -> {
+                                                            let is_scaled: bool8 = self_tf.sx != TF_SCALE_ONE || self_tf.sy != TF_SCALE_ONE;
+                                                            let bad_scaled: bool8 = is_scaled && (box.glyph_start != box.glyph_end || style_has_any_radius(style)
+                                                                || style.box_shadow.active || style.background_image.active || !scaled_border_is_integral(
+                                                                style.border_top_width,
+                                                                self_tf.sy
+                                                            ) || !scaled_border_is_integral(style.border_bottom_width, self_tf.sy) || !scaled_border_is_integral(
+                                                                style.border_left_width,
+                                                                self_tf.sx
+                                                            ) || !scaled_border_is_integral(style.border_right_width, self_tf.sx));
+                                                            match bad_scaled {
+                                                                true -> false,
+                                                                false -> {
+                                                                    let nx_r: MappedCoord = map_affine_coord(box.x, self_tf.sx, self_tf.tx);
+                                                                    let ny_r: MappedCoord = map_affine_coord(box.y, self_tf.sy, self_tf.ty);
+                                                                    let nr_r: MappedCoord = map_affine_coord(box.x + box.width, self_tf.sx, self_tf.tx);
+                                                                    let nb_r: MappedCoord = map_affine_coord(box.y + box.height, self_tf.sy, self_tf.ty);
+                                                                    let ncx_r: MappedCoord = map_affine_coord(box.content_x, self_tf.sx, self_tf.tx);
+                                                                    let ncy_r: MappedCoord = map_affine_coord(box.content_y, self_tf.sy, self_tf.ty);
+                                                                    let ncr_r: MappedCoord = map_affine_coord(
+                                                                        box.content_x + box.content_width,
+                                                                        self_tf.sx,
+                                                                        self_tf.tx
+                                                                    );
+                                                                    let ncb_r: MappedCoord = map_affine_coord(
+                                                                        box.content_y + box.content_height,
+                                                                        self_tf.sy,
+                                                                        self_tf.ty
+                                                                    );
+                                                                    match !nx_r.ok || !ny_r.ok || !nr_r.ok || !nb_r.ok || !ncx_r.ok || !ncy_r.ok
+                                                                            || !ncr_r.ok || !ncb_r.ok || nr_r.val < nx_r.val || nb_r.val < ny_r.val
+                                                                            || ncr_r.val < ncx_r.val || ncb_r.val < ncy_r.val || (box.glyph_start != box.glyph_end
+                                                                            && (ncx_r.val % 64 != 0 || ncy_r.val % 64 != 0)) {
+                                                                        true -> false,
+                                                                        false -> {
+                                                                            boxes[id].x = nx_r.val;
+                                                                            boxes[id].y = ny_r.val;
+                                                                            boxes[id].width = nr_r.val - nx_r.val;
+                                                                            boxes[id].height = nb_r.val - ny_r.val;
+                                                                            boxes[id].content_x = ncx_r.val;
+                                                                            boxes[id].content_y = ncy_r.val;
+                                                                            boxes[id].content_width = ncr_r.val - ncx_r.val;
+                                                                            boxes[id].content_height = ncb_r.val - ncy_r.val;
+                                                                            transforms(nodes, styles, boxes, styles[id].next, remaining - 1)
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
 // Propagate padding-box overflow clips in document preorder after all box
-// geometry (including deferred flex offsets and positioning) is finalized.
+// geometry (including deferred flex offsets, positioning, and transforms) is finalized.
 // Out-of-flow boxes inherit clips from their containing block, not DOM parent.
 machine clips(
     nodes: @[|tree|::Node],
@@ -7106,13 +7609,13 @@ public machine finish(
     let ok: bool8 = match {
         nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length || last == 0 -> false,
         _ ->
-            heights(nodes, styles, boxes, last, nodes.length - 1) && offsets(nodes, styles, boxes, styles[0].next, nodes.length - 1) && clips(
+            heights(nodes, styles, boxes, last, nodes.length - 1) && offsets(nodes, styles, boxes, styles[0].next, nodes.length - 1) && transforms(
                 nodes,
                 styles,
                 boxes,
                 styles[0].next,
                 nodes.length - 1
-            )
+            ) && clips(nodes, styles, boxes, styles[0].next, nodes.length - 1)
     };
     ok
 }
