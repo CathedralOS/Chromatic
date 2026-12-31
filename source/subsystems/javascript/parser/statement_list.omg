@@ -29,11 +29,21 @@ public data Result [copy] {
     case Limit;
 }
 
+data LoopKind [copy] {
+    case While;
+    case Do;
+    case For;
+}
+
 data LoopEntry [copy] {
     depth: u64;
-    is_do: bool8;
+    kind: LoopKind;
     head: u64;
+    has_branch: bool8;
     branch_slot: u64;
+    has_update: bool8;
+    update_start: u64;
+    update_stop: u64;
     break_base: u64;
     continue_base: u64;
 }
@@ -46,8 +56,15 @@ public data Writer {
     start: u64;
     binding_start: u64;
     awaiting_condition: bool8;
+    awaiting_for_init: bool8;
+    awaiting_for_test: bool8;
+    awaiting_for_update: bool8;
     condition_kind: Kind;
     pending_branch: u64;
+    pending_has_test: bool8;
+    pending_has_update: bool8;
+    pending_update_start: u64;
+    pending_update_stop: u64;
     pending_loop_head: u64;
     do_head: u64;
     do_break_base: u64;
@@ -313,17 +330,21 @@ public machine advance(
     let while_body_starts: bool8 = next in |grammar|::Phase::WhileBody;
     let do_ends: bool8 = next in |grammar|::Phase::DoEnd;
     let do_while_starts: bool8 = next in |grammar|::Phase::DoWhile;
+    let for_test_starts: bool8 = next in |grammar|::Phase::ForTest;
+    let for_update_starts: bool8 = next in |grammar|::Phase::ForUpdate;
+    let for_body_starts: bool8 = next in |grammar|::Phase::ForBody;
     match writer.result in Result::Ready {
         true -> {
             // 1. Close any active expression, throw, init, or condition span.
             match {
-                writer.active && (begins || ends || (next in |grammar|::Phase::Binding) || do_while_starts) -> {
+                writer.active && (begins || ends || (next in |grammar|::Phase::Binding) || do_while_starts || for_test_starts) -> {
                     _ = emit(writer, spans, Span { kind: writer.kind, start: writer.start, stop: previous_end, target: 0 });
                     writer.active = false;
                 },
-                writer.active && (body_starts || while_body_starts) -> {
+                writer.active && (body_starts || while_body_starts || for_update_starts) -> {
                     let branch_slot: u64 = emit(writer, spans, Span { kind: writer.kind, start: writer.start, stop: previous_end, target: 0 });
                     writer.pending_branch = branch_slot;
+                    writer.pending_has_test = true;
                     writer.active = false;
                 },
                 writer.active && do_ends -> {
@@ -384,8 +405,11 @@ public machine advance(
                                 },
                                 raw == "continue" && used_loops > 0 && used_loops <= writer.loops.length -> {
                                     let top: LoopEntry = writer.loops[used_loops - 1];
-                                    match top.is_do {
-                                        true -> {
+                                    match top.kind {
+                                        LoopKind::While -> {
+                                            _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: top.head });
+                                        },
+                                        _ -> {
                                             let slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
                                             match writer.result in Result::Ready {
                                                 true -> {
@@ -393,9 +417,6 @@ public machine advance(
                                                 },
                                                 false -> {}
                                             };
-                                        },
-                                        false -> {
-                                            _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: top.head });
                                         }
                                     };
                                 },
@@ -414,11 +435,59 @@ public machine advance(
                             writer.awaiting_condition = true;
                             writer.condition_kind = Kind::LoopBack;
                         },
+                        (phase in |grammar|::Phase::For) && raw == "(" -> {
+                            writer.awaiting_for_init = true;
+                            writer.pending_has_test = false;
+                            writer.pending_has_update = false;
+                        },
+                        for_test_starts -> {
+                            writer.awaiting_for_init = false;
+                            _ = emit(writer, spans, Span { kind: Kind::Clear, start: 0, stop: 0, target: 0 });
+                            writer.pending_loop_head = current_count(writer);
+                            writer.pending_has_test = false;
+                            writer.pending_has_update = false;
+                            writer.awaiting_for_test = true;
+                        },
+                        for_update_starts -> {
+                            writer.awaiting_for_test = false;
+                            writer.awaiting_for_update = true;
+                        },
+                        for_body_starts -> {
+                            writer.awaiting_for_update = false;
+                            match writer.pending_has_update {
+                                true -> {
+                                    writer.pending_update_stop = previous_end;
+                                },
+                                false -> {}
+                            };
+                        },
                         writer.awaiting_condition -> {
                             writer.awaiting_condition = false;
                             writer.active = true;
                             writer.kind = writer.condition_kind;
                             writer.start = start;
+                        },
+                        writer.awaiting_for_init -> {
+                            writer.awaiting_for_init = false;
+                            match next in |grammar|::Phase::Binding {
+                                true -> {},
+                                false -> {
+                                    writer.active = true;
+                                    writer.kind = Kind::Init;
+                                    writer.start = start;
+                                }
+                            };
+                        },
+                        writer.awaiting_for_test -> {
+                            writer.awaiting_for_test = false;
+                            writer.active = true;
+                            writer.kind = Kind::LoopBranch;
+                            writer.start = start;
+                        },
+                        writer.awaiting_for_update -> {
+                            writer.awaiting_for_update = false;
+                            writer.pending_has_update = true;
+                            writer.pending_update_start = start;
                         },
                         (phase in |grammar|::Phase::Body) && raw == ";" -> {
                             writer.awaiting_else = true;
@@ -445,9 +514,60 @@ public machine advance(
                                         writer,
                                         LoopEntry {
                                             depth: blocks + 1,
-                                            is_do: false,
+                                            kind: LoopKind::While,
                                             head: writer.pending_loop_head,
+                                            has_branch: true,
                                             branch_slot: writer.pending_branch,
+                                            has_update: false,
+                                            update_start: 0,
+                                            update_stop: 0,
+                                            break_base: writer.break_count,
+                                            continue_base: writer.continue_count
+                                        }
+                                    );
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            },
+                        (phase in |grammar|::Phase::ForBody) && raw == ";" -> {
+                            match writer.pending_has_update {
+                                true -> {
+                                    _ = emit(
+                                        writer,
+                                        spans,
+                                        Span {
+                                            kind: Kind::Init,
+                                            start: writer.pending_update_start,
+                                            stop: writer.pending_update_stop,
+                                            target: 0
+                                        }
+                                    );
+                                },
+                                false -> {}
+                            };
+                            _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: writer.pending_loop_head });
+                            match writer.pending_has_test {
+                                true -> {
+                                    patch_target(spans, writer.pending_branch, current_count(writer));
+                                },
+                                false -> {}
+                            };
+                        },
+                        (phase in |grammar|::Phase::ForBody) && raw == "{" ->
+                            match blocks < 0xffffffffffffffff {
+                                true -> {
+                                    push_loop(
+                                        writer,
+                                        LoopEntry {
+                                            depth: blocks + 1,
+                                            kind: LoopKind::For,
+                                            head: writer.pending_loop_head,
+                                            has_branch: writer.pending_has_test,
+                                            branch_slot: writer.pending_branch,
+                                            has_update: writer.pending_has_update,
+                                            update_start: writer.pending_update_start,
+                                            update_stop: writer.pending_update_stop,
                                             break_base: writer.break_count,
                                             continue_base: writer.continue_count
                                         }
@@ -468,9 +588,13 @@ public machine advance(
                                         writer,
                                         LoopEntry {
                                             depth: blocks + 1,
-                                            is_do: true,
+                                            kind: LoopKind::Do,
                                             head: writer.pending_loop_head,
+                                            has_branch: false,
                                             branch_slot: 0,
+                                            has_update: false,
+                                            update_start: 0,
+                                            update_stop: 0,
                                             break_base: writer.break_count,
                                             continue_base: writer.continue_count
                                         }
@@ -482,7 +606,7 @@ public machine advance(
                             },
                         do_while_starts && raw == "}" && blocks > 0 -> {
                             let used_loops: u64 = writer.loop_count;
-                            match used_loops > 0 && used_loops <= writer.loops.length && writer.loops[used_loops - 1].depth == blocks && writer.loops[used_loops - 1].is_do {
+                            match used_loops > 0 && used_loops <= writer.loops.length && writer.loops[used_loops - 1].depth == blocks && (writer.loops[used_loops - 1].kind in LoopKind::Do) {
                                 true -> {
                                     let top: LoopEntry = writer.loops[used_loops - 1];
                                     writer.loop_count = used_loops - 1;
@@ -511,12 +635,35 @@ public machine advance(
                                     writer.else_branch = branch_slot;
                                     writer.else_depth = blocks - 1;
                                 },
-                                used_loops > 0 && used_loops <= writer.loops.length && writer.loops[used_loops - 1].depth == blocks && !writer.loops[used_loops - 1].is_do -> {
+                                used_loops > 0 && used_loops <= writer.loops.length && writer.loops[used_loops - 1].depth == blocks && (writer.loops[used_loops - 1].kind in LoopKind::While) -> {
                                     let top: LoopEntry = writer.loops[used_loops - 1];
                                     writer.loop_count = used_loops - 1;
                                     _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: top.head });
                                     let after_loop: u64 = current_count(writer);
                                     patch_target(spans, top.branch_slot, after_loop);
+                                    let open_breaks: u64 = writer.break_count;
+                                    patch_breaks(writer, spans, top.break_base, after_loop, open_breaks);
+                                },
+                                used_loops > 0 && used_loops <= writer.loops.length && writer.loops[used_loops - 1].depth == blocks && (writer.loops[used_loops - 1].kind in LoopKind::For) -> {
+                                    let top: LoopEntry = writer.loops[used_loops - 1];
+                                    writer.loop_count = used_loops - 1;
+                                    let update_pc: u64 = current_count(writer);
+                                    let open_cont: u64 = writer.continue_count;
+                                    patch_continues(writer, spans, top.continue_base, update_pc, open_cont);
+                                    match top.has_update {
+                                        true -> {
+                                            _ = emit(writer, spans, Span { kind: Kind::Init, start: top.update_start, stop: top.update_stop, target: 0 });
+                                        },
+                                        false -> {}
+                                    };
+                                    _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: top.head });
+                                    let after_loop: u64 = current_count(writer);
+                                    match top.has_branch {
+                                        true -> {
+                                            patch_target(spans, top.branch_slot, after_loop);
+                                        },
+                                        false -> {}
+                                    };
                                     let open_breaks: u64 = writer.break_count;
                                     patch_breaks(writer, spans, top.break_base, after_loop, open_breaks);
                                 },
@@ -558,7 +705,7 @@ public machine advance(
                             writer.kind = Kind::Throw;
                             writer.start = start;
                         },
-                        !begins || ends || (next in |grammar|::Phase::Throw) || (next in |grammar|::Phase::If) || (next in |grammar|::Phase::While) || (next in |grammar|::Phase::Do) || (next in |grammar|::Phase::Jump) || (next in |grammar|::Phase::Alternative) || (next in |grammar|::Phase::Binding) -> {},
+                        !begins || ends || (next in |grammar|::Phase::Throw) || (next in |grammar|::Phase::If) || (next in |grammar|::Phase::While) || (next in |grammar|::Phase::Do) || (next in |grammar|::Phase::For) || (next in |grammar|::Phase::Jump) || (next in |grammar|::Phase::Alternative) || (next in |grammar|::Phase::Binding) -> {},
                         _ -> {
                             writer.active = true;
                             writer.kind = Kind::Expression;

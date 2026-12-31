@@ -157,6 +157,28 @@ def controls():
     yield "continue;", ["invalid", 8]
     yield "while () {}", ["invalid", 7]
     yield "do {}", ["invalid", 5]
+    yield "var s = 0; for (var i = 1; i <= 5; i += 1) { s += i; } s", pack(">d", 15).hex()
+    yield "var s = 0; for (var i = 0; i < 6; i += 1) { if (i % 2 === 0) { continue; } s += i; } s", pack(">d", 9).hex()
+    yield "var s = 0; for (var i = 0; i < 10; i += 1) { if (i === 4) { break; } s += i; } s", pack(">d", 6).hex()
+    yield "var s = 0; for (var i = 1, j = 10; i <= 3; i += 1, j -= 2) { s += i * j; } s", pack(">d", 44).hex()
+    yield "var i = 0; for (; i < 4; ) { i += 1; if (i === 2) { continue; } i * 10; }", pack(">d", 40).hex()
+    yield "for (var i = 0; ; i += 1) { if (i === 3) { break; } } i", pack(">d", 3).hex()
+    yield "var x = 1; for (x = 5; x < 3; x += 1) { x = 99; } x", pack(">d", 5).hex()
+    yield "for (var i = 0; i < 3; i += 1) ; i", pack(">d", 3).hex()
+    yield "1; for (; false; ) {}", "undefined"
+    yield "1; for (var i = 0; false; ) {}", "undefined"
+    yield "1; for (2; false; ) {}", "undefined"
+    yield "1; for (var i = 0; i < 2; i += 1) { i + 10; }", pack(">d", 11).hex()
+    yield "1; for (var i = 0; i < 1; i += 1) { 42; continue; }", pack(">d", 42).hex()
+    yield "for (var i = 0; i < 3; i += 1) { 'x' + i; }", "s:" + "x2".encode("utf-16be").hex()
+    yield "var r = typeof k; for (var k = 0; k < 2; k += 1) {} r + ':' + k", "s:" + "undefined:2".encode("utf-16be").hex()
+    yield "var sum = 0; for (var i = 1; i <= 3; i += 1) { for (var j = 1; j <= 3; j += 1) { if (j === 2) { continue; } if (i === 3 && j === 3) { break; } sum += i * 10 + j; } } sum", pack(">d", 99).hex()
+    yield "for (var i = 0; i < 3; i += 1) { if (i === 2) { throw 'boom'; } }", ["throw", "s:" + "boom".encode("utf-16be").hex()]
+    yield "for (;;) {}", ["limit", 0]
+    yield "for () {}", ["invalid", 5]
+    yield "for (a; b; c; d) {}", ["invalid", 12]
+    yield "for (var x in y) {}", ["unsupported", 11]
+    yield "for (let i = 0; i < 3; i += 1) {}", ["unsupported", 5]
     for source, value in [
         ("throw undefined", "undefined"), ("throw null", "null"),
         ("throw false", "false"), ("throw /**/ true", "true"),
