@@ -426,7 +426,7 @@ source spelling intact. It never launches a browser or evaluates a script.
 | Pinned input | Total | Agreed | Disagreed | Unsupported | Skipped | Unrun |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Parse and early error negatives | 8,965 | 2,323 | 0 | 6,437 | 0 | 205 |
-| Script acceptance controls | 230 | 215 | 0 | 15 | 0 | 0 |
+| Script acceptance controls | 230 | 217 | 0 | 13 | 0 | 0 |
 
 The 205 unrun negatives require Module grammar. Unsupported means the
 [native parser](javascript.md#script-recognition) reached a production

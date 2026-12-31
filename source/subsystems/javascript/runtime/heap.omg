@@ -1,0 +1,390 @@
+use subsystems/javascript/runtime/primitive.omg;
+use subsystems/javascript/runtime/string_number.omg;
+use {omega}/language/core/float/float.omg as ieee;
+use {omega}/language/core/float/float_operations.omg;
+
+public const MAX_ARRAYS: u64 = 64;
+public const MAX_ELEMENTS: u64 = 1024;
+public const MAX_ARRAY_CAP: u64 = 256;
+
+// One array element slot in the bounded heap. `present` distinguishes
+// an explicit `undefined` element from an elided/deleted hole.
+// String values stored here index into the Script's persistent `env_units`.
+public data Elem [copy] {
+    present: bool8;
+    value: |primitive|::Value;
+}
+
+data ArrayHeader [copy] {
+    length: u64;
+    start: u64;
+    capacity: u64;
+}
+
+public data Heap {
+    arrays: [ArrayHeader; 64];
+    array_count: u64;
+    elements: [Elem; 1024];
+    elem_used: u64;
+}
+
+public data AllocResult [copy] {
+    case Ready(id: u64);
+    case Limit;
+}
+
+public data Outcome [copy] {
+    case Ready;
+    case Unsupported;
+    case Limit;
+}
+
+public data ReadResult [copy] {
+    case Value(value: |primitive|::Value);
+    case Unsupported;
+    case Limit;
+}
+
+public data KeyKind [copy] {
+    case Index(index: u64);
+    case Length;
+    case Other;
+}
+
+public data LengthValue [copy] {
+    case Valid(length: u64);
+    case Invalid;
+}
+
+machine clear_elems(
+    dst: @mutable [Elem],
+    index: u64
+)
+    requires index <= dst.length
+    terminates by dst.length - index
+    reaches none
+{
+    let more: bool8 = index < dst.length;
+    match more {
+        true -> {
+            dst[index] = Elem { present: false, value: |primitive|::Value::Undefined };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> clear_elems(dst, index + 1),
+        false -> {}
+    }
+}
+
+machine copy_heap_elems(
+    elements: @mutable [Elem],
+    old_start: u64,
+    new_start: u64,
+    count: u64,
+    index: u64
+)
+    requires index <= count, old_start <= elements.length, count <= elements.length - old_start, new_start <= elements.length, count <= elements.length - new_start
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            elements[new_start + index] = elements[old_start + index];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_heap_elems(elements, old_start, new_start, count, index + 1),
+        false -> {}
+    }
+}
+
+public machine alloc_array_blank(
+    heap: @mutable Heap,
+    length: u64
+) -> AllocResult
+    reaches none
+{
+    let id: u64 = heap.array_count;
+    let used: u64 = heap.elem_used;
+    let result: AllocResult = match {
+        id >= heap.arrays.length || used > heap.elements.length || length > heap.elements.length - used -> AllocResult::Limit,
+        length > MAX_ARRAY_CAP -> AllocResult::Limit,
+        _ -> {
+            clear_elems(@mutable heap.elements[used..used + length], 0);
+            heap.arrays[id] = ArrayHeader { length: length, start: used, capacity: length };
+            heap.array_count = id + 1;
+            heap.elem_used = used + length;
+            AllocResult::Ready { id: id }
+        }
+    };
+    result
+}
+
+public machine array_length(
+    heap: @Heap,
+    id: u64
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match id < heap.array_count && id < heap.arrays.length {
+        true -> ReadResult::Value {
+                value: |primitive|::Value::Number {
+                    number: |float_operations|::F64::from_u64(heap.arrays[id].length)
+                }
+            },
+        false -> ReadResult::Unsupported
+    };
+    result
+}
+
+public machine array_get(
+    heap: @Heap,
+    id: u64,
+    index: u64
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match id < heap.array_count && id < heap.arrays.length {
+        false -> ReadResult::Unsupported,
+        true -> {
+            let h: ArrayHeader = heap.arrays[id];
+            match index < h.length && index < h.capacity && h.start <= heap.elements.length && index < heap.elements.length - h.start {
+                true -> {
+                    let elem: Elem = heap.elements[h.start + index];
+                    match elem.present {
+                        true -> ReadResult::Value { value: elem.value },
+                        false -> ReadResult::Value { value: |primitive|::Value::Undefined }
+                    }
+                },
+                false -> ReadResult::Value { value: |primitive|::Value::Undefined }
+            }
+        }
+    };
+    result
+}
+
+public machine array_set(
+    heap: @mutable Heap,
+    id: u64,
+    index: u64,
+    value: |primitive|::Value
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match {
+        id >= heap.array_count || id >= heap.arrays.length -> Outcome::Unsupported,
+        index >= MAX_ARRAY_CAP -> Outcome::Limit,
+        _ -> {
+            let h: ArrayHeader = heap.arrays[id];
+            let need_grow: bool8 = index >= h.capacity;
+            let grow_ok: bool8 = match !need_grow {
+                true -> true,
+                false -> {
+                    let doubled: u64 = match h.capacity < 4 {
+                        true -> 4,
+                        false ->
+                            match h.capacity * 2 > MAX_ARRAY_CAP {
+                                true -> MAX_ARRAY_CAP,
+                                false -> h.capacity * 2
+                            }
+                    };
+                    let new_cap: u64 = match index + 1 > doubled {
+                        true -> index + 1,
+                        false -> doubled
+                    };
+                    let used: u64 = heap.elem_used;
+                    match used <= heap.elements.length && new_cap <= heap.elements.length - used && h.start <= heap.elements.length && h.capacity <= heap.elements.length - h.start
+                            && h.capacity <= new_cap {
+                        false -> false,
+                        true -> {
+                            copy_heap_elems(@mutable heap.elements[..], h.start, used, h.capacity, 0);
+                            clear_elems(@mutable heap.elements[used + h.capacity..used + new_cap], 0);
+                            heap.arrays[id].start = used;
+                            heap.arrays[id].capacity = new_cap;
+                            heap.elem_used = used + new_cap;
+                            true
+                        }
+                    }
+                }
+            };
+            match !grow_ok {
+                true -> Outcome::Limit,
+                false -> {
+                    let cur: ArrayHeader = heap.arrays[id];
+                    match cur.start <= heap.elements.length && index < heap.elements.length - cur.start {
+                        false -> Outcome::Limit,
+                        true -> {
+                            heap.elements[cur.start + index] = Elem { present: true, value: value };
+                            match index >= cur.length {
+                                true -> {
+                                    heap.arrays[id].length = index + 1;
+                                },
+                                false -> {}
+                            };
+                            Outcome::Ready
+                        }
+                    }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+public machine array_set_length(
+    heap: @mutable Heap,
+    id: u64,
+    new_length: u64
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match {
+        id >= heap.array_count || id >= heap.arrays.length -> Outcome::Unsupported,
+        new_length > 4294967295 -> Outcome::Unsupported,
+        _ -> {
+            let h: ArrayHeader = heap.arrays[id];
+            match new_length < h.capacity && h.start <= heap.elements.length && h.capacity <= heap.elements.length - h.start {
+                true -> {
+                    clear_elems(@mutable heap.elements[h.start + new_length..h.start + h.capacity], 0);
+                },
+                false -> {}
+            };
+            heap.arrays[id].length = new_length;
+            Outcome::Ready
+        }
+    };
+    outcome
+}
+
+// Extract an exact non-negative integer in [0, 2^32 - 1] from IEEE-754 f64.
+// Returns LengthValue::Invalid for negative, fractional, NaN, Infinity, or >= 2^32.
+machine exact_uint32(
+    number: f64
+) -> LengthValue
+    reaches none
+{
+    let bits: u64 = |ieee|::to_bits(number);
+    let magnitude: u64 = bits & 0x7fffffffffffffffu64;
+    let exponent: u64 = (bits >> 52u64) & 0x7ffu64;
+    let significand: u64 = (bits & 0xfffffffffffffu64) | 0x10000000000000u64;
+    let result: LengthValue = match {
+        magnitude == 0 -> LengthValue::Valid { length: 0 },
+        (bits >> 63u64) != 0 -> LengthValue::Invalid,
+        exponent < 1023 || exponent > 1054 -> LengthValue::Invalid,
+        _ -> {
+            let shift: u64 = 1075 - exponent;
+            let mask: u64 = (1u64 << shift) - 1u64;
+            match (significand & mask) == 0 {
+                true -> LengthValue::Valid { length: significand >> shift },
+                false -> LengthValue::Invalid
+            }
+        }
+    };
+    result
+}
+
+machine parse_canonical_index_units(
+    units: @[u16],
+    index: u64,
+    acc: u64
+) -> LengthValue
+    requires index <= units.length, acc <= 4294967295
+    terminates by units.length - index
+    reaches none
+{
+    let result: LengthValue = match {
+        index == units.length -> LengthValue::Valid { length: acc },
+        units[index] < 48 || units[index] > 57 -> LengthValue::Invalid,
+        _ -> {
+            let digit: u64 = (units[index] - 48) as u64;
+            let next: u64 = acc * 10 + digit;
+            match next > 4294967294 {
+                true -> LengthValue::Invalid,
+                false -> parse_canonical_index_units(units, index + 1, next)
+            }
+        }
+    };
+    result
+}
+
+machine units_is_length(
+    units: @[u16]
+) -> bool8
+    reaches none
+{
+    units.length == 6 && units[0] == 108 && units[1] == 101 && units[2] == 110 && units[3] == 103 && units[4] == 116 && units[5] == 104
+}
+
+// Classify a computed property key against ECMA-262 array index and "length" rules.
+public machine classify_key(
+    value: |primitive|::Value,
+    units: @[u16]
+) -> KeyKind
+    reaches none
+{
+    let kind: KeyKind = match value {
+        |primitive|::Value::Number { number } ->
+            match exact_uint32(number) {
+                LengthValue::Valid { length } ->
+                    match length < 4294967295 {
+                        true -> KeyKind::Index { index: length },
+                        false -> KeyKind::Other
+                    },
+                LengthValue::Invalid -> KeyKind::Other
+            },
+        |primitive|::Value::String { start, stop } ->
+            match start <= stop && stop <= units.length {
+                false -> KeyKind::Other,
+                true -> {
+                    let span: @[u16] = @units[start..stop];
+                    match {
+                        units_is_length(span) -> KeyKind::Length,
+                        span.length == 0 -> KeyKind::Other,
+                        span.length == 1 && span[0] == 48 -> KeyKind::Index { index: 0 },
+                        span[0] < 49 || span[0] > 57 -> KeyKind::Other,
+                        _ ->
+                            match parse_canonical_index_units(span, 0, 0) {
+                                LengthValue::Valid { length } -> KeyKind::Index { index: length },
+                                LengthValue::Invalid -> KeyKind::Other
+                            }
+                    }
+                }
+            },
+        _ -> KeyKind::Other
+    };
+    kind
+}
+
+// Parse RHS of `a.length = val` per ECMA-262 section 10.4.2.4 (ToUint32 == ToNumber).
+public machine parse_length_value(
+    value: |primitive|::Value,
+    units: @[u16]
+) -> LengthValue
+    reaches none
+{
+    let result: LengthValue = match value {
+        |primitive|::Value::Number { number } -> exact_uint32(number),
+        |primitive|::Value::Null -> LengthValue::Valid { length: 0 },
+        |primitive|::Value::Boolean { flag } ->
+            LengthValue::Valid {
+                length: match flag {
+                    true -> 1,
+                    false -> 0
+                }
+            },
+        |primitive|::Value::String { start, stop } ->
+            match start <= stop && stop <= units.length {
+                true ->
+                    match |string_number|::convert(@units[start..stop]) {
+                        |primitive|::Value::Number { number } -> exact_uint32(number),
+                        _ -> LengthValue::Invalid
+                    },
+                false -> LengthValue::Invalid
+            },
+        _ -> LengthValue::Invalid
+    };
+    result
+}

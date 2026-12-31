@@ -3,11 +3,14 @@ use subsystems/javascript/parser/expression/tree.omg;
 use subsystems/javascript/parser/statement_list.omg as list;
 use subsystems/javascript/runtime/primitive.omg;
 use subsystems/javascript/runtime/bindings.omg;
+use subsystems/javascript/runtime/heap.omg;
 use subsystems/javascript/runtime/coercion.omg;
 use subsystems/javascript/runtime/string_result.omg;
 use subsystems/javascript/runtime/literal.omg;
+use subsystems/javascript/words.omg;
 use subsystems/javascript/source_text.omg as text;
 use subsystems/javascript/string_value.omg as quoted;
+use {omega}/language/core/float/float_operations.omg;
 
 // Save the string storage position before entering an operation.
 // A result either occupies the contiguous range from base to cursor,
@@ -19,6 +22,12 @@ public data Frame [copy] {
     case AssignPlain(parent: u64, base: u64);
     case AssignCompound(parent: u64, base: u64, left: |primitive|::Value);
     case Call(parent: u64, base: u64, arg_index: u64, argc: u64, callee: |primitive|::Value, arg_base: u64);
+    case Array(parent: u64, base: u64, arr_id: u64, elem_index: u64, count: u64);
+    case IndexObj(parent: u64, base: u64);
+    case IndexKey(parent: u64, base: u64, obj: |primitive|::Value);
+    case PropAssignObj(parent: u64, base: u64, is_index: bool8, lhs_node: u64);
+    case PropAssignKey(parent: u64, base: u64, obj: |primitive|::Value, lhs_node: u64);
+    case PropAssignRhs(parent: u64, base: u64, arr_id: u64, key: |heap|::KeyKind, compound: bool8, left: |primitive|::Value);
 }
 
 public data Result [copy] {
@@ -123,9 +132,201 @@ machine atom<const Read: |text|::Decode>(
     result
 }
 
+machine is_length_prop(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable buf: [u8; 8];
+    let len: u64 = |words|::ascii_value(raw, @mutable buf[..]);
+    len == 6 && @buf[..len] == "length"
+}
+
+machine advance_array(
+    nodes: @[|tree|::Node],
+    parent: u64,
+    base: u64,
+    arr_id: u64,
+    elem_index: u64,
+    count: u64,
+    frame: @mutable Frame
+) -> Step
+    requires parent > 0, parent <= nodes.length, elem_index <= count
+    terminates by count - elem_index
+    reaches none
+{
+    let step: Step = match elem_index == count {
+        true -> Step::Return { value: |primitive|::Value::Array { id: arr_id } },
+        false -> {
+            let child_idx: u64 = child_root(nodes, parent - 1, count - 1 - elem_index);
+            match {
+                child_idx >= parent -> Step::Stop { result: Result::Limit },
+                nodes[child_idx].form in |tree|::Form::Hole -> advance_array(nodes, parent, base, arr_id, elem_index + 1, count, frame),
+                _ -> {
+                    $frame = Frame::Array {
+                        parent: parent,
+                        base: base,
+                        arr_id: arr_id,
+                        elem_index: elem_index,
+                        count: count
+                    };
+                    Step::Enter { index: child_idx }
+                }
+            }
+        }
+    };
+    step
+}
+
+machine read_array_prop(
+    env: @|bindings|::Environment,
+    env_units: @[u16],
+    arr_id: u64,
+    key: |heap|::KeyKind,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    offset: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match key {
+        |heap|::KeyKind::Length ->
+            match |heap|::array_length(@env.heap, arr_id) {
+                |heap|::ReadResult::Value { value as len_val } -> Step::Return { value: len_val },
+                |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |heap|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+            },
+        |heap|::KeyKind::Index { index as elem_i } ->
+            match |heap|::array_get(@env.heap, arr_id, elem_i) {
+                |heap|::ReadResult::Value { value as stored } ->
+                    match |bindings|::restore_value_at(env_units, stored, units, cursor) {
+                        |bindings|::ReadResult::Value { value as restored } -> Step::Return { value: restored },
+                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |bindings|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+                    },
+                |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |heap|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+            },
+        |heap|::KeyKind::Other -> Step::Stop { result: Result::Unsupported { offset: offset } }
+    };
+    step
+}
+
+machine prepare_prop_assign_rhs(
+    env: @|bindings|::Environment,
+    env_units: @[u16],
+    op: @[u8],
+    index: u64,
+    base: u64,
+    arr_id: u64,
+    key: |heap|::KeyKind,
+    frame: @mutable Frame,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    offset: u64
+) -> Step
+    requires index > 0
+    reaches none
+{
+    let step: Step = match {
+        op == "=" -> {
+            $frame = Frame::PropAssignRhs {
+                parent: index,
+                base: base,
+                arr_id: arr_id,
+                key: key,
+                compound: false,
+                left: |primitive|::Value::Undefined
+            };
+            Step::Enter { index: index - 1 }
+        },
+        op == "&&=" || op == "||=" || op == "??=" ->
+            match read_array_prop(env, env_units, arr_id, key, units, cursor, offset) {
+                Step::Return { value as current } -> {
+                    let keep: bool8 = match {
+                        op == "&&=" -> |primitive|::keep_left("&&", current),
+                        op == "||=" -> |primitive|::keep_left("||", current),
+                        _ -> |primitive|::keep_left("??", current)
+                    };
+                    match keep {
+                        true -> Step::Return { value: current },
+                        false -> {
+                            $cursor = base;
+                            $frame = Frame::PropAssignRhs {
+                                parent: index,
+                                base: base,
+                                arr_id: arr_id,
+                                key: key,
+                                compound: false,
+                                left: |primitive|::Value::Undefined
+                            };
+                            Step::Enter { index: index - 1 }
+                        }
+                    }
+                },
+                other -> other
+            },
+        _ ->
+            match read_array_prop(env, env_units, arr_id, key, units, cursor, offset) {
+                Step::Return { value as current } -> {
+                    $frame = Frame::PropAssignRhs {
+                        parent: index,
+                        base: base,
+                        arr_id: arr_id,
+                        key: key,
+                        compound: true,
+                        left: current
+                    };
+                    Step::Enter { index: index - 1 }
+                },
+                other -> other
+            }
+    };
+    step
+}
+
+machine write_array_prop(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    arr_id: u64,
+    key: |heap|::KeyKind,
+    value: |primitive|::Value,
+    units: @[u16],
+    offset: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match key {
+        |heap|::KeyKind::Index { index as elem_i } ->
+            match |bindings|::save_value(env, env_units, value, units) {
+                |bindings|::ReadResult::Limit -> Step::Stop { result: Result::Limit },
+                |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |bindings|::ReadResult::Value { value as saved } ->
+                    match |heap|::array_set(@mutable env.heap, arr_id, elem_i, saved) {
+                        |heap|::Outcome::Ready -> Step::Return { value: value },
+                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |heap|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                    }
+            },
+        |heap|::KeyKind::Length ->
+            match |heap|::parse_length_value(value, units) {
+                |heap|::LengthValue::Invalid -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |heap|::LengthValue::Valid { length as new_len } ->
+                    match |heap|::array_set_length(@mutable env.heap, arr_id, new_len) {
+                        |heap|::Outcome::Ready -> Step::Return { value: value },
+                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |heap|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                    }
+            },
+        |heap|::KeyKind::Other -> Step::Stop { result: Result::Unsupported { offset: offset } }
+    };
+    step
+}
+
 // Enter an assignment node. Check the left binding first, read its current
 // value for logical/compound assignments, and short-circuit logical assignments
 // without evaluating the right operand or mutating the binding.
+// Member and computed-index targets evaluate obj (and key) left-to-right before RHS.
 machine enter_assign(
     env: @|bindings|::Environment,
     env_units: @[u16],
@@ -147,21 +348,49 @@ machine enter_assign(
         node.start > node.stop || node.stop > source.length -> limit,
         right == 0 || right >= index -> limit,
         _ -> {
-            let lhs: |tree|::Node = nodes[right - 1];
+            let lhs_idx: u64 = right - 1;
+            let lhs: |tree|::Node = nodes[lhs_idx];
+            let op: @[u8] = @source[node.start..node.stop];
+            let base: u64 = $cursor;
             match {
                 lhs.start > lhs.stop || lhs.stop > source.length -> limit,
-                right - 1 != node.first || !(lhs.form in |tree|::Form::Atom) -> Step::Stop { result: Result::Unsupported { offset: lhs.start } },
+                op == "**=" -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                lhs.form in |tree|::Form::Member ->
+                    match lhs_idx == 0 {
+                        true -> limit,
+                        false -> {
+                            frames[depth] = Frame::PropAssignObj {
+                                parent: index,
+                                base: base,
+                                is_index: false,
+                                lhs_node: lhs_idx
+                            };
+                            Step::Enter { index: lhs_idx - 1 }
+                        }
+                    },
+                lhs.form in |tree|::Form::Index ->
+                    match lhs_idx == 0 {
+                        true -> limit,
+                        false -> {
+                            let key_first: u64 = nodes[lhs_idx - 1].first;
+                            match key_first == 0 || key_first >= lhs_idx {
+                                true -> limit,
+                                false -> {
+                                    frames[depth] = Frame::PropAssignObj { parent: index, base: base, is_index: true, lhs_node: lhs_idx };
+                                    Step::Enter { index: key_first - 1 }
+                                }
+                            }
+                        }
+                    },
+                lhs_idx != node.first || !(lhs.form in |tree|::Form::Atom) -> Step::Stop { result: Result::Unsupported { offset: lhs.start } },
                 _ -> {
                     let target_raw: @[u8] = @source[lhs.start..lhs.stop];
-                    let op: @[u8] = @source[node.start..node.stop];
-                    let base: u64 = $cursor;
                     match {
                         !|bindings|::can_assign(env, target_raw) -> Step::Stop { result: Result::Unsupported { offset: lhs.start } },
                         op == "=" -> {
                             frames[depth] = Frame::AssignPlain { parent: index, base: base };
                             Step::Enter { index: index - 1 }
                         },
-                        op == "**=" -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                         op == "&&=" || op == "||=" || op == "??=" ->
                             match |bindings|::read(env, env_units, target_raw, units, cursor) {
                                 |bindings|::ReadResult::Limit -> limit,
@@ -226,6 +455,24 @@ machine enter<const Read: |text|::Decode>(
             match {
                 node.start > node.stop || node.stop > source.length -> limit,
                 node.form in |tree|::Form::Atom -> atom::<Read>(env, env_units, @source[node.start..node.stop], node.start, units, cursor),
+                node.form in |tree|::Form::Hole -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                node.form in |tree|::Form::Array ->
+                    match node.form {
+                        |tree|::Form::Array { count } ->
+                            match |heap|::alloc_array_blank(@mutable env.heap, count) {
+                                |heap|::AllocResult::Limit -> limit,
+                                |heap|::AllocResult::Ready { id } ->
+                                    match count == 0 {
+                                        true -> Step::Return { value: |primitive|::Value::Array { id: id } },
+                                        false ->
+                                            match index == 0 || depth >= frames.length {
+                                                true -> limit,
+                                                false -> advance_array(nodes, index, $cursor, id, 0, count, @mutable frames[depth])
+                                            }
+                                    }
+                            },
+                        _ -> limit
+                    },
                 node.form in |tree|::Form::FuncExpr ->
                     match node.form {
                         |tree|::Form::FuncExpr { pc } -> {
@@ -283,6 +530,20 @@ machine enter<const Read: |text|::Decode>(
                         |tree|::Form::Assign -> {
                             let right: u64 = nodes[index - 1].first;
                             enter_assign(env, env_units, source, nodes, index, right, frames, depth, units, cursor)
+                        },
+                        |tree|::Form::Member -> {
+                            frames[depth] = Frame::First { parent: index, base: $cursor };
+                            Step::Enter { index: index - 1 }
+                        },
+                        |tree|::Form::Index -> {
+                            let right: u64 = nodes[index - 1].first;
+                            match right == 0 || right >= index {
+                                true -> limit,
+                                false -> {
+                                    frames[depth] = Frame::IndexObj { parent: index, base: $cursor };
+                                    Step::Enter { index: right - 1 }
+                                }
+                            }
                         },
                         _ -> {
                             let right: u64 = nodes[index - 1].first;
@@ -465,7 +726,13 @@ machine resume(
         Frame::Forward { parent } -> parent,
         Frame::AssignPlain { parent,.. } -> parent,
         Frame::AssignCompound { parent,.. } -> parent,
-        Frame::Call { parent,.. } -> parent
+        Frame::Call { parent,.. } -> parent,
+        Frame::Array { parent,.. } -> parent,
+        Frame::IndexObj { parent,.. } -> parent,
+        Frame::IndexKey { parent,.. } -> parent,
+        Frame::PropAssignObj { parent,.. } -> parent,
+        Frame::PropAssignKey { parent,.. } -> parent,
+        Frame::PropAssignRhs { parent,.. } -> parent
     };
     let limit: Step = Step::Stop { result: Result::Limit };
     let step: Step = match {
@@ -477,6 +744,136 @@ machine resume(
                 _ -> {
                     let op: @[u8] = @source[node.start..node.stop];
                     match saved {
+                        Frame::Array { parent as _, base, arr_id, elem_index, count } ->
+                            match elem_index >= count {
+                                true -> limit,
+                                false ->
+                                    match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                        |bindings|::ReadResult::Limit -> limit,
+                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |bindings|::ReadResult::Value { value as saved_elem } ->
+                                            match |heap|::array_set(@mutable env.heap, arr_id, elem_index, saved_elem) {
+                                                |heap|::Outcome::Limit -> limit,
+                                                |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                |heap|::Outcome::Ready -> {
+                                                    $cursor = base;
+                                                    advance_array(nodes, index, base, arr_id, elem_index + 1, count, frame)
+                                                }
+                                            }
+                                    }
+                            },
+                        Frame::IndexObj { parent as _, base } -> {
+                            $frame = Frame::IndexKey { parent: index, base: base, obj: value };
+                            Step::Enter { index: index - 1 }
+                        },
+                        Frame::IndexKey { parent as _, base, obj } -> {
+                            let key_kind: |heap|::KeyKind = |heap|::classify_key(value, @units[..]);
+                            match obj {
+                                |primitive|::Value::Array { id } -> {
+                                    $cursor = base;
+                                    read_array_prop(env, @env_units[..], id, key_kind, units, cursor, node.start)
+                                },
+                                |primitive|::Value::String { start, stop } ->
+                                    match start > stop || stop > units.length {
+                                        true -> limit,
+                                        false ->
+                                            match key_kind {
+                                                |heap|::KeyKind::Length -> {
+                                                    $cursor = base;
+                                                    Step::Return {
+                                                        value: |primitive|::Value::Number { number: |float_operations|::F64::from_u64(stop - start) }
+                                                    }
+                                                },
+                                                |heap|::KeyKind::Index { index as char_i } ->
+                                                    match char_i < stop - start {
+                                                        true ->
+                                                            match base < units.length {
+                                                                true -> {
+                                                                    let ch: u16 = units[start + char_i];
+                                                                    units[base] = ch;
+                                                                    $cursor = base + 1;
+                                                                    Step::Return {
+                                                                        value: |primitive|::Value::String { start: base, stop: base + 1 }
+                                                                    }
+                                                                },
+                                                                false -> limit
+                                                            },
+                                                        false -> {
+                                                            $cursor = base;
+                                                            Step::Return { value: |primitive|::Value::Undefined }
+                                                        }
+                                                    },
+                                                |heap|::KeyKind::Other -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                            }
+                                    },
+                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                            }
+                        },
+                        Frame::PropAssignObj { parent as _, base, is_index, lhs_node } ->
+                            match value {
+                                |primitive|::Value::Array { id } -> {
+                                    $cursor = base;
+                                    match is_index {
+                                        true ->
+                                            match lhs_node == 0 || lhs_node >= index {
+                                                true -> limit,
+                                                false -> {
+                                                    $frame = Frame::PropAssignKey { parent: index, base: base, obj: value, lhs_node: lhs_node };
+                                                    Step::Enter { index: lhs_node - 1 }
+                                                }
+                                            },
+                                        false ->
+                                            match lhs_node >= nodes.length {
+                                                true -> limit,
+                                                false -> {
+                                                    let lhs: |tree|::Node = nodes[lhs_node];
+                                                    match {
+                                                        lhs.start > lhs.stop || lhs.stop > source.length -> limit,
+                                                        !is_length_prop(@source[lhs.start..lhs.stop]) ->
+                                                            Step::Stop { result: Result::Unsupported { offset: lhs.start } },
+                                                        _ ->
+                                                            prepare_prop_assign_rhs(
+                                                                env,
+                                                                @env_units[..],
+                                                                op,
+                                                                index,
+                                                                base,
+                                                                id,
+                                                                |heap|::KeyKind::Length,
+                                                                frame,
+                                                                units,
+                                                                cursor,
+                                                                node.start
+                                                            )
+                                                    }
+                                                }
+                                            }
+                                    }
+                                },
+                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                            },
+                        Frame::PropAssignKey { parent as _, base, obj, lhs_node as _ } -> {
+                            let key_kind: |heap|::KeyKind = |heap|::classify_key(value, @units[..]);
+                            $cursor = base;
+                            match obj {
+                                |primitive|::Value::Array { id } ->
+                                    match key_kind in |heap|::KeyKind::Other {
+                                        true -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        false -> prepare_prop_assign_rhs(env, @env_units[..], op, index, base, id, key_kind, frame, units, cursor, node.start)
+                                    },
+                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                            }
+                        },
+                        Frame::PropAssignRhs { parent as _, base, arr_id, key, compound as is_compound, left } -> {
+                            let computed: Step = match is_compound {
+                                true -> compound(op, left, value, units, cursor, base, node.start),
+                                false -> Step::Return { value: value }
+                            };
+                            match computed {
+                                Step::Return { value as result_value } -> write_array_prop(env, env_units, arr_id, key, result_value, @units[..], node.start),
+                                _ -> computed
+                            }
+                        },
                         Frame::Call { parent, base, arg_index, argc, callee, arg_base } ->
                             match {
                                 arg_index == 0 -> {
@@ -558,6 +955,28 @@ machine resume(
                         Frame::First { base,.. } ->
                             match {
                                 base > units.length -> limit,
+                                node.form in |tree|::Form::Member ->
+                                    match !is_length_prop(op) {
+                                        true -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        false ->
+                                            match value {
+                                                |primitive|::Value::Array { id } -> {
+                                                    $cursor = base;
+                                                    read_array_prop(env, @env_units[..], id, |heap|::KeyKind::Length, units, cursor, node.start)
+                                                },
+                                                |primitive|::Value::String { start, stop } ->
+                                                    match start <= stop && stop <= units.length {
+                                                        true -> {
+                                                            $cursor = base;
+                                                            Step::Return {
+                                                                value: |primitive|::Value::Number { number: |float_operations|::F64::from_u64(stop - start) }
+                                                            }
+                                                        },
+                                                        false -> limit
+                                                    },
+                                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                            }
+                                    },
                                 (node.form in |tree|::Form::Prefix) && op == "typeof" ->
                                     publish(|string_result|::type_of(value, @mutable units[base..]), units.length, cursor, base, node.start),
                                 node.form in |tree|::Form::Prefix -> finish(|coercion|::prefix(op, value, @units[..]), node.start, cursor, base),
@@ -930,8 +1349,8 @@ public machine evaluate_in<const Read: |text|::Decode>(
 {
     mutable env: |bindings|::Environment;
     |bindings|::init_global(@mutable env, scope);
-    mutable env_units: [u16; 1];
-    evaluate_env::<Read>(@mutable env, @mutable env_units[..0], source, nodes, frames, units)
+    mutable env_units: [u16; 256];
+    evaluate_env::<Read>(@mutable env, @mutable env_units[..], source, nodes, frames, units)
 }
 
 public machine evaluate_with<const Read: |text|::Decode>(
