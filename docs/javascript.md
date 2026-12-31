@@ -974,6 +974,27 @@ and exposed only in `Scope::InitialValues`):
   `Object.entries` (with ECMA-262 `OrdinaryOwnPropertyKeys` ascending array-index
   ordering), `Object.is`, `Object.hasOwn`, `Object.assign`, `String(x)`,
   `String.fromCharCode`, `Boolean(x)`, `isNaN(x)`, and `isFinite(x)`.
+- `JSON` (`typeof JSON === "object"`, pure iterative state machines in
+  [json.omg](../source/subsystems/javascript/runtime/json.omg)):
+  - `JSON.parse(text[, reviver])`: strict RFC 8259 / ECMA-262 section 25.5.1
+    grammar (JSON whitespace only, strict number grammar without leading zeros
+    or leading `+`, exact IEEE-754 parsing including `-0`, string escapes
+    including `\uXXXX` surrogate pairs and lone surrogates, nested objects and
+    arrays, duplicate key overwrite, non-string `ToString` coercion, non-callable
+    `reviver` ignored). Malformed JSON, callable `reviver`, and `__proto__`
+    keys fail closed as `Unsupported`; nesting past depth 32 or heap/step
+    exhaustion fails closed as `Limit`.
+  - `JSON.stringify(value[, replacer[, space]])`: primitives (`-0` -> `"0"`,
+    `NaN`/`±Infinity` -> `"null"`, top-level `undefined`/callable -> `undefined`),
+    RFC 8259 string quoting with ES2019 well-formed lone-surrogate `\uXXXX`
+    escaping while preserving valid surrogate pairs, arrays (holes and
+    unserializable elements -> `"null"`), objects (`OrdinaryOwnPropertyKeys`
+    order, unserializable properties omitted, shared non-cyclic DAG references
+    supported), `replacer` array PropertyList allowlist (string/number coercion
+    and deduplication), and `space` indentation (numeric clamped `0..10` or
+    string truncated to 10 UTF-16 code units). Cyclic graphs, callable
+    `replacer`, and callable `toJSON` methods fail closed as `Unsupported`;
+    depth/output/step bounds fail closed as `Limit`.
 Prototype method tear-offs (`let p = arr.push`), unsupported built-ins (such as
 `sort`/`toSorted`/`toSpliced` and custom iterables), non-callable callbacks,
 empty `reduce`/`reduceRight` without initial value, out-of-range `with` indices,

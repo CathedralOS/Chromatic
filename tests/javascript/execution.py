@@ -1424,6 +1424,106 @@ def controls():
         ("for (const [a] of a) {}", 18),
     ]:
         yield source, ["unsupported", offset]
+    # Pure-Omega ECMA-262 section 25.5 / RFC 8259 JSON.parse and JSON.stringify.
+    for source, text in [
+        ("typeof JSON", "object"),
+        ("typeof JSON.parse", "function"),
+        ("typeof JSON.stringify", "function"),
+        ("JSON.parse('\"hello world\"')", "hello world"),
+        ('JSON.parse(\'"a\\\\"b\\\\\\\\c\\\\/d\\\\be\\\\ff\\\\ng\\\\rh\\\\ti"\')', 'a"b\\c/d\be\ff\ng\rh\ti'),
+        ('JSON.parse(\'"\\\\u0041\\\\u00e9\\\\u2603"\')', "A\u00e9\u2603"),
+        ('JSON.parse(" [ 1 , 2 , 3 ] ").join(",")', "1,2,3"),
+        ('var o = JSON.parse(\'{"a":1,"b":"two","c":[true,false,null,{"d":4}]}\'); o.a + ":" + o.b + ":" + o.c[0] + ":" + o.c[2] + ":" + o.c[3].d', "1:two:true:null:4"),
+        ("JSON.stringify(null)", "null"),
+        ("JSON.stringify(true)", "true"),
+        ("JSON.stringify(false)", "false"),
+        ("JSON.stringify(-0)", "0"),
+        ("JSON.stringify(42)", "42"),
+        ("JSON.stringify(NaN)", "null"),
+        ("JSON.stringify(Infinity)", "null"),
+        ("JSON.stringify(-Infinity)", "null"),
+        ('JSON.stringify("a\\"b\\\\c\\bd\\fe\\nf\\rg\\th")', '"a\\"b\\\\c\\bd\\fe\\nf\\rg\\th"'),
+        ('JSON.stringify("\\u0000\\u0001\\u000b\\u001f")', '"\\u0000\\u0001\\u000b\\u001f"'),
+        ('JSON.stringify("\\uD800a\\uDFFF")', '"\\ud800a\\udfff"'),
+        ('JSON.stringify("\\uDC00\\uD800")', '"\\udc00\\ud800"'),
+        ("JSON.stringify(Math)", "{}"),
+        ("JSON.stringify(JSON)", "{}"),
+        ("JSON.stringify([])", "[]"),
+        ("JSON.stringify({})", "{}"),
+        ("JSON.stringify([1, undefined, function(){}, NaN, Infinity, -0])", "[1,null,null,null,null,0]"),
+        ("var sp = [1, , 3]; JSON.stringify(sp)", "[1,null,3]"),
+        ('JSON.stringify({a: 1, b: undefined, c: function(){}, d: null, e: "ok"})', '{"a":1,"d":null,"e":"ok"}'),
+        ('JSON.stringify({b: 1, 2: "two", a: 3, 0: "zero", 10: "ten"})', '{"0":"zero","2":"two","10":"ten","b":1,"a":3}'),
+        ("var sh = {k: 1}; JSON.stringify([sh, sh])", '[{"k":1},{"k":1}]'),
+        ('JSON.stringify({a: 1, b: 2, c: 3}, ["c", "a", "a"])', '{"c":3,"a":1}'),
+        ('JSON.stringify({1: "one", 2: "two", a: "A"}, [2, "a", 2, true, null])', '{"2":"two","a":"A"}'),
+        ('JSON.stringify({a: 1, b: [2, 3]}, null, 2)', '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}'),
+        ('JSON.stringify({a: 1, b: [2, 3]}, null, 2.9)', '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}'),
+        ('JSON.stringify({a: 1, b: [2, 3]}, null, 15)', '{\n          "a": 1,\n          "b": [\n                    2,\n                    3\n          ]\n}'),
+        ('JSON.stringify({a: 1, b: [2, 3]}, null, "0123456789abcdef")', '{\n0123456789"a": 1,\n0123456789"b": [\n012345678901234567892,\n012345678901234567893\n0123456789]\n}'),
+        ('JSON.stringify({a: undefined}, null, 2)', "{}"),
+        ('JSON.stringify({a: 1}, ["missing"], 2)', "{}"),
+        ('JSON.stringify({a: 1, b: 2}, ["b"], "->")', '{\n->"b": 2\n}'),
+        ('JSON.stringify(JSON.parse(\'{"z":1,"a":[true,false,null,-0,1.5,"hi\\\\n\\\\u0001\\\\uD800"]}\'))', '{"z":1,"a":[true,false,null,0,1.5,"hi\\n\\u0001\\ud800"]}'),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    # Unpaired surrogates preserved by JSON.parse and valid surrogate pairs preserved by JSON.stringify.
+    yield 'JSON.parse(\'"\\\\uD800"\')', "s:d800"
+    yield 'JSON.parse(\'"\\\\uD83D\\\\uDE00"\')', "s:d83dde00"
+    yield 'JSON.stringify("\\uD83D\\uDE00")', "s:0022d83dde000022"
+    for source, number in [
+        ('JSON.parse("0")', 0.0),
+        ('JSON.parse("-0")', -0.0),
+        ('JSON.parse("  \\t\\n\\r -123.456 \\r\\n\\t ")', -123.456),
+        ('JSON.parse("1.5e-2")', 0.015),
+        ("JSON.parse(123)", 123.0),
+        ('var d = JSON.parse(\'{"a":1,"a":2}\'); d.a', 2.0),
+        ('JSON.parse(\'{"a\\\\nb":7}\')["a\\nb"]', 7.0),
+        ('JSON.parse(\'{"a":1,"b":2}\', null).b', 2.0),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source, expected in [
+        ("JSON === JSON", "true"),
+        ("JSON.parse === JSON.parse", "true"),
+        ("JSON.stringify === JSON.stringify", "true"),
+        ('JSON.parse("null")', "null"),
+        ('JSON.parse("true")', "true"),
+        ('JSON.parse("false")', "false"),
+        ("JSON.parse(true)", "true"),
+        ("JSON.parse(null)", "null"),
+        ("JSON.stringify()", "undefined"),
+        ("JSON.stringify(undefined)", "undefined"),
+        ("JSON.stringify(function() {})", "undefined"),
+        ("JSON.stringify(JSON.parse)", "undefined"),
+    ]:
+        yield source, expected
+    for source, offset in [
+        ("JSON.missing", 5),
+        ("JSON.parse()", 5),
+        ('JSON.parse("")', 10),
+        ('JSON.parse("[1,]")', 10),
+        ('JSON.parse(\'{"a":1,}\')', 10),
+        ('JSON.parse("01")', 10),
+        ('JSON.parse("-01")', 10),
+        ('JSON.parse("+1")', 10),
+        ('JSON.parse(".5")', 10),
+        ('JSON.parse("1.")', 10),
+        ('JSON.parse("1e")', 10),
+        ('JSON.parse("{a:1}")', 10),
+        ('JSON.parse(\'"a\\nb"\')', 10),
+        (r'JSON.parse("\"\\a\"")', 10),
+        (r'JSON.parse("\"\\u123\"")', 10),
+        ('JSON.parse("\\u00A01")', 10),
+        ('JSON.parse("1 2")', 10),
+        ('JSON.parse("true", function(k, v) { return v; })', 10),
+        ('JSON.parse(\'{"__proto__": {"x": 1}}\')', 10),
+        ("var a = []; a[0] = a; JSON.stringify(a)", 36),
+        ("var o = {}; o.self = o; JSON.stringify(o)", 38),
+        ("JSON.stringify({a: 1}, function(k, v) { return v; })", 14),
+        ("JSON.stringify({a: 1, toJSON: function() { return 9; }})", 14),
+    ]:
+        yield source, ["unsupported", offset]
+    yield 'JSON.parse("[".repeat(40) + "]".repeat(40))', ["limit", 0]
 
 
 def summarize(cases, results, total):
