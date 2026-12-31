@@ -49,6 +49,12 @@ public data Phase [copy] {
     case FunctionParam;
     case FunctionParamSep;
     case FunctionBodyOpen;
+    case ArrowParamFirst;
+    case ArrowParam;
+    case ArrowParamSep;
+    case ArrowArrow;
+    case ArrowExprBody;
+    case ArrowEnd;
     case Binding(kind: DeclKind);
     case Bound(kind: DeclKind);
     case Initializer;
@@ -67,6 +73,14 @@ public data Phase [copy] {
     case Property;
     case End;
     case StringStatement(start: u64);
+}
+
+public data ArrowHead [copy] {
+    case None;
+    case Single;
+    case Paren;
+    case Unsupported;
+    case Invalid;
 }
 
 public data Action [copy] {
@@ -203,9 +217,10 @@ machine primary<const Resolve: |properties|::Resolver, const Decode: |text|::Dec
             }
         },
         |lex|::Kind::Punctuation ->
-            match raw == "(" {
-                true -> Action::Advance { phase: Phase::Group },
-                false -> Action::Unsupported
+            match {
+                raw == "(" -> Action::Advance { phase: Phase::Group },
+                raw == "=>" -> Action::Invalid,
+                _ -> Action::Unsupported
             },
         |lex|::Kind::Template { form as _, cooking as _ } -> template(kind, false),
         |lex|::Kind::RegularExpression { close } ->
@@ -226,17 +241,59 @@ machine primary<const Resolve: |properties|::Resolver, const Decode: |text|::Dec
     action
 }
 
+machine arrow_primary<const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
+    arrow_head: ArrowHead,
+    token: |lex|::Token,
+    raw: @[u8],
+    statement: bool8,
+    strict: bool8,
+    in_function: bool8,
+    ops_active: bool8
+) -> Action
+    reaches none
+{
+    let action: Action = match arrow_head {
+        ArrowHead::Single ->
+            match ops_active {
+                true -> Action::Invalid,
+                false ->
+                    match binding(DeclKind::Var, token.kind, raw, strict) {
+                        Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ArrowArrow },
+                        Action::Invalid -> Action::Invalid,
+                        Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                        Action::Unsupported -> Action::Invalid
+                    }
+            },
+        ArrowHead::Paren ->
+            match ops_active {
+                true -> Action::Invalid,
+                false -> Action::Advance { phase: Phase::ArrowParamFirst }
+            },
+        ArrowHead::Invalid -> Action::Invalid,
+        ArrowHead::Unsupported ->
+            match ops_active {
+                true -> Action::Invalid,
+                false -> Action::Unsupported
+            },
+        ArrowHead::None -> primary::<Resolve,
+        Decode>(token.kind, raw, token.start, statement, strict, in_function)
+    };
+    action
+}
+
 // Until the argument list, dots extend the constructor name. The
 // argument-less result of new A.b cannot be an assignment target.
 // Whether the value is constructible is a runtime question.
 machine constructor<const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
     token: |lex|::Token,
     raw: @[u8],
-    strict: bool8
+    strict: bool8,
+    arrow_head: ArrowHead
 ) -> Action
     reaches none
 {
     let action: Action = match {
+        !(arrow_head in ArrowHead::None) -> Action::Invalid,
         (token.kind in |lex|::Kind::End) || raw == ";" || raw == "}" || raw == "]" || raw == ")" || raw == "," -> Action::Invalid,
         // ImportCall is a CallExpression, never a constructor name.
         raw == "import" -> Action::Invalid,
@@ -376,6 +433,9 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     closing_do: bool8,
     closing_try: bool8,
     closing_fn_expr: bool8,
+    closing_arrow_expr: bool8,
+    arrow_head: ArrowHead,
+    arrow_is_block: bool8,
     operators: @mutable |operators|::Stack,
     calls: u64,
     keys: u64,
@@ -396,8 +456,10 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let callee: bool8 = phase in Phase::Callee;
     let complete: bool8 = callee || (phase in Phase::Reference) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call)
         || (phase in Phase::End) || (phase in Phase::StringStatement);
+    let complete_assign: bool8 = complete || (phase in Phase::ArrowEnd);
     let expect: bool8 = (phase in Phase::Statement) || (phase in Phase::Group) || (phase in Phase::Initializer) || (phase in Phase::Arguments)
-        || (phase in Phase::Throw) || (phase in Phase::CaseExpr);
+        || (phase in Phase::Throw) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody);
+    let ops_active: bool8 = |operators|::active(operators, calls, keys, funcs);
     let bound_const: bool8 = match phase {
         Phase::Bound { kind } -> kind in DeclKind::Const,
         _ -> false
@@ -481,6 +543,33 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 true -> Action::Advance { phase: Phase::Statement },
                 false -> Action::Invalid
             },
+        (phase in Phase::ArrowParamFirst) || (phase in Phase::ArrowParam) ->
+            match {
+                raw == ")" -> Action::Advance { phase: Phase::ArrowArrow },
+                raw == "," -> Action::Invalid,
+                _ ->
+                    match binding(DeclKind::Var, token.kind, raw, strict) {
+                        Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ArrowParamSep },
+                        Action::Invalid -> Action::Invalid,
+                        Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                        Action::Unsupported -> Action::Invalid
+                    }
+            },
+        phase in Phase::ArrowParamSep ->
+            match {
+                raw == "," -> Action::Advance { phase: Phase::ArrowParam },
+                raw == ")" -> Action::Advance { phase: Phase::ArrowArrow },
+                _ -> Action::Invalid
+            },
+        phase in Phase::ArrowArrow ->
+            match raw == "=>" && !token.line {
+                false -> Action::Invalid,
+                true ->
+                    match arrow_is_block {
+                        true -> Action::Advance { phase: Phase::FunctionBodyOpen },
+                        false -> Action::Advance { phase: Phase::ArrowExprBody }
+                    }
+            },
         phase in Phase::SwitchBlock ->
             match raw == "{" {
                 true -> Action::Advance { phase: Phase::SwitchClause },
@@ -556,6 +645,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             match {
                 raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
                 raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
+                raw == "}" && closing_arrow_expr -> Action::Advance { phase: Phase::ArrowEnd },
                 raw == "}" && closing_fn_expr -> Action::Advance { phase: Phase::End },
                 terminator -> Action::Advance { phase: Phase::Statement },
                 _ -> Action::Invalid
@@ -567,6 +657,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         !(in_loop || in_switch) -> Action::Invalid,
                         raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
                         raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
+                        raw == "}" && closing_arrow_expr -> Action::Advance { phase: Phase::ArrowEnd },
                         raw == "}" && closing_fn_expr -> Action::Advance { phase: Phase::End },
                         terminator -> Action::Advance { phase: Phase::Statement },
                         _ -> Action::Invalid
@@ -580,6 +671,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         !in_loop -> Action::Invalid,
                         raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
                         raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
+                        raw == "}" && closing_arrow_expr -> Action::Advance { phase: Phase::ArrowEnd },
                         raw == "}" && closing_fn_expr -> Action::Advance { phase: Phase::End },
                         terminator -> Action::Advance { phase: Phase::Statement },
                         _ -> Action::Invalid
@@ -592,14 +684,15 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     match {
                         raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
                         raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
+                        raw == "}" && closing_arrow_expr -> Action::Advance { phase: Phase::ArrowEnd },
                         raw == "}" && closing_fn_expr -> Action::Advance { phase: Phase::End },
                         terminator -> Action::Advance { phase: Phase::Statement },
                         _ -> Action::Invalid
                     },
                 raw == "," || raw == ")" || raw == "]" || raw == "?" || raw == ":" -> Action::Invalid,
                 |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
-                _ -> primary::<Resolve,
-                Decode>(token.kind, raw, token.start, false, strict, in_function)
+                _ -> arrow_primary::<Resolve,
+                Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
         (phase in Phase::Statement) && raw == "else" ->
             match enclosure in Enclosure::AfterIf {
@@ -641,15 +734,15 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == ";" -> Action::Advance { phase: Phase::ForTest },
                 (token.kind in |lex|::Kind::Identifier) && raw == "var" -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Var } },
                 (token.kind in |lex|::Kind::Identifier) && raw == "const" -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Const } },
-                (token.kind in |lex|::Kind::Identifier) && raw == "let" ->
+                (token.kind in |lex|::Kind::Identifier) && raw == "let" && (arrow_head in ArrowHead::None) ->
                     match strict {
                         true -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Let } },
                         false -> Action::Advance { phase: Phase::LeadingLet }
                     },
                 raw == ")" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
                 |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
-                _ -> primary::<Resolve,
-                Decode>(token.kind, raw, token.start, false, strict, in_function)
+                _ -> arrow_primary::<Resolve,
+                Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
         for_init && (complete || (phase in Phase::Bound)) && (token.kind in |lex|::Kind::Identifier) && (raw == "in" || raw == "of") -> Action::Unsupported,
         leading_let_bind ->
@@ -662,7 +755,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 _ -> Action::Unsupported
             },
         for_init && raw == ";" ->
-            match complete || ((phase in Phase::Bound) && !bound_const) {
+            match complete_assign || ((phase in Phase::Bound) && !bound_const) {
                 true -> Action::Advance { phase: Phase::ForTest },
                 false -> Action::Invalid
             },
@@ -672,11 +765,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == ";" -> Action::Advance { phase: Phase::ForUpdate },
                 raw == ")" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
                 |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
-                _ -> primary::<Resolve,
-                Decode>(token.kind, raw, token.start, false, strict, in_function)
+                _ -> arrow_primary::<Resolve,
+                Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
         for_test && raw == ";" ->
-            match complete {
+            match complete_assign {
                 true -> Action::Advance { phase: Phase::ForUpdate },
                 false -> Action::Invalid
             },
@@ -686,28 +779,39 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == ")" -> Action::Advance { phase: Phase::ForBody },
                 raw == ";" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
                 |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
-                _ -> primary::<Resolve,
-                Decode>(token.kind, raw, token.start, false, strict, in_function)
+                _ -> arrow_primary::<Resolve,
+                Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
         for_update && raw == ")" ->
-            match complete {
+            match complete_assign {
                 true -> Action::Advance { phase: Phase::ForBody },
                 false -> Action::Invalid
             },
         for_update && raw == ";" -> Action::Invalid,
         (phase in Phase::Throw) && token.line -> Action::Invalid,
         expect && (raw == "?" || raw == ":") -> Action::Invalid,
-        case_expr && complete && raw == ":" && !|operators|::has_question(operators, calls, keys, funcs) -> Action::Advance { phase: Phase::Statement },
-        complete && (raw == "?" || raw == ":") -> operand(|operators|::branch(operators, calls, keys, funcs, raw == "?")),
+        case_expr && complete_assign && raw == ":" && !|operators|::has_question(operators, calls, keys, funcs) -> Action::Advance { phase: Phase::Statement },
+        complete && raw == "?" -> operand(|operators|::branch(operators, calls, keys, funcs, true)),
+        complete_assign && raw == ":" ->
+            match |operators|::branch(operators, calls, keys, funcs, false) {
+                |operators|::Result::Ready -> Action::Advance { phase: Phase::Initializer },
+                |operators|::Result::Invalid -> Action::Invalid,
+                |operators|::Result::Unmatched ->
+                    match phase in Phase::ArrowEnd {
+                        true -> Action::Invalid,
+                        false -> Action::Unsupported
+                    },
+                |operators|::Result::Limit -> Action::Unsupported
+            },
         expect && |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
         phase in Phase::Throw ->
             match {
                 terminator || raw == "," || raw == ")" || raw == "]" -> Action::Invalid,
-                _ -> primary::<Resolve,
-                Decode>(token.kind, raw, token.start, false, strict, in_function)
+                _ -> arrow_primary::<Resolve,
+                Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
         phase in Phase::Constructor -> constructor::<Resolve,
-        Decode>(token, raw, strict), phase in Phase::Binding ->
+        Decode>(token, raw, strict, arrow_head), phase in Phase::Binding ->
             match phase {
                 Phase::Binding { kind } -> binding(kind, token.kind, raw, strict),
                 _ -> Action::Invalid
@@ -722,8 +826,8 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         (call || importing || member || group || condition || case_expr) && terminator -> Action::Invalid,
         case_expr && (raw == ")" || raw == "]") -> Action::Invalid,
         importing && ((phase in Phase::Arguments) || (phase in Phase::Initializer)) && raw == "..." -> Action::Invalid,
-        importing && raw == ")" && (complete || (phase in Phase::Arguments)) -> Action::Advance { phase: Phase::End },
-        condition && raw == ")" && complete ->
+        importing && raw == ")" && (complete_assign || (phase in Phase::Arguments)) -> Action::Advance { phase: Phase::End },
+        condition && raw == ")" && complete_assign ->
             match enclosure {
                 Enclosure::Condition { kind } ->
                     match kind {
@@ -734,10 +838,8 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Unsupported
             },
-        // An empty group or a trailing comma may introduce arrow parameters.
-        // Do not diagnose those before recognizing the cover grammar.
-        (phase in Phase::Group) && raw == ")" -> Action::Unsupported,
-        group && raw == ")" && complete ->
+        (phase in Phase::Group) && raw == ")" -> Action::Invalid,
+        group && raw == ")" && complete_assign ->
             match enclosure {
                 Enclosure::Group { composite } ->
                     match {
@@ -749,32 +851,36 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         member && raw == ")" -> Action::Invalid,
         raw == "]" ->
-            match member && complete {
+            match member && complete_assign {
                 true -> Action::Advance { phase: Phase::Reference },
                 false -> Action::Invalid
             },
         phase in Phase::Group ->
             match raw == "," {
                 true -> Action::Invalid,
-                false -> primary::<Resolve,
-                Decode>(token.kind, raw, token.start, false, strict, in_function)
+                false -> arrow_primary::<Resolve,
+                Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
         phase in Phase::Arguments ->
             match {
                 raw == ")" -> Action::Advance { phase: Phase::Call },
                 raw == "," -> Action::Invalid,
-                _ -> primary::<Resolve,
-                Decode>(token.kind, raw, token.start, false, strict, in_function)
+                _ -> arrow_primary::<Resolve,
+                Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
-        (phase in Phase::Initializer) && (terminator || raw == "," || raw == ")") -> Action::Invalid,
+        ((phase in Phase::Initializer) || (phase in Phase::ArrowExprBody)) && (terminator || raw == "," || raw == ")" || raw == "]") -> Action::Invalid,
         bound_const && raw != "=" -> Action::Invalid,
         raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
         raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
+        raw == "}" && closing_arrow_expr -> Action::Advance { phase: Phase::ArrowEnd },
         raw == "}" && closing_fn_expr -> Action::Advance { phase: Phase::End },
         terminator -> Action::Advance { phase: Phase::Statement },
         (phase in Phase::Bound) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
+        (complete_assign || (phase in Phase::Bound)) && raw == "," -> Action::Advance { phase: comma(enclosure) },
+        complete_assign && call && raw == ")" -> Action::Advance { phase: Phase::Call },
+        phase in Phase::ArrowEnd -> Action::Invalid,
         complete && (token.kind in |lex|::Kind::Punctuation) && assignment(raw) ->
-            match |operators|::active(operators, calls, keys, funcs) {
+            match ops_active {
                 true -> Action::Invalid,
                 false -> target (phase)
             },
@@ -786,11 +892,10 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         complete && raw == "[" -> Action::Advance { phase: Phase::Initializer },
         complete && raw == "." -> Action::Advance { phase: Phase::Property },
         complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
-        (complete || (phase in Phase::Bound)) && raw == "," -> Action::Advance { phase: comma(enclosure) },
+        raw == "=>" && (!(phase in Phase::Call) || token.line) -> Action::Invalid,
         (phase in Phase::Statement) && raw == "," -> Action::Invalid,
-        complete && call && raw == ")" -> Action::Advance { phase: Phase::Call },
-        (phase in Phase::Statement) || (phase in Phase::Initializer) || (phase in Phase::CaseExpr) -> primary::<Resolve,
-        Decode>(token.kind, raw, token.start, phase in Phase::Statement, strict, in_function), _ -> Action::Unsupported
+        (phase in Phase::Statement) || (phase in Phase::Initializer) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody) -> arrow_primary::<Resolve,
+        Decode>(arrow_head, token, raw, phase in Phase::Statement, strict, in_function, ops_active), _ -> Action::Unsupported
     };
     action
 }
@@ -824,12 +929,13 @@ public machine separates(
     let sep: bool8 = match {
         phase in Phase::DoEnd -> !(token.kind in |lex|::Kind::End) && raw != ";" && raw != "}",
         !token.line || is_bound_const -> false,
+        phase in Phase::ArrowEnd -> !(token.kind in |lex|::Kind::End) && raw != ";" && raw != "}" && raw != "," && raw != ")" && raw != "]" && raw != ":",
         phase in Phase::LeadingLet ->
             raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || ((token.kind in |lex|::Kind::Identifier)
                 && asi_after_leading_let(raw)),
         (phase in Phase::Reference) || (phase in Phase::Restricted) ->
             raw == "{" || raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || ((token.kind in |lex|::Kind::Identifier)
-                && (raw == "case" || raw == "default")),
+                && (raw == "let" || asi_after_leading_let(raw))),
         !((phase in Phase::StringStatement) || (phase in Phase::Callee) || (phase in Phase::End) || (phase in Phase::Call) || (phase in Phase::Bound)) -> false,
         raw == "{" || raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) -> true,
         token.kind in |lex|::Kind::Identifier -> raw != "in" && raw != "instanceof",

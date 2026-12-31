@@ -31,6 +31,8 @@ data FunctionFrame [copy] {
     switch_base: u64;
     outer_prologue: |directives|::Prologue;
     is_expr: bool8;
+    is_arrow: bool8;
+    is_concise: bool8;
     saved_frame_base: u64;
     saved_calls: u64;
     saved_declaration: bool8;
@@ -63,6 +65,7 @@ public data Cursor [copy] {
     declaration: bool8;
     decl_kind: |grammar|::DeclKind;
     pending_func_is_expr: bool8;
+    pending_func_is_arrow: bool8;
     limit: bool8;
 }
 
@@ -126,7 +129,8 @@ public machine closing_function(
 ) -> bool8
     reaches none
 {
-    current.calls == 0 && current.used == current.frame_base && current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].block == current.blocks
+    current.calls == 0 && current.used == current.frame_base && current.functions > 0 && current.functions <= stack.functions.length && !stack.functions[current.functions - 1].is_concise
+        && stack.functions[current.functions - 1].block == current.blocks
 }
 
 public machine closing_function_expr(
@@ -135,8 +139,86 @@ public machine closing_function_expr(
 ) -> bool8
     reaches none
 {
-    current.calls == 0 && current.used == current.frame_base && current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].block == current.blocks
-        && stack.functions[current.functions - 1].is_expr
+    current.calls == 0 && current.used == current.frame_base && current.functions > 0 && current.functions <= stack.functions.length && !stack.functions[current.functions - 1].is_concise
+        && stack.functions[current.functions - 1].block == current.blocks && stack.functions[current.functions - 1].is_expr
+}
+
+public machine closing_arrow_expr(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.calls == 0 && current.used == current.frame_base && current.functions > 0 && current.functions <= stack.functions.length && !stack.functions[current.functions - 1].is_concise
+        && stack.functions[current.functions - 1].block == current.blocks && stack.functions[current.functions - 1].is_arrow
+}
+
+public machine can_close_concise_arrow(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.calls == 0 && current.used == current.frame_base && current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].is_concise
+}
+
+machine asi_through_concise(
+    stack: @Stack,
+    used: u64,
+    fn_index: u64
+) -> bool8
+    requires fn_index <= stack.functions.length
+    terminates by fn_index
+    reaches none
+{
+    let ok: bool8 = match {
+        fn_index == 0 -> true,
+        !stack.functions[fn_index - 1].is_concise -> true,
+        stack.functions[fn_index - 1].saved_calls != 0 || stack.functions[fn_index - 1].saved_frame_base != used -> false,
+        _ -> asi_through_concise(stack, used, fn_index - 1)
+    };
+    ok
+}
+
+// ASI is legal only when not inside any call, group, condition, or computed key,
+// walking past any enclosing concise arrow bodies to verify the outer context is
+// also at statement level.
+public machine can_asi(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.calls == 0 && current.used == current.frame_base && (current.functions > stack.functions.length || asi_through_concise(
+        stack,
+        current.used,
+        current.functions
+    ))
+}
+
+public machine pop_concise_arrow(
+    stack: @Stack,
+    current: Cursor
+) -> Cursor
+    reaches none
+{
+    mutable after: Cursor = current;
+    match current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].is_concise {
+        true -> {
+            let top: FunctionFrame = stack.functions[current.functions - 1];
+            after.functions = current.functions - 1;
+            after.frame_base = top.saved_frame_base;
+            after.calls = top.saved_calls;
+            after.declaration = top.saved_declaration;
+            after.decl_kind = top.saved_decl_kind;
+            after.eligible = top.saved_eligible;
+            after.after_catch = top.saved_after_catch;
+        },
+        false -> {
+            after.limit = true;
+        }
+    };
+    after
 }
 
 public machine outer_prologue(
@@ -242,14 +324,21 @@ public machine advance(
     let catch_body: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchBlock);
     let switch_body: bool8 = phase in |grammar|::Phase::SwitchBlock;
     let func_body: bool8 = phase in |grammar|::Phase::FunctionBodyOpen;
+    let arrow_expr_open: bool8 = (phase in |grammar|::Phase::ArrowArrow) && (next in |grammar|::Phase::ArrowExprBody);
     after.eligible = body && raw == ";";
     after.after_catch = false;
     match {
         next in |grammar|::Phase::FunctionName -> {
             after.pending_func_is_expr = false;
+            after.pending_func_is_arrow = false;
         },
         next in |grammar|::Phase::FuncExprName -> {
             after.pending_func_is_expr = true;
+            after.pending_func_is_arrow = false;
+        },
+        (next in |grammar|::Phase::ArrowParamFirst) || (next in |grammar|::Phase::ArrowArrow) -> {
+            after.pending_func_is_expr = true;
+            after.pending_func_is_arrow = true;
         },
         _ -> {}
     };
@@ -259,7 +348,8 @@ public machine advance(
     let case_expr: bool8 = context in |grammar|::Enclosure::CaseExpr;
     let catch_param: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchParam) || (phase in |grammar|::Phase::CatchParamEnd);
     let func_header: bool8 = (phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::FunctionOpen) || (phase in |grammar|::Phase::FunctionParam)
-        || (phase in |grammar|::Phase::FunctionParamSep);
+        || (phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam)
+        || (phase in |grammar|::Phase::ArrowParamSep) || (next in |grammar|::Phase::ArrowParamFirst);
     let starts_let: bool8 = (phase in |grammar|::Phase::LeadingLet) && (next in |grammar|::Phase::Bound);
     after.declaration = !for_init && !(next in |grammar|::Phase::Statement) && !(next in |grammar|::Phase::DoWhile) && !(next in |grammar|::Phase::AfterTry)
         && !(next in |grammar|::Phase::CaseExpr) && !(next in |grammar|::Phase::DefaultColon) && (declaration || (next in |grammar|::Phase::Binding)
@@ -275,6 +365,35 @@ public machine advance(
     let importing: bool8 = context in |grammar|::Enclosure::Import;
     let condition: bool8 = context in |grammar|::Enclosure::Condition;
     match {
+        arrow_expr_open ->
+            match func_count < stack.functions.length {
+                true -> {
+                    stack.functions[func_count] = FunctionFrame {
+                        block: current.blocks,
+                        loop_base: loop_count,
+                        switch_base: switch_count,
+                        outer_prologue: saved_prologue,
+                        is_expr: true,
+                        is_arrow: true,
+                        is_concise: true,
+                        saved_frame_base: current.frame_base,
+                        saved_calls: current.calls,
+                        saved_declaration: declaration,
+                        saved_decl_kind: current.decl_kind,
+                        saved_eligible: current.eligible,
+                        saved_after_catch: current.after_catch
+                    };
+                    after.functions = func_count + 1;
+                    after.frame_base = current.used;
+                    after.calls = 0;
+                    after.declaration = false;
+                    after.eligible = false;
+                    after.after_catch = false;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
         (catch_param || func_header) && (raw == "(" || raw == ")") -> {},
         next in |grammar|::Phase::CaseExpr ->
             match n < stack.frames.length {
@@ -393,6 +512,8 @@ public machine advance(
                                 switch_base: switch_count,
                                 outer_prologue: saved_prologue,
                                 is_expr: current.pending_func_is_expr,
+                                is_arrow: current.pending_func_is_arrow,
+                                is_concise: false,
                                 saved_frame_base: current.frame_base,
                                 saved_calls: current.calls,
                                 saved_declaration: declaration,
@@ -443,7 +564,7 @@ public machine advance(
                 },
                 false -> {}
             };
-            match func_count > 0 && func_count <= stack.functions.length && stack.functions[func_count - 1].block == current.blocks {
+            match func_count > 0 && func_count <= stack.functions.length && !stack.functions[func_count - 1].is_concise && stack.functions[func_count - 1].block == current.blocks {
                 true -> {
                     let top: FunctionFrame = stack.functions[func_count - 1];
                     after.functions = func_count - 1;

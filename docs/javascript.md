@@ -366,9 +366,10 @@ prologue. It has no access to a page, realm or external services.
 - [Parentheses](https://tc39.es/ecma262/#sec-grouping-operator)
   preserve a single reference. For instance, `(obj[k]) = y` is valid.
   A comma, assignment, unary prefix or binary operator at that level produces
-  a value, so `(x, y) = z` is invalid. Empty parentheses and a final
-  comma before a closing parenthesis in a group may signal arrow
-  parameters. Defer those cases.
+  a value, so `(x, y) = z` is invalid. Empty parentheses `()` and trailing commas
+  `(x,)` are accepted as arrow function parameter lists when immediately followed
+  by `=>` on the same line, and rejected as syntax errors in ordinary grouping
+  expressions.
 - A [shared stack](../source/subsystems/javascript/parser/nesting.omg)
   records opening call depths for computed keys, conditions, import arguments
   and groups. It holds
@@ -645,7 +646,9 @@ catch parameters remain `Unsupported`.
 
 Hoisted `function` declarations, anonymous and named `function` expressions
 (including IIFEs and immutable per-expression NFE self-bindings per
-ECMA-262 15.2.5) with simple identifier parameter lists, postfix call
+ECMA-262 15.2.5), and ES6 arrow functions (`x => expr`, `() => expr`,
+`(a, b,) => { ... }`, curried chains `a => b => ...`, parenthesized IIFEs)
+with simple identifier parameter lists, postfix call
 expressions (`f()`, `f(a, b,)`, nested and chained calls), `return` statements
 (including `[no LineTerminator here]` ASI), direct and mutual recursion,
 first-class function values (`typeof f === "function"`, unique per-evaluation
@@ -657,10 +660,12 @@ reclaim slots in O(1) on exit while environments captured by a closure remain
 live behind a retained high-water mark. Static checking in
 [scopes.omg](../source/subsystems/javascript/parser/scopes.omg) enforces
 ECMA-262 early errors for top-level `return`, `break`/`continue` across
-function boundaries, duplicate strict parameters (including retroactive
-`"use strict"` prologues), `eval`/`arguments` strict names and parameters
-(including named function expressions), `let`/`const` colliding with formal
-parameters, and block-scoped `function` declarations colliding with
+function boundaries, duplicate arrow parameters (always forbidden even in
+sloppy mode) and duplicate strict parameters (including retroactive
+`"use strict"` prologues), `[no LineTerminator here]` before `=>`,
+`eval`/`arguments` strict names and parameters
+(including named function expressions and arrows), `let`/`const` colliding with
+formal parameters, and block-scoped `function` declarations colliding with
 `let`/`const` or block-contained `var`. Returning from inside `try`/`finally`
 executes in-frame `finally` blocks (allowing `finally` to override the return
 or throw), and uncaught throws unwind across call frames into enclosing caller
@@ -670,7 +675,7 @@ non-function, constructing with `new function() {}`, executing a block-nested
 with `Unsupported`. Execution is bounded to 8,192 steps per Script so
 non-terminating loops and unbounded recursion fail closed with `Limit`. A later
 syntax error still prevents execution. Destructuring bindings, default/rest
-parameters, per-iteration `for (let ...)` closure environments, arrow
+parameters, per-iteration `for (let ...)` closure environments, async arrow
 functions, generators, `for-in`/`for-of` loops, labeled jumps, objects, arrays,
 error objects, event dispatch and page access remain unavailable.
 
