@@ -1,0 +1,835 @@
+use subsystems/dom/fields.omg;
+use subsystems/dom/tree.omg;
+use subsystems/infra/ascii.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+
+public data DirtyFlags [copy] {
+    style_dirty: bool8;
+    layout_dirty: bool8;
+    paint_dirty: bool8;
+    has_dirty_root: bool8;
+    dirty_root: u64;
+    tree_version: u64;
+    attribute_version: u64;
+    text_version: u64;
+}
+
+public data Outcome [copy] {
+    case Ok(node: u64);
+    case Unchanged;
+    case NotFound;
+    case HierarchyError;
+    case InvalidName;
+    case InvalidTree;
+    case Unsupported;
+    case Limit;
+}
+
+public machine clean_flags(
+) -> DirtyFlags
+    reaches none
+{
+    DirtyFlags {
+        style_dirty: false,
+        layout_dirty: false,
+        paint_dirty: false,
+        has_dirty_root: false,
+        dirty_root: 0,
+        tree_version: 0,
+        attribute_version: 0,
+        text_version: 0
+    }
+}
+
+public machine clear_dirty(
+    flags: @mutable DirtyFlags
+)
+    reaches none
+{
+    flags.style_dirty = false;
+    flags.layout_dirty = false;
+    flags.paint_dirty = false;
+    flags.has_dirty_root = false;
+    flags.dirty_root = 0;
+}
+
+machine bump_version(
+    version: u64
+) -> u64
+    reaches none
+{
+    transition version < 18446744073709551615u64 {
+        true -> version + 1,
+        false -> version
+    }
+}
+
+// Check whether `candidate` is an inclusive ancestor of `target` by walking
+// parent links up to the root, bounded by node count.
+machine is_inclusive_ancestor(
+    items: @[|tree|::Node],
+    candidate: u64,
+    cursor: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let result: bool8 = match {
+        candidate >= items.length || cursor >= items.length -> false,
+        cursor == candidate -> true,
+        remaining == 0 || cursor == 0 -> false,
+        !|tree|::is_attached(items, cursor) -> false,
+        _ -> is_inclusive_ancestor(items, candidate, items[cursor].parent, remaining - 1)
+    };
+    result
+}
+
+// Compute the lowest common ancestor of two node IDs, falling back to the
+// document root (0) if either node is detached or corrupt.
+machine climb_lca(
+    items: @[|tree|::Node],
+    cursor: u64,
+    other: u64,
+    remaining: u64
+) -> u64
+    terminates by remaining
+    reaches none
+{
+    let found: u64 = match {
+        remaining == 0 || cursor >= items.length || other >= items.length -> 0,
+        is_inclusive_ancestor(items, cursor, other, items.length) -> cursor,
+        cursor == 0 || !|tree|::is_attached(items, cursor) -> 0,
+        _ -> climb_lca(items, items[cursor].parent, other, remaining - 1)
+    };
+    found
+}
+
+public machine mark_dirty(
+    store: @|tree|::Store,
+    flags: @mutable DirtyFlags,
+    node: u64,
+    style: bool8,
+    layout: bool8,
+    paint: bool8
+)
+    reaches none
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    flags.style_dirty = flags.style_dirty || style;
+    flags.layout_dirty = flags.layout_dirty || layout;
+    flags.paint_dirty = flags.paint_dirty || paint;
+    let clamped: u64 = match node < items.length {
+        true -> node,
+        false -> 0
+    };
+    match flags.has_dirty_root {
+        false -> {
+            flags.has_dirty_root = true;
+            flags.dirty_root = clamped;
+        },
+        true -> {
+            flags.dirty_root = climb_lca(items, flags.dirty_root, clamped, items.length);
+        }
+    };
+}
+
+// Validate ASCII HTML element local name: [A-Za-z][A-Za-z0-9._-]*
+data NameCheck [copy] {
+    case Valid;
+    case Invalid;
+    case Unsupported;
+}
+
+machine is_ascii_letter(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+machine is_ascii_tag_rest(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    is_ascii_letter(byte) || (byte >= 48 && byte <= 57) || byte == 45 || byte == 46 || byte == 95
+}
+
+machine check_element_name_tail(
+    name: @[u8],
+    cursor: u64
+) -> NameCheck
+    requires cursor <= name.length
+    terminates by name.length - cursor
+    reaches none
+{
+    let result: NameCheck = match {
+        cursor == name.length -> NameCheck::Valid,
+        name[cursor] >= 128 -> NameCheck::Unsupported,
+        !is_ascii_tag_rest(name[cursor]) -> NameCheck::Invalid,
+        _ -> check_element_name_tail(name, cursor + 1)
+    };
+    result
+}
+
+machine check_element_name(
+    name: @[u8]
+) -> NameCheck
+    reaches none
+{
+    let result: NameCheck = match {
+        name.length == 0 -> NameCheck::Invalid,
+        name[0] >= 128 -> NameCheck::Unsupported,
+        !is_ascii_letter(name[0]) -> NameCheck::Invalid,
+        _ -> check_element_name_tail(name, 1)
+    };
+    result
+}
+
+machine is_forbidden_attr_byte(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    byte <= 32 || byte == 127 || byte == 34 || byte == 39 || byte == 47 || byte == 61 || byte == 62
+}
+
+machine check_attr_name_loop(
+    name: @[u8],
+    cursor: u64
+) -> NameCheck
+    requires cursor <= name.length
+    terminates by name.length - cursor
+    reaches none
+{
+    let result: NameCheck = match {
+        cursor == name.length -> NameCheck::Valid,
+        name[cursor] >= 128 -> NameCheck::Unsupported,
+        is_forbidden_attr_byte(name[cursor]) -> NameCheck::Invalid,
+        _ -> check_attr_name_loop(name, cursor + 1)
+    };
+    result
+}
+
+machine check_attr_name(
+    name: @[u8]
+) -> NameCheck
+    reaches none
+{
+    let result: NameCheck = match name.length == 0 {
+        true -> NameCheck::Invalid,
+        false -> check_attr_name_loop(name, 0)
+    };
+    result
+}
+
+machine contains_nul(
+    bytes: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let has_nul: bool8 = match {
+        cursor == bytes.length -> false,
+        bytes[cursor] == 0 -> true,
+        _ -> contains_nul(bytes, cursor + 1)
+    };
+    has_nul
+}
+
+machine copy_lower_ascii(
+    source: @[u8],
+    dest: @mutable [u8],
+    cursor: u64
+)
+    requires cursor <= source.length, source.length <= dest.length
+    terminates by source.length - cursor
+    reaches none
+{
+    let has_more: bool8 = cursor < source.length;
+    match has_more {
+        true -> {
+            dest[cursor] = |ascii|::lower(source[cursor]);
+        },
+        false -> {}
+    };
+    transition has_more {
+        true -> copy_lower_ascii(source, dest, cursor + 1),
+        false -> {}
+    }
+}
+
+// Create a detached HTML element with ASCII-lowercased tag name.
+public machine create_element(
+    store: @mutable |tree|::Store,
+    name: @[u8]
+) -> Outcome
+    reaches |virtual_memory|::OsPageMemory
+{
+    let outcome: Outcome = match check_element_name(name) {
+        NameCheck::Invalid -> Outcome::InvalidName,
+        NameCheck::Unsupported -> Outcome::Unsupported,
+        NameCheck::Valid ->
+            match name.length > 255 {
+                true -> Outcome::Limit,
+                false -> {
+                    mutable payload: [u8; 256];
+                    copy_lower_ascii(name, @mutable payload[..], 0);
+                    payload[name.length] = 0;
+                    let created: u64 = |tree|::create_detached(store, |tree|::Kind::Element, |tree|::Space::Html, @payload[..name.length + 1], name.length);
+                    match created == 0 {
+                        true -> Outcome::Limit,
+                        false -> Outcome::Ok { node: created }
+                    }
+                }
+            }
+    };
+    outcome
+}
+
+public machine create_text_node(
+    store: @mutable |tree|::Store,
+    data: @[u8]
+) -> Outcome
+    reaches |virtual_memory|::OsPageMemory
+{
+    let created: u64 = |tree|::create_detached(store, |tree|::Kind::Text, |tree|::Space::Html, data, 0);
+    let outcome: Outcome = match created == 0 {
+        true -> Outcome::Limit,
+        false -> Outcome::Ok { node: created }
+    };
+    outcome
+}
+
+public machine create_comment(
+    store: @mutable |tree|::Store,
+    data: @[u8]
+) -> Outcome
+    reaches |virtual_memory|::OsPageMemory
+{
+    let created: u64 = |tree|::create_detached(store, |tree|::Kind::Comment, |tree|::Space::Html, data, 0);
+    let outcome: Outcome = match created == 0 {
+        true -> Outcome::Limit,
+        false -> Outcome::Ok { node: created }
+    };
+    outcome
+}
+
+// Check Document child constraints (at most one Element, at most one Doctype,
+// Doctype must precede Element).
+data DocScan [copy] {
+    has_other_element: bool8;
+    has_other_doctype: bool8;
+    seen_element_before_ref: bool8;
+    seen_doctype_after_ref: bool8;
+    invalid: bool8;
+}
+
+machine scan_doc_children(
+    items: @[|tree|::Node],
+    cursor: u64,
+    excluded_a: u64,
+    excluded_b: u64,
+    reference: u64,
+    past_ref: bool8,
+    state: DocScan,
+    remaining: u64
+) -> DocScan
+    terminates by remaining
+    reaches none
+{
+    let result: DocScan = match {
+        cursor == 0 -> state,
+        remaining == 0 || cursor >= items.length || !|tree|::is_attached_to(items, 0, cursor) -> {
+            mutable bad: DocScan = state;
+            bad.invalid = true;
+            bad
+        },
+        _ -> {
+            let now_past_ref: bool8 = past_ref || (reference != 0 && cursor == reference);
+            let skip: bool8 = cursor == excluded_a || cursor == excluded_b;
+            mutable next_state: DocScan = state;
+            match !skip {
+                true -> {
+                    let kind: |tree|::Kind = items[cursor].kind;
+                    match kind {
+                        |tree|::Kind::Element -> {
+                            next_state.has_other_element = true;
+                            match !now_past_ref {
+                                true -> {
+                                    next_state.seen_element_before_ref = true;
+                                },
+                                false -> {}
+                            };
+                        },
+                        |tree|::Kind::Doctype -> {
+                            next_state.has_other_doctype = true;
+                            match now_past_ref {
+                                true -> {
+                                    next_state.seen_doctype_after_ref = true;
+                                },
+                                false -> {}
+                            };
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+            scan_doc_children(items, items[cursor].next, excluded_a, excluded_b, reference, now_past_ref, next_state, remaining - 1)
+        }
+    };
+    result
+}
+
+machine validate_insertion(
+    items: @[|tree|::Node],
+    parent: u64,
+    child: u64,
+    reference: u64,
+    replaced: u64
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match {
+        parent >= items.length || child == 0 || child >= items.length -> Outcome::NotFound,
+        reference != 0 && (reference >= items.length || !|tree|::is_attached_to(items, parent, reference)) -> Outcome::NotFound,
+        _ -> {
+            let p_kind: |tree|::Kind = items[parent].kind;
+            let c_kind: |tree|::Kind = items[child].kind;
+            match {
+                p_kind in |tree|::Kind::Fragment -> Outcome::Unsupported,
+                !(p_kind in |tree|::Kind::Document) && !(p_kind in |tree|::Kind::Element) -> Outcome::HierarchyError,
+                c_kind in |tree|::Kind::Fragment -> Outcome::Unsupported,
+                c_kind in |tree|::Kind::Document -> Outcome::HierarchyError,
+                is_inclusive_ancestor(items, child, parent, items.length) -> Outcome::HierarchyError,
+                (p_kind in |tree|::Kind::Element) && (c_kind in |tree|::Kind::Doctype) -> Outcome::HierarchyError,
+                p_kind in |tree|::Kind::Document ->
+                    match c_kind {
+                        |tree|::Kind::Text -> Outcome::HierarchyError,
+                        |tree|::Kind::Element -> {
+                            mutable empty: DocScan;
+                            let scan: DocScan = scan_doc_children(items, items[0].first, child, replaced, reference, false, empty, items.length);
+                            match {
+                                scan.invalid -> Outcome::InvalidTree,
+                                scan.has_other_element || scan.seen_doctype_after_ref -> Outcome::HierarchyError,
+                                _ -> Outcome::Ok { node: child }
+                            }
+                        },
+                        |tree|::Kind::Doctype -> {
+                            mutable empty: DocScan;
+                            let scan: DocScan = scan_doc_children(items, items[0].first, child, replaced, reference, false, empty, items.length);
+                            match {
+                                scan.invalid -> Outcome::InvalidTree,
+                                scan.has_other_doctype || scan.seen_element_before_ref -> Outcome::HierarchyError,
+                                _ -> Outcome::Ok { node: child }
+                            }
+                        },
+                        _ -> Outcome::Ok { node: child }
+                    },
+                _ -> Outcome::Ok { node: child }
+            }
+        }
+    };
+    outcome
+}
+
+// WHATWG Node.insertBefore(child, reference). reference == 0 appends at tail.
+public machine insert_before(
+    store: @mutable |tree|::Store,
+    flags: @mutable DirtyFlags,
+    parent: u64,
+    child: u64,
+    reference: u64
+) -> Outcome
+    reaches none
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    let check: Outcome = validate_insertion(items, parent, child, reference, 0);
+    let outcome: Outcome = match parent >= items.length || child >= items.length {
+        true -> Outcome::NotFound,
+        false ->
+            match check {
+                Outcome::Ok { .. } -> {
+                    let was_attached: bool8 = |tree|::is_attached(items, child);
+                    let old_parent: u64 = match was_attached {
+                        true -> items[child].parent,
+                        false -> 0
+                    };
+                    let noop: bool8 = was_attached && old_parent == parent && ((reference != 0 && (child == reference || items[child].next == reference))
+                        || (reference == 0 && items[parent].last == child));
+                    match noop {
+                        true -> Outcome::Unchanged,
+                        false -> {
+                            let detached_ok: bool8 = match was_attached {
+                                false -> true,
+                                true -> |tree|::detach(store, old_parent, child)
+                            };
+                            match detached_ok && |tree|::link_detached(store, child, parent, reference) {
+                                false -> Outcome::InvalidTree,
+                                true -> {
+                                    flags.tree_version = bump_version(flags.tree_version);
+                                    match was_attached {
+                                        true -> {
+                                            mark_dirty(store, flags, old_parent, true, true, true);
+                                        },
+                                        false -> {}
+                                    };
+                                    mark_dirty(store, flags, parent, true, true, true);
+                                    Outcome::Ok { node: child }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ -> check
+            }
+    };
+    outcome
+}
+
+public machine append_child(
+    store: @mutable |tree|::Store,
+    flags: @mutable DirtyFlags,
+    parent: u64,
+    child: u64
+) -> Outcome
+    reaches none
+{
+    insert_before(store, flags, parent, child, 0)
+}
+
+public machine remove_child(
+    store: @mutable |tree|::Store,
+    flags: @mutable DirtyFlags,
+    parent: u64,
+    child: u64
+) -> Outcome
+    reaches none
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    let outcome: Outcome = match {
+        parent >= items.length || child == 0 || child >= items.length -> Outcome::NotFound,
+        !|tree|::is_attached_to(items, parent, child) -> Outcome::NotFound,
+        !|tree|::detach(store, parent, child) -> Outcome::InvalidTree,
+        _ -> {
+            flags.tree_version = bump_version(flags.tree_version);
+            mark_dirty(store, flags, parent, true, true, true);
+            Outcome::Ok { node: child }
+        }
+    };
+    outcome
+}
+
+// WHATWG Node.replaceChild(new_child, old_child). Returns Ok(old_child) on success.
+public machine replace_child(
+    store: @mutable |tree|::Store,
+    flags: @mutable DirtyFlags,
+    parent: u64,
+    new_child: u64,
+    old_child: u64
+) -> Outcome
+    reaches none
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    let outcome: Outcome = match {
+        parent >= items.length || old_child == 0 || old_child >= items.length || new_child == 0 || new_child >= items.length -> Outcome::NotFound,
+        !|tree|::is_attached_to(items, parent, old_child) -> Outcome::NotFound,
+        new_child == old_child -> Outcome::Unchanged,
+        _ -> {
+            let check: Outcome = validate_insertion(items, parent, new_child, old_child, old_child);
+            match check {
+                Outcome::Ok { .. } -> {
+                    let was_attached: bool8 = |tree|::is_attached(items, new_child);
+                    let old_parent: u64 = match was_attached {
+                        true -> items[new_child].parent,
+                        false -> 0
+                    };
+                    let detached_new: bool8 = match was_attached {
+                        false -> true,
+                        true -> |tree|::detach(store, old_parent, new_child)
+                    };
+                    match detached_new && |tree|::link_detached(store, new_child, parent, old_child) && |tree|::detach(store, parent, old_child) {
+                        false -> Outcome::InvalidTree,
+                        true -> {
+                            flags.tree_version = bump_version(flags.tree_version);
+                            match was_attached {
+                                true -> {
+                                    mark_dirty(store, flags, old_parent, true, true, true);
+                                },
+                                false -> {}
+                            };
+                            mark_dirty(store, flags, parent, true, true, true);
+                            Outcome::Ok { node: old_child }
+                        }
+                    }
+                },
+                _ -> check
+            }
+        }
+    };
+    outcome
+}
+
+// Locate an attribute pair in an HTML element's byte span [cursor..stop).
+data AttrSpan [copy] {
+    case Found(key_start: u64, val_start: u64, val_stop: u64);
+    case Absent;
+    case InvalidTree;
+}
+
+machine find_html_attr(
+    bytes: @[u8],
+    stop: u64,
+    cursor: u64,
+    lower_name: @[u8]
+) -> AttrSpan
+    requires stop <= bytes.length, cursor <= stop
+    terminates by stop - cursor
+    reaches none
+{
+    let result: AttrSpan = match cursor == stop {
+        true -> AttrSpan::Absent,
+        false -> {
+            let mid: u64 = |fields|::separator(@bytes[..stop], cursor);
+            match mid == cursor || mid == stop {
+                true -> AttrSpan::InvalidTree,
+                false -> {
+                    let val_stop: u64 = |fields|::separator(@bytes[..stop], mid + 1);
+                    match {
+                        val_stop == stop -> AttrSpan::InvalidTree,
+                        |ascii|::equal_ignoring_case(@bytes[cursor..mid], lower_name, 0) ->
+                            AttrSpan::Found { key_start: cursor, val_start: mid + 1, val_stop: val_stop },
+                        _ -> find_html_attr(bytes, stop, val_stop + 1, lower_name)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// WHATWG Element.setAttribute(name, value) for HTML elements.
+public machine set_attribute(
+    store: @mutable |tree|::Store,
+    flags: @mutable DirtyFlags,
+    element: u64,
+    name: @[u8],
+    value: @[u8]
+) -> Outcome
+    reaches |virtual_memory|::OsPageMemory
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let outcome: Outcome = match {
+        element == 0 || element >= items.length -> Outcome::NotFound,
+        !(items[element].kind in |tree|::Kind::Element) -> Outcome::HierarchyError,
+        !(items[element].space in |tree|::Space::Html) -> Outcome::Unsupported,
+        contains_nul(value, 0) -> Outcome::InvalidName,
+        _ ->
+            match check_attr_name(name) {
+                NameCheck::Invalid -> Outcome::InvalidName,
+                NameCheck::Unsupported -> Outcome::Unsupported,
+                NameCheck::Valid ->
+                    match name.length > 255 {
+                        true -> Outcome::Limit,
+                        false -> {
+                            let node: |tree|::Node = items[element];
+                            match node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 {
+                                true -> Outcome::InvalidTree,
+                                false -> {
+                                    mutable lower_buf: [u8; 256];
+                                    copy_lower_ascii(name, @mutable lower_buf[..], 0);
+                                    let lowered: @[u8] = @lower_buf[..name.length];
+                                    match find_html_attr(bytes, node.stop, node.name_end + 1, lowered) {
+                                        AttrSpan::InvalidTree -> Outcome::InvalidTree,
+                                        AttrSpan::Found { key_start as _, val_start, val_stop } ->
+                                            match val_start <= val_stop && val_stop <= bytes.length && @bytes[val_start..val_stop] == value {
+                                                true -> Outcome::Unchanged,
+                                                false ->
+                                                    match |tree|::splice_element_bytes(store, element, val_start, val_stop, value, false, "", false) {
+                                                        false -> Outcome::Limit,
+                                                        true -> {
+                                                            flags.attribute_version = bump_version(flags.attribute_version);
+                                                            mark_dirty(store, flags, element, true, true, true);
+                                                            Outcome::Ok { node: element }
+                                                        }
+                                                    }
+                                            },
+                                        AttrSpan::Absent ->
+                                            match |tree|::splice_element_bytes(store, element, node.stop, node.stop, lowered, true, value, true) {
+                                                false -> Outcome::Limit,
+                                                true -> {
+                                                    flags.attribute_version = bump_version(flags.attribute_version);
+                                                    mark_dirty(store, flags, element, true, true, true);
+                                                    Outcome::Ok { node: element }
+                                                }
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+    };
+    outcome
+}
+
+// WHATWG Element.removeAttribute(name) for HTML elements.
+public machine remove_attribute(
+    store: @mutable |tree|::Store,
+    flags: @mutable DirtyFlags,
+    element: u64,
+    name: @[u8]
+) -> Outcome
+    reaches |virtual_memory|::OsPageMemory
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let outcome: Outcome = match {
+        element == 0 || element >= items.length -> Outcome::NotFound,
+        !(items[element].kind in |tree|::Kind::Element) -> Outcome::HierarchyError,
+        !(items[element].space in |tree|::Space::Html) -> Outcome::Unsupported,
+        _ ->
+            match check_attr_name(name) {
+                NameCheck::Invalid -> Outcome::Unchanged,
+                NameCheck::Unsupported -> Outcome::Unsupported,
+                NameCheck::Valid ->
+                    match name.length > 255 {
+                        true -> Outcome::Unchanged,
+                        false -> {
+                            let node: |tree|::Node = items[element];
+                            match node.start >= node.name_end || node.name_end >= node.stop || node.stop > bytes.length || bytes[node.name_end] != 0 {
+                                true -> Outcome::InvalidTree,
+                                false -> {
+                                    mutable lower_buf: [u8; 256];
+                                    copy_lower_ascii(name, @mutable lower_buf[..], 0);
+                                    let lowered: @[u8] = @lower_buf[..name.length];
+                                    match find_html_attr(bytes, node.stop, node.name_end + 1, lowered) {
+                                        AttrSpan::InvalidTree -> Outcome::InvalidTree,
+                                        AttrSpan::Absent -> Outcome::Unchanged,
+                                        AttrSpan::Found { key_start, val_start as _, val_stop } ->
+                                            match val_stop >= node.stop {
+                                                true -> Outcome::InvalidTree,
+                                                false ->
+                                                    match |tree|::splice_element_bytes(store, element, key_start, val_stop + 1, "", false, "", false) {
+                                                        false -> Outcome::Limit,
+                                                        true -> {
+                                                            flags.attribute_version = bump_version(flags.attribute_version);
+                                                            mark_dirty(store, flags, element, true, true, true);
+                                                            Outcome::Ok { node: element }
+                                                        }
+                                                    }
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+    };
+    outcome
+}
+
+machine detach_all_children(
+    store: @mutable |tree|::Store,
+    parent: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    let ok: bool8 = match {
+        parent >= items.length -> false,
+        items[parent].first == 0 -> items[parent].last == 0,
+        remaining == 0 -> false,
+        _ -> {
+            let first: u64 = items[parent].first;
+            match |tree|::detach(store, parent, first) {
+                false -> false,
+                true -> detach_all_children(store, parent, remaining - 1)
+            }
+        }
+    };
+    ok
+}
+
+// WHATWG Node.textContent setter:
+// - Document / Doctype: no-op (Unchanged)
+// - Text / Comment: replaces character data directly
+// - Element: detaches all children and appends one Text node if text is non-empty
+public machine set_text_content(
+    store: @mutable |tree|::Store,
+    flags: @mutable DirtyFlags,
+    node: u64,
+    text: @[u8]
+) -> Outcome
+    reaches |virtual_memory|::OsPageMemory
+{
+    let items: @[|tree|::Node] = |tree|::nodes(store);
+    let count: u64 = items.length;
+    let outcome: Outcome = match node >= count {
+        true -> Outcome::NotFound,
+        false -> {
+            let item: |tree|::Node = items[node];
+            match item.kind {
+                |tree|::Kind::Document -> Outcome::Unchanged,
+                |tree|::Kind::Doctype -> Outcome::Unchanged,
+                |tree|::Kind::Fragment -> Outcome::Unsupported,
+                |tree|::Kind::Instruction -> Outcome::Unsupported,
+                |tree|::Kind::Text -> {
+                    let style_parent: bool8 = |tree|::is_attached(items, node) && |tree|::named(store, item.parent, "style");
+                    let dirty_target: u64 = match |tree|::is_attached(items, node) {
+                        true -> item.parent,
+                        false -> node
+                    };
+                    match |tree|::replace_payload(store, node, text, 0) {
+                        false -> Outcome::Limit,
+                        true -> {
+                            flags.text_version = bump_version(flags.text_version);
+                            mark_dirty(store, flags, dirty_target, style_parent, true, true);
+                            Outcome::Ok { node: node }
+                        }
+                    }
+                },
+                |tree|::Kind::Comment ->
+                    match |tree|::replace_payload(store, node, text, 0) {
+                        false -> Outcome::Limit,
+                        true -> {
+                            flags.text_version = bump_version(flags.text_version);
+                            Outcome::Ok { node: node }
+                        }
+                    },
+                |tree|::Kind::Element ->
+                    match !detach_all_children(store, node, count) {
+                        true -> Outcome::InvalidTree,
+                        false -> {
+                            let added_ok: bool8 = match text.length == 0 {
+                                true -> true,
+                                false -> {
+                                    let child: u64 = |tree|::create_detached(store, |tree|::Kind::Text, |tree|::Space::Html, text, 0);
+                                    child != 0 && |tree|::link_detached(store, child, node, 0)
+                                }
+                            };
+                            match added_ok {
+                                false -> Outcome::Limit,
+                                true -> {
+                                    let is_style: bool8 = |tree|::named(store, node, "style");
+                                    flags.tree_version = bump_version(flags.tree_version);
+                                    flags.text_version = bump_version(flags.text_version);
+                                    mark_dirty(store, flags, node, is_style, true, true);
+                                    Outcome::Ok { node: node }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    outcome
+}

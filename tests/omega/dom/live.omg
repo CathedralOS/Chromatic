@@ -1,0 +1,669 @@
+use {chromatic_engine}/subsystems/css/query.omg;
+use {chromatic_engine}/subsystems/dom/attributes.omg;
+use {chromatic_engine}/subsystems/dom/events.omg;
+use {chromatic_engine}/subsystems/dom/mutate.omg;
+use {chromatic_engine}/subsystems/dom/text_content.omg;
+use {chromatic_engine}/subsystems/dom/tree.omg;
+use {system}/virtual_memory/dynamic_buffer.omg as buffer;
+use {system}/virtual_memory/virtual_memory.omg;
+use {omega}/language/core/process/process_exit.omg;
+
+machine node_id(
+    outcome: |mutate|::Outcome
+) -> u64
+    reaches none
+{
+    let id: u64 = match outcome {
+        |mutate|::Outcome::Ok { node } -> node,
+        _ -> 0
+    };
+    id
+}
+
+machine attr_equals(
+    store: @|tree|::Store,
+    id: u64,
+    name: @[u8],
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    let bytes: @[u8] = |tree|::bytes(store);
+    let ok: bool8 = match |attributes|::get(store, id, name) {
+        |attributes|::Lookup::Value { start, stop } -> start <= stop && stop <= bytes.length && @bytes[start..stop] == expected,
+        _ -> false
+    };
+    ok
+}
+
+machine attr_absent(
+    store: @|tree|::Store,
+    id: u64,
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    |attributes|::get(store, id, name) in |attributes|::Lookup::Absent
+}
+
+machine text_equals(
+    store: @|tree|::Store,
+    id: u64,
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable scratch: [u8; 64];
+    let ok: bool8 = match |text_content|::element(store, id, @mutable scratch[..]) {
+        |text_content|::Result::Ready { size } -> size <= scratch.length && @scratch[..size] == expected,
+        _ -> false
+    };
+    ok
+}
+
+machine query_first_id(
+    store: @|tree|::Store,
+    selector: @[u8]
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    let found: u64 = match |buffer|::allocate::<|query|::Hit>(0) {
+        |buffer|::CreateOutcome::Failed -> 999999,
+        |buffer|::CreateOutcome::Ok { buffer as owned } -> {
+            mutable results: |buffer|::DynamicBuffer<|query|::Hit> = move owned;
+            let status: |query|::Status = |query|::select_first(store, selector, @mutable results);
+            let hits: @[|query|::Hit] = |buffer|::as_slice::<|query|::Hit>(@results);
+            let id: u64 = match status {
+                |query|::Status::Ready ->
+                    match hits.length > 0 {
+                        true -> hits[0].id,
+                        false -> 0
+                    },
+                _ -> 999998
+            };
+            |buffer|::release::<|query|::Hit>(move results);
+            id
+        }
+    };
+    found
+}
+
+machine test_mutations(
+    store: @mutable |tree|::Store
+) -> i32
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable flags: |mutate|::DirtyFlags = |mutate|::clean_flags();
+    let started: bool8 = |tree|::begin(store);
+    let html: u64 = node_id(|mutate|::create_element(store, "HTML"));
+    let body: u64 = node_id(|mutate|::create_element(store, "Body"));
+    let div_a: u64 = node_id(|mutate|::create_element(store, "div"));
+    let div_b: u64 = node_id(|mutate|::create_element(store, "section"));
+    let span: u64 = node_id(|mutate|::create_element(store, "my-span_1"));
+    let text_a: u64 = node_id(|mutate|::create_text_node(store, "hello"));
+    let comment_a: u64 = node_id(|mutate|::create_comment(store, "note"));
+    let extra_root: u64 = node_id(|mutate|::create_element(store, "div"));
+    let doctype: u64 = |tree|::create_detached(store, |tree|::Kind::Doctype, |tree|::Space::Html, "html", 4);
+    let setup_code: i32 = match {
+        !started || html == 0 || body == 0 || div_a == 0 || div_b == 0 || span == 0 || text_a == 0 || comment_a == 0 || extra_root == 0 || doctype == 0 -> 1,
+        // Element name validation & ASCII folding.
+        !|tree|::named(store, html, "html") || !|tree|::named(store, body, "body") -> 2,
+        !(|mutate|::create_element(store, "") in |mutate|::Outcome::InvalidName) -> 3,
+        !(|mutate|::create_element(store, "1div") in |mutate|::Outcome::InvalidName) -> 4,
+        !(|mutate|::create_element(store, "a b") in |mutate|::Outcome::InvalidName) -> 5,
+        !(|mutate|::create_element(store, "a<b") in |mutate|::Outcome::InvalidName) -> 6,
+        !(|mutate|::create_element(store, "\xc3\xa9") in |mutate|::Outcome::Unsupported) -> 7,
+        // Build document: <!doctype html><html><body><div><span>hello</span></div><section></section></body></html>
+        !(|mutate|::append_child(store, @mutable flags, 0, doctype) in |mutate|::Outcome::Ok) -> 8,
+        !(|mutate|::append_child(store, @mutable flags, 0, html) in |mutate|::Outcome::Ok) -> 9,
+        !(|mutate|::append_child(store, @mutable flags, html, body) in |mutate|::Outcome::Ok) -> 10,
+        !(|mutate|::append_child(store, @mutable flags, body, div_a) in |mutate|::Outcome::Ok) -> 11,
+        !(|mutate|::append_child(store, @mutable flags, body, div_b) in |mutate|::Outcome::Ok) -> 12,
+        !(|mutate|::append_child(store, @mutable flags, div_a, span) in |mutate|::Outcome::Ok) -> 13,
+        !(|mutate|::append_child(store, @mutable flags, span, text_a) in |mutate|::Outcome::Ok) -> 14,
+        !(|mutate|::append_child(store, @mutable flags, 0, comment_a) in |mutate|::Outcome::Ok) -> 15,
+        // Verify dirty flags after insertions.
+        !flags.style_dirty || !flags.layout_dirty || !flags.paint_dirty || !flags.has_dirty_root || flags.dirty_root != 0 || flags.tree_version != 8 -> 16,
+        _ -> 0
+    };
+    let hierarchy_code: i32 = match setup_code != 0 {
+        true -> setup_code,
+        false -> {
+            let text_doc: u64 = node_id(|mutate|::create_text_node(store, "bad"));
+            let second_doctype: u64 = |tree|::create_detached(store, |tree|::Kind::Doctype, |tree|::Space::Html, "html", 4);
+            match {
+                text_doc == 0 || second_doctype == 0 -> 17,
+                // WHATWG HierarchyRequestError refusals:
+                !(|mutate|::append_child(store, @mutable flags, 0, extra_root) in |mutate|::Outcome::HierarchyError) -> 18,
+                !(|mutate|::append_child(store, @mutable flags, 0, text_doc) in |mutate|::Outcome::HierarchyError) -> 19,
+                !(|mutate|::append_child(store, @mutable flags, 0, second_doctype) in |mutate|::Outcome::HierarchyError) -> 20,
+                !(|mutate|::insert_before(store, @mutable flags, 0, extra_root, doctype) in |mutate|::Outcome::HierarchyError) -> 21,
+                !(|mutate|::append_child(store, @mutable flags, div_a, second_doctype) in |mutate|::Outcome::HierarchyError) -> 22,
+                !(|mutate|::append_child(store, @mutable flags, div_a, 0) in |mutate|::Outcome::NotFound) -> 23,
+                !(|mutate|::append_child(store, @mutable flags, div_a, div_a) in |mutate|::Outcome::HierarchyError) -> 24,
+                !(|mutate|::append_child(store, @mutable flags, span, div_a) in |mutate|::Outcome::HierarchyError) -> 25,
+                !(|mutate|::append_child(store, @mutable flags, span, html) in |mutate|::Outcome::HierarchyError) -> 26,
+                !(|mutate|::append_child(store, @mutable flags, text_a, extra_root) in |mutate|::Outcome::HierarchyError) -> 27,
+                !(|mutate|::append_child(store, @mutable flags, comment_a, extra_root) in |mutate|::Outcome::HierarchyError) -> 28,
+                // NotFound refusals:
+                !(|mutate|::remove_child(store, @mutable flags, div_b, span) in |mutate|::Outcome::NotFound) -> 29,
+                !(|mutate|::insert_before(store, @mutable flags, div_b, extra_root, span) in |mutate|::Outcome::NotFound) -> 30,
+                !(|mutate|::replace_child(store, @mutable flags, div_b, extra_root, span) in |mutate|::Outcome::NotFound) -> 31,
+                // No-op insert_before / replace_child:
+                !(|mutate|::insert_before(store, @mutable flags, body, div_a, div_b) in |mutate|::Outcome::Unchanged) -> 32,
+                !(|mutate|::insert_before(store, @mutable flags, body, div_b, 0) in |mutate|::Outcome::Unchanged) -> 33,
+                !(|mutate|::replace_child(store, @mutable flags, body, div_a, div_a) in |mutate|::Outcome::Unchanged) -> 34,
+                _ -> 0
+            }
+        }
+    };
+    let attr_code: i32 = match hierarchy_code != 0 {
+        true -> hierarchy_code,
+        false -> {
+            |mutate|::clear_dirty(@mutable flags);
+            // Clone div_a (sharing bytes) to ensure set_attribute never mutates shared spans.
+            let cloned: u64 = |tree|::clone_element(store, div_a, body, 0);
+            match {
+                cloned == 0 -> 35,
+                flags.style_dirty || flags.layout_dirty || flags.has_dirty_root -> 36,
+                // Set attributes with uppercase folding, update in-place, and verify clone isolation.
+                !(|mutate|::set_attribute(store, @mutable flags, div_a, "ID", "main") in |mutate|::Outcome::Ok) -> 37,
+                !(|mutate|::set_attribute(store, @mutable flags, div_a, "Class", "card") in |mutate|::Outcome::Ok) -> 38,
+                !attr_equals(store, div_a, "id", "main") || !attr_equals(store, div_a, "class", "card") -> 39,
+                !attr_absent(store, cloned, "id") || !attr_absent(store, cloned, "class") -> 40,
+                // Same-value set_attribute is Unchanged and does not bump attribute_version.
+                !(|mutate|::set_attribute(store, @mutable flags, div_a, "CLASS", "card") in |mutate|::Outcome::Unchanged) -> 41,
+                flags.attribute_version != 2 || flags.dirty_root != div_a -> 42,
+                // Updating existing attribute preserves sibling attributes.
+                !(|mutate|::set_attribute(store, @mutable flags, div_a, "id", "hero") in |mutate|::Outcome::Ok) -> 43,
+                !attr_equals(store, div_a, "id", "hero") || !attr_equals(store, div_a, "class", "card") -> 44,
+                // End-to-end CSS selector query reacts immediately to DOM mutations!
+                query_first_id(store, "div#hero.card") != div_a -> 45,
+                query_first_id(store, ".active") != 0 -> 46,
+                !(|mutate|::set_attribute(store, @mutable flags, div_b, "class", "active") in |mutate|::Outcome::Ok) -> 47,
+                query_first_id(store, "section.active") != div_b -> 48,
+                // LCA of dirty_root (div_a) and div_b must be their shared parent `body`!
+                flags.dirty_root != body -> 49,
+                // Invalid attribute names & NUL value fail closed.
+                !(|mutate|::set_attribute(store, @mutable flags, div_a, "", "x") in |mutate|::Outcome::InvalidName) -> 50,
+                !(|mutate|::set_attribute(store, @mutable flags, div_a, "a=b", "x") in |mutate|::Outcome::InvalidName) -> 51,
+                !(|mutate|::set_attribute(store, @mutable flags, div_a, "a b", "x") in |mutate|::Outcome::InvalidName) -> 52,
+                !(|mutate|::set_attribute(store, @mutable flags, div_a, "a", "x\x00y") in |mutate|::Outcome::InvalidName) -> 53,
+                !(|mutate|::set_attribute(store, @mutable flags, div_a, "\xc3\xa9", "x") in |mutate|::Outcome::Unsupported) -> 54,
+                !(|mutate|::set_attribute(store, @mutable flags, text_a, "id", "x") in |mutate|::Outcome::HierarchyError) -> 55,
+                // removeAttribute: present -> Ok, absent -> Unchanged, selector stops matching.
+                !(|mutate|::remove_attribute(store, @mutable flags, div_b, "CLASS") in |mutate|::Outcome::Ok) -> 56,
+                !attr_absent(store, div_b, "class") || query_first_id(store, ".active") != 0 -> 57,
+                !(|mutate|::remove_attribute(store, @mutable flags, div_b, "class") in |mutate|::Outcome::Unchanged) -> 58,
+                // Remove the temporary clone so tree matches expectations.
+                !(|mutate|::remove_child(store, @mutable flags, body, cloned) in |mutate|::Outcome::Ok) -> 59,
+                _ -> 0
+            }
+        }
+    };
+    let text_and_move_code: i32 = match attr_code != 0 {
+        true -> attr_code,
+        false -> {
+            |mutate|::clear_dirty(@mutable flags);
+            let moved: u64 = node_id(|mutate|::insert_before(store, @mutable flags, div_b, span, 0));
+            let replacement: u64 = node_id(|mutate|::create_element(store, "p"));
+            match {
+                moved != span || replacement == 0 -> 60,
+                // Moving span from div_a -> div_b dirties both old (div_a) and new (div_b) parents -> LCA is body.
+                flags.dirty_root != body -> 61,
+                !text_equals(store, div_a, "") || !text_equals(store, div_b, "hello") -> 62,
+                // set_text_content on Element replaces all children with one text node.
+                !(|mutate|::set_text_content(store, @mutable flags, div_b, "updated") in |mutate|::Outcome::Ok) -> 63,
+                !text_equals(store, div_b, "updated") -> 64,
+                // set_text_content("") removes all children cleanly.
+                !(|mutate|::set_text_content(store, @mutable flags, div_b, "") in |mutate|::Outcome::Ok) -> 65,
+                !text_equals(store, div_b, "") -> 66,
+                // set_text_content on Document is a WHATWG no-op (Unchanged).
+                !(|mutate|::set_text_content(store, @mutable flags, 0, "ignored") in |mutate|::Outcome::Unchanged) -> 67,
+                // set_text_content on detached Text node updates its payload directly.
+                !(|mutate|::set_text_content(store, @mutable flags, text_a, "world") in |mutate|::Outcome::Ok) -> 68,
+                !(|mutate|::append_child(store, @mutable flags, div_b, text_a) in |mutate|::Outcome::Ok) -> 69,
+                !text_equals(store, div_b, "world") -> 70,
+                // replace_child swaps div_b with replacement <p> and returns old node (div_b).
+                node_id(|mutate|::replace_child(store, @mutable flags, body, replacement, div_b)) != div_b -> 71,
+                query_first_id(store, "body > p") != replacement || query_first_id(store, "section") != 0 -> 72,
+                _ -> 0
+            }
+        }
+    };
+    text_and_move_code
+}
+
+data Trace [copy] {
+    node_id: u64;
+    handler_id: u64;
+    phase_code: u8;
+}
+
+machine encode_phase(
+    phase: |events|::Phase
+) -> u8
+    reaches none
+{
+    transition phase {
+        |events|::Phase::None -> 0,
+        |events|::Phase::Capturing -> 1,
+        |events|::Phase::AtTarget -> 2,
+        |events|::Phase::Bubbling -> 3
+    }
+}
+
+machine run_dispatch_trace(
+    state: @mutable |events|::DispatchState,
+    path: @[u64],
+    listeners: @mutable [|events|::Listener],
+    listener_count: @mutable u64,
+    event: @mutable |events|::Event,
+    trace: @mutable [Trace],
+    trace_len: @mutable u64,
+    policy: u8,
+    extra_node: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let done: bool8 = match remaining == 0 {
+        true -> false,
+        false ->
+            match |events|::next_invocation(state, path, listeners, $listener_count, event) {
+                |events|::StepOutcome::Done { default_prevented as _, invoked as _ } -> true,
+                |events|::StepOutcome::Invoke { handler_id, node_id, phase, passive as _ } -> {
+                    let pos: u64 = $trace_len;
+                    match pos < trace.length {
+                        true -> {
+                            trace[pos] = Trace {
+                                node_id: node_id,
+                                handler_id: handler_id,
+                                phase_code: encode_phase(phase)
+                            };
+                            $trace_len = pos + 1;
+                        },
+                        false -> {}
+                    };
+                    // Policy 1: stopPropagation on handler 20.
+                    match policy == 1 && handler_id == 20 {
+                        true -> {
+                            |events|::stop_propagation(event);
+                        },
+                        false -> {}
+                    };
+                    // Policy 2: stopImmediatePropagation on handler 31 (target capture) skips target bubble 30 and ancestors.
+                    match policy == 2 && handler_id == 31 {
+                        true -> {
+                            |events|::stop_immediate_propagation(event);
+                        },
+                        false -> {}
+                    };
+                    // Policy 3: call preventDefault on every handler.
+                    match policy == 3 {
+                        true -> {
+                            _ = |events|::prevent_default(event);
+                        },
+                        false -> {}
+                    };
+                    // Policy 4: during handler 10 (capture on doc), add a bubble listener on extra_node (body)
+                    // and a capture listener on current node (doc), and remove handler 21.
+                    match policy == 4 && handler_id == 10 {
+                        true -> {
+                            _ = |events|::add_listener(listeners, listener_count, node_id, "click", 99, true, false, false);
+                            _ = |events|::add_listener(listeners, listener_count, extra_node, "click", 98, false, false, false);
+                            _ = |events|::remove_listener(listeners, $listener_count, extra_node, "click", 21, true);
+                        },
+                        false -> {}
+                    };
+                    run_dispatch_trace(state, path, listeners, listener_count, event, trace, trace_len, policy, extra_node, remaining - 1)
+                }
+            }
+    };
+    done
+}
+
+machine trace_eq(
+    entry: Trace,
+    node_id: u64,
+    handler_id: u64,
+    phase_code: u8
+) -> bool8
+    reaches none
+{
+    entry.node_id == node_id && entry.handler_id == handler_id && entry.phase_code == phase_code
+}
+
+machine test_events(
+    store: @mutable |tree|::Store
+) -> i32
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable flags: |mutate|::DirtyFlags = |mutate|::clean_flags();
+    let started: bool8 = |tree|::begin(store);
+    let html: u64 = node_id(|mutate|::create_element(store, "html"));
+    let body: u64 = node_id(|mutate|::create_element(store, "body"));
+    let btn: u64 = node_id(|mutate|::create_element(store, "button"));
+    let detached_box: u64 = node_id(|mutate|::create_element(store, "div"));
+    let detached_leaf: u64 = node_id(|mutate|::create_element(store, "span"));
+    let built: bool8 = started && html != 0 && body != 0 && btn != 0 && detached_box != 0 && detached_leaf != 0 && (|mutate|::append_child(
+        store,
+        @mutable flags,
+        0,
+        html
+    ) in |mutate|::Outcome::Ok) && (|mutate|::append_child(store, @mutable flags, html, body) in |mutate|::Outcome::Ok) && (|mutate|::append_child(
+        store,
+        @mutable flags,
+        body,
+        btn
+    ) in |mutate|::Outcome::Ok) && (|mutate|::append_child(store, @mutable flags, detached_box, detached_leaf) in |mutate|::Outcome::Ok);
+
+    mutable listeners: [|events|::Listener; 16];
+    mutable listener_count: u64 = 0;
+    mutable path: [u64; 16];
+    mutable trace: [Trace; 16];
+    mutable trace_len: u64 = 0;
+
+    mutable fallback_name: |events|::EventName;
+    let click_name: |events|::EventName = match |events|::make_name("click") {
+        |events|::NameOutcome::Ready { name } -> name,
+        _ -> fallback_name
+    };
+
+    // Register listeners across Document(0) -> html -> body -> btn:
+    // Capture: doc(10), body(20), body(21)
+    // AtTarget on btn: bubble(30) registered BEFORE capture(31) to verify registration-order AtTarget!
+    // Bubble: body(40), doc(50, once=true)
+    let reg_ok: bool8 = built && click_name.length == 5 && (|events|::add_listener(
+        @mutable listeners[..],
+        @mutable listener_count,
+        0,
+        "click",
+        10,
+        true,
+        false,
+        false
+    ) in |events|::RegistryOutcome::Added) && (|events|::add_listener(@mutable listeners[..], @mutable listener_count, 0, "click", 10, true, false, false) in |events|::RegistryOutcome::Duplicate)
+        && (|events|::add_listener(@mutable listeners[..], @mutable listener_count, body, "click", 20, true, false, false) in |events|::RegistryOutcome::Added)
+        && (|events|::add_listener(@mutable listeners[..], @mutable listener_count, body, "click", 21, true, false, false) in |events|::RegistryOutcome::Added)
+        && (|events|::add_listener(@mutable listeners[..], @mutable listener_count, btn, "click", 30, false, false, false) in |events|::RegistryOutcome::Added)
+        && (|events|::add_listener(@mutable listeners[..], @mutable listener_count, btn, "click", 31, true, false, false) in |events|::RegistryOutcome::Added)
+        && (|events|::add_listener(@mutable listeners[..], @mutable listener_count, body, "click", 40, false, false, false) in |events|::RegistryOutcome::Added)
+        && (|events|::add_listener(@mutable listeners[..], @mutable listener_count, 0, "click", 50, false, true, false) in |events|::RegistryOutcome::Added)
+        && (|events|::add_listener(@mutable listeners[..], @mutable listener_count, 0, "", 1, false, false, false) in |events|::RegistryOutcome::InvalidName)
+        && (|events|::add_listener(@mutable listeners[..], @mutable listener_count, 0, "123456789012345678901234567890123", 1, false, false, false) in |events|::RegistryOutcome::Limit);
+
+    // 1. Full 3-phase capture -> target (registration order!) -> bubble dispatch:
+    mutable ev1: |events|::Event = |events|::make_event(click_name, true, true);
+    let step1_code: i32 = match !reg_ok {
+        true -> 80,
+        false ->
+            match |events|::begin_dispatch(store, btn, listener_count, @mutable ev1, @mutable path[..]) {
+                |events|::BeginOutcome::Ready { state as init } -> {
+                    mutable st: |events|::DispatchState = init;
+                    trace_len = 0;
+                    let ok: bool8 = run_dispatch_trace(
+                        @mutable st,
+                        @path[..],
+                        @mutable listeners[..],
+                        @mutable listener_count,
+                        @mutable ev1,
+                        @mutable trace[..],
+                        @mutable trace_len,
+                        0,
+                        body,
+                        32
+                    );
+                    match {
+                        !ok || trace_len != 7 || !(ev1.phase in |events|::Phase::None) || ev1.current_target != 0 -> 81,
+                        !trace_eq(trace[0], 0, 10, 1) || !trace_eq(trace[1], body, 20, 1) || !trace_eq(trace[2], body, 21, 1) -> 82,
+                        // Modern WHATWG DOM §2.9 (Chrome 158): capture pass reaches target (31) BEFORE bubble pass (30).
+                        !trace_eq(trace[3], btn, 31, 2) || !trace_eq(trace[4], btn, 30, 2) -> 83,
+                        !trace_eq(trace[5], body, 40, 3) || !trace_eq(trace[6], 0, 50, 3) -> 84,
+                        _ -> 0
+                    }
+                },
+                _ -> 85
+            }
+    };
+
+    // 2. Re-dispatch verifies `once` listener 50 was automatically deactivated AND non-bubbling skips bubble!
+    let step2_code: i32 = match step1_code != 0 {
+        true -> step1_code,
+        false -> {
+            mutable ev2: |events|::Event = |events|::make_event(click_name, false, true);
+            match |events|::begin_dispatch(store, btn, listener_count, @mutable ev2, @mutable path[..]) {
+                |events|::BeginOutcome::Ready { state as init } -> {
+                    mutable st: |events|::DispatchState = init;
+                    trace_len = 0;
+                    let ok: bool8 = run_dispatch_trace(
+                        @mutable st,
+                        @path[..],
+                        @mutable listeners[..],
+                        @mutable listener_count,
+                        @mutable ev2,
+                        @mutable trace[..],
+                        @mutable trace_len,
+                        0,
+                        body,
+                        32
+                    );
+                    match !ok || trace_len != 5 || !trace_eq(trace[3], btn, 31, 2) || !trace_eq(trace[4], btn, 30, 2) {
+                        true -> 86,
+                        false -> 0
+                    }
+                },
+                _ -> 87
+            }
+        }
+    };
+
+    // 3. stopPropagation on body capture handler 20: body capture handler 21 STILL runs, btn & bubble are skipped!
+    let step3_code: i32 = match step2_code != 0 {
+        true -> step2_code,
+        false -> {
+            mutable ev3: |events|::Event = |events|::make_event(click_name, true, true);
+            match |events|::begin_dispatch(store, btn, listener_count, @mutable ev3, @mutable path[..]) {
+                |events|::BeginOutcome::Ready { state as init } -> {
+                    mutable st: |events|::DispatchState = init;
+                    trace_len = 0;
+                    let ok: bool8 = run_dispatch_trace(
+                        @mutable st,
+                        @path[..],
+                        @mutable listeners[..],
+                        @mutable listener_count,
+                        @mutable ev3,
+                        @mutable trace[..],
+                        @mutable trace_len,
+                        1,
+                        body,
+                        32
+                    );
+                    match !ok || trace_len != 3 || !trace_eq(trace[0], 0, 10, 1) || !trace_eq(trace[1], body, 20, 1) || !trace_eq(trace[2], body, 21, 1) {
+                        true -> 88,
+                        false -> 0
+                    }
+                },
+                _ -> 89
+            }
+        }
+    };
+
+    // 4. stopImmediatePropagation on btn capture handler 31: skips btn bubble handler 30 AND bubble!
+    let step4_code: i32 = match step3_code != 0 {
+        true -> step3_code,
+        false -> {
+            mutable ev4: |events|::Event = |events|::make_event(click_name, true, true);
+            match |events|::begin_dispatch(store, btn, listener_count, @mutable ev4, @mutable path[..]) {
+                |events|::BeginOutcome::Ready { state as init } -> {
+                    mutable st: |events|::DispatchState = init;
+                    trace_len = 0;
+                    let ok: bool8 = run_dispatch_trace(
+                        @mutable st,
+                        @path[..],
+                        @mutable listeners[..],
+                        @mutable listener_count,
+                        @mutable ev4,
+                        @mutable trace[..],
+                        @mutable trace_len,
+                        2,
+                        body,
+                        32
+                    );
+                    match !ok || trace_len != 4 || !trace_eq(trace[3], btn, 31, 2) {
+                        true -> 90,
+                        false -> 0
+                    }
+                },
+                _ -> 91
+            }
+        }
+    };
+
+    // 5. Passive & cancelable preventDefault semantics + detached subtree propagation.
+    let step5_code: i32 = match step4_code != 0 {
+        true -> step4_code,
+        false -> {
+            mutable passive_listeners: [|events|::Listener; 4];
+            mutable passive_count: u64 = 0;
+            let p_ok: bool8 = (|events|::add_listener(@mutable passive_listeners[..], @mutable passive_count, detached_box, "click", 70, true, false, true) in |events|::RegistryOutcome::Added)
+                && (|events|::add_listener(@mutable passive_listeners[..], @mutable passive_count, detached_leaf, "click", 71, false, false, true) in |events|::RegistryOutcome::Added)
+                && (|events|::add_listener(@mutable passive_listeners[..], @mutable passive_count, detached_box, "click", 72, false, false, false) in |events|::RegistryOutcome::Added);
+            mutable ev_passive: |events|::Event = |events|::make_event(click_name, false, true);
+            mutable ev_cancel: |events|::Event = |events|::make_event(click_name, true, true);
+            mutable ev_noncancel: |events|::Event = |events|::make_event(click_name, true, false);
+            let passive_ignored: bool8 = match |events|::begin_dispatch(store, detached_leaf, passive_count, @mutable ev_passive, @mutable path[..]) {
+                |events|::BeginOutcome::Ready { state as init } -> {
+                    mutable st: |events|::DispatchState = init;
+                    trace_len = 0;
+                    run_dispatch_trace(
+                        @mutable st,
+                        @path[..],
+                        @mutable passive_listeners[..],
+                        @mutable passive_count,
+                        @mutable ev_passive,
+                        @mutable trace[..],
+                        @mutable trace_len,
+                        3,
+                        0,
+                        16
+                    ) && trace_len == 2 && !ev_passive.default_prevented
+                },
+                _ -> false
+            };
+            let active_prevented: bool8 = match |events|::begin_dispatch(store, detached_leaf, passive_count, @mutable ev_cancel, @mutable path[..]) {
+                |events|::BeginOutcome::Ready { state as init } -> {
+                    mutable st: |events|::DispatchState = init;
+                    trace_len = 0;
+                    run_dispatch_trace(
+                        @mutable st,
+                        @path[..],
+                        @mutable passive_listeners[..],
+                        @mutable passive_count,
+                        @mutable ev_cancel,
+                        @mutable trace[..],
+                        @mutable trace_len,
+                        3,
+                        0,
+                        16
+                    ) && trace_len == 3 && trace_eq(trace[2], detached_box, 72, 3) && ev_cancel.default_prevented
+                },
+                _ -> false
+            };
+            let noncancel_ignored: bool8 = match |events|::begin_dispatch(store, detached_leaf, passive_count, @mutable ev_noncancel, @mutable path[..]) {
+                |events|::BeginOutcome::Ready { state as init } -> {
+                    mutable st: |events|::DispatchState = init;
+                    trace_len = 0;
+                    run_dispatch_trace(
+                        @mutable st,
+                        @path[..],
+                        @mutable passive_listeners[..],
+                        @mutable passive_count,
+                        @mutable ev_noncancel,
+                        @mutable trace[..],
+                        @mutable trace_len,
+                        3,
+                        0,
+                        16
+                    ) && !ev_noncancel.default_prevented
+                },
+                _ -> false
+            };
+            match !p_ok || !passive_ignored || !active_prevented || !noncancel_ignored {
+                true -> 92,
+                false -> 0
+            }
+        }
+    };
+
+    // 6. Dynamic listener mutation during dispatch (policy 4) + fail-closed bounds (path Limit, InvalidTarget).
+    let step6_code: i32 = match step5_code != 0 {
+        true -> step5_code,
+        false -> {
+            mutable ev6: |events|::Event = |events|::make_event(click_name, true, true);
+            mutable tiny_path: [u64; 2];
+            let bounds_ok: bool8 = (|events|::begin_dispatch(store, 999, listener_count, @mutable ev6, @mutable path[..]) in |events|::BeginOutcome::InvalidTarget)
+                && (|events|::begin_dispatch(store, btn, listener_count, @mutable ev6, @mutable tiny_path[..]) in |events|::BeginOutcome::Limit);
+            match |events|::begin_dispatch(store, btn, listener_count, @mutable ev6, @mutable path[..]) {
+                |events|::BeginOutcome::Ready { state as init } -> {
+                    mutable st: |events|::DispatchState = init;
+                    trace_len = 0;
+                    let ok: bool8 = run_dispatch_trace(
+                        @mutable st,
+                        @path[..],
+                        @mutable listeners[..],
+                        @mutable listener_count,
+                        @mutable ev6,
+                        @mutable trace[..],
+                        @mutable trace_len,
+                        4,
+                        body,
+                        32
+                    );
+                    // Expect: doc(10,cap) [adds doc(99,cap) NOT fired, adds body(98,bub) FIRED later, removes body(21,cap) SKIPPED],
+                    // body(20,cap), btn(31,tgt cap), btn(30,tgt bub), body(40,bub), body(98,bub) -> 6 invocations! (doc(50) was once).
+                    match !bounds_ok || !ok || trace_len != 6 || !trace_eq(trace[0], 0, 10, 1) || !trace_eq(trace[1], body, 20, 1) || !trace_eq(
+                            trace[2],
+                            btn,
+                            31,
+                            2
+                        ) || !trace_eq(trace[3], btn, 30, 2) || !trace_eq(trace[4], body, 40, 3) || !trace_eq(trace[5], body, 98, 3) {
+                        true -> 93,
+                        false -> 0
+                    }
+                },
+                _ -> 94
+            }
+        }
+    };
+    step6_code
+}
+
+machine entry_start()
+    reaches |virtual_memory|::OsPageMemory + |process_exit|::ProcessExit
+{
+    let code_mut: i32 = match |tree|::allocate() {
+        |tree|::Allocation::Failed -> 71,
+        |tree|::Allocation::Ready { store as owned } -> {
+            mutable store: |tree|::Store = move owned;
+            let result: i32 = test_mutations(@mutable store);
+            |tree|::release(move store);
+            result
+        }
+    };
+    let final_code: i32 = match code_mut != 0 {
+        true -> code_mut,
+        false ->
+            match |tree|::allocate() {
+                |tree|::Allocation::Failed -> 72,
+                |tree|::Allocation::Ready { store as owned } -> {
+                    mutable store: |tree|::Store = move owned;
+                    let result: i32 = test_events(@mutable store);
+                    |tree|::release(move store);
+                    result
+                }
+            }
+    };
+    |process_exit|::ProcessExit::exit_process(final_code);
+}

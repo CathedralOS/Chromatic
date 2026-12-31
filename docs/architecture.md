@@ -107,7 +107,11 @@ the document root and both ends of its child list. Check `failed` before
 interpreting index zero as the end. Advance with `next` and bound the
 number of visits by the node count. Only the
 [tree diagnostic](../source/application/dump.omg) explicitly walks
-detached contents.
+detached contents. Safe post-parse DOM mutations and LCA dirty-flag
+invalidation live in [`mutate.omg`](../source/subsystems/dom/mutate.omg)
+(preserving shared byte spans from parser formatting clones and enforcing
+WHATWG hierarchy constraints), and pure bounded capture/target/bubble
+dispatch lives in [`events.omg`](../source/subsystems/dom/events.omg).
 
 The [JavaScript test plan](../tests/omega/javascript/build.omg) owns the
 scanner, parser and corpus probe profiles. Imports within this
