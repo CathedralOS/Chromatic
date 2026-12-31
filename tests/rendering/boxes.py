@@ -514,18 +514,22 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<span>", DOCTYPE + "<div hidden>",
                        DOCTYPE + "<style>@supports (display:block){div{}}</style>",
                        DOCTYPE + "<style>@media (prefers-color-scheme:dark){div{}}</style>",
-                       DOCTYPE + "<div style='margin:-1px'>", DOCTYPE + "<div style='margin:10em'>",
+                       DOCTYPE + "<div style='margin:-1px'>", DOCTYPE + "<div style='margin:10ch'>",
                        DOCTYPE + "<div style='margin:inherit 5px'>", DOCTYPE + "<div style='margin:1px 2px 3px 4px 5px'>",
-                       DOCTYPE + "<div style='height:20rem'>", DOCTYPE + "<div style='width:5000%'>",
+                       DOCTYPE + "<div style='height:20ex'>", DOCTYPE + "<div style='width:5000%'>",
                        DOCTYPE + "<div style='width:-5vw'>", DOCTYPE + "<div style='height:calc(10px+5px)'>",
                        DOCTYPE + "<div style='width:calc(10px * 2px)'>", DOCTYPE + "<div style='width:calc(10px / 0)'>",
-                       DOCTYPE + "<div style='width:calc(42)'>", DOCTYPE + "<div style='width:calc(10px + 1em)'>",
+                       DOCTYPE + "<div style='width:calc(42)'>", DOCTYPE + "<div style='width:calc(10px + 1ch)'>",
                        DOCTYPE + "<div style='margin:calc(5px - 20px)'>",
+                       DOCTYPE + "<div style='font-size:20px;margin:calc(10px - 1em)'>",
+                       DOCTYPE + "<div style='font-size:-4px'>",
+                       DOCTYPE + "<div style='font-size:10vw'>",
+                       DOCTYPE + "<div style='visibility:collapse'>",
                        DOCTYPE + "<div style='border:calc(10% + 2px) solid red'>",
                        DOCTYPE + "<div style='max-width:auto'>", DOCTYPE + "<div style='min-height:none'>",
                        DOCTYPE + "<div style='min-width:-1px'>", DOCTYPE + "<div style='max-height:-1px'>",
                        DOCTYPE + "<div style='padding:-1px'>", DOCTYPE + "<div style='padding:auto'>",
-                       DOCTYPE + "<div style='padding:10em'>", DOCTYPE + "<div style='padding:inherit 5px'>",
+                       DOCTYPE + "<div style='padding:10lh'>", DOCTYPE + "<div style='padding:inherit 5px'>",
                        DOCTYPE + "<div style='padding:1px 2px 3px 4px 5px'>",
                        DOCTYPE + "<div style='box-sizing:padding-box'>",
                        DOCTYPE + "<div style='border-style:dashed'>",
@@ -688,6 +692,42 @@ class BlockTests(unittest.TestCase):
             ["div", 0, 0, 6400, 0],
             ["div", 0, 0, 6400, 5120],
         ])
+
+    def test_font_size_em_rem_and_visibility(self):
+        source = DOCTYPE + """
+            <style>
+              * { margin: 0; padding: 0; }
+              html { font-size: 1.5rem; }
+              body { font-size: 150%; }
+              #row1 { display: flex; gap: 0.5rem; padding: 0.5rem; }
+              #a { width: 2em; height: 2rem; padding: 0.25em 0.5rem; border: 0.25em solid #cc2222; }
+              #b { font-size: 20px; width: calc(2em + 1rem + 10px); height: calc(10px - 1em); }
+              #c { font-size: calc(1em + 4px); width: 2em; height: 2rem; }
+              #d { font-size: xx-large; width: 2em; height: 1.5em; }
+              #vis_parent { visibility: hidden; width: 8rem; height: 4rem; margin: 0.5rem; border: 4px solid #000; }
+              #vis_child { visibility: visible; width: 5rem; height: 2rem; margin: 0.5rem; }
+              #var_box { --unit: 1.25rem; font-size: var(--unit); width: calc(3em + 1rem); height: 1.5em; margin: 0.5rem; }
+            </style>
+            <div id=row1><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>
+            <div id=vis_parent><div id=vis_child></div></div>
+            <div id=var_box></div>"""
+        # Expected border-box coordinates in 1/64 CSS px (exact match to Chrome 158):
+        # html=24px (1.5*16), body=36px (150%*24)
+        # row1=(0,0,800,108), a=(12,12,114,84), b=(138,12,74,0), c=(224,12,80,48), d=(316,12,64,48)
+        # vis_parent=(12,120,200,104), vis_child=(28,136,120,48), var_box=(12,236,114,45)
+        expected_divs = [
+            ["div", 0, 0, 51200, 6912],
+            ["div", 768, 768, 7296, 5376],
+            ["div", 8832, 768, 4736, 0],
+            ["div", 14336, 768, 5120, 3072],
+            ["div", 20224, 768, 4096, 3072],
+            ["div", 768, 7680, 12800, 6656],
+            ["div", 1792, 8704, 7680, 3072],
+            ["div", 768, 15104, 7296, 2880],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi)[2:], expected_divs)
 
 
 if __name__ == "__main__":

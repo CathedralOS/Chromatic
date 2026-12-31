@@ -68,19 +68,34 @@ shorthands) for `none`, `hidden` and `solid` borders, and `box-sizing` accepts
 and the `flex` shorthand (`none`, `auto`, `initial`, `inherit`, `unset`, and
 1- to 3-token forms per CSS Flexbox Level 1 §7.1.1). Supported length inputs include
 decimal `px`, physical absolute units (`pt`, `pc`, `in`, `cm`, `mm`, `Q`),
-`%`, `vw`, `vh`, `vmin`, `vmax`, `calc()`, unitless zero, `inherit`, `initial` and `unset`;
+font-relative units (`em` resolved against the element's computed `font-size`,
+and `rem` resolved against the root element's computed `font-size`, both absolutized
+at computed-value time per CSS Values 3 §5.1.1), `%`, `vw`, `vh`, `vmin`, `vmax`,
+`calc()` (combining absolute, font-relative, percentage and viewport units),
+unitless zero, `inherit`, `initial` and `unset`. `font-size` is inherited with
+initial value `16px` (`medium`), accepts absolute size keywords (`xx-small` through
+`xxx-large`), `px`/physical lengths, `em`, `rem`, `%` (relative to parent's computed
+`font-size`), `calc()` without viewport units, `inherit`, `initial`, `unset`, `!important`
+and `var()`, and is also set to `20px` by the `font: 20px/20px Ahem|DejaVuSans` shorthand;
+non-empty text runs whose computed `font-size` differs from `20px` fail closed with exit 65
+until general glyph scaling is implemented. `visibility` is inherited with initial value
+`visible`, accepts `visible`, `hidden`, `inherit`, `initial`, `unset`, `!important` and `var()`;
+`visibility: hidden` boxes still occupy layout space while suppressing their own background,
+border and text, allowing `visibility: visible` descendants to paint (and preserving canvas
+background propagation on `html`/`body` per CSS Backgrounds 3 §2.11.2), while `visibility: collapse`
+fails closed with exit 65.
 `max-width` and `max-height` accept `none` and reject `auto`, while `min-width`
 and `min-height` accept `auto` and reject `none`;
 border widths accept absolute lengths (`px`, `pt`, `pc`, `in`, `cm`, `mm`, `Q`),
-constant `calc()` over absolute lengths, unitless zero, `thin` (1px), `medium` (3px) and
-`thick` (5px), snap positive widths at scale 1 (snapping `(0, 1px)` up to `1px`
+`em`/`rem`, `calc()` over absolute and font-relative lengths, unitless zero, `thin` (1px),
+`medium` (3px) and `thick` (5px), snap positive widths at scale 1 (snapping `(0, 1px)` up to `1px`
 and flooring values `>= 1px`), and compute to `0` when the side's
 `border-style` is `none` or `hidden`. Negative lengths (and negative constant
 `calc()` on margins/insets; negative constant `calc()` clamps to `0` on
-non-negative sizing, padding, border-width and border-radius properties per CSS
-Values 3 §8.1.3), percentages/viewport units on border widths, invalid `calc()`
-expressions (missing whitespace around `+`/`-`, `length * length`,
-`length / length`, division by zero, bare numbers), unsupported units (`em`, `rem`),
+non-negative sizing, padding, border-width, border-radius and `font-size` properties per CSS
+Values 3 §8.1.3), percentages/viewport units on border widths, viewport units on `font-size`,
+invalid `calc()` expressions (missing whitespace around `+`/`-`, `length * length`,
+`length / length`, division by zero, bare numbers), unsupported units (`ch`, `ex`, `lh`),
 relative magnitudes above 4000 and CSS-wide keywords mixed into multi-value
 shorthands fail closed; padding and border widths also reject `auto`. Pixel values
 above 33,554,428px saturate. Block layout resolves `vw`/`vh`/`vmin`/`vmax`
