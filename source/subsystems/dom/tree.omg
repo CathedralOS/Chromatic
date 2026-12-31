@@ -140,8 +140,7 @@ public machine html_named(
 ) -> bool8
     reaches none
 {
-    (node.kind in Kind::Element) && (node.space in Space::Html) &&
-    node.start <= node.name_end && node.name_end <= bytes.length && @bytes[node.start..node.name_end] == name
+    (node.kind in Kind::Element) && (node.space in Space::Html) && node.start <= node.name_end && node.name_end <= bytes.length && @bytes[node.start..node.name_end] == name
 }
 
 public machine named(
@@ -839,4 +838,200 @@ public machine wrap_children(
         }
     };
     result
+}
+
+public machine is_attached(
+    items: @[Node],
+    target: u64
+) -> bool8
+    reaches none
+{
+    target > 0 && target < items.length && attached(items, items[target].parent, target)
+}
+
+public machine is_attached_to(
+    items: @[Node],
+    container: u64,
+    target: u64
+) -> bool8
+    reaches none
+{
+    attached(items, container, target)
+}
+
+// Allocate a detached node whose payload lives in store.bytes without
+// linking it into any parent's child list.
+public machine create_detached(
+    store: @mutable Store,
+    kind: Kind,
+    space: Space,
+    payload: @[u8],
+    name_length: u64
+) -> u64
+    reaches |virtual_memory|::OsPageMemory
+{
+    let start: u64 = store.bytes.length;
+    let index: u64 = store.nodes.length;
+    let created: u64 = match {
+        index == 0 || (kind in Kind::Document) || (kind in Kind::Fragment) || name_length > payload.length -> 0,
+        !|buffer|::extend_bytes_in_place(@mutable store.bytes, payload) -> 0,
+        _ -> {
+            let stop: u64 = store.bytes.length;
+            match start > stop || name_length > stop - start {
+                true -> 0,
+                false -> {
+                    mutable node: Node;
+                    node.kind = kind;
+                    node.space = space;
+                    node.start = start;
+                    node.name_end = start + name_length;
+                    node.stop = stop;
+                    node.limit = stop;
+                    match |buffer|::push_in_place::<Node>(@mutable store.nodes, node) {
+                        true -> index,
+                        false -> 0
+                    }
+                }
+            }
+        }
+    };
+    created
+}
+
+// Link a verified detached node into container before `before` (0 appends).
+// Caller must already have validated hierarchy and cycle invariants.
+public machine link_detached(
+    store: @mutable Store,
+    node: u64,
+    container: u64,
+    before: u64
+) -> bool8
+    reaches none
+{
+    let pos: Position = match before == 0 {
+        true -> tail(store, container),
+        false -> in_front(store, before)
+    };
+    let items: @[Node] = nodes(store);
+    let ok: bool8 = match {
+        node == 0 || node >= items.length || !pos.valid || pos.container != container -> false,
+        items[node].parent != 0 || items[node].previous != 0 || items[node].next != 0 || is_attached(items, node) -> false,
+        _ -> link(|buffer|::as_mut_slice::<Node>(@mutable store.nodes), pos, node)
+    };
+    ok
+}
+
+// Replace a node's payload by appending fresh bytes to store.bytes, leaving
+// any previously published or cloned byte spans untouched.
+public machine replace_payload(
+    store: @mutable Store,
+    target: u64,
+    payload: @[u8],
+    name_length: u64
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let start: u64 = store.bytes.length;
+    let ok: bool8 = match {
+        target == 0 || target >= store.nodes.length || name_length > payload.length -> false,
+        !|buffer|::extend_bytes_in_place(@mutable store.bytes, payload) -> false,
+        _ -> {
+            let stop: u64 = store.bytes.length;
+            let items: @mutable [Node] = |buffer|::as_mut_slice::<Node>(@mutable store.nodes);
+            match target >= items.length || start > stop || name_length > stop - start {
+                true -> false,
+                false -> {
+                    items[target].start = start;
+                    items[target].name_end = start + name_length;
+                    items[target].stop = stop;
+                    items[target].limit = stop;
+                    true
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Clone an element's bytes into a fresh trailing span while replacing
+// [cut_start..cut_stop) with middle_a (+ optional NUL) + middle_b (+ optional NUL).
+// Never overwrites the original span so clone_element siblings remain intact.
+public machine splice_element_bytes(
+    store: @mutable Store,
+    target: u64,
+    cut_start: u64,
+    cut_stop: u64,
+    middle_a: @[u8],
+    sep_a: bool8,
+    middle_b: @[u8],
+    sep_b: bool8
+) -> bool8
+    reaches |virtual_memory|::OsPageMemory
+{
+    let items_ro: @[Node] = nodes(store);
+    let old_bytes_len: u64 = store.bytes.length;
+    let ok: bool8 = match target == 0 || target >= items_ro.length {
+        true -> false,
+        false -> {
+            let item: Node = items_ro[target];
+            let extra_a: u64 = match sep_a {
+                true -> 1,
+                false -> 0
+            };
+            let extra_b: u64 = match sep_b {
+                true -> 1,
+                false -> 0
+            };
+            match {
+                !(item.kind in Kind::Element) -> false,
+                item.start >= item.name_end || item.name_end >= item.stop || item.stop > old_bytes_len -> false,
+                cut_start < item.name_end + 1 || cut_start > cut_stop || cut_stop > item.stop -> false,
+                _ -> {
+                    let prefix_len: u64 = cut_start - item.start;
+                    let suffix_len: u64 = item.stop - cut_stop;
+                    let max_u64: u64 = 18446744073709551615u64;
+                    match {
+                        prefix_len > max_u64 - old_bytes_len -> false,
+                        middle_a.length > max_u64 - old_bytes_len - prefix_len -> false,
+                        extra_a > max_u64 - old_bytes_len - prefix_len - middle_a.length -> false,
+                        middle_b.length > max_u64 - old_bytes_len - prefix_len - middle_a.length - extra_a -> false,
+                        extra_b > max_u64 - old_bytes_len - prefix_len - middle_a.length - extra_a - middle_b.length -> false,
+                        suffix_len > max_u64 - old_bytes_len - prefix_len - middle_a.length - extra_a - middle_b.length - extra_b -> false,
+                        _ -> {
+                            let mid_a_pos: u64 = old_bytes_len + prefix_len;
+                            let mid_b_pos: u64 = mid_a_pos + middle_a.length + extra_a;
+                            let suffix_pos: u64 = mid_b_pos + middle_b.length + extra_b;
+                            let new_stop: u64 = suffix_pos + suffix_len;
+                            let name_len: u64 = item.name_end - item.start;
+                            match !|buffer|::resize_zeroed_in_place::<u8>(@mutable store.bytes, new_stop) {
+                                true -> false,
+                                false -> {
+                                    let buf: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable store.bytes);
+                                    let copied: bool8 = copy_run(buf, item.start, cut_start, old_bytes_len) && fill(buf, mid_a_pos, middle_a, 0)
+                                        && fill(buf, mid_b_pos, middle_b, 0) && copy_run(buf, cut_stop, item.stop, suffix_pos);
+                                    match copied {
+                                        false -> false,
+                                        true -> {
+                                            let items: @mutable [Node] = |buffer|::as_mut_slice::<Node>(@mutable store.nodes);
+                                            match target >= items.length || name_len > new_stop - old_bytes_len {
+                                                true -> false,
+                                                false -> {
+                                                    items[target].start = old_bytes_len;
+                                                    items[target].name_end = old_bytes_len + name_len;
+                                                    items[target].stop = new_stop;
+                                                    items[target].limit = new_stop;
+                                                    true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
 }
