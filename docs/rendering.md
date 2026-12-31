@@ -31,8 +31,8 @@ python3 -m tests.css.colors
 The [runner](../tests/css/colors.py) reads 685 data rows from five pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local color checks, 70 declaration
-checks and 17 sizing checks.
+as the fixtures. Each executable also runs 37 local color checks, 73 declaration
+checks and 21 sizing checks.
 The declaration tests exercise inline `color`, `background-color`, `display`,
 `box-sizing`, `margin`, `padding` and `border` values, source order, `!important`,
 inheritance and recovery after invalid syntax. A flag reports rejected
@@ -40,24 +40,29 @@ declarations. Recovery stops beyond 64 nested blocks.
 
 ### Inline dimensions, margins, padding, borders and box-sizing
 
-Computed rows retain `width` and `height` as `auto` or a nonnegative length
-in units of 1/64 CSS pixel, `margin-top`, `margin-right`, `margin-bottom` and
-`margin-left` (plus the 1- to 4-value `margin` shorthand) as `auto` or a
-nonnegative length (defaulting `body` to 8px when unspecified), `padding-top`,
-`padding-right`, `padding-bottom` and `padding-left` (plus the 1- to 4-value
-`padding` shorthand) as nonnegative lengths,
+Computed rows retain `width`, `height`, `margin-{top,right,bottom,left}` (plus
+the 1- to 4-value `margin` shorthand, defaulting `body` to 8px when
+unspecified) and `padding-{top,right,bottom,left}` (plus the 1- to 4-value
+`padding` shorthand) as `auto` (for `width`, `height` and `margin`), fixed
+lengths in units of 1/64 CSS pixel, or relative lengths (`%`, `vw`, `vh` up to
+4000, preserving percentage inheritance). Border properties accept
 `border-{top,right,bottom,left}-{width,style,color}` (plus the `border-width`,
 `border-style`, `border-color`, `border-{top,right,bottom,left}` and `border`
-shorthands) for `none`, `hidden` and `solid` borders, and `box-sizing` as
+shorthands) for `none`, `hidden` and `solid` borders, and `box-sizing` accepts
 `content-box` (initial) or `border-box`. Supported length inputs include
-decimal `px`, unitless zero, `inherit`, `initial` and `unset`; border widths
-also accept `thin` (1px), `medium` (3px) and `thick` (5px), snap positive
-widths at scale 1 (snapping `(0, 1px)` up to `1px` and flooring values
-`>= 1px`), and compute to `0` when the side's `border-style` is `none` or
-`hidden`. Margins, padding and border widths reject negative lengths,
-percentages and CSS-wide keywords mixed into multi-value shorthands; padding
-and border widths also reject `auto`. Values above 33,554,428px saturate.
-Block layout implements CSS 2.2 horizontal `auto` margin centering/alignment
+decimal `px`, `%`, `vw`, `vh`, unitless zero, `inherit`, `initial` and `unset`;
+border widths accept `px`, unitless zero, `thin` (1px), `medium` (3px) and
+`thick` (5px), snap positive widths at scale 1 (snapping `(0, 1px)` up to `1px`
+and flooring values `>= 1px`), and compute to `0` when the side's
+`border-style` is `none` or `hidden`. Negative lengths, percentages on border
+widths, unsupported units (`em`, `rem`, `calc()`), relative magnitudes above
+4000 and CSS-wide keywords mixed into multi-value shorthands fail closed;
+padding and border widths also reject `auto`. Pixel values above 33,554,428px
+saturate. Block layout resolves `vw`/`vh` against the 800×600 viewport,
+percentage `width`/`padding`/`margin` against the containing block's content
+width, and percentage `height` per CSS 2.2 section 10.5 (against the containing
+block's definite content height, or `auto` when the containing block height is
+indefinite). It implements CSS 2.2 horizontal `auto` margin centering/alignment
 and positive vertical margin collapsing (adjoining siblings, parent/child and
 self-collapsing empty blocks, excluding root `html`) while tracking border-box
 coordinates (`x`, `y`, `width`, `height`) alongside content-box origin and
