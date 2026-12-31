@@ -382,6 +382,47 @@ class BackgroundTests(unittest.TestCase):
                 expected_body[off:off + 3] = b"\x7f\x00\x80"
         self.assertEqual(body_op, bytes(expected_body))
 
+    def test_border_radius_paint(self):
+        # 1) Rounded box: 100x100 red box at (20,20) with 50% radius (circle).
+        #    Corners (20,20), (119,20), (20,119), (119,119) must remain white;
+        #    center (70,70) must be exact red; all 4 quadrants must be symmetric.
+        pixels = paint("<body style='margin:0'>"
+                       "<div style='margin:20px;width:100px;height:100px;background:red;border-radius:50%'></div></body>")
+        def px(buf, x, y):
+            off = (y * WIDTH + x) * 3
+            return buf[off:off + 3]
+        for corner in ((20, 20), (119, 20), (20, 119), (119, 119)):
+            self.assertEqual(px(pixels, *corner), WHITE)
+        self.assertEqual(px(pixels, 70, 70), RED)
+        self.assertEqual(px(pixels, 35, 35), px(pixels, 104, 35))
+        self.assertEqual(px(pixels, 35, 35), px(pixels, 35, 104))
+        self.assertEqual(px(pixels, 35, 35), px(pixels, 104, 104))
+
+        # 2) Rounded border + background: no background bleed outside border, exact interior border/bg.
+        bordered = paint("<body style='margin:0'>"
+                         "<div style='margin:20px;width:100px;height:60px;background:red;"
+                         "border:10px solid blue;border-radius:25px'></div></body>")
+        self.assertEqual(px(bordered, 20, 20), WHITE)
+        self.assertEqual(px(bordered, 70, 25), BLUE)
+        self.assertEqual(px(bordered, 70, 60), RED)
+        # On the outer curve where the opaque blue border blends against white (g > 0),
+        # red must equal green (zero red background bleed through the outer border edge).
+        for y in range(20, 45):
+            for x in range(20, 45):
+                r, g, b = px(bordered, x, y)
+                if g > 0 and b > g:
+                    self.assertEqual(r, g)
+
+        # 3) Rounded overflow: hidden card clips rectangular blue header to the rounded padding box.
+        clipped = paint("<body style='margin:0'>"
+                        "<div style='margin:20px;width:100px;height:100px;background:#eeeeee;"
+                        "border-radius:30px;overflow:hidden'>"
+                        "<div style='height:50px;background:blue'></div></div></body>")
+        self.assertEqual(px(clipped, 20, 20), WHITE)
+        self.assertEqual(px(clipped, 24, 24), WHITE)
+        self.assertEqual(px(clipped, 70, 40), BLUE)
+        self.assertEqual(px(clipped, 70, 90), b"\xee\xee\xee")
+
     def test_reject_without_output(self):
         nested_layers = "<div style='opacity:0.5'>" * 9 + "</div>" * 9
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
@@ -390,6 +431,12 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='box-sizing:invalid'>",
                        DOCTYPE + "<div style='border-style:dotted'>",
                        DOCTYPE + "<div style='width:20px;height:20px;border-top:2px solid red;border-left:2px solid blue'>",
+                       DOCTYPE + "<div style='width:40px;height:40px;border-top:4px solid red;border-bottom:4px solid blue;border-radius:10px'>",
+                       DOCTYPE + "<div style='border-radius:-5px'>",
+                       DOCTYPE + "<div style='border-radius:10px /'>",
+                       DOCTYPE + "<div style='border-radius:10px / 20px / 30px'>",
+                       DOCTYPE + "<div style='border-top-left-radius:1px 2px 3px'>",
+                       DOCTYPE + "<body style='margin:0'><div style='width:80px;height:80px;border-radius:20px;overflow:hidden'><div style='width:80px;height:80px;border-radius:10px;overflow:hidden'></div></div></body>",
                        DOCTYPE + "<div style='overflow:scroll'>",
                        DOCTYPE + "<div style='overflow:auto'>",
                        DOCTYPE + "<div style='overflow:hidden visible'>",

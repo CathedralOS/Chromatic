@@ -1,4 +1,5 @@
 use subsystems/css/declarations.omg;
+use subsystems/css/size.omg;
 use subsystems/layout/lines.omg;
 use subsystems/css/computed.omg;
 use subsystems/layout/blocks.omg;
@@ -117,6 +118,249 @@ machine fill(
     ok
 }
 
+machine premultiply(
+    rgba: u32
+) -> Color
+    reaches none
+{
+    let alpha: u32 = rgba & 255u32;
+    Color {
+        red: ((rgba >> 24u32) * alpha + 127u32) / 255u32,
+        green: (((rgba >> 16u32) & 255u32) * alpha + 127u32) / 255u32,
+        blue: (((rgba >> 8u32) & 255u32) * alpha + 127u32) / 255u32,
+        scale: 256u32 - alpha
+    }
+}
+
+machine clamp_u32(
+    value: u32,
+    limit: u32
+) -> u32
+    ensures result <= limit
+    reaches none
+{
+    transition value > limit {
+        true -> limit,
+        false -> value
+    }
+}
+
+// Composite source color `over` on top of premultiplied color `under` (CSS border over background).
+machine over_color(
+    over_rgba: u32,
+    under: Color
+) -> Color
+    reaches none
+{
+    let over: Color = premultiply(over_rgba);
+    let over_a: u32 = over_rgba & 255u32;
+    let under_a: u32 = 256u32 - under.scale;
+    let result: Color = match {
+        over_a == 255u32 -> over,
+        over_a == 0u32 -> under,
+        under_a == 0u32 -> over,
+        _ -> {
+            let inv: u32 = 255u32 - over_a;
+            let red: u32 = clamp_u32(over.red + (under.red * inv + 127u32) / 255u32, 255u32);
+            let green: u32 = clamp_u32(over.green + (under.green * inv + 127u32) / 255u32, 255u32);
+            let blue: u32 = clamp_u32(over.blue + (under.blue * inv + 127u32) / 255u32, 255u32);
+            let alpha: u32 = clamp_u32(over_a + (under_a * inv + 127u32) / 255u32, 255u32);
+            Color { red: red, green: green, blue: blue, scale: 256u32 - alpha }
+        }
+    };
+    result
+}
+
+machine max_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result >= a, result >= b
+    reaches none
+{
+    transition a >= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a, result <= b
+    reaches none
+{
+    transition a <= b {
+        true -> a,
+        false -> b
+    }
+}
+
+// Compute the leftmost column after any left-side corner curve of `rect` on row `py`.
+machine row_left_curve_end(
+    py: u64,
+    rect: |blocks|::RoundedRect
+) -> u64
+    requires py <= 4096
+    reaches none
+{
+    let y0: u64 = py * 64;
+    let y1: u64 = (py + 1) * 64;
+    let ok_bounds: bool8 = rect.left <= rect.right && rect.top <= rect.bottom && rect.right <= 2147483647 && rect.bottom <= 2147483647 && rect.tl_x <= 2147483647
+        && rect.tl_y <= 2147483647 && rect.bl_x <= 2147483647 && rect.bl_y <= 2147483647;
+    let tl_end: u64 = match ok_bounds && rect.tl_x > 0 && rect.tl_y > 0 && rect.tl_y <= rect.bottom - rect.top && y0 < rect.top + rect.tl_y {
+        true -> (rect.left + rect.tl_x + 63) / 64,
+        false -> 0
+    };
+    let bl_end: u64 = match ok_bounds && rect.bl_x > 0 && rect.bl_y > 0 && rect.bl_y <= rect.bottom - rect.top && y1 > rect.bottom - rect.bl_y {
+        true -> (rect.left + rect.bl_x + 63) / 64,
+        false -> 0
+    };
+    max_u64(tl_end, bl_end)
+}
+
+// Compute the rightmost column before any right-side corner curve of `rect` on row `py`.
+machine row_right_curve_start(
+    py: u64,
+    limit: u64,
+    rect: |blocks|::RoundedRect
+) -> u64
+    requires py <= 4096
+    reaches none
+{
+    let y0: u64 = py * 64;
+    let y1: u64 = (py + 1) * 64;
+    let ok_bounds: bool8 = rect.left <= rect.right && rect.top <= rect.bottom && rect.right <= 2147483647 && rect.bottom <= 2147483647 && rect.tr_x <= 2147483647
+        && rect.tr_y <= 2147483647 && rect.br_x <= 2147483647 && rect.br_y <= 2147483647;
+    let tr_start: u64 = match ok_bounds && rect.tr_x > 0 && rect.tr_y > 0 && rect.tr_x <= rect.right - rect.left && rect.tr_y <= rect.bottom - rect.top
+            && y0 < rect.top + rect.tr_y {
+        true -> (rect.right - rect.tr_x) / 64,
+        false -> limit
+    };
+    let br_start: u64 = match ok_bounds && rect.br_x > 0 && rect.br_y > 0 && rect.br_x <= rect.right - rect.left && rect.br_y <= rect.bottom - rect.top
+            && y1 > rect.bottom - rect.br_y {
+        true -> (rect.right - rect.br_x) / 64,
+        false -> limit
+    };
+    min_u64(tr_start, br_start)
+}
+
+machine blend_pixel_weighted(
+    pixels: @mutable [u8],
+    offset: u64,
+    bg: Color,
+    bo: Color,
+    bg_hits: u32,
+    bd_hits: u32
+)
+    requires bg_hits <= 16, bd_hits <= 16
+    reaches none
+{
+    match (bg_hits > 0 || bd_hits > 0) && pixels.length >= 3 && offset <= pixels.length - 3 {
+        true -> {
+            let bg_a: u32 = 256u32 - bg.scale;
+            let bo_a: u32 = 256u32 - bo.scale;
+            let src_r: u32 = clamp_u32((bg.red * bg_hits + bo.red * bd_hits + 8u32) / 16u32, 255u32);
+            let src_g: u32 = clamp_u32((bg.green * bg_hits + bo.green * bd_hits + 8u32) / 16u32, 255u32);
+            let src_b: u32 = clamp_u32((bg.blue * bg_hits + bo.blue * bd_hits + 8u32) / 16u32, 255u32);
+            let src_a: u32 = clamp_u32((bg_a * bg_hits + bo_a * bd_hits + 8u32) / 16u32, 255u32);
+            match src_a > 0 {
+                true -> {
+                    let scale: u32 = 256u32 - src_a;
+                    pixels[offset] = channel(src_r, pixels[offset], scale);
+                    pixels[offset + 1] = channel(src_g, pixels[offset + 1], scale);
+                    pixels[offset + 2] = channel(src_b, pixels[offset + 2], scale);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine fill_round_strip(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    px: u64,
+    stop_x: u64,
+    rect: |blocks|::RoundedRect,
+    color: Color
+)
+    requires py <= 4096, px <= stop_x, stop_x <= width, width <= 4096
+    terminates by stop_x - px
+    reaches none
+{
+    let more: bool8 = px < stop_x;
+    match more {
+        true -> {
+            let cov: u32 = |blocks|::pixel_rounded_coverage_16(px, py, rect);
+            let off: u64 = (py * width + px) * 3;
+            blend_pixel_weighted(pixels, off, color, color, cov, 0);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> fill_round_strip(pixels, width, py, px + 1, stop_x, rect, color),
+        false -> {}
+    }
+}
+
+machine fill_round_rows(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    stop_y: u64,
+    x0: u64,
+    x1: u64,
+    rect: |blocks|::RoundedRect,
+    color: Color
+) -> bool8
+    requires py <= stop_y, stop_y <= 4096, x0 <= x1, x1 <= width, width <= 4096
+    terminates by stop_y - py
+    reaches none
+{
+    let ok: bool8 = match py == stop_y {
+        true -> true,
+        false -> {
+            let raw_left: u64 = row_left_curve_end(py, rect);
+            let raw_right: u64 = row_right_curve_start(py, x1, rect);
+            let mid_l_lo: u64 = max_u64(x0, raw_left);
+            let mid_l: u64 = match mid_l_lo > x1 {
+                true -> x1,
+                false -> mid_l_lo
+            };
+            let mid_r_lo: u64 = max_u64(mid_l, raw_right);
+            let mid_r: u64 = match mid_r_lo > x1 {
+                true -> x1,
+                false -> mid_r_lo
+            };
+            fill_round_strip(pixels, width, py, x0, mid_l, rect, color);
+            let row_base: u64 = py * width;
+            let start_off: u64 = (row_base + mid_l) * 3;
+            let stop_off: u64 = (row_base + mid_r) * 3;
+            let mid_ok: bool8 = match mid_l < mid_r {
+                false -> true,
+                true ->
+                    match stop_off <= pixels.length {
+                        true -> {
+                            span(@mutable pixels[start_off..stop_off], color, 0);
+                            true
+                        },
+                        false -> false
+                    }
+            };
+            fill_round_strip(pixels, width, py, mid_r, x1, rect, color);
+            match mid_ok {
+                true -> fill_round_rows(pixels, width, py + 1, stop_y, x0, x1, rect, color),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
 machine fill_clipped(
     pixels: @mutable [u8],
     width: u64,
@@ -146,7 +390,26 @@ machine fill_clipped(
         true -> clip.bottom,
         false -> bottom
     };
-    fill(pixels, width, height, cl, ct, cr, cb, rgba)
+    let ok: bool8 = match !clip.round.has_radius {
+        true -> fill(pixels, width, height, cl, ct, cr, cb, rgba),
+        false ->
+            match {
+                width > 4096 || height > 4096 -> false,
+                cl >= width || ct >= height || cr <= cl || cb <= ct || (rgba & 255u32) == 0 -> true,
+                _ -> {
+                    let x1: u64 = match cr > width {
+                        true -> width,
+                        false -> cr
+                    };
+                    let y1: u64 = match cb > height {
+                        true -> height,
+                        false -> cb
+                    };
+                    fill_round_rows(pixels, width, ct, y1, cl, x1, clip.round, premultiply(rgba))
+                }
+            }
+    };
+    ok
 }
 
 // Snap edges independently. At device scale one, Blink gives a
@@ -182,8 +445,40 @@ machine rectangle(
     ok
 }
 
-machine style_borders_supported(
+machine length_is_nonzero(
+    length: |size|::Length
+) -> bool8
+    reaches none
+{
+    transition length {
+        |size|::Length::Auto -> false,
+        |size|::Length::Fixed { units } -> units > 0,
+        |size|::Length::Percent { millionths } -> millionths > 0,
+        |size|::Length::Vw { millionths } -> millionths > 0,
+        |size|::Length::Vh { millionths } -> millionths > 0
+    }
+}
+
+machine corner_is_nonzero(
+    corner: |declarations|::CornerRadius
+) -> bool8
+    reaches none
+{
+    length_is_nonzero(corner.x) && length_is_nonzero(corner.y)
+}
+
+machine style_has_radius(
     style: |declarations|::Style
+) -> bool8
+    reaches none
+{
+    corner_is_nonzero(style.border_top_left_radius) || corner_is_nonzero(style.border_top_right_radius) || corner_is_nonzero(style.border_bottom_right_radius)
+        || corner_is_nonzero(style.border_bottom_left_radius)
+}
+
+machine style_borders_supported(
+    style: |declarations|::Style,
+    box: |blocks|::Box
 ) -> bool8
     reaches none
 {
@@ -195,8 +490,11 @@ machine style_borders_supported(
     let cr: u32 = style.border_right_color;
     let cb: u32 = style.border_bottom_color;
     let cl: u32 = style.border_left_color;
-    let conflict: bool8 = (bt > 0 && bl > 0 && ct != cl) || (bt > 0 && br > 0 && ct != cr) || (bb > 0 && bl > 0 && cb != cl) || (bb > 0 && br > 0 && cb != cr);
-    !conflict
+    let adj_conflict: bool8 = (bt > 0 && bl > 0 && ct != cl) || (bt > 0 && br > 0 && ct != cr) || (bb > 0 && bl > 0 && cb != cl) || (bb > 0 && br > 0
+        && cb != cr);
+    let opp_conflict: bool8 = style_has_radius(style) && ((bt > 0 && bb > 0 && ct != cb) || (bl > 0 && br > 0 && cl != cr));
+    let clip_conflict: bool8 = box.clip.round_overflow || box.content_clip.round_overflow;
+    !adj_conflict && !opp_conflict && !clip_conflict
 }
 
 machine borders_supported_at(
@@ -212,7 +510,7 @@ machine borders_supported_at(
     let ok: bool8 = match {
         id == 0 -> true,
         id >= styles.length || remaining == 0 || !styles[id].visited -> false,
-        boxes[id].visible && !style_borders_supported(styles[id].style) -> false,
+        boxes[id].visible && !style_borders_supported(styles[id].style, boxes[id]) -> false,
         _ -> borders_supported_at(styles, boxes, styles[id].next, remaining - 1)
     };
     ok
@@ -253,7 +551,7 @@ machine paint_borders(
     let cl: u32 = style.border_left_color;
     let ok: bool8 = match {
         bt == 0 && br == 0 && bb == 0 && bl == 0 -> true,
-        !style_borders_supported(style) -> false,
+        !style_borders_supported(style, box) -> false,
         box.x > 2147483647 || box.y > 2147483647 || box.width > 2147483647 || box.height > 2147483647 -> false,
         _ -> {
             let outer_l: u64 = (box.x + 32) / 64;
@@ -317,6 +615,285 @@ machine paint_borders(
     ok
 }
 
+data SampleHits [copy]
+    requires bg <= 4, bd <= 4
+{
+    bg: u32;
+    bd: u32;
+}
+
+machine sample_box_point(
+    sx: u64,
+    sy: u64,
+    outer: |blocks|::RoundedRect,
+    inner: |blocks|::RoundedRect,
+    has_border: bool8,
+    clip_round: |blocks|::RoundedRect
+) -> SampleHits
+    ensures result.bg <= 1, result.bd <= 1
+    reaches none
+{
+    let clipped_out: bool8 = clip_round.has_radius && !|blocks|::point_in_rounded_rect(sx, sy, clip_round);
+    let result: SampleHits = match clipped_out || !|blocks|::point_in_rounded_rect(sx, sy, outer) {
+        true -> SampleHits { bg: 0, bd: 0 },
+        false ->
+            match has_border && !|blocks|::point_in_rounded_rect(sx, sy, inner) {
+                true -> SampleHits { bg: 0, bd: 1 },
+                false -> SampleHits { bg: 1, bd: 0 }
+            }
+    };
+    result
+}
+
+machine sample_box_row_4(
+    x64: u64,
+    sy: u64,
+    outer: |blocks|::RoundedRect,
+    inner: |blocks|::RoundedRect,
+    has_border: bool8,
+    clip_round: |blocks|::RoundedRect
+) -> SampleHits
+    requires x64 <= 2147483647
+    reaches none
+{
+    let a: SampleHits = sample_box_point(x64 + 8, sy, outer, inner, has_border, clip_round);
+    let b: SampleHits = sample_box_point(x64 + 24, sy, outer, inner, has_border, clip_round);
+    let c: SampleHits = sample_box_point(x64 + 40, sy, outer, inner, has_border, clip_round);
+    let d: SampleHits = sample_box_point(x64 + 56, sy, outer, inner, has_border, clip_round);
+    SampleHits { bg: a.bg + b.bg + c.bg + d.bg, bd: a.bd + b.bd + c.bd + d.bd }
+}
+
+machine rounded_box_strip(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    px: u64,
+    stop_x: u64,
+    outer: |blocks|::RoundedRect,
+    inner: |blocks|::RoundedRect,
+    has_border: bool8,
+    clip_round: |blocks|::RoundedRect,
+    bg: Color,
+    bo: Color
+)
+    requires py <= 4096, px <= stop_x, stop_x <= width, width <= 4096
+    terminates by stop_x - px
+    reaches none
+{
+    let more: bool8 = px < stop_x;
+    match more {
+        true -> {
+            let x64: u64 = px * 64;
+            let y64: u64 = py * 64;
+            let r0: SampleHits = sample_box_row_4(x64, y64 + 8, outer, inner, has_border, clip_round);
+            let r1: SampleHits = sample_box_row_4(x64, y64 + 24, outer, inner, has_border, clip_round);
+            let r2: SampleHits = sample_box_row_4(x64, y64 + 40, outer, inner, has_border, clip_round);
+            let r3: SampleHits = sample_box_row_4(x64, y64 + 56, outer, inner, has_border, clip_round);
+            let bg_hits: u32 = r0.bg + r1.bg + r2.bg + r3.bg;
+            let bd_hits: u32 = r0.bd + r1.bd + r2.bd + r3.bd;
+            let off: u64 = (py * width + px) * 3;
+            blend_pixel_weighted(pixels, off, bg, bo, bg_hits, bd_hits);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> rounded_box_strip(pixels, width, py, px + 1, stop_x, outer, inner, has_border, clip_round, bg, bo),
+        false -> {}
+    }
+}
+
+machine span_range(
+    pixels: @mutable [u8],
+    row_base: u64,
+    x_start: u64,
+    x_stop: u64,
+    color: Color
+) -> bool8
+    requires row_base <= 16777216, x_start <= 4096, x_stop <= 4096
+    reaches none
+{
+    let ok: bool8 = match x_start >= x_stop || color.scale == 256u32 {
+        true -> true,
+        false -> {
+            let start_off: u64 = (row_base + x_start) * 3;
+            let stop_off: u64 = (row_base + x_stop) * 3;
+            match stop_off <= pixels.length && start_off <= stop_off {
+                true -> {
+                    span(@mutable pixels[start_off..stop_off], color, 0);
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine rounded_box_rows(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    stop_y: u64,
+    x0: u64,
+    x1: u64,
+    outer: |blocks|::RoundedRect,
+    inner: |blocks|::RoundedRect,
+    has_border: bool8,
+    clip_round: |blocks|::RoundedRect,
+    bg: Color,
+    bo: Color
+) -> bool8
+    requires py <= stop_y, stop_y <= 4096, x0 <= x1, x1 <= width, width <= 4096
+    terminates by stop_y - py
+    reaches none
+{
+    let ok: bool8 = match py == stop_y {
+        true -> true,
+        false -> {
+            let outer_l_end: u64 = row_left_curve_end(py, outer);
+            let outer_r_start: u64 = row_right_curve_start(py, x1, outer);
+            let raw_left: u64 = match clip_round.has_radius {
+                true -> max_u64(outer_l_end, row_left_curve_end(py, clip_round)),
+                false -> outer_l_end
+            };
+            let raw_right: u64 = match clip_round.has_radius {
+                true -> min_u64(outer_r_start, row_right_curve_start(py, x1, clip_round)),
+                false -> outer_r_start
+            };
+            let mid_l_lo: u64 = max_u64(x0, raw_left);
+            let mid_l: u64 = match mid_l_lo > x1 {
+                true -> x1,
+                false -> mid_l_lo
+            };
+            let mid_r_lo: u64 = max_u64(mid_l, raw_right);
+            let mid_r: u64 = match mid_r_lo > x1 {
+                true -> x1,
+                false -> mid_r_lo
+            };
+            rounded_box_strip(pixels, width, py, x0, mid_l, outer, inner, has_border, clip_round, bg, bo);
+            let row_base: u64 = py * width;
+            let in_l_px: u64 = inner.left / 64;
+            let in_r_px: u64 = inner.right / 64;
+            let in_t_px: u64 = inner.top / 64;
+            let in_b_px: u64 = inner.bottom / 64;
+            let mid_ok: bool8 = match {
+                mid_l >= mid_r -> true,
+                !has_border -> span_range(pixels, row_base, mid_l, mid_r, bg),
+                py < in_t_px || py >= in_b_px || in_l_px >= in_r_px -> span_range(pixels, row_base, mid_l, mid_r, bo),
+                _ -> {
+                    let lb_stop: u64 = min_u64(mid_r, in_l_px);
+                    let bg_start: u64 = min_u64(mid_r, max_u64(mid_l, in_l_px));
+                    let bg_stop: u64 = min_u64(mid_r, in_r_px);
+                    let rb_start: u64 = min_u64(mid_r, max_u64(mid_l, in_r_px));
+                    span_range(pixels, row_base, mid_l, lb_stop, bo) && span_range(pixels, row_base, bg_start, bg_stop, bg) && span_range(
+                        pixels,
+                        row_base,
+                        rb_start,
+                        mid_r,
+                        bo
+                    )
+                }
+            };
+            rounded_box_strip(pixels, width, py, mid_r, x1, outer, inner, has_border, clip_round, bg, bo);
+            match mid_ok {
+                true -> rounded_box_rows(pixels, width, py + 1, stop_y, x0, x1, outer, inner, has_border, clip_round, bg, bo),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine paint_box_inner(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    box: |blocks|::Box,
+    style: |declarations|::Style,
+    include_bg: bool8
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        width > 4096 || height > 4096 -> false,
+        !style_borders_supported(style, box) -> false,
+        box.x > 2147483647 || box.y > 2147483647 || box.width > 2147483647 || box.height > 2147483647 -> false,
+        _ -> {
+            let outer_l: u64 = (box.x + 32) / 64;
+            let outer_t: u64 = (box.y + 32) / 64;
+            let outer_r: u64 = far_edge(box.x, box.width);
+            let outer_b: u64 = far_edge(box.y, box.height);
+            let outer: |blocks|::RoundedRect = |blocks|::resolve_outer_rounded_rect(outer_l, outer_t, outer_r, outer_b, style, width, height);
+            match !outer.has_radius {
+                true ->
+                    match include_bg {
+                        true -> rectangle(pixels, width, height, box, style.background) && paint_borders(pixels, width, height, box, style),
+                        false -> paint_borders(pixels, width, height, box, style)
+                    },
+                false -> {
+                    let cl: u64 = match box.clip.has_x && box.clip.left > outer_l {
+                        true -> box.clip.left,
+                        false -> outer_l
+                    };
+                    let cr: u64 = match box.clip.has_x && box.clip.right < outer_r {
+                        true -> box.clip.right,
+                        false -> outer_r
+                    };
+                    let ct: u64 = match box.clip.has_y && box.clip.top > outer_t {
+                        true -> box.clip.top,
+                        false -> outer_t
+                    };
+                    let cb: u64 = match box.clip.has_y && box.clip.bottom < outer_b {
+                        true -> box.clip.bottom,
+                        false -> outer_b
+                    };
+                    let bt: u64 = (style.border_top_width / 64) as u64;
+                    let br: u64 = (style.border_right_width / 64) as u64;
+                    let bb: u64 = (style.border_bottom_width / 64) as u64;
+                    let bl: u64 = (style.border_left_width / 64) as u64;
+                    let has_border: bool8 = bt > 0 || br > 0 || bb > 0 || bl > 0;
+                    let bg_rgba: u32 = match include_bg {
+                        true -> style.background,
+                        false -> 0
+                    };
+                    let bd_rgba: u32 = match {
+                        bt > 0 -> style.border_top_color,
+                        br > 0 -> style.border_right_color,
+                        bb > 0 -> style.border_bottom_color,
+                        bl > 0 -> style.border_left_color,
+                        _ -> 0
+                    };
+                    match {
+                        cl >= width || ct >= height || cr <= cl || cb <= ct -> true,
+                        (bg_rgba & 255u32) == 0 && (!has_border || (bd_rgba & 255u32) == 0) -> true,
+                        _ -> {
+                            let bg_color: Color = premultiply(bg_rgba);
+                            let bo_color: Color = match has_border {
+                                true -> over_color(bd_rgba, bg_color),
+                                false -> bg_color
+                            };
+                            let inner: |blocks|::RoundedRect = match has_border {
+                                true -> |blocks|::inner_rounded_rect(outer, bt, br, bb, bl),
+                                false -> outer
+                            };
+                            let x1: u64 = match cr > width {
+                                true -> width,
+                                false -> cr
+                            };
+                            let y1: u64 = match cb > height {
+                                true -> height,
+                                false -> cb
+                            };
+                            rounded_box_rows(pixels, width, ct, y1, cl, x1, outer, inner, has_border, box.clip.round, bg_color, bo_color)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
 data Layer [copy] {
     case Root;
     case Body;
@@ -343,10 +920,24 @@ machine layers(
 {
     let ok: bool8 = match {
         id == 0 ->
-            (layer in Layer::Blocks) && (root_id == 0 || (root_id < styles.length && paint_borders(pixels, width, height, boxes[root_id], styles[root_id].style))),
+            (layer in Layer::Blocks) && (root_id == 0 || (root_id < styles.length && paint_box_inner(
+                pixels,
+                width,
+                height,
+                boxes[root_id],
+                styles[root_id].style,
+                false
+            ))),
         id >= styles.length || remaining == 0 || !styles[id].visited -> false,
         boxes[id].suppressed_canvas -> {
-            let root_done: bool8 = root_id == 0 || (root_id < styles.length && paint_borders(pixels, width, height, boxes[root_id], styles[root_id].style));
+            let root_done: bool8 = root_id == 0 || (root_id < styles.length && paint_box_inner(
+                pixels,
+                width,
+                height,
+                boxes[root_id],
+                styles[root_id].style,
+                false
+            ));
             match root_done {
                 true -> layers(styles, boxes, pixels, width, height, Layer::Blocks, 0, styles[id].next, remaining - 1),
                 false -> false
@@ -360,18 +951,31 @@ machine layers(
                 layer in Layer::Root && (rgba & 255u32) == 0 -> layers(styles, boxes, pixels, width, height, Layer::Body, id, next, remaining - 1),
                 layer in Layer::Body && !boxes[id].body -> false,
                 _ -> {
-                    let bg_done: bool8 = match layer in Layer::Blocks {
-                        true -> rectangle(pixels, width, height, boxes[id], rgba),
-                        false -> fill(pixels, width, height, 0, 0, width, height, rgba)
+                    let done: bool8 = match layer in Layer::Blocks {
+                        true -> {
+                            let root_done: bool8 = root_id == 0 || (root_id < styles.length && paint_box_inner(
+                                pixels,
+                                width,
+                                height,
+                                boxes[root_id],
+                                styles[root_id].style,
+                                false
+                            ));
+                            root_done && paint_box_inner(pixels, width, height, boxes[id], styles[id].style, true)
+                        },
+                        false -> {
+                            let bg_done: bool8 = fill(pixels, width, height, 0, 0, width, height, rgba);
+                            let root_done: bool8 = bg_done && (root_id == 0 || (root_id < styles.length && paint_box_inner(
+                                pixels,
+                                width,
+                                height,
+                                boxes[root_id],
+                                styles[root_id].style,
+                                false
+                            )));
+                            root_done && paint_box_inner(pixels, width, height, boxes[id], styles[id].style, false)
+                        }
                     };
-                    let root_done: bool8 = bg_done && (root_id == 0 || (root_id < styles.length && paint_borders(
-                        pixels,
-                        width,
-                        height,
-                        boxes[root_id],
-                        styles[root_id].style
-                    )));
-                    let done: bool8 = root_done && paint_borders(pixels, width, height, boxes[id], styles[id].style);
                     match done {
                         true -> layers(styles, boxes, pixels, width, height, Layer::Blocks, 0, next, remaining - 1),
                         false -> false
@@ -534,7 +1138,7 @@ public machine paint_border_only(
     let ok: bool8 = match {
         id >= styles.length || styles.length != boxes.length || width == 0 || width > 4096 || height == 0 || height > 4096 || pixels.length != width * height * 3 ->
             false,
-        _ -> paint_borders(pixels, width, height, boxes[id], styles[id].style)
+        _ -> paint_box_inner(pixels, width, height, boxes[id], styles[id].style, false)
     };
     ok
 }
@@ -552,7 +1156,7 @@ public machine paint_box(
     let ok: bool8 = match {
         id >= styles.length || styles.length != boxes.length || width == 0 || width > 4096 || height == 0 || height > 4096 || pixels.length != width * height * 3 ->
             false,
-        _ -> rectangle(pixels, width, height, boxes[id], styles[id].style.background) && paint_borders(pixels, width, height, boxes[id], styles[id].style)
+        _ -> paint_box_inner(pixels, width, height, boxes[id], styles[id].style, true)
     };
     ok
 }

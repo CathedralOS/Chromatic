@@ -12,6 +12,24 @@ use subsystems/layout/flex.omg;
 // individual dimension and vertical offset to the signed layout range.
 const LIMIT: u64 = 2147483647;
 
+// Coordinates and radii in 1/64 CSS pixel units. All radii are already
+// zero-normalized per corner and scaled per CSS Backgrounds 3 section 4.5.
+public data RoundedRect [copy] {
+    has_radius: bool8;
+    left: u64;
+    top: u64;
+    right: u64;
+    bottom: u64;
+    tl_x: u64;
+    tl_y: u64;
+    tr_x: u64;
+    tr_y: u64;
+    br_x: u64;
+    br_y: u64;
+    bl_x: u64;
+    bl_y: u64;
+}
+
 public data Clip [copy] {
     has_x: bool8;
     has_y: bool8;
@@ -19,6 +37,8 @@ public data Clip [copy] {
     top: u64;
     right: u64;
     bottom: u64;
+    round: RoundedRect;
+    round_overflow: bool8;
 }
 
 public data Box [copy] {
@@ -153,6 +173,426 @@ machine resolve_length(
         |size|::Length::Vw { millionths } -> resolve_ratio(viewport_width, millionths),
         |size|::Length::Vh { millionths } -> resolve_ratio(viewport_height, millionths)
     }
+}
+
+const RADIUS_SCALE: u64 = 16777216;
+const ELLIPSE_UNIT_SQ: u64 = 281474976710656;
+
+machine clamp_radius_limit(
+    value: u64
+) -> u64
+    ensures result <= LIMIT
+    reaches none
+{
+    transition value > LIMIT {
+        true -> LIMIT,
+        false -> value
+    }
+}
+
+machine corner_overlap_factor(
+    current: u64,
+    side: u64,
+    sum: u64
+) -> u64
+    requires current <= RADIUS_SCALE, side <= LIMIT
+    ensures result <= RADIUS_SCALE
+    reaches none
+{
+    let next: u64 = match sum > side {
+        false -> current,
+        true -> {
+            let ratio: u64 = (side * RADIUS_SCALE) / sum;
+            match ratio < current {
+                true -> ratio,
+                false -> current
+            }
+        }
+    };
+    next
+}
+
+machine scale_radius(
+    value: u64,
+    factor: u64
+) -> u64
+    requires value <= LIMIT, factor <= RADIUS_SCALE
+    ensures result <= LIMIT
+    reaches none
+{
+    (value * factor) / RADIUS_SCALE
+}
+
+machine empty_rounded_rect(
+) -> RoundedRect
+    reaches none
+{
+    RoundedRect {
+        has_radius: false,
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        tl_x: 0,
+        tl_y: 0,
+        tr_x: 0,
+        tr_y: 0,
+        br_x: 0,
+        br_y: 0,
+        bl_x: 0,
+        bl_y: 0
+    }
+}
+
+// Resolve CSS border-radius corner radii against the snapped border box and
+// apply CSS Backgrounds 3 section 4.5 overlap reduction in 1/64 CSS px units.
+public machine resolve_outer_rounded_rect(
+    outer_l: u64,
+    outer_t: u64,
+    outer_r: u64,
+    outer_b: u64,
+    style: |declarations|::Style,
+    viewport_w_px: u64,
+    viewport_h_px: u64
+) -> RoundedRect
+    reaches none
+{
+    let result: RoundedRect = match {
+        outer_r <= outer_l || outer_b <= outer_t -> empty_rounded_rect(),
+        outer_r > 33554431 || outer_b > 33554431 || viewport_w_px > 33554431 || viewport_h_px > 33554431 -> empty_rounded_rect(),
+        _ -> {
+            let l64: u64 = outer_l * 64;
+            let t64: u64 = outer_t * 64;
+            let r64: u64 = outer_r * 64;
+            let b64: u64 = outer_b * 64;
+            let w64: u64 = r64 - l64;
+            let h64: u64 = b64 - t64;
+            let vw64: u64 = viewport_w_px * 64;
+            let vh64: u64 = viewport_h_px * 64;
+            let raw_tl_x: u64 = clamp_radius_limit(resolve_length(style.border_top_left_radius.x, w64, vw64, vh64));
+            let raw_tl_y: u64 = clamp_radius_limit(resolve_length(style.border_top_left_radius.y, h64, vw64, vh64));
+            let raw_tr_x: u64 = clamp_radius_limit(resolve_length(style.border_top_right_radius.x, w64, vw64, vh64));
+            let raw_tr_y: u64 = clamp_radius_limit(resolve_length(style.border_top_right_radius.y, h64, vw64, vh64));
+            let raw_br_x: u64 = clamp_radius_limit(resolve_length(style.border_bottom_right_radius.x, w64, vw64, vh64));
+            let raw_br_y: u64 = clamp_radius_limit(resolve_length(style.border_bottom_right_radius.y, h64, vw64, vh64));
+            let raw_bl_x: u64 = clamp_radius_limit(resolve_length(style.border_bottom_left_radius.x, w64, vw64, vh64));
+            let raw_bl_y: u64 = clamp_radius_limit(resolve_length(style.border_bottom_left_radius.y, h64, vw64, vh64));
+            // CSS Backgrounds 3 section 4.1: if either axis of a corner is 0, the corner is square.
+            let tl_zero: bool8 = raw_tl_x == 0 || raw_tl_y == 0;
+            let tr_zero: bool8 = raw_tr_x == 0 || raw_tr_y == 0;
+            let br_zero: bool8 = raw_br_x == 0 || raw_br_y == 0;
+            let bl_zero: bool8 = raw_bl_x == 0 || raw_bl_y == 0;
+            let z_tl_x: u64 = match tl_zero {
+                true -> 0,
+                false -> raw_tl_x
+            };
+            let z_tl_y: u64 = match tl_zero {
+                true -> 0,
+                false -> raw_tl_y
+            };
+            let z_tr_x: u64 = match tr_zero {
+                true -> 0,
+                false -> raw_tr_x
+            };
+            let z_tr_y: u64 = match tr_zero {
+                true -> 0,
+                false -> raw_tr_y
+            };
+            let z_br_x: u64 = match br_zero {
+                true -> 0,
+                false -> raw_br_x
+            };
+            let z_br_y: u64 = match br_zero {
+                true -> 0,
+                false -> raw_br_y
+            };
+            let z_bl_x: u64 = match bl_zero {
+                true -> 0,
+                false -> raw_bl_x
+            };
+            let z_bl_y: u64 = match bl_zero {
+                true -> 0,
+                false -> raw_bl_y
+            };
+            let any_raw: bool8 = !tl_zero || !tr_zero || !br_zero || !bl_zero;
+            match !any_raw {
+                true ->
+                    RoundedRect {
+                        has_radius: false,
+                        left: l64,
+                        top: t64,
+                        right: r64,
+                        bottom: b64,
+                        tl_x: 0,
+                        tl_y: 0,
+                        tr_x: 0,
+                        tr_y: 0,
+                        br_x: 0,
+                        br_y: 0,
+                        bl_x: 0,
+                        bl_y: 0
+                    },
+                false -> {
+                    let f1: u64 = corner_overlap_factor(RADIUS_SCALE, w64, z_tl_x + z_tr_x);
+                    let f2: u64 = corner_overlap_factor(f1, w64, z_bl_x + z_br_x);
+                    let f3: u64 = corner_overlap_factor(f2, h64, z_tl_y + z_bl_y);
+                    let factor: u64 = corner_overlap_factor(f3, h64, z_tr_y + z_br_y);
+                    let tl_x: u64 = scale_radius(z_tl_x, factor);
+                    let tl_y: u64 = scale_radius(z_tl_y, factor);
+                    let tr_x: u64 = scale_radius(z_tr_x, factor);
+                    let tr_y: u64 = scale_radius(z_tr_y, factor);
+                    let br_x: u64 = scale_radius(z_br_x, factor);
+                    let br_y: u64 = scale_radius(z_br_y, factor);
+                    let bl_x: u64 = scale_radius(z_bl_x, factor);
+                    let bl_y: u64 = scale_radius(z_bl_y, factor);
+                    let n_tl: bool8 = tl_x > 0 && tl_y > 0;
+                    let n_tr: bool8 = tr_x > 0 && tr_y > 0;
+                    let n_br: bool8 = br_x > 0 && br_y > 0;
+                    let n_bl: bool8 = bl_x > 0 && bl_y > 0;
+                    RoundedRect {
+                        has_radius: n_tl || n_tr || n_br || n_bl,
+                        left: l64,
+                        top: t64,
+                        right: r64,
+                        bottom: b64,
+                        tl_x: match n_tl {
+                            true -> tl_x,
+                            false -> 0
+                        },
+                        tl_y: match n_tl {
+                            true -> tl_y,
+                            false -> 0
+                        },
+                        tr_x: match n_tr {
+                            true -> tr_x,
+                            false -> 0
+                        },
+                        tr_y: match n_tr {
+                            true -> tr_y,
+                            false -> 0
+                        },
+                        br_x: match n_br {
+                            true -> br_x,
+                            false -> 0
+                        },
+                        br_y: match n_br {
+                            true -> br_y,
+                            false -> 0
+                        },
+                        bl_x: match n_bl {
+                            true -> bl_x,
+                            false -> 0
+                        },
+                        bl_y: match n_bl {
+                            true -> bl_y,
+                            false -> 0
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Compute the inner padding-box rounded rectangle by insetting border widths
+// (in device pixels) per CSS Backgrounds 3 section 4.3.
+public machine inner_rounded_rect(
+    outer: RoundedRect,
+    bt: u64,
+    br: u64,
+    bb: u64,
+    bl: u64
+) -> RoundedRect
+    reaches none
+{
+    let result: RoundedRect = match {
+        outer.right <= outer.left || outer.bottom <= outer.top -> empty_rounded_rect(),
+        bt > 33554431 || br > 33554431 || bb > 33554431 || bl > 33554431 -> empty_rounded_rect(),
+        _ -> {
+            let bt64: u64 = bt * 64;
+            let br64: u64 = br * 64;
+            let bb64: u64 = bb * 64;
+            let bl64: u64 = bl * 64;
+            let span_w: u64 = outer.right - outer.left;
+            let span_h: u64 = outer.bottom - outer.top;
+            let in_l: u64 = match bl64 < span_w {
+                true -> outer.left + bl64,
+                false -> outer.right
+            };
+            let in_r_raw: u64 = match br64 < span_w {
+                true -> outer.right - br64,
+                false -> outer.left
+            };
+            let in_r: u64 = match in_r_raw > in_l {
+                true -> in_r_raw,
+                false -> in_l
+            };
+            let in_t: u64 = match bt64 < span_h {
+                true -> outer.top + bt64,
+                false -> outer.bottom
+            };
+            let in_b_raw: u64 = match bb64 < span_h {
+                true -> outer.bottom - bb64,
+                false -> outer.top
+            };
+            let in_b: u64 = match in_b_raw > in_t {
+                true -> in_b_raw,
+                false -> in_t
+            };
+            let raw_tl_x: u64 = clamp_sub(outer.tl_x, bl64);
+            let raw_tl_y: u64 = clamp_sub(outer.tl_y, bt64);
+            let raw_tr_x: u64 = clamp_sub(outer.tr_x, br64);
+            let raw_tr_y: u64 = clamp_sub(outer.tr_y, bt64);
+            let raw_br_x: u64 = clamp_sub(outer.br_x, br64);
+            let raw_br_y: u64 = clamp_sub(outer.br_y, bb64);
+            let raw_bl_x: u64 = clamp_sub(outer.bl_x, bl64);
+            let raw_bl_y: u64 = clamp_sub(outer.bl_y, bb64);
+            let n_tl: bool8 = raw_tl_x > 0 && raw_tl_y > 0;
+            let n_tr: bool8 = raw_tr_x > 0 && raw_tr_y > 0;
+            let n_br: bool8 = raw_br_x > 0 && raw_br_y > 0;
+            let n_bl: bool8 = raw_bl_x > 0 && raw_bl_y > 0;
+            RoundedRect {
+                has_radius: in_r > in_l && in_b > in_t && (n_tl || n_tr || n_br || n_bl),
+                left: in_l,
+                top: in_t,
+                right: in_r,
+                bottom: in_b,
+                tl_x: match n_tl {
+                    true -> raw_tl_x,
+                    false -> 0
+                },
+                tl_y: match n_tl {
+                    true -> raw_tl_y,
+                    false -> 0
+                },
+                tr_x: match n_tr {
+                    true -> raw_tr_x,
+                    false -> 0
+                },
+                tr_y: match n_tr {
+                    true -> raw_tr_y,
+                    false -> 0
+                },
+                br_x: match n_br {
+                    true -> raw_br_x,
+                    false -> 0
+                },
+                br_y: match n_br {
+                    true -> raw_br_y,
+                    false -> 0
+                },
+                bl_x: match n_bl {
+                    true -> raw_bl_x,
+                    false -> 0
+                },
+                bl_y: match n_bl {
+                    true -> raw_bl_y,
+                    false -> 0
+                }
+            }
+        }
+    };
+    result
+}
+
+machine in_ellipse(
+    dx: u64,
+    dy: u64,
+    rx: u64,
+    ry: u64
+) -> bool8
+    reaches none
+{
+    let inside: bool8 = match {
+        rx == 0 || ry == 0 || rx > LIMIT || ry > LIMIT -> false,
+        dx >= rx || dy >= ry -> false,
+        _ -> {
+            let nx_raw: u64 = (dx * RADIUS_SCALE) / rx;
+            let ny_raw: u64 = (dy * RADIUS_SCALE) / ry;
+            let nx: u64 = match nx_raw > RADIUS_SCALE {
+                true -> RADIUS_SCALE,
+                false -> nx_raw
+            };
+            let ny: u64 = match ny_raw > RADIUS_SCALE {
+                true -> RADIUS_SCALE,
+                false -> ny_raw
+            };
+            nx * nx + ny * ny <= ELLIPSE_UNIT_SQ
+        }
+    };
+    inside
+}
+
+public machine point_in_rounded_rect(
+    sx: u64,
+    sy: u64,
+    rect: RoundedRect
+) -> bool8
+    reaches none
+{
+    let inside: bool8 = match {
+        sx < rect.left || sx >= rect.right || sy < rect.top || sy >= rect.bottom -> false,
+        !rect.has_radius -> true,
+        rect.tl_x > 0 && rect.tl_y > 0 && rect.tl_x <= rect.right - rect.left && rect.tl_y <= rect.bottom - rect.top && sx < rect.left + rect.tl_x && sy < rect.top + rect.tl_y ->
+            in_ellipse(rect.left + rect.tl_x - sx, rect.top + rect.tl_y - sy, rect.tl_x, rect.tl_y),
+        rect.tr_x > 0 && rect.tr_y > 0 && rect.tr_x <= rect.right - rect.left && rect.tr_y <= rect.bottom - rect.top && sx > rect.right - rect.tr_x && sy < rect.top + rect.tr_y ->
+            in_ellipse(sx - (rect.right - rect.tr_x), rect.top + rect.tr_y - sy, rect.tr_x, rect.tr_y),
+        rect.br_x > 0 && rect.br_y > 0 && rect.br_x <= rect.right - rect.left && rect.br_y <= rect.bottom - rect.top && sx > rect.right - rect.br_x && sy > rect.bottom - rect.br_y ->
+            in_ellipse(sx - (rect.right - rect.br_x), sy - (rect.bottom - rect.br_y), rect.br_x, rect.br_y),
+        rect.bl_x > 0 && rect.bl_y > 0 && rect.bl_x <= rect.right - rect.left && rect.bl_y <= rect.bottom - rect.top && sx < rect.left + rect.bl_x && sy > rect.bottom - rect.bl_y ->
+            in_ellipse(rect.left + rect.bl_x - sx, sy - (rect.bottom - rect.bl_y), rect.bl_x, rect.bl_y),
+        _ -> true
+    };
+    inside
+}
+
+machine sample_row_4(
+    x64: u64,
+    sy: u64,
+    rect: RoundedRect
+) -> u32
+    requires x64 <= LIMIT
+    ensures result <= 4
+    reaches none
+{
+    let h0: u32 = match point_in_rounded_rect(x64 + 8, sy, rect) {
+        true -> 1,
+        false -> 0
+    };
+    let h1: u32 = match point_in_rounded_rect(x64 + 24, sy, rect) {
+        true -> 1,
+        false -> 0
+    };
+    let h2: u32 = match point_in_rounded_rect(x64 + 40, sy, rect) {
+        true -> 1,
+        false -> 0
+    };
+    let h3: u32 = match point_in_rounded_rect(x64 + 56, sy, rect) {
+        true -> 1,
+        false -> 0
+    };
+    h0 + h1 + h2 + h3
+}
+
+// 4x4 subpixel coverage (0..16) of device pixel (px, py) inside rect.
+public machine pixel_rounded_coverage_16(
+    px: u64,
+    py: u64,
+    rect: RoundedRect
+) -> u32
+    ensures result <= 16
+    reaches none
+{
+    let cov: u32 = match px > 33554430 || py > 33554430 {
+        true -> 0,
+        false -> {
+            let x64: u64 = px * 64;
+            let y64: u64 = py * 64;
+            sample_row_4(x64, y64 + 8, rect) + sample_row_4(x64, y64 + 24, rect) + sample_row_4(x64, y64 + 40, rect) + sample_row_4(x64, y64 + 56, rect)
+        }
+    };
+    cov
 }
 
 machine block(
@@ -3039,7 +3479,9 @@ machine snap_far_edge(
 machine box_content_clip(
     base: Clip,
     box: Box,
-    style: |declarations|::Style
+    style: |declarations|::Style,
+    viewport_w_px: u64,
+    viewport_h_px: u64
 ) -> Clip
     requires box.x <= LIMIT, box.y <= LIMIT, box.width <= LIMIT, box.height <= LIMIT
     reaches none
@@ -3121,13 +3563,25 @@ machine box_content_clip(
                 true -> next_top,
                 false -> next_bottom_raw
             };
+            let outer_rr: RoundedRect = resolve_outer_rounded_rect(outer_l, outer_t, outer_r, outer_b, style, viewport_w_px, viewport_h_px);
+            let inner_rr: RoundedRect = match outer_rr.has_radius {
+                true -> inner_rounded_rect(outer_rr, bt, br, bb, bl),
+                false -> empty_rounded_rect()
+            };
+            let round_conflict: bool8 = inner_rr.has_radius && (!clips_x || !clips_y || base.round.has_radius);
+            let next_round: RoundedRect = match inner_rr.has_radius && !round_conflict {
+                true -> inner_rr,
+                false -> base.round
+            };
             Clip {
                 has_x: base.has_x || clips_x,
                 has_y: base.has_y || clips_y,
                 left: next_left,
                 top: next_top,
                 right: next_right,
-                bottom: next_bottom
+                bottom: next_bottom,
+                round: next_round,
+                round_overflow: base.round_overflow || round_conflict
             }
         }
     };
@@ -3162,9 +3616,11 @@ machine clips(
                 true -> false,
                 false -> {
                     let parent_clip: Clip = boxes[clip_parent].content_clip;
+                    let viewport_w_px: u64 = boxes[0].width / 64;
+                    let viewport_h_px: u64 = boxes[0].height / 64;
                     let content_clip: Clip = match propagates_overflow(nodes, styles, @boxes[..], id) {
                         true -> parent_clip,
-                        false -> box_content_clip(parent_clip, box, styles[id].style)
+                        false -> box_content_clip(parent_clip, box, styles[id].style, viewport_w_px, viewport_h_px)
                     };
                     boxes[id].clip = parent_clip;
                     boxes[id].content_clip = content_clip;
