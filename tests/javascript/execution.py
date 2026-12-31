@@ -179,6 +179,40 @@ def controls():
     yield "for (a; b; c; d) {}", ["invalid", 12]
     yield "for (var x in y) {}", ["unsupported", 11]
     yield "for (let i = 0; i < 3; i += 1) {}", ["unsupported", 5]
+    yield "try { 1; } catch (e) { 2; }", pack(">d", 1).hex()
+    yield "try { throw 7; } catch (e) { e + 1; }", pack(">d", 8).hex()
+    yield "try { throw 'boom'; } catch (e) { e + '!'; }", "s:" + "boom!".encode("utf-16be").hex()
+    yield "try { throw 7; } catch { 99; }", pack(">d", 99).hex()
+    yield "1; try {} catch {}", "undefined"
+    yield "1; try {} finally {}", "undefined"
+    yield "1; try {} finally { 3; }", "undefined"
+    yield "1; try { 2; } finally { 3; }", pack(">d", 2).hex()
+    yield "1; try { throw 2; } catch (e) {}", "undefined"
+    yield "try { 1; throw 2; } catch (e) {}", "undefined"
+    yield "var x = 0; try { throw 3; } catch (e) { x = e * 2; } finally { x += 1; } x;", pack(">d", 7).hex()
+    yield "try { throw 5; } finally { 99; }", ["throw", pack(">d", 5).hex()]
+    yield "try { throw 5; } finally { throw 6; }", ["throw", pack(">d", 6).hex()]
+    yield "try { try { throw 1; } finally { throw 2; } } catch (e) { e; }", pack(">d", 2).hex()
+    yield "try { try { throw 1; } finally { 99; } } catch (e) { e; }", pack(">d", 1).hex()
+    yield "var s = ''; try { try { s += 'a'; throw 1; } catch (e) { s += 'b'; throw e + 1; } finally { s += 'c'; } } catch (e) { s += e; } s;", "s:" + "abc2".encode("utf-16be").hex()
+    yield "var e = 1; try { throw 2; } catch (e) { e = 99; } e;", pack(">d", 1).hex()
+    yield "try { throw 2; } catch (e) { var e = 5; } e;", "undefined"
+    yield "try { throw 2; } catch (e) { var y = e + 10; } y;", pack(">d", 12).hex()
+    yield "try { 'keep' + '!'; } finally { 'drop' + '?'; }", "s:" + "keep!".encode("utf-16be").hex()
+    yield "try { throw 'err' + '!'; } finally { 'cleanup' + '?'; }", ["throw", "s:" + "err!".encode("utf-16be").hex()]
+    yield "try { try { throw 'msg' + '1'; } finally { 'mid' + '2'; } } catch (e) { e + '3'; }", "s:" + "msg13".encode("utf-16be").hex()
+    yield "var x = 0; while (true) { try { 5; break; } finally { x = 1; 99; } }", pack(">d", 5).hex()
+    yield "while (true) { 5; try { break; } finally { 99; } }", "undefined"
+    yield "while (true) { try { throw 1; } finally { break; } }", "undefined"
+    yield "while (true) { try { 7; } finally { 42; break; } }", pack(">d", 42).hex()
+    yield "var x = 0; for (var i = 0; i < 4; i += 1) { try { if (i == 2) { continue; } x += 1; } finally { x += 10; } } x;", pack(">d", 43).hex()
+    yield "var s = ''; while (true) { try { try { break; } finally { s += 'a'; throw 'err'; } } catch (e) { s += e; break; } finally { s += 'b'; } } s;", "s:" + "aerrb".encode("utf-16be").hex()
+    yield "var r = 0; try { throw 1; } catch (e) { try { throw 2; } catch (e) { r += e; } r += e * 10; } r;", pack(">d", 12).hex()
+    yield "var e = 5; var r = 0; while (true) { try { throw 1; } catch (e) { break; } finally { r = e; } } r;", pack(">d", 5).hex()
+    yield "try { while (true) {} } finally {}", ["limit", 0]
+    yield "try {}", ["invalid", 6]
+    yield "try {} catch ({a}) {}", ["unsupported", 14]
+    yield "try { missing; } catch (e) { 1; }", ["unsupported", 6]
     for source, value in [
         ("throw undefined", "undefined"), ("throw null", "null"),
         ("throw false", "false"), ("throw /**/ true", "true"),

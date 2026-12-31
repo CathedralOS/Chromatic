@@ -91,21 +91,23 @@ machine copy_units(
     }
 }
 
+// Search from innermost to outermost slot so lexical catch parameters
+// shadow outer var bindings without mutating them.
 machine find_slot(
     env: @Environment,
     name: @[u8],
-    slot_index: u64
+    remaining: u64
 ) -> u64
-    requires slot_index <= env.count, env.count <= env.slots.length
+    requires remaining <= env.count, env.count <= env.slots.length
     ensures result <= env.slots.length
-    terminates by env.count - slot_index
+    terminates by remaining
     reaches none
 {
     let found: u64 = match {
-        slot_index == env.count -> env.slots.length,
-        env.slots[slot_index].name_length == name.length && name.length <= env.slots[slot_index].name.length && @env.slots[slot_index].name[..name.length] == name ->
-            slot_index,
-        _ -> find_slot(env, name, slot_index + 1)
+        remaining == 0 -> env.slots.length,
+        env.slots[remaining - 1].name_length == name.length && name.length <= env.slots[remaining - 1].name.length && @env.slots[remaining - 1].name[..name.length] == name ->
+            remaining - 1,
+        _ -> find_slot(env, name, remaining - 1)
     };
     found
 }
@@ -152,7 +154,7 @@ public machine declare(
         is_global_value(name) -> Outcome::Unsupported,
         env.count > env.slots.length -> Outcome::Limit,
         _ -> {
-            let existing: u64 = find_slot(env, name, 0);
+            let existing: u64 = find_slot(env, name, env.count);
             match {
                 existing < env.slots.length -> Outcome::Ready,
                 env.count == env.slots.length -> Outcome::Limit,
@@ -170,8 +172,107 @@ public machine declare(
     outcome
 }
 
-// Only declared var bindings are writable. Assigning to undeclared names
-// or non-writable global value properties fails closed as Unsupported.
+// Copy any scratch string value into env_units so it survives scratch reuse
+// across catch parameters and nested finally blocks.
+public machine save_value(
+    env: @mutable Environment,
+    env_units: @mutable [u16],
+    value: |primitive|::Value,
+    units: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match value {
+        |primitive|::Value::Unsupported -> ReadResult::Unsupported,
+        |primitive|::Value::String { start, stop } -> {
+            let used: u64 = env.string_used;
+            match {
+                start > stop || stop > units.length -> ReadResult::Limit,
+                used > env_units.length || stop - start > env_units.length - used -> ReadResult::Limit,
+                _ -> {
+                    let count: u64 = stop - start;
+                    copy_units(@units[start..stop], @mutable env_units[used..used + count], 0);
+                    env.string_used = used + count;
+                    ReadResult::Value {
+                        value: |primitive|::Value::String { start: used, stop: used + count }
+                    }
+                }
+            }
+        },
+        _ -> ReadResult::Value { value: value }
+    };
+    result
+}
+
+// Copy a saved string value from env_units back to units[0..count].
+public machine restore_value(
+    env_units: @[u16],
+    stored: |primitive|::Value,
+    units: @mutable [u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match stored {
+        |primitive|::Value::Unsupported -> ReadResult::Unsupported,
+        |primitive|::Value::String { start, stop } ->
+            match {
+                start > stop || stop > env_units.length -> ReadResult::Limit,
+                stop - start > units.length -> ReadResult::Limit,
+                _ -> {
+                    let count: u64 = stop - start;
+                    copy_units(@env_units[start..stop], @mutable units[0..count], 0);
+                    ReadResult::Value { value: |primitive|::Value::String { start: 0, stop: count } }
+                }
+            },
+        _ -> ReadResult::Value { value: stored }
+    };
+    result
+}
+
+// Push a shadowing lexical binding (for catch parameters) holding a value
+// already saved into env_units.
+public machine push_local(
+    env: @mutable Environment,
+    raw: @[u8],
+    stored: |primitive|::Value
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let outcome: Outcome = match {
+        length == 0 || is_global_value(name) -> Outcome::Unsupported,
+        stored in |primitive|::Value::Unsupported -> Outcome::Unsupported,
+        env.count >= env.slots.length -> Outcome::Limit,
+        _ -> {
+            let slot_index: u64 = env.count;
+            copy_bytes(name, @mutable env.slots[slot_index].name[..], 0);
+            env.slots[slot_index].name_length = length;
+            env.slots[slot_index].value = stored;
+            env.count = slot_index + 1;
+            Outcome::Ready
+        }
+    };
+    outcome
+}
+
+public machine pop_to(
+    env: @mutable Environment,
+    mark: u64
+)
+    reaches none
+{
+    match mark <= env.count {
+        true -> {
+            env.count = mark;
+        },
+        false -> {}
+    };
+}
+
+// Only declared var or catch bindings are writable. Assigning to undeclared
+// names or non-writable global value properties fails closed as Unsupported.
 public machine can_assign(
     env: @Environment,
     raw: @[u8]
@@ -183,12 +284,12 @@ public machine can_assign(
     let name: @[u8] = @buffer[..length];
     let writable: bool8 = match {
         length == 0 || is_global_value(name) || env.count > env.slots.length -> false,
-        _ -> find_slot(env, name, 0) < env.slots.length
+        _ -> find_slot(env, name, env.count) < env.slots.length
     };
     writable
 }
 
-// Resolve a binding against declared var slots first, then the initial
+// Resolve a binding against declared var/catch slots first, then the initial
 // global value properties. Copy any stored string into the evaluator's
 // scratch buffer at cursor so operations see contiguous UTF-16 slices.
 public machine read(
@@ -207,7 +308,7 @@ public machine read(
         length == 0 -> ReadResult::Unsupported,
         env.count > env.slots.length -> ReadResult::Limit,
         _ -> {
-            let slot_index: u64 = find_slot(env, name, 0);
+            let slot_index: u64 = find_slot(env, name, env.count);
             match slot_index < env.slots.length {
                 true -> {
                     let stored: |primitive|::Value = env.slots[slot_index].value;
@@ -243,8 +344,8 @@ public machine read(
     result
 }
 
-// Store a primitive value into a declared var binding. Strings are copied
-// into env_units so the evaluator can safely reclaim its scratch buffer.
+// Store a primitive value into a declared var or catch binding. Strings are
+// copied into env_units so the evaluator can safely reclaim its scratch buffer.
 public machine write(
     env: @mutable Environment,
     env_units: @mutable [u16],
@@ -262,7 +363,7 @@ public machine write(
         value in |primitive|::Value::Unsupported -> Outcome::Unsupported,
         env.count > env.slots.length -> Outcome::Limit,
         _ -> {
-            let slot_index: u64 = find_slot(env, name, 0);
+            let slot_index: u64 = find_slot(env, name, env.count);
             match slot_index < env.slots.length {
                 false -> Outcome::Unsupported,
                 true ->

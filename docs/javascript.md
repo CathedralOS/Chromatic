@@ -610,11 +610,18 @@ completion to Undefined on entry, evaluates conditions via `LoopBranch` or
 previous completion value and its live string units, and supports `var`
 initializations, omitted clauses, nested blocks, empty bodies and unlabeled
 `break` and `continue` statements (diagnosing bare `break` or `continue` outside
-a loop as an early SyntaxError). Execution is bounded to 8,192 steps per Script
-so non-terminating loops fail closed with `Limit`. A later syntax error still
-prevents execution. Lexical `let`/`const` declarations, `for-in`/`for-of`/`switch`
-statements, labeled jumps, calls, objects, error objects, catch and finally
-clauses, event dispatch and page access remain unavailable.
+a loop as an early SyntaxError). A `try`/`catch`/`finally` statement records
+`TryEnter`/`TryEnd`/`CatchEnter`/`CatchEnd`/`FinallyEnd` spans and maintains a
+64-deep handler stack at runtime: `catch (id)` pushes a lexical shadowing slot
+(supporting Annex B.3.5 `var` re-declarations and optional parameterless
+`catch {}`), `finally` runs across normal, thrown, `break`, and `continue`
+exits while saving and restoring live string completion values in `env_units`,
+and abrupt completions in `finally` override pending completions. Destructuring
+catch parameters remain `Unsupported`. Execution is bounded to 8,192 steps per
+Script so non-terminating loops fail closed with `Limit`. A later syntax error
+still prevents execution. Lexical `let`/`const` declarations,
+`for-in`/`for-of`/`switch` statements, labeled jumps, calls, objects, error
+objects, event dispatch and page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
 separate build profile. It uses the expression wire format for normal
