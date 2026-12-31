@@ -5,7 +5,11 @@ use subsystems/javascript/parser/operators.omg;
 // preceding child. Spans refer to the token, excluding parentheses.
 public data Form [copy] {
     case Atom;
+    case Hole;
     case FuncExpr(pc: u64);
+    case Array(count: u64);
+    case Member;
+    case Index;
     case Prefix;
     case Binary;
     case Conditional;
@@ -25,6 +29,8 @@ public data Node [copy] {
 public data Operator [copy] {
     case Group;
     case Call(first: u64, argc: u64);
+    case Array(first: u64, count: u64);
+    case Index(first: u64);
     case Comma;
     case Assign;
     case Question;
@@ -35,6 +41,7 @@ public data Operator [copy] {
 public data Boundary [copy] {
     case End;
     case Close;
+    case CloseBracket;
     case Comma;
     case Assign;
     case Question;
@@ -120,6 +127,125 @@ public machine push(
     ok
 }
 
+public machine open_array(
+    state: @mutable Builder,
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let first: u64 = state.count;
+    push(state, Operator::Array { first: first, count: 0 }, start, stop)
+}
+
+public machine array_hole(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let n: u64 = state.count;
+    let ok: bool8 = match depth > 0 && depth <= state.pending.length && n < nodes.length {
+        true ->
+            match state.pending[depth - 1].kind {
+                Operator::Array { first, count } ->
+                    match count < 0xffffffffffffffff {
+                        true -> {
+                            nodes[n] = Node { form: Form::Hole, start: start, stop: stop, first: n };
+                            state.count = n + 1;
+                            state.pending[depth - 1].kind = Operator::Array { first: first, count: count + 1 };
+                            true
+                        },
+                        false -> false
+                    },
+                _ -> false
+            },
+        false -> false
+    };
+    ok
+}
+
+public machine close_empty_array(
+    state: @mutable Builder,
+    nodes: @mutable [Node]
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let n: u64 = state.count;
+    let ok: bool8 = match depth > 0 && depth <= state.pending.length && n < nodes.length {
+        true -> {
+            let top: Pending = state.pending[depth - 1];
+            match top.kind {
+                Operator::Array { first, count } -> {
+                    nodes[n] = Node {
+                        form: Form::Array { count: count },
+                        start: top.start,
+                        stop: top.stop,
+                        first: first
+                    };
+                    state.count = n + 1;
+                    state.depth = depth - 1;
+                    true
+                },
+                _ -> false
+            }
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine open_index(
+    state: @mutable Builder,
+    nodes: @[Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = state.count;
+    let depth: u64 = state.depth;
+    let ok: bool8 = match n > 0 && n <= nodes.length && depth < state.pending.length {
+        true -> {
+            let first: u64 = nodes[n - 1].first;
+            state.pending[depth] = Pending {
+                kind: Operator::Index { first: first },
+                start: start,
+                stop: stop
+            };
+            state.depth = depth + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine member(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = state.count;
+    let ok: bool8 = match n > 0 && n < nodes.length {
+        true -> {
+            let first: u64 = nodes[n - 1].first;
+            nodes[n] = Node { form: Form::Member, start: start, stop: stop, first: first };
+            state.count = n + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
 public machine open_call(
     state: @mutable Builder,
     nodes: @[Node],
@@ -192,6 +318,14 @@ public machine push_comma(
                     match argc < 0xffffffffffffffff {
                         true -> {
                             state.pending[depth - 1].kind = Operator::Call { first: first, argc: argc + 1 };
+                            true
+                        },
+                        false -> false
+                    },
+                Operator::Array { first, count } ->
+                    match count < 0xffffffffffffffff {
+                        true -> {
+                            state.pending[depth - 1].kind = Operator::Array { first: first, count: count + 1 };
                             true
                         },
                         false -> false
@@ -329,6 +463,52 @@ public machine reduce(
                                         true -> {
                                             nodes[n] = Node {
                                                 form: Form::Call { argc: argc + 1 },
+                                                start: top.start,
+                                                stop: top.stop,
+                                                first: first
+                                            };
+                                            state.count = n + 1;
+                                            state.depth = depth - 1;
+                                            true
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            },
+                        _ -> operand
+                    },
+                top.kind in Operator::Array ->
+                    match incoming {
+                        Boundary::CloseBracket ->
+                            match top.kind {
+                                Operator::Array { first, count } ->
+                                    match n < nodes.length && count < 0xffffffffffffffff {
+                                        true -> {
+                                            nodes[n] = Node {
+                                                form: Form::Array { count: count + 1 },
+                                                start: top.start,
+                                                stop: top.stop,
+                                                first: first
+                                            };
+                                            state.count = n + 1;
+                                            state.depth = depth - 1;
+                                            true
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            },
+                        _ -> operand
+                    },
+                top.kind in Operator::Index ->
+                    match incoming {
+                        Boundary::CloseBracket ->
+                            match top.kind {
+                                Operator::Index { first } ->
+                                    match n < nodes.length {
+                                        true -> {
+                                            nodes[n] = Node {
+                                                form: Form::Index,
                                                 start: top.start,
                                                 stop: top.stop,
                                                 first: first

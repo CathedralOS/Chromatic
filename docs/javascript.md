@@ -672,12 +672,25 @@ or throw), and uncaught throws unwind across call frames into enclosing caller
 handlers. Assigning to an NFE's immutable self-binding, invoking a
 non-function, constructing with `new function() {}`, executing a block-nested
 `function` declaration, or ending a Script with a function value fail closed
-with `Unsupported`. Execution is bounded to 8,192 steps per Script so
+with `Unsupported`. Array literals (`[]`, `[1, 2,]`, elision holes `[1,,3]`, nested arrays),
+computed index access (`a[i]`, `a["0"]`, `a["length"]`, string indexing `"abc"[1]`),
+`.length` reads on arrays and strings, and mutable element/length assignments
+(`a[i] = v`, `a[i] += v`, `a[i] ||= v`, `a.length = n` with truncation clearing)
+run on a bounded per-Script heap (`64` arrays, `1,024` element slots, max index
+`255`) in [heap.omg](../source/subsystems/javascript/runtime/heap.omg). Arrays
+preserve reference identity (`===`/`!==`/`==`/`!=`, `switch`), truthiness,
+`typeof [] === "object"`, and persistent UTF-16 element strings in `env_units`.
+Spread elements (`[...a]`), array destructuring assignment (`[a] = b`),
+prototype methods (`a.push`), non-canonical array keys, invalid `.length`
+values, and returning or throwing an uncaught array at Script exit fail closed
+with `Unsupported`, while exceeding heap capacity fails closed with `Limit`.
+Execution is bounded to 8,192 steps per Script so
 non-terminating loops and unbounded recursion fail closed with `Limit`. A later
 syntax error still prevents execution. Destructuring bindings, default/rest
 parameters, per-iteration `for (let ...)` closure environments, async arrow
-functions, generators, `for-in`/`for-of` loops, labeled jumps, objects, arrays,
-error objects, event dispatch and page access remain unavailable.
+functions, generators, `for-in`/`for-of` loops, labeled jumps, plain objects,
+array prototype methods, error objects, event dispatch and page access remain
+unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
 separate build profile. It uses the expression wire format for normal

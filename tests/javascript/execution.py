@@ -450,6 +450,85 @@ def controls():
     yield "1 + x => x", ["invalid", 4]
     yield "(...a) => a", ["unsupported", 0]
     yield "(a = 1) => a", ["unsupported", 0]
+    # Arrays, computed indexing, .length, mutation, reference semantics, and bounded heap limits
+    for source, number in [
+        ("[].length", 0),
+        ("[10, 20, 30].length", 3),
+        ("[10, 20,].length", 2),
+        ("[,].length", 1),
+        ("[,,].length", 2),
+        ("[1,,3].length", 3),
+        ("[1, , 3,].length", 3),
+        ("[[1, 2], [3, 4]][1][0]", 3),
+        ("[[[42]]][0][0][0]", 42),
+        ("let a = [10, 20, 30]; a[0] + a[1] + a[2]", 60),
+        ("let a = [10, 20, 30]; a[-0]", 10),
+        ("let a = [10, 20, 30]; a['0'] + a['2']", 40),
+        ("let a = [10, 20, 30]; a['length']", 3),
+        ("let a = [10, 20, 30]; a[1, 2]", 30),
+        ("let a = [10, 20, 30]; a.\\u006cength", 3),
+        ("let a = [1, 2, 3]; a[1] = 20; a[0] + a[1] + a[2]", 24),
+        ("let a = []; a[0] = 5; a[3] = 9; a.length * 100 + a[0] * 10 + a[3]", 459),
+        ("let a = [10, 20]; a[0] += 5; a[1] -= 3; a[0] + a[1]", 32),
+        ("let a = [0, 5]; a[0] ||= 7; a[1] ||= 9; a[0] * 10 + a[1]", 75),
+        ("let a = [0, 5]; a[0] &&= 7; a[1] &&= 9; a[0] * 10 + a[1]", 9),
+        ("let a = [null, 0, undefined]; a[0] ??= 1; a[1] ??= 2; a[2] ??= 3; a[0] * 100 + a[1] * 10 + a[2]", 103),
+        ("let a = [1, 2, 3]; let i = 0; a[i] = (i = 2, 99); a[0] * 10 + a[2]", 993),
+        ("let a = [1, 2, 3]; let s = (a[0] = a[1] = 7); s + a[0] + a[1]", 21),
+        ("let a = [1, 2, 3, 4]; a.length = 2; a.length", 2),
+        ("let a = [1, 2]; a.length = '5'; a.length", 5),
+        ("let a = [1, 2, 3]; a.length -= 1; a.length", 2),
+        ("let a = [1, 2]; a['length'] = 0; a.length", 0),
+        ("let a = [1, 2]; let b = a; b[0] = 99; a[0]", 99),
+        ("if ([]) { 1 } else { 2 }", 1),
+        ("let a = [1, 2]; switch (a) { case [1, 2]: 1; break; case a: 2; break; default: 3; }", 2),
+        ("function push(arr, v) { arr[arr.length] = v; } let a = []; push(a, 10); push(a, 20); push(a, 30); a.length * 100 + a[0] + a[1] + a[2]", 360),
+        ("let fns = [x => x + 1, x => x * 2, x => x - 3]; fns[2](fns[1](fns[0](5)))", 9),
+        ("function fib(n) { let a = [0, 1]; for (let i = 2; i <= n; i = i + 1) { a[i] = a[i - 1] + a[i - 2]; } return a[n]; } fib(10)", 55),
+        ("let a = [1, 2]; function f(x) { return x * 10; } let b = [f(a[0]), f(a[1])]; b[0] + b[1]", 30),
+        ("try { throw [42]; } catch (e) { e[0] }", 42),
+        ("let s = 'abcdef'; s.length", 6),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source in [
+        "[1,,3][1]",
+        "let a = [10, 20, 30]; a[3]",
+        "let a = [10, 20, 30]; a[1000]",
+        "let a = []; a[3] = 9; a[1]",
+        "let a = [1, 2, 3, 4]; a.length = 2; a[2]",
+        "let a = [1, 2, 3, 4]; a.length = 2; a.length = 4; a[2]",
+        "let s = 'abc'; s[9]",
+    ]:
+        yield source, "undefined"
+    for source, flag in [
+        ("let a = [1, 2]; let b = [1, 2]; a === a && a !== b", "true"),
+        ("[] == null || [] == undefined", "false"),
+        ("[] != null && [] != undefined", "true"),
+        ("let a = [1, 2]; (a.length = '5') === '5'", "true"),
+    ]:
+        yield source, flag
+    for source, text in [
+        ("typeof []", "object"),
+        ("let a = ['hello', 'world']; a[0] += '!'; a[0] + ' ' + a[1]", "hello! world"),
+        ("let s = 'abcdef'; s[0] + s[3] + s[5]", "adf"),
+        ("let s = 'abc'; s['1']", "b"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, offset in [
+        ("let a = [1]; a.push", 15),
+        ("let a = [1]; a[-1]", 14),
+        ("let a = [1]; a['01']", 14),
+        ("let a = [1]; a.length = -1", 22),
+        ("let a = [1]; a.length = 1.5", 22),
+        ("[...a]", 1),
+        ("[a] = [1]", 4),
+        ("[]", 0),
+        ("throw []", 6),
+    ]:
+        yield source, ["unsupported", offset]
+    yield "[a] += 1", ["invalid", 4]
+    yield "let a = []; a[256] = 1; 0", ["limit", 0]
+    yield "for (let i = 0; i < 65; i = i + 1) { []; } 0", ["limit", 0]
 
 
 def summarize(cases, results, total):
