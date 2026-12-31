@@ -815,7 +815,8 @@ accepting literals, including groups with lookahead and lookbehind.
 Conditional expressions track each assignment arm independently.
 Dynamic import syntax checks specifiers and options without loading modules.
 The [expression tree](javascript.md#expression-trees) records token spans
-and precedence for one expression with prefix, binary, conditional and comma operators.
+and precedence for one expression with prefix, binary, conditional,
+assignment and comma operators.
 The [primitive operations](javascript.md#primitive-operations) accept
 supplied numbers, strings, booleans, null and undefined. The isolated
 [expression evaluator](javascript.md#standalone-evaluation) supports
@@ -833,8 +834,9 @@ semicolon insertion rules, single-statement branches and UnicodeSets operations.
 
 The [Test262 inventory](verification.md#test262-inventory) pins 103,972
 execution variants. The [isolated Script evaluator](javascript.md#script-completion)
-handles empty and expression statements, declaration-free blocks,
-`if`/`else`/`else if` branches and primitive throws.
+handles empty and expression statements, hoisted `var` bindings with
+plain, compound and logical assignments, blocks, `if`/`else`/`else if`
+branches and primitive throws.
 Of five [positive raw Scripts](verification.md#raw-script-execution),
 four finish normally and one needs `with`. The other 103,967 variants
 remain unrun. In the

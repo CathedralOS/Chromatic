@@ -9,6 +9,107 @@ public data Scope [copy] {
     case InitialValues;
 }
 
+public const MAX_SLOTS: u64 = 64;
+public const MAX_NAME: u64 = 64;
+
+data Slot [copy] {
+    name: [u8; 64];
+    name_length: u64;
+    value: |primitive|::Value;
+}
+
+// Bounded, caller-owned variable storage for one isolated Script.
+// String values stored in slots index into the caller's env_units pool.
+public data Environment {
+    scope: Scope;
+    slots: [Slot; 64];
+    count: u64;
+    string_used: u64;
+}
+
+public data Outcome [copy] {
+    case Ready;
+    case Unsupported;
+    case Limit;
+}
+
+public data ReadResult [copy] {
+    case Value(value: |primitive|::Value);
+    case Unsupported;
+    case Limit;
+}
+
+machine is_global_value(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    name == "undefined" || name == "NaN" || name == "Infinity"
+}
+
+machine copy_bytes(
+    source: @[u8],
+    destination: @mutable [u8],
+    offset: u64
+)
+    requires offset <= source.length, source.length <= destination.length
+    terminates by source.length - offset
+    reaches none
+{
+    let more: bool8 = offset < source.length;
+    match more {
+        true -> {
+            destination[offset] = source[offset];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_bytes(source, destination, offset + 1),
+        false -> {}
+    }
+}
+
+machine copy_units(
+    source: @[u16],
+    destination: @mutable [u16],
+    offset: u64
+)
+    requires offset <= source.length, source.length <= destination.length
+    terminates by source.length - offset
+    reaches none
+{
+    let more: bool8 = offset < source.length;
+    match more {
+        true -> {
+            destination[offset] = source[offset];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_units(source, destination, offset + 1),
+        false -> {}
+    }
+}
+
+machine find_slot(
+    env: @Environment,
+    name: @[u8],
+    slot_index: u64
+) -> u64
+    requires slot_index <= env.count, env.count <= env.slots.length
+    ensures result <= env.slots.length
+    terminates by env.count - slot_index
+    reaches none
+{
+    let found: u64 = match {
+        slot_index == env.count -> env.slots.length,
+        env.slots[slot_index].name_length == name.length && name.length <= env.slots[slot_index].name.length && @env.slots[slot_index].name[..name.length] == name ->
+            slot_index,
+        _ -> find_slot(env, name, slot_index + 1)
+    };
+    found
+}
+
 // A miss is unsupported. The absence of a model for a name does not
 // establish that a reference to it would be unresolvable in a realm.
 public machine lookup(
@@ -33,4 +134,160 @@ public machine lookup(
         }
     };
     result
+}
+
+// Declare a hoisted var binding initialized to undefined. Re-declaring
+// an existing binding preserves its slot and current value.
+public machine declare(
+    env: @mutable Environment,
+    raw: @[u8]
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let outcome: Outcome = match {
+        length == 0 -> Outcome::Unsupported,
+        is_global_value(name) -> Outcome::Unsupported,
+        env.count > env.slots.length -> Outcome::Limit,
+        _ -> {
+            let existing: u64 = find_slot(env, name, 0);
+            match {
+                existing < env.slots.length -> Outcome::Ready,
+                env.count == env.slots.length -> Outcome::Limit,
+                _ -> {
+                    let slot_index: u64 = env.count;
+                    copy_bytes(name, @mutable env.slots[slot_index].name[..], 0);
+                    env.slots[slot_index].name_length = length;
+                    env.slots[slot_index].value = |primitive|::Value::Undefined;
+                    env.count = slot_index + 1;
+                    Outcome::Ready
+                }
+            }
+        }
+    };
+    outcome
+}
+
+// Only declared var bindings are writable. Assigning to undeclared names
+// or non-writable global value properties fails closed as Unsupported.
+public machine can_assign(
+    env: @Environment,
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let writable: bool8 = match {
+        length == 0 || is_global_value(name) || env.count > env.slots.length -> false,
+        _ -> find_slot(env, name, 0) < env.slots.length
+    };
+    writable
+}
+
+// Resolve a binding against declared var slots first, then the initial
+// global value properties. Copy any stored string into the evaluator's
+// scratch buffer at cursor so operations see contiguous UTF-16 slices.
+public machine read(
+    env: @Environment,
+    env_units: @[u16],
+    raw: @[u8],
+    units: @mutable [u16],
+    cursor: @mutable u64
+) -> ReadResult
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let result: ReadResult = match {
+        length == 0 -> ReadResult::Unsupported,
+        env.count > env.slots.length -> ReadResult::Limit,
+        _ -> {
+            let slot_index: u64 = find_slot(env, name, 0);
+            match slot_index < env.slots.length {
+                true -> {
+                    let stored: |primitive|::Value = env.slots[slot_index].value;
+                    match stored {
+                        |primitive|::Value::String { start, stop } -> {
+                            let base: u64 = $cursor;
+                            match {
+                                start > stop || stop > env_units.length -> ReadResult::Limit,
+                                base > units.length || stop - start > units.length - base -> ReadResult::Limit,
+                                _ -> {
+                                    let count: u64 = stop - start;
+                                    copy_units(@env_units[start..stop], @mutable units[base..base + count], 0);
+                                    $cursor = base + count;
+                                    ReadResult::Value {
+                                        value: |primitive|::Value::String { start: base, stop: base + count }
+                                    }
+                                }
+                            }
+                        },
+                        _ -> ReadResult::Value { value: stored }
+                    }
+                },
+                false -> {
+                    let fallback: |primitive|::Value = lookup(env.scope, raw);
+                    match fallback in |primitive|::Value::Unsupported {
+                        true -> ReadResult::Unsupported,
+                        false -> ReadResult::Value { value: fallback }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Store a primitive value into a declared var binding. Strings are copied
+// into env_units so the evaluator can safely reclaim its scratch buffer.
+public machine write(
+    env: @mutable Environment,
+    env_units: @mutable [u16],
+    raw: @[u8],
+    value: |primitive|::Value,
+    units: @[u16]
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let outcome: Outcome = match {
+        length == 0 || is_global_value(name) -> Outcome::Unsupported,
+        value in |primitive|::Value::Unsupported -> Outcome::Unsupported,
+        env.count > env.slots.length -> Outcome::Limit,
+        _ -> {
+            let slot_index: u64 = find_slot(env, name, 0);
+            match slot_index < env.slots.length {
+                false -> Outcome::Unsupported,
+                true ->
+                    match value {
+                        |primitive|::Value::String { start, stop } -> {
+                            let used: u64 = env.string_used;
+                            match {
+                                start > stop || stop > units.length -> Outcome::Limit,
+                                used > env_units.length || stop - start > env_units.length - used -> Outcome::Limit,
+                                _ -> {
+                                    let count: u64 = stop - start;
+                                    copy_units(@units[start..stop], @mutable env_units[used..used + count], 0);
+                                    env.string_used = used + count;
+                                    env.slots[slot_index].value = |primitive|::Value::String { start: used, stop: used + count };
+                                    Outcome::Ready
+                                }
+                            }
+                        },
+                        _ -> {
+                            env.slots[slot_index].value = value;
+                            Outcome::Ready
+                        }
+                    }
+            }
+        }
+    };
+    outcome
 }

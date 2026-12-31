@@ -67,10 +67,59 @@ def controls():
     yield "if (false) { throw 1 } else { 4 }", pack(">d", 4).hex()
     yield "if (true) { throw 'stop' } else { 4 }", ["throw", "s:" + "stop".encode("utf-16be").hex()]
     yield "if (missing) { 2 }", ["unsupported", 4]
-    yield "if (false) { var x = 1 }", ["unsupported", 13]
+    yield "if (false) { var x = 1 }", "undefined"
     yield "1\nvar x; -2 ** 3", ["invalid", 12]
     yield "1; missing; 3", ["unsupported", 3]
-    yield "1; var x = 2;", ["unsupported", 3]
+    yield "1; var x = 2;", pack(">d", 1).hex()
+    yield "var x = 2;", "undefined"
+    yield "var x; x", "undefined"
+    yield "var x = 42; x", pack(">d", 42).hex()
+    yield "var x = 1, y = x + 2; y", pack(">d", 3).hex()
+    yield "'keep'; var x = 'overwrite';", "s:" + "keep".encode("utf-16be").hex()
+    yield "'keep'; var x = 'a' + 'b', y = 1 + 2;", "s:" + "keep".encode("utf-16be").hex()
+    yield "1; if (true) { var x = 2; }", "undefined"
+    yield "var x = 1; var x; x", pack(">d", 1).hex()
+    yield "var x = 1; var x = x + 5; x", pack(">d", 6).hex()
+    yield "x; var x = 1;", "undefined"
+    yield "typeof x; var x = 1;", "s:" + "undefined".encode("utf-16be").hex()
+    yield "x = 7; var x; x", pack(">d", 7).hex()
+    yield "if (false) { var x = 10; } x", "undefined"
+    yield "var x = 1; if (false) { var x = 2; } x", pack(">d", 1).hex()
+    yield "if (true) { var x = 1; } else { var x = 2; } x", pack(">d", 1).hex()
+    yield "if (false) { var x = 1; } else { var x = 2; } x", pack(">d", 2).hex()
+    yield "var a, b; a = b = 9; a + b", pack(">d", 18).hex()
+    yield "var a = 1; (a) = 5; a", pack(">d", 5).hex()
+    yield "var a = 1, b = 2; (a = 10, b = 20); a + b", pack(">d", 30).hex()
+    yield "var a = 0, b = 0; true ? a = 3 : b = 4; a * 10 + b", pack(">d", 30).hex()
+    yield "var a = 0, b = 0; false ? a = 3 : b = 4; a * 10 + b", pack(">d", 4).hex()
+    yield "var x = 10; x += 5; x -= 3; x *= 2; x /= 4; x %= 4; x", pack(">d", 2).hex()
+    yield "var x = 1; x <<= 4; x >>= 1; x |= 3; x &= 10; x ^= 6; x", pack(">d", 12).hex()
+    yield "var x = -1; x >>>= 0; x", pack(">d", 4294967295).hex()
+    yield "var s = 'hi'; s += '!'; s += 2; s", "s:" + "hi!2".encode("utf-16be").hex()
+    yield "var x = 1; x += 'a'; x", "s:" + "1a".encode("utf-16be").hex()
+    yield "var x = 'a'; x += (x = 'z', 1); x", "s:" + "a1".encode("utf-16be").hex()
+    yield "var x = 0; x &&= missing; x", pack(">d", 0).hex()
+    yield "var x = 1; x &&= 5; x", pack(">d", 5).hex()
+    yield "var x = 7; x ||= missing; x", pack(">d", 7).hex()
+    yield "var x = 0; x ||= 9; x", pack(">d", 9).hex()
+    yield "var x = 0; x ??= missing; x", pack(">d", 0).hex()
+    yield "var x = null; x ??= 4; x", pack(">d", 4).hex()
+    yield "var x; x ??= 'ok'; x", "s:" + "ok".encode("utf-16be").hex()
+    yield "var s = 'keep'; s ||= missing; s", "s:" + "keep".encode("utf-16be").hex()
+    yield "var \\u0078 = 3; x + \\u0078", pack(">d", 6).hex()
+    yield "'use strict'; var x = 4; x += 1; x", pack(">d", 5).hex()
+    yield "var x = 1; if (x === 1) { throw x + 2; }", ["throw", pack(">d", 3).hex()]
+    yield "x = 1", ["unsupported", 0]
+    yield "var x = 1; y = 2", ["unsupported", 11]
+    yield "var undefined = 1", ["unsupported", 4]
+    yield "var NaN = 1", ["unsupported", 4]
+    yield "var Infinity = 1", ["unsupported", 4]
+    yield "undefined = 1", ["unsupported", 0]
+    yield "var x = 2; x **= 3", ["unsupported", 13]
+    yield "var x = 1; 1 = 2", ["invalid", 13]
+    yield "'use strict'; var eval = 1", ["invalid", 18]
+    yield "'use strict'; var x = 1; arguments = 2", ["invalid", 35]
+    yield "var " + ", ".join(f"v{i}" for i in range(65)), ["limit", 0]
     for source, value in [
         ("throw undefined", "undefined"), ("throw null", "null"),
         ("throw false", "false"), ("throw /**/ true", "true"),
@@ -86,7 +135,7 @@ def controls():
     yield "throw /*\n*/ 3", ["invalid", 12]
     yield "throw 0; -2 ** 3", ["invalid", 12]
     yield "throw missing; 3", ["unsupported", 6]
-    yield "throw 1; var x", ["unsupported", 9]
+    yield "throw 1; var x", ["throw", pack(">d", 1).hex()]
     yield "throw " + "!" * 129 + "0", ["limit", 0]
     yield "1; /x/;", ["unsupported", 3]
     yield "1; -2 ** 3", ["invalid", 6]
