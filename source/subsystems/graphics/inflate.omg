@@ -1,0 +1,929 @@
+// Pure RFC 1950 (zlib) and RFC 1951 (DEFLATE) decompressor.
+// Supports stored (BTYPE=0), fixed Huffman (BTYPE=1), and dynamic Huffman (BTYPE=2)
+// blocks with full canonical Huffman validation, LZ77 back-references, and Adler-32
+// verification. Zero heap allocation; all output writes into caller-owned buffers.
+
+public data Outcome [copy] {
+    case Ready(written: u64);
+    case Invalid;
+    case Unsupported;
+    case Limit;
+}
+
+data BitReader [copy] {
+    byte_pos: u64;
+    bit_buf: u32;
+    bit_count: u8;
+}
+
+data ReadBitsResult [copy] {
+    case Ready(value: u32);
+    case Invalid;
+}
+
+data HuffTable {
+    counts: [u16; 16];
+    offsets: [u16; 16];
+    symbols: [u16; 288];
+    max_bits: u8;
+}
+
+data SymResult [copy] {
+    case Ready(symbol: u16);
+    case Invalid;
+}
+
+data BlockResult [copy] {
+    case Ready(out_pos: u64);
+    case Invalid;
+    case Limit;
+}
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+];
+
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+];
+
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+];
+
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+];
+
+const CLEN_ORDER: [u8; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+];
+
+// Pull bytes into the LSB-first bit buffer until bit_count >= needed (needed <= 24).
+machine refill_bits(
+    src: @[u8],
+    reader: @mutable BitReader,
+    needed: u8,
+    steps: u8
+) -> bool8
+    requires needed <= 24, steps <= 4
+    terminates by steps
+    reaches none
+{
+    let ok: bool8 = match {
+        reader.bit_count >= needed -> true,
+        steps == 0 || reader.byte_pos >= src.length || reader.bit_count > 24 -> false,
+        _ -> {
+            let byte: u32 = src[reader.byte_pos] as u32;
+            let shift: u32 = reader.bit_count as u32;
+            reader.bit_buf = reader.bit_buf | (byte << shift);
+            reader.bit_count = reader.bit_count + 8;
+            reader.byte_pos = reader.byte_pos + 1;
+            refill_bits(src, reader, needed, steps - 1)
+        }
+    };
+    ok
+}
+
+machine read_bits(
+    src: @[u8],
+    reader: @mutable BitReader,
+    count: u8
+) -> ReadBitsResult
+    requires count <= 16
+    reaches none
+{
+    let res: ReadBitsResult = match count == 0 {
+        true -> ReadBitsResult::Ready { value: 0 },
+        false ->
+            match refill_bits(src, reader, count, 4) {
+                false -> ReadBitsResult::Invalid,
+                true ->
+                    match reader.bit_count >= count {
+                        true -> {
+                            let mask: u32 = (1u32 << (count as u32)) - 1u32;
+                            let val: u32 = reader.bit_buf & mask;
+                            reader.bit_buf = reader.bit_buf >>(count as u32);
+                            reader.bit_count = reader.bit_count - count;
+                            ReadBitsResult::Ready { value: val }
+                        },
+                        false -> ReadBitsResult::Invalid
+                    }
+            }
+    };
+    res
+}
+
+// Discard partial bits and rewind any pre-buffered whole bytes so byte_pos sits
+// cleanly on the next unread byte boundary.
+machine align_to_byte(
+    reader: @mutable BitReader
+)
+    reaches none
+{
+    let drop: u8 = reader.bit_count & 7u8;
+    reader.bit_buf = reader.bit_buf >>(drop as u32);
+    reader.bit_count = reader.bit_count - drop;
+    let whole_bytes: u64 = (reader.bit_count >> 3u8) as u64;
+    match whole_bytes <= reader.byte_pos {
+        true -> {
+            reader.byte_pos = reader.byte_pos - whole_bytes;
+        },
+        false -> {}
+    };
+    reader.bit_buf = 0;
+    reader.bit_count = 0;
+}
+
+machine clear_counts(
+    counts: @mutable [u16],
+    index: u64
+)
+    requires index <= counts.length
+    terminates by counts.length - index
+    reaches none
+{
+    let more: bool8 = index < counts.length;
+    match more {
+        true -> {
+            counts[index] = 0;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> clear_counts(counts, index + 1),
+        false -> {}
+    }
+}
+
+machine count_code_lengths(
+    lengths: @[u8],
+    num_symbols: u64,
+    index: u64,
+    counts: @mutable [u16],
+    max_bits: u8
+) -> u8
+    requires index <= num_symbols, num_symbols <= lengths.length, counts.length == 16, max_bits <= 15
+    terminates by num_symbols - index
+    reaches none
+{
+    let result: u8 = match index == num_symbols {
+        true -> max_bits,
+        false -> {
+            let len: u8 = lengths[index];
+            match {
+                len > 15 -> 255,
+                len == 0 -> count_code_lengths(lengths, num_symbols, index + 1, counts, max_bits),
+                _ -> {
+                    let slot: u64 = len as u64;
+                    match counts[slot] < 65535 {
+                        true -> {
+                            counts[slot] = counts[slot] + 1;
+                            let next_max: u8 = match len > max_bits {
+                                true -> len,
+                                false -> max_bits
+                            };
+                            count_code_lengths(lengths, num_symbols, index + 1, counts, next_max)
+                        },
+                        false -> 255
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Validate Kraft inequality for canonical codes of lengths 1..=max_bits.
+// Returns leftover code space (>= 0), or -1 if oversubscribed.
+machine check_kraft(
+    counts: @[u16],
+    bits: u64,
+    max_bits: u64,
+    left: i64
+) -> i64
+    requires counts.length == 16, bits >= 1, max_bits <= 15, bits <= max_bits + 1, left >= 0, left <= 32768
+    terminates by max_bits + 1 - bits
+    reaches none
+{
+    let result: i64 = match bits > max_bits {
+        true -> left,
+        false -> {
+            let avail: i64 = left * 2;
+            let used: i64 = counts[bits] as i64;
+            match used > avail || avail - used > 32768 {
+                true -> -1,
+                false -> check_kraft(counts, bits + 1, max_bits, avail - used)
+            }
+        }
+    };
+    result
+}
+
+machine compute_offsets(
+    counts: @[u16],
+    offsets: @mutable [u16],
+    bits: u64,
+    acc: u16
+) -> bool8
+    requires counts.length == 16, offsets.length == 16, bits >= 1, bits <= 16
+    terminates by 16 - bits
+    reaches none
+{
+    let ok: bool8 = match bits == 16 {
+        true -> true,
+        false -> {
+            offsets[bits] = acc;
+            let cnt: u16 = counts[bits];
+            match cnt <= 288 && acc <= 288 - cnt {
+                true -> compute_offsets(counts, offsets, bits + 1, acc + cnt),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine copy_u16_slice(
+    src: @[u16],
+    dst: @mutable [u16],
+    index: u64
+)
+    requires src.length == dst.length, index <= src.length
+    terminates by src.length - index
+    reaches none
+{
+    let more: bool8 = index < src.length;
+    match more {
+        true -> {
+            dst[index] = src[index];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_u16_slice(src, dst, index + 1),
+        false -> {}
+    }
+}
+
+machine fill_symbols(
+    lengths: @[u8],
+    num_symbols: u64,
+    index: u64,
+    next_slot: @mutable [u16],
+    symbols: @mutable [u16]
+) -> bool8
+    requires index <= num_symbols, num_symbols <= lengths.length, num_symbols <= 288, next_slot.length == 16, symbols.length == 288
+    terminates by num_symbols - index
+    reaches none
+{
+    let ok: bool8 = match index == num_symbols {
+        true -> true,
+        false -> {
+            let len: u8 = lengths[index];
+            match {
+                len == 0 -> fill_symbols(lengths, num_symbols, index + 1, next_slot, symbols),
+                len > 15 -> false,
+                _ -> {
+                    let b: u64 = len as u64;
+                    let pos: u64 = next_slot[b] as u64;
+                    match pos < symbols.length && next_slot[b] < 288 {
+                        true -> {
+                            symbols[pos] = index as u16;
+                            next_slot[b] = next_slot[b] + 1;
+                            fill_symbols(lengths, num_symbols, index + 1, next_slot, symbols)
+                        },
+                        false -> false
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Build a canonical Huffman decoding table from symbol bit lengths.
+// When `allow_single_or_empty` is true (distance tables), accepts an all-zero
+// table or a single-symbol length-1 table per RFC 1951 section 3.2.7.
+machine build_huff(
+    lengths: @[u8],
+    num_symbols: u64,
+    allow_single_or_empty: bool8,
+    table: @mutable HuffTable
+) -> bool8
+    requires num_symbols <= lengths.length, num_symbols <= 288
+    reaches none
+{
+    clear_counts(@mutable table.counts[..], 0);
+    clear_counts(@mutable table.offsets[..], 0);
+    let max_b: u8 = count_code_lengths(lengths, num_symbols, 0, @mutable table.counts[..], 0);
+    let ok: bool8 = match {
+        max_b > 15 -> false,
+        max_b == 0 -> {
+            table.max_bits = 0;
+            allow_single_or_empty
+        },
+        _ -> {
+            let left: i64 = check_kraft(@table.counts[..], 1, max_b as u64, 1);
+            let kraft_ok: bool8 = left == 0 || (allow_single_or_empty && max_b == 1 && table.counts[1] == 1 && left == 1);
+            match kraft_ok {
+                false -> false,
+                true ->
+                    match compute_offsets(@table.counts[..], @mutable table.offsets[..], 1, 0) {
+                        false -> false,
+                        true -> {
+                            mutable next_slot: [u16; 16];
+                            copy_u16_slice(@table.offsets[..], @mutable next_slot[..], 0);
+                            table.max_bits = max_b;
+                            fill_symbols(lengths, num_symbols, 0, @mutable next_slot[..], @mutable table.symbols[..])
+                        }
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine decode_sym_step(
+    src: @[u8],
+    reader: @mutable BitReader,
+    table: @HuffTable,
+    bits: u64,
+    code: u32,
+    first: u32
+) -> SymResult
+    requires bits >= 1, bits <= 16
+    terminates by 16 - bits
+    reaches none
+{
+    let res: SymResult = match bits >(table.max_bits as u64) || bits >= table.counts.length || bits >= table.offsets.length || code >= 0x80000000 {
+        true -> SymResult::Invalid,
+        false ->
+            match read_bits(src, reader, 1) {
+                ReadBitsResult::Invalid -> SymResult::Invalid,
+                ReadBitsResult::Ready { value as bit } -> {
+                    let next_code: u32 = (code << 1u32) | (bit & 1u32);
+                    let cnt: u32 = table.counts[bits] as u32;
+                    match cnt <= 0xffffffff - first && next_code >= first && next_code < first + cnt {
+                        true -> {
+                            let idx: u64 = (table.offsets[bits] as u64) + ((next_code - first) as u64);
+                            match idx < table.symbols.length {
+                                true -> SymResult::Ready { symbol: table.symbols[idx] },
+                                false -> SymResult::Invalid
+                            }
+                        },
+                        false ->
+                            match cnt <= 0x3fffffff && first <= 0x3fffffff - cnt {
+                                true -> decode_sym_step(src, reader, table, bits + 1, next_code, (first + cnt) << 1u32),
+                                false -> SymResult::Invalid
+                            }
+                    }
+                }
+            }
+    };
+    res
+}
+
+machine decode_symbol(
+    src: @[u8],
+    reader: @mutable BitReader,
+    table: @HuffTable
+) -> SymResult
+    reaches none
+{
+    let res: SymResult = match table.max_bits == 0 || table.max_bits > 15 {
+        true -> SymResult::Invalid,
+        false -> decode_sym_step(src, reader, table, 1, 0, 0)
+    };
+    res
+}
+
+// Copy `length` bytes from `output[out_pos - dist ..]` to `output[out_pos ..]`.
+// Byte-by-byte copy preserves overlapping LZ77 run-length repetition when dist < length.
+machine copy_lz77(
+    output: @mutable [u8],
+    out_pos: u64,
+    dist: u64,
+    remaining: u64
+)
+    requires dist > 0, dist <= out_pos, out_pos <= output.length, remaining <= output.length - out_pos
+    terminates by remaining
+    reaches none
+{
+    let more: bool8 = remaining > 0 && out_pos < output.length;
+    match more {
+        true -> {
+            output[out_pos] = output[out_pos - dist];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_lz77(output, out_pos + 1, dist, remaining - 1),
+        false -> {}
+    }
+}
+
+// Decode literals and LZ77 length/distance pairs until EOB (256).
+// Termination is statically proved: every non-EOB symbol writes >= 1 byte to output.
+machine decode_huffman_block(
+    src: @[u8],
+    reader: @mutable BitReader,
+    litlen: @HuffTable,
+    dist_tbl: @HuffTable,
+    output: @mutable [u8],
+    out_pos: u64
+) -> BlockResult
+    requires out_pos <= output.length, output.length < 0xffffffffffffffff
+    terminates by output.length - out_pos + 1
+    reaches none
+{
+    let res: BlockResult = match decode_symbol(src, reader, litlen) {
+        SymResult::Invalid -> BlockResult::Invalid,
+        SymResult::Ready { symbol } ->
+            match {
+                symbol < 256 ->
+                    match out_pos < output.length {
+                        true -> {
+                            output[out_pos] = symbol as u8;
+                            decode_huffman_block(src, reader, litlen, dist_tbl, output, out_pos + 1)
+                        },
+                        false -> BlockResult::Limit
+                    },
+                symbol == 256 -> BlockResult::Ready { out_pos: out_pos },
+                symbol > 285 -> BlockResult::Invalid,
+                _ -> {
+                    let len_idx: u64 = (symbol - 257) as u64;
+                    let base_len: u64 = LEN_BASE[len_idx] as u64;
+                    let extra_len_bits: u8 = LEN_EXTRA[len_idx];
+                    match read_bits(src, reader, extra_len_bits) {
+                        ReadBitsResult::Invalid -> BlockResult::Invalid,
+                        ReadBitsResult::Ready { value as extra_len } -> {
+                            let match_len: u64 = base_len + (extra_len as u64);
+                            match decode_symbol(src, reader, dist_tbl) {
+                                SymResult::Invalid -> BlockResult::Invalid,
+                                SymResult::Ready { symbol as dsym } ->
+                                    match dsym >= 30 {
+                                        true -> BlockResult::Invalid,
+                                        false -> {
+                                            let d_idx: u64 = dsym as u64;
+                                            let base_dist: u64 = DIST_BASE[d_idx] as u64;
+                                            let extra_dist_bits: u8 = DIST_EXTRA[d_idx];
+                                            match read_bits(src, reader, extra_dist_bits) {
+                                                ReadBitsResult::Invalid -> BlockResult::Invalid,
+                                                ReadBitsResult::Ready { value as extra_dist } -> {
+                                                    let dist: u64 = base_dist + (extra_dist as u64);
+                                                    match {
+                                                        dist == 0 || dist > out_pos -> BlockResult::Invalid,
+                                                        match_len == 0 || match_len > output.length - out_pos -> BlockResult::Limit,
+                                                        _ -> {
+                                                            copy_lz77(output, out_pos, dist, match_len);
+                                                            decode_huffman_block(src, reader, litlen, dist_tbl, output, out_pos + match_len)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    res
+}
+
+machine fill_byte_range(
+    buf: @mutable [u8],
+    index: u64,
+    stop: u64,
+    val: u8
+)
+    requires index <= stop, stop <= buf.length
+    terminates by stop - index
+    reaches none
+{
+    let more: bool8 = index < stop;
+    match more {
+        true -> {
+            buf[index] = val;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> fill_byte_range(buf, index + 1, stop, val),
+        false -> {}
+    }
+}
+
+machine build_fixed_tables(
+    litlen: @mutable HuffTable,
+    dist_tbl: @mutable HuffTable
+) -> bool8
+    reaches none
+{
+    mutable ll_lens: [u8; 288];
+    fill_byte_range(@mutable ll_lens[..], 0, 144, 8);
+    fill_byte_range(@mutable ll_lens[..], 144, 256, 9);
+    fill_byte_range(@mutable ll_lens[..], 256, 280, 7);
+    fill_byte_range(@mutable ll_lens[..], 280, 288, 8);
+    mutable d_lens: [u8; 32];
+    fill_byte_range(@mutable d_lens[..], 0, 32, 5);
+    build_huff(@ll_lens[..], 288, false, litlen) && build_huff(@d_lens[..], 32, false, dist_tbl)
+}
+
+machine read_clen_lengths(
+    src: @[u8],
+    reader: @mutable BitReader,
+    clen: @mutable [u8],
+    index: u64,
+    hclen: u64
+) -> bool8
+    requires clen.length == 19, hclen <= 19, index <= hclen
+    terminates by hclen - index
+    reaches none
+{
+    let ok: bool8 = match index == hclen {
+        true -> true,
+        false ->
+            match read_bits(src, reader, 3) {
+                ReadBitsResult::Invalid -> false,
+                ReadBitsResult::Ready { value } -> {
+                    let slot: u64 = CLEN_ORDER[index] as u64;
+                    clen[slot] = (value & 7u32) as u8;
+                    read_clen_lengths(src, reader, clen, index + 1, hclen)
+                }
+            }
+    };
+    ok
+}
+
+machine read_dynamic_lengths(
+    src: @[u8],
+    reader: @mutable BitReader,
+    clen_tbl: @HuffTable,
+    lengths: @mutable [u8],
+    index: u64,
+    total: u64
+) -> bool8
+    requires index <= total, total <= lengths.length
+    terminates by total - index
+    reaches none
+{
+    let ok: bool8 = match index == total {
+        true -> true,
+        false ->
+            match decode_symbol(src, reader, clen_tbl) {
+                SymResult::Invalid -> false,
+                SymResult::Ready { symbol } ->
+                    match {
+                        symbol <= 15 -> {
+                            lengths[index] = symbol as u8;
+                            read_dynamic_lengths(src, reader, clen_tbl, lengths, index + 1, total)
+                        },
+                        symbol == 16 ->
+                            match index == 0 {
+                                true -> false,
+                                false ->
+                                    match read_bits(src, reader, 2) {
+                                        ReadBitsResult::Invalid -> false,
+                                        ReadBitsResult::Ready { value as extra } -> {
+                                            let repeat: u64 = 3 + ((extra & 3u32) as u64);
+                                            match repeat > total - index {
+                                                true -> false,
+                                                false -> {
+                                                    let prev: u8 = lengths[index - 1];
+                                                    fill_byte_range(lengths, index, index + repeat, prev);
+                                                    read_dynamic_lengths(src, reader, clen_tbl, lengths, index + repeat, total)
+                                                }
+                                            }
+                                        }
+                                    }
+                            },
+                        symbol == 17 ->
+                            match read_bits(src, reader, 3) {
+                                ReadBitsResult::Invalid -> false,
+                                ReadBitsResult::Ready { value as extra } -> {
+                                    let repeat: u64 = 3 + ((extra & 7u32) as u64);
+                                    match repeat > total - index {
+                                        true -> false,
+                                        false -> {
+                                            fill_byte_range(lengths, index, index + repeat, 0);
+                                            read_dynamic_lengths(src, reader, clen_tbl, lengths, index + repeat, total)
+                                        }
+                                    }
+                                }
+                            },
+                        symbol == 18 ->
+                            match read_bits(src, reader, 7) {
+                                ReadBitsResult::Invalid -> false,
+                                ReadBitsResult::Ready { value as extra } -> {
+                                    let repeat: u64 = 11 + ((extra & 127u32) as u64);
+                                    match repeat > total - index {
+                                        true -> false,
+                                        false -> {
+                                            fill_byte_range(lengths, index, index + repeat, 0);
+                                            read_dynamic_lengths(src, reader, clen_tbl, lengths, index + repeat, total)
+                                        }
+                                    }
+                                }
+                            },
+                        _ -> false
+                    }
+            }
+    };
+    ok
+}
+
+machine decode_dynamic_block(
+    src: @[u8],
+    reader: @mutable BitReader,
+    output: @mutable [u8],
+    out_pos: u64
+) -> BlockResult
+    requires out_pos <= output.length, output.length < 0xffffffffffffffff
+    reaches none
+{
+    let res: BlockResult = match read_bits(src, reader, 5) {
+        ReadBitsResult::Invalid -> BlockResult::Invalid,
+        ReadBitsResult::Ready { value as hlit_raw } ->
+            match read_bits(src, reader, 5) {
+                ReadBitsResult::Invalid -> BlockResult::Invalid,
+                ReadBitsResult::Ready { value as hdist_raw } ->
+                    match read_bits(src, reader, 4) {
+                        ReadBitsResult::Invalid -> BlockResult::Invalid,
+                        ReadBitsResult::Ready { value as hclen_raw } -> {
+                            let hlit: u64 = ((hlit_raw & 31u32) as u64) + 257;
+                            let hdist: u64 = ((hdist_raw & 31u32) as u64) + 1;
+                            let hclen: u64 = ((hclen_raw & 15u32) as u64) + 4;
+                            match hlit > 286 || hdist > 32 || hclen > 19 {
+                                true -> BlockResult::Invalid,
+                                false -> {
+                                    mutable clen: [u8; 19];
+                                    match read_clen_lengths(src, reader, @mutable clen[..], 0, hclen) {
+                                        false -> BlockResult::Invalid,
+                                        true -> {
+                                            mutable clen_tbl: HuffTable;
+                                            match build_huff(@clen[..], 19, false, @mutable clen_tbl) {
+                                                false -> BlockResult::Invalid,
+                                                true -> {
+                                                    mutable all_lens: [u8; 318];
+                                                    let total: u64 = hlit + hdist;
+                                                    match read_dynamic_lengths(src, reader, @clen_tbl, @mutable all_lens[..], 0, total) {
+                                                        false -> BlockResult::Invalid,
+                                                        true ->
+                                                            // EOB symbol 256 must have a non-zero code length (RFC 1951 section 3.2.7).
+                                                            match all_lens[256] == 0 {
+                                                                true -> BlockResult::Invalid,
+                                                                false -> {
+                                                                    mutable litlen: HuffTable;
+                                                                    mutable dist_tbl: HuffTable;
+                                                                    let ll_slice: @[u8] = @all_lens[..hlit];
+                                                                    let dist_slice: @[u8] = @all_lens[hlit..total];
+                                                                    match hlit <= ll_slice.length && hdist <= dist_slice.length {
+                                                                        false -> BlockResult::Invalid,
+                                                                        true -> {
+                                                                            let ok_ll: bool8 = build_huff(ll_slice, hlit, false, @mutable litlen);
+                                                                            let ok_d: bool8 = build_huff(dist_slice, hdist, true, @mutable dist_tbl);
+                                                                            match ok_ll && ok_d {
+                                                                                true -> decode_huffman_block(src, reader, @litlen, @dist_tbl, output, out_pos),
+                                                                                false -> BlockResult::Invalid
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+    };
+    res
+}
+
+machine copy_stored_bytes(
+    src: @[u8],
+    src_pos: u64,
+    output: @mutable [u8],
+    out_pos: u64,
+    count: u64
+)
+    requires src_pos <= src.length, count <= src.length - src_pos, out_pos <= output.length, count <= output.length - out_pos
+    terminates by count
+    reaches none
+{
+    let more: bool8 = count > 0 && src_pos < src.length && out_pos < output.length;
+    match more {
+        true -> {
+            output[out_pos] = src[src_pos];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_stored_bytes(src, src_pos + 1, output, out_pos + 1, count - 1),
+        false -> {}
+    }
+}
+
+machine decode_stored_block(
+    src: @[u8],
+    reader: @mutable BitReader,
+    output: @mutable [u8],
+    out_pos: u64
+) -> BlockResult
+    requires out_pos <= output.length
+    reaches none
+{
+    align_to_byte(reader);
+    let pos: u64 = reader.byte_pos;
+    let res: BlockResult = match pos > src.length || src.length - pos < 4 {
+        true -> BlockResult::Invalid,
+        false -> {
+            let len: u64 = (src[pos] as u64) | ((src[pos + 1] as u64) << 8u64);
+            let nlen: u64 = (src[pos + 2] as u64) | ((src[pos + 3] as u64) << 8u64);
+            match (len ^ nlen) != 65535 {
+                true -> BlockResult::Invalid,
+                false -> {
+                    let data_pos: u64 = pos + 4;
+                    match {
+                        len > src.length - data_pos -> BlockResult::Invalid,
+                        len > output.length - out_pos -> BlockResult::Limit,
+                        _ -> {
+                            copy_stored_bytes(src, data_pos, output, out_pos, len);
+                            reader.byte_pos = data_pos + len;
+                            BlockResult::Ready { out_pos: out_pos + len }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine inflate_blocks(
+    src: @[u8],
+    reader: @mutable BitReader,
+    output: @mutable [u8],
+    out_pos: u64,
+    budget: u64
+) -> Outcome
+    requires out_pos <= output.length, output.length < 0xffffffffffffffff
+    terminates by budget
+    reaches none
+{
+    let res: Outcome = match budget == 0 {
+        true -> Outcome::Invalid,
+        false ->
+            match read_bits(src, reader, 1) {
+                ReadBitsResult::Invalid -> Outcome::Invalid,
+                ReadBitsResult::Ready { value as bfinal } ->
+                    match read_bits(src, reader, 2) {
+                        ReadBitsResult::Invalid -> Outcome::Invalid,
+                        ReadBitsResult::Ready { value as btype } -> {
+                            let step: BlockResult = match btype {
+                                0 -> decode_stored_block(src, reader, output, out_pos),
+                                1 -> {
+                                    mutable litlen: HuffTable;
+                                    mutable dist_tbl: HuffTable;
+                                    match build_fixed_tables(@mutable litlen, @mutable dist_tbl) {
+                                        true -> decode_huffman_block(src, reader, @litlen, @dist_tbl, output, out_pos),
+                                        false -> BlockResult::Invalid
+                                    }
+                                },
+                                2 -> decode_dynamic_block(src, reader, output, out_pos),
+                                _ -> BlockResult::Invalid
+                            };
+                            match step {
+                                BlockResult::Invalid -> Outcome::Invalid,
+                                BlockResult::Limit -> Outcome::Limit,
+                                BlockResult::Ready { out_pos as next_pos } ->
+                                    match bfinal == 1 {
+                                        true -> Outcome::Ready { written: next_pos },
+                                        false ->
+                                            match next_pos <= output.length {
+                                                true -> inflate_blocks(src, reader, output, next_pos, budget - 1),
+                                                false -> Outcome::Limit
+                                            }
+                                    }
+                            }
+                        }
+                    }
+            }
+    };
+    res
+}
+
+// Raw RFC 1951 DEFLATE decompression.
+public machine inflate_deflate(
+    src: @[u8],
+    output: @mutable [u8]
+) -> Outcome
+    reaches none
+{
+    let res: Outcome = match src.length >= 0xffffffffffffffff || output.length >= 0xffffffffffffffff {
+        true -> Outcome::Limit,
+        false -> {
+            mutable reader: BitReader;
+            inflate_blocks(src, @mutable reader, output, 0, src.length + 1)
+        }
+    };
+    res
+}
+
+machine adler32_loop(
+    bytes: @[u8],
+    index: u64,
+    low: u32,
+    high: u32
+) -> u32
+    requires index <= bytes.length, low < 65521, high < 65521
+    terminates by bytes.length - index
+    reaches none
+{
+    let res: u32 = match index == bytes.length {
+        true -> (high << 16u32) | low,
+        false -> {
+            let next_low: u32 = (low + (bytes[index] as u32)) % 65521u32;
+            let next_high: u32 = (high + next_low) % 65521u32;
+            adler32_loop(bytes, index + 1, next_low, next_high)
+        }
+    };
+    res
+}
+
+public machine adler32(
+    bytes: @[u8]
+) -> u32
+    reaches none
+{
+    adler32_loop(bytes, 0, 1, 0)
+}
+
+machine read_be32(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    requires offset <= bytes.length, bytes.length - offset >= 4
+    reaches none
+{
+    ((bytes[offset] as u32) << 24u32) | ((bytes[offset + 1] as u32) << 16u32) | ((bytes[offset + 2] as u32) << 8u32) | (bytes[offset + 3] as u32)
+}
+
+// RFC 1950 zlib stream decompression with header validation and Adler-32 check.
+public machine inflate_zlib(
+    src: @[u8],
+    output: @mutable [u8]
+) -> Outcome
+    reaches none
+{
+    let res: Outcome = match src.length < 6 {
+        true -> Outcome::Invalid,
+        false -> {
+            let cmf: u8 = src[0];
+            let flg: u8 = src[1];
+            let cm: u8 = cmf & 15u8;
+            let cinfo: u8 = cmf >> 4u8;
+            let fdict: bool8 = (flg & 32u8) != 0;
+            let header_word: u32 = ((cmf as u32) << 8u32) | (flg as u32);
+            match {
+                (header_word % 31u32) != 0 -> Outcome::Invalid,
+                cm != 8 -> Outcome::Unsupported,
+                cinfo > 7 -> Outcome::Invalid,
+                fdict -> Outcome::Unsupported,
+                output.length >= 0xffffffffffffffff -> Outcome::Limit,
+                _ -> {
+                    let body_end: u64 = src.length - 4;
+                    let body: @[u8] = @src[2..body_end];
+                    mutable reader: BitReader;
+                    match inflate_blocks(body, @mutable reader, output, 0, body.length + 1) {
+                        Outcome::Invalid -> Outcome::Invalid,
+                        Outcome::Unsupported -> Outcome::Unsupported,
+                        Outcome::Limit -> Outcome::Limit,
+                        Outcome::Ready { written } -> {
+                            align_to_byte(@mutable reader);
+                            match written > output.length || reader.byte_pos != body.length {
+                                true -> Outcome::Invalid,
+                                false -> {
+                                    let expected: u32 = read_be32(src, body_end);
+                                    let actual: u32 = adler32(@output[..written]);
+                                    match actual == expected {
+                                        true -> Outcome::Ready { written: written },
+                                        false -> Outcome::Invalid
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}

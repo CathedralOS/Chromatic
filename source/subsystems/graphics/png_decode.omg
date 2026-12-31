@@ -1,0 +1,813 @@
+// Pure ISO/IEC 15948 PNG decoder outputting tightly packed RGBA8 pixels.
+// Supports non-interlaced PNGs across all 5 standard color types (grayscale 1/2/4/8,
+// RGB8, indexed 1/2/4/8 with PLTE, grayscale+alpha 8, RGBA8), tRNS transparency,
+// all 5 scanline filters (None, Sub, Up, Average, Paeth), multi-IDAT streams, and
+// full CRC-32 / zlib / Adler-32 validation. Zero heap allocation; fail-closed on
+// corruption, Adam7 interlacing, 16-bit channels, unknown critical chunks, or limits.
+
+use subsystems/graphics/png.omg;
+use subsystems/graphics/inflate.omg;
+
+public const MAX_DIMENSION: u64 = 4096;
+
+public data Header [copy] {
+    width: u32;
+    height: u32;
+    bit_depth: u8;
+    color_type: u8;
+}
+
+public data HeaderResult [copy] {
+    case Ready(header: Header);
+    case Invalid;
+    case Unsupported;
+}
+
+public data DecodeResult [copy] {
+    case Ready(width: u32, height: u32, rgba_length: u64);
+    case Invalid;
+    case Unsupported;
+    case Limit;
+}
+
+data ChunkState {
+    has_plte: bool8;
+    palette: [u8; 768];
+    palette_count: u64;
+    has_trns: bool8;
+    trns_alpha: [u8; 256];
+    trns_gray: u16;
+    trns_r: u16;
+    trns_g: u16;
+    trns_b: u16;
+    idat_seen: bool8;
+    idat_closed: bool8;
+    idat_len: u64;
+}
+
+data ScanResult [copy] {
+    case Ready;
+    case Invalid;
+    case Unsupported;
+    case Limit;
+}
+
+const PNG_SIG: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+machine read_be32(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    requires offset <= bytes.length, bytes.length - offset >= 4
+    reaches none
+{
+    ((bytes[offset] as u32) << 24u32) | ((bytes[offset + 1] as u32) << 16u32) | ((bytes[offset + 2] as u32) << 8u32) | (bytes[offset + 3] as u32)
+}
+
+machine read_be16(
+    bytes: @[u8],
+    offset: u64
+) -> u16
+    requires offset <= bytes.length, bytes.length - offset >= 2
+    reaches none
+{
+    ((bytes[offset] as u16) << 8u16) | (bytes[offset + 1] as u16)
+}
+
+machine match_signature(
+    bytes: @[u8],
+    index: u64
+) -> bool8
+    requires bytes.length >= 8, index <= 8
+    terminates by 8 - index
+    reaches none
+{
+    let ok: bool8 = match {
+        index == 8 -> true,
+        bytes[index] != PNG_SIG[index] -> false,
+        _ -> match_signature(bytes, index + 1)
+    };
+    ok
+}
+
+machine validate_color_depth(
+    color_type: u8,
+    bit_depth: u8
+) -> ScanResult
+    reaches none
+{
+    let res: ScanResult = match color_type {
+        0 ->
+            match {
+                bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8 -> ScanResult::Ready,
+                bit_depth == 16 -> ScanResult::Unsupported,
+                _ -> ScanResult::Invalid
+            },
+        2 ->
+            match {
+                bit_depth == 8 -> ScanResult::Ready,
+                bit_depth == 16 -> ScanResult::Unsupported,
+                _ -> ScanResult::Invalid
+            },
+        3 ->
+            match bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8 {
+                true -> ScanResult::Ready,
+                false -> ScanResult::Invalid
+            },
+        4 ->
+            match {
+                bit_depth == 8 -> ScanResult::Ready,
+                bit_depth == 16 -> ScanResult::Unsupported,
+                _ -> ScanResult::Invalid
+            },
+        6 ->
+            match {
+                bit_depth == 8 -> ScanResult::Ready,
+                bit_depth == 16 -> ScanResult::Unsupported,
+                _ -> ScanResult::Invalid
+            },
+        _ -> ScanResult::Invalid
+    };
+    res
+}
+
+// Inspect and validate PNG signature and IHDR chunk without decoding pixels.
+public machine inspect_header(
+    bytes: @[u8]
+) -> HeaderResult
+    reaches none
+{
+    // 8-byte signature + 4 len + 4 type + 13 data + 4 CRC = 33 bytes minimum.
+    let res: HeaderResult = match bytes.length < 33 {
+        true -> HeaderResult::Invalid,
+        false ->
+            match match_signature(bytes, 0) {
+                false -> HeaderResult::Invalid,
+                true -> {
+                    let ihdr_len: u32 = read_be32(bytes, 8);
+                    let ihdr_type: u32 = read_be32(bytes, 12);
+                    let ihdr_crc: u32 = read_be32(bytes, 29);
+                    match {
+                        ihdr_len != 13 || ihdr_type != 0x49484452 -> HeaderResult::Invalid,
+                        |png|::crc32(@bytes[12..29]) != ihdr_crc -> HeaderResult::Invalid,
+                        _ -> {
+                            let width: u32 = read_be32(bytes, 16);
+                            let height: u32 = read_be32(bytes, 20);
+                            let bit_depth: u8 = bytes[24];
+                            let color_type: u8 = bytes[25];
+                            let compression: u8 = bytes[26];
+                            let filter_method: u8 = bytes[27];
+                            let interlace: u8 = bytes[28];
+                            match {
+                                width == 0 || height == 0 || compression != 0 || filter_method != 0 -> HeaderResult::Invalid,
+                                (width as u64) > MAX_DIMENSION || (height as u64) > MAX_DIMENSION -> HeaderResult::Unsupported,
+                                interlace > 1 -> HeaderResult::Invalid,
+                                interlace == 1 -> HeaderResult::Unsupported,
+                                _ ->
+                                    match validate_color_depth(color_type, bit_depth) {
+                                        ScanResult::Ready ->
+                                            HeaderResult::Ready {
+                                                header: Header {
+                                                    width: width,
+                                                    height: height,
+                                                    bit_depth: bit_depth,
+                                                    color_type: color_type
+                                                }
+                                            },
+                                        ScanResult::Unsupported -> HeaderResult::Unsupported,
+                                        _ -> HeaderResult::Invalid
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    res
+}
+
+machine copy_bytes(
+    src: @[u8],
+    dst: @mutable [u8],
+    index: u64
+)
+    requires src.length <= dst.length, index <= src.length
+    terminates by src.length - index
+    reaches none
+{
+    let more: bool8 = index < src.length;
+    match more {
+        true -> {
+            dst[index] = src[index];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_bytes(src, dst, index + 1),
+        false -> {}
+    }
+}
+
+machine fill_u8(
+    dst: @mutable [u8],
+    index: u64,
+    value: u8
+)
+    requires index <= dst.length
+    terminates by dst.length - index
+    reaches none
+{
+    let more: bool8 = index < dst.length;
+    match more {
+        true -> {
+            dst[index] = value;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> fill_u8(dst, index + 1, value),
+        false -> {}
+    }
+}
+
+machine parse_chunks(
+    bytes: @[u8],
+    offset: u64,
+    header: Header,
+    state: @mutable ChunkState,
+    idat_scratch: @mutable [u8]
+) -> ScanResult
+    requires offset <= bytes.length
+    terminates by bytes.length - offset
+    reaches none
+{
+    let res: ScanResult = match bytes.length - offset < 12 {
+        true -> ScanResult::Invalid,
+        false -> {
+            let chunk_len: u64 = read_be32(bytes, offset) as u64;
+            let chunk_type: u32 = read_be32(bytes, offset + 4);
+            let data_start: u64 = offset + 8;
+            match chunk_len > 0x7fffffff || chunk_len > bytes.length - data_start || bytes.length - (data_start + chunk_len) < 4 {
+                true -> ScanResult::Invalid,
+                false -> {
+                    let data_end: u64 = data_start + chunk_len;
+                    let expected_crc: u32 = read_be32(bytes, data_end);
+                    let crc_start: u64 = offset + 4;
+                    let actual_crc: u32 = match crc_start <= data_end && data_end <= bytes.length {
+                        true -> |png|::crc32(@bytes[crc_start..data_end]),
+                        false -> 0
+                    };
+                    let next_offset: u64 = data_end + 4;
+                    match crc_start > data_end || actual_crc != expected_crc {
+                        true -> ScanResult::Invalid,
+                        false ->
+                            match chunk_type {
+                                0x49484452 ->
+                                    // Duplicate IHDR is invalid.
+                                    ScanResult::Invalid,
+                                0x49454e44 ->
+                                    // IEND must be empty and must follow at least one IDAT (and PLTE for indexed).
+                                    match {
+                                        chunk_len != 0 || !state.idat_seen -> ScanResult::Invalid,
+                                        header.color_type == 3 && !state.has_plte -> ScanResult::Invalid,
+                                        _ -> ScanResult::Ready
+                                    },
+                                0x504c5445 ->
+                                    // PLTE: forbidden for grayscale (0, 4), must precede IDAT, 1..256 RGB triplets.
+                                    match {
+                                        state.has_plte || state.idat_seen || state.has_trns -> ScanResult::Invalid,
+                                        header.color_type == 0 || header.color_type == 4 -> ScanResult::Invalid,
+                                        chunk_len == 0 || chunk_len > 768 || (chunk_len % 3) != 0 -> ScanResult::Invalid,
+                                        _ -> {
+                                            copy_bytes(@bytes[data_start..data_end], @mutable state.palette[..chunk_len], 0);
+                                            state.palette_count = chunk_len / 3;
+                                            state.has_plte = true;
+                                            parse_chunks(bytes, next_offset, header, state, idat_scratch)
+                                        }
+                                    },
+                                0x74524e53 ->
+                                    // tRNS: must precede IDAT, forbidden for alpha color types (4, 6).
+                                    match {
+                                        state.has_trns || state.idat_seen -> ScanResult::Invalid,
+                                        header.color_type == 4 || header.color_type == 6 -> ScanResult::Invalid,
+                                        header.color_type == 0 ->
+                                            match chunk_len == 2 && bytes.length - data_start >= 2 {
+                                                true -> {
+                                                    state.trns_gray = read_be16(bytes, data_start);
+                                                    state.has_trns = true;
+                                                    parse_chunks(bytes, next_offset, header, state, idat_scratch)
+                                                },
+                                                false -> ScanResult::Invalid
+                                            },
+                                        header.color_type == 2 ->
+                                            match chunk_len == 6 && bytes.length - data_start >= 6 {
+                                                true -> {
+                                                    state.trns_r = read_be16(bytes, data_start);
+                                                    state.trns_g = read_be16(bytes, data_start + 2);
+                                                    state.trns_b = read_be16(bytes, data_start + 4);
+                                                    state.has_trns = true;
+                                                    parse_chunks(bytes, next_offset, header, state, idat_scratch)
+                                                },
+                                                false -> ScanResult::Invalid
+                                            },
+                                        header.color_type == 3 ->
+                                            match !state.has_plte || chunk_len == 0 || chunk_len > state.palette_count || chunk_len > 256 {
+                                                true -> ScanResult::Invalid,
+                                                false -> {
+                                                    copy_bytes(@bytes[data_start..data_end], @mutable state.trns_alpha[..chunk_len], 0);
+                                                    state.has_trns = true;
+                                                    parse_chunks(bytes, next_offset, header, state, idat_scratch)
+                                                }
+                                            },
+                                        _ -> ScanResult::Invalid
+                                    },
+                                0x49444154 ->
+                                    // IDAT: all IDAT chunks must be contiguous.
+                                    match {
+                                        state.idat_closed -> ScanResult::Invalid,
+                                        state.idat_len > idat_scratch.length || chunk_len > idat_scratch.length - state.idat_len -> ScanResult::Limit,
+                                        _ -> {
+                                            let dst_start: u64 = state.idat_len;
+                                            copy_bytes(@bytes[data_start..data_end], @mutable idat_scratch[dst_start..dst_start + chunk_len], 0);
+                                            state.idat_len = dst_start + chunk_len;
+                                            state.idat_seen = true;
+                                            parse_chunks(bytes, next_offset, header, state, idat_scratch)
+                                        }
+                                    },
+                                _ -> {
+                                    // Any non-IDAT chunk after IDAT closes the IDAT sequence.
+                                    match state.idat_seen {
+                                        true -> {
+                                            state.idat_closed = true;
+                                        },
+                                        false -> {}
+                                    };
+                                    // Bit 5 of first chunk-type byte distinguishes ancillary (1) from critical (0).
+                                    let is_ancillary: bool8 = (bytes[offset + 4] & 32u8) != 0;
+                                    match is_ancillary {
+                                        true -> parse_chunks(bytes, next_offset, header, state, idat_scratch),
+                                        false -> ScanResult::Unsupported
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine abs_i32(
+    val: i32
+) -> i32
+    requires val >= -1024, val <= 1024
+    reaches none
+{
+    transition val < 0 {
+        true -> 0 - val,
+        false -> val
+    }
+}
+
+machine paeth_predictor(
+    left: u8,
+    up: u8,
+    up_left: u8
+) -> u8
+    reaches none
+{
+    let a: i32 = left as i32;
+    let b: i32 = up as i32;
+    let c: i32 = up_left as i32;
+    let p: i32 = a + b - c;
+    let pa: i32 = abs_i32(p - a);
+    let pb: i32 = abs_i32(p - b);
+    let pc: i32 = abs_i32(p - c);
+    let chosen: u8 = match {
+        pa <= pb && pa <= pc -> left,
+        pb <= pc -> up,
+        _ -> up_left
+    };
+    chosen
+}
+
+machine unfilter_row_bytes(
+    raw: @mutable [u8],
+    row_start: u64,
+    prev_start: u64,
+    has_prev: bool8,
+    row_bytes: u64,
+    bpp: u64,
+    filter_type: u8,
+    col: u64
+)
+    requires bpp >= 1, bpp <= 4, col <= row_bytes, row_start <= raw.length, row_bytes <= raw.length - row_start, prev_start <= raw.length, row_bytes <= raw.length - prev_start
+    terminates by row_bytes - col
+    reaches none
+{
+    let more: bool8 = col < row_bytes;
+    match more {
+        true -> {
+            let cur: u8 = raw[row_start + col];
+            let a: u8 = match col >= bpp {
+                true -> raw[row_start + col - bpp],
+                false -> 0
+            };
+            let b: u8 = match has_prev {
+                true -> raw[prev_start + col],
+                false -> 0
+            };
+            let c: u8 = match has_prev && col >= bpp {
+                true -> raw[prev_start + col - bpp],
+                false -> 0
+            };
+            let reconstructed: u8 = match filter_type {
+                0 -> cur,
+                1 -> (((cur as u32) + (a as u32)) & 255u32) as u8,
+                2 -> (((cur as u32) + (b as u32)) & 255u32) as u8,
+                3 -> {
+                    let avg: u32 = ((a as u32) + (b as u32)) >> 1u32;
+                    (((cur as u32) + avg) & 255u32) as u8
+                },
+                _ -> {
+                    let pr: u32 = paeth_predictor(a, b, c) as u32;
+                    (((cur as u32) + pr) & 255u32) as u8
+                }
+            };
+            raw[row_start + col] = reconstructed;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> unfilter_row_bytes(raw, row_start, prev_start, has_prev, row_bytes, bpp, filter_type, col + 1),
+        false -> {}
+    }
+}
+
+machine unfilter_all_rows(
+    raw: @mutable [u8],
+    height: u64,
+    row_bytes: u64,
+    bpp: u64,
+    row_index: u64
+) -> bool8
+    requires height <= MAX_DIMENSION, row_bytes <= 16384, bpp >= 1, bpp <= 4, row_index <= height, raw.length >= height * (1 + row_bytes)
+    terminates by height - row_index
+    reaches none
+{
+    let ok: bool8 = match row_index == height {
+        true -> true,
+        false -> {
+            let stride: u64 = 1 + row_bytes;
+            let filter_offset: u64 = row_index * stride;
+            let data_start: u64 = filter_offset + 1;
+            let prev_start: u64 = match row_index > 0 {
+                true -> (row_index - 1) * stride + 1,
+                false -> data_start
+            };
+            match filter_offset >= raw.length || data_start > raw.length || row_bytes > raw.length - data_start || prev_start > raw.length || row_bytes > raw.length - prev_start {
+                true -> false,
+                false -> {
+                    let filter_type: u8 = raw[filter_offset];
+                    match filter_type > 4 {
+                        true -> false,
+                        false -> {
+                            match filter_type != 0 {
+                                true -> {
+                                    unfilter_row_bytes(raw, data_start, prev_start, row_index > 0, row_bytes, bpp, filter_type, 0);
+                                },
+                                false -> {}
+                            };
+                            unfilter_all_rows(raw, height, row_bytes, bpp, row_index + 1)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine extract_subbyte_sample(
+    row: @[u8],
+    bit_depth: u8,
+    col: u64
+) -> u8
+    reaches none
+{
+    let sample: u8 = match bit_depth {
+        8 ->
+            match col < row.length {
+                true -> row[col],
+                false -> 0
+            },
+        4 -> {
+            let byte_idx: u64 = col >> 1u64;
+            match byte_idx < row.length {
+                true -> {
+                    let shift: u8 = match (col & 1u64) == 0 {
+                        true -> 4,
+                        false -> 0
+                    };
+                    (row[byte_idx] >> shift) & 15u8
+                },
+                false -> 0
+            }
+        },
+        2 -> {
+            let byte_idx: u64 = col >> 2u64;
+            match byte_idx < row.length {
+                true -> {
+                    let shift: u8 = (6 - ((col & 3u64) * 2)) as u8;
+                    (row[byte_idx] >> shift) & 3u8
+                },
+                false -> 0
+            }
+        },
+        _ -> {
+            let byte_idx: u64 = col >> 3u64;
+            match byte_idx < row.length {
+                true -> {
+                    let shift: u8 = (7 - (col & 7u64)) as u8;
+                    (row[byte_idx] >> shift) & 1u8
+                },
+                false -> 0
+            }
+        }
+    };
+    sample
+}
+
+machine scale_gray_sample(
+    sample: u8,
+    bit_depth: u8
+) -> u8
+    reaches none
+{
+    let gray: u8 = match bit_depth {
+        1 ->
+            match sample == 0 {
+                true -> 0,
+                false -> 255
+            },
+        2 -> (((sample & 3u8) as u32) * 85u32) as u8,
+        4 -> (((sample & 15u8) as u32) * 17u32) as u8,
+        _ -> sample
+    };
+    gray
+}
+
+machine expand_row_rgba(
+    row: @[u8],
+    header: Header,
+    state: @ChunkState,
+    rgba_row: @mutable [u8],
+    width: u64,
+    col: u64
+) -> bool8
+    requires width <= MAX_DIMENSION, col <= width, rgba_row.length >= width * 4
+    terminates by width - col
+    reaches none
+{
+    let ok: bool8 = match col == width {
+        true -> true,
+        false -> {
+            let dst: u64 = col * 4;
+            match dst + 3 >= rgba_row.length {
+                true -> false,
+                false ->
+                    match header.color_type {
+                        0 -> {
+                            let raw_s: u8 = extract_subbyte_sample(row, header.bit_depth, col);
+                            let gray: u8 = scale_gray_sample(raw_s, header.bit_depth);
+                            let alpha: u8 = match state.has_trns && (raw_s as u16) == state.trns_gray {
+                                true -> 0,
+                                false -> 255
+                            };
+                            rgba_row[dst] = gray;
+                            rgba_row[dst + 1] = gray;
+                            rgba_row[dst + 2] = gray;
+                            rgba_row[dst + 3] = alpha;
+                            expand_row_rgba(row, header, state, rgba_row, width, col + 1)
+                        },
+                        2 -> {
+                            let src: u64 = col * 3;
+                            match src + 2 < row.length {
+                                true -> {
+                                    let r: u8 = row[src];
+                                    let g: u8 = row[src + 1];
+                                    let b: u8 = row[src + 2];
+                                    let alpha: u8 = match state.has_trns && (r as u16) == state.trns_r && (g as u16) == state.trns_g && (b as u16) == state.trns_b {
+                                        true -> 0,
+                                        false -> 255
+                                    };
+                                    rgba_row[dst] = r;
+                                    rgba_row[dst + 1] = g;
+                                    rgba_row[dst + 2] = b;
+                                    rgba_row[dst + 3] = alpha;
+                                    expand_row_rgba(row, header, state, rgba_row, width, col + 1)
+                                },
+                                false -> false
+                            }
+                        },
+                        3 -> {
+                            let idx: u64 = extract_subbyte_sample(row, header.bit_depth, col) as u64;
+                            match idx < state.palette_count && idx < 256 {
+                                true -> {
+                                    let p_off: u64 = idx * 3;
+                                    rgba_row[dst] = state.palette[p_off];
+                                    rgba_row[dst + 1] = state.palette[p_off + 1];
+                                    rgba_row[dst + 2] = state.palette[p_off + 2];
+                                    rgba_row[dst + 3] = state.trns_alpha[idx];
+                                    expand_row_rgba(row, header, state, rgba_row, width, col + 1)
+                                },
+                                false -> false
+                            }
+                        },
+                        4 -> {
+                            let src: u64 = col * 2;
+                            match src + 1 < row.length {
+                                true -> {
+                                    let gray: u8 = row[src];
+                                    let alpha: u8 = row[src + 1];
+                                    rgba_row[dst] = gray;
+                                    rgba_row[dst + 1] = gray;
+                                    rgba_row[dst + 2] = gray;
+                                    rgba_row[dst + 3] = alpha;
+                                    expand_row_rgba(row, header, state, rgba_row, width, col + 1)
+                                },
+                                false -> false
+                            }
+                        },
+                        6 -> {
+                            let src: u64 = col * 4;
+                            match src + 3 < row.length {
+                                true -> {
+                                    rgba_row[dst] = row[src];
+                                    rgba_row[dst + 1] = row[src + 1];
+                                    rgba_row[dst + 2] = row[src + 2];
+                                    rgba_row[dst + 3] = row[src + 3];
+                                    expand_row_rgba(row, header, state, rgba_row, width, col + 1)
+                                },
+                                false -> false
+                            }
+                        },
+                        _ -> false
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine expand_all_rows(
+    raw: @[u8],
+    header: Header,
+    state: @ChunkState,
+    rgba_out: @mutable [u8],
+    width: u64,
+    height: u64,
+    row_bytes: u64,
+    row_index: u64
+) -> bool8
+    requires width <= MAX_DIMENSION, height <= MAX_DIMENSION, row_bytes <= 16384, row_index <= height, raw.length >= height * (1 + row_bytes), rgba_out.length >= height * width * 4
+    terminates by height - row_index
+    reaches none
+{
+    let ok: bool8 = match row_index == height {
+        true -> true,
+        false -> {
+            let stride: u64 = 1 + row_bytes;
+            let raw_start: u64 = row_index * stride + 1;
+            let out_start: u64 = row_index * width * 4;
+            let row_rgba: u64 = width * 4;
+            match raw_start > raw.length || row_bytes > raw.length - raw_start || out_start > rgba_out.length || row_rgba > rgba_out.length - out_start {
+                true -> false,
+                false ->
+                    match expand_row_rgba(@raw[raw_start..raw_start + row_bytes], header, state, @mutable rgba_out[out_start..out_start + row_rgba], width, 0) {
+                        true -> expand_all_rows(raw, header, state, rgba_out, width, height, row_bytes, row_index + 1),
+                        false -> false
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine channels_for_color_type(
+    color_type: u8
+) -> u64
+    ensures result >= 1, result <= 4
+    reaches none
+{
+    let ch: u64 = match color_type {
+        0 -> 1,
+        2 -> 3,
+        3 -> 1,
+        4 -> 2,
+        _ -> 4
+    };
+    ch
+}
+
+machine bpp_for_header(
+    header: Header
+) -> u64
+    ensures result >= 1, result <= 4
+    reaches none
+{
+    let bpp: u64 = match header.bit_depth < 8 {
+        true -> 1,
+        false -> channels_for_color_type(header.color_type)
+    };
+    bpp
+}
+
+// Decode a complete PNG file into tightly packed RGBA8 pixels in `rgba_out`.
+// Caller supplies bounded `idat_scratch` (compressed IDAT stream), `raw_scratch`
+// (height * (1 + row_bytes)), and `rgba_out` (width * height * 4).
+public machine decode_rgba(
+    bytes: @[u8],
+    idat_scratch: @mutable [u8],
+    raw_scratch: @mutable [u8],
+    rgba_out: @mutable [u8]
+) -> DecodeResult
+    reaches none
+{
+    let res: DecodeResult = match bytes.length < 33 {
+        true -> DecodeResult::Invalid,
+        false ->
+            match inspect_header(bytes) {
+                HeaderResult::Invalid -> DecodeResult::Invalid,
+                HeaderResult::Unsupported -> DecodeResult::Unsupported,
+                HeaderResult::Ready { header } -> {
+                    let width: u64 = header.width as u64;
+                    let height: u64 = header.height as u64;
+                    let depth: u64 = header.bit_depth as u64;
+                    match width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION || depth == 0 || depth > 8 {
+                        true -> DecodeResult::Unsupported,
+                        false -> {
+                            let channels: u64 = channels_for_color_type(header.color_type);
+                            let bpp: u64 = bpp_for_header(header);
+                            let bits_per_row: u64 = width * channels * depth;
+                            let row_bytes: u64 = (bits_per_row + 7) / 8;
+                            let expected_raw: u64 = height * (1 + row_bytes);
+                            let expected_rgba: u64 = height * width * 4;
+                            match {
+                                row_bytes > 16384 -> DecodeResult::Unsupported,
+                                expected_raw > raw_scratch.length || expected_rgba > rgba_out.length -> DecodeResult::Limit,
+                                _ -> {
+                                    mutable state: ChunkState;
+                                    fill_u8(@mutable state.trns_alpha[..], 0, 255);
+                                    match parse_chunks(bytes, 33, header, @mutable state, idat_scratch) {
+                                        ScanResult::Invalid -> DecodeResult::Invalid,
+                                        ScanResult::Unsupported -> DecodeResult::Unsupported,
+                                        ScanResult::Limit -> DecodeResult::Limit,
+                                        ScanResult::Ready ->
+                                            match state.idat_len > idat_scratch.length {
+                                                true -> DecodeResult::Limit,
+                                                false ->
+                                                    match |inflate|::inflate_zlib(@idat_scratch[..state.idat_len], @mutable raw_scratch[..expected_raw]) {
+                                                        |inflate|::Outcome::Invalid -> DecodeResult::Invalid,
+                                                        |inflate|::Outcome::Unsupported -> DecodeResult::Unsupported,
+                                                        |inflate|::Outcome::Limit -> DecodeResult::Limit,
+                                                        |inflate|::Outcome::Ready { written } ->
+                                                            match written != expected_raw {
+                                                                true -> DecodeResult::Invalid,
+                                                                false ->
+                                                                    match unfilter_all_rows(@mutable raw_scratch[..expected_raw], height, row_bytes, bpp, 0) {
+                                                                        false -> DecodeResult::Invalid,
+                                                                        true ->
+                                                                            match expand_all_rows(
+                                                                                    @raw_scratch[..expected_raw],
+                                                                                    header,
+                                                                                    @state,
+                                                                                    @mutable rgba_out[..expected_rgba],
+                                                                                    width,
+                                                                                    height,
+                                                                                    row_bytes,
+                                                                                    0
+                                                                                ) {
+                                                                                true ->
+                                                                                    DecodeResult::Ready {
+                                                                                        width: header.width,
+                                                                                        height: header.height,
+                                                                                        rgba_length: expected_rgba
+                                                                                    },
+                                                                                false -> DecodeResult::Invalid
+                                                                            }
+                                                                    }
+                                                            }
+                                                    }
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    res
+}
