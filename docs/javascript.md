@@ -567,7 +567,9 @@ statement transitions. For example, `1\n2` returns two and `8\n- 4`
 returns four. Quoted punctuation and comments never supply tokens.
 The grammar still defers some line breaks following bare names.
 
-An empty statement or block needs no span. With insufficient capacity,
+An empty statement needs no span; blocks, `switch` case blocks and `for` headers
+record `ScopeEnter`/`ScopeExit` markers (marked inactive at runtime when the scope
+has no lexical declarations). With insufficient capacity,
 the parser continues checking the Script for syntax errors, then reports
 a limit for an otherwise supported Script. The probe provides 4,096
 spans for at most 8,192 bytes. Each expression needs at least one byte
@@ -575,19 +577,32 @@ and every adjacent pair needs a separator. Recognition alone allocates
 no statement table.
 
 Before executing statements, a hoisting pass declares every `var` binding
-across all branches as `undefined` (up to 64 distinct ASCII names of at
-most 64 bytes, with an 8,192-unit string pool). Re-declaring a `var`
-preserves its existing slot and value. Initializers (`var x = expr`)
-update the binding while preserving the previous completion value and
+across all branches as `undefined` (up to 64 live ASCII slots of at
+most 64 bytes, with an 8,192-unit string pool), followed by top-level
+lexical `let`/`const` declarations in the uninitialized temporal dead zone
+(TDZ). Re-declaring a `var` preserves its existing slot and value.
+Lexical `let` and `const` bindings are tracked per block, `switch` case block,
+`for` header and `catch` body via `ScopeEnter`/`ScopeExit`/`LexDeclare`/`LexInit`
+spans (up to 64 active lexical scopes), unwinding automatically on normal exit,
+`break`, `continue` and `throw`. Static early-error checking in
+[scopes.omg](../source/subsystems/javascript/parser/scopes.omg) diagnoses
+duplicate lexical bindings, `let`/`const` vs `var` collisions (including `var`
+hoisted out of nested blocks while allowing Annex B.3.5 `catch (e) { var e; }`),
+`let` as a bound name in `let`/`const`, missing `const` initializers, and `const`
+or strict `let` in single-statement positions as `Invalid` SyntaxErrors.
+Reading or writing a lexical binding in TDZ and assigning to a `const` binding
+fail closed with `Unsupported` (Error objects are not yet modeled). Initializers
+(`var x = expr`, `let x = expr`, `const x = expr`) evaluate their right-hand side
+before initializing the slot while preserving the previous completion value and
 its live string units. Plain (`=`), compound (`+=`, `-=`, `*=`, `/=`,
 `%=`, `<<=`, `>>=`, `>>>=`, `&=`, `|=`, `^=`) and short-circuiting logical
-(`&&=`, `||=`, `??=`) assignments write declared `var` slots; assignments
+(`&&=`, `||=`, `??=`) assignments write declared mutable slots; assignments
 to undeclared names, `undefined`/`NaN`/`Infinity`, non-ASCII names or
 `**=` report `Unsupported`. Empty statements and empty blocks preserve
 the previous completion. The initial result is Undefined. For example,
-`1; {2;} {};` returns two, `1; var x = 2;` returns one, and `1; void 0;`
-returns Undefined. Each new Script starts with fresh scratch state and
-[initial values](../source/subsystems/javascript/runtime/bindings.omg).
+`1; {2;} {};` returns two, `1; var x = 2;` returns one, `1; let a = 2;` returns
+one, and `1; void 0;` returns Undefined. Each new Script starts with fresh
+scratch state and [initial values](../source/subsystems/javascript/runtime/bindings.omg).
 
 A [throw statement](https://tc39.es/ecma262/#sec-throw-statement)
 evaluates its operand once. A primitive result ends the Script with a
@@ -607,18 +622,19 @@ example, `1; if (false) { missing }` yields Undefined while
 `do ... while` or `for (init; test; update)` loop emits a `Clear` span to reset
 completion to Undefined on entry, evaluates conditions via `LoopBranch` or
 `LoopBack` (and `for` init/update expressions via `Init`) while preserving the
-previous completion value and its live string units, and supports `var`
-initializations, omitted clauses, nested blocks, empty bodies and unlabeled
-`break` and `continue` statements (diagnosing bare `break` outside loops and
-`switch` or bare `continue` outside a loop as an early SyntaxError). A
+previous completion value and its live string units, and supports `var`, `let`
+and `const` initializations, omitted clauses, nested blocks, empty bodies and
+unlabeled `break` and `continue` statements (diagnosing bare `break` outside
+loops and `switch` or bare `continue` outside a loop as an early SyntaxError). A
 `switch` statement records `SwitchEnter`/`SwitchCase`/`SwitchDefault`/`SwitchEnd`
 spans and maintains a 64-deep switch stack at runtime: it saves the discriminant
-in `env_units`, evaluates `case` expressions lazily in source order (including
-clauses after `default:`) using ECMAScript `IsStrictlyEqual` (`===`), falls
-through matched clauses without re-evaluating subsequent `case` expressions,
-diagnoses duplicate `default:` clauses and misplaced `case`/`default` tokens as
-early SyntaxErrors, and unwinds enclosing `try`/`finally` and switch frames on
-`break`, `continue`, and `throw`. A `try`/`catch`/`finally` statement records
+in `env_units`, evaluates `case` expressions lazily in source order inside the
+switch case-block lexical scope (including clauses after `default:`) using
+ECMAScript `IsStrictlyEqual` (`===`), falls through matched clauses without
+re-evaluating subsequent `case` expressions, diagnoses duplicate `default:`
+clauses and misplaced `case`/`default` tokens as early SyntaxErrors, and unwinds
+enclosing `try`/`finally`, switch and lexical scope frames on `break`, `continue`,
+and `throw`. A `try`/`catch`/`finally` statement records
 `TryEnter`/`TryEnd`/`CatchEnter`/`CatchEnd`/`FinallyEnd` spans and maintains a
 64-deep handler stack at runtime: `catch (id)` pushes a lexical shadowing slot
 (supporting Annex B.3.5 `var` re-declarations and optional parameterless
@@ -627,8 +643,8 @@ exits while saving and restoring live string completion values in `env_units`,
 and abrupt completions in `finally` override pending completions. Destructuring
 catch parameters remain `Unsupported`. Execution is bounded to 8,192 steps per
 Script so non-terminating loops fail closed with `Limit`. A later syntax error
-still prevents execution. Lexical `let`/`const` declarations,
-`for-in`/`for-of` loops, labeled jumps, calls, objects, error objects, event
+still prevents execution. Destructuring bindings, `for-in`/`for-of` loops,
+labeled jumps, functions and closures, calls, objects, error objects, event
 dispatch and page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a

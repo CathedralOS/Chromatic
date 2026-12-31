@@ -11,6 +11,7 @@ data Frame [copy] {
 data LoopFrame [copy] {
     block: u64;
     is_do: bool8;
+    is_for: bool8;
 }
 
 data TryFrame [copy] {
@@ -42,6 +43,7 @@ public data Cursor [copy] {
     blocks: u64;
     used: u64;
     declaration: bool8;
+    decl_kind: |grammar|::DeclKind;
     limit: bool8;
 }
 
@@ -57,7 +59,7 @@ public machine enclosure(
     let result: |grammar|::Enclosure = match {
         n > 0 && stack.frames[n - 1].calls == current.calls -> stack.frames[n - 1].kind,
         current.calls > 0 -> |grammar|::Enclosure::Call,
-        declaration -> |grammar|::Enclosure::Declaration,
+        declaration -> |grammar|::Enclosure::Declaration { kind: current.decl_kind },
         current.eligible -> |grammar|::Enclosure::AfterIf,
         current.after_catch -> |grammar|::Enclosure::AfterCatch,
         _ -> |grammar|::Enclosure::Statement
@@ -75,6 +77,18 @@ public machine closing_do(
 {
     current.calls == 0 && current.used == 0 && current.loops > 0 && current.loops <= stack.loops.length && stack.loops[current.loops - 1].block == current.blocks
         && stack.loops[current.loops - 1].is_do
+}
+
+// Report whether a closing brace at statement level finishes the body of
+// an enclosing for statement so its header scope can be exited.
+public machine closing_for(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.calls == 0 && current.used == 0 && current.loops > 0 && current.loops <= stack.loops.length && stack.loops[current.loops - 1].block == current.blocks
+        && stack.loops[current.loops - 1].is_for
 }
 
 // Report whether a closing brace at statement level finishes a try block
@@ -135,7 +149,8 @@ public machine advance(
     let try_count: u64 = current.tries;
     let switch_count: u64 = current.switches;
     let body: bool8 = phase in |grammar|::Phase::Body;
-    let while_body: bool8 = (phase in |grammar|::Phase::WhileBody) || (phase in |grammar|::Phase::ForBody);
+    let while_body: bool8 = phase in |grammar|::Phase::WhileBody;
+    let for_body: bool8 = phase in |grammar|::Phase::ForBody;
     let do_body: bool8 = phase in |grammar|::Phase::Do;
     let try_body: bool8 = phase in |grammar|::Phase::Try;
     let catch_body: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchBlock);
@@ -147,8 +162,15 @@ public machine advance(
     let for_update: bool8 = context in |grammar|::Enclosure::ForUpdate;
     let case_expr: bool8 = context in |grammar|::Enclosure::CaseExpr;
     let catch_param: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchParam) || (phase in |grammar|::Phase::CatchParamEnd);
+    let starts_let: bool8 = (phase in |grammar|::Phase::LeadingLet) && (next in |grammar|::Phase::Bound);
     after.declaration = !for_init && !(next in |grammar|::Phase::Statement) && !(next in |grammar|::Phase::DoWhile) && !(next in |grammar|::Phase::AfterTry)
-        && !(next in |grammar|::Phase::CaseExpr) && !(next in |grammar|::Phase::DefaultColon) && (declaration || (next in |grammar|::Phase::Binding));
+        && !(next in |grammar|::Phase::CaseExpr) && !(next in |grammar|::Phase::DefaultColon) && (declaration || (next in |grammar|::Phase::Binding)
+        || starts_let);
+    after.decl_kind = match next {
+        |grammar|::Phase::Binding { kind } -> kind,
+        |grammar|::Phase::Bound { kind } -> kind,
+        _ -> current.decl_kind
+    };
     let n: u64 = current.used;
     let group: bool8 = context in |grammar|::Enclosure::Group;
     let importing: bool8 = context in |grammar|::Enclosure::Import;
@@ -182,7 +204,7 @@ public machine advance(
                         raw == "[" -> |grammar|::Enclosure::Member,
                         phase in |grammar|::Phase::Import -> |grammar|::Enclosure::Import { options: false },
                         next in |grammar|::Phase::Group -> |grammar|::Enclosure::Group { composite: false },
-                        phase in |grammar|::Phase::For -> |grammar|::Enclosure::ForInit { declaration: false },
+                        phase in |grammar|::Phase::For -> |grammar|::Enclosure::ForInit { has_decl: false, kind: |grammar|::DeclKind::Var },
                         phase in |grammar|::Phase::While -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::While },
                         phase in |grammar|::Phase::DoConditionOpen -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::Do },
                         phase in |grammar|::Phase::Switch -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::Switch },
@@ -195,8 +217,15 @@ public machine advance(
                     after.limit = true;
                 }
             },
-        for_init && n > 0 && (phase in |grammar|::Phase::ForInit) && raw == "var" -> {
-            stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit { declaration: true };
+        for_init && n > 0 && (phase in |grammar|::Phase::ForInit) && (next in |grammar|::Phase::Binding) ->
+            match next {
+                |grammar|::Phase::Binding { kind } -> {
+                    stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit { has_decl: true, kind: kind };
+                },
+                _ -> {}
+            },
+        for_init && n > 0 && starts_let -> {
+            stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit { has_decl: true, kind: |grammar|::DeclKind::Let };
         },
         for_init && n > 0 && raw == ";" -> {
             stack.frames[n - 1].kind = |grammar|::Enclosure::ForTest;
@@ -226,10 +255,10 @@ public machine advance(
                             after.limit = true;
                         }
                     },
-                while_body || do_body ->
+                while_body || for_body || do_body ->
                     match loop_count < stack.loops.length {
                         true -> {
-                            stack.loops[loop_count] = LoopFrame { block: after.blocks, is_do: do_body };
+                            stack.loops[loop_count] = LoopFrame { block: after.blocks, is_do: do_body, is_for: for_body };
                             after.loops = loop_count + 1;
                         },
                         false -> {
