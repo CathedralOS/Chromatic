@@ -229,19 +229,93 @@ class EmbeddedRules(unittest.TestCase):
         self.assertEqual(styles(root_check)[0], row("html"))
         self.assertEqual(styles(root_check)[3], row("body", "#008080ff"))
 
+    def test_root_and_custom_properties(self):
+        # :root matches only the root HTML element, works inside :is() and combinators.
+        root_source = DOCTYPE + """
+            <style>
+              :root { --accent: #008080; --gap: 12px; color: blue }
+              :root > body { color: purple }
+              :is(.x, :root) .child { color: var(--accent) }
+            </style>
+            <div class=child></div>"""
+        for psi in (False, True):
+            with self.subTest(case="root", psi=psi):
+                rows = styles(root_source, psi=psi)
+                self.assertEqual(rows[0], row("html", "#0000ffff"))
+                self.assertEqual(rows[3], row("body", "#800080ff"))
+                self.assertEqual(rows[4], row("div", "#008080ff"))
+
+        # Custom properties: inheritance, overrides, computed-value inheritance,
+        # nested fallbacks, Tarjan cycles, IACVT, !important, initial/inherit/unset, case sensitivity.
+        vars_source = DOCTYPE + """
+            <style>
+              :root {
+                --c: #ef4444;
+                --a: 100px;
+                --b: var(--a);
+                --self: var(--self, red);
+                --x: var(--y, red);
+                --y: var(--x);
+                --outside: var(--x, teal);
+                --Color: #112233;
+                --color: #445566;
+              }
+              body { color: green }
+              .override { --c: blue; --a: 240px; color: var(--c); width: var(--b); height: var(--a) }
+              .fallback { color: var(--undef, var(--missing, navy)) }
+              .cycle-self { color: var(--self, lime) }
+              .cycle-out { color: var(--outside, black) }
+              .iacvt-bg { background-color: red; background-color: var(--undef) }
+              .iacvt-fg { color: red; color: var(--undef) }
+              .iacvt-imp { background-color: blue !important; background-color: var(--undef) }
+              .reset { --c: initial; color: var(--c, purple) }
+              .keep { --c: inherit; color: var(--c, purple) }
+              .cases { color: var(--Color); background-color: var(--color) }
+            </style>
+            <div class=override></div>
+            <div class=fallback></div>
+            <div class=cycle-self></div>
+            <div class=cycle-out></div>
+            <div class=iacvt-bg></div>
+            <div class=iacvt-fg></div>
+            <div class=iacvt-imp></div>
+            <div class=reset></div>
+            <div class=keep></div>
+            <div class=cases></div>"""
+        expected = [
+            row("div", "#0000ffff"),
+            row("div", "#000080ff"),
+            row("div", "#00ff00ff"),
+            row("div", "#008080ff"),
+            row("div", "#008000ff", "#00000000"),
+            row("div", "#008000ff"),
+            row("div", "#008000ff", "#0000ffff"),
+            row("div", "#800080ff"),
+            row("div", "#ef4444ff"),
+            row("div", "#112233ff", "#445566ff"),
+        ]
+        for psi in (False, True):
+            with self.subTest(case="vars", psi=psi):
+                self.assertEqual(styles(vars_source, psi=psi)[-10:], expected)
+        # Computed-value inheritance geometry: --b inherited as 100px (6400), --a overridden to 240px (15360).
+        override_box = next(b for b in boxes(vars_source) if b[0] == "div")
+        self.assertEqual((override_box[3], override_box[4]), (6400, 15360))
+
     def test_unsupported_sheets_emit_nothing(self):
         invalid = [
             "div{", "div", "}div{color:red}", "div{width:25em}", "div{color:prose}",
             "div{.red{color:red}}", "@media all{div{height:2px}}", "@import 'x';",
-            ":is(.x, :root){color:blue}", "div:not(){color:red}", "div:is(.x > .y){color:red}",
+            "div:not(){color:red}", "div:is(.x > .y){color:red}",
             ":where(::before){color:red}", "div:is(.x{color:red}", "div:not(:checked){color:red}",
-            ":root{color:blue}", "p:first-child{color:blue}", ":root > body{color:red}",
+            "p:first-child{color:blue}",
             "div,span:hover{color:red}", "#x>{color:blue}", ">div{color:red}",
             "div + {color:red}", "div > > div{color:red}", "div/*c*/div{color:red}",
             "#a" * 128 + " > " + "#b" * 128 + "{color:red}",
             " ".join(["div"] * 129) + "{color:red}",
             "div{color:red}[x='unterminated]{color:blue}", "[x='line\nbreak']{color:red}",
             r"[x='\']{color:red}", ".x\\\ny{color:teal}", r"div{color:\72 ed}", "div{color:'red'}", "'div'{color:blue}",
+            "div{--a:}", "div{--:red}", "div{color:var()}", "div{color:var(foo)}",
+            "div{color:var(--a}", "div{color:var(--a, red) !bad}", "div{transform:var(--t)}",
             "div{color:red}" * 1025,
         ]
         documents = [DOCTYPE + "<style>" + css + "</style><div>" for css in invalid]

@@ -904,24 +904,30 @@ python3 -m tests.css.sheet_blink -v
 ```
 
 Use trusted [no-quirks documents](html.md#document-compatibility-mode) with attribute-free `<style>` elements
-and up to 1,024 flat rules in total. Rules support compound selectors as well
-as complex selectors combining descendant (whitespace), child (`>`), adjacent
-sibling (`+`) and subsequent sibling (`~`) combinators (up to 128 compounds per
-complex rule). The supported properties are `color`, `background-color`,
-single-color `background`, `width`, `min-width`, `max-width`, `height`,
-`min-height`, `max-height`, `margin` (and side longhands), `padding` (and side
-longhands), `box-sizing`, solid `border` (and side/component longhands),
-`display` (`none`, `block`, `flex`), and single-line Flexbox properties
+and up to 1,024 flat rules in total. Rules support compound selectors (including
+`:root`), `:is()`, `:where()`, `:not()`, and complex selectors combining
+descendant (whitespace), child (`>`), adjacent sibling (`+`) and subsequent
+sibling (`~`) combinators (up to 128 compounds per complex rule). The supported
+properties are `color`, `background-color`, single-color `background`, `width`,
+`min-width`, `max-width`, `height`, `min-height`, `max-height`, `margin` (and
+side longhands), `padding` (and side longhands), `box-sizing`, solid `border`
+(and side/component longhands), `overflow` (`visible`, `hidden`, `clip`),
+`position` (`static`, `relative`, `absolute`, `fixed`), `top`/`right`/`bottom`/`left`/`inset`,
+`z-index`, `display` (`none`, `block`, `flex`), single-line Flexbox properties
 (`flex-direction`, `flex-wrap: nowrap`, `justify-content`, `align-items`,
 `align-self`, `gap`, `row-gap`, `column-gap`, `flex-grow`, `flex-shrink`,
-`flex-basis`, `flex`). Each property is selected by importance, inline priority,
-selector specificity and document order. Later sheets can style earlier
-elements. A quoted selector operand such as `[title="}"]` can contain braces
-and comment markers. Escaped braces inside a class or ID also leave the rule
-intact. String values in declarations remain unsupported. Unsupported
-selectors, at-rules, nesting, unsupported declarations in a sheet and mixing
-rules with foreign elements give exit 65 before `style`, `boxes` or `png`
-writes any output.
+`flex-basis`, `flex`), and CSS Custom Properties (`--*` declarations and
+`var()` substitution with fallbacks, computed-value inheritance, cycle
+detection, and invalid-at-computed-value-time `unset` semantics per CSS
+Variables Level 1, implemented in [variables.omg](../source/subsystems/css/variables.omg)
+with bounded 256-binding / 8,192-byte storage). Each property is selected by
+importance, inline priority, selector specificity and document order. Later
+sheets can style earlier elements. A quoted selector operand such as
+`[title="}"]` can contain braces and comment markers. Escaped braces inside a
+class or ID also leave the rule intact. String values in declarations remain
+unsupported. Unsupported selectors, at-rules, nesting, unsupported declarations
+in a sheet and mixing rules with foreign elements give exit 65 before `style`,
+`boxes` or `png` writes any output.
 
 The [specificity calculation](../source/subsystems/css/matching/specificity.omg)
 tracks the strongest matching selector and the strongest selector overall,

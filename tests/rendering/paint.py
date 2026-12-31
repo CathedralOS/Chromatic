@@ -277,6 +277,25 @@ class BackgroundTests(unittest.TestCase):
                 expected_clip[off:off + 3] = RED
         self.assertEqual(pixels_clip, bytes(expected_clip))
 
+    def test_custom_properties_and_root(self):
+        pixels = paint(
+            "<style>"
+            ":root{--r:255;--g:0;--b:0;--w:40px;--h:20px;--bw:2px}"
+            "body{margin:0}"
+            ".card{--c:rgb(var(--r), var(--g), var(--b));width:var(--w);height:var(--h);background:var(--c);border:var(--bw) solid #0000ff}"
+            "</style>"
+            "<div class=card></div>"
+        )
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(24):
+            for x in range(44):
+                off = (y * WIDTH + x) * 3
+                if y < 2 or y >= 22 or x < 2 or x >= 42:
+                    expected[off:off + 3] = BLUE
+                else:
+                    expected[off:off + 3] = RED
+        self.assertEqual(pixels, bytes(expected))
+
     def test_reject_without_output(self):
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
                        DOCTYPE + "<div style='margin:-2px'>",
@@ -296,7 +315,10 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='top:-5px'>",
                        DOCTYPE + "<div style='z-index:1.5'>",
                        DOCTYPE + "<body style='margin:0'><div style='position:relative;right:10px;width:20px;height:20px'></div></body>",
-                       DOCTYPE + "<body style='margin:0'><div style='position:absolute;top:0;left:0'><div style='width:20px;height:20px'></div></div></body>"):
+                       DOCTYPE + "<body style='margin:0'><div style='position:absolute;top:0;left:0'><div style='width:20px;height:20px'></div></div></body>",
+                       DOCTYPE + "<style>div{--u:25em;width:var(--u)}</style><div></div>",
+                       DOCTYPE + "<style>div{--u:revert;color:var(--u, red)}</style><div></div>",
+                       DOCTYPE + "<style>div{--n:10;width:var(--n)px}</style><div></div>"):
             with self.subTest(source=source):
                 result = invoke(source)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
