@@ -4,6 +4,7 @@ use subsystems/javascript/parser/expression/tree.omg;
 use subsystems/javascript/runtime/expression.omg;
 use subsystems/javascript/runtime/primitive.omg;
 use subsystems/javascript/runtime/bindings.omg;
+use subsystems/javascript/runtime/heap.omg;
 use subsystems/javascript/source_text.omg as text;
 
 // Only Normal and Thrown are ECMAScript completions. Parse failures,
@@ -199,6 +200,7 @@ data Handler [copy] {
     catch_restore_env: u64;
     switch_mark: u64;
     scope_mark: u64;
+    iter_mark: u64;
     pending_kind: PendingKind;
     pending_value: |primitive|::Value;
     pending_target: u64;
@@ -234,6 +236,36 @@ data ScopeStack {
     count: u64;
 }
 
+data ForIterKind [copy] {
+    case Empty;
+    case OfArray(id: u64, index: u64);
+    case OfString(pos: u64, stop: u64);
+    case InObject(id: u64, key_base: u64, key_count: u64, key_index: u64);
+    case InArray(id: u64, index: u64, limit: u64);
+    case InString(index: u64, length: u64);
+}
+
+data ForIterFrame [copy] {
+    enter_pc: u64;
+    exit_pc: u64;
+    key_base: u64;
+    kind: ForIterKind;
+}
+
+data ForIterStack {
+    items: [ForIterFrame; 16];
+    count: u64;
+    key_slots: [u64; 512];
+    key_used: u64;
+}
+
+data ForIterStep [copy] {
+    case Done(exit_pc: u64);
+    case Yield(value: |primitive|::Value);
+    case Unsupported;
+    case Limit;
+}
+
 data CallFrame [copy] {
     pc: u64;
     caller_previous: |primitive|::Value;
@@ -251,6 +283,7 @@ data CallFrame [copy] {
     handler_mark: u64;
     switch_mark: u64;
     scope_mark: u64;
+    iter_mark: u64;
 }
 
 data CallStack {
@@ -264,6 +297,7 @@ data VmPools {
     unit_base: u64;
     call_args: [|primitive|::Value; 64];
     call_arg_count: u64;
+    iters: ForIterStack;
 }
 
 data ExecMode [copy] {
@@ -335,6 +369,298 @@ machine pop_switches_for_jump(
     reaches none
 {
     switches.count = next_switch_count(switches, switches.count, min_count, target);
+}
+
+machine pop_iters_to(
+    iters: @mutable ForIterStack,
+    mark: u64
+)
+    reaches none
+{
+    match mark < iters.count && iters.count <= iters.items.length {
+        true -> {
+            let kb: u64 = iters.items[mark].key_base;
+            match kb <= iters.key_slots.length {
+                true -> {
+                    iters.key_used = kb;
+                },
+                false -> {}
+            };
+            iters.count = mark;
+        },
+        false -> {}
+    };
+}
+
+machine next_iter_count(
+    iters: @ForIterStack,
+    count: u64,
+    min_count: u64,
+    target: u64
+) -> u64
+    requires min_count <= count, count <= iters.items.length
+    ensures result <= count
+    terminates by count - min_count
+    reaches none
+{
+    let remaining: u64 = match count == min_count {
+        true -> min_count,
+        false -> {
+            let top: ForIterFrame = iters.items[count - 1];
+            match target >= top.enter_pc && target < top.exit_pc {
+                true -> count,
+                false -> next_iter_count(iters, count - 1, min_count, target)
+            }
+        }
+    };
+    remaining
+}
+
+machine pop_iters_for_jump(
+    iters: @mutable ForIterStack,
+    min_count: u64,
+    target: u64
+)
+    reaches none
+{
+    match min_count <= iters.count && iters.count <= iters.items.length {
+        true -> {
+            let keep: u64 = next_iter_count(iters, iters.count, min_count, target);
+            pop_iters_to(iters, keep);
+        },
+        false -> {}
+    };
+}
+
+machine current_iter_mark(
+    calls: @CallStack
+) -> u64
+    requires calls.count <= calls.items.length
+    reaches none
+{
+    transition calls.count > 0 {
+        true -> calls.items[calls.count - 1].iter_mark,
+        false -> 0
+    }
+}
+
+machine write_u64_digits_rev(
+    val: u64,
+    buf: @mutable [u16],
+    pos: u64
+) -> u64
+    requires pos <= buf.length
+    ensures pos <= result, result <= buf.length
+    terminates by buf.length - pos
+    reaches none
+{
+    let count: u64 = match val == 0 || pos == buf.length {
+        true -> pos,
+        false -> {
+            let digit: u16 = ((val % 10) + 48) as u16;
+            buf[pos] = digit;
+            write_u64_digits_rev(val / 10, buf, pos + 1)
+        }
+    };
+    count
+}
+
+machine copy_rev_units(
+    src: @[u16],
+    dst: @mutable [u16],
+    index: u64,
+    count: u64
+)
+    requires count <= src.length, count <= dst.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            dst[index] = src[count - 1 - index];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_rev_units(src, dst, index + 1, count),
+        false -> {}
+    }
+}
+
+machine format_u64_to_env_units(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    value: u64
+) -> |bindings|::ReadResult
+    reaches none
+{
+    mutable rev: [u16; 24];
+    let len: u64 = match value == 0 {
+        true -> {
+            rev[0] = 48u16;
+            1
+        },
+        false -> write_u64_digits_rev(value, @mutable rev[..], 0)
+    };
+    let used: u64 = env.string_used;
+    let res: |bindings|::ReadResult = match used > env_units.length || len > env_units.length - used {
+        true -> |bindings|::ReadResult::Limit,
+        false -> {
+            copy_rev_units(@rev[..], @mutable env_units[used..used + len], 0, len);
+            env.string_used = used + len;
+            |bindings|::ReadResult::Value {
+                value: |primitive|::Value::String { start: used, stop: used + len }
+            }
+        }
+    };
+    res
+}
+
+machine step_for_iter(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    iters: @mutable ForIterStack,
+    fuel: u64
+) -> ForIterStep
+    terminates by fuel
+    reaches none
+{
+    let res: ForIterStep = match {
+        fuel == 0 || iters.count == 0 || iters.count > iters.items.length -> ForIterStep::Limit,
+        _ -> {
+            let top_idx: u64 = iters.count - 1;
+            let frame: ForIterFrame = iters.items[top_idx];
+            match frame.kind {
+                ForIterKind::Empty -> {
+                    pop_iters_to(iters, top_idx);
+                    ForIterStep::Done { exit_pc: frame.exit_pc }
+                },
+                ForIterKind::OfArray { id, index } ->
+                    match |heap|::array_len_u64(@env.heap, id) {
+                        |heap|::ArrayLenResult::Unsupported -> ForIterStep::Unsupported,
+                        |heap|::ArrayLenResult::Ready { length as len } ->
+                            match index >= len {
+                                true -> {
+                                    pop_iters_to(iters, top_idx);
+                                    ForIterStep::Done { exit_pc: frame.exit_pc }
+                                },
+                                false -> {
+                                    iters.items[top_idx].kind = ForIterKind::OfArray { id: id, index: index + 1 };
+                                    match |heap|::array_get(@env.heap, id, index) {
+                                        |heap|::ReadResult::Value { value } -> ForIterStep::Yield { value: value },
+                                        |heap|::ReadResult::Unsupported -> ForIterStep::Unsupported,
+                                        |heap|::ReadResult::Limit -> ForIterStep::Limit
+                                    }
+                                }
+                            }
+                    },
+                ForIterKind::OfString { pos, stop } ->
+                    match pos >= stop {
+                        true -> {
+                            pop_iters_to(iters, top_idx);
+                            ForIterStep::Done { exit_pc: frame.exit_pc }
+                        },
+                        false ->
+                            match stop > env_units.length {
+                                true -> ForIterStep::Limit,
+                                false -> {
+                                    let lead: u16 = env_units[pos];
+                                    let step_len: u64 = match lead >= 0xd800u16 && lead <= 0xdbffu16 && pos + 1 < stop && env_units[pos + 1] >= 0xdc00u16
+                                            && env_units[pos + 1] <= 0xdfffu16 {
+                                        true -> 2,
+                                        false -> 1
+                                    };
+                                    iters.items[top_idx].kind = ForIterKind::OfString { pos: pos + step_len, stop: stop };
+                                    ForIterStep::Yield {
+                                        value: |primitive|::Value::String { start: pos, stop: pos + step_len }
+                                    }
+                                }
+                            }
+                    },
+                ForIterKind::InString { index, length } ->
+                    match index >= length {
+                        true -> {
+                            pop_iters_to(iters, top_idx);
+                            ForIterStep::Done { exit_pc: frame.exit_pc }
+                        },
+                        false -> {
+                            iters.items[top_idx].kind = ForIterKind::InString { index: index + 1, length: length };
+                            match format_u64_to_env_units(env, env_units, index) {
+                                |bindings|::ReadResult::Value { value } -> ForIterStep::Yield { value: value },
+                                |bindings|::ReadResult::Unsupported -> ForIterStep::Unsupported,
+                                |bindings|::ReadResult::Limit -> ForIterStep::Limit
+                            }
+                        }
+                    },
+                ForIterKind::InArray { id, index, limit } ->
+                    match index >= limit {
+                        true -> {
+                            pop_iters_to(iters, top_idx);
+                            ForIterStep::Done { exit_pc: frame.exit_pc }
+                        },
+                        false -> {
+                            iters.items[top_idx].kind = ForIterKind::InArray { id: id, index: index + 1, limit: limit };
+                            match |heap|::array_has_index(@env.heap, id, index) {
+                                true ->
+                                    match format_u64_to_env_units(env, env_units, index) {
+                                        |bindings|::ReadResult::Value { value } -> ForIterStep::Yield { value: value },
+                                        |bindings|::ReadResult::Unsupported -> ForIterStep::Unsupported,
+                                        |bindings|::ReadResult::Limit -> ForIterStep::Limit
+                                    },
+                                false -> step_for_iter(env, env_units, iters, fuel - 1)
+                            }
+                        }
+                    },
+                ForIterKind::InObject { id, key_base, key_count, key_index } ->
+                    match key_index >= key_count {
+                        true -> {
+                            pop_iters_to(iters, top_idx);
+                            ForIterStep::Done { exit_pc: frame.exit_pc }
+                        },
+                        false ->
+                            match key_base > iters.key_slots.length || key_index >= iters.key_slots.length - key_base {
+                                true -> ForIterStep::Limit,
+                                false -> {
+                                    let slot: u64 = iters.key_slots[key_base + key_index];
+                                    iters.items[top_idx].kind = ForIterKind::InObject {
+                                        id: id,
+                                        key_base: key_base,
+                                        key_count: key_count,
+                                        key_index: key_index + 1
+                                    };
+                                    match |heap|::object_slot_present(@env.heap, id, slot) {
+                                        false -> step_for_iter(env, env_units, iters, fuel - 1),
+                                        true -> {
+                                            mutable key_buf: [u16; 256];
+                                            match |heap|::object_prop_key(@env.heap, slot, @mutable key_buf[..]) {
+                                                |heap|::KeyBufResult::Ready { count } ->
+                                                    match count <= key_buf.length {
+                                                        true ->
+                                                            match |bindings|::save_value(
+                                                                    env,
+                                                                    env_units,
+                                                                    |primitive|::Value::String { start: 0, stop: count },
+                                                                    @key_buf[..count]
+                                                                ) {
+                                                                |bindings|::ReadResult::Value { value } -> ForIterStep::Yield { value: value },
+                                                                |bindings|::ReadResult::Unsupported -> ForIterStep::Unsupported,
+                                                                |bindings|::ReadResult::Limit -> ForIterStep::Limit
+                                                            },
+                                                        false -> ForIterStep::Limit
+                                                    },
+                                                |heap|::KeyBufResult::Unsupported -> ForIterStep::Unsupported,
+                                                |heap|::KeyBufResult::Limit -> ForIterStep::Limit
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                    }
+            }
+        }
+    };
+    res
 }
 
 machine exit_catch_env(
@@ -576,6 +902,7 @@ machine unwind_throw_saved(
                                 true -> {
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
+                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     handlers.items[top_index].phase = HandlerPhase::InCatch;
                                     handlers.items[top_index].env_mark = env.count;
                                     handlers.items[top_index].has_catch_env = false;
@@ -590,6 +917,7 @@ machine unwind_throw_saved(
                                 true -> {
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
+                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     handlers.items[top_index].phase = HandlerPhase::InFinally;
                                     handlers.items[top_index].pending_kind = PendingKind::Throw;
                                     handlers.items[top_index].pending_value = saved_thrown;
@@ -600,6 +928,7 @@ machine unwind_throw_saved(
                         _ -> {
                             pop_scopes_to(scopes, env, top.scope_mark);
                             pop_switches_to(switches, top.switch_mark);
+                            pop_iters_to(@mutable pools.iters, top.iter_mark);
                             handlers.count = top_index;
                             unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
                         }
@@ -613,6 +942,7 @@ machine unwind_throw_saved(
                             match top.finally_pc <= pending_length {
                                 true -> {
                                     pop_switches_to(switches, top.switch_mark);
+                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     handlers.items[top_index].phase = HandlerPhase::InFinally;
                                     handlers.items[top_index].pending_kind = PendingKind::Throw;
                                     handlers.items[top_index].pending_value = saved_thrown;
@@ -622,6 +952,7 @@ machine unwind_throw_saved(
                             },
                         false -> {
                             pop_switches_to(switches, top.switch_mark);
+                            pop_iters_to(@mutable pools.iters, top.iter_mark);
                             handlers.count = top_index;
                             unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
                         }
@@ -630,6 +961,7 @@ machine unwind_throw_saved(
                 HandlerPhase::InFinally -> {
                     pop_scopes_to(scopes, env, top.scope_mark);
                     pop_switches_to(switches, top.switch_mark);
+                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                     handlers.count = top_index;
                     unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
                 }
@@ -641,6 +973,7 @@ machine unwind_throw_saved(
             calls.count = cf_index;
             pop_scopes_to(scopes, env, cf.scope_mark);
             pop_switches_to(switches, cf.switch_mark);
+            pop_iters_to(@mutable pools.iters, cf.iter_mark);
             |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
             pools.node_base = cf.node_base;
             pools.frame_base = cf.frame_base;
@@ -672,7 +1005,8 @@ machine unwind_return_saved(
     handlers: @mutable HandlerStack,
     switches: @mutable SwitchStack,
     scopes: @mutable ScopeStack,
-    calls: @CallStack
+    calls: @CallStack,
+    pools: @mutable VmPools
 ) -> UnwindOutcome
     requires handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
     ensures handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length
@@ -694,6 +1028,7 @@ machine unwind_return_saved(
                                 true -> {
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
+                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     handlers.items[top_index].phase = HandlerPhase::InFinally;
                                     handlers.items[top_index].pending_kind = PendingKind::Return;
                                     handlers.items[top_index].pending_value = saved_ret;
@@ -704,8 +1039,9 @@ machine unwind_return_saved(
                         false -> {
                             pop_scopes_to(scopes, env, top.scope_mark);
                             pop_switches_to(switches, top.switch_mark);
+                            pop_iters_to(@mutable pools.iters, top.iter_mark);
                             handlers.count = top_index;
-                            unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls)
+                            unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls, pools)
                         }
                     },
                 HandlerPhase::InCatch -> {
@@ -717,6 +1053,7 @@ machine unwind_return_saved(
                             match top.finally_pc <= pending_length {
                                 true -> {
                                     pop_switches_to(switches, top.switch_mark);
+                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     handlers.items[top_index].phase = HandlerPhase::InFinally;
                                     handlers.items[top_index].pending_kind = PendingKind::Return;
                                     handlers.items[top_index].pending_value = saved_ret;
@@ -726,16 +1063,18 @@ machine unwind_return_saved(
                             },
                         false -> {
                             pop_switches_to(switches, top.switch_mark);
+                            pop_iters_to(@mutable pools.iters, top.iter_mark);
                             handlers.count = top_index;
-                            unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls)
+                            unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls, pools)
                         }
                     }
                 },
                 HandlerPhase::InFinally -> {
                     pop_scopes_to(scopes, env, top.scope_mark);
                     pop_switches_to(switches, top.switch_mark);
+                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                     handlers.count = top_index;
-                    unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls)
+                    unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls, pools)
                 }
             }
         }
@@ -755,9 +1094,11 @@ machine unwind_jump(
     handlers: @mutable HandlerStack,
     switches: @mutable SwitchStack,
     scopes: @mutable ScopeStack,
+    pools: @mutable VmPools,
     h_mark: u64,
     sw_mark: u64,
-    sc_mark: u64
+    sc_mark: u64,
+    it_mark: u64
 ) -> UnwindOutcome
     requires target <= pending_length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, sw_mark <= switches.count, sc_mark <= scopes.count
     ensures handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length
@@ -768,6 +1109,7 @@ machine unwind_jump(
         true -> {
             pop_scopes_for_jump(scopes, env, sc_mark, target);
             pop_switches_for_jump(switches, sw_mark, target);
+            pop_iters_for_jump(@mutable pools.iters, it_mark, target);
             UnwindOutcome::Jump { pc: target, value: previous }
         },
         false -> {
@@ -777,6 +1119,7 @@ machine unwind_jump(
                 true -> {
                     pop_scopes_for_jump(scopes, env, sc_mark, target);
                     pop_switches_for_jump(switches, sw_mark, target);
+                    pop_iters_for_jump(@mutable pools.iters, it_mark, target);
                     UnwindOutcome::Jump { pc: target, value: previous }
                 },
                 false ->
@@ -790,6 +1133,7 @@ machine unwind_jump(
                                                 |bindings|::ReadResult::Value { value as saved } -> {
                                                     pop_scopes_to(scopes, env, top.scope_mark);
                                                     pop_switches_to(switches, top.switch_mark);
+                                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                                                     handlers.items[top_index].phase = HandlerPhase::InFinally;
                                                     handlers.items[top_index].pending_kind = PendingKind::Jump;
                                                     handlers.items[top_index].pending_value = saved;
@@ -804,6 +1148,7 @@ machine unwind_jump(
                                 false -> {
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
+                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     handlers.count = top_index;
                                     match sw_mark <= switches.count && sc_mark <= scopes.count {
                                         true ->
@@ -817,9 +1162,11 @@ machine unwind_jump(
                                                 handlers,
                                                 switches,
                                                 scopes,
+                                                pools,
                                                 h_mark,
                                                 sw_mark,
-                                                sc_mark
+                                                sc_mark,
+                                                it_mark
                                             ),
                                         false -> UnwindOutcome::Limit
                                     }
@@ -836,6 +1183,7 @@ machine unwind_jump(
                                             match |bindings|::save_value(env, env_units, previous, units) {
                                                 |bindings|::ReadResult::Value { value as saved } -> {
                                                     pop_switches_to(switches, top.switch_mark);
+                                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                                                     handlers.items[top_index].phase = HandlerPhase::InFinally;
                                                     handlers.items[top_index].pending_kind = PendingKind::Jump;
                                                     handlers.items[top_index].pending_value = saved;
@@ -849,6 +1197,7 @@ machine unwind_jump(
                                     },
                                 false -> {
                                     pop_switches_to(switches, top.switch_mark);
+                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     handlers.count = top_index;
                                     match sw_mark <= switches.count && sc_mark <= scopes.count {
                                         true ->
@@ -862,9 +1211,11 @@ machine unwind_jump(
                                                 handlers,
                                                 switches,
                                                 scopes,
+                                                pools,
                                                 h_mark,
                                                 sw_mark,
-                                                sc_mark
+                                                sc_mark,
+                                                it_mark
                                             ),
                                         false -> UnwindOutcome::Limit
                                     }
@@ -874,10 +1225,26 @@ machine unwind_jump(
                         HandlerPhase::InFinally -> {
                             pop_scopes_to(scopes, env, top.scope_mark);
                             pop_switches_to(switches, top.switch_mark);
+                            pop_iters_to(@mutable pools.iters, top.iter_mark);
                             handlers.count = top_index;
                             match sw_mark <= switches.count && sc_mark <= scopes.count {
                                 true ->
-                                    unwind_jump(pending_length, target, previous, env, env_units, units, handlers, switches, scopes, h_mark, sw_mark, sc_mark),
+                                    unwind_jump(
+                                        pending_length,
+                                        target,
+                                        previous,
+                                        env,
+                                        env_units,
+                                        units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        pools,
+                                        h_mark,
+                                        sw_mark,
+                                        sc_mark,
+                                        it_mark
+                                    ),
                                 false -> UnwindOutcome::Limit
                             }
                         }
@@ -936,7 +1303,8 @@ machine expr_unit_offset(
 ) -> u64
     reaches none
 {
-    let preserve: bool8 = (kind in |list|::Kind::LexInit) || (kind in |list|::Kind::Init) || (kind in |list|::Kind::LoopBranch) || (kind in |list|::Kind::LoopBack);
+    let preserve: bool8 = (kind in |list|::Kind::LexInit) || (kind in |list|::Kind::Init) || (kind in |list|::Kind::LoopBranch) || (kind in |list|::Kind::LoopBack)
+        || (kind in |list|::Kind::ForInEnter) || (kind in |list|::Kind::ForOfEnter);
     let extra: u64 = match preserve {
         true ->
             match previous {
@@ -1020,6 +1388,109 @@ machine complete_expr(
                         |primitive|::truthy(current) -> ExprDone::Next { pc: item.target, previous: previous },
                         _ -> ExprDone::Next { pc: pc + 1, previous: previous }
                     },
+                |list|::Kind::ForOfEnter ->
+                    match {
+                        item.target > pending.length || pools.iters.count >= pools.iters.items.length || pools.iters.key_used > pools.iters.key_slots.length ->
+                            limit,
+                        _ -> {
+                            let islot: u64 = pools.iters.count;
+                            let kb: u64 = pools.iters.key_used;
+                            match current {
+                                |primitive|::Value::Array { id } -> {
+                                    pools.iters.items[islot] = ForIterFrame {
+                                        enter_pc: pc,
+                                        exit_pc: item.target,
+                                        key_base: kb,
+                                        kind: ForIterKind::OfArray { id: id, index: 0 }
+                                    };
+                                    pools.iters.count = islot + 1;
+                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                },
+                                |primitive|::Value::String { start as _, stop as _ } ->
+                                    match |bindings|::save_value(env, env_units, current, @units[expr_unit_base..]) {
+                                        |bindings|::ReadResult::Value { value as saved_str } ->
+                                            match saved_str {
+                                                |primitive|::Value::String { start as s0, stop as s1 } -> {
+                                                    pools.iters.items[islot] = ForIterFrame {
+                                                        enter_pc: pc,
+                                                        exit_pc: item.target,
+                                                        key_base: kb,
+                                                        kind: ForIterKind::OfString { pos: s0, stop: s1 }
+                                                    };
+                                                    pools.iters.count = islot + 1;
+                                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                                },
+                                                _ -> limit
+                                            },
+                                        |bindings|::ReadResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                        |bindings|::ReadResult::Limit -> limit
+                                    },
+                                _ -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } }
+                            }
+                        }
+                    },
+                |list|::Kind::ForInEnter ->
+                    match {
+                        item.target > pending.length || pools.iters.count >= pools.iters.items.length || pools.iters.key_used > pools.iters.key_slots.length ->
+                            limit,
+                        _ -> {
+                            let islot: u64 = pools.iters.count;
+                            let kb: u64 = pools.iters.key_used;
+                            match current {
+                                |primitive|::Value::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                |primitive|::Value::Array { id } ->
+                                    match |heap|::array_len_u64(@env.heap, id) {
+                                        |heap|::ArrayLenResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                        |heap|::ArrayLenResult::Ready { length as len } -> {
+                                            pools.iters.items[islot] = ForIterFrame {
+                                                enter_pc: pc,
+                                                exit_pc: item.target,
+                                                key_base: kb,
+                                                kind: ForIterKind::InArray { id: id, index: 0, limit: len }
+                                            };
+                                            pools.iters.count = islot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        }
+                                    },
+                                |primitive|::Value::String { start as s0, stop as s1 } ->
+                                    match s0 > s1 {
+                                        true -> limit,
+                                        false -> {
+                                            pools.iters.items[islot] = ForIterFrame {
+                                                enter_pc: pc,
+                                                exit_pc: item.target,
+                                                key_base: kb,
+                                                kind: ForIterKind::InString { index: 0, length: s1 - s0 }
+                                            };
+                                            pools.iters.count = islot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        }
+                                    },
+                                |primitive|::Value::Object { id } -> {
+                                    let cnt: u64 = |heap|::object_ordered_slots(@env.heap, id, @mutable pools.iters.key_slots[kb..]);
+                                    pools.iters.key_used = kb + cnt;
+                                    pools.iters.items[islot] = ForIterFrame {
+                                        enter_pc: pc,
+                                        exit_pc: item.target,
+                                        key_base: kb,
+                                        kind: ForIterKind::InObject { id: id, key_base: kb, key_count: cnt, key_index: 0 }
+                                    };
+                                    pools.iters.count = islot + 1;
+                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                },
+                                _ -> {
+                                    pools.iters.items[islot] = ForIterFrame {
+                                        enter_pc: pc,
+                                        exit_pc: item.target,
+                                        key_base: kb,
+                                        kind: ForIterKind::Empty
+                                    };
+                                    pools.iters.count = islot + 1;
+                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                }
+                            }
+                        }
+                    },
                 |list|::Kind::SwitchEnter ->
                     match {
                         item.target > pending.length || switches.count >= switches.items.length -> limit,
@@ -1073,7 +1544,7 @@ machine complete_expr(
                 |list|::Kind::Return ->
                     match |bindings|::save_value(env, env_units, current, @units[expr_unit_base..]) {
                         |bindings|::ReadResult::Value { value as saved_ret } ->
-                            match unwind_return_saved(pending.length, saved_ret, env, handlers, switches, scopes, calls) {
+                            match unwind_return_saved(pending.length, saved_ret, env, handlers, switches, scopes, calls, pools) {
                                 UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
                                     match next_pc <= pending.length {
                                         true -> ExprDone::Next { pc: next_pc, previous: next_value },
@@ -1231,7 +1702,8 @@ machine dispatch_expr(
                                                 env_mark: env_mark,
                                                 handler_mark: handlers.count,
                                                 switch_mark: switches.count,
-                                                scope_mark: scopes.count
+                                                scope_mark: scopes.count,
+                                                iter_mark: pools.iters.count
                                             };
                                             calls.count = cf_slot + 1;
                                             pools.node_base = pools.node_base + node_count;
@@ -1353,6 +1825,7 @@ machine statements(
                             calls.count = cf_index;
                             pop_scopes_to(scopes, env, cf.scope_mark);
                             pop_switches_to(switches, cf.switch_mark);
+                            pop_iters_to(@mutable pools.iters, cf.iter_mark);
                             |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
                             pools.node_base = cf.node_base;
                             pools.frame_base = cf.frame_base;
@@ -1548,7 +2021,7 @@ machine statements(
                                     },
                                 |list|::Kind::BlockFuncEnter -> Result::Unsupported { offset: item.start },
                                 |list|::Kind::FuncEnd ->
-                                    match unwind_return_saved(pending.length, |primitive|::Value::Undefined, env, handlers, switches, scopes, calls) {
+                                    match unwind_return_saved(pending.length, |primitive|::Value::Undefined, env, handlers, switches, scopes, calls, pools) {
                                         UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
                                             match next_pc <= pending.length {
                                                 true ->
@@ -1728,10 +2201,125 @@ machine statements(
                                         units,
                                         fuel - 1
                                     ),
+                                |list|::Kind::ForIterNext ->
+                                    match step_for_iter(env, env_units, @mutable pools.iters, 513) {
+                                        ForIterStep::Done { exit_pc } ->
+                                            match exit_pc <= pending.length {
+                                                true ->
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        exit_pc,
+                                                        previous,
+                                                        ExecMode::Fetch,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    ),
+                                                false -> limit
+                                            },
+                                        ForIterStep::Unsupported -> Result::Unsupported { offset: item.start },
+                                        ForIterStep::Limit -> limit,
+                                        ForIterStep::Yield { value as yielded } ->
+                                            match item.stop <= item.start || item.stop > source.length {
+                                                true -> limit,
+                                                false -> {
+                                                    let lhs_name: @[u8] = @source[item.start..item.stop];
+                                                    match item.target == 0 {
+                                                        true ->
+                                                            match |bindings|::write_saved(env, lhs_name, yielded) {
+                                                                |bindings|::Outcome::Ready ->
+                                                                    statements(
+                                                                        source,
+                                                                        pending,
+                                                                        pc + 1,
+                                                                        previous,
+                                                                        ExecMode::Fetch,
+                                                                        env,
+                                                                        env_units,
+                                                                        handlers,
+                                                                        switches,
+                                                                        scopes,
+                                                                        calls,
+                                                                        pools,
+                                                                        nodes,
+                                                                        frames,
+                                                                        units,
+                                                                        fuel - 1
+                                                                    ),
+                                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                |bindings|::Outcome::Limit -> limit
+                                                            },
+                                                        false ->
+                                                            match scopes.count >= scopes.items.length || pools.iters.count == 0 || pools.iters.count > pools.iters.items.length {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    let iter_exit: u64 = pools.iters.items[pools.iters.count - 1].exit_pc;
+                                                                    let restore_env: u64 = env.current_env;
+                                                                    let env_mark: u64 = env.count;
+                                                                    match |bindings|::enter_env(env, restore_env) {
+                                                                        |bindings|::Outcome::Ready -> {
+                                                                            let sslot: u64 = scopes.count;
+                                                                            scopes.items[sslot] = ScopeFrame {
+                                                                                enter_pc: pc + 1,
+                                                                                exit_pc: iter_exit,
+                                                                                env_mark: env_mark,
+                                                                                closing_env: env.current_env,
+                                                                                restore_env: restore_env
+                                                                            };
+                                                                            scopes.count = sslot + 1;
+                                                                            match |bindings|::push_lexical(env, lhs_name, item.target == 2) {
+                                                                                |bindings|::Outcome::Ready ->
+                                                                                    match |bindings|::init_lexical_saved(env, lhs_name, yielded) {
+                                                                                        |bindings|::Outcome::Ready ->
+                                                                                            statements(
+                                                                                                source,
+                                                                                                pending,
+                                                                                                pc + 1,
+                                                                                                previous,
+                                                                                                ExecMode::Fetch,
+                                                                                                env,
+                                                                                                env_units,
+                                                                                                handlers,
+                                                                                                switches,
+                                                                                                scopes,
+                                                                                                calls,
+                                                                                                pools,
+                                                                                                nodes,
+                                                                                                frames,
+                                                                                                units,
+                                                                                                fuel - 1
+                                                                                            ),
+                                                                                        |bindings|::Outcome::Unsupported ->
+                                                                                            Result::Unsupported { offset: item.start },
+                                                                                        |bindings|::Outcome::Limit -> limit
+                                                                                    },
+                                                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                                |bindings|::Outcome::Limit -> limit
+                                                                            }
+                                                                        },
+                                                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                        |bindings|::Outcome::Limit -> limit
+                                                                    }
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                    },
                                 |list|::Kind::Jump -> {
                                     let h_mark: u64 = current_handler_mark(calls);
                                     let sw_mark: u64 = current_switch_mark(calls);
                                     let sc_mark: u64 = current_scope_mark(calls);
+                                    let it_mark: u64 = current_iter_mark(calls);
                                     match {
                                         item.target > pending.length || pools.unit_base > units.length || sw_mark > switches.count || sc_mark > scopes.count ->
                                             limit,
@@ -1746,9 +2334,11 @@ machine statements(
                                                     handlers,
                                                     switches,
                                                     scopes,
+                                                    pools,
                                                     h_mark,
                                                     sw_mark,
-                                                    sc_mark
+                                                    sc_mark,
+                                                    it_mark
                                                 ) {
                                                 UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
                                                     match next_pc <= pending.length {
@@ -1847,6 +2437,7 @@ machine statements(
                                                 catch_restore_env: 0,
                                                 switch_mark: switches.count,
                                                 scope_mark: scopes.count,
+                                                iter_mark: pools.iters.count,
                                                 pending_kind: PendingKind::None,
                                                 pending_value: |primitive|::Value::Undefined,
                                                 pending_target: 0
@@ -2103,7 +2694,16 @@ machine statements(
                                                     handlers.count = top_index;
                                                     match top.pending_kind {
                                                         PendingKind::Return ->
-                                                            match unwind_return_saved(pending.length, top.pending_value, env, handlers, switches, scopes, calls) {
+                                                            match unwind_return_saved(
+                                                                    pending.length,
+                                                                    top.pending_value,
+                                                                    env,
+                                                                    handlers,
+                                                                    switches,
+                                                                    scopes,
+                                                                    calls,
+                                                                    pools
+                                                                ) {
                                                                 UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
                                                                     match next_pc <= pending.length {
                                                                         true ->
@@ -2226,6 +2826,7 @@ machine statements(
                                                             let h_mark: u64 = current_handler_mark(calls);
                                                             let sw_mark: u64 = current_switch_mark(calls);
                                                             let sc_mark: u64 = current_scope_mark(calls);
+                                                            let it_mark: u64 = current_iter_mark(calls);
                                                             match top.pending_target <= pending.length && sw_mark <= switches.count && sc_mark <= scopes.count {
                                                                 true ->
                                                                     match |bindings|::restore_value(
@@ -2244,9 +2845,11 @@ machine statements(
                                                                                     handlers,
                                                                                     switches,
                                                                                     scopes,
+                                                                                    pools,
                                                                                     h_mark,
                                                                                     sw_mark,
-                                                                                    sc_mark
+                                                                                    sc_mark,
+                                                                                    it_mark
                                                                                 ) {
                                                                                 UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
                                                                                     match next_pc <= pending.length {
@@ -2374,7 +2977,16 @@ machine statements(
                                 |list|::Kind::Return ->
                                     match item.start == 0 && item.stop == 0 {
                                         true ->
-                                            match unwind_return_saved(pending.length, |primitive|::Value::Undefined, env, handlers, switches, scopes, calls) {
+                                            match unwind_return_saved(
+                                                    pending.length,
+                                                    |primitive|::Value::Undefined,
+                                                    env,
+                                                    handlers,
+                                                    switches,
+                                                    scopes,
+                                                    calls,
+                                                    pools
+                                                ) {
                                                 UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
                                                     match next_pc <= pending.length {
                                                         true ->

@@ -17,6 +17,9 @@ public data Kind [copy] {
     case Clear;
     case LoopBranch;
     case LoopBack;
+    case ForInEnter;
+    case ForOfEnter;
+    case ForIterNext;
     case TryEnter;
     case TryEnd;
     case CatchEnter;
@@ -109,6 +112,7 @@ data FuncEntry [copy] {
     saved_start: u64;
     saved_active_target: u64;
     saved_binding_start: u64;
+    saved_binding_stop: u64;
     saved_binding_decl_slot: u64;
     saved_awaiting_lex_init: bool8;
     saved_awaiting_arrow_expr: bool8;
@@ -117,6 +121,11 @@ data FuncEntry [copy] {
     saved_awaiting_for_init: bool8;
     saved_awaiting_for_test: bool8;
     saved_awaiting_for_update: bool8;
+    saved_awaiting_for_rhs: bool8;
+    saved_pending_for_is_of: bool8;
+    saved_for_lhs_start: u64;
+    saved_for_lhs_stop: u64;
+    saved_for_lhs_mode: u64;
     saved_pending_has_test: bool8;
     saved_pending_has_update: bool8;
     saved_pending_update_start: u64;
@@ -138,6 +147,7 @@ public data Writer {
     start: u64;
     active_target: u64;
     binding_start: u64;
+    binding_stop: u64;
     binding_decl_slot: u64;
     awaiting_lex_init: bool8;
     awaiting_arrow_expr: bool8;
@@ -146,6 +156,11 @@ public data Writer {
     awaiting_for_init: bool8;
     awaiting_for_test: bool8;
     awaiting_for_update: bool8;
+    awaiting_for_rhs: bool8;
+    pending_for_is_of: bool8;
+    for_lhs_start: u64;
+    for_lhs_stop: u64;
+    for_lhs_mode: u64;
     condition_kind: Kind;
     pending_branch: u64;
     pending_has_test: bool8;
@@ -612,13 +627,16 @@ public machine advance(
     let do_while_starts: bool8 = next in |grammar|::Phase::DoWhile;
     let for_test_starts: bool8 = next in |grammar|::Phase::ForTest;
     let for_update_starts: bool8 = next in |grammar|::Phase::ForUpdate;
+    let for_in_rhs_starts: bool8 = next in |grammar|::Phase::ForInRhs;
+    let for_of_rhs_starts: bool8 = next in |grammar|::Phase::ForOfRhs;
+    let for_iter_rhs_starts: bool8 = for_in_rhs_starts || for_of_rhs_starts;
     let for_body_starts: bool8 = next in |grammar|::Phase::ForBody;
     let after_try_starts: bool8 = next in |grammar|::Phase::AfterTry;
     let switch_block_starts: bool8 = next in |grammar|::Phase::SwitchBlock;
     let case_expr_starts: bool8 = next in |grammar|::Phase::CaseExpr;
     let default_colon_starts: bool8 = next in |grammar|::Phase::DefaultColon;
     let leading_let_decl: bool8 = (phase in |grammar|::Phase::LeadingLet) && (next in |grammar|::Phase::Bound);
-    let bound_let_no_init: bool8 = (is_bound_let(previous) && begins) || (is_bound_let(phase) && !(next in |grammar|::Phase::Initializer));
+    let bound_let_no_init: bool8 = (is_bound_let(previous) && begins) || (is_bound_let(phase) && !(next in |grammar|::Phase::Initializer) && !for_iter_rhs_starts);
     let bare_return: bool8 = ((phase in |grammar|::Phase::Return) && (ends || after_try_starts || do_while_starts)) || ((previous in |grammar|::Phase::Return)
         && begins);
     match writer.result in Result::Ready {
@@ -627,6 +645,27 @@ public machine advance(
             match {
                 writer.active && leading_let_decl -> {
                     writer.active = false;
+                },
+                writer.active && for_iter_rhs_starts -> {
+                    writer.active = false;
+                },
+                writer.active && for_body_starts && ((writer.kind in Kind::ForInEnter) || (writer.kind in Kind::ForOfEnter)) -> {
+                    let enter_slot: u64 = emit(writer, spans, Span { kind: writer.kind, start: writer.start, stop: previous_end, target: 0 });
+                    writer.active = false;
+                    let head_slot: u64 = emit(
+                        writer,
+                        spans,
+                        Span {
+                            kind: Kind::ForIterNext,
+                            start: writer.for_lhs_start,
+                            stop: writer.for_lhs_stop,
+                            target: writer.for_lhs_mode
+                        }
+                    );
+                    writer.pending_branch = enter_slot;
+                    writer.pending_has_test = true;
+                    writer.pending_has_update = false;
+                    writer.pending_loop_head = head_slot;
                 },
                 writer.active && (writer.kind in Kind::SwitchCase) && ends_expr -> {
                     let case_slot: u64 = emit(writer, spans, Span { kind: Kind::SwitchCase, start: writer.start, stop: previous_end, target: 0 });
@@ -789,6 +828,7 @@ public machine advance(
                                     saved_start: writer.start,
                                     saved_active_target: writer.active_target,
                                     saved_binding_start: writer.binding_start,
+                                    saved_binding_stop: writer.binding_stop,
                                     saved_binding_decl_slot: writer.binding_decl_slot,
                                     saved_awaiting_lex_init: writer.awaiting_lex_init,
                                     saved_awaiting_arrow_expr: writer.awaiting_arrow_expr,
@@ -797,6 +837,11 @@ public machine advance(
                                     saved_awaiting_for_init: writer.awaiting_for_init,
                                     saved_awaiting_for_test: writer.awaiting_for_test,
                                     saved_awaiting_for_update: writer.awaiting_for_update,
+                                    saved_awaiting_for_rhs: writer.awaiting_for_rhs,
+                                    saved_pending_for_is_of: writer.pending_for_is_of,
+                                    saved_for_lhs_start: writer.for_lhs_start,
+                                    saved_for_lhs_stop: writer.for_lhs_stop,
+                                    saved_for_lhs_mode: writer.for_lhs_mode,
                                     saved_pending_has_test: writer.pending_has_test,
                                     saved_pending_has_update: writer.pending_has_update,
                                     saved_pending_update_start: writer.pending_update_start,
@@ -818,6 +863,7 @@ public machine advance(
                             writer.awaiting_for_init = false;
                             writer.awaiting_for_test = false;
                             writer.awaiting_for_update = false;
+                            writer.awaiting_for_rhs = false;
                             writer.pending_has_test = false;
                             writer.pending_has_update = false;
                             writer.awaiting_else = false;
@@ -841,6 +887,7 @@ public machine advance(
                                             saved_start: writer.start,
                                             saved_active_target: writer.active_target,
                                             saved_binding_start: writer.binding_start,
+                                            saved_binding_stop: writer.binding_stop,
                                             saved_binding_decl_slot: writer.binding_decl_slot,
                                             saved_awaiting_lex_init: writer.awaiting_lex_init,
                                             saved_awaiting_arrow_expr: writer.awaiting_arrow_expr,
@@ -849,6 +896,11 @@ public machine advance(
                                             saved_awaiting_for_init: writer.awaiting_for_init,
                                             saved_awaiting_for_test: writer.awaiting_for_test,
                                             saved_awaiting_for_update: writer.awaiting_for_update,
+                                            saved_awaiting_for_rhs: writer.awaiting_for_rhs,
+                                            saved_pending_for_is_of: writer.pending_for_is_of,
+                                            saved_for_lhs_start: writer.for_lhs_start,
+                                            saved_for_lhs_stop: writer.for_lhs_stop,
+                                            saved_for_lhs_mode: writer.for_lhs_mode,
                                             saved_pending_has_test: writer.pending_has_test,
                                             saved_pending_has_update: writer.pending_has_update,
                                             saved_pending_update_start: writer.pending_update_start,
@@ -872,6 +924,7 @@ public machine advance(
                                             writer.awaiting_for_init = false;
                                             writer.awaiting_for_test = false;
                                             writer.awaiting_for_update = false;
+                                            writer.awaiting_for_rhs = false;
                                             writer.pending_has_test = false;
                                             writer.pending_has_update = false;
                                             writer.awaiting_else = false;
@@ -1064,6 +1117,28 @@ public machine advance(
                             writer.pending_has_test = false;
                             writer.pending_has_update = false;
                         },
+                        for_iter_rhs_starts -> {
+                            writer.awaiting_for_init = false;
+                            match phase {
+                                |grammar|::Phase::Bound { kind } -> {
+                                    writer.for_lhs_start = writer.binding_start;
+                                    writer.for_lhs_stop = writer.binding_stop;
+                                    writer.for_lhs_mode = match kind {
+                                        |grammar|::DeclKind::Var -> 0,
+                                        |grammar|::DeclKind::Let -> 1,
+                                        |grammar|::DeclKind::Const -> 2
+                                    };
+                                },
+                                _ -> {
+                                    writer.for_lhs_mode = 0;
+                                }
+                            };
+                            _ = emit(writer, spans, Span { kind: Kind::Clear, start: 0, stop: 0, target: 0 });
+                            writer.pending_has_test = false;
+                            writer.pending_has_update = false;
+                            writer.awaiting_for_rhs = true;
+                            writer.pending_for_is_of = for_of_rhs_starts;
+                        },
                         for_test_starts -> {
                             writer.awaiting_for_init = false;
                             _ = emit(writer, spans, Span { kind: Kind::Clear, start: 0, stop: 0, target: 0 });
@@ -1078,6 +1153,7 @@ public machine advance(
                         },
                         for_body_starts -> {
                             writer.awaiting_for_update = false;
+                            writer.awaiting_for_rhs = false;
                             match writer.pending_has_update {
                                 true -> {
                                     writer.pending_update_stop = previous_end;
@@ -1118,8 +1194,25 @@ public machine advance(
                                     writer.active = true;
                                     writer.kind = Kind::Init;
                                     writer.start = start;
+                                    match start <= 0xffffffffffffffff - raw.length {
+                                        true -> {
+                                            writer.for_lhs_start = start;
+                                            writer.for_lhs_stop = start + raw.length;
+                                            writer.for_lhs_mode = 0;
+                                        },
+                                        false -> {}
+                                    };
                                 }
                             };
+                        },
+                        writer.awaiting_for_rhs -> {
+                            writer.awaiting_for_rhs = false;
+                            writer.active = true;
+                            writer.kind = match writer.pending_for_is_of {
+                                true -> Kind::ForOfEnter,
+                                false -> Kind::ForInEnter
+                            };
+                            writer.start = start;
                         },
                         writer.awaiting_for_test -> {
                             writer.awaiting_for_test = false;
@@ -1312,6 +1405,7 @@ public machine advance(
                                             writer.start = top.saved_start;
                                             writer.active_target = top.saved_active_target;
                                             writer.binding_start = top.saved_binding_start;
+                                            writer.binding_stop = top.saved_binding_stop;
                                             writer.binding_decl_slot = top.saved_binding_decl_slot;
                                             writer.awaiting_lex_init = top.saved_awaiting_lex_init;
                                             writer.awaiting_arrow_expr = top.saved_awaiting_arrow_expr;
@@ -1320,6 +1414,11 @@ public machine advance(
                                             writer.awaiting_for_init = top.saved_awaiting_for_init;
                                             writer.awaiting_for_test = top.saved_awaiting_for_test;
                                             writer.awaiting_for_update = top.saved_awaiting_for_update;
+                                            writer.awaiting_for_rhs = top.saved_awaiting_for_rhs;
+                                            writer.pending_for_is_of = top.saved_pending_for_is_of;
+                                            writer.for_lhs_start = top.saved_for_lhs_start;
+                                            writer.for_lhs_stop = top.saved_for_lhs_stop;
+                                            writer.for_lhs_mode = top.saved_for_lhs_mode;
                                             writer.pending_has_test = top.saved_pending_has_test;
                                             writer.pending_has_update = top.saved_pending_has_update;
                                             writer.pending_update_start = top.saved_pending_update_start;
@@ -1435,6 +1534,7 @@ public machine advance(
                                                 true -> {
                                                     _ = emit(writer, spans, Span { kind: Kind::Declare, start: start, stop: start + raw.length, target: 0 });
                                                     writer.binding_start = start;
+                                                    writer.binding_stop = start + raw.length;
                                                 },
                                                 false -> {
                                                     let is_const: u64 = match kind in |grammar|::DeclKind::Const {
@@ -1452,6 +1552,8 @@ public machine advance(
                                                         }
                                                     );
                                                     mark_scope_lex(writer, spans);
+                                                    writer.binding_start = start;
+                                                    writer.binding_stop = start + raw.length;
                                                     writer.binding_decl_slot = decl_slot;
                                                 }
                                             },
@@ -1579,6 +1681,7 @@ public machine close_concise_arrow(
                     writer.start = top.saved_start;
                     writer.active_target = top.saved_active_target;
                     writer.binding_start = top.saved_binding_start;
+                    writer.binding_stop = top.saved_binding_stop;
                     writer.binding_decl_slot = top.saved_binding_decl_slot;
                     writer.awaiting_lex_init = top.saved_awaiting_lex_init;
                     writer.awaiting_arrow_expr = top.saved_awaiting_arrow_expr;
@@ -1587,6 +1690,11 @@ public machine close_concise_arrow(
                     writer.awaiting_for_init = top.saved_awaiting_for_init;
                     writer.awaiting_for_test = top.saved_awaiting_for_test;
                     writer.awaiting_for_update = top.saved_awaiting_for_update;
+                    writer.awaiting_for_rhs = top.saved_awaiting_for_rhs;
+                    writer.pending_for_is_of = top.saved_pending_for_is_of;
+                    writer.for_lhs_start = top.saved_for_lhs_start;
+                    writer.for_lhs_stop = top.saved_for_lhs_stop;
+                    writer.for_lhs_mode = top.saved_for_lhs_mode;
                     writer.pending_has_test = top.saved_pending_has_test;
                     writer.pending_has_update = top.saved_pending_has_update;
                     writer.pending_update_start = top.saved_pending_update_start;

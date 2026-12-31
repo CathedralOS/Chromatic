@@ -345,6 +345,8 @@ public machine advance(
     let for_init: bool8 = context in |grammar|::Enclosure::ForInit;
     let for_test: bool8 = context in |grammar|::Enclosure::ForTest;
     let for_update: bool8 = context in |grammar|::Enclosure::ForUpdate;
+    let for_in_rhs: bool8 = context in |grammar|::Enclosure::ForInRhs;
+    let for_of_rhs: bool8 = context in |grammar|::Enclosure::ForOfRhs;
     let case_expr: bool8 = context in |grammar|::Enclosure::CaseExpr;
     let catch_param: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchParam) || (phase in |grammar|::Phase::CatchParamEnd);
     let func_header: bool8 = (phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::FunctionOpen) || (phase in |grammar|::Phase::FunctionParam)
@@ -365,6 +367,67 @@ public machine advance(
     let importing: bool8 = context in |grammar|::Enclosure::Import;
     let condition: bool8 = context in |grammar|::Enclosure::Condition;
     let object: bool8 = context in |grammar|::Enclosure::Object;
+    // Update ForInit metadata before pushing any nested delimiter (e.g. arr[0] or f())
+    // so simple_ident is cleared whenever anything follows the initial identifier.
+    match for_init && n > base {
+        true ->
+            match context {
+                |grammar|::Enclosure::ForInit { has_decl, kind, multi, simple_ident as _, leading_async as _ } ->
+                    match {
+                        (phase in |grammar|::Phase::ForInit) && (next in |grammar|::Phase::Binding) ->
+                            match next {
+                                |grammar|::Phase::Binding { kind as bkind } -> {
+                                    stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit {
+                                        has_decl: true,
+                                        kind: bkind,
+                                        multi: false,
+                                        simple_ident: false,
+                                        leading_async: false
+                                    };
+                                },
+                                _ -> {}
+                            },
+                        (phase in |grammar|::Phase::ForInit) && ((next in |grammar|::Phase::Reference) || (next in |grammar|::Phase::LeadingLet)) -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit {
+                                has_decl: false,
+                                kind: |grammar|::DeclKind::Var,
+                                multi: false,
+                                simple_ident: true,
+                                leading_async: raw == "async"
+                            };
+                        },
+                        starts_let -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit {
+                                has_decl: true,
+                                kind: |grammar|::DeclKind::Let,
+                                multi: multi,
+                                simple_ident: false,
+                                leading_async: false
+                            };
+                        },
+                        next in |grammar|::Phase::ForInRhs -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::ForInRhs;
+                        },
+                        next in |grammar|::Phase::ForOfRhs -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::ForOfRhs;
+                        },
+                        raw == ";" -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::ForTest;
+                        },
+                        _ -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit {
+                                has_decl: has_decl,
+                                kind: kind,
+                                multi: multi || raw == ",",
+                                simple_ident: false,
+                                leading_async: false
+                            };
+                        }
+                    },
+                _ -> {}
+            },
+        false -> {}
+    };
     match {
         arrow_expr_open ->
             match func_count < stack.functions.length {
@@ -426,7 +489,14 @@ public machine advance(
                         raw == "[" -> |grammar|::Enclosure::Member,
                         phase in |grammar|::Phase::Import -> |grammar|::Enclosure::Import { options: false },
                         next in |grammar|::Phase::Group -> |grammar|::Enclosure::Group { composite: false },
-                        phase in |grammar|::Phase::For -> |grammar|::Enclosure::ForInit { has_decl: false, kind: |grammar|::DeclKind::Var },
+                        phase in |grammar|::Phase::For ->
+                            |grammar|::Enclosure::ForInit {
+                                has_decl: false,
+                                kind: |grammar|::DeclKind::Var,
+                                multi: false,
+                                simple_ident: false,
+                                leading_async: false
+                            },
                         phase in |grammar|::Phase::While -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::While },
                         phase in |grammar|::Phase::DoConditionOpen -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::Do },
                         phase in |grammar|::Phase::Switch -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::Switch },
@@ -452,23 +522,10 @@ public machine advance(
                 false -> {}
             };
         },
-        for_init && n > base && (phase in |grammar|::Phase::ForInit) && (next in |grammar|::Phase::Binding) ->
-            match next {
-                |grammar|::Phase::Binding { kind } -> {
-                    stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit { has_decl: true, kind: kind };
-                },
-                _ -> {}
-            },
-        for_init && n > base && starts_let -> {
-            stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit { has_decl: true, kind: |grammar|::DeclKind::Let };
-        },
-        for_init && n > base && raw == ";" -> {
-            stack.frames[n - 1].kind = |grammar|::Enclosure::ForTest;
-        },
         for_test && n > base && raw == ";" -> {
             stack.frames[n - 1].kind = |grammar|::Enclosure::ForUpdate;
         },
-        n > base && ((object && raw == "}") || raw == "]" || ((group || condition || importing || for_update) && raw == ")")) -> {
+        n > base && ((object && raw == "}") || raw == "]" || ((group || condition || importing || for_update || for_in_rhs || for_of_rhs) && raw == ")")) -> {
             after.used = n - 1;
         },
         raw == "(" && current.calls < stop -> {

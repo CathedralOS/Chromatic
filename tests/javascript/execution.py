@@ -177,7 +177,7 @@ def controls():
     yield "for (;;) {}", ["limit", 0]
     yield "for () {}", ["invalid", 5]
     yield "for (a; b; c; d) {}", ["invalid", 12]
-    yield "for (var x in y) {}", ["unsupported", 11]
+    yield "for (var x in y) {}", ["unsupported", 14]
     yield "for (let i = 0; i < 3; i += 1) {}", "undefined"
     yield "try { 1; } catch (e) { 2; }", pack(">d", 1).hex()
     yield "try { throw 7; } catch (e) { e + 1; }", pack(">d", 8).hex()
@@ -1001,6 +1001,84 @@ def controls():
         ("Array.from([1], 42)", 10),
         ("[1, 2].with(2, 9)", 11),
         ("[1, 2].with(-3, 9)", 11),
+    ]:
+        yield source, ["unsupported", offset]
+    # for..of and for..in loops: arrays, sparse arrays, dynamic mutation, strings/surrogate pairs,
+    # plain objects (OrdinaryOwnPropertyKeys + live delete), null/undefined/primitives,
+    # per-iteration lexical closures, TDZ, break/continue/return/throw + try/finally.
+    for source, number in [
+        ("let s = 0; for (let x of [1, 2, 3, 4]) { s += x; } s;", 10),
+        ("let s = 0; for (const x of [10, 20, 30]) { s += x; } s;", 60),
+        ("let x = 99; for (x of [1, 2, 3]) { } x;", 3),
+        ("let x = 99; for (x of []) { } x;", 99),
+        ("let s = 0; for (let x of [1, 2, 3]); s;", 0),
+        ("let out = []; for (const ch of '') { out.push(ch); } out.length;", 0),
+        ("let n = 0; for (let k in null) { n += 1; } for (let k in undefined) { n += 1; } for (let k in 42) { n += 1; } for (let k in true) { n += 1; } n;", 0),
+        ("let fin = 0; function f() { for (let x of [1, 2, 3]) { try { if (x === 2) { break; } } finally { fin += 1; } } return fin; } f();", 2),
+        ("let fin = 0; function f() { for (let x of [1, 2, 3]) { try { if (x === 2) { continue; } } finally { fin += 1; } } return fin; } f();", 3),
+        ("1; for (let x of [10, 20]) { x; }", 20),
+        ("for (var v of [7, 8]) {} v;", 8),
+        ("let s = 0; for (const x of (() => [4, 5, 6])()) { s += x; } s;", 15),
+        ("let s = 0; for (let x /* c */ of [3, 4]) { s += x; } s;", 7),
+        ("let x = 0; let s = 0; for (x /* c */ of [3, 4]) { s += x; } s;", 7),
+    ]:
+        yield source, pack(">d", number).hex()
+    yield "1; for (let x of []) {}", "undefined"
+    for source, text in [
+        ("var last = 0; for (var x of [5, 6, 7]) { last = x; } last + ',' + x;", "7,7"),
+        ("let out = []; for (let v of [10, , 30]) { out.push(String(v)); } out.join(',');", "10,undefined,30"),
+        ("let a = [1, 2]; let out = []; for (let x of a) { if (x === 1) { a.push(3); } out.push(x); } out.join(',');", "1,2,3"),
+        ("let a = [1, 2, 3, 4]; let out = []; for (let x of a) { if (x === 2) { a.length = 2; } out.push(x); } out.join(',');", "1,2"),
+        ("let out = []; for (const ch of 'abc') { out.push(ch); } out.join('-');", "a-b-c"),
+        ("let out = []; for (const ch of '\\uD83D\\uDE00a') { out.push(ch.length); } out.join(',');", "2,1"),
+        ("let out = []; for (const ch of '\\uD83Da\\uDE00') { out.push(ch.length); } out.join(',');", "1,1,1"),
+        ("let fns = []; for (const x of [1, 2, 3]) { fns.push(() => x); } fns.map(f => f()).join(',');", "1,2,3"),
+        ("let fns = []; for (let x of [1, 2, 3]) { fns.push(() => x); x += 10; } fns.map(f => f()).join(',');", "11,12,13"),
+        ("let fns = []; for (const k in {a: 1, b: 2, c: 3}) { fns.push(() => k); } fns.map(f => f()).join(',');", "a,b,c"),
+        ("let fns = []; for (let k in {a: 1, b: 2}) { fns.push(() => k); k += '!'; } fns.map(f => f()).join(',');", "a!,b!"),
+        ("let out = []; for (let k in {b: 1, 2: 2, a: 3, 0: 4, 10: 5}) { out.push(k); } out.join(',');", "0,2,10,b,a"),
+        ("let o = {a: 1, b: 2, c: 3}; let out = []; for (let k in o) { if (k === 'a') { delete o.b; } out.push(k); } out.join(',');", "a,c"),
+        ("let out = []; for (let k in [10, , 30]) { out.push(k); } out.join(',');", "0,2"),
+        ("let a = [1, 2, 3]; let out = []; for (let k in a) { if (k === '0') { delete a[1]; } out.push(k); } out.join(',');", "0,2"),
+        ("let out = []; for (let k in 'hi') { out.push(k); } out.join(',');", "0,1"),
+        ("let out = []; for (let k in '\\uD83D\\uDE00') { out.push(k); } out.join(',');", "0,1"),
+        ("let side = 0; let out = []; for (let k in (side = 1), {x: 1, y: 2}) { out.push(k); } side + ':' + out.join(',');", "1:x,y"),
+        ("let side = 0; let out = []; for (let k in side = 2, {p: 1, q: 2}) { out.push(k); } side + ':' + out.join(',');", "2:p,q"),
+        ("let out = []; for (let x of [1, 2, 3, 4, 5]) { if (x === 2) { continue; } if (x === 4) { break; } out.push(x); } out.join(',');", "1,3"),
+        ("let out = []; for (let a of [[1, 2], [3, 4]]) { for (let b of a) { out.push(b); } } out.join(',');", "1,2,3,4"),
+        ("let out = []; for (let k in {a: [1, 2], b: [3]}) { for (let v of ({a: [1, 2], b: [3]})[k]) { out.push(k + v); } } out.join(',');", "a1,a2,b3"),
+        ("function f(arr) { let log = []; try { for (let x of arr) { if (x === 2) { return log.join(','); } log.push(x); } } finally { log.push('fin'); } return 'none'; } f([1, 2, 3]);", "1"),
+        ("let caught = ''; try { for (const x of [1, 2, 3]) { if (x === 2) { throw 'boom:' + x; } } } catch (e) { caught = e; } caught;", "boom:2"),
+        ("let x = 'outer'; let out = []; for (let x of ['a', 'b']) { out.push(x); } out.push(x); out.join(',');", "a,b,outer"),
+        ("for (var v of []) {} String(v);", "undefined"),
+        ("let out = []; for (let of of [1, 2]) { out.push(of); } out.join(',');", "1,2"),
+        ("let async = ''; let out = []; for (async in {a: 1, b: 2}) { out.push(async); } out.join(',') + ':' + async;", "a,b:b"),
+        ("for (undeclared of []) {} 'ok';", "ok"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, offset in [
+        ("for (let of [1, 2]) {}", 12),
+        ("for (async of [1, 2]) {}", 11),
+        ("'use strict'; for (let in {a: 1}) {}", 23),
+        ("for (var x = 1 of [1]) {}", 15),
+        ("for (let x = 1 in {a: 1}) {}", 15),
+        ("for (const x = 1 of [1]) {}", 17),
+        ("for (var a, b of [1]) {}", 14),
+        ("for (let x of 1, [2]) {}", 15),
+        ("for (1 of [1]) {}", 7),
+        ("for (a + b in {a: 1}) {}", 11),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("let x = [1, 2]; for (let x of x) {}", 30),
+        ("for (const x of [1]) { x = 2; }", 23),
+        ("for (let x of null) {}", 14),
+        ("for (let x of undefined) {}", 14),
+        ("for (let x of 123) {}", 14),
+        ("for (let x of {a: 1}) {}", 14),
+        ("let o = {}; for (o.x of [1]) {}", 21),
+        ("let a = []; for (a[0] in {x: 1}) {}", 22),
+        ("for (var x = 1 in {a: 1}) {}", 15),
     ]:
         yield source, ["unsupported", offset]
 
