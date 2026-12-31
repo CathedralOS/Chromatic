@@ -1,0 +1,293 @@
+use subsystems/dom/tree.omg;
+use subsystems/dom/fields.omg;
+use subsystems/css/declarations.omg;
+use subsystems/css/computed.omg;
+use subsystems/layout/blocks.omg;
+use subsystems/graphics/base64.omg;
+use subsystems/graphics/png_decode.omg;
+
+// Pure, bounded decoded image resource table for inline <img> replaced elements.
+// Decodes data:image/png;base64,... URLs into caller-provided RGBA8 storage with
+// zero ambient I/O and fail-closed Invalid/Unsupported/Limit outcomes.
+public const MAX_IMAGES: u64 = 64;
+public const DEFAULT_POOL_BYTES: u64 = 4194304;
+public const DEFAULT_PNG_SCRATCH: u64 = 131072;
+public const DEFAULT_IDAT_SCRATCH: u64 = 131072;
+public const DEFAULT_RAW_SCRATCH: u64 = 524288;
+
+public data Entry [copy] {
+    valid: bool8;
+    node_id: u64;
+    width: u32;
+    height: u32;
+    rgba_offset: u64;
+    rgba_length: u64;
+}
+
+public data Table {
+    entries: [Entry; 64];
+    count: u64;
+    pool_used: u64;
+}
+
+public data DecodeStatus [copy] {
+    case Ok;
+    case Invalid;
+    case Unsupported;
+    case Limit;
+}
+
+machine is_img_element(
+    node: |tree|::Node,
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match (node.kind in |tree|::Kind::Element) && (node.space in |tree|::Space::Html) && node.start <= node.name_end && node.name_end <= bytes.length {
+        true -> @bytes[node.start..node.name_end] == "img",
+        false -> false
+    };
+    ok
+}
+
+machine scan_has_images(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    index: u64
+) -> bool8
+    requires index <= nodes.length
+    terminates by nodes.length - index
+    reaches none
+{
+    let found: bool8 = match index == nodes.length {
+        true -> false,
+        false ->
+            match is_img_element(nodes[index], bytes) {
+                true -> true,
+                false -> scan_has_images(nodes, bytes, index + 1)
+            }
+    };
+    found
+}
+
+public machine has_images(
+    store: @|tree|::Store
+) -> bool8
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    scan_has_images(nodes, bytes, 0)
+}
+
+machine find_entry_step(
+    table: @Table,
+    node_id: u64,
+    index: u64
+) -> u64
+    requires index <= MAX_IMAGES
+    ensures result <= MAX_IMAGES
+    terminates by MAX_IMAGES - index
+    reaches none
+{
+    let res: u64 = match index == MAX_IMAGES || index >= table.count {
+        true -> MAX_IMAGES,
+        false ->
+            match table.entries[index].valid && table.entries[index].node_id == node_id {
+                true -> index,
+                false -> find_entry_step(table, node_id, index + 1)
+            }
+    };
+    res
+}
+
+public machine find_entry(
+    table: @Table,
+    node_id: u64
+) -> u64
+    ensures result <= MAX_IMAGES
+    reaches none
+{
+    find_entry_step(table, node_id, 0)
+}
+
+// Check whether any ancestor (including self if checked) hides the subtree via
+// display:none, <head>, or <template>.
+machine is_hidden_chain(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length
+    terminates by remaining
+    reaches none
+{
+    let hidden: bool8 = match {
+        id == 0 || id >= nodes.length || remaining == 0 -> false,
+        !styles[id].visited -> true,
+        styles[id].style.display in |declarations|::Display::None -> true,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            let is_inert_tag: bool8 = match (node.kind in |tree|::Kind::Element) && (node.space in |tree|::Space::Html) && node.start <= node.name_end
+                    && node.name_end <= bytes.length {
+                true -> {
+                    let name: @[u8] = @bytes[node.start..node.name_end];
+                    name == "head" || name == "template" || name == "title" || name == "style" || name == "meta" || name == "link"
+                },
+                false -> false
+            };
+            match is_inert_tag {
+                true -> true,
+                false -> is_hidden_chain(nodes, bytes, styles, node.parent, remaining - 1)
+            }
+        }
+    };
+    hidden
+}
+
+machine decode_one_img(
+    node: |tree|::Node,
+    bytes: @[u8],
+    node_id: u64,
+    boxes: @mutable [|blocks|::Box],
+    table: @mutable Table,
+    rgba_pool: @mutable [u8],
+    png_scratch: @mutable [u8],
+    idat_scratch: @mutable [u8],
+    raw_scratch: @mutable [u8]
+) -> DecodeStatus
+    requires node_id < boxes.length
+    reaches none
+{
+    let status: DecodeStatus = match {
+        node.first != 0 -> DecodeStatus::Unsupported,
+        node.name_end >= node.stop || node.stop > bytes.length -> DecodeStatus::Invalid,
+        table.count >= MAX_IMAGES -> DecodeStatus::Limit,
+        table.pool_used > rgba_pool.length -> DecodeStatus::Limit,
+        _ -> {
+            let attrs: @[u8] = @bytes[node.name_end + 1..node.stop];
+            let src_start: u64 = |fields|::value(attrs, "src", 0);
+            match src_start >= attrs.length {
+                true -> DecodeStatus::Unsupported,
+                false -> {
+                    let src_stop: u64 = |fields|::separator(attrs, src_start);
+                    match src_stop <= src_start || src_stop > attrs.length {
+                        true -> DecodeStatus::Unsupported,
+                        false -> {
+                            let src: @[u8] = @attrs[src_start..src_stop];
+                            match |base64|::parse_png_data_url(src, png_scratch) {
+                                |base64|::DataUrlOutcome::Invalid -> DecodeStatus::Invalid,
+                                |base64|::DataUrlOutcome::NotPngDataUrl -> DecodeStatus::Unsupported,
+                                |base64|::DataUrlOutcome::Limit -> DecodeStatus::Limit,
+                                |base64|::DataUrlOutcome::Ready { written as png_len } ->
+                                    match png_len > png_scratch.length {
+                                        true -> DecodeStatus::Invalid,
+                                        false -> {
+                                            let pool_off: u64 = table.pool_used;
+                                            let dst: @mutable [u8] = @mutable rgba_pool[pool_off..];
+                                            match |png_decode|::decode_rgba(@png_scratch[..png_len], idat_scratch, raw_scratch, dst) {
+                                                |png_decode|::DecodeResult::Invalid -> DecodeStatus::Invalid,
+                                                |png_decode|::DecodeResult::Unsupported -> DecodeStatus::Unsupported,
+                                                |png_decode|::DecodeResult::Limit -> DecodeStatus::Limit,
+                                                |png_decode|::DecodeResult::Ready { width, height, rgba_length } ->
+                                                    match width == 0 || height == 0 || (width as u64) > 4096 || (height as u64) > 4096 || rgba_length > rgba_pool.length - pool_off {
+                                                        true -> DecodeStatus::Limit,
+                                                        false -> {
+                                                            let slot: u64 = table.count;
+                                                            table.entries[slot] = Entry {
+                                                                valid: true,
+                                                                node_id: node_id,
+                                                                width: width,
+                                                                height: height,
+                                                                rgba_offset: pool_off,
+                                                                rgba_length: rgba_length
+                                                            };
+                                                            table.count = slot + 1;
+                                                            table.pool_used = pool_off + rgba_length;
+                                                            boxes[node_id].is_replaced = true;
+                                                            boxes[node_id].intrinsic_width = (width as u64) * 64;
+                                                            boxes[node_id].intrinsic_height = (height as u64) * 64;
+                                                            DecodeStatus::Ok
+                                                        }
+                                                    }
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+machine decode_walk(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    styles: @[|computed|::Row],
+    boxes: @mutable [|blocks|::Box],
+    table: @mutable Table,
+    rgba_pool: @mutable [u8],
+    png_scratch: @mutable [u8],
+    idat_scratch: @mutable [u8],
+    raw_scratch: @mutable [u8],
+    id: u64,
+    remaining: u64
+) -> DecodeStatus
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let status: DecodeStatus = match {
+        id == 0 -> DecodeStatus::Ok,
+        id >= nodes.length || remaining == 0 -> DecodeStatus::Invalid,
+        !styles[id].visited -> DecodeStatus::Ok,
+        _ -> {
+            let next_id: u64 = styles[id].next;
+            let node: |tree|::Node = nodes[id];
+            match is_img_element(node, bytes) && !is_hidden_chain(nodes, bytes, styles, id, nodes.length) {
+                false -> decode_walk(nodes, bytes, styles, boxes, table, rgba_pool, png_scratch, idat_scratch, raw_scratch, next_id, remaining - 1),
+                true ->
+                    match decode_one_img(node, bytes, id, boxes, table, rgba_pool, png_scratch, idat_scratch, raw_scratch) {
+                        DecodeStatus::Ok ->
+                            decode_walk(nodes, bytes, styles, boxes, table, rgba_pool, png_scratch, idat_scratch, raw_scratch, next_id, remaining - 1),
+                        DecodeStatus::Invalid -> DecodeStatus::Invalid,
+                        DecodeStatus::Unsupported -> DecodeStatus::Unsupported,
+                        DecodeStatus::Limit -> DecodeStatus::Limit
+                    }
+            }
+        }
+    };
+    status
+}
+
+// Decode all active <img> elements in the document and populate replaced intrinsic
+// sizes on `boxes`. Fails closed on unsupported URLs, malformed PNGs, or limits.
+public machine decode_document(
+    store: @|tree|::Store,
+    styles: @[|computed|::Row],
+    boxes: @mutable [|blocks|::Box],
+    table: @mutable Table,
+    rgba_pool: @mutable [u8],
+    png_scratch: @mutable [u8],
+    idat_scratch: @mutable [u8],
+    raw_scratch: @mutable [u8]
+) -> DecodeStatus
+    reaches none
+{
+    let nodes: @[|tree|::Node] = |tree|::nodes(store);
+    let bytes: @[u8] = |tree|::bytes(store);
+    let status: DecodeStatus = match nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length {
+        true -> DecodeStatus::Invalid,
+        false -> {
+            table.count = 0;
+            table.pool_used = 0;
+            decode_walk(nodes, bytes, styles, boxes, table, rgba_pool, png_scratch, idat_scratch, raw_scratch, styles[0].next, nodes.length)
+        }
+    };
+    status
+}

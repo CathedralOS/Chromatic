@@ -1295,4 +1295,17 @@ bounded caller-provided buffers, zero ambient I/O and fail-closed
   unknown critical chunks return `Unsupported`.
 - [base64.omg](../source/subsystems/graphics/base64.omg) implements WHATWG
   Infra forgiving-base64 decoding and `data:image/png;base64,...` URL parsing.
+- [image_table.omg](../source/subsystems/graphics/image_table.omg) decodes
+  active inline `<img>` PNG data URLs into bounded RGBA8 storage (up to 64
+  images and 4 MiB total pixel storage) before layout and rasterization.
+  HTML `width`/`height` dimension attributes apply as specificity-0
+  presentational hints; CSS 2.2 replaced sizing preserves intrinsic dimensions,
+  single-axis aspect ratios and `min`/`max` constraint transfer across
+  `display: block`, inline / `inline-block` and `position: absolute`/`fixed`
+  images; rasterization uses Skia-compatible 8-bit fixed-point premultiplied
+  bilinear sampling with `border-radius`, `padding`, `border`, `box-shadow`,
+  `opacity`, `visibility: hidden` and 2D axis-aligned `transform`. Missing or
+  non-PNG/remote `src` attributes fail closed with exit 65 while images inside
+  `display: none`, `<head>` or `<template>` are skipped.
+
 

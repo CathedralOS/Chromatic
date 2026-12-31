@@ -5409,3 +5409,121 @@ public machine resolve(
     };
     result
 }
+
+machine skip_html_ws(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length
+    ensures result <= bytes.length
+    terminates by bytes.length - offset
+    reaches none
+{
+    let pos: u64 = match offset == bytes.length {
+        true -> offset,
+        false -> {
+            let b: u8 = bytes[offset];
+            match b == 32 || b == 9 || b == 10 || b == 12 || b == 13 {
+                true -> skip_html_ws(bytes, offset + 1),
+                false -> offset
+            }
+        }
+    };
+    pos
+}
+
+data HtmlDimScan [copy] {
+    ok: bool8;
+    value: u64;
+    next: u64;
+}
+
+machine parse_html_digits(
+    bytes: @[u8],
+    offset: u64,
+    acc: u64,
+    had_digit: bool8
+) -> HtmlDimScan
+    requires offset <= bytes.length
+    ensures result.next <= bytes.length
+    terminates by bytes.length - offset
+    reaches none
+{
+    let res: HtmlDimScan = match offset == bytes.length {
+        true -> HtmlDimScan { ok: had_digit, value: acc, next: offset },
+        false -> {
+            let b: u8 = bytes[offset];
+            match b >= 48 && b <= 57 {
+                false -> HtmlDimScan { ok: had_digit, value: acc, next: offset },
+                true -> {
+                    let digit: u64 = (b - 48) as u64;
+                    let next_acc: u64 = match acc <= 33554428 {
+                        true -> acc * 10 + digit,
+                        false -> 33554429
+                    };
+                    parse_html_digits(bytes, offset + 1, next_acc, true)
+                }
+            }
+        }
+    };
+    res
+}
+
+// Parse HTML Living Standard section 2.4.4.4 non-negative dimension attribute
+// (used for <img> width/height presentational hints at specificity 0).
+machine parse_html_dimension(
+    bytes: @[u8]
+) -> |size|::Specified
+    reaches none
+{
+    let start: u64 = skip_html_ws(bytes, 0);
+    let scan: HtmlDimScan = parse_html_digits(bytes, start, 0, false);
+    let spec: |size|::Specified = match !scan.ok {
+        true -> |size|::Specified::Invalid,
+        false -> {
+            let is_pct: bool8 = scan.next < bytes.length && bytes[scan.next] == 37;
+            match is_pct {
+                true ->
+                    match scan.value <= 4000 {
+                        true -> |size|::Specified::Explicit {
+                                length: |size|::Length::Percent { millionths: (scan.value as u32) * 1000000u32 }
+                            },
+                        false -> |size|::Specified::Invalid
+                    },
+                false -> {
+                    let clamped_px: u32 = match scan.value > 33554428 {
+                        true -> 33554428,
+                        false -> scan.value as u32
+                    };
+                    |size|::Specified::Explicit { length: |size|::Length::Fixed { units: clamped_px * 64u32 } }
+                }
+            }
+        }
+    };
+    spec
+}
+
+// Apply HTML presentational width/height attributes before author rules at
+// specificity 0 so any CSS rule (including `* { width: auto }`) overrides them.
+public machine apply_presentational_dimensions(
+    winners: @mutable Winners,
+    width_attr: @[u8],
+    height_attr: @[u8]
+)
+    reaches none
+{
+    let w_spec: |size|::Specified = parse_html_dimension(width_attr);
+    match !(w_spec in |size|::Specified::Invalid) {
+        true -> {
+            winners.width = Dimension { value: w_spec, important: false, specificity: 0 };
+        },
+        false -> {}
+    };
+    let h_spec: |size|::Specified = parse_html_dimension(height_attr);
+    match !(h_spec in |size|::Specified::Invalid) {
+        true -> {
+            winners.height = Dimension { value: h_spec, important: false, specificity: 0 };
+        },
+        false -> {}
+    };
+}

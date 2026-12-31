@@ -127,6 +127,9 @@ public data Box [copy] {
     cursor: u64;
     glyph_start: u64;
     glyph_end: u64;
+    is_replaced: bool8;
+    intrinsic_width: u64;
+    intrinsic_height: u64;
     clip: Clip;
     content_clip: Clip;
 }
@@ -176,6 +179,215 @@ machine max_margin(
         true -> a,
         false -> b
     }
+}
+
+const MAX_INTRINSIC: u64 = 262144;
+
+data ReplacedSize [copy] {
+    ok: bool8;
+    content_width: u64;
+    content_height: u64;
+}
+
+machine scale_aspect(
+    value: u64,
+    num: u64,
+    den: u64
+) -> u64
+    requires value <= LIMIT, num > 0, num <= MAX_INTRINSIC, den > 0, den <= MAX_INTRINSIC
+    reaches none
+{
+    let scaled: u64 = (value * num + den / 2) / den;
+    transition scaled > LIMIT {
+        true -> LIMIT + 1,
+        false -> scaled
+    }
+}
+
+// Resolve content-box width and height for a replaced element with intrinsic
+// dimensions (iw, ih) per CSS 2.2 sections 10.3.2, 10.3.4, 10.4 and 10.6.2.
+machine resolve_replaced_size(
+    iw: u64,
+    ih: u64,
+    width_auto: bool8,
+    raw_cw: u64,
+    has_min_w: bool8,
+    min_cw: u64,
+    has_max_w: bool8,
+    max_cw: u64,
+    height_auto: bool8,
+    raw_ch: u64,
+    has_min_h: bool8,
+    min_ch: u64,
+    has_max_h: bool8,
+    max_ch: u64
+) -> ReplacedSize
+    requires iw > 0, iw <= MAX_INTRINSIC, ih > 0, ih <= MAX_INTRINSIC, raw_cw <= LIMIT, min_cw <= LIMIT, max_cw <= LIMIT, raw_ch <= LIMIT, min_ch <= LIMIT, max_ch <= LIMIT
+    reaches none
+{
+    let eff_min_w: u64 = match has_min_w {
+        true -> min_cw,
+        false -> 0
+    };
+    let eff_min_h: u64 = match has_min_h {
+        true -> min_ch,
+        false -> 0
+    };
+    let eff_max_w: u64 = match has_max_w {
+        true -> max_margin(max_cw, eff_min_w),
+        false -> LIMIT
+    };
+    let eff_max_h: u64 = match has_max_h {
+        true -> max_margin(max_ch, eff_min_h),
+        false -> LIMIT
+    };
+    let res: ReplacedSize = match {
+        !width_auto && !height_auto ->
+            ReplacedSize {
+                ok: true,
+                content_width: clamp_bounds(raw_cw, eff_min_w, has_max_w, eff_max_w),
+                content_height: clamp_bounds(raw_ch, eff_min_h, has_max_h, eff_max_h)
+            },
+        !width_auto && height_auto -> {
+            let cw: u64 = clamp_bounds(raw_cw, eff_min_w, has_max_w, eff_max_w);
+            let derived_h: u64 = scale_aspect(cw, ih, iw);
+            match derived_h > LIMIT {
+                true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                false -> ReplacedSize {
+                        ok: true,
+                        content_width: cw,
+                        content_height: clamp_bounds(derived_h, eff_min_h, has_max_h, eff_max_h)
+                    }
+            }
+        },
+        width_auto && !height_auto -> {
+            let ch: u64 = clamp_bounds(raw_ch, eff_min_h, has_max_h, eff_max_h);
+            let derived_w: u64 = scale_aspect(ch, iw, ih);
+            match derived_w > LIMIT {
+                true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                false -> ReplacedSize {
+                        ok: true,
+                        content_width: clamp_bounds(derived_w, eff_min_w, has_max_w, eff_max_w),
+                        content_height: ch
+                    }
+            }
+        },
+        _ -> {
+            // Both width and height are auto: CSS 2.2 section 10.4 constraint transfer table.
+            let over_w: bool8 = has_max_w && iw > eff_max_w;
+            let over_h: bool8 = has_max_h && ih > eff_max_h;
+            let under_w: bool8 = iw < eff_min_w;
+            let under_h: bool8 = ih < eff_min_h;
+            match {
+                over_w && over_h ->
+                    match eff_max_w * ih <= eff_max_h * iw {
+                        true -> {
+                            let h1: u64 = scale_aspect(eff_max_w, ih, iw);
+                            match h1 > LIMIT {
+                                true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                                false -> ReplacedSize {
+                                        ok: true,
+                                        content_width: eff_max_w,
+                                        content_height: max_margin(eff_min_h, h1)
+                                    }
+                            }
+                        },
+                        false -> {
+                            let w1: u64 = scale_aspect(eff_max_h, iw, ih);
+                            match w1 > LIMIT {
+                                true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                                false -> ReplacedSize {
+                                        ok: true,
+                                        content_width: max_margin(eff_min_w, w1),
+                                        content_height: eff_max_h
+                                    }
+                            }
+                        }
+                    },
+                over_w && under_h -> ReplacedSize {
+                        ok: true,
+                        content_width: eff_max_w,
+                        content_height: eff_min_h
+                    },
+                under_w && over_h -> ReplacedSize {
+                        ok: true,
+                        content_width: eff_min_w,
+                        content_height: eff_max_h
+                    },
+                over_w -> {
+                    let h1: u64 = scale_aspect(eff_max_w, ih, iw);
+                    match h1 > LIMIT {
+                        true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                        false -> ReplacedSize {
+                                ok: true,
+                                content_width: eff_max_w,
+                                content_height: clamp_bounds(h1, eff_min_h, has_max_h, eff_max_h)
+                            }
+                    }
+                },
+                over_h -> {
+                    let w1: u64 = scale_aspect(eff_max_h, iw, ih);
+                    match w1 > LIMIT {
+                        true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                        false -> ReplacedSize {
+                                ok: true,
+                                content_width: clamp_bounds(w1, eff_min_w, has_max_w, eff_max_w),
+                                content_height: eff_max_h
+                            }
+                    }
+                },
+                under_w && under_h ->
+                    match eff_min_w * ih >= eff_min_h * iw {
+                        true -> {
+                            let h1: u64 = scale_aspect(eff_min_w, ih, iw);
+                            match h1 > LIMIT {
+                                true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                                false -> ReplacedSize {
+                                        ok: true,
+                                        content_width: eff_min_w,
+                                        content_height: clamp_bounds(h1, eff_min_h, has_max_h, eff_max_h)
+                                    }
+                            }
+                        },
+                        false -> {
+                            let w1: u64 = scale_aspect(eff_min_h, iw, ih);
+                            match w1 > LIMIT {
+                                true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                                false -> ReplacedSize {
+                                        ok: true,
+                                        content_width: clamp_bounds(w1, eff_min_w, has_max_w, eff_max_w),
+                                        content_height: eff_min_h
+                                    }
+                            }
+                        }
+                    },
+                under_w -> {
+                    let h1: u64 = scale_aspect(eff_min_w, ih, iw);
+                    match h1 > LIMIT {
+                        true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                        false -> ReplacedSize {
+                                ok: true,
+                                content_width: eff_min_w,
+                                content_height: clamp_bounds(h1, eff_min_h, has_max_h, eff_max_h)
+                            }
+                    }
+                },
+                under_h -> {
+                    let w1: u64 = scale_aspect(eff_min_h, iw, ih);
+                    match w1 > LIMIT {
+                        true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                        false -> ReplacedSize {
+                                ok: true,
+                                content_width: clamp_bounds(w1, eff_min_w, has_max_w, eff_max_w),
+                                content_height: eff_min_h
+                            }
+                    }
+                },
+                _ -> ReplacedSize { ok: true, content_width: iw, content_height: ih }
+            }
+        }
+    };
+    res
 }
 
 machine resolve_ratio(
@@ -727,9 +939,11 @@ machine prepare(
                     true
                 },
                 |fields|::value(attrs, "hidden", 0) < attrs.length || |fields|::value(attrs, "dir", 0) < attrs.length -> false,
-                !body && name != "html" && !block(name) && !(forced_box && inline_box_tag(name)) -> false,
+                !body && name != "html" && !block(name) && !(forced_box && inline_box_tag(name)) && !(name == "img" && box.is_replaced && (style.style.display in |declarations|::Display::Block)) ->
+                    false,
                 parent.content_x > LIMIT || parent.content_width > LIMIT || parent.content_height > LIMIT -> false,
                 _ -> {
+                    let is_rep: bool8 = name == "img" && box.is_replaced;
                     let avail: u64 = parent.content_width;
                     let ml_auto: bool8 = style.style.margin_left in |size|::Length::Auto;
                     let mr_auto: bool8 = style.style.margin_right in |size|::Length::Auto;
@@ -839,8 +1053,6 @@ machine prepare(
                                                         false -> raw_max_w
                                                     }
                                             };
-                                            let content_width: u64 = clamp_bounds(tentative_w, min_content_w, has_max_w, max_content_w);
-                                            let clamped_w: bool8 = content_width != tentative_w;
                                             let min_content_h: u64 = match has_min_h {
                                                 false -> 0,
                                                 true ->
@@ -865,11 +1077,45 @@ machine prepare(
                                                         false -> raw_h
                                                     }
                                             };
-                                            let content_height: u64 = match definite_h {
-                                                false -> 0,
-                                                true -> clamp_bounds(raw_content_h, min_content_h, has_max_h, max_content_h)
+                                            let rep: ReplacedSize = match is_rep {
+                                                false ->
+                                                    ReplacedSize {
+                                                        ok: true,
+                                                        content_width: clamp_bounds(tentative_w, min_content_w, has_max_w, max_content_w),
+                                                        content_height: match definite_h {
+                                                            false -> 0,
+                                                            true -> clamp_bounds(raw_content_h, min_content_h, has_max_h, max_content_h)
+                                                        }
+                                                    },
+                                                true ->
+                                                    match box.intrinsic_width == 0 || box.intrinsic_width > MAX_INTRINSIC || box.intrinsic_height == 0
+                                                            || box.intrinsic_height > MAX_INTRINSIC {
+                                                        true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                                                        false ->
+                                                            resolve_replaced_size(
+                                                                box.intrinsic_width,
+                                                                box.intrinsic_height,
+                                                                width_auto,
+                                                                tentative_w,
+                                                                has_min_w,
+                                                                min_content_w,
+                                                                has_max_w,
+                                                                max_content_w,
+                                                                !definite_h,
+                                                                raw_content_h,
+                                                                has_min_h,
+                                                                min_content_h,
+                                                                has_max_h,
+                                                                max_content_h
+                                                            )
+                                                    }
                                             };
-                                            match content_width + inset_h > LIMIT || content_height + inset_v > LIMIT || min_content_h + inset_v > LIMIT {
+                                            let content_width: u64 = rep.content_width;
+                                            let content_height: u64 = rep.content_height;
+                                            let final_definite_h: bool8 = definite_h || is_rep;
+                                            let clamped_w: bool8 = is_rep || content_width != tentative_w;
+                                            match !rep.ok || content_width > LIMIT || content_height > LIMIT || content_width + inset_h > LIMIT
+                                                    || content_height + inset_v > LIMIT || min_content_h + inset_v > LIMIT {
                                                 true -> false,
                                                 false -> {
                                                     let border_width: u64 = content_width + inset_h;
@@ -890,7 +1136,7 @@ machine prepare(
                                                             let content_x: u64 = x + inset_left;
                                                             box.width = border_width;
                                                             box.content_width = content_width;
-                                                            box.definite_height = definite_h;
+                                                            box.definite_height = final_definite_h;
                                                             box.content_height = content_height;
                                                             box.min_content_height = min_content_h;
                                                             box.has_max_height = has_max_h;
@@ -1072,9 +1318,10 @@ machine prepare_abs(
                     true
                 },
                 |fields|::value(attrs, "hidden", 0) < attrs.length || |fields|::value(attrs, "dir", 0) < attrs.length -> false,
-                !body && name != "html" && !block(name) && !(forced_box && inline_box_tag(name)) -> false,
+                !body && name != "html" && !block(name) && !(forced_box && inline_box_tag(name)) && !(name == "img" && box.is_replaced) -> false,
                 cb_box.width > LIMIT || cb_box.height > LIMIT || cb_box.content_height > LIMIT || cb_box.pad_top > LIMIT || cb_box.pad_bottom > LIMIT -> false,
                 _ -> {
+                    let is_rep: bool8 = name == "img" && box.is_replaced;
                     let cb_bl: u64 = match cb_id == 0 {
                         true -> 0,
                         false -> cb_style.border_left_width as u64
@@ -1135,7 +1382,7 @@ machine prepare_abs(
                                             let inset_v: u64 = inset_top + inset_bottom;
                                             let border_box: bool8 = style.style.box_sizing in |declarations|::BoxSizing::BorderBox;
                                             let width_auto: bool8 = style.style.width in |size|::Length::Auto;
-                                            let shrink_w: bool8 = width_auto && (!left_set || !right_set);
+                                            let shrink_w: bool8 = !is_rep && width_auto && (!left_set || !right_set);
                                             let shrink_ok: bool8 = !shrink_w || is_empty_element(nodes, bytes, styles, node.first, nodes.length);
                                             let raw_w: u64 = resolve_length(style.style.width, cb_w, viewport_width, viewport_height);
                                             let has_min_w: bool8 = !(style.style.min_width in |size|::Length::Auto);
@@ -1149,10 +1396,11 @@ machine prepare_abs(
                                                 true -> resolve_length(style.style.max_width, cb_w, viewport_width, viewport_height)
                                             };
                                             let abs_auto_h_cb: bool8 = !cb_h_def && (|size|::has_percent(style.style.height) || |size|::has_percent(style.style.min_height)
-                                                || |size|::has_percent(style.style.max_height) || ((style.style.height in |size|::Length::Auto)
+                                                || |size|::has_percent(style.style.max_height) || (!is_rep && (style.style.height in |size|::Length::Auto)
                                                 && top_set && bottom_set));
                                             let explicit_h: bool8 = !(style.style.height in |size|::Length::Auto) && (cb_h_def || !|size|::has_percent(style.style.height));
-                                            let stretch_h_now: bool8 = (style.style.height in |size|::Length::Auto) && cb_h_def && top_set && bottom_set;
+                                            let stretch_h_now: bool8 = !is_rep && (style.style.height in |size|::Length::Auto) && cb_h_def && top_set
+                                                && bottom_set;
                                             let definite_h: bool8 = explicit_h || stretch_h_now;
                                             let top_val_now: u64 = match cb_h_def {
                                                 true -> resolve_length(style.style.top, cb_h_raw, viewport_width, viewport_height),
@@ -1202,8 +1450,6 @@ machine prepare_abs(
                                                                 false -> raw_max_w
                                                             }
                                                     };
-                                                    let content_width: u64 = clamp_bounds(tentative_w, min_content_w, has_max_w, max_content_w);
-                                                    let clamped_w: bool8 = !width_auto || content_width != tentative_w;
                                                     let min_content_h: u64 = match has_min_h {
                                                         false -> 0,
                                                         true ->
@@ -1229,16 +1475,50 @@ machine prepare_abs(
                                                         stretch_h_now -> clamp_sub(clamp_sub(cb_h_raw, top_val_now + bot_val_now + mt + mb), inset_v),
                                                         _ -> 0
                                                     };
-                                                    let content_height: u64 = match definite_h {
-                                                        false -> 0,
-                                                        true -> clamp_bounds(raw_content_h, min_content_h, has_max_h, max_content_h)
+                                                    let rep: ReplacedSize = match is_rep {
+                                                        false ->
+                                                            ReplacedSize {
+                                                                ok: true,
+                                                                content_width: clamp_bounds(tentative_w, min_content_w, has_max_w, max_content_w),
+                                                                content_height: match definite_h {
+                                                                    false -> 0,
+                                                                    true -> clamp_bounds(raw_content_h, min_content_h, has_max_h, max_content_h)
+                                                                }
+                                                            },
+                                                        true ->
+                                                            match box.intrinsic_width == 0 || box.intrinsic_width > MAX_INTRINSIC || box.intrinsic_height == 0
+                                                                    || box.intrinsic_height > MAX_INTRINSIC {
+                                                                true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                                                                false ->
+                                                                    resolve_replaced_size(
+                                                                        box.intrinsic_width,
+                                                                        box.intrinsic_height,
+                                                                        width_auto,
+                                                                        tentative_w,
+                                                                        has_min_w,
+                                                                        min_content_w,
+                                                                        has_max_w,
+                                                                        max_content_w,
+                                                                        !explicit_h,
+                                                                        raw_content_h,
+                                                                        has_min_h,
+                                                                        min_content_h,
+                                                                        has_max_h,
+                                                                        max_content_h
+                                                                    )
+                                                            }
                                                     };
-                                                    match content_width + inset_h > LIMIT || content_height + inset_v > LIMIT || min_content_h + inset_v > LIMIT {
+                                                    let content_width: u64 = rep.content_width;
+                                                    let content_height: u64 = rep.content_height;
+                                                    let final_definite_h: bool8 = definite_h || is_rep;
+                                                    let clamped_w: bool8 = is_rep || !width_auto || content_width != tentative_w;
+                                                    match !rep.ok || content_width > LIMIT || content_height > LIMIT || content_width + inset_h > LIMIT
+                                                            || content_height + inset_v > LIMIT || min_content_h + inset_v > LIMIT {
                                                         true -> false,
                                                         false -> {
                                                             box.width = content_width + inset_h;
                                                             box.content_width = content_width;
-                                                            box.definite_height = definite_h;
+                                                            box.definite_height = final_definite_h;
                                                             box.content_height = content_height;
                                                             box.min_content_height = min_content_h;
                                                             box.has_max_height = has_max_h;
@@ -4168,18 +4448,19 @@ data ShrinkResult [copy] {
 machine ib_has_inline_block_child(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
+    boxes: @[Box],
     child: u64,
     remaining: u64
 ) -> bool8
-    requires nodes.length == styles.length
+    requires nodes.length == styles.length, nodes.length == boxes.length
     terminates by remaining
     reaches none
 {
     let found: bool8 = match {
         child == 0 || child >= nodes.length || remaining == 0 -> false,
-        (nodes[child].kind in |tree|::Kind::Element) && styles[child].visited && !is_out_of_flow(styles[child].style.position) && (styles[child].style.display in |declarations|::Display::InlineBlock) ->
+        (nodes[child].kind in |tree|::Kind::Element) && styles[child].visited && !is_out_of_flow(styles[child].style.position) && ((styles[child].style.display in |declarations|::Display::InlineBlock) || (boxes[child].is_replaced && (styles[child].style.display in |declarations|::Display::Default))) ->
             true,
-        _ -> ib_has_inline_block_child(nodes, styles, nodes[child].next, remaining - 1)
+        _ -> ib_has_inline_block_child(nodes, styles, boxes, nodes[child].next, remaining - 1)
     };
     found
 }
@@ -4510,11 +4791,13 @@ machine gather_ib_children(
                                 fixture,
                                 remaining - 1
                             ),
-                        !(style.style.display in |declarations|::Display::InlineBlock) -> fail,
+                        !(style.style.display in |declarations|::Display::InlineBlock) && !(name == "img" && boxes[child].is_replaced && (style.style.display in |declarations|::Display::Default)) ->
+                            fail,
                         |fields|::value(attrs, "hidden", 0) < attrs.length || |fields|::value(attrs, "dir", 0) < attrs.length -> fail,
-                        !body && name != "html" && !block(name) && !inline_box_tag(name) -> fail,
+                        !body && name != "html" && !block(name) && !inline_box_tag(name) && !(name == "img" && boxes[child].is_replaced) -> fail,
                         count >= |inline_block|::MAX_ITEMS || parent.content_x > LIMIT || parent.content_width > LIMIT || parent.content_height > LIMIT -> fail,
                         _ -> {
+                            let is_rep: bool8 = name == "img" && boxes[child].is_replaced;
                             let avail: u64 = parent.content_width;
                             let ml: u64 = match style.style.margin_left in |size|::Length::Auto {
                                 true -> 0,
@@ -4557,7 +4840,7 @@ machine gather_ib_children(
                                             let inset_v: u64 = inset_top + inset_bottom;
                                             let border_box: bool8 = style.style.box_sizing in |declarations|::BoxSizing::BorderBox;
                                             let width_auto: bool8 = style.style.width in |size|::Length::Auto;
-                                            let shrink: ShrinkResult = match width_auto {
+                                            let shrink: ShrinkResult = match width_auto && !is_rep {
                                                 false -> ShrinkResult { ok: true, width: 0 },
                                                 true -> {
                                                     let avail_c: u64 = clamp_sub(clamp_sub(avail, ml + mr), inset_h);
@@ -4639,7 +4922,6 @@ machine gather_ib_children(
                                                                 false -> raw_max_w
                                                             }
                                                     };
-                                                    let content_w: u64 = clamp_bounds(tentative_cw, min_cw, has_max_w, max_cw);
                                                     let min_ch: u64 = match has_min_h {
                                                         false -> 0,
                                                         true ->
@@ -4664,11 +4946,44 @@ machine gather_ib_children(
                                                                 false -> raw_h
                                                             }
                                                     };
-                                                    let content_h: u64 = match definite_h {
-                                                        false -> 0,
-                                                        true -> clamp_bounds(raw_ch, min_ch, has_max_h, max_ch)
+                                                    let child_iw: u64 = boxes[child].intrinsic_width;
+                                                    let child_ih: u64 = boxes[child].intrinsic_height;
+                                                    let rep: ReplacedSize = match is_rep {
+                                                        false ->
+                                                            ReplacedSize {
+                                                                ok: true,
+                                                                content_width: clamp_bounds(tentative_cw, min_cw, has_max_w, max_cw),
+                                                                content_height: match definite_h {
+                                                                    false -> 0,
+                                                                    true -> clamp_bounds(raw_ch, min_ch, has_max_h, max_ch)
+                                                                }
+                                                            },
+                                                        true ->
+                                                            match child_iw == 0 || child_iw > MAX_INTRINSIC || child_ih == 0 || child_ih > MAX_INTRINSIC {
+                                                                true -> ReplacedSize { ok: false, content_width: 0, content_height: 0 },
+                                                                false ->
+                                                                    resolve_replaced_size(
+                                                                        child_iw,
+                                                                        child_ih,
+                                                                        width_auto,
+                                                                        tentative_cw,
+                                                                        has_min_w,
+                                                                        min_cw,
+                                                                        has_max_w,
+                                                                        max_cw,
+                                                                        !definite_h,
+                                                                        raw_ch,
+                                                                        has_min_h,
+                                                                        min_ch,
+                                                                        has_max_h,
+                                                                        max_ch
+                                                                    )
+                                                            }
                                                     };
-                                                    match content_w > LIMIT - inset_h || content_h > LIMIT - inset_v || min_ch > LIMIT - inset_v
+                                                    let content_w: u64 = rep.content_width;
+                                                    let content_h: u64 = rep.content_height;
+                                                    let final_definite_h: bool8 = definite_h || is_rep;
+                                                    match !rep.ok || content_w > LIMIT - inset_h || content_h > LIMIT - inset_v || min_ch > LIMIT - inset_v
                                                             || content_w + inset_h > LIMIT - ml || content_w + inset_h + ml > LIMIT - mr {
                                                         true -> fail,
                                                         false -> {
@@ -4676,7 +4991,7 @@ machine gather_ib_children(
                                                             let outer_w: u64 = border_w + ml + mr;
                                                             boxes[child].width = border_w;
                                                             boxes[child].content_width = content_w;
-                                                            boxes[child].definite_height = definite_h;
+                                                            boxes[child].definite_height = final_definite_h;
                                                             boxes[child].content_height = content_h;
                                                             boxes[child].min_content_height = min_ch;
                                                             boxes[child].has_max_height = has_max_h;
@@ -4788,7 +5103,7 @@ machine prepare_ib_children(
     requires container_id < nodes.length, nodes.length == styles.length, nodes.length == boxes.length, viewport_width <= LIMIT, viewport_height <= LIMIT
     reaches none
 {
-    let has_ib: bool8 = ib_has_inline_block_child(nodes, styles, nodes[container_id].first, nodes.length);
+    let has_ib: bool8 = ib_has_inline_block_child(nodes, styles, @boxes[..], nodes[container_id].first, nodes.length);
     let ok: bool8 = match !has_ib {
         true -> true,
         false -> {
@@ -6511,7 +6826,7 @@ machine place_abs_offsets(
     let vh: u64 = boxes[0].height;
     let ok: bool8 = match {
         parent >= boxes.length || cb_id >= boxes.length || vw > LIMIT || vh > LIMIT -> false,
-        box.width > LIMIT || box.height > LIMIT || box.content_x > LIMIT || box.pad_top > LIMIT || box.pad_bottom > LIMIT -> false,
+        box.width > LIMIT || box.height > LIMIT || box.content_height > LIMIT || box.content_x > LIMIT || box.pad_top > LIMIT || box.pad_bottom > LIMIT -> false,
         box.margin_left > LIMIT || box.margin_right > LIMIT || box.margin_top > LIMIT || box.margin_bottom > LIMIT -> false,
         box.auto_content_height > LIMIT || box.min_content_height > LIMIT || box.max_content_height > LIMIT -> false,
         _ -> {
@@ -6609,6 +6924,7 @@ machine place_abs_offsets(
                                             }
                                     };
                                     let tentative_ch: u64 = match {
+                                        box.is_replaced -> box.content_height,
                                         !h_auto ->
                                             match border_box {
                                                 true -> clamp_sub(raw_h, inset_v),
@@ -6617,8 +6933,11 @@ machine place_abs_offsets(
                                         top_set && bottom_set -> clamp_sub(clamp_sub(cb_h, top_val + bottom_val + box.margin_top + box.margin_bottom), inset_v),
                                         _ -> box.auto_content_height
                                     };
-                                    let content_h: u64 = clamp_bounds(tentative_ch, min_ch, has_max_h, max_ch);
-                                    let clamped_h: bool8 = !h_auto || content_h != tentative_ch;
+                                    let content_h: u64 = match box.is_replaced {
+                                        true -> box.content_height,
+                                        false -> clamp_bounds(tentative_ch, min_ch, has_max_h, max_ch)
+                                    };
+                                    let clamped_h: bool8 = box.is_replaced || !h_auto || content_h != tentative_ch;
                                     match content_h > LIMIT || content_h + inset_v > LIMIT {
                                         true -> false,
                                         false -> {

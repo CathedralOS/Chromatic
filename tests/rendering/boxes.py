@@ -873,6 +873,94 @@ class BlockTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(boxes(source, psi=psi)[2:], expected)
 
+    def test_img_replaced_layout(self):
+        import base64
+        import struct
+        import zlib
+
+        def make_png_url(w, h, rgba, *, interlace=0):
+            def chunk(kind, payload):
+                crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+                return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+            raw = bytearray()
+            for y in range(h):
+                raw.append(0)
+                raw.extend(rgba[y * w * 4:(y + 1) * w * 4])
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, interlace)
+            png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
+            return "data:image/png;base64," + base64.b64encode(png).decode()
+
+        url8x4 = make_png_url(8, 4, bytes([220, 40, 60, 255] * 32))
+        interlaced = make_png_url(2, 2, bytes([255, 0, 0, 255] * 4), interlace=1)
+
+        source = DOCTYPE + f"""
+            <style>
+              html, body {{ margin: 0; padding: 0; }}
+              .b {{ display: block; }}
+              .row {{ font-size: 0; width: 80px; text-align: center; }}
+              .wrap {{ position: relative; width: 120px; height: 80px; }}
+            </style>
+            <img class=b src="{url8x4}">
+            <img class=b style="width:24px" src="{url8x4}">
+            <img class=b style="height:20px" src="{url8x4}">
+            <img class=b width="16" height="12" src="{url8x4}">
+            <img class=b width="16" height="12" style="width:auto" src="{url8x4}">
+            <img class=b style="width:32px;padding:4px;border:2px solid #000;box-sizing:border-box" src="{url8x4}">
+            <img class=b style="max-width:4px" src="{url8x4}">
+            <img class=b style="min-height:12px" src="{url8x4}">
+            <img class=b style="width:16px;margin:0 auto" src="{url8x4}">
+            <div class=row><img style="vertical-align:top" src="{url8x4}"><img style="width:16px;vertical-align:bottom" src="{url8x4}"></div>
+            <div class=wrap>
+              <img style="position:absolute;left:10px;top:10px;width:24px" src="{url8x4}">
+              <img style="position:absolute;right:10px;bottom:10px;width:16px;transform:translate(-4px,-4px) scale(2)" src="{url8x4}">
+            </div>
+            <img style="display:none" src="https://example.invalid/ignored.png">"""
+
+        # Exact 1/64-px coordinates verified against Chrome 158:
+        # 1) intrinsic 8x4 at (0,0)
+        # 2) width:24px -> 24x12 at (0,4)
+        # 3) height:20px -> 40x20 at (0,16)
+        # 4) width=16 height=12 -> 16x12 at (0,36)
+        # 5) width=16 height=12 style=width:auto -> 24x12 at (0,48)
+        # 6) border-box 32px with 4px pad + 2px border -> content 20x10 -> border-box 32x22 at (0,60)
+        # 7) max-width:4px -> 4x2 at (0,82)
+        # 8) min-height:12px -> 24x12 at (0,84)
+        # 9) width:16px margin:0 auto in 800px -> (392,96,16,8)
+        # 10) .row (0,104,80,8) with centered 8x4 + 16x8 -> x=28..36 (top, y=104) and x=36..52 (bottom, y=104)
+        # 11) .wrap (0,112,120,80) with abs (10,122,24,12) and transformed abs (82,166,32,16)
+        expected = [
+            ["img", 0, 0, 512, 256],
+            ["img", 0, 256, 1536, 768],
+            ["img", 0, 1024, 2560, 1280],
+            ["img", 0, 2304, 1024, 768],
+            ["img", 0, 3072, 1536, 768],
+            ["img", 0, 3840, 2048, 1408],
+            ["img", 0, 5248, 256, 128],
+            ["img", 0, 5376, 1536, 768],
+            ["img", 25088, 6144, 1024, 512],
+            ["div", 0, 6656, 5120, 512],
+            ["img", 1792, 6656, 512, 256],
+            ["img", 2304, 6656, 1024, 512],
+            ["div", 0, 7168, 7680, 5120],
+            ["img", 640, 7808, 1536, 768],
+            ["img", 5248, 10624, 2048, 1024],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi)[2:], expected)
+
+        # Fail-closed refusals (exit 65, zero stdout): missing src, remote URL, corrupt base64, interlaced PNG.
+        for bad in (
+            DOCTYPE + '<img style="display:block">',
+            DOCTYPE + '<img style="display:block" src="https://example.invalid/a.png">',
+            DOCTYPE + '<img style="display:block" src="data:image/png;base64,!!!not-base64!!!">',
+            DOCTYPE + f'<img style="display:block" src="{interlaced}">',
+        ):
+            proc = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT, input=bad.encode(), stdout=PIPE, timeout=10)
+            self.assertEqual(proc.returncode, 65)
+            self.assertEqual(proc.stdout, b"")
+
 
 if __name__ == "__main__":
     unittest.main()
+
