@@ -457,9 +457,40 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(px(10, 150), BLUE)
         self.assertEqual(px(45, 150), RED)
 
+    def test_visibility_and_font_relative_units(self):
+        # visibility: hidden suppresses own background/border while preserving layout space
+        # and allowing a visibility: visible descendant to paint.
+        pixels = paint("""
+            <style>
+              * { margin: 0; padding: 0; }
+              html { font-size: 20px; background: #ffffff; }
+              #parent { visibility: hidden; width: 10rem; height: 5rem; background: #ff0000; border: 0.25rem solid #0000ff; }
+              #child { visibility: visible; width: 4rem; height: 2rem; margin: 1rem; background: #00aa00; }
+              #after { width: 5rem; height: 2rem; background: #0000ff; }
+            </style>
+            <div id=parent><div id=child></div></div>
+            <div id=after></div>""")
+        px = lambda buf, x, y: buf[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3]
+        # Parent border (x=2, y=2) and background (x=10, y=10) stay white (hidden).
+        self.assertEqual(px(pixels, 2, 2), WHITE)
+        self.assertEqual(px(pixels, 10, 10), WHITE)
+        # Child inside hidden parent (x=5+20=25..105, y=5+20=25..65) paints green.
+        self.assertEqual(px(pixels, 40, 40), b"\x00\xaa\x00")
+        # Sibling after hidden parent starts at y = 5 + 100 + 5 = 110 (layout preserved).
+        self.assertEqual(px(pixels, 10, 105), WHITE)
+        self.assertEqual(px(pixels, 10, 115), BLUE)
+        # Root html visibility:hidden preserves canvas background while suppressing root border.
+        p2 = paint(
+            "<html style='visibility:hidden;background:#224466;border:10px solid #ff0000'>"
+            "<body style='margin:0'><div style='visibility:visible;width:2rem;height:2rem;background:#33aa55'></div></body></html>"
+        )
+        self.assertEqual(px(p2, 20, 20), b"\x33\xaa\x55")
+        self.assertEqual(px(p2, 2, 2), b"\x22\x44\x66")
+        self.assertEqual(px(p2, 100, 100), b"\x22\x44\x66")
+
     def test_reject_without_output(self):
         nested_layers = "<div style='opacity:0.5'>" * 9 + "</div>" * 9
-        for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
+        for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50ch'>",
                        DOCTYPE + "<div style='margin:-2px'>",
                        DOCTYPE + "<div style='padding:-2px'>",
                        DOCTYPE + "<div style='box-sizing:invalid'>",
@@ -487,12 +518,15 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='z-index:1.5'>",
                        DOCTYPE + "<body style='margin:0'><div style='position:relative;right:10px;width:20px;height:20px'></div></body>",
                        DOCTYPE + "<body style='margin:0'><div style='position:absolute;top:0;left:0'><div style='width:20px;height:20px'></div></div></body>",
-                       DOCTYPE + "<style>div{--u:25em;width:var(--u)}</style><div></div>",
+                       DOCTYPE + "<style>div{--u:25ch;width:var(--u)}</style><div></div>",
                        DOCTYPE + "<style>div{--u:revert;color:var(--u, red)}</style><div></div>",
                        DOCTYPE + "<style>div{--n:10;width:var(--n)px}</style><div></div>",
                        DOCTYPE + "<div style='opacity:50px'>",
                        DOCTYPE + "<div style='opacity:auto'>",
                        DOCTYPE + "<div style='opacity:0.5 0.5'>",
+                       DOCTYPE + "<div style='font-size:-1px'>",
+                       DOCTYPE + "<div style='font-size:10vw'>",
+                       DOCTYPE + "<div style='visibility:collapse'>",
                        DOCTYPE + "<div style='width:calc(10px+20px)'>",
                        DOCTYPE + "<div style='width:calc(10px * 2px)'>",
                        DOCTYPE + "<div style='width:calc(10px / 0)'>",

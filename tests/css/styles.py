@@ -55,7 +55,7 @@ class StyleTests(unittest.TestCase):
                          [row("html"), row("head"), row("frameset"), row("frame")])
 
     def test_rejected_and_duplicate_attributes(self):
-        source = ('<div style="color:red; width:10em" style="color:blue">'
+        source = ('<div style="color:red; width:10ch" style="color:blue">'
                   '<span style="color:invalid"></span><b style="color:&#35;1234"></b>'
                   '<i style="color:#FFF; color:blue !bad"></i></div>')
         self.assertEqual(styles(source)[3:], [

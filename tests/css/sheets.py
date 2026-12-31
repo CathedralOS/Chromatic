@@ -345,7 +345,7 @@ class EmbeddedRules(unittest.TestCase):
 
     def test_unsupported_sheets_emit_nothing(self):
         invalid = [
-            "div{", "div", "}div{color:red}", "div{width:25em}", "div{color:prose}",
+            "div{", "div", "}div{color:red}", "div{width:25ch}", "div{color:prose}",
             "div{.red{color:red}}", "@import 'x';",
             "@supports (display:flex){div{color:red}}", "@keyframes k{}",
             "@media speech{div{color:red}}",
@@ -357,7 +357,7 @@ class EmbeddedRules(unittest.TestCase):
             "@media screen and (width:800px) or (height:600px){div{color:red}}",
             "@media screen{div{color:red}",
             "@media screen,{div{color:red}}",
-            "@media print{div{width:25em}}",
+            "@media print{div{width:25ch}}",
             "div:not(){color:red}", "div:is(.x > .y){color:red}",
             ":where(::before){color:red}", "div:is(.x{color:red}", "div:not(:checked){color:red}",
             "p:first-child{color:blue}",

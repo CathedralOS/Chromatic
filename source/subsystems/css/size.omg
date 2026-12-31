@@ -15,7 +15,9 @@ public data Length [copy] {
     case Vh(millionths: u32);
     case Vmin(millionths: u32);
     case Vmax(millionths: u32);
-    case Calc(px: i32, pct: i32, vw: i32, vh: i32, vmin: i32, vmax: i32);
+    case Em(millionths: u32);
+    case Rem(millionths: u32);
+    case Calc(px: i32, pct: i32, vw: i32, vh: i32, vmin: i32, vmax: i32, em: i32, rem: i32);
 }
 
 public machine has_percent(
@@ -39,8 +41,8 @@ public data Specified [copy] {
 // Blink's largest observed integral CSS px width on the pinned revision.
 const MAX_PX: u32 = 33554428;
 
-// Cap relative units at 4000% / 4000vw / 4000vh / 4000vmin / 4000vmax so scaled
-// millionths fit in u32 and multiply safely by any layout coordinate <= 2147483647.
+// Cap relative units at 4000% / 4000vw / 4000vh / 4000vmin / 4000vmax / 4000em / 4000rem
+// so scaled millionths fit in u32 and multiply safely by any layout coordinate <= 2147483647.
 const MAX_RELATIVE: u32 = 4000;
 const MAX_CALC_REL: i64 = 2000000000;
 
@@ -52,6 +54,8 @@ data Unit [copy] {
     case Vh;
     case Vmin;
     case Vmax;
+    case Em;
+    case Rem;
     case Pt;
     case Pc;
     case In;
@@ -171,6 +175,8 @@ machine finish(
                 Unit::Vh -> Specified::Explicit { length: Length::Vh { millionths: scaled } },
                 Unit::Vmin -> Specified::Explicit { length: Length::Vmin { millionths: scaled } },
                 Unit::Vmax -> Specified::Explicit { length: Length::Vmax { millionths: scaled } },
+                Unit::Em -> Specified::Explicit { length: Length::Em { millionths: scaled } },
+                Unit::Rem -> Specified::Explicit { length: Length::Rem { millionths: scaled } },
                 _ -> Specified::Invalid
             }
         }
@@ -225,7 +231,7 @@ machine calc_to_specified(
 ) -> Specified
     reaches none
 {
-    let has_rel: bool8 = val.pct != 0 || val.vw != 0 || val.vh != 0 || val.vmin != 0 || val.vmax != 0;
+    let has_rel: bool8 = val.pct != 0 || val.vw != 0 || val.vh != 0 || val.vmin != 0 || val.vmax != 0 || val.em != 0 || val.rem != 0;
     let max_px_i64: i64 = (MAX_PX as i64) * 64;
     let result: Specified = match val.px < -1000000000000 || val.px > 1000000000000 {
         true -> Specified::Invalid,
@@ -247,7 +253,8 @@ machine calc_to_specified(
                 false ->
                     match px_units >= -max_px_i64 && px_units <= max_px_i64 && val.pct >= -MAX_CALC_REL && val.pct <= MAX_CALC_REL && val.vw >= -MAX_CALC_REL
                             && val.vw <= MAX_CALC_REL && val.vh >= -MAX_CALC_REL && val.vh <= MAX_CALC_REL && val.vmin >= -MAX_CALC_REL && val.vmin <= MAX_CALC_REL
-                            && val.vmax >= -MAX_CALC_REL && val.vmax <= MAX_CALC_REL {
+                            && val.vmax >= -MAX_CALC_REL && val.vmax <= MAX_CALC_REL && val.em >= -MAX_CALC_REL && val.em <= MAX_CALC_REL && val.rem >= -MAX_CALC_REL
+                            && val.rem <= MAX_CALC_REL {
                         true ->
                             Specified::Explicit {
                                 length: Length::Calc {
@@ -256,7 +263,9 @@ machine calc_to_specified(
                                     vw: val.vw as i32,
                                     vh: val.vh as i32,
                                     vmin: val.vmin as i32,
-                                    vmax: val.vmax as i32
+                                    vmax: val.vmax as i32,
+                                    em: val.em as i32,
+                                    rem: val.rem as i32
                                 }
                             },
                         false -> Specified::Invalid
@@ -276,6 +285,17 @@ machine match_tail4(
 {
     input.length >= 4 && |ascii|::lower(input[input.length - 4]) == word[0] && |ascii|::lower(input[input.length - 3]) == word[1] && |ascii|::lower(input[input.length - 2]) == word[2]
         && |ascii|::lower(input[input.length - 1]) == word[3]
+}
+
+machine match_tail3(
+    input: @[u8],
+    a: u8,
+    b: u8,
+    c: u8
+) -> bool8
+    reaches none
+{
+    input.length >= 3 && |ascii|::lower(input[input.length - 3]) == a && |ascii|::lower(input[input.length - 2]) == b && |ascii|::lower(input[input.length - 1]) == c
 }
 
 machine match_tail2(
@@ -306,6 +326,8 @@ machine numeric_mode(
             let q_unit: bool8 = length >= 1 && |ascii|::lower(input[length - 1]) == 113;
             let vmin: bool8 = match_tail4(input, "vmin");
             let vmax: bool8 = match_tail4(input, "vmax");
+            let rem_u: bool8 = match_tail3(input, 114, 101, 109);
+            let em_u: bool8 = !rem_u && match_tail2(input, 101, 109);
             let px: bool8 = match_tail2(input, 112, 120);
             let vw: bool8 = match_tail2(input, 118, 119);
             let vh: bool8 = match_tail2(input, 118, 104);
@@ -317,6 +339,8 @@ machine numeric_mode(
             let unit: Unit = match {
                 vmin -> Unit::Vmin,
                 vmax -> Unit::Vmax,
+                rem_u -> Unit::Rem,
+                em_u -> Unit::Em,
                 percent -> Unit::Percent,
                 px -> Unit::Px,
                 vw -> Unit::Vw,
@@ -331,8 +355,9 @@ machine numeric_mode(
             };
             let stop: u64 = match {
                 (vmin || vmax) && length >= 4 -> length - 4,
+                rem_u && length >= 3 -> length - 3,
                 (percent || q_unit) && length >= 1 -> length - 1,
-                (px || vw || vh || pt || pc || in_u || cm || mm) && length >= 2 -> length - 2,
+                (em_u || px || vw || vh || pt || pc || in_u || cm || mm) && length >= 2 -> length - 2,
                 _ -> length
             };
             mutable value: Decimal;
@@ -483,6 +508,17 @@ machine finish_border(
     let result: Specified = match {
         !value.seen || (value.nonzero && (negative || !has_unit)) || value.millionths >= 1000000 -> Specified::Invalid,
         !value.nonzero -> Specified::Explicit { length: Length::Fixed { units: 0 } },
+        (unit in Unit::Em) || (unit in Unit::Rem) ->
+            match value.whole > MAX_RELATIVE || (value.whole == MAX_RELATIVE && value.millionths > 0) {
+                true -> Specified::Invalid,
+                false -> {
+                    let scaled: u32 = value.whole * 1000000 + value.millionths;
+                    match unit in Unit::Em {
+                        true -> Specified::Explicit { length: Length::Em { millionths: scaled } },
+                        false -> Specified::Explicit { length: Length::Rem { millionths: scaled } }
+                    }
+                }
+            },
         unit in Unit::Px ->
             match {
                 value.whole == 0 -> Specified::Explicit { length: Length::Fixed { units: 64 } },
@@ -550,15 +586,18 @@ machine numeric_border(
         true ->
             match |calc|::parse_length_calc(input) {
                 |calc|::ParseResult::Ready { val } ->
-                    match val.pct != 0 || val.vw != 0 || val.vh != 0 || val.vmin != 0 || val.vmax != 0 {
-                        true -> Specified::Invalid,
-                        false -> snap_border_micro(val.px)
+                    match {
+                        val.pct != 0 || val.vw != 0 || val.vh != 0 || val.vmin != 0 || val.vmax != 0 -> Specified::Invalid,
+                        val.em != 0 || val.rem != 0 -> calc_to_specified(val, true),
+                        _ -> snap_border_micro(val.px)
                     },
                 |calc|::ParseResult::Invalid -> Specified::Invalid
             },
         false -> {
             let length: u64 = input.length;
             let q_unit: bool8 = length >= 1 && |ascii|::lower(input[length - 1]) == 113;
+            let rem_u: bool8 = match_tail3(input, 114, 101, 109);
+            let em_u: bool8 = !rem_u && match_tail2(input, 101, 109);
             let px: bool8 = match_tail2(input, 112, 120);
             let pt: bool8 = match_tail2(input, 112, 116);
             let pc: bool8 = match_tail2(input, 112, 99);
@@ -566,6 +605,8 @@ machine numeric_border(
             let cm: bool8 = match_tail2(input, 99, 109);
             let mm: bool8 = match_tail2(input, 109, 109);
             let unit: Unit = match {
+                rem_u -> Unit::Rem,
+                em_u -> Unit::Em,
                 px -> Unit::Px,
                 pt -> Unit::Pt,
                 pc -> Unit::Pc,
@@ -576,8 +617,9 @@ machine numeric_border(
                 _ -> Unit::None
             };
             let stop: u64 = match {
+                rem_u && length >= 3 -> length - 3,
                 q_unit && length >= 1 -> length - 1,
-                (px || pt || pc || in_u || cm || mm) && length >= 2 -> length - 2,
+                (em_u || px || pt || pc || in_u || cm || mm) && length >= 2 -> length - 2,
                 _ -> length
             };
             mutable value: Decimal;
@@ -885,4 +927,276 @@ public machine parse_gap(
         }
     };
     result
+}
+
+machine scale_font_units(
+    font_size: u32,
+    millionths: u32
+) -> u32
+    reaches none
+{
+    let fs: u64 = font_size as u64;
+    let q: u64 = (millionths / 1000000) as u64;
+    let r: u64 = (millionths % 1000000) as u64;
+    clamp_px_units(fs * q + (fs * r) / 1000000)
+}
+
+machine scale_percent_of_font(
+    font_size: u32,
+    millionths: u32
+) -> u32
+    reaches none
+{
+    let fs: u64 = font_size as u64;
+    let q: u64 = (millionths / 100000000) as u64;
+    let r: u64 = (millionths % 100000000) as u64;
+    clamp_px_units(fs * q + (fs * r) / 100000000)
+}
+
+machine scale_signed_font_units(
+    font_size: u32,
+    millionths: i32
+) -> i64
+    ensures result >= -20000000000000, result <= 20000000000000
+    reaches none
+{
+    let fs: i64 = font_size as i64;
+    let m: i64 = millionths as i64;
+    let q: i64 = m / 1000000;
+    let r: i64 = m % 1000000;
+    fs * q + (fs * r) / 1000000
+}
+
+machine scale_signed_percent_of_font(
+    font_size: u32,
+    millionths: i32
+) -> i64
+    ensures result >= -20000000000000, result <= 20000000000000
+    reaches none
+{
+    let fs: i64 = font_size as i64;
+    let m: i64 = millionths as i64;
+    let q: i64 = m / 100000000;
+    let r: i64 = m % 100000000;
+    fs * q + (fs * r) / 100000000
+}
+
+// Resolve em and rem font-relative units into px (1/64 CSS pixel) at computed-value time.
+public machine resolve_font_units(
+    length: Length,
+    font_size: u32,
+    root_font_size: u32
+) -> Length
+    reaches none
+{
+    let max_px_i64: i64 = (MAX_PX as i64) * 64;
+    let result: Length = match length {
+        Length::Em { millionths } -> Length::Fixed { units: scale_font_units(font_size, millionths) },
+        Length::Rem { millionths } -> Length::Fixed { units: scale_font_units(root_font_size, millionths) },
+        Length::Calc { px, pct, vw, vh, vmin, vmax, em, rem } ->
+            match em == 0 && rem == 0 {
+                true -> length,
+                false -> {
+                    let total_px: i64 = (px as i64) + scale_signed_font_units(font_size, em) + scale_signed_font_units(root_font_size, rem);
+                    let has_other_rel: bool8 = pct != 0 || vw != 0 || vh != 0 || vmin != 0 || vmax != 0;
+                    match !has_other_rel {
+                        true ->
+                            match {
+                                total_px <= 0 -> Length::Fixed { units: 0 },
+                                total_px >= max_px_i64 -> Length::Fixed { units: MAX_PX * 64 },
+                                _ -> Length::Fixed { units: total_px as u32 }
+                            },
+                        false -> {
+                            let clamped_px: i32 = match {
+                                total_px < -max_px_i64 -> -(MAX_PX as i32) * 64,
+                                total_px > max_px_i64 -> (MAX_PX as i32) * 64,
+                                _ -> total_px as i32
+                            };
+                            Length::Calc {
+                                px: clamped_px,
+                                pct: pct,
+                                vw: vw,
+                                vh: vh,
+                                vmin: vmin,
+                                vmax: vmax,
+                                em: 0,
+                                rem: 0
+                            }
+                        }
+                    }
+                }
+            },
+        _ -> length
+    };
+    result
+}
+
+// Detect constant calc() expressions containing em/rem that evaluate to a negative length,
+// so properties that do not yet support negative lengths (margins, insets) fail closed.
+public machine is_negative_const_font_calc(
+    value: Specified,
+    font_size: u32,
+    root_font_size: u32
+) -> bool8
+    reaches none
+{
+    let negative: bool8 = match value {
+        Specified::Explicit { length } ->
+            match length {
+                Length::Calc { px, pct, vw, vh, vmin, vmax, em, rem } ->
+                    match (em != 0 || rem != 0) && pct == 0 && vw == 0 && vh == 0 && vmin == 0 && vmax == 0 {
+                        true -> (px as i64) + scale_signed_font_units(font_size, em) + scale_signed_font_units(root_font_size, rem) < 0,
+                        false -> false
+                    },
+                _ -> false
+            },
+        _ -> false
+    };
+    negative
+}
+
+machine snap_border_units(
+    units: i64,
+    positive_hint: bool8
+) -> u32
+    reaches none
+{
+    let max_px_i64: i64 = (MAX_PX as i64) * 64;
+    let snapped: u32 = match {
+        units < 0 -> 0,
+        units == 0 ->
+            match positive_hint {
+                true -> 64,
+                false -> 0
+            },
+        units < 64 -> 64,
+        units >= max_px_i64 -> MAX_PX * 64,
+        _ -> ((units as u32) / 64) * 64
+    };
+    snapped
+}
+
+// Resolve border-width including em/rem and em/rem calc() expressions with scale-1 pixel snapping.
+public machine resolve_border_width_font(
+    value: Specified,
+    visible: bool8,
+    parent: u32,
+    font_size: u32,
+    root_font_size: u32
+) -> u32
+    reaches none
+{
+    let result: u32 = match visible {
+        false -> 0,
+        true ->
+            match value {
+                Specified::Explicit { length } ->
+                    match length {
+                        Length::Fixed { units } -> units,
+                        Length::Em { millionths } -> snap_border_units(scale_font_units(font_size, millionths) as i64, font_size > 0 && millionths > 0),
+                        Length::Rem { millionths } ->
+                            snap_border_units(scale_font_units(root_font_size, millionths) as i64, root_font_size > 0 && millionths > 0),
+                        Length::Calc { px, pct as _, vw as _, vh as _, vmin as _, vmax as _, em, rem } -> {
+                            let total_px: i64 = (px as i64) + scale_signed_font_units(font_size, em) + scale_signed_font_units(root_font_size, rem);
+                            snap_border_units(total_px, false)
+                        },
+                        _ -> 192
+                    },
+                Specified::Inherit -> parent,
+                Specified::Invalid -> 192
+            }
+    };
+    result
+}
+
+// Reject viewport-relative units in font-size (where viewport dimensions are not passed to computed style).
+machine numeric_font_size(
+    input: @[u8]
+) -> Specified
+    reaches none
+{
+    let parsed: Specified = numeric(input);
+    let result: Specified = match parsed {
+        Specified::Explicit { length } ->
+            match length {
+                Length::Vw { millionths as _ } -> Specified::Invalid,
+                Length::Vh { millionths as _ } -> Specified::Invalid,
+                Length::Vmin { millionths as _ } -> Specified::Invalid,
+                Length::Vmax { millionths as _ } -> Specified::Invalid,
+                Length::Calc { vw, vh, vmin, vmax,.. } ->
+                    match vw != 0 || vh != 0 || vmin != 0 || vmax != 0 {
+                        true -> Specified::Invalid,
+                        false -> parsed
+                    },
+                _ -> parsed
+            },
+        _ -> parsed
+    };
+    result
+}
+
+// CSS Fonts Level 3 font-size: absolute size keywords (at 16px medium), CSS-wide keywords,
+// non-negative lengths (px, physical, em, rem, unitless 0), percentages, and calc() without viewport units.
+public machine parse_font_size(
+    input: @[u8]
+) -> Specified
+    reaches none
+{
+    let result: Specified = match input.length <= 9 {
+        false -> numeric_font_size(input),
+        true -> {
+            mutable lower: [u8; 9];
+            let length: u64 = |syntax|::fold(input, @mutable lower[..input.length], 0);
+            let word: @[u8] = @lower[..length];
+            match {
+                word == "inherit" || word == "unset" -> Specified::Inherit,
+                word == "initial" || word == "medium" -> Specified::Explicit { length: Length::Fixed { units: 1024 } },
+                word == "xx-small" -> Specified::Explicit { length: Length::Fixed { units: 576 } },
+                word == "x-small" -> Specified::Explicit { length: Length::Fixed { units: 640 } },
+                word == "small" -> Specified::Explicit { length: Length::Fixed { units: 832 } },
+                word == "large" -> Specified::Explicit { length: Length::Fixed { units: 1152 } },
+                word == "x-large" -> Specified::Explicit { length: Length::Fixed { units: 1536 } },
+                word == "xx-large" -> Specified::Explicit { length: Length::Fixed { units: 2048 } },
+                word == "xxx-large" -> Specified::Explicit { length: Length::Fixed { units: 3072 } },
+                _ -> numeric_font_size(input)
+            }
+        }
+    };
+    result
+}
+
+// Compute font-size in 1/64 CSS px. Per CSS Values 3 section 5.1.1, % and em on font-size
+// resolve against parent's computed font-size, and rem resolves against root's computed font-size.
+public machine resolve_font_size(
+    value: Specified,
+    parent_font_size: u32,
+    root_font_size: u32
+) -> u32
+    reaches none
+{
+    let max_px_i64: i64 = (MAX_PX as i64) * 64;
+    let resolved: u32 = match value {
+        Specified::Inherit -> parent_font_size,
+        Specified::Invalid -> parent_font_size,
+        Specified::Explicit { length } ->
+            match length {
+                Length::Fixed { units } -> units,
+                Length::Percent { millionths } -> scale_percent_of_font(parent_font_size, millionths),
+                Length::Em { millionths } -> scale_font_units(parent_font_size, millionths),
+                Length::Rem { millionths } -> scale_font_units(root_font_size, millionths),
+                Length::Calc { px, pct, vw as _, vh as _, vmin as _, vmax as _, em, rem } -> {
+                    let total_px: i64 = (px as i64) + scale_signed_percent_of_font(parent_font_size, pct) + scale_signed_font_units(parent_font_size, em) + scale_signed_font_units(
+                        root_font_size,
+                        rem
+                    );
+                    match {
+                        total_px <= 0 -> 0,
+                        total_px >= max_px_i64 -> MAX_PX * 64,
+                        _ -> total_px as u32
+                    }
+                },
+                _ -> parent_font_size
+            }
+    };
+    resolved
 }

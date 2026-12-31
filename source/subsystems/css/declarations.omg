@@ -205,6 +205,42 @@ data FontSlot [copy] {
     specificity: u64;
 }
 
+public const DEFAULT_FONT_SIZE: u32 = 1024;
+
+public data FontSize [copy] {
+    case Default;
+    case Fixed(units: u32);
+}
+
+public machine font_size_units(
+    size: FontSize
+) -> u32
+    reaches none
+{
+    transition size {
+        FontSize::Default -> DEFAULT_FONT_SIZE,
+        FontSize::Fixed { units } -> units
+    }
+}
+
+public data Visibility [copy] {
+    case Visible;
+    case Hidden;
+}
+
+data SpecifiedVisibility [copy] {
+    case Unset;
+    case Visible;
+    case Hidden;
+    case Inherit;
+}
+
+data VisibilitySlot [copy] {
+    value: SpecifiedVisibility;
+    important: bool8;
+    specificity: u64;
+}
+
 public data BoxSizing [copy] {
     case ContentBox;
     case BorderBox;
@@ -327,6 +363,7 @@ data RadiusSlot [copy] {
 
 public data Winners [copy] {
     display: DisplaySlot;
+    visibility: VisibilitySlot;
     position: PositionSlot;
     z_index: ZIndexSlot;
     opacity: OpacitySlot;
@@ -350,6 +387,7 @@ public data Winners [copy] {
     overflow_x: OverflowSlot;
     overflow_y: OverflowSlot;
     font: FontSlot;
+    font_size: Dimension;
     width: Dimension;
     min_width: Dimension;
     max_width: Dimension;
@@ -389,6 +427,7 @@ public data Winners [copy] {
 
 public data Style [copy] {
     display: Display;
+    visibility: Visibility;
     position: Position;
     z_index: ZIndex;
     opacity: u8;
@@ -413,6 +452,7 @@ public data Style [copy] {
     overflow_x: Overflow;
     overflow_y: Overflow;
     face: Face;
+    font_size: FontSize;
     width: |size|::Length;
     min_width: |size|::Length;
     max_width: |size|::Length;
@@ -1707,8 +1747,10 @@ machine margin_shorthand(
 
 // Only the controlled 20px/20px shorthand is supported. Read the
 // three tokens separately so comments cannot join split dimensions or names.
+// As a shorthand, font also sets font-size to 20px (1280 1/64px units).
 machine fixture_font(
     slot: @mutable FontSlot,
+    size_slot: @mutable Dimension,
     input: @[u8],
     size: @[u8],
     slash: u64
@@ -1733,16 +1775,86 @@ machine fixture_font(
             match {
                 !equal(@input[height..end], "20px") || (face in Face::Default) -> false,
                 important && !priority(input, rest) -> false,
-                slot.important && !important -> true,
                 _ -> {
-                    slot.value = face;
-                    slot.important = important;
+                    match !slot.important || important {
+                        true -> {
+                            slot.value = face;
+                            slot.important = important;
+                        },
+                        false -> {}
+                    };
+                    apply_dimension(size_slot, |size|::Specified::Explicit { length: |size|::Length::Fixed { units: 1280 } }, important);
                     true
                 }
             }
         }
     };
     valid
+}
+
+machine font_size_prop(
+    slot: @mutable Dimension,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: |size|::Specified = |size|::parse_font_size(token);
+    let valid: bool8 = !(value in |size|::Specified::Invalid);
+    match valid {
+        true -> {
+            apply_dimension(slot, value, important);
+        },
+        false -> {}
+    };
+    valid
+}
+
+machine parse_visibility(
+    token: @[u8]
+) -> SpecifiedVisibility
+    reaches none
+{
+    let value: SpecifiedVisibility = match {
+        equal(token, "visible") || equal(token, "initial") -> SpecifiedVisibility::Visible,
+        equal(token, "hidden") -> SpecifiedVisibility::Hidden,
+        equal(token, "inherit") || equal(token, "unset") -> SpecifiedVisibility::Inherit,
+        _ -> SpecifiedVisibility::Unset
+    };
+    value
+}
+
+machine visibility_prop(
+    slot: @mutable VisibilitySlot,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: SpecifiedVisibility = parse_visibility(token);
+    let valid: bool8 = !(value in SpecifiedVisibility::Unset);
+    match valid && (!slot.important || important) {
+        true -> {
+            slot.value = value;
+            slot.important = important;
+        },
+        false -> {}
+    };
+    valid
+}
+
+machine resolve_visibility(
+    value: SpecifiedVisibility,
+    parent: Visibility
+) -> Visibility
+    reaches none
+{
+    transition value {
+        SpecifiedVisibility::Visible -> Visibility::Visible,
+        SpecifiedVisibility::Hidden -> Visibility::Hidden,
+        SpecifiedVisibility::Inherit -> parent,
+        SpecifiedVisibility::Unset -> parent
+    }
 }
 
 machine parse_border_style_component(
@@ -2758,7 +2870,7 @@ machine is_supported_property(
         property,
         "border-right-color"
     ) || equal(property, "border-bottom-color") || equal(property, "border-left-color") || equal(property, "color") || equal(property, "background-color")
-        || equal(property, "background") || equal(property, "opacity")
+        || equal(property, "background") || equal(property, "opacity") || equal(property, "font-size") || equal(property, "visibility")
 }
 
 machine declaration_value(
@@ -2774,7 +2886,7 @@ machine declaration_value(
     let token: @[u8] = @value_slice[first..end];
     let important: bool8 = rest < value_slice.length;
     let ok: bool8 = match {
-        equal(property, "font") -> fixture_font(@mutable winners.font, value_slice, token, rest),
+        equal(property, "font") -> fixture_font(@mutable winners.font, @mutable winners.font_size, value_slice, token, rest),
         equal(property, "overflow") -> overflow_shorthand(winners, value_slice, token, rest),
         equal(property, "inset") -> inset_shorthand(winners, value_slice, token, rest),
         equal(property, "margin") -> margin_shorthand(winners, value_slice, token, rest),
@@ -2829,9 +2941,11 @@ machine declaration_value(
         equal(property, "border-bottom-left-radius") -> border_radius_corner(@mutable winners.border_bottom_left_radius, value_slice, token, rest),
         rest < value_slice.length && !priority(value_slice, rest) -> false,
         equal(property, "display") -> display(@mutable winners.display, token, important),
+        equal(property, "visibility") -> visibility_prop(@mutable winners.visibility, token, important),
         equal(property, "position") -> position_prop(@mutable winners.position, token, important),
         equal(property, "z-index") -> z_index_prop(@mutable winners.z_index, token, important),
         equal(property, "opacity") -> opacity_prop(@mutable winners.opacity, token, important),
+        equal(property, "font-size") -> font_size_prop(@mutable winners.font_size, token, important),
         equal(property, "top") -> dimension(@mutable winners.top, token, important),
         equal(property, "right") -> dimension(@mutable winners.right, token, important),
         equal(property, "bottom") -> dimension(@mutable winners.bottom, token, important),
@@ -3425,6 +3539,19 @@ public machine cascade(
         },
         false -> {}
     };
+    let vis_slot: VisibilitySlot = rule.visibility;
+    match !(vis_slot.value in SpecifiedVisibility::Unset) && outranks(
+            vis_slot.important,
+            specificity,
+            winners.visibility.important,
+            winners.visibility.specificity
+        ) {
+        true -> {
+            winners.visibility = vis_slot;
+            winners.visibility.specificity = specificity;
+        },
+        false -> {}
+    };
     let pos_slot: PositionSlot = rule.position;
     match !(pos_slot.value in SpecifiedPosition::Unset) && outranks(pos_slot.important, specificity, winners.position.important, winners.position.specificity) {
         true -> {
@@ -3594,6 +3721,7 @@ public machine cascade(
         },
         false -> {}
     };
+    offer_size(@mutable winners.font_size, rule.font_size, specificity);
     winners.rejected = winners.rejected || rule.rejected;
 }
 
@@ -3617,13 +3745,15 @@ machine offer_radius(
 
 machine resolve_corner_radius(
     slot: RadiusSlot,
-    parent: CornerRadius
+    parent: CornerRadius,
+    font_size: u32,
+    root_font_size: u32
 ) -> CornerRadius
     reaches none
 {
     CornerRadius {
-        x: |size|::resolve_zero(slot.x, parent.x),
-        y: |size|::resolve_zero(slot.y, parent.y)
+        x: |size|::resolve_font_units(|size|::resolve_zero(slot.x, parent.x), font_size, root_font_size),
+        y: |size|::resolve_font_units(|size|::resolve_zero(slot.y, parent.y), font_size, root_font_size)
     }
 }
 
@@ -3631,6 +3761,7 @@ machine finish_margin(
     winners: @mutable Winners,
     input: @[u8],
     parent: Style,
+    root_font_size: u32,
     initial: u32,
     default_margin: |size|::Length
 ) -> Result
@@ -3638,6 +3769,25 @@ machine finish_margin(
 {
     mutable scan: Scan;
     let ok: bool8 = collect(winners, @mutable scan, input, 0, 0);
+    let parent_fs: u32 = font_size_units(parent.font_size);
+    let computed_fs: u32 = |size|::resolve_font_size(winners.font_size.value, parent_fs, root_font_size);
+    let neg_font_margin_or_inset: bool8 = |size|::is_negative_const_font_calc(winners.margin_top.value, computed_fs, root_font_size) || |size|::is_negative_const_font_calc(
+        winners.margin_right.value,
+        computed_fs,
+        root_font_size
+    ) || |size|::is_negative_const_font_calc(winners.margin_bottom.value, computed_fs, root_font_size) || |size|::is_negative_const_font_calc(
+        winners.margin_left.value,
+        computed_fs,
+        root_font_size
+    ) || |size|::is_negative_const_font_calc(winners.top.value, computed_fs, root_font_size) || |size|::is_negative_const_font_calc(
+        winners.right.value,
+        computed_fs,
+        root_font_size
+    ) || |size|::is_negative_const_font_calc(winners.bottom.value, computed_fs, root_font_size) || |size|::is_negative_const_font_calc(
+        winners.left.value,
+        computed_fs,
+        root_font_size
+    );
     let foreground: u32 = |color|::foreground(winners.foreground.value, parent.foreground, initial);
     let background: u32 = |color|::background(winners.background.value, parent.background, foreground);
     let resolved_sizing: BoxSizing = match winners.box_sizing.value {
@@ -3658,14 +3808,15 @@ machine finish_margin(
     Result {
         style: Style {
             display: winners.display.value,
+            visibility: resolve_visibility(winners.visibility.value, parent.visibility),
             position: resolve_position(winners.position.value, parent.position),
             z_index: resolve_z_index(winners.z_index.value, parent.z_index),
             opacity: resolve_opacity_byte(winners.opacity.value, parent.opacity),
             opacity_sc: resolve_opacity_sc(winners.opacity.value, parent.opacity_sc),
-            top: |size|::resolve(winners.top.value, parent.top),
-            right: |size|::resolve(winners.right.value, parent.right),
-            bottom: |size|::resolve(winners.bottom.value, parent.bottom),
-            left: |size|::resolve(winners.left.value, parent.left),
+            top: |size|::resolve_font_units(|size|::resolve(winners.top.value, parent.top), computed_fs, root_font_size),
+            right: |size|::resolve_font_units(|size|::resolve(winners.right.value, parent.right), computed_fs, root_font_size),
+            bottom: |size|::resolve_font_units(|size|::resolve(winners.bottom.value, parent.bottom), computed_fs, root_font_size),
+            left: |size|::resolve_font_units(|size|::resolve(winners.left.value, parent.left), computed_fs, root_font_size),
             flex_direction: resolve_flex_direction(winners.flex_direction.value, parent.flex_direction),
             flex_wrap: resolve_flex_wrap(winners.flex_wrap.value, parent.flex_wrap),
             justify_content: resolve_justify_content(winners.justify_content.value, parent.justify_content),
@@ -3673,11 +3824,11 @@ machine finish_margin(
             align_items: resolve_align_items(winners.align_items.value, parent.align_items),
             align_self: resolve_align_self(winners.align_self.value, parent.align_self),
             order: resolve_order(winners.order.value, parent.order),
-            row_gap: |size|::resolve_zero(winners.row_gap.value, parent.row_gap),
-            column_gap: |size|::resolve_zero(winners.column_gap.value, parent.column_gap),
+            row_gap: |size|::resolve_font_units(|size|::resolve_zero(winners.row_gap.value, parent.row_gap), computed_fs, root_font_size),
+            column_gap: |size|::resolve_font_units(|size|::resolve_zero(winners.column_gap.value, parent.column_gap), computed_fs, root_font_size),
             flex_grow: |size|::resolve_number(winners.flex_grow.value, parent.flex_grow, 0),
             flex_shrink: |size|::resolve_number(winners.flex_shrink.value, parent.flex_shrink, 1000000),
-            flex_basis: |size|::resolve(winners.flex_basis.value, parent.flex_basis),
+            flex_basis: |size|::resolve_font_units(|size|::resolve(winners.flex_basis.value, parent.flex_basis), computed_fs, root_font_size),
             box_sizing: resolved_sizing,
             overflow_x: resolved_overflow_x,
             overflow_y: resolved_overflow_y,
@@ -3685,24 +3836,65 @@ machine finish_margin(
                 true -> parent.face,
                 false -> winners.font.value
             },
-            width: |size|::resolve(winners.width.value, parent.width),
-            min_width: |size|::resolve(winners.min_width.value, parent.min_width),
-            max_width: |size|::resolve(winners.max_width.value, parent.max_width),
-            height: |size|::resolve(winners.height.value, parent.height),
-            min_height: |size|::resolve(winners.min_height.value, parent.min_height),
-            max_height: |size|::resolve(winners.max_height.value, parent.max_height),
-            margin_top: |size|::resolve_margin(winners.margin_top.value, parent.margin_top, default_margin),
-            margin_right: |size|::resolve_margin(winners.margin_right.value, parent.margin_right, default_margin),
-            margin_bottom: |size|::resolve_margin(winners.margin_bottom.value, parent.margin_bottom, default_margin),
-            margin_left: |size|::resolve_margin(winners.margin_left.value, parent.margin_left, default_margin),
-            padding_top: |size|::resolve_zero(winners.padding_top.value, parent.padding_top),
-            padding_right: |size|::resolve_zero(winners.padding_right.value, parent.padding_right),
-            padding_bottom: |size|::resolve_zero(winners.padding_bottom.value, parent.padding_bottom),
-            padding_left: |size|::resolve_zero(winners.padding_left.value, parent.padding_left),
-            border_top_width: |size|::resolve_border_width(winners.border_top_width.value, top_style in BorderStyle::Solid, parent.border_top_width),
-            border_right_width: |size|::resolve_border_width(winners.border_right_width.value, right_style in BorderStyle::Solid, parent.border_right_width),
-            border_bottom_width: |size|::resolve_border_width(winners.border_bottom_width.value, bottom_style in BorderStyle::Solid, parent.border_bottom_width),
-            border_left_width: |size|::resolve_border_width(winners.border_left_width.value, left_style in BorderStyle::Solid, parent.border_left_width),
+            font_size: FontSize::Fixed { units: computed_fs },
+            width: |size|::resolve_font_units(|size|::resolve(winners.width.value, parent.width), computed_fs, root_font_size),
+            min_width: |size|::resolve_font_units(|size|::resolve(winners.min_width.value, parent.min_width), computed_fs, root_font_size),
+            max_width: |size|::resolve_font_units(|size|::resolve(winners.max_width.value, parent.max_width), computed_fs, root_font_size),
+            height: |size|::resolve_font_units(|size|::resolve(winners.height.value, parent.height), computed_fs, root_font_size),
+            min_height: |size|::resolve_font_units(|size|::resolve(winners.min_height.value, parent.min_height), computed_fs, root_font_size),
+            max_height: |size|::resolve_font_units(|size|::resolve(winners.max_height.value, parent.max_height), computed_fs, root_font_size),
+            margin_top: |size|::resolve_font_units(
+                |size|::resolve_margin(winners.margin_top.value, parent.margin_top, default_margin),
+                computed_fs,
+                root_font_size
+            ),
+            margin_right: |size|::resolve_font_units(
+                |size|::resolve_margin(winners.margin_right.value, parent.margin_right, default_margin),
+                computed_fs,
+                root_font_size
+            ),
+            margin_bottom: |size|::resolve_font_units(
+                |size|::resolve_margin(winners.margin_bottom.value, parent.margin_bottom, default_margin),
+                computed_fs,
+                root_font_size
+            ),
+            margin_left: |size|::resolve_font_units(
+                |size|::resolve_margin(winners.margin_left.value, parent.margin_left, default_margin),
+                computed_fs,
+                root_font_size
+            ),
+            padding_top: |size|::resolve_font_units(|size|::resolve_zero(winners.padding_top.value, parent.padding_top), computed_fs, root_font_size),
+            padding_right: |size|::resolve_font_units(|size|::resolve_zero(winners.padding_right.value, parent.padding_right), computed_fs, root_font_size),
+            padding_bottom: |size|::resolve_font_units(|size|::resolve_zero(winners.padding_bottom.value, parent.padding_bottom), computed_fs, root_font_size),
+            padding_left: |size|::resolve_font_units(|size|::resolve_zero(winners.padding_left.value, parent.padding_left), computed_fs, root_font_size),
+            border_top_width: |size|::resolve_border_width_font(
+                winners.border_top_width.value,
+                top_style in BorderStyle::Solid,
+                parent.border_top_width,
+                computed_fs,
+                root_font_size
+            ),
+            border_right_width: |size|::resolve_border_width_font(
+                winners.border_right_width.value,
+                right_style in BorderStyle::Solid,
+                parent.border_right_width,
+                computed_fs,
+                root_font_size
+            ),
+            border_bottom_width: |size|::resolve_border_width_font(
+                winners.border_bottom_width.value,
+                bottom_style in BorderStyle::Solid,
+                parent.border_bottom_width,
+                computed_fs,
+                root_font_size
+            ),
+            border_left_width: |size|::resolve_border_width_font(
+                winners.border_left_width.value,
+                left_style in BorderStyle::Solid,
+                parent.border_left_width,
+                computed_fs,
+                root_font_size
+            ),
             border_top_style: top_style,
             border_right_style: right_style,
             border_bottom_style: bottom_style,
@@ -3711,19 +3903,36 @@ machine finish_margin(
             border_right_color: |color|::border_color(winners.border_right_color.value, parent.border_right_color, foreground),
             border_bottom_color: |color|::border_color(winners.border_bottom_color.value, parent.border_bottom_color, foreground),
             border_left_color: |color|::border_color(winners.border_left_color.value, parent.border_left_color, foreground),
-            border_top_left_radius: resolve_corner_radius(winners.border_top_left_radius, parent.border_top_left_radius),
-            border_top_right_radius: resolve_corner_radius(winners.border_top_right_radius, parent.border_top_right_radius),
-            border_bottom_right_radius: resolve_corner_radius(winners.border_bottom_right_radius, parent.border_bottom_right_radius),
-            border_bottom_left_radius: resolve_corner_radius(winners.border_bottom_left_radius, parent.border_bottom_left_radius),
+            border_top_left_radius: resolve_corner_radius(winners.border_top_left_radius, parent.border_top_left_radius, computed_fs, root_font_size),
+            border_top_right_radius: resolve_corner_radius(winners.border_top_right_radius, parent.border_top_right_radius, computed_fs, root_font_size),
+            border_bottom_right_radius: resolve_corner_radius(
+                winners.border_bottom_right_radius,
+                parent.border_bottom_right_radius,
+                computed_fs,
+                root_font_size
+            ),
+            border_bottom_left_radius: resolve_corner_radius(winners.border_bottom_left_radius, parent.border_bottom_left_radius, computed_fs, root_font_size),
             foreground: foreground,
             background: background
         },
-        rejected: !ok || mixed_auto
+        rejected: !ok || mixed_auto || neg_font_margin_or_inset
     }
 }
 
 // Inline declarations come last and outrank every selector at the
 // same importance. The declaration collector already guards importance.
+public machine finish_with_root(
+    winners: @mutable Winners,
+    input: @[u8],
+    parent: Style,
+    root_font_size: u32,
+    initial: u32
+) -> Result
+    reaches none
+{
+    finish_margin(winners, input, parent, root_font_size, initial, |size|::Length::Fixed { units: 0 })
+}
+
 public machine finish(
     winners: @mutable Winners,
     input: @[u8],
@@ -3732,10 +3941,22 @@ public machine finish(
 ) -> Result
     reaches none
 {
-    finish_margin(winners, input, parent, initial, |size|::Length::Fixed { units: 0 })
+    finish_margin(winners, input, parent, DEFAULT_FONT_SIZE, initial, |size|::Length::Fixed { units: 0 })
 }
 
 // HTML UA stylesheet defaults body margins to 8px (512 subpixels) when unspecified.
+public machine finish_body_with_root(
+    winners: @mutable Winners,
+    input: @[u8],
+    parent: Style,
+    root_font_size: u32,
+    initial: u32
+) -> Result
+    reaches none
+{
+    finish_margin(winners, input, parent, root_font_size, initial, |size|::Length::Fixed { units: 512 })
+}
+
 public machine finish_body(
     winners: @mutable Winners,
     input: @[u8],
@@ -3744,10 +3965,32 @@ public machine finish_body(
 ) -> Result
     reaches none
 {
-    finish_margin(winners, input, parent, initial, |size|::Length::Fixed { units: 512 })
+    finish_margin(winners, input, parent, DEFAULT_FONT_SIZE, initial, |size|::Length::Fixed { units: 512 })
 }
 
 // Inline declarations with var() expansion against the element's resolved custom-property environment.
+public machine finish_with_vars_and_root(
+    winners: @mutable Winners,
+    input: @[u8],
+    store: @|variables|::Store,
+    bytes: @[u8],
+    env_id: u64,
+    parent: Style,
+    root_font_size: u32,
+    initial: u32,
+    is_body: bool8
+) -> Result
+    reaches none
+{
+    mutable scan: Scan;
+    _ = collect_with_vars(winners, @mutable scan, input, store, bytes, env_id, 0, 0);
+    let default_margin: |size|::Length = match is_body {
+        true -> |size|::Length::Fixed { units: 512 },
+        false -> |size|::Length::Fixed { units: 0 }
+    };
+    finish_margin(winners, "", parent, root_font_size, initial, default_margin)
+}
+
 public machine finish_with_vars(
     winners: @mutable Winners,
     input: @[u8],
@@ -3760,13 +4003,7 @@ public machine finish_with_vars(
 ) -> Result
     reaches none
 {
-    mutable scan: Scan;
-    _ = collect_with_vars(winners, @mutable scan, input, store, bytes, env_id, 0, 0);
-    let default_margin: |size|::Length = match is_body {
-        true -> |size|::Length::Fixed { units: 512 },
-        false -> |size|::Length::Fixed { units: 0 }
-    };
-    finish_margin(winners, "", parent, initial, default_margin)
+    finish_with_vars_and_root(winners, input, store, bytes, env_id, parent, DEFAULT_FONT_SIZE, initial, is_body)
 }
 
 public machine resolve(
