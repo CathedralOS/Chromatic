@@ -164,14 +164,82 @@ class EmbeddedRules(unittest.TestCase):
         source = DOCTYPE + "<style>/*" + "x" * 8200 + "}*/div{height:3px}</style><div>"
         self.assertEqual(boxes(source)[-1][-1], 192)
 
+    def test_combinators(self):
+        source = DOCTYPE + r"""
+            <style>
+              div { color:gray; height:10px }
+              main div { color:teal }
+              main > div { color:navy; height:20px }
+              header + div { background-color:lime }
+              header ~ div { border:1px solid red }
+              .a + .b ~ .c { color:purple }
+              #hero > div, main > div { background-color:blue }
+              :is(#missing, #hero) > section { color:olive }
+              main.wrap > section { color:red }
+              :where(#hero) > aside { color:orange }
+              main > aside { color:green }
+              div:not(.skip) + footer { color:maroon }
+              div + footer { color:silver }
+              main/*c*/>/*c*/article { color:aqua }
+              [title="a > b"] + nav { color:fuchsia }
+            </style>
+            <div></div>
+            <main id=hero class=wrap>
+              <header style="height:4px"></header>
+              <!-- comment -->
+              <div class=a></div>
+              <div class=b></div>
+              <div class=c></div>
+              <section><div class=skip></div><footer></footer></section>
+              <aside></aside>
+              <article></article>
+              <div title="a > b"></div><nav></nav>
+              <div></div><footer></footer>
+            </main>"""
+        expected = [
+            row("div", "#808080ff"),
+            row("main"),
+            row("header"),
+            row("div", "#000080ff", "#0000ffff"),
+            row("div", "#000080ff", "#0000ffff"),
+            row("div", "#800080ff", "#0000ffff"),
+            row("section", "#808000ff"),
+            row("div", "#008080ff"),
+            row("footer", "#c0c0c0ff"),
+            row("aside", "#008000ff"),
+            row("article", "#00ffffff"),
+            row("div", "#000080ff", "#0000ffff"),
+            row("nav", "#ff00ffff"),
+            row("div", "#000080ff", "#0000ffff"),
+            row("footer", "#800000ff"),
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(styles(source, psi=psi)[-15:], expected)
+        # Comma order independence: strongest matching complex selector wins.
+        comma_a = DOCTYPE + "<style>main > div, #hero > div{color:lime}main.w > div.i{color:red}</style><main id=hero class=w><div class=i>"
+        comma_b = DOCTYPE + "<style>#hero > div, main > div{color:lime}main.w > div.i{color:red}</style><main id=hero class=w><div class=i>"
+        self.assertEqual(styles(comma_a)[-1], row("div", "#00ff00ff"))
+        self.assertEqual(styles(comma_b)[-1], row("div", "#00ff00ff"))
+        # Backtracking child chain under ancestor search: closer section lacks main parent.
+        backtrack = DOCTYPE + "<style>main > section div{color:teal}</style><main><section><article><section><div></div></section></article></section></main><article><section><div></div></section></article>"
+        self.assertEqual([r for r in styles(backtrack) if r[0] == "div"], [row("div", "#008080ff"), row("div")])
+        # Document root cannot match a parent combinator.
+        root_check = DOCTYPE + "<style>html > body{color:teal}div html{color:red}* > html{color:blue}</style><div>"
+        self.assertEqual(styles(root_check)[0], row("html"))
+        self.assertEqual(styles(root_check)[3], row("body", "#008080ff"))
+
     def test_unsupported_sheets_emit_nothing(self):
         invalid = [
             "div{", "div", "}div{color:red}", "div{width:25%}", "div{color:prose}",
             "div{.red{color:red}}", "@media all{div{height:2px}}", "@import 'x';",
             ":is(.x, :root){color:blue}", "div:not(){color:red}", "div:is(.x > .y){color:red}",
             ":where(::before){color:red}", "div:is(.x{color:red}", "div:not(:checked){color:red}",
-            ":root{color:blue}", "p:first-child{color:blue}",
-            "div,span:hover{color:red}", "body div{color:teal}", "#x>{color:blue}",
+            ":root{color:blue}", "p:first-child{color:blue}", ":root > body{color:red}",
+            "div,span:hover{color:red}", "#x>{color:blue}", ">div{color:red}",
+            "div + {color:red}", "div > > div{color:red}", "div/*c*/div{color:red}",
+            "#a" * 128 + " > " + "#b" * 128 + "{color:red}",
+            " ".join(["div"] * 129) + "{color:red}",
             "div{color:red}[x='unterminated]{color:blue}", "[x='line\nbreak']{color:red}",
             r"[x='\']{color:red}", ".x\\\ny{color:teal}", r"div{color:\72 ed}", "div{color:'red'}", "'div'{color:blue}",
             "div{color:red}" * 1025,

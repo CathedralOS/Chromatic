@@ -838,33 +838,40 @@ python3 -m tests.css.sheet_blink -v
 ```
 
 Use trusted [no-quirks documents](html.md#document-compatibility-mode) with attribute-free `<style>` elements
-and up to 1,024 flat rules in total. The supported properties are `color`,
-`background-color`, single-color `background`, `width`, `height` and
-`display` with `none` or `block`. Each property is selected by
-importance, inline priority, selector specificity and document order.
-Later sheets can style earlier elements. A quoted selector operand such
-as `[title="}"]` can contain braces and comment markers. Escaped braces inside a class
-or ID also leave the rule intact. String values
-in declarations remain unsupported. Unsupported selectors, at-rules,
-nesting, unsupported declarations in a sheet and mixing rules with foreign
-elements give exit 65 before `style`, `boxes` or `png` writes any output.
+and up to 1,024 flat rules in total. Rules support compound selectors as well
+as complex selectors combining descendant (whitespace), child (`>`), adjacent
+sibling (`+`) and subsequent sibling (`~`) combinators (up to 128 compounds per
+complex rule). The supported properties are `color`, `background-color`,
+single-color `background`, `width`, `height`, `padding` (and side longhands),
+`box-sizing`, solid `border` (and side/component longhands) and `display` with
+`none` or `block`. Each property is selected by importance, inline priority,
+selector specificity and document order. Later sheets can style earlier
+elements. A quoted selector operand such as `[title="}"]` can contain braces
+and comment markers. Escaped braces inside a class or ID also leave the rule
+intact. String values in declarations remain unsupported. Unsupported
+selectors, at-rules, nesting, unsupported declarations in a sheet and mixing
+rules with foreign elements give exit 65 before `style`, `boxes` or `png`
+writes any output.
 
 The [specificity calculation](../source/subsystems/css/matching/specificity.omg)
-tracks the strongest matching selector and the strongest selector overall.
-In the following examples the element is `<div class=item>`.
+tracks the strongest matching selector and the strongest selector overall,
+summing component weights across combinators within each complex selector.
+In the following examples the element is `<div class=item>` inside `<main id=hero>`.
 
 | Selector | Specificity | Reason |
 | --- | --- | --- |
 | `#missing, .item` | (0,1,0) | Only the class matches this selector list. |
+| `#hero > div, main > div` | (1,0,1) | Both match; the strongest matching complex selector wins. |
 | `:is(.item, #missing)` | (1,0,0) | The ID is the strongest argument. |
 | `div:not(#missing, .skip)` | (1,0,1) | Negation adds the strongest argument to the outer type. |
 | `div:where(.item, #missing)` | (0,0,1) | The function adds zero. |
 
 [Selectors 4](https://drafts.csswg.org/selectors-4/#specificity-rules)
-defines these weights. Each component can reach 255. A larger sum
-rejects the rule before rendering. Arguments use the same 16-frame
+defines these weights. Each component can reach 255 across a complex selector.
+A larger sum rejects the rule before rendering. Arguments use the same 16-frame
 stack as document queries and must stay within the supported stylesheet
-subset. An unsupported nonempty argument rejects the whole sheet.
+subset (complex selectors inside `:is()`/`:not()`/`:where()` remain excluded).
+An unsupported nonempty argument rejects the whole sheet.
 
 ### Document colors
 

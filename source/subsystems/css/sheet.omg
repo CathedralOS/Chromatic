@@ -1,5 +1,7 @@
 use subsystems/css/declarations.omg;
+use subsystems/css/matching/complex.omg;
 use subsystems/css/matching/escapes.omg;
+use subsystems/css/matching/specificity.omg as rank;
 use subsystems/css/matching/tokens.omg as lex;
 use subsystems/css/selectors.omg;
 use subsystems/css/syntax.omg;
@@ -14,10 +16,81 @@ use {system}/virtual_memory/virtual_memory.omg;
 public data Rule [copy] {
     start: u64;
     stop: u64;
+    has_combinators: bool8;
     values: |declarations|::Winners;
 }
 
 const MAX_RULES: u64 = 1024;
+const MAX_PARTS: u64 = 128;
+
+data Part [copy] {
+    start: u64;
+    stop: u64;
+    link: |complex|::Link;
+    specificity: u64;
+}
+
+// Split a stylesheet selector list into compounds linked by combinators,
+// validating each compound in stylesheet mode and checking component-wise
+// specificity limits across every complex selector. Returns 0 on failure.
+machine split_selector(
+    input: @[u8],
+    parts: @mutable [Part]
+) -> u64
+    reaches none
+{
+    mutable zero: |rank|::Weight;
+    split_at(input, parts, 0, 0, |complex|::Link::Start, zero)
+}
+
+machine split_at(
+    input: @[u8],
+    parts: @mutable [Part],
+    cursor: u64,
+    count: u64,
+    link: |complex|::Link,
+    weight: |rank|::Weight
+) -> u64
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let start: u64 = |lex|::trivia(input, cursor);
+    let result: u64 = match {
+        start < cursor || start >= input.length || count >= parts.length -> 0,
+        _ -> {
+            let stop: u64 = |lex|::compound_end(input, start);
+            match {
+                stop <= start || stop > input.length -> 0,
+                _ -> {
+                    let compound_spec: u64 = |selectors|::compound_specificity(@input[start..stop]);
+                    mutable total: |rank|::Weight = weight;
+                    match {
+                        compound_spec == 0 || !|rank|::add(@mutable total, compound_spec - 1) -> 0,
+                        total.ids > 255 || total.classes > 255 || total.types > 255 -> 0,
+                        _ -> {
+                            let packed: u64 = total.ids * 65536 + total.classes * 256 + total.types;
+                            parts[count] = Part { start: start, stop: stop, link: link, specificity: packed };
+                            let next: u64 = |lex|::trivia(input, stop);
+                            mutable fresh: |rank|::Weight;
+                            match {
+                                next < stop || next > input.length -> 0,
+                                next == input.length -> count + 1,
+                                input[next] == 44 -> split_at(input, parts, next + 1, count + 1, |complex|::Link::Start, fresh),
+                                input[next] == 62 -> split_at(input, parts, next + 1, count + 1, |complex|::Link::Child, total),
+                                input[next] == 43 -> split_at(input, parts, next + 1, count + 1, |complex|::Link::Adjacent, total),
+                                input[next] == 126 -> split_at(input, parts, next + 1, count + 1, |complex|::Link::Subsequent, total),
+                                next > stop -> split_at(input, parts, next, count + 1, |complex|::Link::Descendant, total),
+                                _ -> 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
 
 // Flat qualified rules only. Skip complete comments, selector escapes
 // and quoted selector operands. A declaration cannot contain a string in the
@@ -94,18 +167,36 @@ machine parse(
     let code: i32 = match {
         start == bytes.length -> 0,
         stop == bytes.length || bytes[stop] != 123 || rules.length >= MAX_RULES -> 65,
-        |selectors|::match_list(@bytes[start..stop], "html", "") == 0 -> 65,
         _ -> {
-            let end: u64 = delimiter(bytes, stop + 1, false);
-            match {
-                end == bytes.length || bytes[end] != 125 -> 65,
-                _ -> {
-                    let values: |declarations|::Winners = |declarations|::parse(@bytes[stop + 1..end]);
-                    let rule: Rule = Rule { start: start, stop: stop, values: values };
+            let selector: @[u8] = @bytes[start..stop];
+            let has_combinators: bool8 = |lex|::relationships(selector, 0);
+            let valid: bool8 = match has_combinators {
+                false -> |selectors|::match_list(selector, "html", "") != 0,
+                true -> {
+                    mutable parts: [Part; MAX_PARTS];
+                    split_selector(selector, @mutable parts[..]) != 0
+                }
+            };
+            match valid {
+                false -> 65,
+                true -> {
+                    let end: u64 = delimiter(bytes, stop + 1, false);
                     match {
-                        values.rejected -> 65,
-                        !|buffer|::push_in_place::<Rule>(rules, rule) -> 71,
-                        _ -> parse(bytes, rules, end + 1)
+                        end == bytes.length || bytes[end] != 125 -> 65,
+                        _ -> {
+                            let values: |declarations|::Winners = |declarations|::parse(@bytes[stop + 1..end]);
+                            let rule: Rule = Rule {
+                                start: start,
+                                stop: stop,
+                                has_combinators: has_combinators,
+                                values: values
+                            };
+                            match {
+                                values.rejected -> 65,
+                                !|buffer|::push_in_place::<Rule>(rules, rule) -> 71,
+                                _ -> parse(bytes, rules, end + 1)
+                            }
+                        }
                     }
                 }
             }
@@ -227,11 +318,251 @@ public machine collect(
     code
 }
 
+data Run [copy] {
+    case Hit(left: u64, remaining: u64);
+    case Miss;
+    case Invalid;
+}
+
+data Chain [copy] {
+    case Hit(parent: u64, remaining: u64);
+    case Miss;
+    case Invalid;
+}
+
+machine match_compound(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    selector: @[u8],
+    id: u64
+) -> u64
+    reaches none
+{
+    let result: u64 = match {
+        id == 0 -> 1,
+        id >= nodes.length -> 0,
+        _ -> {
+            let node: |tree|::Node = nodes[id];
+            match {
+                !(node.kind in |tree|::Kind::Element) || !(node.space in |tree|::Space::Html) -> 1,
+                node.start > node.name_end || node.name_end >= node.stop || node.stop > bytes.length -> 0,
+                _ -> |selectors|::match_list(selector, @bytes[node.start..node.name_end], @bytes[node.name_end + 1..node.stop])
+            }
+        }
+    };
+    result
+}
+
+machine adjacent(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    selector: @[u8],
+    parts: @[Part],
+    id: u64
+) -> Run
+    terminates by parts.length
+    reaches none
+{
+    let result: Run = match {
+        id == 0 -> Run::Miss,
+        parts.length == 0 || id >= nodes.length -> Run::Invalid,
+        _ -> {
+            let last: u64 = parts.length - 1;
+            let part: Part = parts[last];
+            match {
+                part.start >= part.stop || part.stop > selector.length -> Run::Invalid,
+                _ -> {
+                    let hit: u64 = match_compound(nodes, bytes, @selector[part.start..part.stop], id);
+                    match {
+                        hit == 0 -> Run::Invalid,
+                        hit == 1 -> Run::Miss,
+                        part.link in |complex|::Link::Adjacent -> {
+                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, id);
+                            match prev.failed {
+                                true -> Run::Invalid,
+                                false -> adjacent(nodes, bytes, selector, @parts[..last], prev.index)
+                            }
+                        },
+                        _ -> Run::Hit { left: id, remaining: last }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine row(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    selector: @[u8],
+    parts: @[Part],
+    id: u64,
+    anchored: bool8,
+    visits: u64
+) -> Run
+    terminates by visits
+    reaches none
+{
+    let result: Run = match {
+        id == 0 -> Run::Miss,
+        visits == 0 || id >= nodes.length || parts.length == 0 -> Run::Invalid,
+        _ ->
+            match adjacent(nodes, bytes, selector, parts, id) {
+                Run::Invalid -> Run::Invalid,
+                Run::Miss ->
+                    match anchored {
+                        true -> Run::Miss,
+                        false -> {
+                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, id);
+                            match prev.failed {
+                                true -> Run::Invalid,
+                                false -> row(nodes, bytes, selector, parts, prev.index, false, visits - 1)
+                            }
+                        }
+                    },
+                Run::Hit { left, remaining } ->
+                    match {
+                        remaining >= parts.length -> Run::Invalid,
+                        !(parts[remaining].link in |complex|::Link::Subsequent) -> Run::Hit { left: left, remaining: remaining },
+                        _ -> {
+                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, left);
+                            match prev.failed {
+                                true -> Run::Invalid,
+                                false -> row(nodes, bytes, selector, @parts[..remaining], prev.index, false, visits - 1)
+                            }
+                        }
+                    }
+            }
+    };
+    result
+}
+
+machine chain(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    selector: @[u8],
+    parts: @[Part],
+    id: u64
+) -> Chain
+    terminates by parts.length
+    reaches none
+{
+    let result: Chain = match row(nodes, bytes, selector, parts, id, true, nodes.length) {
+        Run::Miss -> Chain::Miss,
+        Run::Invalid -> Chain::Invalid,
+        Run::Hit { left, remaining } ->
+            match {
+                remaining >= parts.length || left >= nodes.length -> Chain::Invalid,
+                parts[remaining].link in |complex|::Link::Child -> chain(nodes, bytes, selector, @parts[..remaining], nodes[left].parent),
+                _ -> Chain::Hit { parent: nodes[left].parent, remaining: remaining }
+            }
+    };
+    result
+}
+
+machine path(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    selector: @[u8],
+    parts: @[Part],
+    id: u64,
+    anchored: bool8,
+    visits: u64
+) -> u64
+    terminates by visits
+    reaches none
+{
+    let result: u64 = match {
+        parts.length == 0 -> 2,
+        id == 0 -> 1,
+        visits == 0 || id >= nodes.length -> 0,
+        _ ->
+            match chain(nodes, bytes, selector, parts, id) {
+                Chain::Invalid -> 0,
+                Chain::Miss ->
+                    match anchored {
+                        true -> 1,
+                        false -> path(nodes, bytes, selector, parts, nodes[id].parent, false, visits - 1)
+                    },
+                Chain::Hit { parent, remaining } ->
+                    match {
+                        remaining >= parts.length -> 0,
+                        _ -> path(nodes, bytes, selector, @parts[..remaining], parent, false, visits - 1)
+                    }
+            }
+    };
+    result
+}
+
+machine first(
+    parts: @[Part],
+    i: u64
+) -> u64
+    terminates by i
+    reaches none
+{
+    transition {
+        i == 0 || i >= parts.length || (parts[i].link in |complex|::Link::Start) -> i,
+        _ -> first(parts, i - 1)
+    }
+}
+
+machine best_complex(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    selector: @[u8],
+    parts: @[Part],
+    id: u64,
+    best: u64
+) -> u64
+    terminates by parts.length
+    reaches none
+{
+    let result: u64 = match {
+        parts.length == 0 -> best,
+        _ -> {
+            let start: u64 = first(parts, parts.length - 1);
+            let spec: u64 = parts[parts.length - 1].specificity;
+            match {
+                start >= parts.length || !(parts[start].link in |complex|::Link::Start) || spec > 16777215 -> 0,
+                spec + 2 <= best -> best_complex(nodes, bytes, selector, @parts[..start], id, best),
+                _ -> {
+                    let hit: u64 = path(nodes, bytes, selector, @parts[start..], id, true, nodes.length);
+                    match hit {
+                        0 -> 0,
+                        1 -> best_complex(nodes, bytes, selector, @parts[..start], id, best),
+                        _ -> best_complex(nodes, bytes, selector, @parts[..start], id, spec + 2)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine match_complex(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    selector: @[u8],
+    id: u64
+) -> u64
+    reaches none
+{
+    mutable parts: [Part; MAX_PARTS];
+    let count: u64 = split_selector(selector, @mutable parts[..]);
+    let result: u64 = match count == 0 || count > parts.length {
+        true -> 0,
+        false -> best_complex(nodes, bytes, selector, @parts[..count], id, 1)
+    };
+    result
+}
+
 public machine apply(
     rules: @[Rule],
+    nodes: @[|tree|::Node],
     bytes: @[u8],
-    name: @[u8],
-    attrs: @[u8],
+    id: u64,
     winners: @mutable |declarations|::Winners,
     i: u64
 ) -> bool8
@@ -246,16 +577,20 @@ public machine apply(
             match {
                 rule.start > rule.stop || rule.stop > bytes.length -> false,
                 _ -> {
-                    let rank: u64 = |selectors|::match_list(@bytes[rule.start..rule.stop], name, attrs);
-                    match rank >= 2 {
+                    let selector: @[u8] = @bytes[rule.start..rule.stop];
+                    let score: u64 = match rule.has_combinators {
+                        false -> match_compound(nodes, bytes, selector, id),
+                        true -> match_complex(nodes, bytes, selector, id)
+                    };
+                    match score >= 2 {
                         true -> {
-                            |declarations|::cascade(winners, rule.values, rank - 2);
+                            |declarations|::cascade(winners, rule.values, score - 2);
                         },
                         false -> {}
                     };
-                    match rank == 0 {
+                    match score == 0 {
                         true -> false,
-                        false -> apply(rules, bytes, name, attrs, winners, i + 1)
+                        false -> apply(rules, nodes, bytes, id, winners, i + 1)
                     }
                 }
             }
