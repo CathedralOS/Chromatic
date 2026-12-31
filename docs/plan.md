@@ -257,16 +257,18 @@ over the same 256 elements. Its first and repeated captures include the
 driver and PNG costs. Add independent per-stage timings and peak memory
 measurements before choosing a selector index or setting budgets.
 
-The computed rows now distinguish auto sizes from fixed width and height.
+The computed rows now distinguish auto sizes from fixed width and height, and
+resolve `padding` (1- to 4-value shorthand and physical longhands) and
+`box-sizing` (`content-box` and `border-box`).
 A probe of pinned Blink at device scale one returned 19/64px for 0.3px,
 127/64px for 1.999px and 33,554,428px for 10,000,000,000px. The initial
 Omega sizing path uses exact decimal truncation at 1/64px boundaries and
 the observed upper bound. Chromium floating-point rounding can differ for
 values close to a boundary.
 
-The [block pass](../source/subsystems/layout/blocks.omg) computes widths
-in preorder, auto heights in reverse and origins in preorder. Its table
-uses DOM node IDs. All 23 [geometry fixtures](../tests/rendering/box_blink.py)
+The [block pass](../source/subsystems/layout/blocks.omg) computes border-box
+and content-box widths in preorder, auto heights in reverse and origins in
+preorder. Its table uses DOM node IDs. All 23 [geometry fixtures](../tests/rendering/box_blink.py)
 match the pinned browser at 800×600. A zero-height ancestor with a
 positive-height descendant keeps the body margins apart, even when that
 descendant contributes nothing to the body's height.

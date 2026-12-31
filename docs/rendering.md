@@ -31,18 +31,27 @@ python3 -m tests.css.colors
 The [runner](../tests/css/colors.py) reads 685 data rows from five pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local color checks, 40 declaration
+as the fixtures. Each executable also runs 37 local color checks, 52 declaration
 checks and 17 sizing checks.
-The declaration tests exercise inline `color` and `background-color` values,
-source order, `!important`, inheritance and recovery after invalid syntax.
-A flag reports rejected declarations. Recovery stops beyond 64 nested blocks.
-### Inline dimensions
+The declaration tests exercise inline `color`, `background-color`, `display`,
+`box-sizing` and `padding` values, source order, `!important`, inheritance and
+recovery after invalid syntax. A flag reports rejected declarations. Recovery
+stops beyond 64 nested blocks.
+
+### Inline dimensions, padding and box-sizing
 
 Computed rows retain `width` and `height` as `auto` or a nonnegative length
-in units of 1/64 CSS pixel. Supported inputs include decimal `px`, unitless
-zero, `inherit`, `initial` and `unset`. Nonzero negative sizes, percentages,
-exponents and other units are rejected. Values above 33,554,428px saturate.
-The `style` command still prints only colors and declaration status.
+in units of 1/64 CSS pixel, `padding-top`, `padding-right`, `padding-bottom`
+and `padding-left` (plus the 1- to 4-value `padding` shorthand) as nonnegative
+lengths, and `box-sizing` as `content-box` (initial) or `border-box`. Supported
+length inputs include decimal `px`, unitless zero, `inherit`, `initial` and
+`unset`. Padding rejects `auto`, negative lengths, percentages and CSS-wide
+keywords mixed into multi-value shorthands. Values above 33,554,428px saturate.
+Block layout tracks border-box coordinates (`x`, `y`, `width`, `height`)
+alongside content-box origin and width (`content_x`, `content_y`,
+`content_width`) so backgrounds paint the border box while child blocks and
+text lay out inside the content box. The `style` command still prints only
+colors and declaration status.
 
 ### Compound selectors
 
