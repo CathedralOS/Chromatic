@@ -896,7 +896,14 @@ Pure, bounded built-in methods and namespaces live in
 execute synchronously without host I/O (shadowable by lexical/`var` bindings
 and exposed only in `Scope::InitialValues`):
 - `Array.prototype`: `push`, `pop`, `shift`, `unshift`, `at`, `indexOf`,
-  `includes`, `slice`, `reverse`, `concat`, `join` (preserving sparse holes).
+  `lastIndexOf`, `includes`, `slice`, `reverse`, `toReversed`, `with`,
+  `concat`, `join`, `fill`, `copyWithin`, `flat` (bounded iterative flattening),
+  and higher-order callback methods `forEach`, `map`, `flatMap`, `filter`,
+  `reduce`, `reduceRight`, `some`, `every`, `find`, `findIndex`, `findLast`,
+  and `findLastIndex` (re-entering the script evaluator for user functions and
+  closures with `thisArg` binding, lexical `this` in arrows, `try`/`catch`
+  unwinding, sparse-hole semantics, and synchronous built-in callbacks such as
+  `map(String)` and `filter(Boolean)`).
 - `String.prototype`: `charAt`, `charCodeAt`, `at`, `slice`, `substring`,
   `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `concat`,
   `repeat`, `trim`, `trimStart`/`trimLeft`, `trimEnd`/`trimRight`,
@@ -912,14 +919,18 @@ and exposed only in `Scope::InitialValues`):
   `isFinite`): `Number(x)`, `Number.isNaN`, `Number.isFinite`,
   `Number.isInteger`, `Number.isSafeInteger`, `Number.{NaN,POSITIVE_INFINITY,
   NEGATIVE_INFINITY,MAX_SAFE_INTEGER,MIN_SAFE_INTEGER,EPSILON,MAX_VALUE,
-  MIN_VALUE}`, `Array.isArray`, `Array.of`, `Object.keys`, `Object.values`,
+  MIN_VALUE}`, `Array.isArray`, `Array.of`, `Array.from` (arrays, UTF-16
+  strings with surrogate-pair splitting, array-like objects, optional `mapFn`
+  and `thisArg`), `Object.keys`, `Object.values`,
   `Object.entries` (with ECMA-262 `OrdinaryOwnPropertyKeys` ascending array-index
   ordering), `Object.is`, `Object.hasOwn`, `Object.assign`, `String(x)`,
   `String.fromCharCode`, `Boolean(x)`, `isNaN(x)`, and `isFinite(x)`.
-Prototype method tear-offs (`let p = arr.push`), unsupported built-ins, RegExp
-arguments, and non-primitive coercions fail closed as `Unsupported`; array and
-buffer bounds fail closed as `Limit`. Static built-in functions (for example
-`let f = Math.max; f(1, 5)`) are first-class callable values.
+Prototype method tear-offs (`let p = arr.push`), unsupported built-ins (such as
+`sort`/`toSorted`/`toSpliced` and custom iterables), non-callable callbacks,
+empty `reduce`/`reduceRight` without initial value, out-of-range `with` indices,
+RegExp arguments, and non-primitive coercions fail closed as `Unsupported`;
+array and buffer bounds fail closed as `Limit`. Static built-in functions (for
+example `let f = Math.max; f(1, 5)`) are first-class callable values.
 
 ## Verification
 
