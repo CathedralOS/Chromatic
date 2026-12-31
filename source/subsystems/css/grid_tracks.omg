@@ -1,0 +1,1298 @@
+use subsystems/css/syntax.omg;
+use subsystems/css/size.omg;
+use subsystems/infra/ascii.omg;
+
+public const MAX_EXPLICIT_TRACKS: u64 = 16;
+
+public const TRACK_AUTO: u8 = 0;
+public const TRACK_FIXED: u8 = 1;
+public const TRACK_PERCENT: u8 = 2;
+public const TRACK_FR: u8 = 3;
+public const TRACK_EM: u8 = 4;
+public const TRACK_REM: u8 = 5;
+public const TRACK_VW: u8 = 6;
+public const TRACK_VH: u8 = 7;
+public const TRACK_VMIN: u8 = 8;
+public const TRACK_VMAX: u8 = 9;
+
+public const LINE_AUTO: u8 = 0;
+public const LINE_NUM: u8 = 1;
+public const LINE_SPAN: u8 = 2;
+
+const MAX_PX_UNITS: u64 = 33554428 * 64;
+const MAX_LINE_MAG: u64 = 128;
+
+// Compact track sizing function (12 bytes): supports auto, fixed 1/64px,
+// percentage/viewport/font-relative millionths, flex fr thousandths, and
+// minmax(min, max).
+public data GridTrack [copy] {
+    kind: u8;
+    has_min: bool8;
+    min_kind: u8;
+    val: u32;
+    min_val: u32;
+}
+
+public data GridTrackList [copy] {
+    count: u8;
+    tracks: [GridTrack; 16];
+}
+
+public data GridLine [copy] {
+    kind: u8;
+    value: i32;
+}
+
+public data GridAutoFlow [copy] {
+    case Row;
+    case Column;
+    case RowDense;
+    case ColumnDense;
+}
+
+public data SpecifiedTrackList [copy] {
+    case Unset;
+    case Inherit;
+    case Explicit(list: GridTrackList);
+}
+
+public data SpecifiedTrack [copy] {
+    case Unset;
+    case Inherit;
+    case Explicit(track: GridTrack);
+}
+
+public data SpecifiedGridLine [copy] {
+    case Unset;
+    case Inherit;
+    case Explicit(line: GridLine);
+}
+
+public data TrackListParsed [copy] {
+    ok: bool8;
+    important: bool8;
+    value: SpecifiedTrackList;
+}
+
+public data TrackParsed [copy] {
+    ok: bool8;
+    important: bool8;
+    value: SpecifiedTrack;
+}
+
+public data LineParsed [copy] {
+    ok: bool8;
+    important: bool8;
+    value: SpecifiedGridLine;
+}
+
+public data LinePairParsed [copy] {
+    ok: bool8;
+    important: bool8;
+    start: SpecifiedGridLine;
+    end: SpecifiedGridLine;
+}
+
+public data AreaParsed [copy] {
+    ok: bool8;
+    important: bool8;
+    row_start: SpecifiedGridLine;
+    col_start: SpecifiedGridLine;
+    row_end: SpecifiedGridLine;
+    col_end: SpecifiedGridLine;
+}
+
+data BreadthResult [copy] {
+    ok: bool8;
+    kind: u8;
+    val: u32;
+}
+
+data TrackResult [copy] {
+    ok: bool8;
+    track: GridTrack;
+}
+
+data IntResult [copy] {
+    ok: bool8;
+    value: i32;
+}
+
+data FrScan [copy] {
+    ok: bool8;
+    whole: u32;
+    frac: u32;
+    scale: u32;
+    seen: bool8;
+    dot: bool8;
+}
+
+public machine auto_track(
+) -> GridTrack
+    reaches none
+{
+    GridTrack {
+        kind: TRACK_AUTO,
+        has_min: false,
+        min_kind: TRACK_AUTO,
+        val: 0,
+        min_val: 0
+    }
+}
+
+public machine auto_line(
+) -> GridLine
+    reaches none
+{
+    GridLine { kind: LINE_AUTO, value: 0 }
+}
+
+public machine empty_track_list(
+) -> GridTrackList
+    reaches none
+{
+    mutable list: GridTrackList;
+    list
+}
+
+machine ascii_eq_lower(
+    input: @[u8],
+    word: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let eq: bool8 = match {
+        input.length != word.length -> false,
+        cursor == input.length -> true,
+        |ascii|::lower(input[cursor]) != word[cursor] -> false,
+        _ -> ascii_eq_lower(input, word, cursor + 1)
+    };
+    eq
+}
+
+machine is_priority(
+    input: @[u8],
+    start: u64
+) -> bool8
+    requires start < input.length
+    reaches none
+{
+    let word: u64 = |syntax|::skip(input, start + 1);
+    let stop: u64 = |syntax|::token_end(input, word);
+    input[start] == 33 && ascii_eq_lower(@input[word..stop], "important", 0) && |syntax|::skip(input, stop) == input.length
+}
+
+machine trim_end(
+    input: @[u8],
+    end_pos: u64
+) -> u64
+    requires end_pos <= input.length
+    ensures result <= end_pos
+    terminates by end_pos
+    reaches none
+{
+    let pos: u64 = match {
+        end_pos == 0 -> 0,
+        |ascii|::space(input[end_pos - 1]) -> trim_end(input, end_pos - 1),
+        _ -> end_pos
+    };
+    pos
+}
+
+machine scan_fr_digits(
+    input: @[u8],
+    cursor: u64,
+    limit: u64,
+    state: FrScan
+) -> FrScan
+    requires cursor <= limit, limit <= input.length
+    terminates by limit - cursor
+    reaches none
+{
+    let result: FrScan = match cursor == limit {
+        true -> state,
+        false -> {
+            let byte: u8 = input[cursor];
+            match {
+                byte >= 48 && byte <= 57 -> {
+                    let digit: u32 = (byte - 48) as u32;
+                    match state.dot {
+                        false ->
+                            match state.whole >= 1000000 {
+                                true -> FrScan {
+                                        ok: false,
+                                        whole: 0,
+                                        frac: 0,
+                                        scale: 0,
+                                        seen: false,
+                                        dot: false
+                                    },
+                                false ->
+                                    scan_fr_digits(
+                                        input,
+                                        cursor + 1,
+                                        limit,
+                                        FrScan {
+                                            ok: true,
+                                            whole: state.whole * 10 + digit,
+                                            frac: state.frac,
+                                            scale: state.scale,
+                                            seen: true,
+                                            dot: false
+                                        }
+                                    )
+                            },
+                        true ->
+                            match state.scale == 0 {
+                                true -> scan_fr_digits(input, cursor + 1, limit, state),
+                                false ->
+                                    match state.scale <= 100 && state.frac <= 999 {
+                                        false -> FrScan {
+                                                ok: false,
+                                                whole: 0,
+                                                frac: 0,
+                                                scale: 0,
+                                                seen: false,
+                                                dot: false
+                                            },
+                                        true ->
+                                            scan_fr_digits(
+                                                input,
+                                                cursor + 1,
+                                                limit,
+                                                FrScan {
+                                                    ok: true,
+                                                    whole: state.whole,
+                                                    frac: state.frac + digit * state.scale,
+                                                    scale: state.scale / 10,
+                                                    seen: true,
+                                                    dot: true
+                                                }
+                                            )
+                                    }
+                            }
+                    }
+                },
+                byte == 46 && !state.dot ->
+                    scan_fr_digits(input, cursor + 1, limit, FrScan { ok: true, whole: state.whole, frac: state.frac, scale: 100, seen: state.seen, dot: true }),
+                _ -> FrScan {
+                        ok: false,
+                        whole: 0,
+                        frac: 0,
+                        scale: 0,
+                        seen: false,
+                        dot: false
+                    }
+            }
+        }
+    };
+    result
+}
+
+machine parse_fr(
+    token: @[u8]
+) -> BreadthResult
+    reaches none
+{
+    let result: BreadthResult = match token.length >= 3 && |ascii|::lower(token[token.length - 2]) == 102 && |ascii|::lower(token[token.length - 1]) == 114 {
+        false -> BreadthResult { ok: false, kind: TRACK_AUTO, val: 0 },
+        true -> {
+            let num_end: u64 = token.length - 2;
+            let start: u64 = match num_end > 0 && token[0] == 43 {
+                true -> 1,
+                false -> 0
+            };
+            let scan: FrScan = scan_fr_digits(token, start, num_end, FrScan { ok: true, whole: 0, frac: 0, scale: 100, seen: false, dot: false });
+            match scan.ok && scan.seen && scan.whole <= 1000000 && scan.frac < 1000 {
+                true -> BreadthResult { ok: true, kind: TRACK_FR, val: scan.whole * 1000 + scan.frac },
+                false -> BreadthResult { ok: false, kind: TRACK_AUTO, val: 0 }
+            }
+        }
+    };
+    result
+}
+
+machine parse_breadth(
+    token: @[u8],
+    allow_fr: bool8
+) -> BreadthResult
+    reaches none
+{
+    let result: BreadthResult = match {
+        token.length == 0 -> BreadthResult { ok: false, kind: TRACK_AUTO, val: 0 },
+        ascii_eq_lower(token, "auto", 0) -> BreadthResult { ok: true, kind: TRACK_AUTO, val: 0 },
+        allow_fr && token.length >= 3 && |ascii|::lower(token[token.length - 2]) == 102 && |ascii|::lower(token[token.length - 1]) == 114 -> parse_fr(token),
+        _ ->
+            match |size|::parse_length(token) {
+                |size|::Specified::Explicit { length } ->
+                    match length {
+                        |size|::Length::Fixed { units } -> BreadthResult { ok: true, kind: TRACK_FIXED, val: units },
+                        |size|::Length::Percent { millionths } -> BreadthResult { ok: true, kind: TRACK_PERCENT, val: millionths },
+                        |size|::Length::Em { millionths } -> BreadthResult { ok: true, kind: TRACK_EM, val: millionths },
+                        |size|::Length::Rem { millionths } -> BreadthResult { ok: true, kind: TRACK_REM, val: millionths },
+                        |size|::Length::Vw { millionths } -> BreadthResult { ok: true, kind: TRACK_VW, val: millionths },
+                        |size|::Length::Vh { millionths } -> BreadthResult { ok: true, kind: TRACK_VH, val: millionths },
+                        |size|::Length::Vmin { millionths } -> BreadthResult { ok: true, kind: TRACK_VMIN, val: millionths },
+                        |size|::Length::Vmax { millionths } -> BreadthResult { ok: true, kind: TRACK_VMAX, val: millionths },
+                        |size|::Length::Calc { px, pct, vw, vh, vmin, vmax, em, rem } ->
+                            match pct == 0 && vw == 0 && vh == 0 && vmin == 0 && vmax == 0 && em == 0 && rem == 0 {
+                                true -> {
+                                    let clamped: u32 = match px < 0 {
+                                        true -> 0,
+                                        false -> px as u32
+                                    };
+                                    BreadthResult { ok: true, kind: TRACK_FIXED, val: clamped }
+                                },
+                                false -> BreadthResult { ok: false, kind: TRACK_AUTO, val: 0 }
+                            },
+                        _ -> BreadthResult { ok: false, kind: TRACK_AUTO, val: 0 }
+                    },
+                _ -> BreadthResult { ok: false, kind: TRACK_AUTO, val: 0 }
+            }
+    };
+    result
+}
+
+machine find_top_comma(
+    input: @[u8],
+    cursor: u64,
+    depth: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    transition {
+        cursor == input.length -> input.length,
+        input[cursor] == 44 && depth == 0 -> cursor,
+        input[cursor] == 40 && depth < 64 -> find_top_comma(input, cursor + 1, depth + 1),
+        input[cursor] == 41 && depth > 0 -> find_top_comma(input, cursor + 1, depth - 1),
+        _ -> find_top_comma(input, cursor + 1, depth)
+    }
+}
+
+machine parse_minmax(
+    token: @[u8]
+) -> TrackResult
+    reaches none
+{
+    let invalid: TrackResult = TrackResult { ok: false, track: auto_track() };
+    let result: TrackResult = match token.length >= 9 && token[token.length - 1] == 41 && ascii_eq_lower(@token[..7], "minmax(", 0) {
+        false -> invalid,
+        true -> {
+            let inner: @[u8] = @token[7..token.length - 1];
+            let comma: u64 = find_top_comma(inner, 0, 0);
+            match comma >= inner.length {
+                true -> invalid,
+                false -> {
+                    let s1: u64 = |syntax|::skip(inner, 0);
+                    let e1: u64 = trim_end(@inner[..comma], comma);
+                    let s2: u64 = |syntax|::skip(inner, comma + 1);
+                    let e2: u64 = trim_end(inner, inner.length);
+                    match s1 >= e1 || s2 >= e2 || find_top_comma(inner, comma + 1, 0) < inner.length {
+                        true -> invalid,
+                        false -> {
+                            // Per CSS Grid 1 §7.2.1, <flex> is invalid as the minimum of minmax().
+                            let lo: BreadthResult = parse_breadth(@inner[s1..e1], false);
+                            let hi: BreadthResult = parse_breadth(@inner[s2..e2], true);
+                            match lo.ok && hi.ok {
+                                true ->
+                                    TrackResult {
+                                        ok: true,
+                                        track: GridTrack {
+                                            kind: hi.kind,
+                                            has_min: true,
+                                            min_kind: lo.kind,
+                                            val: hi.val,
+                                            min_val: lo.val
+                                        }
+                                    },
+                                false -> invalid
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine parse_one_track(
+    token: @[u8]
+) -> TrackResult
+    reaches none
+{
+    let result: TrackResult = match token.length >= 9 && ascii_eq_lower(@token[..7], "minmax(", 0) {
+        true -> parse_minmax(token),
+        false -> {
+            let br: BreadthResult = parse_breadth(token, true);
+            match br.ok {
+                true -> TrackResult {
+                        ok: true,
+                        track: GridTrack {
+                            kind: br.kind,
+                            has_min: false,
+                            min_kind: TRACK_AUTO,
+                            val: br.val,
+                            min_val: 0
+                        }
+                    },
+                false -> TrackResult { ok: false, track: auto_track() }
+            }
+        }
+    };
+    result
+}
+
+machine scan_pos_int(
+    token: @[u8],
+    cursor: u64,
+    acc: u64,
+    max_val: u64
+) -> u64
+    requires cursor <= token.length, max_val <= 1000, acc <= max_val
+    ensures result <= max_val
+    terminates by token.length - cursor
+    reaches none
+{
+    let res: u64 = match {
+        cursor == token.length -> acc,
+        token[cursor] < 48 || token[cursor] > 57 -> 0,
+        _ -> {
+            let digit: u64 = (token[cursor] - 48) as u64;
+            let next: u64 = acc * 10 + digit;
+            match next > max_val {
+                true -> 0,
+                false -> scan_pos_int(token, cursor + 1, next, max_val)
+            }
+        }
+    };
+    res
+}
+
+machine parse_pos_int(
+    token: @[u8],
+    max_val: u64
+) -> u64
+    requires max_val <= 1000
+    ensures result <= max_val
+    reaches none
+{
+    let result: u64 = match token.length == 0 {
+        true -> 0,
+        false -> {
+            let start: u64 = match token[0] == 43 {
+                true -> 1,
+                false -> 0
+            };
+            match start >= token.length {
+                true -> 0,
+                false -> scan_pos_int(token, start, 0, max_val)
+            }
+        }
+    };
+    result
+}
+
+machine parse_nonzero_int(
+    token: @[u8]
+) -> IntResult
+    reaches none
+{
+    let bad: IntResult = IntResult { ok: false, value: 0 };
+    let result: IntResult = match token.length == 0 {
+        true -> bad,
+        false -> {
+            let neg: bool8 = token[0] == 45;
+            let start: u64 = match neg || token[0] == 43 {
+                true -> 1,
+                false -> 0
+            };
+            match start >= token.length {
+                true -> bad,
+                false -> {
+                    let mag: u64 = scan_pos_int(token, start, 0, MAX_LINE_MAG);
+                    match mag == 0 || mag > MAX_LINE_MAG {
+                        true -> bad,
+                        false -> {
+                            let val: i32 = match neg {
+                                true -> 0i32 - (mag as i32),
+                                false -> mag as i32
+                            };
+                            IntResult { ok: true, value: val }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine append_track_copies(
+    list: @mutable GridTrackList,
+    src: @GridTrackList,
+    src_count: u64,
+    reps: u64,
+    src_index: u64,
+    fuel: u64
+) -> bool8
+    requires src_count <= MAX_EXPLICIT_TRACKS, src_index <= src_count, reps <= MAX_EXPLICIT_TRACKS
+    terminates by fuel
+    reaches none
+{
+    let ok: bool8 = match {
+        reps == 0 -> true,
+        fuel == 0 -> false,
+        src_index == src_count -> append_track_copies(list, src, src_count, reps - 1, 0, fuel - 1),
+        (list.count as u64) >= MAX_EXPLICIT_TRACKS -> false,
+        _ -> {
+            let dst_idx: u64 = list.count as u64;
+            list.tracks[dst_idx] = src.tracks[src_index];
+            list.count = (dst_idx + 1) as u8;
+            append_track_copies(list, src, src_count, reps, src_index + 1, fuel - 1)
+        }
+    };
+    ok
+}
+
+machine parse_inner_tracks(
+    input: @[u8],
+    pos: u64,
+    list: @mutable GridTrackList
+) -> bool8
+    requires pos <= input.length
+    terminates by input.length - pos
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, pos);
+    let ok: bool8 = match start == input.length {
+        true -> list.count > 0,
+        false -> {
+            let stop: u64 = |syntax|::value_end(input, start);
+            match stop <= start || (list.count as u64) >= MAX_EXPLICIT_TRACKS {
+                true -> false,
+                false -> {
+                    let one: TrackResult = parse_one_track(@input[start..stop]);
+                    match one.ok {
+                        false -> false,
+                        true -> {
+                            let idx: u64 = list.count as u64;
+                            list.tracks[idx] = one.track;
+                            list.count = (idx + 1) as u8;
+                            parse_inner_tracks(input, stop, list)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine parse_repeat_into(
+    token: @[u8],
+    list: @mutable GridTrackList
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match token.length >= 10 && token[token.length - 1] == 41 && ascii_eq_lower(@token[..7], "repeat(", 0) {
+        false -> false,
+        true -> {
+            let inner: @[u8] = @token[7..token.length - 1];
+            let comma: u64 = find_top_comma(inner, 0, 0);
+            match comma >= inner.length {
+                true -> false,
+                false -> {
+                    let c_start: u64 = |syntax|::skip(inner, 0);
+                    let c_end: u64 = trim_end(@inner[..comma], comma);
+                    match c_start >= c_end {
+                        true -> false,
+                        false -> {
+                            let reps: u64 = parse_pos_int(@inner[c_start..c_end], MAX_EXPLICIT_TRACKS);
+                            match reps == 0 || reps > MAX_EXPLICIT_TRACKS {
+                                true -> false,
+                                false -> {
+                                    mutable sub: GridTrackList;
+                                    match parse_inner_tracks(@inner[comma + 1..], 0, @mutable sub) {
+                                        false -> false,
+                                        true -> {
+                                            let sub_len: u64 = sub.count as u64;
+                                            let cur_len: u64 = list.count as u64;
+                                            match sub_len == 0 || sub_len > MAX_EXPLICIT_TRACKS || cur_len > MAX_EXPLICIT_TRACKS || reps * sub_len > MAX_EXPLICIT_TRACKS - cur_len {
+                                                true -> false,
+                                                false -> append_track_copies(list, @sub, sub_len, reps, 0, 64)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine scan_track_list(
+    input: @[u8],
+    pos: u64,
+    list: @mutable GridTrackList
+) -> TrackListParsed
+    requires pos <= input.length
+    terminates by input.length - pos
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, pos);
+    let result: TrackListParsed = match {
+        start == input.length ->
+            match list.count > 0 {
+                true -> TrackListParsed {
+                        ok: true,
+                        important: false,
+                        value: SpecifiedTrackList::Explicit { list: $list }
+                    },
+                false -> TrackListParsed {
+                        ok: false,
+                        important: false,
+                        value: SpecifiedTrackList::Unset
+                    }
+            },
+        input[start] == 33 ->
+            match list.count > 0 && is_priority(input, start) {
+                true -> TrackListParsed {
+                        ok: true,
+                        important: true,
+                        value: SpecifiedTrackList::Explicit { list: $list }
+                    },
+                false -> TrackListParsed {
+                        ok: false,
+                        important: false,
+                        value: SpecifiedTrackList::Unset
+                    }
+            },
+        _ -> {
+            let stop: u64 = |syntax|::value_end(input, start);
+            match stop <= start {
+                true -> TrackListParsed {
+                        ok: false,
+                        important: false,
+                        value: SpecifiedTrackList::Unset
+                    },
+                false -> {
+                    let token: @[u8] = @input[start..stop];
+                    match token.length >= 10 && ascii_eq_lower(@token[..7], "repeat(", 0) {
+                        true ->
+                            match parse_repeat_into(token, list) {
+                                true -> scan_track_list(input, stop, list),
+                                false -> TrackListParsed {
+                                        ok: false,
+                                        important: false,
+                                        value: SpecifiedTrackList::Unset
+                                    }
+                            },
+                        false ->
+                            match (list.count as u64) >= MAX_EXPLICIT_TRACKS {
+                                true -> TrackListParsed {
+                                        ok: false,
+                                        important: false,
+                                        value: SpecifiedTrackList::Unset
+                                    },
+                                false -> {
+                                    let one: TrackResult = parse_one_track(token);
+                                    match one.ok {
+                                        false -> TrackListParsed {
+                                                ok: false,
+                                                important: false,
+                                                value: SpecifiedTrackList::Unset
+                                            },
+                                        true -> {
+                                            let idx: u64 = list.count as u64;
+                                            list.tracks[idx] = one.track;
+                                            list.count = (idx + 1) as u8;
+                                            scan_track_list(input, stop, list)
+                                        }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Parse grid-template-columns / grid-template-rows value (including optional !important).
+public machine parse_track_list(
+    input: @[u8]
+) -> TrackListParsed
+    reaches none
+{
+    let bad: TrackListParsed = TrackListParsed {
+        ok: false,
+        important: false,
+        value: SpecifiedTrackList::Unset
+    };
+    let start: u64 = |syntax|::skip(input, 0);
+    let result: TrackListParsed = match start >= input.length {
+        true -> bad,
+        false -> {
+            let stop: u64 = |syntax|::value_end(input, start);
+            let rest: u64 = |syntax|::skip(input, stop);
+            let first: @[u8] = @input[start..stop];
+            let single_imp: bool8 = rest < input.length && is_priority(input, rest);
+            let single_only: bool8 = rest == input.length || single_imp;
+            match {
+                single_only && (ascii_eq_lower(first, "none", 0) || ascii_eq_lower(first, "initial", 0) || ascii_eq_lower(first, "unset", 0)) ->
+                    TrackListParsed {
+                        ok: true,
+                        important: single_imp,
+                        value: SpecifiedTrackList::Explicit { list: empty_track_list() }
+                    },
+                single_only && ascii_eq_lower(first, "inherit", 0) -> TrackListParsed {
+                        ok: true,
+                        important: single_imp,
+                        value: SpecifiedTrackList::Inherit
+                    },
+                _ -> {
+                    mutable list: GridTrackList;
+                    scan_track_list(input, start, @mutable list)
+                }
+            }
+        }
+    };
+    result
+}
+
+// Parse grid-auto-rows / grid-auto-columns single track value (including optional !important).
+public machine parse_single_track_value(
+    input: @[u8]
+) -> TrackParsed
+    reaches none
+{
+    let bad: TrackParsed = TrackParsed { ok: false, important: false, value: SpecifiedTrack::Unset };
+    let start: u64 = |syntax|::skip(input, 0);
+    let result: TrackParsed = match start >= input.length {
+        true -> bad,
+        false -> {
+            let stop: u64 = |syntax|::value_end(input, start);
+            let rest: u64 = |syntax|::skip(input, stop);
+            let imp: bool8 = rest < input.length && is_priority(input, rest);
+            match rest < input.length && !imp {
+                true -> bad,
+                false -> {
+                    let token: @[u8] = @input[start..stop];
+                    match {
+                        ascii_eq_lower(token, "initial", 0) || ascii_eq_lower(token, "unset", 0) ->
+                            TrackParsed {
+                                ok: true,
+                                important: imp,
+                                value: SpecifiedTrack::Explicit { track: auto_track() }
+                            },
+                        ascii_eq_lower(token, "inherit", 0) -> TrackParsed { ok: true, important: imp, value: SpecifiedTrack::Inherit },
+                        _ -> {
+                            let one: TrackResult = parse_one_track(token);
+                            match one.ok {
+                                true -> TrackParsed {
+                                        ok: true,
+                                        important: imp,
+                                        value: SpecifiedTrack::Explicit { track: one.track }
+                                    },
+                                false -> bad
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Parse one grid-line expression (without !important): auto | <nonzero-int> | span <pos-int> | <pos-int> span.
+machine parse_line_expr(
+    input: @[u8]
+) -> SpecifiedGridLine
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, 0);
+    let result: SpecifiedGridLine = match start >= input.length {
+        true -> SpecifiedGridLine::Unset,
+        false -> {
+            let stop1: u64 = |syntax|::value_end(input, start);
+            let rest1: u64 = |syntax|::skip(input, stop1);
+            let t1: @[u8] = @input[start..stop1];
+            match rest1 == input.length {
+                true ->
+                    match {
+                        ascii_eq_lower(t1, "auto", 0) -> SpecifiedGridLine::Explicit { line: auto_line() },
+                        _ -> {
+                            let n: IntResult = parse_nonzero_int(t1);
+                            match n.ok {
+                                true -> SpecifiedGridLine::Explicit { line: GridLine { kind: LINE_NUM, value: n.value } },
+                                false -> SpecifiedGridLine::Unset
+                            }
+                        }
+                    },
+                false -> {
+                    let stop2: u64 = |syntax|::value_end(input, rest1);
+                    let rest2: u64 = |syntax|::skip(input, stop2);
+                    let t2: @[u8] = @input[rest1..stop2];
+                    match rest2 < input.length {
+                        true -> SpecifiedGridLine::Unset,
+                        false ->
+                            match {
+                                ascii_eq_lower(t1, "span", 0) -> {
+                                    let mag: u64 = parse_pos_int(t2, MAX_LINE_MAG);
+                                    match mag == 0 {
+                                        true -> SpecifiedGridLine::Unset,
+                                        false -> SpecifiedGridLine::Explicit { line: GridLine { kind: LINE_SPAN, value: mag as i32 } }
+                                    }
+                                },
+                                ascii_eq_lower(t2, "span", 0) -> {
+                                    let mag: u64 = parse_pos_int(t1, MAX_LINE_MAG);
+                                    match mag == 0 {
+                                        true -> SpecifiedGridLine::Unset,
+                                        false -> SpecifiedGridLine::Explicit { line: GridLine { kind: LINE_SPAN, value: mag as i32 } }
+                                    }
+                                },
+                                _ -> SpecifiedGridLine::Unset
+                            }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Find trailing !important on a declaration value and return the slice end before '!'.
+data ImpSplit [copy] {
+    ok: bool8;
+    important: bool8;
+    end_pos: u64;
+}
+
+machine find_bang(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    transition {
+        cursor == input.length -> input.length,
+        input[cursor] == 33 -> cursor,
+        _ -> find_bang(input, cursor + 1)
+    }
+}
+
+machine split_important(
+    input: @[u8]
+) -> ImpSplit
+    reaches none
+{
+    let bang: u64 = find_bang(input, 0);
+    let result: ImpSplit = match bang == input.length {
+        true -> ImpSplit {
+                ok: true,
+                important: false,
+                end_pos: trim_end(input, input.length)
+            },
+        false ->
+            match is_priority(input, bang) {
+                true -> ImpSplit {
+                        ok: true,
+                        important: true,
+                        end_pos: trim_end(@input[..bang], bang)
+                    },
+                false -> ImpSplit { ok: false, important: false, end_pos: 0 }
+            }
+    };
+    result
+}
+
+public machine parse_grid_line_value(
+    input: @[u8]
+) -> LineParsed
+    reaches none
+{
+    let bad: LineParsed = LineParsed { ok: false, important: false, value: SpecifiedGridLine::Unset };
+    let split: ImpSplit = split_important(input);
+    let result: LineParsed = match !split.ok || split.end_pos > input.length {
+        true -> bad,
+        false -> {
+            let body: @[u8] = @input[..split.end_pos];
+            let start: u64 = |syntax|::skip(body, 0);
+            match start >= body.length {
+                true -> bad,
+                false -> {
+                    let word: @[u8] = @body[start..];
+                    match {
+                        ascii_eq_lower(word, "initial", 0) || ascii_eq_lower(word, "unset", 0) ->
+                            LineParsed {
+                                ok: true,
+                                important: split.important,
+                                value: SpecifiedGridLine::Explicit { line: auto_line() }
+                            },
+                        ascii_eq_lower(word, "inherit", 0) -> LineParsed {
+                                ok: true,
+                                important: split.important,
+                                value: SpecifiedGridLine::Inherit
+                            },
+                        _ -> {
+                            let parsed: SpecifiedGridLine = parse_line_expr(word);
+                            match parsed in SpecifiedGridLine::Unset {
+                                true -> bad,
+                                false -> LineParsed { ok: true, important: split.important, value: parsed }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine find_slash(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    transition {
+        cursor == input.length -> input.length,
+        input[cursor] == 47 -> cursor,
+        _ -> find_slash(input, cursor + 1)
+    }
+}
+
+public machine parse_grid_line_shorthand(
+    input: @[u8]
+) -> LinePairParsed
+    reaches none
+{
+    let bad: LinePairParsed = LinePairParsed {
+        ok: false,
+        important: false,
+        start: SpecifiedGridLine::Unset,
+        end: SpecifiedGridLine::Unset
+    };
+    let split: ImpSplit = split_important(input);
+    let result: LinePairParsed = match !split.ok || split.end_pos > input.length {
+        true -> bad,
+        false -> {
+            let body: @[u8] = @input[..split.end_pos];
+            let s0: u64 = |syntax|::skip(body, 0);
+            match s0 >= body.length {
+                true -> bad,
+                false -> {
+                    let trimmed: @[u8] = @body[s0..];
+                    let slash: u64 = find_slash(trimmed, 0);
+                    match slash >= trimmed.length {
+                        true ->
+                            match {
+                                ascii_eq_lower(trimmed, "initial", 0) || ascii_eq_lower(trimmed, "unset", 0) ->
+                                    LinePairParsed {
+                                        ok: true,
+                                        important: split.important,
+                                        start: SpecifiedGridLine::Explicit { line: auto_line() },
+                                        end: SpecifiedGridLine::Explicit { line: auto_line() }
+                                    },
+                                ascii_eq_lower(trimmed, "inherit", 0) ->
+                                    LinePairParsed {
+                                        ok: true,
+                                        important: split.important,
+                                        start: SpecifiedGridLine::Inherit,
+                                        end: SpecifiedGridLine::Inherit
+                                    },
+                                _ -> {
+                                    let first: SpecifiedGridLine = parse_line_expr(trimmed);
+                                    match first in SpecifiedGridLine::Unset {
+                                        true -> bad,
+                                        false ->
+                                            LinePairParsed {
+                                                ok: true,
+                                                important: split.important,
+                                                start: first,
+                                                end: SpecifiedGridLine::Explicit { line: auto_line() }
+                                            }
+                                    }
+                                }
+                            },
+                        false -> {
+                            // Reject extra slashes.
+                            match find_slash(trimmed, slash + 1) < trimmed.length {
+                                true -> bad,
+                                false -> {
+                                    let left_end: u64 = trim_end(@trimmed[..slash], slash);
+                                    let first: SpecifiedGridLine = parse_line_expr(@trimmed[..left_end]);
+                                    let second: SpecifiedGridLine = parse_line_expr(@trimmed[slash + 1..]);
+                                    match (first in SpecifiedGridLine::Unset) || (second in SpecifiedGridLine::Unset) {
+                                        true -> bad,
+                                        false -> LinePairParsed {
+                                                ok: true,
+                                                important: split.important,
+                                                start: first,
+                                                end: second
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine parse_grid_area_shorthand(
+    input: @[u8]
+) -> AreaParsed
+    reaches none
+{
+    let auto_spec: SpecifiedGridLine = SpecifiedGridLine::Explicit { line: auto_line() };
+    let bad: AreaParsed = AreaParsed {
+        ok: false,
+        important: false,
+        row_start: SpecifiedGridLine::Unset,
+        col_start: SpecifiedGridLine::Unset,
+        row_end: SpecifiedGridLine::Unset,
+        col_end: SpecifiedGridLine::Unset
+    };
+    let split: ImpSplit = split_important(input);
+    let result: AreaParsed = match !split.ok || split.end_pos > input.length {
+        true -> bad,
+        false -> {
+            let body: @[u8] = @input[..split.end_pos];
+            let s0: u64 = |syntax|::skip(body, 0);
+            match s0 >= body.length {
+                true -> bad,
+                false -> {
+                    let trimmed: @[u8] = @body[s0..];
+                    let sl1: u64 = find_slash(trimmed, 0);
+                    match sl1 >= trimmed.length {
+                        true ->
+                            match {
+                                ascii_eq_lower(trimmed, "initial", 0) || ascii_eq_lower(trimmed, "unset", 0) ->
+                                    AreaParsed {
+                                        ok: true,
+                                        important: split.important,
+                                        row_start: auto_spec,
+                                        col_start: auto_spec,
+                                        row_end: auto_spec,
+                                        col_end: auto_spec
+                                    },
+                                ascii_eq_lower(trimmed, "inherit", 0) ->
+                                    AreaParsed {
+                                        ok: true,
+                                        important: split.important,
+                                        row_start: SpecifiedGridLine::Inherit,
+                                        col_start: SpecifiedGridLine::Inherit,
+                                        row_end: SpecifiedGridLine::Inherit,
+                                        col_end: SpecifiedGridLine::Inherit
+                                    },
+                                _ -> {
+                                    let p1: SpecifiedGridLine = parse_line_expr(trimmed);
+                                    match p1 in SpecifiedGridLine::Unset {
+                                        true -> bad,
+                                        false ->
+                                            AreaParsed {
+                                                ok: true,
+                                                important: split.important,
+                                                row_start: p1,
+                                                col_start: auto_spec,
+                                                row_end: auto_spec,
+                                                col_end: auto_spec
+                                            }
+                                    }
+                                }
+                            },
+                        false -> {
+                            let e1: u64 = trim_end(@trimmed[..sl1], sl1);
+                            let p1: SpecifiedGridLine = parse_line_expr(@trimmed[..e1]);
+                            let sl2: u64 = find_slash(trimmed, sl1 + 1);
+                            match {
+                                p1 in SpecifiedGridLine::Unset -> bad,
+                                sl2 >= trimmed.length -> {
+                                    let p2: SpecifiedGridLine = parse_line_expr(@trimmed[sl1 + 1..]);
+                                    match p2 in SpecifiedGridLine::Unset {
+                                        true -> bad,
+                                        false ->
+                                            AreaParsed {
+                                                ok: true,
+                                                important: split.important,
+                                                row_start: p1,
+                                                col_start: p2,
+                                                row_end: auto_spec,
+                                                col_end: auto_spec
+                                            }
+                                    }
+                                },
+                                _ -> {
+                                    let e2: u64 = trim_end(@trimmed[..sl2], sl2);
+                                    let p2: SpecifiedGridLine = match sl1 + 1 <= e2 {
+                                        true -> parse_line_expr(@trimmed[sl1 + 1..e2]),
+                                        false -> SpecifiedGridLine::Unset
+                                    };
+                                    let sl3: u64 = find_slash(trimmed, sl2 + 1);
+                                    match {
+                                        p2 in SpecifiedGridLine::Unset -> bad,
+                                        sl3 >= trimmed.length -> {
+                                            let p3: SpecifiedGridLine = parse_line_expr(@trimmed[sl2 + 1..]);
+                                            match p3 in SpecifiedGridLine::Unset {
+                                                true -> bad,
+                                                false ->
+                                                    AreaParsed {
+                                                        ok: true,
+                                                        important: split.important,
+                                                        row_start: p1,
+                                                        col_start: p2,
+                                                        row_end: p3,
+                                                        col_end: auto_spec
+                                                    }
+                                            }
+                                        },
+                                        find_slash(trimmed, sl3 + 1) < trimmed.length -> bad,
+                                        _ -> {
+                                            let e3: u64 = trim_end(@trimmed[..sl3], sl3);
+                                            let p3: SpecifiedGridLine = match sl2 + 1 <= e3 {
+                                                true -> parse_line_expr(@trimmed[sl2 + 1..e3]),
+                                                false -> SpecifiedGridLine::Unset
+                                            };
+                                            let p4: SpecifiedGridLine = parse_line_expr(@trimmed[sl3 + 1..]);
+                                            match (p3 in SpecifiedGridLine::Unset) || (p4 in SpecifiedGridLine::Unset) {
+                                                true -> bad,
+                                                false ->
+                                                    AreaParsed {
+                                                        ok: true,
+                                                        important: split.important,
+                                                        row_start: p1,
+                                                        col_start: p2,
+                                                        row_end: p3,
+                                                        col_end: p4
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine resolve_font_val(
+    kind: u8,
+    val: u32,
+    font_size: u32,
+    root_font_size: u32
+) -> BreadthResult
+    reaches none
+{
+    let result: BreadthResult = match {
+        kind == TRACK_EM -> {
+            let scaled: u64 = ((val as u64) * (font_size as u64)) / 1000000;
+            let clamped: u32 = match scaled >= MAX_PX_UNITS {
+                true -> MAX_PX_UNITS as u32,
+                false -> scaled as u32
+            };
+            BreadthResult { ok: true, kind: TRACK_FIXED, val: clamped }
+        },
+        kind == TRACK_REM -> {
+            let scaled: u64 = ((val as u64) * (root_font_size as u64)) / 1000000;
+            let clamped: u32 = match scaled >= MAX_PX_UNITS {
+                true -> MAX_PX_UNITS as u32,
+                false -> scaled as u32
+            };
+            BreadthResult { ok: true, kind: TRACK_FIXED, val: clamped }
+        },
+        _ -> BreadthResult { ok: true, kind: kind, val: val }
+    };
+    result
+}
+
+public machine resolve_track_font(
+    track: GridTrack,
+    font_size: u32,
+    root_font_size: u32
+) -> GridTrack
+    reaches none
+{
+    let hi: BreadthResult = resolve_font_val(track.kind, track.val, font_size, root_font_size);
+    let lo: BreadthResult = match track.has_min {
+        true -> resolve_font_val(track.min_kind, track.min_val, font_size, root_font_size),
+        false -> BreadthResult { ok: true, kind: TRACK_AUTO, val: 0 }
+    };
+    GridTrack {
+        kind: hi.kind,
+        has_min: track.has_min,
+        min_kind: lo.kind,
+        val: hi.val,
+        min_val: lo.val
+    }
+}
+
+machine resolve_list_loop(
+    src: @GridTrackList,
+    dst: @mutable GridTrackList,
+    count: u64,
+    font_size: u32,
+    root_font_size: u32,
+    index: u64
+)
+    requires count <= MAX_EXPLICIT_TRACKS, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            dst.tracks[index] = resolve_track_font(src.tracks[index], font_size, root_font_size);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> resolve_list_loop(src, dst, count, font_size, root_font_size, index + 1),
+        false -> {}
+    }
+}
+
+public machine resolve_track_list_font(
+    list: GridTrackList,
+    font_size: u32,
+    root_font_size: u32
+) -> GridTrackList
+    reaches none
+{
+    mutable out: GridTrackList;
+    let count: u64 = match (list.count as u64) > MAX_EXPLICIT_TRACKS {
+        true -> MAX_EXPLICIT_TRACKS,
+        false -> list.count as u64
+    };
+    out.count = count as u8;
+    mutable src_copy: GridTrackList = list;
+    src_copy.count = count as u8;
+    resolve_list_loop(@src_copy, @mutable out, count, font_size, root_font_size, 0);
+    out
+}
