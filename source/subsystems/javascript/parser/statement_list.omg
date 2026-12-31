@@ -26,6 +26,11 @@ public data Kind [copy] {
     case SwitchCase;
     case SwitchDefault;
     case SwitchEnd;
+    case FuncEnter;
+    case BlockFuncEnter;
+    case FuncParam;
+    case FuncEnd;
+    case Return;
 }
 
 public data Span [copy] {
@@ -91,6 +96,11 @@ data ScopeEntry [copy] {
     has_lex: bool8;
 }
 
+data FuncEntry [copy] {
+    depth: u64;
+    enter_slot: u64;
+}
+
 public data Writer {
     enabled: bool8;
     result: Result;
@@ -124,6 +134,8 @@ public data Writer {
     awaiting_finally: bool8;
     finally_try_slot: u64;
     pending_switch_enter: u64;
+    pending_func_enter: u64;
+    pending_func_param_count: u64;
     consequent_depth: [u64; 128];
     consequent_branch: [u64; 128];
     consequent_count: u64;
@@ -138,6 +150,8 @@ public data Writer {
     switch_count: u64;
     scopes: [ScopeEntry; 128];
     scope_count: u64;
+    funcs: [FuncEntry; 64];
+    func_count: u64;
     breaks: [u64; 256];
     break_count: u64;
     continues: [u64; 256];
@@ -497,6 +511,36 @@ machine close_scope(
     exit_slot
 }
 
+machine push_func(
+    writer: @mutable Writer,
+    entry: FuncEntry
+)
+    reaches none
+{
+    let used: u64 = writer.func_count;
+    match used < writer.funcs.length {
+        true -> {
+            writer.funcs[used] = entry;
+            writer.func_count = used + 1;
+        },
+        false -> {
+            writer.result = Result::Limit;
+        }
+    };
+}
+
+machine current_func_depth(
+    writer: @Writer
+) -> u64
+    reaches none
+{
+    let used: u64 = writer.func_count;
+    transition used > 0 && used <= writer.funcs.length {
+        true -> writer.funcs[used - 1].depth,
+        false -> 0
+    }
+}
+
 machine is_bound_let(
     phase: |grammar|::Phase
 ) -> bool8
@@ -539,9 +583,11 @@ public machine advance(
     let default_colon_starts: bool8 = next in |grammar|::Phase::DefaultColon;
     let leading_let_decl: bool8 = (phase in |grammar|::Phase::LeadingLet) && (next in |grammar|::Phase::Bound);
     let bound_let_no_init: bool8 = (is_bound_let(previous) && begins) || (is_bound_let(phase) && !(next in |grammar|::Phase::Initializer));
+    let bare_return: bool8 = ((phase in |grammar|::Phase::Return) && (ends || after_try_starts || do_while_starts)) || ((previous in |grammar|::Phase::Return)
+        && begins);
     match writer.result in Result::Ready {
         true -> {
-            // 1. Close any active expression, throw, init, or condition span.
+            // 1. Close any active expression, throw, return, init, or condition span.
             match {
                 writer.active && leading_let_decl -> {
                     writer.active = false;
@@ -602,6 +648,13 @@ public machine advance(
                 },
                 false -> {}
             };
+            // 1c. Emit bare return (returns undefined).
+            match (writer.result in Result::Ready) && bare_return {
+                true -> {
+                    _ = emit(writer, spans, Span { kind: Kind::Return, start: 0, stop: 0, target: 0 });
+                },
+                false -> {}
+            };
             // 2. Resolve any completed if-consequent awaiting a possible else.
             match (writer.result in Result::Ready) && writer.awaiting_else {
                 true -> {
@@ -644,10 +697,46 @@ public machine advance(
                 },
                 false -> {}
             };
-            // 3. Handle structural transitions for conditions, arms, loops, try/catch/finally, jumps, blocks, and bindings.
+            // 3. Handle structural transitions for conditions, arms, loops, try/catch/finally, jumps, functions, blocks, and bindings.
             match writer.result in Result::Ready {
                 true -> {
                     match {
+                        (phase in |grammar|::Phase::FunctionName) && (next in |grammar|::Phase::FunctionOpen) ->
+                            match raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
+                                true -> {
+                                    let fn_kind: Kind = match blocks == current_func_depth(writer) {
+                                        true -> Kind::FuncEnter,
+                                        false -> Kind::BlockFuncEnter
+                                    };
+                                    let slot: u64 = emit(writer, spans, Span { kind: fn_kind, start: start, stop: start + raw.length, target: 0 });
+                                    writer.pending_func_enter = slot;
+                                    writer.pending_func_param_count = 0;
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            },
+                        (phase in |grammar|::Phase::FunctionParam) && (next in |grammar|::Phase::FunctionParamSep) -> {
+                            let p_idx: u64 = writer.pending_func_param_count;
+                            match raw.length > 0 && start <= 0xffffffffffffffff - raw.length && p_idx < 0xffffffffffffffff {
+                                true -> {
+                                    _ = emit(writer, spans, Span { kind: Kind::FuncParam, start: start, stop: start + raw.length, target: p_idx });
+                                    writer.pending_func_param_count = p_idx + 1;
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        (phase in |grammar|::Phase::FunctionBodyOpen) && raw == "{" ->
+                            match blocks < 0xffffffffffffffff {
+                                true -> {
+                                    push_func(writer, FuncEntry { depth: blocks + 1, enter_slot: writer.pending_func_enter });
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            },
                         begins && raw == "{" -> {
                             open_scope(writer, spans);
                         },
@@ -1040,7 +1129,14 @@ public machine advance(
                             let used_loops: u64 = writer.loop_count;
                             let used_tries: u64 = writer.try_count;
                             let used_switches: u64 = writer.switch_count;
+                            let used_funcs: u64 = writer.func_count;
                             match {
+                                used_funcs > 0 && used_funcs <= writer.funcs.length && writer.funcs[used_funcs - 1].depth == blocks -> {
+                                    let top: FuncEntry = writer.funcs[used_funcs - 1];
+                                    writer.func_count = used_funcs - 1;
+                                    _ = emit(writer, spans, Span { kind: Kind::FuncEnd, start: 0, stop: 0, target: top.enter_slot });
+                                    patch_target(spans, top.enter_slot, current_count(writer));
+                                },
                                 used > 0 && used <= writer.consequent_depth.length && writer.consequent_depth[used - 1] == blocks -> {
                                     let branch_slot: u64 = writer.consequent_branch[used - 1];
                                     writer.consequent_count = used - 1;
@@ -1187,7 +1283,7 @@ public machine advance(
                 },
                 false -> {}
             };
-            // 4. Start a new expression or throw statement.
+            // 4. Start a new expression, throw, or return statement.
             match writer.result in Result::Ready {
                 true -> {
                     match {
@@ -1198,7 +1294,12 @@ public machine advance(
                             writer.kind = Kind::Throw;
                             writer.start = start;
                         },
-                        !begins || ends || after_try_starts || do_while_starts || (next in |grammar|::Phase::Throw) || (next in |grammar|::Phase::If) || (next in |grammar|::Phase::While) || (next in |grammar|::Phase::Do) || (next in |grammar|::Phase::For) || (next in |grammar|::Phase::Try) || (next in |grammar|::Phase::Catch) || (next in |grammar|::Phase::Finally) || (next in |grammar|::Phase::Switch) || (next in |grammar|::Phase::CaseExpr) || (next in |grammar|::Phase::DefaultColon) || (next in |grammar|::Phase::Break) || (next in |grammar|::Phase::Continue) || (next in |grammar|::Phase::Alternative) || (next in |grammar|::Phase::Binding) -> {},
+                        (phase in |grammar|::Phase::Return) && !ends && !after_try_starts && !do_while_starts -> {
+                            writer.active = true;
+                            writer.kind = Kind::Return;
+                            writer.start = start;
+                        },
+                        !begins || ends || after_try_starts || do_while_starts || (next in |grammar|::Phase::Throw) || (next in |grammar|::Phase::Return) || (next in |grammar|::Phase::FunctionName) || (next in |grammar|::Phase::If) || (next in |grammar|::Phase::While) || (next in |grammar|::Phase::Do) || (next in |grammar|::Phase::For) || (next in |grammar|::Phase::Try) || (next in |grammar|::Phase::Catch) || (next in |grammar|::Phase::Finally) || (next in |grammar|::Phase::Switch) || (next in |grammar|::Phase::CaseExpr) || (next in |grammar|::Phase::DefaultColon) || (next in |grammar|::Phase::Break) || (next in |grammar|::Phase::Continue) || (next in |grammar|::Phase::Alternative) || (next in |grammar|::Phase::Binding) -> {},
                         _ -> {
                             writer.active = true;
                             writer.kind = Kind::Expression;

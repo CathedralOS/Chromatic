@@ -1,4 +1,5 @@
 use subsystems/javascript/parser/grammar.omg;
+use subsystems/javascript/directives.omg;
 
 // Ordinary calls and blocks use counters. Groups, conditions, import
 // arguments and computed keys remember the opening call depth so
@@ -24,12 +25,20 @@ data SwitchFrame [copy] {
     has_default: bool8;
 }
 
+data FunctionFrame [copy] {
+    block: u64;
+    loop_base: u64;
+    switch_base: u64;
+    outer_prologue: |directives|::Prologue;
+}
+
 public data Stack {
     frames: [Frame; 128];
     consequents: [u64; 128];
     loops: [LoopFrame; 128];
     tries: [TryFrame; 128];
     switches: [SwitchFrame; 128];
+    functions: [FunctionFrame; 64];
 }
 
 public data Cursor [copy] {
@@ -37,6 +46,7 @@ public data Cursor [copy] {
     loops: u64;
     tries: u64;
     switches: u64;
+    functions: u64;
     eligible: bool8;
     after_catch: bool8;
     calls: u64;
@@ -65,6 +75,61 @@ public machine enclosure(
         _ -> |grammar|::Enclosure::Statement
     };
     result
+}
+
+public machine in_function(
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.functions > 0
+}
+
+public machine in_loop(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    let base: u64 = match current.functions > 0 && current.functions <= stack.functions.length {
+        true -> stack.functions[current.functions - 1].loop_base,
+        false -> 0
+    };
+    current.loops > base
+}
+
+public machine in_switch(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    let base: u64 = match current.functions > 0 && current.functions <= stack.functions.length {
+        true -> stack.functions[current.functions - 1].switch_base,
+        false -> 0
+    };
+    current.switches > base
+}
+
+public machine closing_function(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.calls == 0 && current.used == 0 && current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].block == current.blocks
+}
+
+public machine outer_prologue(
+    stack: @Stack,
+    current: Cursor
+) -> |directives|::Prologue
+    reaches none
+{
+    transition current.functions > 0 && current.functions <= stack.functions.length {
+        true -> stack.functions[current.functions - 1].outer_prologue,
+        false -> |directives|::begin(false)
+    }
 }
 
 // Report whether a closing brace at statement level finishes the body of
@@ -135,19 +200,21 @@ public machine advance(
     phase: |grammar|::Phase,
     raw: @[u8],
     next: |grammar|::Phase,
-    stop: u64
+    stop: u64,
+    saved_prologue: |directives|::Prologue
 ) -> Cursor
     requires current.used <= stack.frames.length
     reaches none
 {
     mutable after: Cursor = current;
     // Only the very next token after a consequent can be its else.
-    // Remember block depths solely for braced consequents, loop bodies, try/catch blocks, and switch blocks.
+    // Remember block depths solely for braced consequents, loop bodies, try/catch blocks, switch blocks, and function bodies.
     // Ordinary blocks, alternatives, finally blocks and empty statements need no slots.
     let count: u64 = current.branches;
     let loop_count: u64 = current.loops;
     let try_count: u64 = current.tries;
     let switch_count: u64 = current.switches;
+    let func_count: u64 = current.functions;
     let body: bool8 = phase in |grammar|::Phase::Body;
     let while_body: bool8 = phase in |grammar|::Phase::WhileBody;
     let for_body: bool8 = phase in |grammar|::Phase::ForBody;
@@ -155,6 +222,7 @@ public machine advance(
     let try_body: bool8 = phase in |grammar|::Phase::Try;
     let catch_body: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchBlock);
     let switch_body: bool8 = phase in |grammar|::Phase::SwitchBlock;
+    let func_body: bool8 = phase in |grammar|::Phase::FunctionBodyOpen;
     after.eligible = body && raw == ";";
     after.after_catch = false;
     let for_init: bool8 = context in |grammar|::Enclosure::ForInit;
@@ -162,6 +230,7 @@ public machine advance(
     let for_update: bool8 = context in |grammar|::Enclosure::ForUpdate;
     let case_expr: bool8 = context in |grammar|::Enclosure::CaseExpr;
     let catch_param: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchParam) || (phase in |grammar|::Phase::CatchParamEnd);
+    let func_header: bool8 = (phase in |grammar|::Phase::FunctionOpen) || (phase in |grammar|::Phase::FunctionParam) || (phase in |grammar|::Phase::FunctionParamSep);
     let starts_let: bool8 = (phase in |grammar|::Phase::LeadingLet) && (next in |grammar|::Phase::Bound);
     after.declaration = !for_init && !(next in |grammar|::Phase::Statement) && !(next in |grammar|::Phase::DoWhile) && !(next in |grammar|::Phase::AfterTry)
         && !(next in |grammar|::Phase::CaseExpr) && !(next in |grammar|::Phase::DefaultColon) && (declaration || (next in |grammar|::Phase::Binding)
@@ -176,7 +245,7 @@ public machine advance(
     let importing: bool8 = context in |grammar|::Enclosure::Import;
     let condition: bool8 = context in |grammar|::Enclosure::Condition;
     match {
-        catch_param && (raw == "(" || raw == ")") -> {},
+        (catch_param || func_header) && (raw == "(" || raw == ")") -> {},
         next in |grammar|::Phase::CaseExpr ->
             match n < stack.frames.length {
                 true -> {
@@ -285,6 +354,21 @@ public machine advance(
                             after.limit = true;
                         }
                     },
+                func_body ->
+                    match func_count < stack.functions.length {
+                        true -> {
+                            stack.functions[func_count] = FunctionFrame {
+                                block: after.blocks,
+                                loop_base: loop_count,
+                                switch_base: switch_count,
+                                outer_prologue: saved_prologue
+                            };
+                            after.functions = func_count + 1;
+                        },
+                        false -> {
+                            after.limit = true;
+                        }
+                    },
                 _ -> {}
             };
         },
@@ -314,6 +398,12 @@ public machine advance(
             match switch_count > 0 && switch_count <= stack.switches.length && stack.switches[switch_count - 1].block == current.blocks {
                 true -> {
                     after.switches = switch_count - 1;
+                },
+                false -> {}
+            };
+            match func_count > 0 && func_count <= stack.functions.length && stack.functions[func_count - 1].block == current.blocks {
+                true -> {
+                    after.functions = func_count - 1;
                 },
                 false -> {}
             };

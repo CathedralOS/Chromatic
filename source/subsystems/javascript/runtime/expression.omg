@@ -17,6 +17,7 @@ public data Frame [copy] {
     case Forward(parent: u64);
     case AssignPlain(parent: u64, base: u64);
     case AssignCompound(parent: u64, base: u64, left: |primitive|::Value);
+    case Call(parent: u64, base: u64, arg_index: u64, argc: u64, callee: |primitive|::Value, arg_base: u64);
 }
 
 public data Result [copy] {
@@ -26,9 +27,18 @@ public data Result [copy] {
     case Limit;
 }
 
+public data StepResult [copy] {
+    case Ready(value: |primitive|::Value);
+    case Call(callee: |primitive|::Value, arg_base: u64, argc: u64, node_count: u64, depth: u64, cursor: u64, offset: u64);
+    case Invalid(offset: u64);
+    case Unsupported(offset: u64);
+    case Limit;
+}
+
 data Step [copy] {
     case Enter(index: u64);
     case Return(value: |primitive|::Value);
+    case SuspendCall(callee: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
     case Stop(result: Result);
 }
 
@@ -42,6 +52,29 @@ machine deliver(
         true -> Step::Stop { result: Result::Unsupported { offset: offset } },
         false -> Step::Return { value: value }
     }
+}
+
+machine child_root(
+    nodes: @[|tree|::Node],
+    end_index: u64,
+    steps_back: u64
+) -> u64
+    requires end_index < nodes.length
+    ensures result <= nodes.length
+    terminates by steps_back
+    reaches none
+{
+    let found: u64 = match {
+        steps_back == 0 -> end_index,
+        _ -> {
+            let first: u64 = nodes[end_index].first;
+            match first == 0 || first > end_index {
+                true -> nodes.length,
+                false -> child_root(nodes, first - 1, steps_back - 1)
+            }
+        }
+    };
+    found
 }
 
 // Allocate only for visited quoted tokens. The cursor advances after
@@ -176,7 +209,9 @@ machine enter<const Read: |text|::Decode>(
     frames: @mutable [Frame],
     depth: u64,
     units: @mutable [u16],
-    cursor: @mutable u64
+    cursor: @mutable u64,
+    call_args: @[|primitive|::Value],
+    call_arg_count: @mutable u64
 ) -> Step
     reaches none
 {
@@ -189,11 +224,38 @@ machine enter<const Read: |text|::Decode>(
                 node.start > node.stop || node.stop > source.length -> limit,
                 node.form in |tree|::Form::Atom -> atom::<Read>(env, env_units, @source[node.start..node.stop], node.start, units, cursor),
                 index == 0 || depth >= frames.length -> limit,
-                _ -> {
-                    let right: u64 = nodes[index - 1].first;
-                    match node.form in |tree|::Form::Assign {
-                        true -> enter_assign(env, env_units, source, nodes, index, right, frames, depth, units, cursor),
-                        false -> {
+                _ ->
+                    match node.form {
+                        |tree|::Form::Call { argc } -> {
+                            let arg_base: u64 = $call_arg_count;
+                            match {
+                                argc > 16 || arg_base > call_args.length || argc > call_args.length - arg_base -> limit,
+                                _ -> {
+                                    let callee_idx: u64 = child_root(nodes, index - 1, argc);
+                                    match callee_idx < index {
+                                        true -> {
+                                            $call_arg_count = arg_base + argc;
+                                            frames[depth] = Frame::Call {
+                                                parent: index,
+                                                base: $cursor,
+                                                arg_index: 0,
+                                                argc: argc,
+                                                callee: |primitive|::Value::Undefined,
+                                                arg_base: arg_base
+                                            };
+                                            Step::Enter { index: callee_idx }
+                                        },
+                                        false -> limit
+                                    }
+                                }
+                            }
+                        },
+                        |tree|::Form::Assign -> {
+                            let right: u64 = nodes[index - 1].first;
+                            enter_assign(env, env_units, source, nodes, index, right, frames, depth, units, cursor)
+                        },
+                        _ -> {
+                            let right: u64 = nodes[index - 1].first;
                             frames[depth] = Frame::First { parent: index, base: $cursor };
                             match {
                                 node.form in |tree|::Form::Prefix -> Step::Enter { index: index - 1 },
@@ -210,7 +272,6 @@ machine enter<const Read: |text|::Decode>(
                             }
                         }
                     }
-                }
             }
         }
     };
@@ -362,7 +423,8 @@ machine resume(
     value: |primitive|::Value,
     frame: @mutable Frame,
     units: @mutable [u16],
-    cursor: @mutable u64
+    cursor: @mutable u64,
+    call_args: @mutable [|primitive|::Value]
 ) -> Step
     reaches none
 {
@@ -372,7 +434,8 @@ machine resume(
         Frame::Second { parent,.. } -> parent,
         Frame::Forward { parent } -> parent,
         Frame::AssignPlain { parent,.. } -> parent,
-        Frame::AssignCompound { parent,.. } -> parent
+        Frame::AssignCompound { parent,.. } -> parent,
+        Frame::Call { parent,.. } -> parent
     };
     let limit: Step = Step::Stop { result: Result::Limit };
     let step: Step = match {
@@ -384,6 +447,73 @@ machine resume(
                 _ -> {
                     let op: @[u8] = @source[node.start..node.stop];
                     match saved {
+                        Frame::Call { parent, base, arg_index, argc, callee, arg_base } ->
+                            match {
+                                arg_index == 0 -> {
+                                    $cursor = base;
+                                    match argc == 0 {
+                                        true -> Step::SuspendCall {
+                                                callee: value,
+                                                arg_base: arg_base,
+                                                argc: 0,
+                                                offset: node.start
+                                            },
+                                        false -> {
+                                            let next_idx: u64 = child_root(nodes, index - 1, argc - 1);
+                                            match next_idx < index {
+                                                true -> {
+                                                    $frame = Frame::Call {
+                                                        parent: index,
+                                                        base: base,
+                                                        arg_index: 1,
+                                                        argc: argc,
+                                                        callee: value,
+                                                        arg_base: arg_base
+                                                    };
+                                                    Step::Enter { index: next_idx }
+                                                },
+                                                false -> limit
+                                            }
+                                        }
+                                    }
+                                },
+                                arg_index > argc || arg_base > call_args.length || arg_index - 1 >= call_args.length - arg_base -> limit,
+                                _ ->
+                                    match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                        |bindings|::ReadResult::Limit -> limit,
+                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |bindings|::ReadResult::Value { value as saved_arg } -> {
+                                            call_args[arg_base + (arg_index - 1)] = saved_arg;
+                                            $cursor = base;
+                                            match arg_index < argc {
+                                                true -> {
+                                                    let next_slot: u64 = arg_index + 1;
+                                                    let next_idx: u64 = child_root(nodes, index - 1, argc - next_slot);
+                                                    match next_idx < index {
+                                                        true -> {
+                                                            $frame = Frame::Call {
+                                                                parent: index,
+                                                                base: base,
+                                                                arg_index: next_slot,
+                                                                argc: argc,
+                                                                callee: callee,
+                                                                arg_base: arg_base
+                                                            };
+                                                            Step::Enter { index: next_idx }
+                                                        },
+                                                        false -> limit
+                                                    }
+                                                },
+                                                false -> Step::SuspendCall {
+                                                        callee: callee,
+                                                        arg_base: arg_base,
+                                                        argc: argc,
+                                                        offset: node.start
+                                                    }
+                                            }
+                                        }
+                                    }
+                            },
                         Frame::Forward { parent as _ } -> Step::Return { value: value },
                         Frame::AssignPlain { parent as _, base as _ } -> store_binding(env, env_units, source, nodes, index, value, @units[..], node.start),
                         Frame::AssignCompound { parent as _, base, left } -> {
@@ -440,35 +570,55 @@ machine run<const Read: |text|::Decode>(
     frames: @mutable [Frame],
     units: @mutable [u16],
     cursor: @mutable u64,
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64,
     depth: u64,
     current: Step,
     remaining: u64
-) -> Result
+) -> StepResult
     requires depth <= frames.length
     terminates by remaining
     reaches none
 {
-    let result: Result = match {
-        remaining == 0 -> Result::Limit,
+    let result: StepResult = match {
+        remaining == 0 -> StepResult::Limit,
         _ ->
             match current {
-                Step::Stop { result as stopped } -> stopped,
+                Step::Stop { result as stopped } ->
+                    match stopped {
+                        Result::Ready { value } -> StepResult::Ready { value: value },
+                        Result::Invalid { offset } -> StepResult::Invalid { offset: offset },
+                        Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
+                        Result::Limit -> StepResult::Limit
+                    },
+                Step::SuspendCall { callee, arg_base, argc, offset } ->
+                    StepResult::Call {
+                        callee: callee,
+                        arg_base: arg_base,
+                        argc: argc,
+                        node_count: nodes.length,
+                        depth: depth,
+                        cursor: $cursor,
+                        offset: offset
+                    },
                 Step::Enter { index } -> {
-                    let next: Step = enter::<Read>(env, @env_units[..], source, nodes, index, frames, depth, units, cursor);
+                    let next: Step = enter::<Read>(env, @env_units[..], source, nodes, index, frames, depth, units, cursor, @call_args[..], call_arg_count);
                     match {
-                        !(next in Step::Enter) -> run::<Read>(env, env_units, source, nodes, frames, units, cursor, depth, next, remaining - 1),
-                        depth >= frames.length -> Result::Limit,
-                        _ -> run::<Read>(env, env_units, source, nodes, frames, units, cursor, depth + 1, next, remaining - 1)
+                        !(next in Step::Enter) ->
+                            run::<Read>(env, env_units, source, nodes, frames, units, cursor, call_args, call_arg_count, depth, next, remaining - 1),
+                        depth >= frames.length -> StepResult::Limit,
+                        _ -> run::<Read>(env, env_units, source, nodes, frames, units, cursor, call_args, call_arg_count, depth + 1, next, remaining - 1)
                     }
                 },
                 Step::Return { value } ->
                     match {
-                        depth == 0 -> Result::Ready { value: value },
+                        depth == 0 -> StepResult::Ready { value: value },
                         _ -> {
-                            let next: Step = resume(env, env_units, source, nodes, value, @mutable frames[depth - 1], units, cursor);
+                            let next: Step = resume(env, env_units, source, nodes, value, @mutable frames[depth - 1], units, cursor, call_args);
                             match next in Step::Enter {
-                                true -> run::<Read>(env, env_units, source, nodes, frames, units, cursor, depth, next, remaining - 1),
-                                false -> run::<Read>(env, env_units, source, nodes, frames, units, cursor, depth - 1, next, remaining - 1)
+                                true -> run::<Read>(env, env_units, source, nodes, frames, units, cursor, call_args, call_arg_count, depth, next, remaining - 1),
+                                false ->
+                                    run::<Read>(env, env_units, source, nodes, frames, units, cursor, call_args, call_arg_count, depth - 1, next, remaining - 1)
                             }
                         }
                     }
@@ -477,9 +627,89 @@ machine run<const Read: |text|::Decode>(
     result
 }
 
+// Start evaluating one expression in a caller-owned pool. Yields StepResult::Call
+// if a function call is encountered, preserving nodes[0..node_count] and frames[0..depth].
+public machine start_expr<const Read: |text|::Decode>(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    source: @[u8],
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [Frame],
+    units: @mutable [u16],
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64
+) -> StepResult
+    reaches none
+{
+    mutable cursor: u64 = 0;
+    let result: StepResult = match |lower|::expression(source, nodes) {
+        |lower|::Result::Limit -> StepResult::Limit,
+        |lower|::Result::Invalid { offset } -> StepResult::Invalid { offset: offset },
+        |lower|::Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
+        |lower|::Result::Ready { count } ->
+            match {
+                count == 0 || count > nodes.length || count > 0x3fffffffffffffff -> StepResult::Limit,
+                _ ->
+                    run::<Read>(
+                        env,
+                        env_units,
+                        source,
+                        @nodes[..count],
+                        frames,
+                        units,
+                        @mutable cursor,
+                        call_args,
+                        call_arg_count,
+                        0,
+                        Step::Enter { index: count - 1 },
+                        count * 4
+                    )
+            }
+    };
+    result
+}
+
+// Resume a suspended expression evaluation with the callee's return value.
+public machine resume_expr<const Read: |text|::Decode>(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    source: @[u8],
+    nodes: @[|tree|::Node],
+    frames: @mutable [Frame],
+    units: @mutable [u16],
+    start_cursor: u64,
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64,
+    depth: u64,
+    returned: |primitive|::Value
+) -> StepResult
+    reaches none
+{
+    mutable cursor: u64 = start_cursor;
+    let count: u64 = nodes.length;
+    let result: StepResult = match {
+        depth > frames.length || count == 0 || count > 0x3fffffffffffffff -> StepResult::Limit,
+        _ ->
+            run::<Read>(
+                env,
+                env_units,
+                source,
+                nodes,
+                frames,
+                units,
+                @mutable cursor,
+                call_args,
+                call_arg_count,
+                depth,
+                Step::Return { value: returned },
+                count * 4
+            )
+    };
+    result
+}
+
 // Evaluate one expression against a caller-owned mutable var environment.
-// String values written to bindings are copied into env_units; the returned
-// Value::String (if any) still indexes into units.
+// Standalone evaluation without a script call stack rejects calls as Unsupported.
 public machine evaluate_env<const Read: |text|::Decode>(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
@@ -490,16 +720,15 @@ public machine evaluate_env<const Read: |text|::Decode>(
 ) -> Result
     reaches none
 {
-    mutable cursor: u64 = 0;
-    let result: Result = match |lower|::expression(source, nodes) {
-        |lower|::Result::Limit -> Result::Limit,
-        |lower|::Result::Invalid { offset } -> Result::Invalid { offset: offset },
-        |lower|::Result::Unsupported { offset } -> Result::Unsupported { offset: offset },
-        |lower|::Result::Ready { count } ->
-            match {
-                count == 0 || count > nodes.length || count > 0x7fffffffffffffff -> Result::Limit,
-                _ -> run::<Read>(env, env_units, source, @nodes[..count], frames, units, @mutable cursor, 0, Step::Enter { index: count - 1 }, count * 2)
-            }
+    mutable call_args: [|primitive|::Value; 16];
+    mutable call_arg_count: u64 = 0;
+    let stepped: StepResult = start_expr::<Read>(env, env_units, source, nodes, frames, units, @mutable call_args[..], @mutable call_arg_count);
+    let result: Result = match stepped {
+        StepResult::Ready { value } -> Result::Ready { value: value },
+        StepResult::Call { offset,.. } -> Result::Unsupported { offset: offset },
+        StepResult::Invalid { offset } -> Result::Invalid { offset: offset },
+        StepResult::Unsupported { offset } -> Result::Unsupported { offset: offset },
+        StepResult::Limit -> Result::Limit
     };
     result
 }
@@ -518,7 +747,7 @@ public machine evaluate_in<const Read: |text|::Decode>(
     reaches none
 {
     mutable env: |bindings|::Environment;
-    env.scope = scope;
+    |bindings|::init_global(@mutable env, scope);
     mutable env_units: [u16; 1];
     evaluate_env::<Read>(@mutable env, @mutable env_units[..0], source, nodes, frames, units)
 }
