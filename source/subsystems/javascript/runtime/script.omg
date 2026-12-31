@@ -16,9 +16,43 @@ public data Result [copy] {
     case Limit;
 }
 
+// GlobalDeclarationInstantiation for var declarations: hoist every
+// declared binding across all branches to undefined before execution.
+machine hoist(
+    source: @[u8],
+    pending: @[|list|::Span],
+    index: u64,
+    env: @mutable |bindings|::Environment
+) -> Result
+    requires index <= pending.length
+    terminates by pending.length - index
+    reaches none
+{
+    let result: Result = match {
+        index == pending.length -> Result::Normal { value: |primitive|::Value::Undefined },
+        _ -> {
+            let item: |list|::Span = pending[index];
+            match item.kind {
+                |list|::Kind::Declare ->
+                    match {
+                        item.stop <= item.start || item.stop > source.length -> Result::Limit,
+                        _ ->
+                            match |bindings|::declare(env, @source[item.start..item.stop]) {
+                                |bindings|::Outcome::Ready -> hoist(source, pending, index + 1, env),
+                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                |bindings|::Outcome::Limit -> Result::Limit
+                            }
+                    },
+                _ -> hoist(source, pending, index + 1, env)
+            }
+        }
+    };
+    result
+}
+
 // A normal completion carries the most recent nonempty value. Only a
-// successful expression or if statement replaces it, so string storage can
-// be reused across statements. Failure never publishes the previous span.
+// successful expression or if statement replaces it; var initializers
+// preserve the previous completion value and its live string units.
 // An if statement evaluates its condition, resets the completion to
 // undefined per UpdateEmpty, and skips the unselected arm without evaluating it.
 machine statements(
@@ -26,6 +60,8 @@ machine statements(
     pending: @[|list|::Span],
     pc: u64,
     previous: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
     nodes: @mutable [|tree|::Node],
     frames: @mutable [|expression|::Frame],
     units: @mutable [u16]
@@ -40,19 +76,53 @@ machine statements(
         _ -> {
             let item: |list|::Span = pending[pc];
             match item.kind {
+                |list|::Kind::Declare -> statements(source, pending, pc + 1, previous, env, env_units, nodes, frames, units),
                 |list|::Kind::Jump ->
                     match {
                         item.target <= pc || item.target > pending.length -> limit,
-                        _ -> statements(source, pending, item.target, previous, nodes, frames, units)
+                        _ -> statements(source, pending, item.target, previous, env, env_units, nodes, frames, units)
                     },
+                |list|::Kind::Init -> {
+                    let start: u64 = item.start;
+                    let stop: u64 = item.stop;
+                    let scratch_start: u64 = match previous {
+                        |primitive|::Value::String { start as _, stop as end } -> end,
+                        _ -> 0
+                    };
+                    match {
+                        stop <= start || stop > source.length || scratch_start > units.length -> limit,
+                        _ -> {
+                            let value: |expression|::Result = |expression|::evaluate_env::<|text|::defer>(
+                                env,
+                                env_units,
+                                @source[start..stop],
+                                nodes,
+                                frames,
+                                @mutable units[scratch_start..]
+                            );
+                            match value {
+                                |expression|::Result::Ready { value as _ } ->
+                                    statements(source, pending, pc + 1, previous, env, env_units, nodes, frames, units),
+                                |expression|::Result::Limit -> limit,
+                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
+                                |expression|::Result::Unsupported { offset } ->
+                                    match offset <= stop - start {
+                                        true -> Result::Unsupported { offset: start + offset },
+                                        false -> limit
+                                    }
+                            }
+                        }
+                    }
+                },
                 _ -> {
                     let start: u64 = item.start;
                     let stop: u64 = item.stop;
                     match {
                         stop <= start || stop > source.length -> limit,
                         _ -> {
-                            let value: |expression|::Result = |expression|::evaluate_in::<|text|::defer>(
-                                |bindings|::Scope::InitialValues,
+                            let value: |expression|::Result = |expression|::evaluate_env::<|text|::defer>(
+                                env,
+                                env_units,
                                 @source[start..stop],
                                 nodes,
                                 frames,
@@ -62,15 +132,26 @@ machine statements(
                                 |expression|::Result::Ready { value as current } ->
                                     match item.kind {
                                         |list|::Kind::Throw -> Result::Thrown { value: current },
-                                        |list|::Kind::Expression -> statements(source, pending, pc + 1, current, nodes, frames, units),
+                                        |list|::Kind::Expression -> statements(source, pending, pc + 1, current, env, env_units, nodes, frames, units),
                                         |list|::Kind::Branch ->
                                             match {
                                                 item.target <= pc || item.target > pending.length -> limit,
                                                 |primitive|::truthy(current) ->
-                                                    statements(source, pending, pc + 1, |primitive|::Value::Undefined, nodes, frames, units),
-                                                _ -> statements(source, pending, item.target, |primitive|::Value::Undefined, nodes, frames, units)
+                                                    statements(source, pending, pc + 1, |primitive|::Value::Undefined, env, env_units, nodes, frames, units),
+                                                _ ->
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        item.target,
+                                                        |primitive|::Value::Undefined,
+                                                        env,
+                                                        env_units,
+                                                        nodes,
+                                                        frames,
+                                                        units
+                                                    )
                                             },
-                                        |list|::Kind::Jump -> limit
+                                        _ -> limit
                                     },
                                 |expression|::Result::Limit -> limit,
                                 // Only whole-Script recognition owns syntax errors.
@@ -91,8 +172,9 @@ machine statements(
     result
 }
 
-// No mutable bindings, callbacks, host objects or page capabilities.
-// Each call starts with a fresh initial scope and an empty completion.
+// Isolated Script evaluation with bounded var bindings and no callbacks,
+// host objects or page capabilities. Each call starts with a fresh initial
+// scope and an empty completion.
 public machine evaluate(
     source: @[u8],
     spans: @mutable [|list|::Span],
@@ -108,7 +190,17 @@ public machine evaluate(
         |list|::Result::Limit -> Result::Limit,
         |list|::Result::Ready { count } ->
             match count <= spans.length {
-                true -> statements(source, @spans[..count], 0, |primitive|::Value::Undefined, nodes, frames, units),
+                true -> {
+                    mutable env: |bindings|::Environment;
+                    env.scope = |bindings|::Scope::InitialValues;
+                    mutable env_units: [u16; 8192];
+                    let hoisted: Result = hoist(source, @spans[..count], 0, @mutable env);
+                    match hoisted in Result::Normal {
+                        true ->
+                            statements(source, @spans[..count], 0, |primitive|::Value::Undefined, @mutable env, @mutable env_units[..], nodes, frames, units),
+                        false -> hoisted
+                    }
+                },
                 false -> Result::Limit
             }
     };

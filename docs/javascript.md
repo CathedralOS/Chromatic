@@ -439,9 +439,10 @@ Use [expression](../source/subsystems/javascript/parser/expression/lower.omg)
 for one expression with an optional trailing semicolon. It validates the
 entire Script first, then reads tokens again to build a tree. It supports
 identifier references, `this`, numeric and quoted literals, booleans,
-`null`, parentheses, unary prefixes, binary operators, conditionals and commas.
-It leaves calls, property access, assignments and multiple statements to
-future work. The standalone scanner determines identifier coverage.
+`null`, parentheses, unary prefixes, binary operators, conditionals,
+assignments and commas. It leaves calls, property access and multiple
+statements to future work. The standalone scanner determines identifier
+coverage.
 
 Provide decoded source bytes and a mutable slice of
 [nodes](../source/subsystems/javascript/parser/expression/tree.omg).
@@ -552,14 +553,14 @@ omega run --profile primitives tests/omega/javascript/build.omg </dev/null
 ## Script completion
 
 The [Script evaluator](../source/subsystems/javascript/runtime/script.omg)
-runs a declaration-free subset using the same caller-owned nodes,
-frames and UTF-16 buffer as the expression evaluator. Recognition checks
-the entire Script before the first statement runs. For example,
-`missing; -2 ** 3` reports a syntax error at `**` before evaluating
-the unsupported name.
+runs a primitive subset with bounded `var` bindings using caller-owned
+nodes, frames, UTF-16 buffers and a 64-slot [environment](../source/subsystems/javascript/runtime/bindings.omg).
+Recognition checks the entire Script before hoisting or running the first
+statement. For example, `missing; -2 ** 3` reports a syntax error at `**`
+before evaluating the unsupported name.
 
 The [parser](../source/subsystems/javascript/parser/script.omg) records
-[expression spans](../source/subsystems/javascript/parser/statement_list.omg)
+[statement spans](../source/subsystems/javascript/parser/statement_list.omg)
 in caller-owned storage during recognition. Explicit semicolons, closing
 braces, end of input and automatic semicolons all use the grammar's
 statement transitions. For example, `1\n2` returns two and `8\n- 4`
@@ -573,13 +574,20 @@ spans for at most 8,192 bytes. Each expression needs at least one byte
 and every adjacent pair needs a separator. Recognition alone allocates
 no statement table.
 
-In this subset a block cannot create a binding. Evaluate its statements
-in source order. Empty statements and empty blocks preserve the previous
-completion. The initial result is Undefined. For example, `1; {2;} {};`
-returns two, while `1; void 0;` returns Undefined. An expression may
-reuse the previous value's storage because failure publishes no value.
-Each expression sees the same immutable [initial values](../source/subsystems/javascript/runtime/bindings.omg).
-Each new Script starts with fresh scratch state.
+Before executing statements, a hoisting pass declares every `var` binding
+across all branches as `undefined` (up to 64 distinct ASCII names of at
+most 64 bytes, with an 8,192-unit string pool). Re-declaring a `var`
+preserves its existing slot and value. Initializers (`var x = expr`)
+update the binding while preserving the previous completion value and
+its live string units. Plain (`=`), compound (`+=`, `-=`, `*=`, `/=`,
+`%=`, `<<=`, `>>=`, `>>>=`, `&=`, `|=`, `^=`) and short-circuiting logical
+(`&&=`, `||=`, `??=`) assignments write declared `var` slots; assignments
+to undeclared names, `undefined`/`NaN`/`Infinity`, non-ASCII names or
+`**=` report `Unsupported`. Empty statements and empty blocks preserve
+the previous completion. The initial result is Undefined. For example,
+`1; {2;} {};` returns two, `1; var x = 2;` returns one, and `1; void 0;`
+returns Undefined. Each new Script starts with fresh scratch state and
+[initial values](../source/subsystems/javascript/runtime/bindings.omg).
 
 A [throw statement](https://tc39.es/ecma262/#sec-throw-statement)
 evaluates its operand once. A primitive result ends the Script with a
@@ -596,10 +604,9 @@ evaluating the condition resets the completion value to Undefined per
 `UpdateEmpty` and skips the unselected arm without evaluating it. For
 example, `1; if (false) { missing }` yields Undefined while
 `if (false) { 1 } else if (true) { 2 } else { 3 }` yields two. A later
-syntax error still prevents execution. Declarations and control flow
-that the statement recorder cannot represent stop the entire Script
-before evaluation. Calls, error objects, catch and finally clauses,
-event dispatch and page access remain unavailable.
+syntax error still prevents execution. Lexical `let`/`const` declarations,
+loops, calls, objects, error objects, catch and finally clauses, event
+dispatch and page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
 separate build profile. It uses the expression wire format for normal
