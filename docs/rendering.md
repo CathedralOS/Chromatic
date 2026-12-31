@@ -131,9 +131,21 @@ CSS 2.1 Appendix E (creating stacking contexts on `html`, `position: fixed`,
 to 64 nested contexts and 512 entries). `position: sticky`, negative inset
 lengths, non-integer `z-index`, negative final box coordinates and
 shrink-to-fit auto-width absolutely positioned boxes with non-empty content
-fail closed with exit 65. Adjacent nonzero borders of different colors fail
-closed on PNG output until antialiased miter joins are implemented. The `style`
-command still prints only colors and declaration status.
+fail closed with exit 65. Adjacent nonzero borders of different colors (and rounded boxes with distinct
+border colors across active sides) fail closed on PNG output until antialiased
+miter joins are implemented. CSS Backgrounds 3 `border-radius` (1- to 4-value
+shorthand with optional `/` elliptical vertical radii) and the four corner
+longhands (`border-top-left-radius`, `border-top-right-radius`,
+`border-bottom-right-radius`, `border-bottom-left-radius`, 1 or 2 values) accept
+non-negative `px`, `0`, `%`, `vw`, `vh`, `inherit`, `initial`, `unset`,
+`!important` and `var()`. Corner overlap reduction follows CSS Backgrounds 3
+§4.5 in 1/64-px fixed point; rounded backgrounds, uniform-color borders and
+rounded `overflow: hidden`/`clip` clipping (including box fills, Ahem ink and
+DejaVu Sans glyph masks) use 4×4 subpixel supersampling in curved corner regions
+with a zero-overhead rectangular fast path for square boxes. Nested distinct
+rounded overflow clips and single-axis overflow clips with non-zero inner radii
+fail closed with exit 65. The `style` command still prints only colors and
+declaration status.
 
 ### Compound selectors
 
