@@ -301,6 +301,100 @@ class BlockTests(unittest.TestCase):
             ["div", 0, 0, 51200, 3200],
         ])
 
+    def test_flexbox_row_and_alignment(self):
+        source = DOCTYPE + """
+            <style>
+              body { margin: 0 }
+              #r1 { display: flex; width: 100px; gap: 10px }
+              #r1 > div { flex: 1; height: 20px }
+              #r2 { display: flex; width: 150px }
+              #r2a { flex: 0 1 100px; padding: 10px; border: 5px solid red; box-sizing: border-box; height: 30px }
+              #r2b { flex: 0 2 100px; height: 30px }
+              #r3 { display: flex; flex-direction: row-reverse; width: 200px; height: 60px; align-items: center }
+              #r3a { width: 40px; align-self: stretch }
+              #r3b { width: 50px; height: 20px; margin-left: auto }
+              #r3c { width: 30px; height: 30px; align-self: flex-end }
+            </style>
+            <div id=r1><div></div><div></div><div></div></div>
+            <div id=r2><div id=r2a></div><div id=r2b></div></div>
+            <div id=r3><div id=r3a></div><div id=r3b></div><div id=r3c></div></div>"""
+        expected = [
+            ["html", 0, 0, 51200, 7040],
+            ["body", 0, 0, 51200, 7040],
+            ["div", 0, 0, 6400, 1280],
+            ["div", 0, 0, 1706, 1280],
+            ["div", 2346, 0, 1707, 1280],
+            ["div", 4693, 0, 1707, 1280],
+            ["div", 0, 1280, 9600, 1920],
+            ["div", 0, 1280, 5570, 1920],
+            ["div", 5570, 1280, 4030, 1920],
+            ["div", 0, 3200, 12800, 3840],
+            ["div", 10240, 3200, 2560, 3840],
+            ["div", 7040, 4480, 3200, 1280],
+            ["div", 0, 5120, 1920, 1920],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+        # Verify all six justify-content distribution modes.
+        self.assertEqual(boxes(DOCTYPE + "<style>body{margin:0}.c{display:flex;width:200px;height:10px}"
+                               ".c>div{width:40px;height:10px}#a{justify-content:space-between}"
+                               "#b{justify-content:space-around}#c{justify-content:space-evenly}</style>"
+                               "<div id=a class=c><div></div><div></div><div></div></div>"
+                               "<div id=b class=c><div></div><div></div><div></div></div>"
+                               "<div id=c class=c><div></div><div></div><div></div></div>")[2:], [
+            ["div", 0, 0, 12800, 640],
+            ["div", 0, 0, 2560, 640],
+            ["div", 5120, 0, 2560, 640],
+            ["div", 10240, 0, 2560, 640],
+            ["div", 0, 640, 12800, 640],
+            ["div", 853, 640, 2560, 640],
+            ["div", 5120, 640, 2560, 640],
+            ["div", 9386, 640, 2560, 640],
+            ["div", 0, 1280, 12800, 640],
+            ["div", 1280, 1280, 2560, 640],
+            ["div", 5120, 1280, 2560, 640],
+            ["div", 8960, 1280, 2560, 640],
+        ])
+
+    def test_flexbox_column_and_nested_shell(self):
+        source = DOCTYPE + """
+            <style>
+              body { margin: 0 }
+              #shell { display: flex; flex-direction: column; width: 400px; height: 300px; row-gap: 10px }
+              #hdr { height: 40px }
+              #mid { display: flex; flex: 1; column-gap: 20px }
+              #side { width: 100px; padding: 10px; box-sizing: border-box }
+              #nav { width: 80px; height: 50px }
+              #main { flex: 1 }
+              #ftr { height: 30px }
+              #empty { display: flex; margin-top: 20px; margin-bottom: 30px }
+              #after { height: 10px; margin-top: 10px }
+            </style>
+            <div id=shell>
+              <div id=hdr></div>
+              <div id=mid><div id=side><div id=nav></div></div><div id=main></div></div>
+              <div id=ftr></div>
+            </div>
+            <div id=empty></div>
+            <div id=after></div>"""
+        expected = [
+            ["html", 0, 0, 51200, 23040],
+            ["body", 0, 0, 51200, 23040],
+            ["div", 0, 0, 25600, 19200],
+            ["div", 0, 0, 25600, 2560],
+            ["div", 0, 3200, 25600, 13440],
+            ["div", 0, 3200, 6400, 13440],
+            ["div", 640, 3840, 5120, 3200],
+            ["div", 7680, 3200, 17920, 13440],
+            ["div", 0, 17280, 25600, 1920],
+            ["div", 0, 20480, 51200, 0],
+            ["div", 0, 22400, 51200, 640],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+
     def test_unsupported(self):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
@@ -325,7 +419,18 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<div style='border-width:-1px'>",
                        DOCTYPE + "<div style='border-width:10%'>",
                        DOCTYPE + "<div style='border:1px 2px solid red'>",
-                       DOCTYPE + "<div style='border-top:solid solid'>"):
+                       DOCTYPE + "<div style='border-top:solid solid'>",
+                       DOCTYPE + "<div style='display:flex;flex-wrap:wrap'>",
+                       DOCTYPE + "<div style='display:flex;align-items:baseline'>",
+                       DOCTYPE + "<div style='display:flex;flex-direction:sideways'>",
+                       DOCTYPE + "<div style='display:flex;gap:-5px'>",
+                       DOCTYPE + "<div style='flex-grow:-1'>",
+                       DOCTYPE + "<div style='flex-shrink:-1'>",
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;justify-content:center'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;justify-content:space-around'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;width:100px;flex-direction:row-reverse'><div style='flex:0 0 80px;height:20px'></div><div style='flex:0 0 50px;height:20px'></div></div></body>",
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;width:200px;height:50px;align-items:center'><div style='width:50px;height:80px'></div></div></body>",
+                       DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-direction:column;width:200px;align-items:flex-start'><div><div style='height:20px'></div></div></div></body>"):
             with self.subTest(source=source):
                 result = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT,
                              input=source.encode(), stdout=PIPE, timeout=5)

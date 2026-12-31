@@ -1,0 +1,923 @@
+use subsystems/css/declarations.omg;
+
+// Pure single-line CSS Flexible Box Layout Level 1 (sections 9.5, 9.6, 9.7)
+// solver over caller-owned fixed-capacity item arrays. All coordinates and
+// lengths use 1/64 CSS pixel units bounded by LIMIT.
+public const LIMIT: u64 = 2147483647;
+public const MAX_ITEMS: u64 = 128;
+
+// Upper bound on weighted shrink sums so 2 * d fits safely in u64 without overflow.
+const MAX_WEIGHT: u64 = 0x3fffffffffffffff;
+
+data Violation [copy] {
+    case None;
+    case Min;
+    case Max;
+}
+
+public data Item [copy] {
+    node_id: u64;
+    base: u64;
+    min_size: u64;
+    has_max: bool8;
+    max_size: u64;
+    grow: u64;
+    shrink: u64;
+    inset: u64;
+    margin_start: u64;
+    margin_end: u64;
+    margin_start_auto: bool8;
+    margin_end_auto: bool8;
+    frozen: bool8;
+    violation: Violation;
+    final_size: u64;
+    position: u64;
+}
+
+public data CrossPos [copy] {
+    ok: bool8;
+    offset: u64;
+}
+
+machine clamp_sub(
+    value: u64,
+    amount: u64
+) -> u64
+    ensures result <= value
+    reaches none
+{
+    transition value <= amount {
+        true -> 0,
+        false -> value - amount
+    }
+}
+
+machine clamp_bounds(
+    value: u64,
+    min_value: u64,
+    has_max: bool8,
+    max_value: u64
+) -> u64
+    requires value <= LIMIT, min_value <= LIMIT, max_value <= LIMIT
+    ensures result <= LIMIT
+    reaches none
+{
+    let capped: u64 = match has_max && value > max_value {
+        true -> max_value,
+        false -> value
+    };
+    transition capped < min_value {
+        true -> min_value,
+        false -> capped
+    }
+}
+
+data DivMod [copy] {
+    quotient: u64;
+    remainder: u64;
+}
+
+// Exact binary division computing floor((a * b) / d) and remainder for
+// a <= LIMIT, b <= d, 0 < d <= MAX_WEIGHT without intermediate overflow.
+machine mul_div_bits(
+    a: u64,
+    b: u64,
+    d: u64,
+    bit: u64,
+    quot: u64,
+    rem: u64
+) -> DivMod
+    requires a <= LIMIT, b <= d, d > 0, d <= MAX_WEIGHT, bit <= 31, rem < d, quot <= LIMIT
+    terminates by bit
+    reaches none
+{
+    let result: DivMod = match bit == 0 {
+        true -> DivMod { quotient: quot, remainder: rem },
+        false -> {
+            let next_bit: u64 = bit - 1;
+            let doubled: u64 = rem + rem;
+            let q1: u64 = match doubled >= d {
+                true -> quot + quot + 1,
+                false -> quot + quot
+            };
+            let r1: u64 = match doubled >= d {
+                true -> doubled - d,
+                false -> doubled
+            };
+            let mask: u64 = 1u64 << next_bit;
+            let set: bool8 = (a & mask) != 0;
+            let added: u64 = match set {
+                true -> r1 + b,
+                false -> r1
+            };
+            let q2: u64 = match added >= d {
+                true -> q1 + 1,
+                false -> q1
+            };
+            let r2: u64 = match added >= d {
+                true -> added - d,
+                false -> added
+            };
+            match q2 <= LIMIT {
+                true -> mul_div_bits(a, b, d, next_bit, q2, r2),
+                false -> DivMod { quotient: LIMIT, remainder: 0 }
+            }
+        }
+    };
+    result
+}
+
+machine mul_div_floor(
+    a: u64,
+    b: u64,
+    d: u64
+) -> u64
+    requires a <= LIMIT, b <= d, d > 0, d <= MAX_WEIGHT
+    ensures result <= a
+    reaches none
+{
+    let dm: DivMod = mul_div_bits(a, b, d, 31, 0, 0);
+    transition dm.quotient <= a {
+        true -> dm.quotient,
+        false -> a
+    }
+}
+
+machine mul_div_ceil(
+    a: u64,
+    b: u64,
+    d: u64
+) -> u64
+    requires a <= LIMIT, b <= d, d > 0, d <= MAX_WEIGHT
+    ensures result <= a
+    reaches none
+{
+    let dm: DivMod = mul_div_bits(a, b, d, 31, 0, 0);
+    let rounded: u64 = match dm.remainder > 0 && dm.quotient < a {
+        true -> dm.quotient + 1,
+        false -> dm.quotient
+    };
+    transition rounded <= a {
+        true -> rounded,
+        false -> a
+    }
+}
+
+machine init_hypothetical(
+    items: @mutable [Item],
+    count: u64,
+    index: u64,
+    outer_sum: u64
+) -> u64
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let result: u64 = match {
+        outer_sum > LIMIT -> LIMIT + 1,
+        index == count -> outer_sum,
+        _ -> {
+            let item: Item = items[index];
+            match {
+                item.base > LIMIT || item.min_size > LIMIT || item.max_size > LIMIT -> LIMIT + 1,
+                item.inset > LIMIT || item.margin_start > LIMIT || item.margin_end > LIMIT -> LIMIT + 1,
+                _ -> {
+                    let hyp: u64 = clamp_bounds(item.base, item.min_size, item.has_max, item.max_size);
+                    items[index].final_size = hyp;
+                    items[index].frozen = false;
+                    items[index].violation = Violation::None;
+                    let outer: u64 = hyp + item.inset + item.margin_start + item.margin_end;
+                    match outer > LIMIT || outer_sum + outer > LIMIT {
+                        true -> LIMIT + 1,
+                        false -> init_hypothetical(items, count, index + 1, outer_sum + outer)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine freeze_initial(
+    items: @mutable [Item],
+    count: u64,
+    index: u64,
+    growing: bool8
+)
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            let item: Item = items[index];
+            let hyp: u64 = item.final_size;
+            let freeze: bool8 = match growing {
+                true -> item.grow == 0 || item.base > hyp,
+                false -> item.shrink == 0 || item.base < hyp || item.base == 0
+            };
+            items[index].frozen = freeze;
+            match freeze {
+                true -> {
+                    items[index].final_size = hyp;
+                },
+                false -> {
+                    items[index].final_size = item.base;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> freeze_initial(items, count, index + 1, growing),
+        false -> {}
+    }
+}
+
+data LoopStats [copy] {
+    ok: bool8;
+    unfrozen: u64;
+    used_outer: u64;
+    raw_factors: u64;
+    weighted_factors: u64;
+}
+
+machine gather_stats(
+    items: @[Item],
+    count: u64,
+    index: u64,
+    growing: bool8,
+    stats: LoopStats
+) -> LoopStats
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let result: LoopStats = match {
+        !stats.ok || index == count -> stats,
+        _ -> {
+            let item: Item = items[index];
+            let main_inner: u64 = match item.frozen {
+                true -> item.final_size,
+                false -> item.base
+            };
+            match {
+                main_inner > LIMIT || item.inset > LIMIT || item.margin_start > LIMIT || item.margin_end > LIMIT ->
+                    LoopStats {
+                        ok: false,
+                        unfrozen: 0,
+                        used_outer: 0,
+                        raw_factors: 0,
+                        weighted_factors: 0
+                    },
+                _ -> {
+                    let outer: u64 = main_inner + item.inset + item.margin_start + item.margin_end;
+                    match {
+                        outer > LIMIT || stats.used_outer > LIMIT || stats.used_outer + outer > LIMIT ->
+                            LoopStats {
+                                ok: false,
+                                unfrozen: 0,
+                                used_outer: 0,
+                                raw_factors: 0,
+                                weighted_factors: 0
+                            },
+                        item.frozen ->
+                            gather_stats(
+                                items,
+                                count,
+                                index + 1,
+                                growing,
+                                LoopStats {
+                                    ok: true,
+                                    unfrozen: stats.unfrozen,
+                                    used_outer: stats.used_outer + outer,
+                                    raw_factors: stats.raw_factors,
+                                    weighted_factors: stats.weighted_factors
+                                }
+                            ),
+                        _ -> {
+                            let raw_f: u64 = match growing {
+                                true -> item.grow,
+                                false -> item.shrink
+                            };
+                            let weight_f: u64 = match growing {
+                                true -> item.grow,
+                                false ->
+                                    match item.shrink <= 4000000000 && item.base <= LIMIT {
+                                        true -> item.shrink * item.base,
+                                        false -> MAX_WEIGHT
+                                    }
+                            };
+                            match stats.unfrozen >= MAX_ITEMS || raw_f > MAX_WEIGHT || weight_f > MAX_WEIGHT || stats.raw_factors > MAX_WEIGHT - raw_f
+                                    || stats.weighted_factors > MAX_WEIGHT - weight_f {
+                                true -> LoopStats {
+                                        ok: false,
+                                        unfrozen: 0,
+                                        used_outer: 0,
+                                        raw_factors: 0,
+                                        weighted_factors: 0
+                                    },
+                                false ->
+                                    gather_stats(
+                                        items,
+                                        count,
+                                        index + 1,
+                                        growing,
+                                        LoopStats {
+                                            ok: true,
+                                            unfrozen: stats.unfrozen + 1,
+                                            used_outer: stats.used_outer + outer,
+                                            raw_factors: stats.raw_factors + raw_f,
+                                            weighted_factors: stats.weighted_factors + weight_f
+                                        }
+                                    )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+data ViolTotals [copy] {
+    ok: bool8;
+    pos: u64;
+    neg: u64;
+}
+
+machine distribute_step(
+    items: @mutable [Item],
+    count: u64,
+    index: u64,
+    growing: bool8,
+    left_free: u64,
+    left_weight: u64,
+    totals: ViolTotals
+) -> ViolTotals
+    requires count <= items.length, index <= count, left_free <= LIMIT, left_weight <= MAX_WEIGHT
+    terminates by count - index
+    reaches none
+{
+    let result: ViolTotals = match {
+        !totals.ok || index == count -> totals,
+        items[index].frozen -> distribute_step(items, count, index + 1, growing, left_free, left_weight, totals),
+        _ -> {
+            let item: Item = items[index];
+            let weight_f: u64 = match growing {
+                true -> item.grow,
+                false ->
+                    match item.shrink <= 4000000000 && item.base <= LIMIT {
+                        true -> item.shrink * item.base,
+                        false -> 0
+                    }
+            };
+            match item.base > LIMIT || item.min_size > LIMIT || item.max_size > LIMIT || weight_f > left_weight {
+                true -> ViolTotals { ok: false, pos: 0, neg: 0 },
+                false -> {
+                    let delta: u64 = match {
+                        left_weight == 0 || left_free == 0 -> 0,
+                        growing -> mul_div_floor(left_free, weight_f, left_weight),
+                        _ -> mul_div_ceil(left_free, weight_f, left_weight)
+                    };
+                    let next_free: u64 = clamp_sub(left_free, delta);
+                    let next_weight: u64 = left_weight - weight_f;
+                    let raw_valid: bool8 = !growing || item.base + delta <= LIMIT;
+                    match raw_valid {
+                        false -> ViolTotals { ok: false, pos: 0, neg: 0 },
+                        true -> {
+                            let raw_target: u64 = match growing {
+                                true -> item.base + delta,
+                                false -> clamp_sub(item.base, delta)
+                            };
+                            let clamped: u64 = clamp_bounds(raw_target, item.min_size, item.has_max, item.max_size);
+                            items[index].final_size = clamped;
+                            let next_totals: ViolTotals = match {
+                                clamped > raw_target -> {
+                                    items[index].violation = Violation::Min;
+                                    let diff: u64 = clamped - raw_target;
+                                    match totals.pos <= LIMIT - diff {
+                                        true -> ViolTotals { ok: true, pos: totals.pos + diff, neg: totals.neg },
+                                        false -> ViolTotals { ok: false, pos: 0, neg: 0 }
+                                    }
+                                },
+                                clamped < raw_target -> {
+                                    items[index].violation = Violation::Max;
+                                    let diff: u64 = raw_target - clamped;
+                                    match totals.neg <= LIMIT - diff {
+                                        true -> ViolTotals { ok: true, pos: totals.pos, neg: totals.neg + diff },
+                                        false -> ViolTotals { ok: false, pos: 0, neg: 0 }
+                                    }
+                                },
+                                _ -> {
+                                    items[index].violation = Violation::None;
+                                    totals
+                                }
+                            };
+                            distribute_step(items, count, index + 1, growing, next_free, next_weight, next_totals)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine freeze_violators(
+    items: @mutable [Item],
+    count: u64,
+    index: u64,
+    freeze_all: bool8,
+    freeze_min: bool8
+)
+    requires count <= items.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            let item: Item = items[index];
+            match !item.frozen {
+                true -> {
+                    let hit: bool8 = match {
+                        freeze_all -> true,
+                        freeze_min -> item.violation in Violation::Min,
+                        _ -> item.violation in Violation::Max
+                    };
+                    match hit {
+                        true -> {
+                            items[index].frozen = true;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> freeze_violators(items, count, index + 1, freeze_all, freeze_min),
+        false -> {}
+    }
+}
+
+machine flex_loop(
+    items: @mutable [Item],
+    count: u64,
+    avail: u64,
+    total_gaps: u64,
+    growing: bool8,
+    initial_free: u64,
+    remaining: u64
+) -> bool8
+    requires count <= items.length, avail <= LIMIT, total_gaps <= LIMIT, initial_free <= LIMIT
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match remaining == 0 {
+        true -> true,
+        false -> {
+            let stats: LoopStats = gather_stats(
+                @items[..],
+                count,
+                0,
+                growing,
+                LoopStats {
+                    ok: true,
+                    unfrozen: 0,
+                    used_outer: total_gaps,
+                    raw_factors: 0,
+                    weighted_factors: 0
+                }
+            );
+            match {
+                !stats.ok -> false,
+                stats.unfrozen == 0 -> true,
+                _ -> {
+                    let raw_free: u64 = match growing {
+                        true -> clamp_sub(avail, stats.used_outer),
+                        false -> clamp_sub(stats.used_outer, avail)
+                    };
+                    let rem_free: u64 = match stats.raw_factors < 1000000 {
+                        true -> {
+                            let scaled: u64 = mul_div_floor(initial_free, stats.raw_factors, 1000000);
+                            match scaled < raw_free {
+                                true -> scaled,
+                                false -> raw_free
+                            }
+                        },
+                        false -> raw_free
+                    };
+                    match rem_free > LIMIT || stats.weighted_factors > MAX_WEIGHT {
+                        true -> false,
+                        false -> {
+                            let viol: ViolTotals = distribute_step(
+                                items,
+                                count,
+                                0,
+                                growing,
+                                rem_free,
+                                stats.weighted_factors,
+                                ViolTotals { ok: true, pos: 0, neg: 0 }
+                            );
+                            match !viol.ok {
+                                true -> false,
+                                false ->
+                                    match viol.pos == viol.neg {
+                                        true -> {
+                                            freeze_violators(items, count, 0, true, false);
+                                            true
+                                        },
+                                        false -> {
+                                            freeze_violators(items, count, 0, false, viol.pos > viol.neg);
+                                            flex_loop(items, count, avail, total_gaps, growing, initial_free, remaining - 1)
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Resolve Flexible Lengths (CSS Flexbox Level 1 section 9.7).
+public machine resolve_lengths(
+    items: @mutable [Item],
+    count: u64,
+    avail: u64,
+    gap: u64
+) -> bool8
+    requires count <= items.length, count <= MAX_ITEMS, avail <= LIMIT, gap <= LIMIT
+    reaches none
+{
+    let ok: bool8 = match count == 0 {
+        true -> true,
+        false -> {
+            let gap_count: u64 = count - 1;
+            let total_gaps: u64 = gap_count * gap;
+            match total_gaps > LIMIT {
+                true -> false,
+                false -> {
+                    let hyp_sum: u64 = init_hypothetical(items, count, 0, 0);
+                    match hyp_sum > LIMIT || hyp_sum + total_gaps > LIMIT {
+                        true -> false,
+                        false -> {
+                            let used: u64 = hyp_sum + total_gaps;
+                            let growing: bool8 = used <= avail;
+                            let initial_free: u64 = match growing {
+                                true -> avail - used,
+                                false -> used - avail
+                            };
+                            freeze_initial(items, count, 0, growing);
+                            flex_loop(items, count, avail, total_gaps, growing, initial_free, count + 1)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+data MainTotals [copy] {
+    ok: bool8;
+    used: u64;
+    auto_margins: u64;
+}
+
+machine sum_final_main(
+    items: @[Item],
+    count: u64,
+    index: u64,
+    totals: MainTotals
+) -> MainTotals
+    requires count <= items.length, count <= MAX_ITEMS, index <= count, totals.used <= LIMIT, totals.auto_margins <= 2 * MAX_ITEMS
+    terminates by count - index
+    reaches none
+{
+    let result: MainTotals = match {
+        !totals.ok || index == count -> totals,
+        _ -> {
+            let item: Item = items[index];
+            match item.final_size > LIMIT || item.inset > LIMIT || item.margin_start > LIMIT || item.margin_end > LIMIT {
+                true -> MainTotals { ok: false, used: 0, auto_margins: 0 },
+                false -> {
+                    let outer: u64 = item.final_size + item.inset + item.margin_start + item.margin_end;
+                    let autos: u64 = (
+                        match item.margin_start_auto {
+                            true -> 1,
+                            false -> 0
+                        }
+                    ) + (
+                        match item.margin_end_auto {
+                            true -> 1,
+                            false -> 0
+                        }
+                    );
+                    match outer > LIMIT || totals.used > LIMIT - outer || totals.auto_margins + autos > 2 * MAX_ITEMS {
+                        true -> MainTotals { ok: false, used: 0, auto_margins: 0 },
+                        false ->
+                            sum_final_main(
+                                items,
+                                count,
+                                index + 1,
+                                MainTotals {
+                                    ok: true,
+                                    used: totals.used + outer,
+                                    auto_margins: totals.auto_margins + autos
+                                }
+                            )
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine justify_offset(
+    free: u64,
+    count: u64,
+    vis_index: u64,
+    justify: |declarations|::JustifyContent,
+    reverse: bool8
+) -> u64
+    requires free <= LIMIT, count > 0, count <= MAX_ITEMS, vis_index < count
+    ensures result <= free
+    reaches none
+{
+    let effective: |declarations|::JustifyContent = match reverse {
+        false -> justify,
+        true ->
+            match justify {
+                |declarations|::JustifyContent::FlexStart -> |declarations|::JustifyContent::FlexEnd,
+                |declarations|::JustifyContent::FlexEnd -> |declarations|::JustifyContent::FlexStart,
+                _ -> justify
+            }
+    };
+    let offset: u64 = match effective {
+        |declarations|::JustifyContent::FlexStart -> 0,
+        |declarations|::JustifyContent::FlexEnd -> free,
+        |declarations|::JustifyContent::Center -> free / 2,
+        |declarations|::JustifyContent::SpaceBetween ->
+            match count <= 1 {
+                true ->
+                    match reverse {
+                        true -> free,
+                        false -> 0
+                    },
+                false -> (vis_index * free) / (count - 1)
+            },
+        |declarations|::JustifyContent::SpaceAround -> ((2 * vis_index + 1) * free) / (2 * count),
+        |declarations|::JustifyContent::SpaceEvenly -> ((vis_index + 1) * free) / (count + 1)
+    };
+    transition offset <= free {
+        true -> offset,
+        false -> free
+    }
+}
+
+machine auto_share(
+    free: u64,
+    auto_count: u64,
+    index: u64
+) -> u64
+    requires free <= LIMIT, auto_count > 0, auto_count <= 2 * MAX_ITEMS, index < auto_count
+    ensures result <= free
+    reaches none
+{
+    let hi: u64 = ((index + 1) * free) / auto_count;
+    let lo: u64 = (index * free) / auto_count;
+    let delta: u64 = match hi >= lo {
+        true -> hi - lo,
+        false -> 0
+    };
+    transition delta <= free {
+        true -> delta,
+        false -> free
+    }
+}
+
+machine place_visual(
+    items: @mutable [Item],
+    count: u64,
+    vis_index: u64,
+    origin: u64,
+    gap: u64,
+    free: u64,
+    auto_count: u64,
+    justify: |declarations|::JustifyContent,
+    reverse: bool8,
+    cursor: u64,
+    auto_seen: u64
+) -> bool8
+    requires count > 0, count <= items.length, count <= MAX_ITEMS, vis_index <= count, origin <= LIMIT, gap <= LIMIT, free <= LIMIT, cursor <= LIMIT, auto_count <= 2 * MAX_ITEMS, auto_seen <= auto_count
+    terminates by count - vis_index
+    reaches none
+{
+    let ok: bool8 = match vis_index == count {
+        true -> true,
+        false -> {
+            let item_index: u64 = match reverse {
+                false -> vis_index,
+                true -> count - 1 - vis_index
+            };
+            let item: Item = items[item_index];
+            let gap_before: u64 = vis_index * gap;
+            match item.final_size > LIMIT || item.inset > LIMIT || item.margin_start > LIMIT || item.margin_end > LIMIT || gap_before > LIMIT {
+                true -> false,
+                false -> {
+                    let border_size: u64 = item.final_size + item.inset;
+                    match border_size > LIMIT {
+                        true -> false,
+                        false ->
+                            match auto_count > 0 {
+                                true -> {
+                                    let take_start: bool8 = item.margin_start_auto && auto_seen < auto_count;
+                                    let start_auto_share: u64 = match take_start {
+                                        true -> auto_share(free, auto_count, auto_seen),
+                                        false -> 0
+                                    };
+                                    let after_start_auto: u64 = match take_start {
+                                        true -> auto_seen + 1,
+                                        false -> auto_seen
+                                    };
+                                    let take_end: bool8 = item.margin_end_auto && after_start_auto < auto_count;
+                                    let end_auto_share: u64 = match take_end {
+                                        true -> auto_share(free, auto_count, after_start_auto),
+                                        false -> 0
+                                    };
+                                    let after_end_auto: u64 = match take_end {
+                                        true -> after_start_auto + 1,
+                                        false -> after_start_auto
+                                    };
+                                    let lead_m: u64 = item.margin_start + start_auto_share;
+                                    let trail_m: u64 = item.margin_end + end_auto_share;
+                                    let base_pos: u64 = origin + cursor + gap_before + lead_m;
+                                    let next_cursor: u64 = cursor + lead_m + border_size + trail_m;
+                                    match lead_m > LIMIT || trail_m > LIMIT || base_pos > LIMIT || next_cursor > LIMIT {
+                                        true -> false,
+                                        false -> {
+                                            items[item_index].position = base_pos;
+                                            place_visual(
+                                                items,
+                                                count,
+                                                vis_index + 1,
+                                                origin,
+                                                gap,
+                                                free,
+                                                auto_count,
+                                                justify,
+                                                reverse,
+                                                next_cursor,
+                                                after_end_auto
+                                            )
+                                        }
+                                    }
+                                },
+                                false -> {
+                                    let j_off: u64 = justify_offset(free, count, vis_index, justify, reverse);
+                                    let base_pos: u64 = origin + cursor + gap_before + j_off + item.margin_start;
+                                    let next_cursor: u64 = cursor + item.margin_start + border_size + item.margin_end;
+                                    match base_pos > LIMIT || next_cursor > LIMIT {
+                                        true -> false,
+                                        false -> {
+                                            items[item_index].position = base_pos;
+                                            place_visual(items, count, vis_index + 1, origin, gap, free, 0, justify, reverse, next_cursor, 0)
+                                        }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Main-Axis Alignment (CSS Flexbox Level 1 section 9.5).
+// Fail closed on negative-offset overflow alignments (e.g. flex-end/center/reverse overflow).
+public machine place_main(
+    items: @mutable [Item],
+    count: u64,
+    avail: u64,
+    gap: u64,
+    origin: u64,
+    justify: |declarations|::JustifyContent,
+    reverse: bool8
+) -> bool8
+    requires count <= items.length, count <= MAX_ITEMS, avail <= LIMIT, gap <= LIMIT, origin <= LIMIT
+    reaches none
+{
+    let ok: bool8 = match count == 0 {
+        true -> true,
+        false -> {
+            let gap_count: u64 = count - 1;
+            let total_gaps: u64 = gap_count * gap;
+            match total_gaps > LIMIT {
+                true -> false,
+                false -> {
+                    let totals: MainTotals = sum_final_main(@items[..], count, 0, MainTotals { ok: true, used: total_gaps, auto_margins: 0 });
+                    match !totals.ok || totals.auto_margins > 2 * MAX_ITEMS {
+                        true -> false,
+                        false -> {
+                            let overflows: bool8 = totals.used > avail;
+                            let neg_overflow: bool8 = overflows && (reverse || (justify in |declarations|::JustifyContent::FlexEnd) || (justify in |declarations|::JustifyContent::Center)
+                                || (justify in |declarations|::JustifyContent::SpaceAround) || (justify in |declarations|::JustifyContent::SpaceEvenly));
+                            match neg_overflow {
+                                true -> false,
+                                false -> {
+                                    let free: u64 = clamp_sub(avail, totals.used);
+                                    place_visual(items, count, 0, origin, gap, free, totals.auto_margins, justify, reverse, 0, 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine effective_align(
+    align_items: |declarations|::AlignItems,
+    align_self: |declarations|::AlignSelf
+) -> |declarations|::AlignItems
+    reaches none
+{
+    transition align_self {
+        |declarations|::AlignSelf::Auto -> align_items,
+        |declarations|::AlignSelf::Stretch -> |declarations|::AlignItems::Stretch,
+        |declarations|::AlignSelf::FlexStart -> |declarations|::AlignItems::FlexStart,
+        |declarations|::AlignSelf::FlexEnd -> |declarations|::AlignItems::FlexEnd,
+        |declarations|::AlignSelf::Center -> |declarations|::AlignItems::Center
+    }
+}
+
+public machine wants_stretch(
+    align_items: |declarations|::AlignItems,
+    align_self: |declarations|::AlignSelf,
+    size_auto: bool8,
+    start_auto: bool8,
+    end_auto: bool8
+) -> bool8
+    reaches none
+{
+    size_auto && !start_auto && !end_auto && (effective_align(align_items, align_self) in |declarations|::AlignItems::Stretch)
+}
+
+// Cross-Axis Alignment (CSS Flexbox Level 1 section 9.6).
+// Returns offset relative to container content start; fails closed on negative overflow offsets.
+public machine align_cross(
+    avail: u64,
+    item_size: u64,
+    margin_start: u64,
+    margin_end: u64,
+    start_auto: bool8,
+    end_auto: bool8,
+    align_items: |declarations|::AlignItems,
+    align_self: |declarations|::AlignSelf
+) -> CrossPos
+    requires avail <= LIMIT, item_size <= LIMIT, margin_start <= LIMIT, margin_end <= LIMIT
+    reaches none
+{
+    let eff: |declarations|::AlignItems = effective_align(align_items, align_self);
+    let result: CrossPos = match {
+        start_auto && end_auto ->
+            match item_size <= avail {
+                true -> CrossPos { ok: true, offset: (avail - item_size) / 2 },
+                false -> CrossPos { ok: true, offset: 0 }
+            },
+        start_auto ->
+            match item_size + margin_end <= avail {
+                true -> CrossPos { ok: true, offset: avail - item_size - margin_end },
+                false -> CrossPos { ok: true, offset: 0 }
+            },
+        end_auto -> CrossPos { ok: true, offset: margin_start },
+        (eff in |declarations|::AlignItems::Stretch) || (eff in |declarations|::AlignItems::FlexStart) -> CrossPos { ok: true, offset: margin_start },
+        eff in |declarations|::AlignItems::FlexEnd ->
+            match item_size + margin_end <= avail {
+                true -> CrossPos { ok: true, offset: avail - item_size - margin_end },
+                false -> CrossPos { ok: false, offset: 0 }
+            },
+        _ ->
+            match item_size + margin_start + margin_end <= avail {
+                true -> CrossPos {
+                        ok: true,
+                        offset: margin_start + (avail - item_size - margin_start - margin_end) / 2
+                    },
+                false -> CrossPos { ok: false, offset: 0 }
+            }
+    };
+    result
+}
