@@ -413,6 +413,43 @@ def controls():
     yield "missing; -2 ** 3", ["invalid", 12]
     yield "1; " + "!" * 129 + "0", ["limit", 0]
     yield "1; 2;", pack(">d", 2).hex()
+    # ES6 Arrow functions: concise & block bodies, currying, closures, IIFEs, ASI, early errors
+    for source, number in [
+        ("let f = x => x + 1; f(41)", 42),
+        ("let f = () => 42; f()", 42),
+        ("let f = (a, b,) => a * b; f(6, 7)", 42),
+        ("let f = (a, b) => { let c = a + b; return c * 2; }; f(3, 4)", 14),
+        ("let add = a => b => a + b; add(2)(3)", 5),
+        ("let add3 = a => b => c => a + b + c; add3(10)(20)(12)", 42),
+        ("(x => x * 2)(21)", 42),
+        ("((a, b) => a - b)(50, 8)", 42),
+        ("(() => 99)()", 99),
+        ("(a => b => a + b)(10)(20)", 30),
+        ("let make = n => () => (n = n + 1); let c = make(0); c() + c() * 10 + c() * 100", 321),
+        ("let f; { let x = 7; f = () => x; } let x = 99; f()", 7),
+        ("let f; try { throw 123; } catch (e) { f = () => e; } f()", 123),
+        ("let compose = (f, g) => x => f(g(x)); compose(x => x + 1, x => x * 2)(5)", 11),
+        ("let c = true; let f = c ? x => x + 1 : y => y - 1; f(10)", 11),
+        ("let r = true ? x => x > 0 ? x : 0 : y => y; r(-5) + r(8)", 8),
+        ("let f = x => x + 1, g = y => y * 2; f(3) + g(4)", 12),
+        ("let f = x => (y => x + y)(10); f(5)", 15),
+        ("let f = a => b => a + b\nlet g = f(10)\ng(5)", 15),
+        ("let f = () => {}\n+ 1", 1),
+        ("let f = x => x + 1\n+ 2; f(3)", 6),
+        ("let f = x => { var x = 99; return x; }; f(1)", 99),
+        ("let fact = n => n <= 1 ? 1 : n * fact(n - 1); fact(6)", 720),
+    ]:
+        yield source, pack(">d", number).hex()
+    yield "let f = () => {}; f()", "undefined"
+    yield "typeof (x => x)", "s:" + "function".encode("utf-16be").hex()
+    yield "(x => x) === (x => x)", "false"
+    yield "let f = x => x; f === f", "true"
+    yield "(a, a) => a", ["invalid", 4]
+    yield "x\n=> 1", ["invalid", 2]
+    yield "() => {} + 1", ["invalid", 9]
+    yield "1 + x => x", ["invalid", 4]
+    yield "(...a) => a", ["unsupported", 0]
+    yield "(a = 1) => a", ["unsupported", 0]
 
 
 def summarize(cases, results, total):
