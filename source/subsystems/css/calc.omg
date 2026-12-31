@@ -1,0 +1,1033 @@
+use subsystems/css/syntax.omg;
+use subsystems/infra/ascii.omg;
+
+// Pure, bounded CSS Values & Units Level 3/4 calc() parser and linear
+// simplifier for <length-percentage> expressions. Every supported expression
+// simplifies into one canonical linear combination of px (in millionths of a
+// CSS pixel) and relative units (%, vw, vh, vmin, vmax in millionths of 1%).
+
+const MAX_CALC_MAG: i64 = 1000000000000;
+const MAX_CALC_DEPTH: u64 = 16;
+
+public data CalcKind [copy] {
+    case Number;
+    case Length;
+}
+
+public data CalcVal [copy] {
+    kind: CalcKind;
+    num: i64;
+    px: i64;
+    pct: i64;
+    vw: i64;
+    vh: i64;
+    vmin: i64;
+    vmax: i64;
+}
+
+public data ParseResult [copy] {
+    case Invalid;
+    case Ready(val: CalcVal);
+}
+
+data Step [copy] {
+    ok: bool8;
+    pos: u64;
+    val: CalcVal;
+}
+
+data Scaled [copy] {
+    ok: bool8;
+    val: i64;
+}
+
+data UnitKind [copy] {
+    case None;
+    case Px;
+    case Percent;
+    case Vw;
+    case Vh;
+    case Vmin;
+    case Vmax;
+    case Pt;
+    case Pc;
+    case In;
+    case Cm;
+    case Mm;
+    case Q;
+    case Unknown;
+}
+
+data NumScan {
+    whole: u64;
+    millionths: u64;
+    scale: u64;
+    seen: bool8;
+    dot: bool8;
+    overflow: bool8;
+}
+
+machine zero_val(
+    kind: CalcKind
+) -> CalcVal
+    reaches none
+{
+    CalcVal {
+        kind: kind,
+        num: 0,
+        px: 0,
+        pct: 0,
+        vw: 0,
+        vh: 0,
+        vmin: 0,
+        vmax: 0
+    }
+}
+
+machine fail_step(
+    pos: u64
+) -> Step
+    ensures result.pos == pos
+    reaches none
+{
+    Step { ok: false, pos: pos, val: zero_val(CalcKind::Number) }
+}
+
+machine add_b(
+    a: i64,
+    b: i64
+) -> Scaled
+    reaches none
+{
+    let result: Scaled = match a >= -MAX_CALC_MAG && a <= MAX_CALC_MAG && b >= -MAX_CALC_MAG && b <= MAX_CALC_MAG {
+        false -> Scaled { ok: false, val: 0 },
+        true -> {
+            let sum: i64 = a + b;
+            match sum >= -MAX_CALC_MAG && sum <= MAX_CALC_MAG {
+                true -> Scaled { ok: true, val: sum },
+                false -> Scaled { ok: false, val: 0 }
+            }
+        }
+    };
+    result
+}
+
+machine sub_b(
+    a: i64,
+    b: i64
+) -> Scaled
+    reaches none
+{
+    let result: Scaled = match a >= -MAX_CALC_MAG && a <= MAX_CALC_MAG && b >= -MAX_CALC_MAG && b <= MAX_CALC_MAG {
+        false -> Scaled { ok: false, val: 0 },
+        true -> {
+            let diff: i64 = a - b;
+            match diff >= -MAX_CALC_MAG && diff <= MAX_CALC_MAG {
+                true -> Scaled { ok: true, val: diff },
+                false -> Scaled { ok: false, val: 0 }
+            }
+        }
+    };
+    result
+}
+
+machine mul_micro(
+    a: i64,
+    b_micro: i64
+) -> Scaled
+    reaches none
+{
+    let result: Scaled = match a >= -MAX_CALC_MAG && a <= MAX_CALC_MAG && b_micro >= -MAX_CALC_MAG && b_micro <= MAX_CALC_MAG {
+        false -> Scaled { ok: false, val: 0 },
+        true -> {
+            let q: i64 = b_micro / 1000000;
+            let r: i64 = b_micro % 1000000;
+            let p1: i64 = a * q;
+            let p2: i64 = (a * r) / 1000000;
+            let bound2: i64 = MAX_CALC_MAG * 2;
+            match p1 >= -bound2 && p1 <= bound2 && p2 >= -bound2 && p2 <= bound2 {
+                false -> Scaled { ok: false, val: 0 },
+                true -> {
+                    let total: i64 = p1 + p2;
+                    match total >= -MAX_CALC_MAG && total <= MAX_CALC_MAG {
+                        true -> Scaled { ok: true, val: total },
+                        false -> Scaled { ok: false, val: 0 }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine div_micro(
+    a: i64,
+    den_micro: i64
+) -> Scaled
+    reaches none
+{
+    let result: Scaled = match den_micro != 0 && a >= -MAX_CALC_MAG && a <= MAX_CALC_MAG && den_micro >= -MAX_CALC_MAG && den_micro <= MAX_CALC_MAG {
+        false -> Scaled { ok: false, val: 0 },
+        true -> {
+            let q: i64 = (a * 1000000) / den_micro;
+            match q >= -MAX_CALC_MAG && q <= MAX_CALC_MAG {
+                true -> Scaled { ok: true, val: q },
+                false -> Scaled { ok: false, val: 0 }
+            }
+        }
+    };
+    result
+}
+
+machine combine_sum(
+    left: CalcVal,
+    right: CalcVal,
+    is_sub: bool8,
+    pos: u64
+) -> Step
+    reaches none
+{
+    let same_kind: bool8 = ((left.kind in CalcKind::Number) && (right.kind in CalcKind::Number)) || ((left.kind in CalcKind::Length) && (right.kind in CalcKind::Length));
+    let step: Step = match !same_kind {
+        true -> fail_step(pos),
+        false ->
+            match left.kind in CalcKind::Number {
+                true -> {
+                    let r: Scaled = match is_sub {
+                        true -> sub_b(left.num, right.num),
+                        false -> add_b(left.num, right.num)
+                    };
+                    match r.ok {
+                        true -> Step {
+                                ok: true,
+                                pos: pos,
+                                val: CalcVal {
+                                    kind: CalcKind::Number,
+                                    num: r.val,
+                                    px: 0,
+                                    pct: 0,
+                                    vw: 0,
+                                    vh: 0,
+                                    vmin: 0,
+                                    vmax: 0
+                                }
+                            },
+                        false -> fail_step(pos)
+                    }
+                },
+                false -> {
+                    let r_px: Scaled = match is_sub {
+                        true -> sub_b(left.px, right.px),
+                        false -> add_b(left.px, right.px)
+                    };
+                    let r_pct: Scaled = match is_sub {
+                        true -> sub_b(left.pct, right.pct),
+                        false -> add_b(left.pct, right.pct)
+                    };
+                    let r_vw: Scaled = match is_sub {
+                        true -> sub_b(left.vw, right.vw),
+                        false -> add_b(left.vw, right.vw)
+                    };
+                    let r_vh: Scaled = match is_sub {
+                        true -> sub_b(left.vh, right.vh),
+                        false -> add_b(left.vh, right.vh)
+                    };
+                    let r_vmin: Scaled = match is_sub {
+                        true -> sub_b(left.vmin, right.vmin),
+                        false -> add_b(left.vmin, right.vmin)
+                    };
+                    let r_vmax: Scaled = match is_sub {
+                        true -> sub_b(left.vmax, right.vmax),
+                        false -> add_b(left.vmax, right.vmax)
+                    };
+                    match r_px.ok && r_pct.ok && r_vw.ok && r_vh.ok && r_vmin.ok && r_vmax.ok {
+                        true ->
+                            Step {
+                                ok: true,
+                                pos: pos,
+                                val: CalcVal {
+                                    kind: CalcKind::Length,
+                                    num: 0,
+                                    px: r_px.val,
+                                    pct: r_pct.val,
+                                    vw: r_vw.val,
+                                    vh: r_vh.val,
+                                    vmin: r_vmin.val,
+                                    vmax: r_vmax.val
+                                }
+                            },
+                        false -> fail_step(pos)
+                    }
+                }
+            }
+    };
+    step
+}
+
+machine scale_length(
+    len: CalcVal,
+    factor_micro: i64,
+    is_div: bool8,
+    pos: u64
+) -> Step
+    reaches none
+{
+    let r_px: Scaled = match is_div {
+        true -> div_micro(len.px, factor_micro),
+        false -> mul_micro(len.px, factor_micro)
+    };
+    let r_pct: Scaled = match is_div {
+        true -> div_micro(len.pct, factor_micro),
+        false -> mul_micro(len.pct, factor_micro)
+    };
+    let r_vw: Scaled = match is_div {
+        true -> div_micro(len.vw, factor_micro),
+        false -> mul_micro(len.vw, factor_micro)
+    };
+    let r_vh: Scaled = match is_div {
+        true -> div_micro(len.vh, factor_micro),
+        false -> mul_micro(len.vh, factor_micro)
+    };
+    let r_vmin: Scaled = match is_div {
+        true -> div_micro(len.vmin, factor_micro),
+        false -> mul_micro(len.vmin, factor_micro)
+    };
+    let r_vmax: Scaled = match is_div {
+        true -> div_micro(len.vmax, factor_micro),
+        false -> mul_micro(len.vmax, factor_micro)
+    };
+    let step: Step = match r_px.ok && r_pct.ok && r_vw.ok && r_vh.ok && r_vmin.ok && r_vmax.ok {
+        true ->
+            Step {
+                ok: true,
+                pos: pos,
+                val: CalcVal {
+                    kind: CalcKind::Length,
+                    num: 0,
+                    px: r_px.val,
+                    pct: r_pct.val,
+                    vw: r_vw.val,
+                    vh: r_vh.val,
+                    vmin: r_vmin.val,
+                    vmax: r_vmax.val
+                }
+            },
+        false -> fail_step(pos)
+    };
+    step
+}
+
+machine combine_mul(
+    left: CalcVal,
+    right: CalcVal,
+    pos: u64
+) -> Step
+    reaches none
+{
+    let left_num: bool8 = left.kind in CalcKind::Number;
+    let right_num: bool8 = right.kind in CalcKind::Number;
+    let step: Step = match {
+        left_num && right_num -> {
+            let r: Scaled = mul_micro(left.num, right.num);
+            match r.ok {
+                true -> Step {
+                        ok: true,
+                        pos: pos,
+                        val: CalcVal {
+                            kind: CalcKind::Number,
+                            num: r.val,
+                            px: 0,
+                            pct: 0,
+                            vw: 0,
+                            vh: 0,
+                            vmin: 0,
+                            vmax: 0
+                        }
+                    },
+                false -> fail_step(pos)
+            }
+        },
+        left_num && !right_num -> scale_length(right, left.num, false, pos),
+        !left_num && right_num -> scale_length(left, right.num, false, pos),
+        _ -> fail_step(pos)
+    };
+    step
+}
+
+machine combine_div(
+    left: CalcVal,
+    right: CalcVal,
+    pos: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match !(right.kind in CalcKind::Number) || right.num == 0 {
+        true -> fail_step(pos),
+        false ->
+            match left.kind in CalcKind::Number {
+                true -> {
+                    let r: Scaled = div_micro(left.num, right.num);
+                    match r.ok {
+                        true -> Step {
+                                ok: true,
+                                pos: pos,
+                                val: CalcVal {
+                                    kind: CalcKind::Number,
+                                    num: r.val,
+                                    px: 0,
+                                    pct: 0,
+                                    vw: 0,
+                                    vh: 0,
+                                    vmin: 0,
+                                    vmax: 0
+                                }
+                            },
+                        false -> fail_step(pos)
+                    }
+                },
+                false -> scale_length(left, right.num, true, pos)
+            }
+    };
+    step
+}
+
+public machine starts_with_calc(
+    input: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= input.length
+    reaches none
+{
+    input.length - pos >= 5 && |ascii|::lower(input[pos]) == 99 && |ascii|::lower(input[pos + 1]) == 97 && |ascii|::lower(input[pos + 2]) == 108
+        && |ascii|::lower(input[pos + 3]) == 99 && input[pos + 4] == 40
+}
+
+machine is_unit_char(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 37 || byte == 45 || byte == 95 || byte >= 128
+}
+
+machine scan_digits(
+    input: @[u8],
+    cursor: u64,
+    state: @mutable NumScan
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let stop: u64 = match {
+        cursor == input.length -> cursor,
+        input[cursor] == 46 && !state.dot && cursor + 1 < input.length && input[cursor + 1] >= 48 && input[cursor + 1] <= 57 -> {
+            state.dot = true;
+            state.seen = false;
+            scan_digits(input, cursor + 1, state)
+        },
+        input[cursor] >= 48 && input[cursor] <= 57 -> {
+            let digit: u64 = (input[cursor] - 48) as u64;
+            state.seen = true;
+            match {
+                !state.dot ->
+                    match state.whole > 1000000 {
+                        true -> {
+                            state.overflow = true;
+                        },
+                        false -> {
+                            state.whole = state.whole * 10 + digit;
+                        }
+                    },
+                state.scale > 0 && state.scale <= 100000 && state.millionths < 1000000 -> {
+                    state.millionths = state.millionths + digit * state.scale;
+                    state.scale = state.scale / 10;
+                },
+                _ -> {}
+            };
+            scan_digits(input, cursor + 1, state)
+        },
+        _ -> cursor
+    };
+    stop
+}
+
+machine scan_unit_end(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let more: bool8 = cursor < input.length && is_unit_char(input[cursor]);
+    transition more {
+        true -> scan_unit_end(input, cursor + 1),
+        false -> cursor
+    }
+}
+
+machine classify_unit(
+    unit: @[u8]
+) -> UnitKind
+    reaches none
+{
+    let kind: UnitKind = match {
+        unit.length == 0 -> UnitKind::None,
+        unit.length == 1 && unit[0] == 37 -> UnitKind::Percent,
+        unit.length == 1 && |ascii|::lower(unit[0]) == 113 -> UnitKind::Q,
+        unit.length == 2 -> {
+            let a: u8 = |ascii|::lower(unit[0]);
+            let b: u8 = |ascii|::lower(unit[1]);
+            match {
+                a == 112 && b == 120 -> UnitKind::Px,
+                a == 118 && b == 119 -> UnitKind::Vw,
+                a == 118 && b == 104 -> UnitKind::Vh,
+                a == 112 && b == 116 -> UnitKind::Pt,
+                a == 112 && b == 99 -> UnitKind::Pc,
+                a == 105 && b == 110 -> UnitKind::In,
+                a == 99 && b == 109 -> UnitKind::Cm,
+                a == 109 && b == 109 -> UnitKind::Mm,
+                _ -> UnitKind::Unknown
+            }
+        },
+        unit.length == 4 -> {
+            mutable lower: [u8; 4];
+            let n: u64 = |syntax|::fold(unit, @mutable lower[..4], 0);
+            match {
+                n == 4 && @lower[..4] == "vmin" -> UnitKind::Vmin,
+                n == 4 && @lower[..4] == "vmax" -> UnitKind::Vmax,
+                _ -> UnitKind::Unknown
+            }
+        },
+        _ -> UnitKind::Unknown
+    };
+    kind
+}
+
+machine build_atom(
+    mag_micro: u64,
+    negative: bool8,
+    unit: UnitKind,
+    pos: u64
+) -> Step
+    ensures result.pos == pos
+    reaches none
+{
+    let step: Step = match mag_micro > 1000000000000 {
+        true -> fail_step(pos),
+        false -> {
+            let signed_raw: i64 = match negative {
+                true -> -(mag_micro as i64),
+                false -> mag_micro as i64
+            };
+            match unit {
+                UnitKind::None ->
+                    Step {
+                        ok: true,
+                        pos: pos,
+                        val: CalcVal {
+                            kind: CalcKind::Number,
+                            num: signed_raw,
+                            px: 0,
+                            pct: 0,
+                            vw: 0,
+                            vh: 0,
+                            vmin: 0,
+                            vmax: 0
+                        }
+                    },
+                UnitKind::Px ->
+                    Step {
+                        ok: true,
+                        pos: pos,
+                        val: CalcVal {
+                            kind: CalcKind::Length,
+                            num: 0,
+                            px: signed_raw,
+                            pct: 0,
+                            vw: 0,
+                            vh: 0,
+                            vmin: 0,
+                            vmax: 0
+                        }
+                    },
+                UnitKind::Percent ->
+                    Step {
+                        ok: true,
+                        pos: pos,
+                        val: CalcVal {
+                            kind: CalcKind::Length,
+                            num: 0,
+                            px: 0,
+                            pct: signed_raw,
+                            vw: 0,
+                            vh: 0,
+                            vmin: 0,
+                            vmax: 0
+                        }
+                    },
+                UnitKind::Vw ->
+                    Step {
+                        ok: true,
+                        pos: pos,
+                        val: CalcVal {
+                            kind: CalcKind::Length,
+                            num: 0,
+                            px: 0,
+                            pct: 0,
+                            vw: signed_raw,
+                            vh: 0,
+                            vmin: 0,
+                            vmax: 0
+                        }
+                    },
+                UnitKind::Vh ->
+                    Step {
+                        ok: true,
+                        pos: pos,
+                        val: CalcVal {
+                            kind: CalcKind::Length,
+                            num: 0,
+                            px: 0,
+                            pct: 0,
+                            vw: 0,
+                            vh: signed_raw,
+                            vmin: 0,
+                            vmax: 0
+                        }
+                    },
+                UnitKind::Vmin ->
+                    Step {
+                        ok: true,
+                        pos: pos,
+                        val: CalcVal {
+                            kind: CalcKind::Length,
+                            num: 0,
+                            px: 0,
+                            pct: 0,
+                            vw: 0,
+                            vh: 0,
+                            vmin: signed_raw,
+                            vmax: 0
+                        }
+                    },
+                UnitKind::Vmax ->
+                    Step {
+                        ok: true,
+                        pos: pos,
+                        val: CalcVal {
+                            kind: CalcKind::Length,
+                            num: 0,
+                            px: 0,
+                            pct: 0,
+                            vw: 0,
+                            vh: 0,
+                            vmin: 0,
+                            vmax: signed_raw
+                        }
+                    },
+                UnitKind::Pt -> {
+                    let px_u: i64 = ((mag_micro * 4) / 3) as i64;
+                    let signed_px: i64 = match negative {
+                        true -> -px_u,
+                        false -> px_u
+                    };
+                    match signed_px >= -MAX_CALC_MAG && signed_px <= MAX_CALC_MAG {
+                        true ->
+                            Step {
+                                ok: true,
+                                pos: pos,
+                                val: CalcVal {
+                                    kind: CalcKind::Length,
+                                    num: 0,
+                                    px: signed_px,
+                                    pct: 0,
+                                    vw: 0,
+                                    vh: 0,
+                                    vmin: 0,
+                                    vmax: 0
+                                }
+                            },
+                        false -> fail_step(pos)
+                    }
+                },
+                UnitKind::Pc -> {
+                    let px_u: i64 = (mag_micro * 16) as i64;
+                    let signed_px: i64 = match negative {
+                        true -> -px_u,
+                        false -> px_u
+                    };
+                    match signed_px >= -MAX_CALC_MAG && signed_px <= MAX_CALC_MAG {
+                        true ->
+                            Step {
+                                ok: true,
+                                pos: pos,
+                                val: CalcVal {
+                                    kind: CalcKind::Length,
+                                    num: 0,
+                                    px: signed_px,
+                                    pct: 0,
+                                    vw: 0,
+                                    vh: 0,
+                                    vmin: 0,
+                                    vmax: 0
+                                }
+                            },
+                        false -> fail_step(pos)
+                    }
+                },
+                UnitKind::In -> {
+                    let px_u: i64 = (mag_micro * 96) as i64;
+                    let signed_px: i64 = match negative {
+                        true -> -px_u,
+                        false -> px_u
+                    };
+                    match signed_px >= -MAX_CALC_MAG && signed_px <= MAX_CALC_MAG {
+                        true ->
+                            Step {
+                                ok: true,
+                                pos: pos,
+                                val: CalcVal {
+                                    kind: CalcKind::Length,
+                                    num: 0,
+                                    px: signed_px,
+                                    pct: 0,
+                                    vw: 0,
+                                    vh: 0,
+                                    vmin: 0,
+                                    vmax: 0
+                                }
+                            },
+                        false -> fail_step(pos)
+                    }
+                },
+                UnitKind::Cm -> {
+                    let px_u: i64 = ((mag_micro * 4800) / 127) as i64;
+                    let signed_px: i64 = match negative {
+                        true -> -px_u,
+                        false -> px_u
+                    };
+                    match signed_px >= -MAX_CALC_MAG && signed_px <= MAX_CALC_MAG {
+                        true ->
+                            Step {
+                                ok: true,
+                                pos: pos,
+                                val: CalcVal {
+                                    kind: CalcKind::Length,
+                                    num: 0,
+                                    px: signed_px,
+                                    pct: 0,
+                                    vw: 0,
+                                    vh: 0,
+                                    vmin: 0,
+                                    vmax: 0
+                                }
+                            },
+                        false -> fail_step(pos)
+                    }
+                },
+                UnitKind::Mm -> {
+                    let px_u: i64 = ((mag_micro * 480) / 127) as i64;
+                    let signed_px: i64 = match negative {
+                        true -> -px_u,
+                        false -> px_u
+                    };
+                    match signed_px >= -MAX_CALC_MAG && signed_px <= MAX_CALC_MAG {
+                        true ->
+                            Step {
+                                ok: true,
+                                pos: pos,
+                                val: CalcVal {
+                                    kind: CalcKind::Length,
+                                    num: 0,
+                                    px: signed_px,
+                                    pct: 0,
+                                    vw: 0,
+                                    vh: 0,
+                                    vmin: 0,
+                                    vmax: 0
+                                }
+                            },
+                        false -> fail_step(pos)
+                    }
+                },
+                UnitKind::Q -> {
+                    let px_u: i64 = ((mag_micro * 120) / 127) as i64;
+                    let signed_px: i64 = match negative {
+                        true -> -px_u,
+                        false -> px_u
+                    };
+                    Step {
+                        ok: true,
+                        pos: pos,
+                        val: CalcVal {
+                            kind: CalcKind::Length,
+                            num: 0,
+                            px: signed_px,
+                            pct: 0,
+                            vw: 0,
+                            vh: 0,
+                            vmin: 0,
+                            vmax: 0
+                        }
+                    }
+                },
+                UnitKind::Unknown -> fail_step(pos)
+            }
+        }
+    };
+    step
+}
+
+machine parse_number_or_dim(
+    input: @[u8],
+    start: u64
+) -> Step
+    requires start <= input.length
+    ensures result.pos <= input.length
+    reaches none
+{
+    let has_sign: bool8 = start < input.length && (input[start] == 43 || input[start] == 45);
+    let negative: bool8 = start < input.length && input[start] == 45;
+    let num_start: u64 = match has_sign {
+        true -> start + 1,
+        false -> start
+    };
+    mutable scan: NumScan;
+    scan.scale = 100000;
+    let num_end: u64 = scan_digits(input, num_start, @mutable scan);
+    let step: Step = match !scan.seen || scan.overflow || num_end == num_start || scan.whole > 1000000 || scan.millionths >= 1000000 {
+        true -> fail_step(start),
+        false -> {
+            let unit_end: u64 = scan_unit_end(input, num_end);
+            let unit: UnitKind = classify_unit(@input[num_end..unit_end]);
+            let mag_micro: u64 = scan.whole * 1000000 + scan.millionths;
+            build_atom(mag_micro, negative, unit, unit_end)
+        }
+    };
+    step
+}
+
+machine has_ws_outside_comments(
+    input: @[u8],
+    cursor: u64,
+    stop: u64,
+    comment: bool8
+) -> bool8
+    requires cursor <= stop, stop <= input.length
+    terminates by stop - cursor
+    reaches none
+{
+    let found: bool8 = match {
+        cursor == stop -> false,
+        comment && stop - cursor >= 2 && input[cursor] == 42 && input[cursor + 1] == 47 -> has_ws_outside_comments(input, cursor + 2, stop, false),
+        comment -> has_ws_outside_comments(input, cursor + 1, stop, true),
+        stop - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> has_ws_outside_comments(input, cursor + 2, stop, true),
+        |ascii|::space(input[cursor]) -> true,
+        _ -> has_ws_outside_comments(input, cursor + 1, stop, false)
+    };
+    found
+}
+
+data Op [copy] {
+    case LParen;
+    case Add;
+    case Sub;
+    case Mul;
+    case Div;
+}
+
+data CalcStack {
+    vals: [CalcVal; 32];
+    val_count: u64;
+    ops: [Op; 32];
+    op_count: u64;
+}
+
+machine apply_top_op(
+    st: @mutable CalcStack
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        st.op_count == 0 || st.op_count > st.ops.length || st.val_count < 2 || st.val_count > st.vals.length -> false,
+        _ -> {
+            let op: Op = st.ops[st.op_count - 1];
+            let left: CalcVal = st.vals[st.val_count - 2];
+            let right: CalcVal = st.vals[st.val_count - 1];
+            let res: Step = match op {
+                Op::Add -> combine_sum(left, right, false, 0),
+                Op::Sub -> combine_sum(left, right, true, 0),
+                Op::Mul -> combine_mul(left, right, 0),
+                Op::Div -> combine_div(left, right, 0),
+                Op::LParen -> fail_step(0)
+            };
+            match res.ok {
+                false -> false,
+                true -> {
+                    st.op_count = st.op_count - 1;
+                    st.vals[st.val_count - 2] = res.val;
+                    st.val_count = st.val_count - 1;
+                    true
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine reduce_mul_div(
+    st: @mutable CalcStack,
+    budget: u64
+) -> bool8
+    terminates by budget
+    reaches none
+{
+    let has_md: bool8 = st.op_count > 0 && st.op_count <= st.ops.length && ((st.ops[st.op_count - 1] in Op::Mul) || (st.ops[st.op_count - 1] in Op::Div));
+    let ok: bool8 = match {
+        !has_md -> true,
+        budget == 0 -> false,
+        !apply_top_op(st) -> false,
+        _ -> reduce_mul_div(st, budget - 1)
+    };
+    ok
+}
+
+machine reduce_to_paren(
+    st: @mutable CalcStack,
+    budget: u64
+) -> bool8
+    terminates by budget
+    reaches none
+{
+    let has_op: bool8 = st.op_count > 0 && st.op_count <= st.ops.length && !(st.ops[st.op_count - 1] in Op::LParen);
+    let ok: bool8 = match {
+        !has_op -> true,
+        budget == 0 -> false,
+        !apply_top_op(st) -> false,
+        _ -> reduce_to_paren(st, budget - 1)
+    };
+    ok
+}
+
+machine eval_calc_loop(
+    input: @[u8],
+    pos: u64,
+    expect_val: bool8,
+    st: @mutable CalcStack,
+    fuel: u64
+) -> ParseResult
+    requires pos <= input.length
+    terminates by fuel
+    reaches none
+{
+    let cur: u64 = |syntax|::skip(input, pos);
+    let result: ParseResult = match {
+        fuel == 0 -> ParseResult::Invalid,
+        expect_val ->
+            match {
+                cur >= input.length -> ParseResult::Invalid,
+                input[cur] == 40 ->
+                    match st.op_count >= st.ops.length {
+                        true -> ParseResult::Invalid,
+                        false -> {
+                            st.ops[st.op_count] = Op::LParen;
+                            st.op_count = st.op_count + 1;
+                            eval_calc_loop(input, cur + 1, true, st, fuel - 1)
+                        }
+                    },
+                input.length - cur >= 5 && starts_with_calc(input, cur) ->
+                    match st.op_count >= st.ops.length {
+                        true -> ParseResult::Invalid,
+                        false -> {
+                            st.ops[st.op_count] = Op::LParen;
+                            st.op_count = st.op_count + 1;
+                            eval_calc_loop(input, cur + 5, true, st, fuel - 1)
+                        }
+                    },
+                _ -> {
+                    let atom: Step = parse_number_or_dim(input, cur);
+                    match !atom.ok || atom.pos > input.length || st.val_count >= st.vals.length {
+                        true -> ParseResult::Invalid,
+                        false -> {
+                            st.vals[st.val_count] = atom.val;
+                            st.val_count = st.val_count + 1;
+                            eval_calc_loop(input, atom.pos, false, st, fuel - 1)
+                        }
+                    }
+                }
+            },
+        cur == input.length ->
+            match !reduce_to_paren(st, 32) || st.op_count != 0 || st.val_count != 1 {
+                true -> ParseResult::Invalid,
+                false ->
+                    match st.vals[0].kind in CalcKind::Length {
+                        true -> ParseResult::Ready { val: st.vals[0] },
+                        false -> ParseResult::Invalid
+                    }
+            },
+        input[cur] == 41 ->
+            match !reduce_to_paren(st, 32) || st.op_count == 0 || st.op_count > st.ops.length || !(st.ops[st.op_count - 1] in Op::LParen) {
+                true -> ParseResult::Invalid,
+                false -> {
+                    st.op_count = st.op_count - 1;
+                    eval_calc_loop(input, cur + 1, false, st, fuel - 1)
+                }
+            },
+        input[cur] == 42 || input[cur] == 47 -> {
+            let op: Op = match input[cur] == 47 {
+                true -> Op::Div,
+                false -> Op::Mul
+            };
+            match !reduce_mul_div(st, 32) || st.op_count >= st.ops.length {
+                true -> ParseResult::Invalid,
+                false -> {
+                    st.ops[st.op_count] = op;
+                    st.op_count = st.op_count + 1;
+                    eval_calc_loop(input, cur + 1, true, st, fuel - 1)
+                }
+            }
+        },
+        input[cur] == 43 || input[cur] == 45 -> {
+            let op: Op = match input[cur] == 45 {
+                true -> Op::Sub,
+                false -> Op::Add
+            };
+            let had_ws_before: bool8 = has_ws_outside_comments(input, pos, cur, false);
+            let after_op: u64 = |syntax|::skip(input, cur + 1);
+            let had_ws_after: bool8 = has_ws_outside_comments(input, cur + 1, after_op, false);
+            match !had_ws_before || !had_ws_after || !reduce_to_paren(st, 32) || st.op_count >= st.ops.length {
+                true -> ParseResult::Invalid,
+                false -> {
+                    st.ops[st.op_count] = op;
+                    st.op_count = st.op_count + 1;
+                    eval_calc_loop(input, after_op, true, st, fuel - 1)
+                }
+            }
+        },
+        _ -> ParseResult::Invalid
+    };
+    result
+}
+
+// Parse one complete `calc(...)` token into a canonical CalcVal.
+// Rejects non-calc tokens, missing whitespace around +/-, unit mismatches,
+// length*length, division by zero, and pure-number results.
+public machine parse_length_calc(
+    input: @[u8]
+) -> ParseResult
+    reaches none
+{
+    let result: ParseResult = match {
+        input.length < 6 || !starts_with_calc(input, 0) || input[input.length - 1] != 41 -> ParseResult::Invalid,
+        _ -> {
+            let inner: @[u8] = @input[5..input.length - 1];
+            mutable st: CalcStack;
+            eval_calc_loop(inner, 0, true, @mutable st, MAX_CALC_DEPTH * 16)
+        }
+    };
+    result
+}

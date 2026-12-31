@@ -46,8 +46,12 @@ Computed rows retain `width`, `min-width`, `max-width`, `height`, `min-height`,
 the 1- to 4-value `margin` shorthand, defaulting `body` to 8px when
 unspecified) and `padding-{top,right,bottom,left}` (plus the 1- to 4-value
 `padding` shorthand) as `auto`/`none` (for sizing and `margin`), fixed
-lengths in units of 1/64 CSS pixel, or relative lengths (`%`, `vw`, `vh` up to
-4000, preserving percentage inheritance). Border properties accept
+lengths in units of 1/64 CSS pixel (`px`, `pt`, `pc`, `in`, `cm`, `mm`, `Q`),
+relative lengths (`%`, `vw`, `vh`, `vmin`, `vmax` up to
+4000, preserving percentage inheritance), or CSS Values 3 `calc()` linear
+combinations ([calc.omg](../source/subsystems/css/calc.omg)) of absolute,
+percentage and viewport units (`+`, `-` with required whitespace, `*`, `/` by
+nonzero numbers, nested `(...)` and `calc(...)`). Border properties accept
 `border-{top,right,bottom,left}-{width,style,color}` (plus the `border-width`,
 `border-style`, `border-color`, `border-{top,right,bottom,left}` and `border`
 shorthands) for `none`, `hidden` and `solid` borders, and `box-sizing` accepts
@@ -63,21 +67,28 @@ shorthands) for `none`, `hidden` and `solid` borders, and `box-sizing` accepts
 (1–2 values), `row-gap`, `column-gap`, `flex-grow`, `flex-shrink`, `flex-basis`
 and the `flex` shorthand (`none`, `auto`, `initial`, `inherit`, `unset`, and
 1- to 3-token forms per CSS Flexbox Level 1 §7.1.1). Supported length inputs include
-decimal `px`, `%`, `vw`, `vh`, unitless zero, `inherit`, `initial` and `unset`;
+decimal `px`, physical absolute units (`pt`, `pc`, `in`, `cm`, `mm`, `Q`),
+`%`, `vw`, `vh`, `vmin`, `vmax`, `calc()`, unitless zero, `inherit`, `initial` and `unset`;
 `max-width` and `max-height` accept `none` and reject `auto`, while `min-width`
 and `min-height` accept `auto` and reject `none`;
-border widths accept `px`, unitless zero, `thin` (1px), `medium` (3px) and
+border widths accept absolute lengths (`px`, `pt`, `pc`, `in`, `cm`, `mm`, `Q`),
+constant `calc()` over absolute lengths, unitless zero, `thin` (1px), `medium` (3px) and
 `thick` (5px), snap positive widths at scale 1 (snapping `(0, 1px)` up to `1px`
 and flooring values `>= 1px`), and compute to `0` when the side's
-`border-style` is `none` or `hidden`. Negative lengths, percentages on border
-widths, unsupported units (`em`, `rem`, `calc()`), relative magnitudes above
-4000 and CSS-wide keywords mixed into multi-value shorthands fail closed;
-padding and border widths also reject `auto`. Pixel values above 33,554,428px
-saturate. Block layout resolves `vw`/`vh` against the 800×600 viewport,
-percentage `width`/`min-width`/`max-width`/`padding`/`margin` against the
-containing block's content width, and percentage `height`/`min-height`/`max-height`
-per CSS 2.2 sections 10.5 and 10.7 (against the containing block's definite
-content height, or `auto`/`0`/`none` when indefinite). It clamps widths and
+`border-style` is `none` or `hidden`. Negative lengths (and negative constant
+`calc()` on margins/insets; negative constant `calc()` clamps to `0` on
+non-negative sizing, padding, border-width and border-radius properties per CSS
+Values 3 §8.1.3), percentages/viewport units on border widths, invalid `calc()`
+expressions (missing whitespace around `+`/`-`, `length * length`,
+`length / length`, division by zero, bare numbers), unsupported units (`em`, `rem`),
+relative magnitudes above 4000 and CSS-wide keywords mixed into multi-value
+shorthands fail closed; padding and border widths also reject `auto`. Pixel values
+above 33,554,428px saturate. Block layout resolves `vw`/`vh`/`vmin`/`vmax`
+against the 800×600 viewport, percentage (and `%`-bearing `calc()`)
+`width`/`min-width`/`max-width`/`padding`/`margin` against the
+containing block's content width, and percentage (and `%`-bearing `calc()`)
+`height`/`min-height`/`max-height` per CSS 2.2 sections 10.5 and 10.7 (against
+the containing block's definite content height, or `auto`/`0`/`none` when indefinite). It clamps widths and
 heights per CSS 2.2 sections 10.4 and 10.7 (`min` takes precedence over `max`,
 re-running horizontal `auto` margin centering/alignment when `auto` width is
 clamped), and implements CSS 2.2 section 8.3.1 positive vertical margin
@@ -144,7 +155,8 @@ miter joins are implemented. CSS Backgrounds 3 `border-radius` (1- to 4-value
 shorthand with optional `/` elliptical vertical radii) and the four corner
 longhands (`border-top-left-radius`, `border-top-right-radius`,
 `border-bottom-right-radius`, `border-bottom-left-radius`, 1 or 2 values) accept
-non-negative `px`, `0`, `%`, `vw`, `vh`, `inherit`, `initial`, `unset`,
+non-negative `px`, physical absolute units (`pt`, `pc`, `in`, `cm`, `mm`, `Q`),
+`0`, `%`, `vw`, `vh`, `vmin`, `vmax`, `calc()`, `inherit`, `initial`, `unset`,
 `!important` and `var()`. Corner overlap reduction follows CSS Backgrounds 3
 §4.5 in 1/64-px fixed point; rounded backgrounds, uniform-color borders and
 rounded `overflow: hidden`/`clip` clipping (including box fills, Ahem ink and
@@ -951,7 +963,8 @@ with bounded 256-binding / 8,192-byte storage). Stylesheets also support
 `@media` rule blocks (nested up to depth 8, evaluated against the 800×600
 screen viewport by [media.omg](../source/subsystems/css/media.omg)): `all`,
 `screen`, and `print` media types; `not`, `only`, `and`, `or`, parenthesized
-grouping, and comma-separated query lists; and `width`, `height`,
+grouping, and comma-separated query lists; and `width`, `height` (accepting
+physical absolute lengths and constant `calc()`),
 `orientation` (`portrait`/`landscape`), and `aspect-ratio` features in colon
 (`min-`/`max-`/exact), boolean, and Media Queries Level 4 range syntax
 (`<`, `<=`, `>`, `>=`, `=`). Each property is selected by

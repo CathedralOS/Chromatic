@@ -517,7 +517,11 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<div style='margin:-1px'>", DOCTYPE + "<div style='margin:10em'>",
                        DOCTYPE + "<div style='margin:inherit 5px'>", DOCTYPE + "<div style='margin:1px 2px 3px 4px 5px'>",
                        DOCTYPE + "<div style='height:20rem'>", DOCTYPE + "<div style='width:5000%'>",
-                       DOCTYPE + "<div style='width:-5vw'>", DOCTYPE + "<div style='height:calc(10px + 5px)'>",
+                       DOCTYPE + "<div style='width:-5vw'>", DOCTYPE + "<div style='height:calc(10px+5px)'>",
+                       DOCTYPE + "<div style='width:calc(10px * 2px)'>", DOCTYPE + "<div style='width:calc(10px / 0)'>",
+                       DOCTYPE + "<div style='width:calc(42)'>", DOCTYPE + "<div style='width:calc(10px + 1em)'>",
+                       DOCTYPE + "<div style='margin:calc(5px - 20px)'>",
+                       DOCTYPE + "<div style='border:calc(10% + 2px) solid red'>",
                        DOCTYPE + "<div style='max-width:auto'>", DOCTYPE + "<div style='min-height:none'>",
                        DOCTYPE + "<div style='min-width:-1px'>", DOCTYPE + "<div style='max-height:-1px'>",
                        DOCTYPE + "<div style='padding:-1px'>", DOCTYPE + "<div style='padding:auto'>",
@@ -636,6 +640,54 @@ class BlockTests(unittest.TestCase):
         for i, (y0, y1) in enumerate(expected_rel):
             base = rows[i * 4][2]
             self.assertEqual((rows[i * 4 + 1][2] - base, rows[i * 4 + 3][2] - base), (y0, y1))
+
+    def test_calc_vmin_vmax_and_physical_units(self):
+        source = DOCTYPE + """
+            <style>
+              html, body { margin: 0; padding: 0; }
+              :root { --unit: 20px; }
+              #hdr { width: calc(100% - 2in); height: calc(1in - 16px); margin: calc(10px + 6px) auto 0; border: calc(3pt) solid #0f172a; box-sizing: border-box; }
+              #row { display: flex; width: calc(80vw - 40px); margin: 20px auto 0; gap: calc(1pc + 4px); }
+              .card { flex: 1 0 calc(25% - var(--unit)); height: calc(10vh + 1in); border: calc(1px + 1px) solid #475569; box-sizing: border-box; padding: calc(12pt - 4px); }
+              .bar { width: calc(100% - 10px); height: calc(2.54cm / 4); }
+              #badge { position: absolute; left: calc(50% - 1in); top: calc(50vh + 20px); width: calc(2in); height: calc(25.4mm); }
+              @media (min-width: calc(400px + 200px)) {
+                #mq { position: fixed; right: calc(5vmax - 16px); bottom: calc(5vmin - 6px); width: calc(101.6q); height: calc(48pt); }
+              }
+            </style>
+            <div id=hdr></div>
+            <div id=row><div class=card><div class=bar></div></div><div class=card><div class=bar></div></div><div class=card><div class=bar></div></div></div>
+            <div id=badge></div><div id=mq></div>"""
+        expected = [
+            ["html", 0, 0, 51200, 17408],
+            ["body", 0, 1024, 51200, 16384],
+            ["div", 6144, 1024, 38912, 5120],
+            ["div", 6400, 7424, 38400, 9984],
+            ["div", 6400, 7424, 11946, 9984],
+            ["div", 7296, 8320, 9514, 1536],
+            ["div", 19626, 7424, 11947, 9984],
+            ["div", 20522, 8320, 9515, 1536],
+            ["div", 32853, 7424, 11947, 9984],
+            ["div", 33749, 8320, 9515, 1536],
+            ["div", 19456, 20480, 12288, 6144],
+            ["div", 43520, 32768, 6144, 4096],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+        # Percentage-bearing calc() height inside an auto-height parent resolves to auto (0),
+        # while a viewport-only calc() height remains definite.
+        indef = DOCTYPE + (
+            "<style>body{margin:0}#p{width:400px}"
+            "#c{width:100px;height:calc(50% + 20px)}"
+            "#d{width:100px;height:calc(10vh + 20px)}</style>"
+            "<div id=p><div id=c></div><div id=d></div></div>"
+        )
+        self.assertEqual(boxes(indef)[2:], [
+            ["div", 0, 0, 25600, 5120],
+            ["div", 0, 0, 6400, 0],
+            ["div", 0, 0, 6400, 5120],
+        ])
 
 
 if __name__ == "__main__":
