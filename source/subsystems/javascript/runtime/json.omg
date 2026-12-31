@@ -1,0 +1,1998 @@
+use subsystems/javascript/runtime/primitive.omg;
+use subsystems/javascript/runtime/bindings.omg;
+use subsystems/javascript/runtime/heap.omg;
+use subsystems/javascript/runtime/string_number.omg;
+use subsystems/javascript/runtime/number_text.omg;
+use subsystems/javascript/runtime/string_result.omg;
+use {omega}/language/core/float/float.omg as ieee;
+
+// Pure, bounded ECMA-262 section 25.5 / RFC 8259 JSON.parse and JSON.stringify.
+// Iterative explicit-stack state machines with bounded depth, cycle detection,
+// ES2019 well-formed lone-surrogate escaping, replacer array allowlist, and
+// space indentation. SyntaxError/TypeError and unsupported hooks (reviver/
+// callable replacer/toJSON) fail closed as Unsupported.
+const MAX_DEPTH: u64 = 32;
+const MAX_STEPS: u64 = 16384;
+const MAX_REPLACER_KEYS: u64 = 64;
+const MAX_REPLACER_UNITS: u64 = 512;
+const MAX_SLOT_POOL: u64 = 512;
+
+public data JsonResult [copy] {
+    case Value(value: |primitive|::Value);
+    case Unsupported;
+    case Limit;
+}
+
+machine is_callable_value(
+    value: |primitive|::Value
+) -> bool8
+    reaches none
+{
+    let callable: bool8 = match value {
+        |primitive|::Value::Function { pc as _, env_id as _, id as _ } -> true,
+        |primitive|::Value::Builtin { kind } -> kind != |primitive|::BUILTIN_MATH && kind != |primitive|::BUILTIN_JSON,
+        _ -> false
+    };
+    callable
+}
+
+machine is_json_ws(
+    unit: u16
+) -> bool8
+    reaches none
+{
+    unit == 32 || unit == 9 || unit == 10 || unit == 13
+}
+
+machine skip_json_ws(
+    src: @[u16],
+    pos: u64
+) -> u64
+    requires pos <= src.length
+    ensures result <= src.length
+    terminates by src.length - pos
+    reaches none
+{
+    let next: u64 = match pos == src.length {
+        true -> pos,
+        false ->
+            match is_json_ws(src[pos]) {
+                true -> skip_json_ws(src, pos + 1),
+                false -> pos
+            }
+    };
+    next
+}
+
+machine copy_u16(
+    src: @[u16],
+    dst: @mutable [u16],
+    index: u64
+)
+    requires src.length <= dst.length, index <= src.length
+    terminates by src.length - index
+    reaches none
+{
+    let more: bool8 = index < src.length;
+    match more {
+        true -> {
+            dst[index] = src[index];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_u16(src, dst, index + 1),
+        false -> {}
+    }
+}
+
+machine hex_nibble(
+    unit: u16
+) -> u32
+    reaches none
+{
+    transition {
+        unit >= 48 && unit <= 57 -> (unit - 48) as u32,
+        unit >= 65 && unit <= 70 -> (unit - 55) as u32,
+        unit >= 97 && unit <= 102 -> (unit - 87) as u32,
+        _ -> 255
+    }
+}
+
+machine hex_lower_u16(
+    nibble: u32
+) -> u16
+    requires nibble < 16
+    reaches none
+{
+    transition nibble < 10 {
+        true -> (48 + nibble) as u16,
+        false -> (87 + nibble) as u16
+    }
+}
+
+data ParseStrResult [copy] {
+    case Ready(next_pos: u64, start: u64, stop: u64);
+    case Invalid;
+    case Limit;
+}
+
+// Parse RFC 8259 JSON string starting at opening `"` into env_units.
+machine parse_json_string_loop(
+    src: @[u16],
+    pos: u64,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    start: u64
+) -> ParseStrResult
+    requires pos <= src.length
+    terminates by src.length - pos
+    reaches none
+{
+    let res: ParseStrResult = match pos == src.length {
+        true -> ParseStrResult::Invalid,
+        false -> {
+            let u: u16 = src[pos];
+            match {
+                u == 34 -> ParseStrResult::Ready { next_pos: pos + 1, start: start, stop: env.string_used },
+                u < 32 -> ParseStrResult::Invalid,
+                u == 92 ->
+                    match pos + 1 >= src.length {
+                        true -> ParseStrResult::Invalid,
+                        false -> {
+                            let esc: u16 = src[pos + 1];
+                            match esc == 117 {
+                                true ->
+                                    match src.length - pos < 6 {
+                                        true -> ParseStrResult::Invalid,
+                                        false -> {
+                                            let h0: u32 = hex_nibble(src[pos + 2]);
+                                            let h1: u32 = hex_nibble(src[pos + 3]);
+                                            let h2: u32 = hex_nibble(src[pos + 4]);
+                                            let h3: u32 = hex_nibble(src[pos + 5]);
+                                            match h0 > 15 || h1 > 15 || h2 > 15 || h3 > 15 {
+                                                true -> ParseStrResult::Invalid,
+                                                false ->
+                                                    match env.string_used >= env_units.length {
+                                                        true -> ParseStrResult::Limit,
+                                                        false -> {
+                                                            let code_val: u32 = h0 * 4096u32 + h1 * 256u32 + h2 * 16u32 + h3;
+                                                            let code: u16 = code_val as u16;
+                                                            env_units[env.string_used] = code;
+                                                            env.string_used = env.string_used + 1;
+                                                            parse_json_string_loop(src, pos + 6, env, env_units, start)
+                                                        }
+                                                    }
+                                            }
+                                        }
+                                    },
+                                false -> {
+                                    let mapped: u32 = match esc {
+                                        34 -> 34,
+                                        92 -> 92,
+                                        47 -> 47,
+                                        98 -> 8,
+                                        102 -> 12,
+                                        110 -> 10,
+                                        114 -> 13,
+                                        116 -> 9,
+                                        _ -> 65536
+                                    };
+                                    match mapped > 65535 {
+                                        true -> ParseStrResult::Invalid,
+                                        false ->
+                                            match env.string_used >= env_units.length {
+                                                true -> ParseStrResult::Limit,
+                                                false -> {
+                                                    env_units[env.string_used] = mapped as u16;
+                                                    env.string_used = env.string_used + 1;
+                                                    parse_json_string_loop(src, pos + 2, env, env_units, start)
+                                                }
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                _ ->
+                    match env.string_used >= env_units.length {
+                        true -> ParseStrResult::Limit,
+                        false -> {
+                            env_units[env.string_used] = u;
+                            env.string_used = env.string_used + 1;
+                            parse_json_string_loop(src, pos + 1, env, env_units, start)
+                        }
+                    }
+            }
+        }
+    };
+    res
+}
+
+machine parse_json_string(
+    src: @[u16],
+    pos: u64,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16]
+) -> ParseStrResult
+    requires pos <= src.length
+    reaches none
+{
+    let res: ParseStrResult = match pos >= src.length || src[pos] != 34 {
+        true -> ParseStrResult::Invalid,
+        false -> parse_json_string_loop(src, pos + 1, env, env_units, env.string_used)
+    };
+    res
+}
+
+machine scan_digits(
+    src: @[u16],
+    pos: u64
+) -> u64
+    requires pos <= src.length
+    ensures result >= pos, result <= src.length
+    terminates by src.length - pos
+    reaches none
+{
+    let next: u64 = match pos == src.length {
+        true -> pos,
+        false ->
+            match src[pos] >= 48 && src[pos] <= 57 {
+                true -> scan_digits(src, pos + 1),
+                false -> pos
+            }
+    };
+    next
+}
+
+// Validate RFC 8259 JSON number grammar strictly:
+// -? ( 0 | [1-9][0-9]* ) ( '.' [0-9]+ )? ( [eE] [+-]? [0-9]+ )?
+// Returns end offset > start on success, or start on syntax failure.
+machine scan_json_number(
+    src: @[u16],
+    start: u64
+) -> u64
+    requires start <= src.length
+    ensures result >= start, result <= src.length
+    reaches none
+{
+    let p0: u64 = match start < src.length && src[start] == 45 {
+        true -> start + 1,
+        false -> start
+    };
+    let stop: u64 = match p0 >= src.length {
+        true -> start,
+        false -> {
+            let d0: u16 = src[p0];
+            let p_int: u64 = match {
+                d0 == 48 -> p0 + 1,
+                d0 >= 49 && d0 <= 57 -> scan_digits(src, p0 + 1),
+                _ -> start
+            };
+            match p_int == start {
+                true -> start,
+                false -> {
+                    // Reject leading zero followed by another digit (e.g. 01, -00).
+                    let bad_leading_zero: bool8 = d0 == 48 && p_int < src.length && src[p_int] >= 48 && src[p_int] <= 57;
+                    match bad_leading_zero {
+                        true -> start,
+                        false -> {
+                            let p_frac: u64 = match p_int < src.length && src[p_int] == 46 {
+                                false -> p_int,
+                                true -> {
+                                    let f_end: u64 = scan_digits(src, p_int + 1);
+                                    match f_end == p_int + 1 {
+                                        true -> start,
+                                        false -> f_end
+                                    }
+                                }
+                            };
+                            match p_frac == start {
+                                true -> start,
+                                false ->
+                                    match p_frac < src.length && (src[p_frac] == 101 || src[p_frac] == 69) {
+                                        false -> p_frac,
+                                        true -> {
+                                            let e0: u64 = p_frac + 1;
+                                            let e1: u64 = match e0 < src.length && (src[e0] == 43 || src[e0] == 45) {
+                                                true -> e0 + 1,
+                                                false -> e0
+                                            };
+                                            let e_end: u64 = scan_digits(src, e1);
+                                            match e_end == e1 {
+                                                true -> start,
+                                                false -> e_end
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let bounded: u64 = match stop >= start && stop <= src.length {
+        true -> stop,
+        false -> start
+    };
+    bounded
+}
+
+machine match_ascii_keyword(
+    src: @[u16],
+    pos: u64,
+    kw: @[u8]
+) -> bool8
+    requires pos <= src.length
+    reaches none
+{
+    let ok: bool8 = match src.length - pos < kw.length {
+        true -> false,
+        false -> |heap|::units_eq_ascii(@src[pos..pos + kw.length], kw, 0)
+    };
+    ok
+}
+
+data ParseFrame [copy] {
+    is_object: bool8;
+    id: u64;
+    count: u64;
+    key_start: u64;
+    key_stop: u64;
+}
+
+data ParseMode [copy] {
+    case ExpectValue;
+    case ExpectKey;
+    case AfterValue;
+}
+
+machine parse_loop(
+    src: @[u16],
+    pos: u64,
+    mode: ParseMode,
+    frames: @mutable [ParseFrame; 32],
+    depth: u64,
+    last_val: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    budget: u64
+) -> JsonResult
+    requires pos <= src.length, depth <= MAX_DEPTH
+    terminates by budget
+    reaches none
+{
+    let res: JsonResult = match budget == 0 {
+        true -> JsonResult::Limit,
+        false ->
+            match mode {
+                ParseMode::ExpectValue -> {
+                    let p: u64 = skip_json_ws(src, pos);
+                    match p == src.length {
+                        true -> JsonResult::Unsupported,
+                        false -> {
+                            let u: u16 = src[p];
+                            match {
+                                u == 123 ->
+                                    match depth >= MAX_DEPTH {
+                                        true -> JsonResult::Limit,
+                                        false ->
+                                            match |heap|::alloc_object(@mutable env.heap) {
+                                                |heap|::AllocResult::Limit -> JsonResult::Limit,
+                                                |heap|::AllocResult::Ready { id } -> {
+                                                    let p1: u64 = skip_json_ws(src, p + 1);
+                                                    match p1 < src.length && src[p1] == 125 {
+                                                        true ->
+                                                            parse_loop(
+                                                                src,
+                                                                p1 + 1,
+                                                                ParseMode::AfterValue,
+                                                                frames,
+                                                                depth,
+                                                                |primitive|::Value::Object { id: id },
+                                                                env,
+                                                                env_units,
+                                                                budget - 1
+                                                            ),
+                                                        false -> {
+                                                            frames[depth] = ParseFrame { is_object: true, id: id, count: 0, key_start: 0, key_stop: 0 };
+                                                            parse_loop(src, p1, ParseMode::ExpectKey, frames, depth + 1, last_val, env, env_units, budget - 1)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                    },
+                                u == 91 ->
+                                    match depth >= MAX_DEPTH {
+                                        true -> JsonResult::Limit,
+                                        false ->
+                                            match |heap|::alloc_array_blank(@mutable env.heap, 0) {
+                                                |heap|::AllocResult::Limit -> JsonResult::Limit,
+                                                |heap|::AllocResult::Ready { id } -> {
+                                                    let p1: u64 = skip_json_ws(src, p + 1);
+                                                    match p1 < src.length && src[p1] == 93 {
+                                                        true ->
+                                                            parse_loop(
+                                                                src,
+                                                                p1 + 1,
+                                                                ParseMode::AfterValue,
+                                                                frames,
+                                                                depth,
+                                                                |primitive|::Value::Array { id: id },
+                                                                env,
+                                                                env_units,
+                                                                budget - 1
+                                                            ),
+                                                        false -> {
+                                                            frames[depth] = ParseFrame {
+                                                                is_object: false,
+                                                                id: id,
+                                                                count: 0,
+                                                                key_start: 0,
+                                                                key_stop: 0
+                                                            };
+                                                            parse_loop(src, p1, ParseMode::ExpectValue, frames, depth + 1, last_val, env, env_units, budget - 1)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                    },
+                                u == 34 ->
+                                    match parse_json_string(src, p, env, env_units) {
+                                        ParseStrResult::Invalid -> JsonResult::Unsupported,
+                                        ParseStrResult::Limit -> JsonResult::Limit,
+                                        ParseStrResult::Ready { next_pos, start, stop } ->
+                                            match next_pos <= src.length {
+                                                true ->
+                                                    parse_loop(
+                                                        src,
+                                                        next_pos,
+                                                        ParseMode::AfterValue,
+                                                        frames,
+                                                        depth,
+                                                        |primitive|::Value::String { start: start, stop: stop },
+                                                        env,
+                                                        env_units,
+                                                        budget - 1
+                                                    ),
+                                                false -> JsonResult::Unsupported
+                                            }
+                                    },
+                                u == 110 ->
+                                    match src.length - p >= 4 && match_ascii_keyword(src, p, "null") {
+                                        true ->
+                                            parse_loop(src, p + 4, ParseMode::AfterValue, frames, depth, |primitive|::Value::Null, env, env_units, budget - 1),
+                                        false -> JsonResult::Unsupported
+                                    },
+                                u == 116 ->
+                                    match src.length - p >= 4 && match_ascii_keyword(src, p, "true") {
+                                        true ->
+                                            parse_loop(
+                                                src,
+                                                p + 4,
+                                                ParseMode::AfterValue,
+                                                frames,
+                                                depth,
+                                                |primitive|::Value::Boolean { flag: true },
+                                                env,
+                                                env_units,
+                                                budget - 1
+                                            ),
+                                        false -> JsonResult::Unsupported
+                                    },
+                                u == 102 ->
+                                    match src.length - p >= 5 && match_ascii_keyword(src, p, "false") {
+                                        true ->
+                                            parse_loop(
+                                                src,
+                                                p + 5,
+                                                ParseMode::AfterValue,
+                                                frames,
+                                                depth,
+                                                |primitive|::Value::Boolean { flag: false },
+                                                env,
+                                                env_units,
+                                                budget - 1
+                                            ),
+                                        false -> JsonResult::Unsupported
+                                    },
+                                u == 45 || (u >= 48 && u <= 57) -> {
+                                    let end_num: u64 = scan_json_number(src, p);
+                                    match end_num == p {
+                                        true -> JsonResult::Unsupported,
+                                        false ->
+                                            match |string_number|::convert(@src[p..end_num]) {
+                                                |primitive|::Value::Number { number } ->
+                                                    parse_loop(
+                                                        src,
+                                                        end_num,
+                                                        ParseMode::AfterValue,
+                                                        frames,
+                                                        depth,
+                                                        |primitive|::Value::Number { number: number },
+                                                        env,
+                                                        env_units,
+                                                        budget - 1
+                                                    ),
+                                                _ -> JsonResult::Unsupported
+                                            }
+                                    }
+                                },
+                                _ -> JsonResult::Unsupported
+                            }
+                        }
+                    }
+                },
+                ParseMode::ExpectKey -> {
+                    let p: u64 = skip_json_ws(src, pos);
+                    match depth == 0 || p >= src.length || src[p] != 34 {
+                        true -> JsonResult::Unsupported,
+                        false ->
+                            match parse_json_string(src, p, env, env_units) {
+                                ParseStrResult::Invalid -> JsonResult::Unsupported,
+                                ParseStrResult::Limit -> JsonResult::Limit,
+                                ParseStrResult::Ready { next_pos, start, stop } ->
+                                    match next_pos > src.length {
+                                        true -> JsonResult::Unsupported,
+                                        false -> {
+                                            let p_colon: u64 = skip_json_ws(src, next_pos);
+                                            match p_colon >= src.length || src[p_colon] != 58 {
+                                                true -> JsonResult::Unsupported,
+                                                false -> {
+                                                    let top: u64 = depth - 1;
+                                                    frames[top].key_start = start;
+                                                    frames[top].key_stop = stop;
+                                                    parse_loop(src, p_colon + 1, ParseMode::ExpectValue, frames, depth, last_val, env, env_units, budget - 1)
+                                                }
+                                            }
+                                        }
+                                    }
+                            }
+                    }
+                },
+                ParseMode::AfterValue -> {
+                    let p: u64 = skip_json_ws(src, pos);
+                    match depth == 0 {
+                        true ->
+                            match p == src.length {
+                                true -> JsonResult::Value { value: last_val },
+                                false -> JsonResult::Unsupported
+                            },
+                        false -> {
+                            let top: u64 = depth - 1;
+                            let frame: ParseFrame = frames[top];
+                            match frame.is_object {
+                                false ->
+                                    match |heap|::array_set(@mutable env.heap, frame.id, frame.count, last_val) {
+                                        |heap|::Outcome::Limit -> JsonResult::Limit,
+                                        |heap|::Outcome::Unsupported -> JsonResult::Unsupported,
+                                        |heap|::Outcome::Ready ->
+                                            match frame.count >= |heap|::MAX_ARRAY_CAP {
+                                                true -> JsonResult::Limit,
+                                                false -> {
+                                                    frames[top].count = frame.count + 1;
+                                                    match {
+                                                        p >= src.length -> JsonResult::Unsupported,
+                                                        src[p] == 44 ->
+                                                            parse_loop(src, p + 1, ParseMode::ExpectValue, frames, depth, last_val, env, env_units, budget - 1),
+                                                        src[p] == 93 ->
+                                                            parse_loop(
+                                                                src,
+                                                                p + 1,
+                                                                ParseMode::AfterValue,
+                                                                frames,
+                                                                top,
+                                                                |primitive|::Value::Array { id: frame.id },
+                                                                env,
+                                                                env_units,
+                                                                budget - 1
+                                                            ),
+                                                        _ -> JsonResult::Unsupported
+                                                    }
+                                                }
+                                            }
+                                    },
+                                true ->
+                                    match frame.key_start > frame.key_stop || frame.key_stop > env_units.length {
+                                        true -> JsonResult::Limit,
+                                        false ->
+                                            match |heap|::object_set(@mutable env.heap, frame.id, @env_units[frame.key_start..frame.key_stop], last_val) {
+                                                |heap|::Outcome::Limit -> JsonResult::Limit,
+                                                |heap|::Outcome::Unsupported -> JsonResult::Unsupported,
+                                                |heap|::Outcome::Ready ->
+                                                    match {
+                                                        p >= src.length -> JsonResult::Unsupported,
+                                                        src[p] == 44 ->
+                                                            parse_loop(src, p + 1, ParseMode::ExpectKey, frames, depth, last_val, env, env_units, budget - 1),
+                                                        src[p] == 125 ->
+                                                            parse_loop(
+                                                                src,
+                                                                p + 1,
+                                                                ParseMode::AfterValue,
+                                                                frames,
+                                                                top,
+                                                                |primitive|::Value::Object { id: frame.id },
+                                                                env,
+                                                                env_units,
+                                                                budget - 1
+                                                            ),
+                                                        _ -> JsonResult::Unsupported
+                                                    }
+                                            }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    res
+}
+
+machine parse_units(
+    src: @[u16],
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    base: u64
+) -> JsonResult
+    reaches none
+{
+    mutable frames: [ParseFrame; 32];
+    let parsed: JsonResult = parse_loop(src, 0, ParseMode::ExpectValue, @mutable frames, 0, |primitive|::Value::Undefined, env, env_units, MAX_STEPS);
+    let res: JsonResult = match parsed {
+        JsonResult::Unsupported -> JsonResult::Unsupported,
+        JsonResult::Limit -> JsonResult::Limit,
+        JsonResult::Value { value as root } ->
+            match base > units.length {
+                true -> JsonResult::Limit,
+                false -> {
+                    $cursor = base;
+                    match |bindings|::restore_value_at(@env_units[..], root, units, cursor) {
+                        |bindings|::ReadResult::Value { value as out_val } -> JsonResult::Value { value: out_val },
+                        |bindings|::ReadResult::Limit -> JsonResult::Limit,
+                        |bindings|::ReadResult::Unsupported -> JsonResult::Unsupported
+                    }
+                }
+            }
+    };
+    res
+}
+
+// Entry point for JSON.parse(text[, reviver]).
+public machine parse(
+    args: @[|primitive|::Value],
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    base: u64
+) -> JsonResult
+    reaches none
+{
+    let reviver_callable: bool8 = args.length >= 2 && is_callable_value(args[1]);
+    let res: JsonResult = match reviver_callable {
+        true -> JsonResult::Unsupported,
+        false -> {
+            let text_val: |primitive|::Value = match args.length > 0 {
+                true -> args[0],
+                false -> |primitive|::Value::Undefined
+            };
+            match text_val {
+                |primitive|::Value::String { start, stop } ->
+                    match start <= stop && stop <= env_units.length {
+                        false -> JsonResult::Limit,
+                        true -> {
+                            // Copy input slice out of env_units before parse_loop appends decoded strings to env_units.
+                            let len: u64 = stop - start;
+                            mutable input_buf: [u16; 2048];
+                            match len > input_buf.length {
+                                true -> JsonResult::Limit,
+                                false -> {
+                                    copy_u16(@env_units[start..stop], @mutable input_buf[..len], 0);
+                                    parse_units(@input_buf[..len], env, env_units, units, cursor, base)
+                                }
+                            }
+                        }
+                    },
+                _ -> {
+                    mutable tmp: [u16; 64];
+                    match |string_result|::join(text_val, false, 0, @mutable tmp[..]) {
+                        |string_result|::Result::Written { count } ->
+                            match count <= tmp.length {
+                                true -> parse_units(@tmp[..count], env, env_units, units, cursor, base),
+                                false -> JsonResult::Limit
+                            },
+                        |string_result|::Result::Full -> JsonResult::Limit,
+                        |string_result|::Result::Unsupported -> JsonResult::Unsupported
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+// ============================================================================
+// JSON.stringify(value[, replacer[, space]]) — ECMA-262 section 25.5.2
+// ============================================================================
+
+data WriteOut [copy] {
+    case Ok(pos: u64);
+    case Limit;
+}
+
+machine write_unit(
+    out: @mutable [u16],
+    pos: u64,
+    unit: u16
+) -> WriteOut
+    requires pos <= out.length
+    reaches none
+{
+    let res: WriteOut = match pos == out.length {
+        true -> WriteOut::Limit,
+        false -> {
+            out[pos] = unit;
+            WriteOut::Ok { pos: pos + 1 }
+        }
+    };
+    res
+}
+
+machine write_ascii_loop(
+    text: @[u8],
+    index: u64,
+    out: @mutable [u16],
+    pos: u64
+) -> WriteOut
+    requires index <= text.length, pos <= out.length
+    terminates by text.length - index
+    reaches none
+{
+    let res: WriteOut = match index == text.length {
+        true -> WriteOut::Ok { pos: pos },
+        false ->
+            match pos == out.length {
+                true -> WriteOut::Limit,
+                false -> {
+                    out[pos] = text[index] as u16;
+                    write_ascii_loop(text, index + 1, out, pos + 1)
+                }
+            }
+    };
+    res
+}
+
+machine write_u16_slice(
+    src: @[u16],
+    index: u64,
+    out: @mutable [u16],
+    pos: u64
+) -> WriteOut
+    requires index <= src.length, pos <= out.length
+    terminates by src.length - index
+    reaches none
+{
+    let res: WriteOut = match index == src.length {
+        true -> WriteOut::Ok { pos: pos },
+        false ->
+            match pos == out.length {
+                true -> WriteOut::Limit,
+                false -> {
+                    out[pos] = src[index];
+                    write_u16_slice(src, index + 1, out, pos + 1)
+                }
+            }
+    };
+    res
+}
+
+machine write_indent(
+    gap: @[u16],
+    depth: u64,
+    out: @mutable [u16],
+    pos: u64
+) -> WriteOut
+    requires pos <= out.length
+    terminates by depth
+    reaches none
+{
+    let res: WriteOut = match depth == 0 || gap.length == 0 {
+        true -> WriteOut::Ok { pos: pos },
+        false ->
+            match write_u16_slice(gap, 0, out, pos) {
+                WriteOut::Limit -> WriteOut::Limit,
+                WriteOut::Ok { pos as p1 } ->
+                    match p1 <= out.length {
+                        true -> write_indent(gap, depth - 1, out, p1),
+                        false -> WriteOut::Limit
+                    }
+            }
+    };
+    res
+}
+
+machine write_u_escape(
+    unit: u16,
+    out: @mutable [u16],
+    pos: u64
+) -> WriteOut
+    requires pos <= out.length
+    reaches none
+{
+    let res: WriteOut = match out.length - pos < 6 {
+        true -> WriteOut::Limit,
+        false -> {
+            let v: u32 = unit as u32;
+            out[pos] = 92;
+            out[pos + 1] = 117;
+            out[pos + 2] = hex_lower_u16((v >> 12u32) & 15u32);
+            out[pos + 3] = hex_lower_u16((v >> 8u32) & 15u32);
+            out[pos + 4] = hex_lower_u16((v >> 4u32) & 15u32);
+            out[pos + 5] = hex_lower_u16(v & 15u32);
+            WriteOut::Ok { pos: pos + 6 }
+        }
+    };
+    res
+}
+
+// ECMA-262 section 25.5.2.2 QuoteJSONString with ES2019 well-formed lone-surrogate escaping.
+machine quote_string_loop(
+    src: @[u16],
+    index: u64,
+    out: @mutable [u16],
+    pos: u64
+) -> WriteOut
+    requires index <= src.length, pos <= out.length
+    terminates by src.length - index
+    reaches none
+{
+    let res: WriteOut = match index == src.length {
+        true -> write_unit(out, pos, 34),
+        false -> {
+            let u: u16 = src[index];
+            match {
+                u == 34 ->
+                    match write_ascii_loop("\\\"", 0, out, pos) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    },
+                u == 92 ->
+                    match write_ascii_loop("\\\\", 0, out, pos) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    },
+                u == 8 ->
+                    match write_ascii_loop("\\b", 0, out, pos) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    },
+                u == 12 ->
+                    match write_ascii_loop("\\f", 0, out, pos) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    },
+                u == 10 ->
+                    match write_ascii_loop("\\n", 0, out, pos) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    },
+                u == 13 ->
+                    match write_ascii_loop("\\r", 0, out, pos) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    },
+                u == 9 ->
+                    match write_ascii_loop("\\t", 0, out, pos) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    },
+                u < 32 ->
+                    match write_u_escape(u, out, pos) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    },
+                u >= 0xd800 && u <= 0xdbff ->
+                    // High surrogate: keep verbatim if paired with following low surrogate, else escape.
+                    match index + 1 < src.length && src[index + 1] >= 0xdc00 && src[index + 1] <= 0xdfff {
+                        true ->
+                            match out.length - pos < 2 {
+                                true -> WriteOut::Limit,
+                                false -> {
+                                    out[pos] = u;
+                                    out[pos + 1] = src[index + 1];
+                                    quote_string_loop(src, index + 2, out, pos + 2)
+                                }
+                            },
+                        false ->
+                            match write_u_escape(u, out, pos) {
+                                WriteOut::Limit -> WriteOut::Limit,
+                                WriteOut::Ok { pos as p1 } ->
+                                    match p1 <= out.length {
+                                        true -> quote_string_loop(src, index + 1, out, p1),
+                                        false -> WriteOut::Limit
+                                    }
+                            }
+                    },
+                u >= 0xdc00 && u <= 0xdfff ->
+                    match write_u_escape(u, out, pos) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    },
+                _ ->
+                    match write_unit(out, pos, u) {
+                        WriteOut::Limit -> WriteOut::Limit,
+                        WriteOut::Ok { pos as p1 } ->
+                            match p1 <= out.length {
+                                true -> quote_string_loop(src, index + 1, out, p1),
+                                false -> WriteOut::Limit
+                            }
+                    }
+            }
+        }
+    };
+    res
+}
+
+machine quote_json_string(
+    src: @[u16],
+    out: @mutable [u16],
+    pos: u64
+) -> WriteOut
+    requires pos <= out.length
+    reaches none
+{
+    let res: WriteOut = match write_unit(out, pos, 34) {
+        WriteOut::Limit -> WriteOut::Limit,
+        WriteOut::Ok { pos as p1 } ->
+            match p1 <= out.length {
+                true -> quote_string_loop(src, 0, out, p1),
+                false -> WriteOut::Limit
+            }
+    };
+    res
+}
+
+machine write_json_number(
+    number: f64,
+    out: @mutable [u16],
+    pos: u64
+) -> WriteOut
+    requires pos <= out.length
+    reaches none
+{
+    mutable buf: [u8; 25];
+    let len: u64 = |number_text|::finite(number, @mutable buf);
+    let res: WriteOut = match len == 0 || len > 25 {
+        true -> write_ascii_loop("null", 0, out, pos),
+        false -> write_ascii_loop(@buf[..len], 0, out, pos)
+    };
+    res
+}
+
+data KeySpan [copy] {
+    start: u64;
+    stop: u64;
+}
+
+data ReplacerList {
+    active: bool8;
+    count: u64;
+    used: u64;
+    spans: [KeySpan; 64];
+    units: [u16; 512];
+}
+
+machine replacer_contains(
+    list: @ReplacerList,
+    key: @[u16],
+    index: u64
+) -> bool8
+    requires index <= MAX_REPLACER_KEYS
+    terminates by MAX_REPLACER_KEYS - index
+    reaches none
+{
+    let found: bool8 = match index >= list.count || index == MAX_REPLACER_KEYS {
+        true -> false,
+        false -> {
+            let sp: KeySpan = list.spans[index];
+            let eq: bool8 = sp.start <= sp.stop && sp.stop <= list.units.length && sp.stop - sp.start == key.length && |heap|::units_eq(
+                @list.units[sp.start..sp.stop],
+                key,
+                0
+            );
+            match eq {
+                true -> true,
+                false -> replacer_contains(list, key, index + 1)
+            }
+        }
+    };
+    found
+}
+
+machine build_replacer_loop(
+    heap: @|heap|::Heap,
+    env_units: @[u16],
+    arr_id: u64,
+    index: u64,
+    len: u64,
+    list: @mutable ReplacerList
+) -> bool8
+    requires index <= len
+    terminates by len - index
+    reaches none
+{
+    let ok: bool8 = match index == len {
+        true -> true,
+        false ->
+            match |heap|::array_get(heap, arr_id, index) {
+                |heap|::ReadResult::Unsupported -> false,
+                |heap|::ReadResult::Limit -> false,
+                |heap|::ReadResult::Value { value } ->
+                    match value {
+                        |primitive|::Value::String { start, stop } ->
+                            match start <= stop && stop <= env_units.length {
+                                false -> false,
+                                true -> {
+                                    let k: @[u16] = @env_units[start..stop];
+                                    match replacer_contains(list, k, 0) {
+                                        true -> build_replacer_loop(heap, env_units, arr_id, index + 1, len, list),
+                                        false ->
+                                            match list.count >= MAX_REPLACER_KEYS || list.used > list.units.length || k.length > list.units.length - list.used {
+                                                true -> false,
+                                                false -> {
+                                                    let u0: u64 = list.used;
+                                                    copy_u16(k, @mutable list.units[u0..u0 + k.length], 0);
+                                                    list.spans[list.count] = KeySpan { start: u0, stop: u0 + k.length };
+                                                    list.count = list.count + 1;
+                                                    list.used = u0 + k.length;
+                                                    build_replacer_loop(heap, env_units, arr_id, index + 1, len, list)
+                                                }
+                                            }
+                                    }
+                                }
+                            },
+                        |primitive|::Value::Number { number as _ } -> {
+                            mutable tmp: [u16; 32];
+                            match |string_result|::join(value, false, 0, @mutable tmp[..]) {
+                                |string_result|::Result::Written { count } ->
+                                    match count <= tmp.length {
+                                        false -> false,
+                                        true -> {
+                                            let k: @[u16] = @tmp[..count];
+                                            match replacer_contains(list, k, 0) {
+                                                true -> build_replacer_loop(heap, env_units, arr_id, index + 1, len, list),
+                                                false ->
+                                                    match list.count >= MAX_REPLACER_KEYS || list.used > list.units.length || k.length > list.units.length - list.used {
+                                                        true -> false,
+                                                        false -> {
+                                                            let u0: u64 = list.used;
+                                                            copy_u16(k, @mutable list.units[u0..u0 + k.length], 0);
+                                                            list.spans[list.count] = KeySpan { start: u0, stop: u0 + k.length };
+                                                            list.count = list.count + 1;
+                                                            list.used = u0 + k.length;
+                                                            build_replacer_loop(heap, env_units, arr_id, index + 1, len, list)
+                                                        }
+                                                    }
+                                            }
+                                        }
+                                    },
+                                _ -> false
+                            }
+                        },
+                        _ -> build_replacer_loop(heap, env_units, arr_id, index + 1, len, list)
+                    }
+            }
+    };
+    ok
+}
+
+machine is_unserializable(
+    value: |primitive|::Value
+) -> bool8
+    reaches none
+{
+    (value in |primitive|::Value::Undefined) || is_callable_value(value)
+}
+
+machine has_callable_to_json(
+    heap: @|heap|::Heap,
+    obj_id: u64
+) -> bool8
+    reaches none
+{
+    mutable key_buf: [u16; 6];
+    key_buf[0] = 116;
+    key_buf[1] = 111;
+    key_buf[2] = 74;
+    key_buf[3] = 83;
+    key_buf[4] = 79;
+    key_buf[5] = 78;
+    let has_own: bool8 = match |heap|::object_has_own(heap, obj_id, @key_buf[..]) {
+        |heap|::ReadResult::Value { value } ->
+            match value {
+                |primitive|::Value::Boolean { flag } -> flag,
+                _ -> false
+            },
+        _ -> false
+    };
+    let found: bool8 = match has_own {
+        false -> false,
+        true ->
+            match |heap|::object_get(heap, obj_id, @key_buf[..]) {
+                |heap|::ReadResult::Value { value } -> is_callable_value(value),
+                _ -> false
+            }
+    };
+    found
+}
+
+data StrFrame [copy] {
+    is_array: bool8;
+    id: u64;
+    index: u64;
+    count: u64;
+    slot_start: u64;
+    emitted: u64;
+}
+
+machine stack_has_cycle(
+    frames: @[StrFrame; 32],
+    depth: u64,
+    is_array: bool8,
+    id: u64,
+    index: u64
+) -> bool8
+    requires depth <= MAX_DEPTH, index <= depth
+    terminates by depth - index
+    reaches none
+{
+    let hit: bool8 = match index == depth {
+        true -> false,
+        false ->
+            match frames[index].is_array == is_array && frames[index].id == id {
+                true -> true,
+                false -> stack_has_cycle(frames, depth, is_array, id, index + 1)
+            }
+    };
+    hit
+}
+
+data SerStep [copy] {
+    case EmitValue(value: |primitive|::Value);
+    case StepContainer;
+}
+
+machine stringify_loop(
+    heap: @|heap|::Heap,
+    env_units: @[u16],
+    replacer: @ReplacerList,
+    gap: @[u16],
+    frames: @mutable [StrFrame; 32],
+    depth: u64,
+    slot_pool: @mutable [u64; 512],
+    slot_used: u64,
+    step: SerStep,
+    out: @mutable [u16],
+    pos: u64,
+    budget: u64
+) -> JsonResult
+    requires depth <= MAX_DEPTH, slot_used <= MAX_SLOT_POOL, pos <= out.length
+    terminates by budget
+    reaches none
+{
+    let res: JsonResult = match budget == 0 {
+        true -> JsonResult::Limit,
+        false ->
+            match step {
+                SerStep::EmitValue { value } ->
+                    match value {
+                        |primitive|::Value::Null ->
+                            match write_ascii_loop("null", 0, out, pos) {
+                                WriteOut::Limit -> JsonResult::Limit,
+                                WriteOut::Ok { pos as p1 } ->
+                                    match p1 <= out.length {
+                                        true ->
+                                            stringify_loop(
+                                                heap,
+                                                env_units,
+                                                replacer,
+                                                gap,
+                                                frames,
+                                                depth,
+                                                slot_pool,
+                                                slot_used,
+                                                SerStep::StepContainer,
+                                                out,
+                                                p1,
+                                                budget - 1
+                                            ),
+                                        false -> JsonResult::Limit
+                                    }
+                            },
+                        |primitive|::Value::Boolean { flag } -> {
+                            let kw: @[u8] = match flag {
+                                true -> "true",
+                                false -> "false"
+                            };
+                            match write_ascii_loop(kw, 0, out, pos) {
+                                WriteOut::Limit -> JsonResult::Limit,
+                                WriteOut::Ok { pos as p1 } ->
+                                    match p1 <= out.length {
+                                        true ->
+                                            stringify_loop(
+                                                heap,
+                                                env_units,
+                                                replacer,
+                                                gap,
+                                                frames,
+                                                depth,
+                                                slot_pool,
+                                                slot_used,
+                                                SerStep::StepContainer,
+                                                out,
+                                                p1,
+                                                budget - 1
+                                            ),
+                                        false -> JsonResult::Limit
+                                    }
+                            }
+                        },
+                        |primitive|::Value::Number { number } ->
+                            match write_json_number(number, out, pos) {
+                                WriteOut::Limit -> JsonResult::Limit,
+                                WriteOut::Ok { pos as p1 } ->
+                                    match p1 <= out.length {
+                                        true ->
+                                            stringify_loop(
+                                                heap,
+                                                env_units,
+                                                replacer,
+                                                gap,
+                                                frames,
+                                                depth,
+                                                slot_pool,
+                                                slot_used,
+                                                SerStep::StepContainer,
+                                                out,
+                                                p1,
+                                                budget - 1
+                                            ),
+                                        false -> JsonResult::Limit
+                                    }
+                            },
+                        |primitive|::Value::String { start, stop } ->
+                            match start <= stop && stop <= env_units.length {
+                                false -> JsonResult::Limit,
+                                true ->
+                                    match quote_json_string(@env_units[start..stop], out, pos) {
+                                        WriteOut::Limit -> JsonResult::Limit,
+                                        WriteOut::Ok { pos as p1 } ->
+                                            match p1 <= out.length {
+                                                true ->
+                                                    stringify_loop(
+                                                        heap,
+                                                        env_units,
+                                                        replacer,
+                                                        gap,
+                                                        frames,
+                                                        depth,
+                                                        slot_pool,
+                                                        slot_used,
+                                                        SerStep::StepContainer,
+                                                        out,
+                                                        p1,
+                                                        budget - 1
+                                                    ),
+                                                false -> JsonResult::Limit
+                                            }
+                                    }
+                            },
+                        |primitive|::Value::Array { id } ->
+                            match {
+                                stack_has_cycle(frames, depth, true, id, 0) -> JsonResult::Unsupported,
+                                depth >= MAX_DEPTH -> JsonResult::Limit,
+                                _ ->
+                                    match |heap|::array_len_u64(heap, id) {
+                                        |heap|::ArrayLenResult::Unsupported -> JsonResult::Unsupported,
+                                        |heap|::ArrayLenResult::Ready { length } ->
+                                            match length == 0 {
+                                                true ->
+                                                    match write_ascii_loop("[]", 0, out, pos) {
+                                                        WriteOut::Limit -> JsonResult::Limit,
+                                                        WriteOut::Ok { pos as p1 } ->
+                                                            match p1 <= out.length {
+                                                                true ->
+                                                                    stringify_loop(
+                                                                        heap,
+                                                                        env_units,
+                                                                        replacer,
+                                                                        gap,
+                                                                        frames,
+                                                                        depth,
+                                                                        slot_pool,
+                                                                        slot_used,
+                                                                        SerStep::StepContainer,
+                                                                        out,
+                                                                        p1,
+                                                                        budget - 1
+                                                                    ),
+                                                                false -> JsonResult::Limit
+                                                            }
+                                                    },
+                                                false ->
+                                                    match write_unit(out, pos, 91) {
+                                                        WriteOut::Limit -> JsonResult::Limit,
+                                                        WriteOut::Ok { pos as p1 } ->
+                                                            match p1 <= out.length {
+                                                                false -> JsonResult::Limit,
+                                                                true -> {
+                                                                    frames[depth] = StrFrame {
+                                                                        is_array: true,
+                                                                        id: id,
+                                                                        index: 0,
+                                                                        count: length,
+                                                                        slot_start: slot_used,
+                                                                        emitted: 0
+                                                                    };
+                                                                    stringify_loop(
+                                                                        heap,
+                                                                        env_units,
+                                                                        replacer,
+                                                                        gap,
+                                                                        frames,
+                                                                        depth + 1,
+                                                                        slot_pool,
+                                                                        slot_used,
+                                                                        SerStep::StepContainer,
+                                                                        out,
+                                                                        p1,
+                                                                        budget - 1
+                                                                    )
+                                                                }
+                                                            }
+                                                    }
+                                            }
+                                    }
+                            },
+                        |primitive|::Value::Object { id } ->
+                            match {
+                                has_callable_to_json(heap, id) -> JsonResult::Unsupported,
+                                stack_has_cycle(frames, depth, false, id, 0) -> JsonResult::Unsupported,
+                                depth >= MAX_DEPTH -> JsonResult::Limit,
+                                _ -> {
+                                    let slot_start: u64 = slot_used;
+                                    let key_count: u64 = match replacer.active {
+                                        true -> replacer.count,
+                                        false -> |heap|::object_ordered_slots(heap, id, @mutable slot_pool[slot_start..])
+                                    };
+                                    let next_slot_used: u64 = match replacer.active {
+                                        true -> slot_used,
+                                        false -> slot_start + key_count
+                                    };
+                                    match write_unit(out, pos, 123) {
+                                        WriteOut::Limit -> JsonResult::Limit,
+                                        WriteOut::Ok { pos as p1 } ->
+                                            match p1 <= out.length {
+                                                false -> JsonResult::Limit,
+                                                true -> {
+                                                    frames[depth] = StrFrame {
+                                                        is_array: false,
+                                                        id: id,
+                                                        index: 0,
+                                                        count: key_count,
+                                                        slot_start: slot_start,
+                                                        emitted: 0
+                                                    };
+                                                    stringify_loop(
+                                                        heap,
+                                                        env_units,
+                                                        replacer,
+                                                        gap,
+                                                        frames,
+                                                        depth + 1,
+                                                        slot_pool,
+                                                        next_slot_used,
+                                                        SerStep::StepContainer,
+                                                        out,
+                                                        p1,
+                                                        budget - 1
+                                                    )
+                                                }
+                                            }
+                                    }
+                                }
+                            },
+                        |primitive|::Value::Builtin { kind } ->
+                            match kind == |primitive|::BUILTIN_MATH || kind == |primitive|::BUILTIN_JSON {
+                                true ->
+                                    match write_ascii_loop("{}", 0, out, pos) {
+                                        WriteOut::Limit -> JsonResult::Limit,
+                                        WriteOut::Ok { pos as p1 } ->
+                                            match p1 <= out.length {
+                                                true ->
+                                                    stringify_loop(
+                                                        heap,
+                                                        env_units,
+                                                        replacer,
+                                                        gap,
+                                                        frames,
+                                                        depth,
+                                                        slot_pool,
+                                                        slot_used,
+                                                        SerStep::StepContainer,
+                                                        out,
+                                                        p1,
+                                                        budget - 1
+                                                    ),
+                                                false -> JsonResult::Limit
+                                            }
+                                    },
+                                false ->
+                                    // Callable builtin inside array serializes as null.
+                                    match write_ascii_loop("null", 0, out, pos) {
+                                        WriteOut::Limit -> JsonResult::Limit,
+                                        WriteOut::Ok { pos as p1 } ->
+                                            match p1 <= out.length {
+                                                true ->
+                                                    stringify_loop(
+                                                        heap,
+                                                        env_units,
+                                                        replacer,
+                                                        gap,
+                                                        frames,
+                                                        depth,
+                                                        slot_pool,
+                                                        slot_used,
+                                                        SerStep::StepContainer,
+                                                        out,
+                                                        p1,
+                                                        budget - 1
+                                                    ),
+                                                false -> JsonResult::Limit
+                                            }
+                                    }
+                            },
+                        _ ->
+                            // Undefined or Function inside array serializes as null.
+                            match write_ascii_loop("null", 0, out, pos) {
+                                WriteOut::Limit -> JsonResult::Limit,
+                                WriteOut::Ok { pos as p1 } ->
+                                    match p1 <= out.length {
+                                        true ->
+                                            stringify_loop(
+                                                heap,
+                                                env_units,
+                                                replacer,
+                                                gap,
+                                                frames,
+                                                depth,
+                                                slot_pool,
+                                                slot_used,
+                                                SerStep::StepContainer,
+                                                out,
+                                                p1,
+                                                budget - 1
+                                            ),
+                                        false -> JsonResult::Limit
+                                    }
+                            }
+                    },
+                SerStep::StepContainer ->
+                    match depth == 0 {
+                        true -> JsonResult::Value { value: |primitive|::Value::String { start: 0, stop: pos } },
+                        false -> {
+                            let top: u64 = depth - 1;
+                            let frame: StrFrame = frames[top];
+                            match frame.index >= frame.count {
+                                true -> {
+                                    // Close container.
+                                    let close_char: u16 = match frame.is_array {
+                                        true -> 93,
+                                        false -> 125
+                                    };
+                                    let p_pre: WriteOut = match frame.emitted > 0 && gap.length > 0 {
+                                        false -> WriteOut::Ok { pos: pos },
+                                        true ->
+                                            match write_unit(out, pos, 10) {
+                                                WriteOut::Limit -> WriteOut::Limit,
+                                                WriteOut::Ok { pos as pn } ->
+                                                    match pn <= out.length {
+                                                        true -> write_indent(gap, top, out, pn),
+                                                        false -> WriteOut::Limit
+                                                    }
+                                            }
+                                    };
+                                    match p_pre {
+                                        WriteOut::Limit -> JsonResult::Limit,
+                                        WriteOut::Ok { pos as p1 } ->
+                                            match p1 <= out.length {
+                                                false -> JsonResult::Limit,
+                                                true ->
+                                                    match write_unit(out, p1, close_char) {
+                                                        WriteOut::Limit -> JsonResult::Limit,
+                                                        WriteOut::Ok { pos as p2 } ->
+                                                            match p2 <= out.length && frame.slot_start <= MAX_SLOT_POOL {
+                                                                true ->
+                                                                    stringify_loop(
+                                                                        heap,
+                                                                        env_units,
+                                                                        replacer,
+                                                                        gap,
+                                                                        frames,
+                                                                        top,
+                                                                        slot_pool,
+                                                                        frame.slot_start,
+                                                                        SerStep::StepContainer,
+                                                                        out,
+                                                                        p2,
+                                                                        budget - 1
+                                                                    ),
+                                                                false -> JsonResult::Limit
+                                                            }
+                                                    }
+                                            }
+                                    }
+                                },
+                                false ->
+                                    match frame.is_array {
+                                        true ->
+                                            match |heap|::array_get(heap, frame.id, frame.index) {
+                                                |heap|::ReadResult::Unsupported -> JsonResult::Unsupported,
+                                                |heap|::ReadResult::Limit -> JsonResult::Limit,
+                                                |heap|::ReadResult::Value { value as elem } -> {
+                                                    let p_sep: WriteOut = match frame.emitted > 0 {
+                                                        true -> write_unit(out, pos, 44),
+                                                        false -> WriteOut::Ok { pos: pos }
+                                                    };
+                                                    match p_sep {
+                                                        WriteOut::Limit -> JsonResult::Limit,
+                                                        WriteOut::Ok { pos as p1 } ->
+                                                            match p1 <= out.length {
+                                                                false -> JsonResult::Limit,
+                                                                true -> {
+                                                                    let p_ind: WriteOut = match gap.length > 0 {
+                                                                        false -> WriteOut::Ok { pos: p1 },
+                                                                        true ->
+                                                                            match write_unit(out, p1, 10) {
+                                                                                WriteOut::Limit -> WriteOut::Limit,
+                                                                                WriteOut::Ok { pos as pn } ->
+                                                                                    match pn <= out.length {
+                                                                                        true -> write_indent(gap, depth, out, pn),
+                                                                                        false -> WriteOut::Limit
+                                                                                    }
+                                                                            }
+                                                                    };
+                                                                    match p_ind {
+                                                                        WriteOut::Limit -> JsonResult::Limit,
+                                                                        WriteOut::Ok { pos as p2 } ->
+                                                                            match p2 <= out.length {
+                                                                                false -> JsonResult::Limit,
+                                                                                true -> {
+                                                                                    frames[top].index = frame.index + 1;
+                                                                                    frames[top].emitted = 1;
+                                                                                    let ser_elem: |primitive|::Value = match is_unserializable(elem) {
+                                                                                        true -> |primitive|::Value::Null,
+                                                                                        false -> elem
+                                                                                    };
+                                                                                    stringify_loop(
+                                                                                        heap,
+                                                                                        env_units,
+                                                                                        replacer,
+                                                                                        gap,
+                                                                                        frames,
+                                                                                        depth,
+                                                                                        slot_pool,
+                                                                                        slot_used,
+                                                                                        SerStep::EmitValue { value: ser_elem },
+                                                                                        out,
+                                                                                        p2,
+                                                                                        budget - 1
+                                                                                    )
+                                                                                }
+                                                                            }
+                                                                    }
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            },
+                                        false -> {
+                                            // Object property step (either replacer allowlist or ordered own slots).
+                                            mutable key_buf: [u16; 256];
+                                            let key_len_ok: KeyBufWithVal = match replacer.active {
+                                                true ->
+                                                    match frame.index < MAX_REPLACER_KEYS && frame.index < replacer.count {
+                                                        false -> KeyBufWithVal {
+                                                                ok: false,
+                                                                present: false,
+                                                                key_len: 0,
+                                                                value: |primitive|::Value::Undefined
+                                                            },
+                                                        true -> {
+                                                            let sp: KeySpan = replacer.spans[frame.index];
+                                                            match sp.start <= sp.stop && sp.stop <= replacer.units.length && sp.stop - sp.start <= key_buf.length {
+                                                                false ->
+                                                                    KeyBufWithVal {
+                                                                        ok: false,
+                                                                        present: false,
+                                                                        key_len: 0,
+                                                                        value: |primitive|::Value::Undefined
+                                                                    },
+                                                                true -> {
+                                                                    let klen: u64 = sp.stop - sp.start;
+                                                                    copy_u16(@replacer.units[sp.start..sp.stop], @mutable key_buf[..klen], 0);
+                                                                    let has_own: bool8 = match |heap|::object_has_own(heap, frame.id, @key_buf[..klen]) {
+                                                                        |heap|::ReadResult::Value { value } ->
+                                                                            match value {
+                                                                                |primitive|::Value::Boolean { flag } -> flag,
+                                                                                _ -> false
+                                                                            },
+                                                                        _ -> false
+                                                                    };
+                                                                    match has_own {
+                                                                        false ->
+                                                                            KeyBufWithVal {
+                                                                                ok: true,
+                                                                                present: false,
+                                                                                key_len: 0,
+                                                                                value: |primitive|::Value::Undefined
+                                                                            },
+                                                                        true ->
+                                                                            match |heap|::object_get(heap, frame.id, @key_buf[..klen]) {
+                                                                                |heap|::ReadResult::Value { value as pv } ->
+                                                                                    KeyBufWithVal { ok: true, present: true, key_len: klen, value: pv },
+                                                                                _ ->
+                                                                                    KeyBufWithVal {
+                                                                                        ok: false,
+                                                                                        present: false,
+                                                                                        key_len: 0,
+                                                                                        value: |primitive|::Value::Undefined
+                                                                                    }
+                                                                            }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                false ->
+                                                    match frame.slot_start < MAX_SLOT_POOL && frame.index < MAX_SLOT_POOL - frame.slot_start {
+                                                        false -> KeyBufWithVal {
+                                                                ok: false,
+                                                                present: false,
+                                                                key_len: 0,
+                                                                value: |primitive|::Value::Undefined
+                                                            },
+                                                        true -> {
+                                                            let slot: u64 = slot_pool[frame.slot_start + frame.index];
+                                                            match |heap|::object_prop_key(heap, slot, @mutable key_buf[..]) {
+                                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                                    KeyBufWithVal {
+                                                                        ok: true,
+                                                                        present: true,
+                                                                        key_len: klen,
+                                                                        value: |heap|::object_prop_value(heap, slot)
+                                                                    },
+                                                                _ ->
+                                                                    KeyBufWithVal {
+                                                                        ok: false,
+                                                                        present: false,
+                                                                        key_len: 0,
+                                                                        value: |primitive|::Value::Undefined
+                                                                    }
+                                                            }
+                                                        }
+                                                    }
+                                            };
+                                            match !key_len_ok.ok || key_len_ok.key_len > key_buf.length {
+                                                true -> JsonResult::Limit,
+                                                false -> {
+                                                    frames[top].index = frame.index + 1;
+                                                    match !key_len_ok.present || is_unserializable(key_len_ok.value) {
+                                                        true ->
+                                                            stringify_loop(
+                                                                heap,
+                                                                env_units,
+                                                                replacer,
+                                                                gap,
+                                                                frames,
+                                                                depth,
+                                                                slot_pool,
+                                                                slot_used,
+                                                                SerStep::StepContainer,
+                                                                out,
+                                                                pos,
+                                                                budget - 1
+                                                            ),
+                                                        false -> {
+                                                            let p_sep: WriteOut = match frame.emitted > 0 {
+                                                                true -> write_unit(out, pos, 44),
+                                                                false -> WriteOut::Ok { pos: pos }
+                                                            };
+                                                            match p_sep {
+                                                                WriteOut::Limit -> JsonResult::Limit,
+                                                                WriteOut::Ok { pos as p1 } ->
+                                                                    match p1 <= out.length {
+                                                                        false -> JsonResult::Limit,
+                                                                        true -> {
+                                                                            let p_ind: WriteOut = match gap.length > 0 {
+                                                                                false -> WriteOut::Ok { pos: p1 },
+                                                                                true ->
+                                                                                    match write_unit(out, p1, 10) {
+                                                                                        WriteOut::Limit -> WriteOut::Limit,
+                                                                                        WriteOut::Ok { pos as pn } ->
+                                                                                            match pn <= out.length {
+                                                                                                true -> write_indent(gap, depth, out, pn),
+                                                                                                false -> WriteOut::Limit
+                                                                                            }
+                                                                                    }
+                                                                            };
+                                                                            match p_ind {
+                                                                                WriteOut::Limit -> JsonResult::Limit,
+                                                                                WriteOut::Ok { pos as p2 } ->
+                                                                                    match p2 <= out.length {
+                                                                                        false -> JsonResult::Limit,
+                                                                                        true ->
+                                                                                            match quote_json_string(@key_buf[..key_len_ok.key_len], out, p2) {
+                                                                                                WriteOut::Limit -> JsonResult::Limit,
+                                                                                                WriteOut::Ok { pos as p3 } ->
+                                                                                                    match p3 <= out.length {
+                                                                                                        false -> JsonResult::Limit,
+                                                                                                        true -> {
+                                                                                                            let colon_str: @[u8] = match gap.length > 0 {
+                                                                                                                true -> ": ",
+                                                                                                                false -> ":"
+                                                                                                            };
+                                                                                                            match write_ascii_loop(colon_str, 0, out, p3) {
+                                                                                                                WriteOut::Limit -> JsonResult::Limit,
+                                                                                                                WriteOut::Ok { pos as p4 } ->
+                                                                                                                    match p4 <= out.length {
+                                                                                                                        false -> JsonResult::Limit,
+                                                                                                                        true -> {
+                                                                                                                            frames[top].emitted = 1;
+                                                                                                                            stringify_loop(
+                                                                                                                                heap,
+                                                                                                                                env_units,
+                                                                                                                                replacer,
+                                                                                                                                gap,
+                                                                                                                                frames,
+                                                                                                                                depth,
+                                                                                                                                slot_pool,
+                                                                                                                                slot_used,
+                                                                                                                                SerStep::EmitValue {
+                                                                                                                                    value: key_len_ok.value
+                                                                                                                                },
+                                                                                                                                out,
+                                                                                                                                p4,
+                                                                                                                                budget - 1
+                                                                                                                            )
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                            }
+                                                                                    }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                    }
+            }
+    };
+    res
+}
+
+data KeyBufWithVal [copy] {
+    ok: bool8;
+    present: bool8;
+    key_len: u64;
+    value: |primitive|::Value;
+}
+
+machine clamp_space_number(
+    number: f64
+) -> u64
+    ensures result <= 10
+    reaches none
+{
+    let bits: u64 = |ieee|::to_bits(number);
+    let mag: u64 = bits & 0x7fffffffffffffffu64;
+    let is_nan: bool8 = mag > 0x7ff0000000000000u64;
+    let count: u64 = match {
+        is_nan || number < 1.0f64 -> 0,
+        number >= 10.0f64 -> 10,
+        number >= 9.0f64 -> 9,
+        number >= 8.0f64 -> 8,
+        number >= 7.0f64 -> 7,
+        number >= 6.0f64 -> 6,
+        number >= 5.0f64 -> 5,
+        number >= 4.0f64 -> 4,
+        number >= 3.0f64 -> 3,
+        number >= 2.0f64 -> 2,
+        _ -> 1
+    };
+    count
+}
+
+machine fill_spaces(
+    dst: @mutable [u16],
+    index: u64
+)
+    requires index <= dst.length
+    terminates by dst.length - index
+    reaches none
+{
+    let more: bool8 = index < dst.length;
+    match more {
+        true -> {
+            dst[index] = 32;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> fill_spaces(dst, index + 1),
+        false -> {}
+    }
+}
+
+// Entry point for JSON.stringify(value[, replacer[, space]]).
+public machine stringify(
+    args: @[|primitive|::Value],
+    env: @|bindings|::Environment,
+    env_units: @[u16],
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    base: u64
+) -> JsonResult
+    reaches none
+{
+    let val: |primitive|::Value = match args.length > 0 {
+        true -> args[0],
+        false -> |primitive|::Value::Undefined
+    };
+    let replacer_arg: |primitive|::Value = match args.length > 1 {
+        true -> args[1],
+        false -> |primitive|::Value::Undefined
+    };
+    let space_arg: |primitive|::Value = match args.length > 2 {
+        true -> args[2],
+        false -> |primitive|::Value::Undefined
+    };
+    let res: JsonResult = match is_callable_value(replacer_arg) {
+        true -> JsonResult::Unsupported,
+        false -> {
+            mutable replacer: ReplacerList;
+            let replacer_ok: bool8 = match replacer_arg {
+                |primitive|::Value::Array { id as rep_id } ->
+                    match |heap|::array_len_u64(@env.heap, rep_id) {
+                        |heap|::ArrayLenResult::Ready { length as rep_len } -> {
+                            replacer.active = true;
+                            build_replacer_loop(@env.heap, env_units, rep_id, 0, rep_len, @mutable replacer)
+                        },
+                        _ -> false
+                    },
+                _ -> true
+            };
+            match !replacer_ok {
+                true -> JsonResult::Limit,
+                false -> {
+                    mutable gap_buf: [u16; 10];
+                    let gap_len: u64 = match space_arg {
+                        |primitive|::Value::Number { number } -> {
+                            let n: u64 = clamp_space_number(number);
+                            fill_spaces(@mutable gap_buf[..n], 0);
+                            n
+                        },
+                        |primitive|::Value::String { start, stop } ->
+                            match start <= stop && stop <= env_units.length {
+                                false -> 0,
+                                true -> {
+                                    let avail: u64 = stop - start;
+                                    let n: u64 = match avail > 10 {
+                                        true -> 10,
+                                        false -> avail
+                                    };
+                                    copy_u16(@env_units[start..start + n], @mutable gap_buf[..n], 0);
+                                    n
+                                }
+                            },
+                        _ -> 0
+                    };
+                    // Top-level undefined/function returns undefined (not a string).
+                    match is_unserializable(val) {
+                        true -> JsonResult::Value { value: |primitive|::Value::Undefined },
+                        false ->
+                            match base > units.length {
+                                true -> JsonResult::Limit,
+                                false -> {
+                                    mutable frames: [StrFrame; 32];
+                                    mutable slot_pool: [u64; 512];
+                                    let out_slice: @mutable [u16] = @mutable units[base..];
+                                    match stringify_loop(
+                                            @env.heap,
+                                            env_units,
+                                            @replacer,
+                                            @gap_buf[..gap_len],
+                                            @mutable frames,
+                                            0,
+                                            @mutable slot_pool,
+                                            0,
+                                            SerStep::EmitValue { value: val },
+                                            out_slice,
+                                            0,
+                                            MAX_STEPS
+                                        ) {
+                                        JsonResult::Unsupported -> JsonResult::Unsupported,
+                                        JsonResult::Limit -> JsonResult::Limit,
+                                        JsonResult::Value { value as out_v } ->
+                                            match out_v {
+                                                |primitive|::Value::String { start as _, stop as written } ->
+                                                    match written <= units.length - base {
+                                                        true -> {
+                                                            $cursor = base + written;
+                                                            JsonResult::Value {
+                                                                value: |primitive|::Value::String { start: base, stop: base + written }
+                                                            }
+                                                        },
+                                                        false -> JsonResult::Limit
+                                                    },
+                                                _ -> JsonResult::Unsupported
+                                            }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}

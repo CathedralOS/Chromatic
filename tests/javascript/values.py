@@ -48,9 +48,9 @@ def decode(data, sources, *, script=False):
         elif tag == 8:
             count = int.from_bytes(payload, "big")
             stop = cursor + 2 * count
-            # Addition can expand a scalar to more units than its source.
+            # Addition, calls, and script evaluation can expand output beyond source length.
             # The probe owns LIMIT UTF-16 slots regardless of input size.
-            capacity = LIMIT if b"+" in source else min(len(source), LIMIT)
+            capacity = LIMIT if (script or b"+" in source or b"(" in source) else min(len(source), LIMIT)
             if count > capacity or stop > len(data):
                 raise ValueError("Invalid UTF-16 payload")
             values.append("s:" + data[cursor:stop].hex())
