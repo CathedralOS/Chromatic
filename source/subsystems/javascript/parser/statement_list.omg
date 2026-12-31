@@ -28,6 +28,8 @@ public data Kind [copy] {
     case SwitchEnd;
     case FuncEnter;
     case BlockFuncEnter;
+    case FuncExprEnter;
+    case FuncExprName;
     case FuncParam;
     case FuncEnd;
     case Return;
@@ -99,6 +101,30 @@ data ScopeEntry [copy] {
 data FuncEntry [copy] {
     depth: u64;
     enter_slot: u64;
+    is_expr: bool8;
+    saved_active: bool8;
+    saved_kind: Kind;
+    saved_start: u64;
+    saved_active_target: u64;
+    saved_binding_start: u64;
+    saved_binding_decl_slot: u64;
+    saved_awaiting_lex_init: bool8;
+    saved_awaiting_condition: bool8;
+    saved_awaiting_case_expr: bool8;
+    saved_awaiting_for_init: bool8;
+    saved_awaiting_for_test: bool8;
+    saved_awaiting_for_update: bool8;
+    saved_pending_has_test: bool8;
+    saved_pending_has_update: bool8;
+    saved_pending_update_start: u64;
+    saved_pending_update_stop: u64;
+    saved_pending_branch: u64;
+    saved_pending_loop_head: u64;
+    saved_awaiting_else: bool8;
+    saved_else_branch: u64;
+    saved_else_depth: u64;
+    saved_awaiting_finally: bool8;
+    saved_finally_try_slot: u64;
 }
 
 public data Writer {
@@ -136,6 +162,7 @@ public data Writer {
     pending_switch_enter: u64;
     pending_func_enter: u64;
     pending_func_param_count: u64;
+    pending_func_is_expr: bool8;
     consequent_depth: [u64; 128];
     consequent_branch: [u64; 128];
     consequent_count: u64;
@@ -564,12 +591,15 @@ public machine advance(
     blocks: u64,
     previous: |grammar|::Phase,
     phase: |grammar|::Phase,
-    next: |grammar|::Phase
+    next: |grammar|::Phase,
+    closing_fn_expr: bool8
 )
     reaches none
 {
     let begins: bool8 = phase in |grammar|::Phase::Statement;
-    let ends: bool8 = next in |grammar|::Phase::Statement;
+    let ends: bool8 = (next in |grammar|::Phase::Statement) || closing_fn_expr;
+    let body_open: bool8 = phase in |grammar|::Phase::FunctionBodyOpen;
+    let ends_expr: bool8 = ends && !body_open;
     let body_starts: bool8 = next in |grammar|::Phase::Body;
     let while_body_starts: bool8 = next in |grammar|::Phase::WhileBody;
     let do_ends: bool8 = next in |grammar|::Phase::DoEnd;
@@ -592,7 +622,7 @@ public machine advance(
                 writer.active && leading_let_decl -> {
                     writer.active = false;
                 },
-                writer.active && (writer.kind in Kind::SwitchCase) && ends -> {
+                writer.active && (writer.kind in Kind::SwitchCase) && ends_expr -> {
                     let case_slot: u64 = emit(writer, spans, Span { kind: Kind::SwitchCase, start: writer.start, stop: previous_end, target: 0 });
                     writer.active = false;
                     let used_sw: u64 = writer.switch_count;
@@ -618,7 +648,7 @@ public machine advance(
                     writer.pending_switch_enter = enter_slot;
                     writer.active = false;
                 },
-                writer.active && (begins || ends || (next in |grammar|::Phase::Binding) || do_while_starts || for_test_starts || after_try_starts || case_expr_starts || default_colon_starts) -> {
+                writer.active && (begins || ends_expr || (next in |grammar|::Phase::Binding) || do_while_starts || for_test_starts || after_try_starts || case_expr_starts || default_colon_starts) -> {
                     let span_target: u64 = match writer.kind in Kind::LexInit {
                         true -> writer.active_target,
                         false -> 0
@@ -711,6 +741,16 @@ public machine advance(
                                     let slot: u64 = emit(writer, spans, Span { kind: fn_kind, start: start, stop: start + raw.length, target: 0 });
                                     writer.pending_func_enter = slot;
                                     writer.pending_func_param_count = 0;
+                                    writer.pending_func_is_expr = false;
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            },
+                        (phase in |grammar|::Phase::FuncExprName) && (next in |grammar|::Phase::FunctionOpen) ->
+                            match raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
+                                true -> {
+                                    _ = emit(writer, spans, Span { kind: Kind::FuncExprName, start: start, stop: start + raw.length, target: 0 });
                                 },
                                 false -> {
                                     writer.result = Result::Limit;
@@ -731,7 +771,54 @@ public machine advance(
                         (phase in |grammar|::Phase::FunctionBodyOpen) && raw == "{" ->
                             match blocks < 0xffffffffffffffff {
                                 true -> {
-                                    push_func(writer, FuncEntry { depth: blocks + 1, enter_slot: writer.pending_func_enter });
+                                    let is_expr: bool8 = writer.pending_func_is_expr;
+                                    push_func(
+                                        writer,
+                                        FuncEntry {
+                                            depth: blocks + 1,
+                                            enter_slot: writer.pending_func_enter,
+                                            is_expr: is_expr,
+                                            saved_active: writer.active,
+                                            saved_kind: writer.kind,
+                                            saved_start: writer.start,
+                                            saved_active_target: writer.active_target,
+                                            saved_binding_start: writer.binding_start,
+                                            saved_binding_decl_slot: writer.binding_decl_slot,
+                                            saved_awaiting_lex_init: writer.awaiting_lex_init,
+                                            saved_awaiting_condition: writer.awaiting_condition,
+                                            saved_awaiting_case_expr: writer.awaiting_case_expr,
+                                            saved_awaiting_for_init: writer.awaiting_for_init,
+                                            saved_awaiting_for_test: writer.awaiting_for_test,
+                                            saved_awaiting_for_update: writer.awaiting_for_update,
+                                            saved_pending_has_test: writer.pending_has_test,
+                                            saved_pending_has_update: writer.pending_has_update,
+                                            saved_pending_update_start: writer.pending_update_start,
+                                            saved_pending_update_stop: writer.pending_update_stop,
+                                            saved_pending_branch: writer.pending_branch,
+                                            saved_pending_loop_head: writer.pending_loop_head,
+                                            saved_awaiting_else: writer.awaiting_else,
+                                            saved_else_branch: writer.else_branch,
+                                            saved_else_depth: writer.else_depth,
+                                            saved_awaiting_finally: writer.awaiting_finally,
+                                            saved_finally_try_slot: writer.finally_try_slot
+                                        }
+                                    );
+                                    match is_expr {
+                                        true -> {
+                                            writer.active = false;
+                                            writer.awaiting_lex_init = false;
+                                            writer.awaiting_condition = false;
+                                            writer.awaiting_case_expr = false;
+                                            writer.awaiting_for_init = false;
+                                            writer.awaiting_for_test = false;
+                                            writer.awaiting_for_update = false;
+                                            writer.pending_has_test = false;
+                                            writer.pending_has_update = false;
+                                            writer.awaiting_else = false;
+                                            writer.awaiting_finally = false;
+                                        },
+                                        false -> {}
+                                    };
                                 },
                                 false -> {
                                     writer.result = Result::Limit;
@@ -1136,6 +1223,42 @@ public machine advance(
                                     writer.func_count = used_funcs - 1;
                                     _ = emit(writer, spans, Span { kind: Kind::FuncEnd, start: 0, stop: 0, target: top.enter_slot });
                                     patch_target(spans, top.enter_slot, current_count(writer));
+                                    match top.is_expr {
+                                        true -> {
+                                            match start < 0xffffffffffffffff {
+                                                true -> {
+                                                    patch_stop(spans, top.enter_slot, start + 1);
+                                                },
+                                                false -> {
+                                                    writer.result = Result::Limit;
+                                                }
+                                            };
+                                            writer.active = top.saved_active;
+                                            writer.kind = top.saved_kind;
+                                            writer.start = top.saved_start;
+                                            writer.active_target = top.saved_active_target;
+                                            writer.binding_start = top.saved_binding_start;
+                                            writer.binding_decl_slot = top.saved_binding_decl_slot;
+                                            writer.awaiting_lex_init = top.saved_awaiting_lex_init;
+                                            writer.awaiting_condition = top.saved_awaiting_condition;
+                                            writer.awaiting_case_expr = top.saved_awaiting_case_expr;
+                                            writer.awaiting_for_init = top.saved_awaiting_for_init;
+                                            writer.awaiting_for_test = top.saved_awaiting_for_test;
+                                            writer.awaiting_for_update = top.saved_awaiting_for_update;
+                                            writer.pending_has_test = top.saved_pending_has_test;
+                                            writer.pending_has_update = top.saved_pending_has_update;
+                                            writer.pending_update_start = top.saved_pending_update_start;
+                                            writer.pending_update_stop = top.saved_pending_update_stop;
+                                            writer.pending_branch = top.saved_pending_branch;
+                                            writer.pending_loop_head = top.saved_pending_loop_head;
+                                            writer.awaiting_else = top.saved_awaiting_else;
+                                            writer.else_branch = top.saved_else_branch;
+                                            writer.else_depth = top.saved_else_depth;
+                                            writer.awaiting_finally = top.saved_awaiting_finally;
+                                            writer.finally_try_slot = top.saved_finally_try_slot;
+                                        },
+                                        false -> {}
+                                    };
                                 },
                                 used > 0 && used <= writer.consequent_depth.length && writer.consequent_depth[used - 1] == blocks -> {
                                     let branch_slot: u64 = writer.consequent_branch[used - 1];
@@ -1306,6 +1429,16 @@ public machine advance(
                             writer.start = start;
                         }
                     };
+                },
+                false -> {}
+            };
+            // 4b. Emit FuncExprEnter after any outer expression span has started on this token.
+            match (writer.result in Result::Ready) && (next in |grammar|::Phase::FuncExprName) {
+                true -> {
+                    let slot: u64 = emit(writer, spans, Span { kind: Kind::FuncExprEnter, start: start, stop: 0, target: 0 });
+                    writer.pending_func_enter = slot;
+                    writer.pending_func_param_count = 0;
+                    writer.pending_func_is_expr = true;
                 },
                 false -> {}
             };

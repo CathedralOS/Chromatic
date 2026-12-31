@@ -43,6 +43,11 @@ machine hoist_vars(
                         true -> hoist_vars(source, pending, item.target, stop_pc, env),
                         false -> Result::Limit
                     },
+                |list|::Kind::FuncExprEnter ->
+                    match item.target > index && item.target <= stop_pc {
+                        true -> hoist_vars(source, pending, item.target, stop_pc, env),
+                        false -> Result::Limit
+                    },
                 |list|::Kind::Declare ->
                     match {
                         item.stop <= item.start || item.stop > source.length -> Result::Limit,
@@ -84,6 +89,11 @@ machine hoist_funcs(
                         false -> Result::Limit
                     },
                 |list|::Kind::BlockFuncEnter ->
+                    match item.target > index && item.target <= stop_pc {
+                        true -> hoist_funcs(source, pending, item.target, stop_pc, env),
+                        false -> Result::Limit
+                    },
+                |list|::Kind::FuncExprEnter ->
                     match item.target > index && item.target <= stop_pc {
                         true -> hoist_funcs(source, pending, item.target, stop_pc, env),
                         false -> Result::Limit
@@ -139,6 +149,11 @@ machine hoist_scope(
                         true -> hoist_scope(source, pending, item.target, stop_pc, env),
                         false -> Result::Limit
                     },
+                |list|::Kind::FuncExprEnter ->
+                    match item.target > index && item.target <= stop_pc {
+                        true -> hoist_scope(source, pending, item.target, stop_pc, env),
+                        false -> Result::Limit
+                    },
                 |list|::Kind::LexDeclare ->
                     match {
                         item.stop <= item.start || item.stop > source.length -> Result::Limit,
@@ -179,6 +194,9 @@ data Handler [copy] {
     finally_pc: u64;
     exit_pc: u64;
     env_mark: u64;
+    has_catch_env: bool8;
+    catch_env: u64;
+    catch_restore_env: u64;
     switch_mark: u64;
     scope_mark: u64;
     pending_kind: PendingKind;
@@ -207,6 +225,8 @@ data ScopeFrame [copy] {
     enter_pc: u64;
     exit_pc: u64;
     env_mark: u64;
+    closing_env: u64;
+    restore_env: u64;
 }
 
 data ScopeStack {
@@ -317,6 +337,46 @@ machine pop_switches_for_jump(
     switches.count = next_switch_count(switches, switches.count, min_count, target);
 }
 
+machine exit_catch_env(
+    env: @mutable |bindings|::Environment,
+    top: Handler
+)
+    reaches none
+{
+    match top.has_catch_env {
+        true -> {
+            |bindings|::exit_env(env, top.catch_env, top.catch_restore_env, top.env_mark);
+        },
+        false -> {
+            |bindings|::pop_to(env, top.env_mark);
+        }
+    };
+}
+
+machine exit_scopes_range(
+    scopes: @ScopeStack,
+    env: @mutable |bindings|::Environment,
+    mark: u64,
+    remaining: u64
+)
+    requires remaining <= scopes.items.length
+    terminates by remaining
+    reaches none
+{
+    let more: bool8 = remaining > 0 && mark < remaining;
+    match more {
+        true -> {
+            let frame: ScopeFrame = scopes.items[remaining - 1];
+            |bindings|::exit_env(env, frame.closing_env, frame.restore_env, frame.env_mark);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> exit_scopes_range(scopes, env, mark, remaining - 1),
+        false -> {}
+    }
+}
+
 machine pop_scopes_to(
     scopes: @mutable ScopeStack,
     env: @mutable |bindings|::Environment,
@@ -328,9 +388,9 @@ machine pop_scopes_to(
 {
     match mark < scopes.count {
         true -> {
-            let restore_env: u64 = scopes.items[mark].env_mark;
+            let count: u64 = scopes.count;
             scopes.count = mark;
-            |bindings|::pop_to(env, restore_env);
+            exit_scopes_range(scopes, env, mark, count);
         },
         false -> {}
     };
@@ -457,9 +517,9 @@ machine strict_equal_saved(
                     },
                 _ -> false
             },
-        |primitive|::Value::Function { pc as lp, env_id as le } ->
+        |primitive|::Value::Function { pc as _, env_id as _, id as lid } ->
             match current {
-                |primitive|::Value::Function { pc as rp, env_id as re } -> lp == rp && le == re,
+                |primitive|::Value::Function { pc as _, env_id as _, id as rid } -> lid == rid,
                 _ -> false
             },
         _ -> false
@@ -503,6 +563,7 @@ machine unwind_throw_saved(
                                     pop_switches_to(switches, top.switch_mark);
                                     handlers.items[top_index].phase = HandlerPhase::InCatch;
                                     handlers.items[top_index].env_mark = env.count;
+                                    handlers.items[top_index].has_catch_env = false;
                                     handlers.items[top_index].scope_mark = scopes.count;
                                     handlers.items[top_index].pending_value = saved_thrown;
                                     UnwindOutcome::Jump { pc: top.catch_pc, value: |primitive|::Value::Undefined }
@@ -530,7 +591,8 @@ machine unwind_throw_saved(
                     },
                 HandlerPhase::InCatch -> {
                     pop_scopes_to(scopes, env, top.scope_mark);
-                    |bindings|::pop_to(env, top.env_mark);
+                    exit_catch_env(env, top);
+                    handlers.items[top_index].has_catch_env = false;
                     match top.finally_pc != 0 {
                         true ->
                             match top.finally_pc <= pending_length {
@@ -632,7 +694,8 @@ machine unwind_return_saved(
                     },
                 HandlerPhase::InCatch -> {
                     pop_scopes_to(scopes, env, top.scope_mark);
-                    |bindings|::pop_to(env, top.env_mark);
+                    exit_catch_env(env, top);
+                    handlers.items[top_index].has_catch_env = false;
                     match top.finally_pc != 0 {
                         true ->
                             match top.finally_pc <= pending_length {
@@ -748,7 +811,8 @@ machine unwind_jump(
                             },
                         HandlerPhase::InCatch -> {
                             pop_scopes_to(scopes, env, top.scope_mark);
-                            |bindings|::pop_to(env, top.env_mark);
+                            exit_catch_env(env, top);
+                            handlers.items[top_index].has_catch_env = false;
                             match top.finally_pc != 0 {
                                 true ->
                                     match top.finally_pc <= pending_length {
@@ -1091,9 +1155,10 @@ machine dispatch_expr(
                     },
                 |expression|::StepResult::Call { callee, arg_base, argc, node_count, depth, cursor, offset } ->
                     match callee {
-                        |primitive|::Value::Function { pc as fn_pc, env_id as decl_env } ->
+                        |primitive|::Value::Function { pc as fn_pc, env_id as decl_env, id as _ } ->
                             match {
-                                fn_pc >= pending.length || !(pending[fn_pc].kind in |list|::Kind::FuncEnter) -> limit,
+                                fn_pc >= pending.length || !((pending[fn_pc].kind in |list|::Kind::FuncEnter) || (pending[fn_pc].kind in |list|::Kind::FuncExprEnter)) ->
+                                    limit,
                                 pending[fn_pc].target <= fn_pc || pending[fn_pc].target > pending.length -> limit,
                                 pending[fn_pc].target -1 <= fn_pc -> limit,
                                 calls.count >= calls.items.length -> limit,
@@ -1135,7 +1200,11 @@ machine dispatch_expr(
                                             pools.frame_base = pools.frame_base + depth;
                                             pools.unit_base = expr_unit_base + cursor;
                                             let func_end_pc: u64 = pending[fn_pc].target -1;
-                                            match bind_params(source, pending, fn_pc + 1, func_end_pc, env, @pools.call_args[..], arg_base, argc) {
+                                            let param_start_pc: u64 = match fn_pc + 1 < func_end_pc && (pending[fn_pc + 1].kind in |list|::Kind::FuncExprName) {
+                                                true -> fn_pc + 2,
+                                                false -> fn_pc + 1
+                                            };
+                                            match bind_params(source, pending, param_start_pc, func_end_pc, env, @pools.call_args[..], arg_base, argc) {
                                                 BindParamsOutcome::Ready { body_pc } ->
                                                     match body_pc <= func_end_pc {
                                                         true -> {
@@ -1263,9 +1332,11 @@ machine statements(
                                             mutable cursor: u64 = cf.expr_cursor;
                                             match |bindings|::restore_value_at(@env_units[..], saved_ret, @mutable units[cf.expr_unit_base..], @mutable cursor) {
                                                 |bindings|::ReadResult::Value { value as restored_ret } -> {
-                                                    let stepped: |expression|::StepResult = |expression|::resume_expr::<|text|::defer>(
+                                                    let stepped: |expression|::StepResult = |expression|::resume_expr_in_script::<|text|::defer>(
                                                         env,
                                                         env_units,
+                                                        source,
+                                                        pending,
                                                         @source[caller_item.start..caller_item.stop],
                                                         @nodes[cf.node_base..cf.node_base + cf.node_count],
                                                         @mutable frames[cf.frame_base..],
@@ -1372,7 +1443,49 @@ machine statements(
                                         units,
                                         fuel - 1
                                     ),
+                                |list|::Kind::FuncExprName ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        pc + 1,
+                                        previous,
+                                        ExecMode::Fetch,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
                                 |list|::Kind::FuncEnter ->
+                                    match item.target > pc && item.target <= pending.length {
+                                        true ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                item.target,
+                                                previous,
+                                                ExecMode::Fetch,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
+                                        false -> limit
+                                    },
+                                |list|::Kind::FuncExprEnter ->
                                     match item.target > pc && item.target <= pending.length {
                                         true ->
                                             statements(
@@ -1468,31 +1581,45 @@ machine statements(
                                             match {
                                                 item.target <= pc || item.target > pending.length || scopes.count >= scopes.items.length -> limit,
                                                 _ -> {
-                                                    let slot: u64 = scopes.count;
-                                                    scopes.items[slot] = ScopeFrame { enter_pc: pc, exit_pc: item.target, env_mark: env.count };
-                                                    scopes.count = slot + 1;
-                                                    let hoisted: Result = hoist_scope(source, pending, pc + 1, item.target, env);
-                                                    match hoisted in Result::Normal {
-                                                        true ->
-                                                            statements(
-                                                                source,
-                                                                pending,
-                                                                pc + 1,
-                                                                previous,
-                                                                ExecMode::Fetch,
-                                                                env,
-                                                                env_units,
-                                                                handlers,
-                                                                switches,
-                                                                scopes,
-                                                                calls,
-                                                                pools,
-                                                                nodes,
-                                                                frames,
-                                                                units,
-                                                                fuel - 1
-                                                            ),
-                                                        false -> hoisted
+                                                    let restore_env: u64 = env.current_env;
+                                                    let env_mark: u64 = env.count;
+                                                    match |bindings|::enter_env(env, restore_env) {
+                                                        |bindings|::Outcome::Ready -> {
+                                                            let slot: u64 = scopes.count;
+                                                            scopes.items[slot] = ScopeFrame {
+                                                                enter_pc: pc,
+                                                                exit_pc: item.target,
+                                                                env_mark: env_mark,
+                                                                closing_env: env.current_env,
+                                                                restore_env: restore_env
+                                                            };
+                                                            scopes.count = slot + 1;
+                                                            let hoisted: Result = hoist_scope(source, pending, pc + 1, item.target, env);
+                                                            match hoisted in Result::Normal {
+                                                                true ->
+                                                                    statements(
+                                                                        source,
+                                                                        pending,
+                                                                        pc + 1,
+                                                                        previous,
+                                                                        ExecMode::Fetch,
+                                                                        env,
+                                                                        env_units,
+                                                                        handlers,
+                                                                        switches,
+                                                                        scopes,
+                                                                        calls,
+                                                                        pools,
+                                                                        nodes,
+                                                                        frames,
+                                                                        units,
+                                                                        fuel - 1
+                                                                    ),
+                                                                false -> hoisted
+                                                            }
+                                                        },
+                                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                        |bindings|::Outcome::Limit -> limit
                                                     }
                                                 }
                                             }
@@ -1677,6 +1804,9 @@ machine statements(
                                                 finally_pc: item.stop,
                                                 exit_pc: item.target,
                                                 env_mark: env.count,
+                                                has_catch_env: false,
+                                                catch_env: 0,
+                                                catch_restore_env: 0,
                                                 switch_mark: switches.count,
                                                 scope_mark: scopes.count,
                                                 pending_kind: PendingKind::None,
@@ -1787,30 +1917,43 @@ machine statements(
                                                     match item.stop > item.start {
                                                         true ->
                                                             match item.stop <= source.length {
-                                                                true ->
-                                                                    match |bindings|::push_local(env, @source[item.start..item.stop], top.pending_value) {
-                                                                        |bindings|::Outcome::Ready ->
-                                                                            statements(
-                                                                                source,
-                                                                                pending,
-                                                                                pc + 1,
-                                                                                |primitive|::Value::Undefined,
-                                                                                ExecMode::Fetch,
-                                                                                env,
-                                                                                env_units,
-                                                                                handlers,
-                                                                                switches,
-                                                                                scopes,
-                                                                                calls,
-                                                                                pools,
-                                                                                nodes,
-                                                                                frames,
-                                                                                units,
-                                                                                fuel - 1
-                                                                            ),
+                                                                true -> {
+                                                                    let restore_env: u64 = env.current_env;
+                                                                    match |bindings|::enter_env(env, restore_env) {
+                                                                        |bindings|::Outcome::Ready -> {
+                                                                            let c_env: u64 = env.current_env;
+                                                                            match |bindings|::push_local(env, @source[item.start..item.stop], top.pending_value) {
+                                                                                |bindings|::Outcome::Ready -> {
+                                                                                    handlers.items[top_index].has_catch_env = true;
+                                                                                    handlers.items[top_index].catch_env = c_env;
+                                                                                    handlers.items[top_index].catch_restore_env = restore_env;
+                                                                                    statements(
+                                                                                        source,
+                                                                                        pending,
+                                                                                        pc + 1,
+                                                                                        |primitive|::Value::Undefined,
+                                                                                        ExecMode::Fetch,
+                                                                                        env,
+                                                                                        env_units,
+                                                                                        handlers,
+                                                                                        switches,
+                                                                                        scopes,
+                                                                                        calls,
+                                                                                        pools,
+                                                                                        nodes,
+                                                                                        frames,
+                                                                                        units,
+                                                                                        fuel - 1
+                                                                                    )
+                                                                                },
+                                                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                                |bindings|::Outcome::Limit -> limit
+                                                                            }
+                                                                        },
                                                                         |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
                                                                         |bindings|::Outcome::Limit -> limit
-                                                                    },
+                                                                    }
+                                                                },
                                                                 false -> limit
                                                             },
                                                         false ->
@@ -1845,7 +1988,8 @@ machine statements(
                                             match top.phase in HandlerPhase::InCatch {
                                                 false -> limit,
                                                 true -> {
-                                                    |bindings|::pop_to(env, top.env_mark);
+                                                    exit_catch_env(env, top);
+                                                    handlers.items[top_index].has_catch_env = false;
                                                     match top.finally_pc != 0 {
                                                         true ->
                                                             match top.finally_pc <= pending.length {
@@ -2153,9 +2297,12 @@ machine statements(
                                                 item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
                                                     limit,
                                                 _ -> {
-                                                    let stepped: |expression|::StepResult = |expression|::start_expr::<|text|::defer>(
+                                                    let stepped: |expression|::StepResult = |expression|::start_expr_in_script::<|text|::defer>(
                                                         env,
                                                         env_units,
+                                                        source,
+                                                        pending,
+                                                        item.start,
                                                         @source[item.start..item.stop],
                                                         @mutable nodes[pools.node_base..],
                                                         @mutable frames[pools.frame_base..],
@@ -2241,9 +2388,12 @@ machine statements(
                                                 item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
                                                     limit,
                                                 _ -> {
-                                                    let stepped: |expression|::StepResult = |expression|::start_expr::<|text|::defer>(
+                                                    let stepped: |expression|::StepResult = |expression|::start_expr_in_script::<|text|::defer>(
                                                         env,
                                                         env_units,
+                                                        source,
+                                                        pending,
+                                                        item.start,
                                                         @source[item.start..item.stop],
                                                         @mutable nodes[pools.node_base..],
                                                         @mutable frames[pools.frame_base..],
@@ -2304,9 +2454,12 @@ machine statements(
                                                         item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
                                                             limit,
                                                         _ -> {
-                                                            let stepped: |expression|::StepResult = |expression|::start_expr::<|text|::defer>(
+                                                            let stepped: |expression|::StepResult = |expression|::start_expr_in_script::<|text|::defer>(
                                                                 env,
                                                                 env_units,
+                                                                source,
+                                                                pending,
+                                                                item.start,
                                                                 @source[item.start..item.stop],
                                                                 @mutable nodes[pools.node_base..],
                                                                 @mutable frames[pools.frame_base..],
@@ -2345,9 +2498,12 @@ machine statements(
                                         item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
                                             limit,
                                         _ -> {
-                                            let stepped: |expression|::StepResult = |expression|::start_expr::<|text|::defer>(
+                                            let stepped: |expression|::StepResult = |expression|::start_expr_in_script::<|text|::defer>(
                                                 env,
                                                 env_units,
+                                                source,
+                                                pending,
+                                                item.start,
                                                 @source[item.start..item.stop],
                                                 @mutable nodes[pools.node_base..],
                                                 @mutable frames[pools.frame_base..],
