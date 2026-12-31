@@ -355,6 +355,22 @@ machine target(
     action
 }
 
+// Classify whether a completed expression phase is a valid ++/-- target:
+// 1 = valid simple target (Reference / LeadingLet), 2 = legacy Call target (Unsupported), 0 = invalid.
+public machine update_target_kind(
+    phase: Phase
+) -> u8
+    reaches none
+{
+    let kind: u8 = match phase {
+        Phase::Reference -> 1,
+        Phase::LeadingLet -> 1,
+        Phase::Call -> 2,
+        _ -> 0
+    };
+    kind
+}
+
 public data ConditionKind [copy] {
     case If;
     case While;
@@ -751,6 +767,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 raw == "," || raw == ")" || raw == "]" || raw == "?" || raw == ":" -> Action::Invalid,
                 |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
+                |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
                 _ -> arrow_primary::<Resolve,
                 Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
@@ -801,6 +818,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 raw == ")" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
                 |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
+                |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
                 _ -> arrow_primary::<Resolve,
                 Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
@@ -825,6 +843,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == ";" -> Action::Advance { phase: Phase::ForUpdate },
                 raw == ")" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
                 |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
+                |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
                 _ -> arrow_primary::<Resolve,
                 Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
@@ -839,6 +858,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == ")" -> Action::Advance { phase: Phase::ForBody },
                 raw == ";" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
                 |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix)),
+                |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
                 _ -> arrow_primary::<Resolve,
                 Decode>(arrow_head, token, raw, false, strict, in_function, ops_active)
             },
@@ -851,23 +871,34 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         (phase in Phase::Throw) && token.line -> Action::Invalid,
         expect && (raw == "?" || raw == ":") -> Action::Invalid,
         case_expr && complete_assign && raw == ":" && !|operators|::has_question(operators, calls, keys, funcs) -> Action::Advance { phase: Phase::Statement },
-        complete && raw == "?" -> operand(|operators|::branch(operators, calls, keys, funcs, true)),
+        complete && raw == "?" ->
+            match |operators|::close_update(operators, calls, keys, funcs, update_target_kind(phase)) {
+                |operators|::FinishResult::Ready -> operand(|operators|::branch(operators, calls, keys, funcs, true)),
+                |operators|::FinishResult::Invalid -> Action::Invalid,
+                |operators|::FinishResult::Unsupported -> Action::Unsupported
+            },
         complete_assign && raw == ":" ->
-            match |operators|::branch(operators, calls, keys, funcs, false) {
-                |operators|::Result::Ready -> Action::Advance { phase: Phase::Initializer },
-                |operators|::Result::Invalid -> Action::Invalid,
-                |operators|::Result::Unmatched ->
-                    match phase in Phase::ArrowEnd {
-                        true -> Action::Invalid,
-                        false -> Action::Unsupported
-                    },
-                |operators|::Result::Limit -> Action::Unsupported
+            match |operators|::close_update(operators, calls, keys, funcs, update_target_kind(phase)) {
+                |operators|::FinishResult::Invalid -> Action::Invalid,
+                |operators|::FinishResult::Unsupported -> Action::Unsupported,
+                |operators|::FinishResult::Ready ->
+                    match |operators|::branch(operators, calls, keys, funcs, false) {
+                        |operators|::Result::Ready -> Action::Advance { phase: Phase::Initializer },
+                        |operators|::Result::Invalid -> Action::Invalid,
+                        |operators|::Result::Unmatched ->
+                            match phase in Phase::ArrowEnd {
+                                true -> Action::Invalid,
+                                false -> Action::Unsupported
+                            },
+                        |operators|::Result::Limit -> Action::Unsupported
+                    }
             },
         expect && |operators|::prefix(raw) ->
             match strict && raw == "delete" {
                 true -> Action::Unsupported,
                 false -> operand(|operators|::extend(operators, calls, keys, funcs, |operators|::Family::Prefix))
             },
+        expect && |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
         phase in Phase::Throw ->
             match {
                 terminator || raw == "," || raw == ")" || raw == "]" -> Action::Invalid,
@@ -1024,12 +1055,27 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         (complete_assign || (phase in Phase::Bound)) && raw == "," -> Action::Advance { phase: comma(enclosure) },
         complete_assign && call && raw == ")" -> Action::Advance { phase: Phase::Call },
         phase in Phase::ArrowEnd -> Action::Invalid,
+        complete && (token.kind in |lex|::Kind::Punctuation) && |operators|::update(raw) ->
+            match {
+                token.line || |operators|::is_updating(operators, calls, keys, funcs) -> Action::Invalid,
+                _ ->
+                    match update_target_kind(phase) {
+                        1 -> Action::Advance { phase: Phase::End },
+                        2 -> Action::Unsupported,
+                        _ -> Action::Invalid
+                    }
+            },
         complete && (token.kind in |lex|::Kind::Punctuation) && assignment(raw) ->
             match ops_active {
                 true -> Action::Invalid,
                 false -> target (phase, raw)
             },
-        complete && !(operator in |operators|::Family::None) -> operand(|operators|::extend(operators, calls, keys, funcs, operator)),
+        complete && !(operator in |operators|::Family::None) ->
+            match |operators|::close_update(operators, calls, keys, funcs, update_target_kind(phase)) {
+                |operators|::FinishResult::Ready -> operand(|operators|::extend(operators, calls, keys, funcs, operator)),
+                |operators|::FinishResult::Invalid -> Action::Invalid,
+                |operators|::FinishResult::Unsupported -> Action::Unsupported
+            },
         callee && (raw == "[" || (token.kind in |lex|::Kind::Template)) -> Action::Unsupported,
         callee && raw == "." -> Action::Advance { phase: Phase::ConstructorProperty },
         complete && (token.kind in |lex|::Kind::Template) -> template(token.kind, true),
@@ -1076,14 +1122,15 @@ public machine separates(
         !token.line || is_bound_const -> false,
         phase in Phase::ArrowEnd -> !(token.kind in |lex|::Kind::End) && raw != ";" && raw != "}" && raw != "," && raw != ")" && raw != "]" && raw != ":",
         phase in Phase::LeadingLet ->
-            raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || ((token.kind in |lex|::Kind::Identifier)
-                && asi_after_leading_let(raw)),
+            raw == "!" || raw == "~" || raw == "++" || raw == "--" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric)
+                || ((token.kind in |lex|::Kind::Identifier) && asi_after_leading_let(raw)),
         (phase in Phase::Reference) || (phase in Phase::Restricted) ->
-            raw == "{" || raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || ((token.kind in |lex|::Kind::Identifier)
-                && (raw == "let" || asi_after_leading_let(raw))),
+            raw == "{" || raw == "!" || raw == "~" || raw == "++" || raw == "--" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric)
+                || ((token.kind in |lex|::Kind::Identifier) && (raw == "let" || asi_after_leading_let(raw))),
         !((phase in Phase::StringStatement) || (phase in Phase::Callee) || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::Call) || (phase in Phase::Bound)) ->
             false,
-        raw == "{" || raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) -> true,
+        raw == "{" || raw == "!" || raw == "~" || raw == "++" || raw == "--" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) ->
+            true,
         token.kind in |lex|::Kind::Identifier -> raw != "in" && raw != "instanceof",
         _ -> false
     };

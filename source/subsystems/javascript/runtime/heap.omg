@@ -1015,3 +1015,236 @@ public machine to_property_key(
     };
     result
 }
+
+machine key_array_index(
+    key: @[u16]
+) -> LengthValue
+    reaches none
+{
+    let result: LengthValue = match {
+        key.length == 0 || key.length > 10 -> LengthValue::Invalid,
+        key.length == 1 && key[0] == 48 -> LengthValue::Valid { length: 0 },
+        key[0] == 48 -> LengthValue::Invalid,
+        _ -> parse_canonical_index_units(key, 0, 0)
+    };
+    result
+}
+
+machine insert_sorted_slot(
+    slots: @mutable [u64],
+    keys: @mutable [u64],
+    count: u64,
+    pos: u64,
+    slot: u64,
+    idx_val: u64
+)
+    requires slots.length == keys.length, count < slots.length, pos <= count
+    terminates by pos
+    reaches none
+{
+    let shift: bool8 = pos > 0 && keys[pos - 1] > idx_val;
+    match shift {
+        true -> {
+            slots[pos] = slots[pos - 1];
+            keys[pos] = keys[pos - 1];
+        },
+        false -> {
+            slots[pos] = slot;
+            keys[pos] = idx_val;
+        }
+    };
+    transition shift {
+        true -> insert_sorted_slot(slots, keys, count, pos - 1, slot, idx_val),
+        false -> {}
+    }
+}
+
+machine collect_index_slots(
+    heap: @Heap,
+    id: u64,
+    cursor: u64,
+    slots: @mutable [u64],
+    keys: @mutable [u64],
+    count: u64
+) -> u64
+    requires slots.length == keys.length, cursor <= heap.prop_count, heap.prop_count <= heap.props.length, count <= slots.length
+    ensures result <= slots.length
+    terminates by heap.prop_count - cursor
+    reaches none
+{
+    let done: u64 = match cursor == heap.prop_count || count >= slots.length {
+        true -> count,
+        false -> {
+            let entry: PropEntry = heap.props[cursor];
+            let next_count: u64 = match entry.obj_id == id && entry.present && entry.key_start <= entry.key_stop && entry.key_stop <= heap.key_units.length {
+                true ->
+                    match key_array_index(@heap.key_units[entry.key_start..entry.key_stop]) {
+                        LengthValue::Valid { length as idx_val } -> {
+                            insert_sorted_slot(slots, keys, count, count, cursor, idx_val);
+                            count + 1
+                        },
+                        LengthValue::Invalid -> count
+                    },
+                false -> count
+            };
+            collect_index_slots(heap, id, cursor + 1, slots, keys, next_count)
+        }
+    };
+    done
+}
+
+machine collect_string_slots(
+    heap: @Heap,
+    id: u64,
+    cursor: u64,
+    slots: @mutable [u64],
+    count: u64
+) -> u64
+    requires cursor <= heap.prop_count, heap.prop_count <= heap.props.length, count <= slots.length
+    ensures result <= slots.length
+    terminates by heap.prop_count - cursor
+    reaches none
+{
+    let done: u64 = match cursor == heap.prop_count || count >= slots.length {
+        true -> count,
+        false -> {
+            let entry: PropEntry = heap.props[cursor];
+            let next_count: u64 = match entry.obj_id == id && entry.present && entry.key_start <= entry.key_stop && entry.key_stop <= heap.key_units.length {
+                true ->
+                    match key_array_index(@heap.key_units[entry.key_start..entry.key_stop]) {
+                        LengthValue::Invalid -> {
+                            slots[count] = cursor;
+                            count + 1
+                        },
+                        LengthValue::Valid { length as _ } -> count
+                    },
+                false -> count
+            };
+            collect_string_slots(heap, id, cursor + 1, slots, next_count)
+        }
+    };
+    done
+}
+
+// Collect own enumerable property slot indices of plain object `id` in ECMA-262
+// OrdinaryOwnPropertyKeys order (ascending array indices first, then creation order).
+public machine object_ordered_slots(
+    heap: @Heap,
+    id: u64,
+    out_slots: @mutable [u64]
+) -> u64
+    ensures result <= out_slots.length
+    reaches none
+{
+    mutable idx_keys: [u64; 512];
+    let cap: u64 = match out_slots.length < 512 {
+        true -> out_slots.length,
+        false -> 512
+    };
+    let total: u64 = match id < heap.object_count && heap.prop_count <= heap.props.length {
+        true -> {
+            let idx_count: u64 = collect_index_slots(heap, id, 0, @mutable out_slots[..cap], @mutable idx_keys[..cap], 0);
+            collect_string_slots(heap, id, 0, @mutable out_slots[..cap], idx_count)
+        },
+        false -> 0
+    };
+    total
+}
+
+public machine object_prop_key(
+    heap: @Heap,
+    slot: u64,
+    out: @mutable [u16]
+) -> KeyBufResult
+    reaches none
+{
+    let result: KeyBufResult = match slot < heap.prop_count && slot < heap.props.length {
+        false -> KeyBufResult::Unsupported,
+        true -> {
+            let entry: PropEntry = heap.props[slot];
+            match {
+                entry.key_start > entry.key_stop || entry.key_stop > heap.key_units.length -> KeyBufResult::Limit,
+                entry.key_stop - entry.key_start > out.length -> KeyBufResult::Limit,
+                _ -> {
+                    let count: u64 = entry.key_stop - entry.key_start;
+                    copy_key_units(@heap.key_units[entry.key_start..entry.key_stop], @mutable out[..count], 0);
+                    KeyBufResult::Ready { count: count }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine object_prop_value(
+    heap: @Heap,
+    slot: u64
+) -> |primitive|::Value
+    reaches none
+{
+    let val: |primitive|::Value = match slot < heap.prop_count && slot < heap.props.length && heap.props[slot].present {
+        true -> heap.props[slot].value,
+        false -> |primitive|::Value::Undefined
+    };
+    val
+}
+
+// Own-property check only (does not walk Object.prototype).
+public machine object_has_own(
+    heap: @Heap,
+    id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match {
+        id >= heap.object_count -> ReadResult::Unsupported,
+        heap.prop_count > heap.props.length -> ReadResult::Limit,
+        _ -> {
+            let slot: u64 = find_prop(heap, id, key, 0);
+            ReadResult::Value {
+                value: |primitive|::Value::Boolean { flag: slot < heap.props.length && heap.props[slot].present }
+            }
+        }
+    };
+    result
+}
+
+public machine array_has_index(
+    heap: @Heap,
+    id: u64,
+    index: u64
+) -> bool8
+    reaches none
+{
+    let present: bool8 = match array_get_elem(heap, id, index) {
+        ElemResult::Ready { elem } -> elem.present,
+        ElemResult::Unsupported -> false
+    };
+    present
+}
+
+public machine array_has_own(
+    heap: @Heap,
+    id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match id < heap.array_count && id < heap.arrays.length {
+        false -> ReadResult::Unsupported,
+        true ->
+            match units_is_length(key) {
+                true -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
+                false ->
+                    match key_array_index(key) {
+                        LengthValue::Invalid -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: false } },
+                        LengthValue::Valid { length as idx } ->
+                            ReadResult::Value {
+                                value: |primitive|::Value::Boolean { flag: array_has_index(heap, id, idx) }
+                            }
+                    }
+            }
+    };
+    result
+}

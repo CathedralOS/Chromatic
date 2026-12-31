@@ -115,7 +115,7 @@ def controls():
     yield "var NaN = 1", ["unsupported", 4]
     yield "var Infinity = 1", ["unsupported", 4]
     yield "undefined = 1", ["unsupported", 0]
-    yield "var x = 2; x **= 3", ["unsupported", 13]
+    yield "var x = 2; x **= 3", pack(">d", 8).hex()
     yield "var x = 1; 1 = 2", ["invalid", 13]
     yield "'use strict'; var eval = 1", ["invalid", 18]
     yield "'use strict'; var x = 1; arguments = 2", ["invalid", 35]
@@ -737,6 +737,169 @@ def controls():
     ]:
         yield source, ["unsupported", offset]
     yield "'ab'.repeat(5000)", ["limit", 0]
+    # Prefix/postfix ++ and --, ** / **=, and Math/Number/Array/Object/String/Boolean/global built-ins.
+    for source, number in [
+        ("var x = 5; x++", 5),
+        ("var x = 5; x++; x", 6),
+        ("var x = 5; ++x", 6),
+        ("var x = 5; x--", 5),
+        ("var x = 5; --x", 4),
+        ("let x = 0; let a = x++; let b = ++x; a * 10 + b", 2),
+        ("let x = 10; (x)++; ++(x); x", 12),
+        ("var s = '5'; var r = s++; r * 10 + s", 56),
+        ("var b = true; var r = b++; r * 10 + b", 12),
+        ("var n = null; ++n", 1),
+        ("var x = 2; ++x ** 2", 9),
+        ("var x = 2; x++ ** 2", 4),
+        ("var x = 3; -x++", -3),
+        ("var x = 1, y = 2; x\n++y; x * 10 + y", 13),
+        ("var x = 1, y = 2; x\n--y; x * 10 + y", 11),
+        ("var y = 4; ++\ny", 5),
+        ("let sum = 0; for (let i = 0; i < 10; i++) { sum += i; } sum", 45),
+        ("let sum = 0; for (let i = 5; i > 0; --i) { sum += i; } sum", 15),
+        ("let o = { n: 3 }; let r = o.n++; r * 10 + o.n", 34),
+        ("let o = { n: 3 }; let r = ++o.n; r * 10 + o.n", 44),
+        ("let o = { n: 3 }; let r = o['n']--; r * 10 + o.n", 32),
+        ("let a = [10, 20, 30]; let i = 1; let r = a[i++]++; r * 100 + a[1] * 10 + i", 2212),
+        ("let calls = 0; function idx() { calls++; return 1; } let a = [1, 5]; a[idx()]++; calls * 100 + a[1]", 106),
+        ("let a = [1, 2, 3]; let old = a.length--; old * 10 + a.length", 32),
+        ("let a = [1, 2]; let n = ++a.length; n * 10 + a.length", 33),
+        ("2 ** 10", 1024),
+        ("2 ** 3 ** 2", 512),
+        ("(-2) ** 3", -8),
+        ("(-2) ** 2", 4),
+        ("2 ** -3", 0.125),
+        ("2 ** -1074", 5e-324),
+        ("NaN ** 0", 1),
+        ("(-0) ** 3", -0.0),
+        ("(-0) ** 2", 0.0),
+        ("(-0) ** -3", float("-inf")),
+        ("(-0) ** -2", float("inf")),
+        ("(-Infinity) ** -3", -0.0),
+        ("0.5 ** -Infinity", float("inf")),
+        ("9 ** 0.5", 3),
+        ("4 ** -0.5", 0.5),
+        ("let a = [2, 3]; a[1] **= 2; a[1]", 9),
+        ("let o = { p: 5 }; o.p **= 2; o.p", 25),
+        ("Math.abs(-42.5)", 42.5),
+        ("Math.abs(-0)", 0.0),
+        ("Math.floor(3.9)", 3),
+        ("Math.floor(-3.1)", -4),
+        ("Math.floor(-0)", -0.0),
+        ("Math.ceil(-0.1)", -0.0),
+        ("Math.trunc(-3.9)", -3),
+        ("Math.trunc(-0.5)", -0.0),
+        ("Math.round(2.5)", 3),
+        ("Math.round(-1.5)", -1),
+        ("Math.round(-0.5)", -0.0),
+        ("Math.round(0.49999999999999994)", 0.0),
+        ("Math.sign(-5)", -1),
+        ("Math.sign(-0)", -0.0),
+        ("Math.sqrt(144)", 12),
+        ("Math.sqrt(-0)", -0.0),
+        ("Math.min()", float("inf")),
+        ("Math.max()", float("-inf")),
+        ("Math.min(3, -1, 7, 2)", -1),
+        ("Math.max(3, -1, 7, 2)", 7),
+        ("Math.min(0, -0)", -0.0),
+        ("Math.max(-0, 0)", 0.0),
+        ("Math.pow(2, 16)", 65536),
+        ("Math.imul(0xffffffff, 5)", -5),
+        ("Math.clz32(0)", 32),
+        ("Math.clz32(1000)", 22),
+        ("let f = Math.max; f(4, 9, 2)", 9),
+        ("Math['floor'](7.8)", 7),
+        ("Number()", 0.0),
+        ("Number('42.5')", 42.5),
+        ("Number.MAX_SAFE_INTEGER", 9007199254740991),
+        ("Number.MIN_SAFE_INTEGER", -9007199254740991),
+        ("Array.of(3).length", 1),
+        ("Object.keys(42).length", 0),
+        ("let Math = 99; Math", 99),
+        ("function f(Number) { return Number + 1; } f(41)", 42),
+        ("var o = { fn: Math.abs }; o.fn(-7)", 7),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source in (
+        "var u; u++",
+        "1 ** Infinity",
+        "(-4) ** 0.5",
+        "Math.min(1, NaN, 2)",
+        "Number(undefined)",
+    ):
+        yield source, "NaN"
+    for source, truth in [
+        ("var z = -0; var r = z++; Object.is(r, -0)", "true"),
+        ("let o = {}; let r = o.missing++; Number.isNaN(r) && Number.isNaN(o.missing)", "true"),
+        ("'PI' in Math", "true"),
+        ("Number.isNaN(NaN)", "true"),
+        ("Number.isNaN('NaN')", "false"),
+        ("Number.isFinite(42)", "true"),
+        ("Number.isFinite('42')", "false"),
+        ("Number.isInteger(5.0)", "true"),
+        ("Number.isInteger(5.1)", "false"),
+        ("Number.isSafeInteger(9007199254740991)", "true"),
+        ("Number.isSafeInteger(9007199254740992)", "false"),
+        ("isNaN('abc')", "true"),
+        ("isNaN('42')", "false"),
+        ("isFinite('42')", "true"),
+        ("isFinite(undefined)", "false"),
+        ("Boolean()", "false"),
+        ("Boolean({})", "true"),
+        ("Array.isArray([])", "true"),
+        ("Array.isArray({})", "false"),
+        ("Object.is(NaN, NaN)", "true"),
+        ("Object.is(0, -0)", "false"),
+        ("let o = { a: 1 }; Object.hasOwn(o, 'a')", "true"),
+        ("let o = { a: 1 }; Object.hasOwn(o, 'toString')", "false"),
+        ("Object.hasOwn([10, , 30], 1)", "false"),
+        ("Object.hasOwn([10, , 30], 'length')", "true"),
+        ("Math === Math && Math.max === Math.max && Math !== Object", "true"),
+    ]:
+        yield source, truth
+    for source, text in [
+        ("String()", ""),
+        ("String(123)", "123"),
+        ("String(null)", "null"),
+        ("String.fromCharCode(65, 66, 67)", "ABC"),
+        ("String.fromCharCode(0x10041)", "A"),
+        ("Array.of(10, 20, 30).join('-')", "10-20-30"),
+        ("Object.keys({ b: 1, a: 2, 2: 3, 0: 4, 10: 5 }).join(',')", "0,2,10,b,a"),
+        ("Object.values({ b: 1, a: 2, 2: 3, 0: 4, 10: 5 }).join(',')", "4,3,5,1,2"),
+        ("let e = Object.entries({ b: 1, 0: 9 }); e[0].join(':') + ';' + e[1].join(':')", "0:9;b:1"),
+        ("Object.keys([10, , 30]).join(',')", "0,2"),
+        ("Object.values([10, , 30]).join(',')", "10,30"),
+        ("let t = { a: 1, b: 2 }; let r = Object.assign(t, { b: 20, c: 30 }, null, undefined, { d: 40 }); (r === t) + ':' + Object.keys(t).join(',') + ':' + Object.values(t).join(',')", "true:a,b,c,d:1,20,30,40"),
+        ("typeof Math + ',' + typeof Number + ',' + typeof Math.max + ',' + typeof isNaN", "object,function,function,function"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, offset in [
+        ("1++", 1),
+        ("++1", 3),
+        ("var x = 1; ++(x + 1)", 20),
+        ("var x = 1; (x + 1)++", 18),
+        ("var x = 1; ++++x", 13),
+        ("var x = 1; ++x++", 14),
+        ("var x = 1; x++ = 2", 15),
+        ("var x = 1; ++x = 2", 15),
+        ("var x = 1; - ++x ** 2", 17),
+        ("'use strict'; ++eval", 20),
+        ("'use strict'; eval++", 18),
+        ("var x = 1; ++ -x", 14),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("const x = 1; x++", 13),
+        ("2 ** 0.3", 2),
+        ("Math.pow(2, 0.3)", 8),
+        ("Object.keys(null)", 11),
+        ("Object.hasOwn(null, 'a')", 13),
+        ("Object.assign(null, {})", 13),
+        ("Math.PI = 3", 8),
+        ("Math()", 4),
+        ("{ let x = Math; let Math = 1; }", 10),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):

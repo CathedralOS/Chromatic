@@ -595,11 +595,13 @@ Reading or writing a lexical binding in TDZ and assigning to a `const` binding
 fail closed with `Unsupported` (Error objects are not yet modeled). Initializers
 (`var x = expr`, `let x = expr`, `const x = expr`) evaluate their right-hand side
 before initializing the slot while preserving the previous completion value and
-its live string units. Plain (`=`), compound (`+=`, `-=`, `*=`, `/=`,
-`%=`, `<<=`, `>>=`, `>>>=`, `&=`, `|=`, `^=`) and short-circuiting logical
-(`&&=`, `||=`, `??=`) assignments write declared mutable slots; assignments
-to undeclared names, `undefined`/`NaN`/`Infinity`, non-ASCII names or
-`**=` report `Unsupported`. Empty statements and empty blocks preserve
+its live string units. Plain (`=`), compound (`+=`, `-=`, `*=`, `**=`, `/=`,
+`%=`, `<<=`, `>>=`, `>>>=`, `&=`, `|=`, `^=`), short-circuiting logical
+(`&&=`, `||=`, `??=`), and prefix/postfix update (`++`, `--`, with ECMAScript
+`[no LineTerminator here]` ASI before postfix updates and strict target checks)
+expressions write declared mutable slots, array elements/lengths, and plain
+object properties; assignments to undeclared names, `undefined`/`NaN`/`Infinity`,
+or non-ASCII names report `Unsupported`. Empty statements and empty blocks preserve
 the previous completion. The initial result is Undefined. For example,
 `1; {2;} {};` returns two, `1; var x = 2;` returns one, `1; let a = 2;` returns
 one, and `1; void 0;` returns Undefined. Each new Script starts with fresh
@@ -888,9 +890,11 @@ closures and attached to another object. Plain calls (`f(...)`, `(0, o.m)()`)
 bind `this` to `undefined` inside strict functions and fail closed as
 `Unsupported` in sloppy mode or at top level (no global object is modeled).
 
-Pure, bounded built-in methods live in
+Pure, bounded built-in methods and namespaces live in
 [builtins.omg](../source/subsystems/javascript/runtime/builtins.omg) and
-execute synchronously without host I/O:
+[math.omg](../source/subsystems/javascript/runtime/math.omg) and
+execute synchronously without host I/O (shadowable by lexical/`var` bindings
+and exposed only in `Scope::InitialValues`):
 - `Array.prototype`: `push`, `pop`, `shift`, `unshift`, `at`, `indexOf`,
   `includes`, `slice`, `reverse`, `concat`, `join` (preserving sparse holes).
 - `String.prototype`: `charAt`, `charCodeAt`, `at`, `slice`, `substring`,
@@ -898,9 +902,24 @@ execute synchronously without host I/O:
   `repeat`, `trim`, `trimStart`/`trimLeft`, `trimEnd`/`trimRight`,
   `toLowerCase`, `toUpperCase` (ASCII-only; non-ASCII fails closed as
   `Unsupported`), `padStart`, `padEnd`, and `split` (string separators only).
-Method tear-offs (`let p = arr.push`), unsupported built-ins, RegExp arguments,
-and non-primitive coercions fail closed as `Unsupported`; array/buffer bounds
-fail closed as `Limit`.
+- `Math` (`typeof Math === "object"`): constants `PI`, `E`, `LN2`, `LN10`,
+  `LOG2E`, `LOG10E`, `SQRT2`, `SQRT1_2`, and bit-exact IEEE-754 functions
+  `abs`, `floor`, `ceil`, `trunc`, `round` (ties toward `+Infinity`, `[-0.5, -0]`
+  -> `-0`), `sign`, `min`, `max`, `sqrt`, `pow` (all special values, integer
+  exponents including subnormal negative powers, and `±0.5`; other finite
+  non-integer exponents fail closed as `Unsupported`), `imul`, and `clz32`.
+- `Number`, `Array`, `Object`, `String`, `Boolean`, and globals (`isNaN`,
+  `isFinite`): `Number(x)`, `Number.isNaN`, `Number.isFinite`,
+  `Number.isInteger`, `Number.isSafeInteger`, `Number.{NaN,POSITIVE_INFINITY,
+  NEGATIVE_INFINITY,MAX_SAFE_INTEGER,MIN_SAFE_INTEGER,EPSILON,MAX_VALUE,
+  MIN_VALUE}`, `Array.isArray`, `Array.of`, `Object.keys`, `Object.values`,
+  `Object.entries` (with ECMA-262 `OrdinaryOwnPropertyKeys` ascending array-index
+  ordering), `Object.is`, `Object.hasOwn`, `Object.assign`, `String(x)`,
+  `String.fromCharCode`, `Boolean(x)`, `isNaN(x)`, and `isFinite(x)`.
+Prototype method tear-offs (`let p = arr.push`), unsupported built-ins, RegExp
+arguments, and non-primitive coercions fail closed as `Unsupported`; array and
+buffer bounds fail closed as `Limit`. Static built-in functions (for example
+`let f = Math.max; f(1, 5)`) are first-class callable values.
 
 ## Verification
 

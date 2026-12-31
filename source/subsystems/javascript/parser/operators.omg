@@ -3,6 +3,7 @@
 public data Family [copy] {
     case None;
     case Prefix;
+    case Update;
     case Power;
     case Binary;
     case Logical;
@@ -15,6 +16,14 @@ public machine prefix(
     reaches none
 {
     raw == "+" || raw == "-" || raw == "!" || raw == "~" || raw == "void" || raw == "typeof" || raw == "delete"
+}
+
+public machine update(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    raw == "++" || raw == "--"
 }
 
 public machine assignment(
@@ -79,6 +88,8 @@ data Frame [copy] {
     // The prefix restriction lasts only for the current operand.
     family: Family;
     prefixed: bool8;
+    // Active prefix ++ / -- awaiting a simple assignment target.
+    updating: bool8;
     // The middle arm must end at a colon at this exact depth.
     questions: u64;
 }
@@ -93,6 +104,12 @@ public data Result [copy] {
     case Invalid;
     case Limit;
     case Unmatched;
+}
+
+public data FinishResult [copy] {
+    case Ready;
+    case Invalid;
+    case Unsupported;
 }
 
 machine present(
@@ -121,6 +138,18 @@ public machine active(
     n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) && !(stack.chains[n - 1].family in Family::None)
 }
 
+public machine is_updating(
+    stack: @Stack,
+    calls: u64,
+    frames: u64,
+    funcs: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = stack.used;
+    n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) && stack.chains[n - 1].updating
+}
+
 public machine has_question(
     stack: @Stack,
     calls: u64,
@@ -133,25 +162,105 @@ public machine has_question(
     n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) && stack.chains[n - 1].questions > 0
 }
 
-// Report an incomplete conditional before discarding its frame.
-public machine finish(
+// Begin a prefix ++ or -- update expression. Rejects nested prefix updates
+// (++ ++ x) and preserves `prefixed` so `- ++x ** 2` stays invalid while
+// `++x ** 2` remains valid per ES2016 UpdateExpression ** ExponentiationExpression.
+public machine start_update(
     stack: @mutable Stack,
     calls: u64,
     frames: u64,
     funcs: u64
-) -> bool8
+) -> Result
     reaches none
 {
     let n: u64 = stack.used;
-    let complete: bool8 = match n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) {
+    let result: Result = match {
+        n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) ->
+            match stack.chains[n - 1].updating {
+                true -> Result::Invalid,
+                false -> {
+                    match stack.chains[n - 1].family in Family::None {
+                        true -> {
+                            stack.chains[n - 1].family = Family::Update;
+                        },
+                        false -> {}
+                    };
+                    stack.chains[n - 1].updating = true;
+                    Result::Ready
+                }
+            },
+        n >= stack.chains.length -> Result::Limit,
+        _ -> {
+            stack.chains[n] = Frame {
+                calls: calls,
+                frames: frames,
+                funcs: funcs,
+                family: Family::Update,
+                prefixed: false,
+                updating: true,
+                questions: 0
+            };
+            stack.used = n + 1;
+            Result::Ready
+        }
+    };
+    result
+}
+
+// Validate and close any pending prefix ++/-- target before a binary operator or ?/:.
+// target_kind: 1 = Reference/LeadingLet (valid), 2 = Call (legacy web compat), 0 = invalid.
+public machine close_update(
+    stack: @mutable Stack,
+    calls: u64,
+    frames: u64,
+    funcs: u64,
+    target_kind: u8
+) -> FinishResult
+    reaches none
+{
+    let n: u64 = stack.used;
+    let result: FinishResult = match n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) && stack.chains[n - 1].updating {
+        false -> FinishResult::Ready,
+        true ->
+            match target_kind {
+                1 -> {
+                    stack.chains[n - 1].updating = false;
+                    FinishResult::Ready
+                },
+                2 -> FinishResult::Unsupported,
+                _ -> FinishResult::Invalid
+            }
+    };
+    result
+}
+
+// Report an incomplete conditional or invalid prefix update target before discarding the frame.
+public machine finish_with_target(
+    stack: @mutable Stack,
+    calls: u64,
+    frames: u64,
+    funcs: u64,
+    target_kind: u8
+) -> FinishResult
+    reaches none
+{
+    let n: u64 = stack.used;
+    let result: FinishResult = match n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) {
         true -> {
             let ready: bool8 = stack.chains[n - 1].questions == 0;
+            let updating: bool8 = stack.chains[n - 1].updating;
             stack.used = n - 1;
-            ready
+            match {
+                !ready -> FinishResult::Invalid,
+                !updating -> FinishResult::Ready,
+                target_kind == 1 -> FinishResult::Ready,
+                target_kind == 2 -> FinishResult::Unsupported,
+                _ -> FinishResult::Invalid
+            }
         },
-        false -> true
+        false -> FinishResult::Ready
     };
-    complete
+    result
 }
 
 public machine extend(
@@ -168,6 +277,7 @@ public machine extend(
         n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) -> {
             let current: Family = stack.chains[n - 1].family;
             match {
+                (next in Family::Prefix) && stack.chains[n - 1].updating -> Result::Invalid,
                 current in Family::None -> {
                     stack.chains[n - 1].family = next;
                     stack.chains[n - 1].prefixed = next in Family::Prefix;
@@ -199,6 +309,7 @@ public machine extend(
                 funcs: funcs,
                 family: next,
                 prefixed: next in Family::Prefix,
+                updating: false,
                 questions: 0
             };
             stack.used = n + 1;
@@ -233,6 +344,7 @@ public machine branch(
                     };
                     stack.chains[n - 1].family = Family::None;
                     stack.chains[n - 1].prefixed = false;
+                    stack.chains[n - 1].updating = false;
                     Result::Ready
                 }
             }
@@ -246,6 +358,7 @@ public machine branch(
                 funcs: funcs,
                 family: Family::None,
                 prefixed: false,
+                updating: false,
                 questions: 1
             };
             stack.used = n + 1;
