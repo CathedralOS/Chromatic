@@ -161,6 +161,26 @@ data BoxSizingSlot [copy] {
     specificity: u64;
 }
 
+public data Overflow [copy] {
+    case Visible;
+    case Hidden;
+    case Clip;
+}
+
+data SpecifiedOverflow [copy] {
+    case Unset;
+    case Inherit;
+    case Visible;
+    case Hidden;
+    case Clip;
+}
+
+data OverflowSlot [copy] {
+    value: SpecifiedOverflow;
+    important: bool8;
+    specificity: u64;
+}
+
 public data BorderStyle [copy] {
     case None;
     case Solid;
@@ -191,6 +211,8 @@ public data Winners [copy] {
     flex_shrink: NumberSlot;
     flex_basis: Dimension;
     box_sizing: BoxSizingSlot;
+    overflow_x: OverflowSlot;
+    overflow_y: OverflowSlot;
     font: FontSlot;
     width: Dimension;
     min_width: Dimension;
@@ -235,6 +257,8 @@ public data Style [copy] {
     flex_shrink: u32;
     flex_basis: |size|::Length;
     box_sizing: BoxSizing;
+    overflow_x: Overflow;
+    overflow_y: Overflow;
     face: Face;
     width: |size|::Length;
     min_width: |size|::Length;
@@ -648,6 +672,119 @@ machine box_sizing(
         }
     };
     valid
+}
+
+machine parse_overflow_component(
+    token: @[u8]
+) -> SpecifiedOverflow
+    reaches none
+{
+    let value: SpecifiedOverflow = match {
+        equal(token, "visible") -> SpecifiedOverflow::Visible,
+        equal(token, "hidden") -> SpecifiedOverflow::Hidden,
+        equal(token, "clip") -> SpecifiedOverflow::Clip,
+        _ -> SpecifiedOverflow::Unset
+    };
+    value
+}
+
+machine parse_overflow_single(
+    token: @[u8]
+) -> SpecifiedOverflow
+    reaches none
+{
+    let value: SpecifiedOverflow = match {
+        equal(token, "visible") || equal(token, "initial") || equal(token, "unset") -> SpecifiedOverflow::Visible,
+        equal(token, "hidden") -> SpecifiedOverflow::Hidden,
+        equal(token, "clip") -> SpecifiedOverflow::Clip,
+        equal(token, "inherit") -> SpecifiedOverflow::Inherit,
+        _ -> SpecifiedOverflow::Unset
+    };
+    value
+}
+
+machine apply_overflow(
+    slot: @mutable OverflowSlot,
+    value: SpecifiedOverflow,
+    important: bool8
+)
+    reaches none
+{
+    match slot.important && !important {
+        true -> {},
+        false -> {
+            slot.value = value;
+            slot.important = important;
+        }
+    };
+}
+
+machine overflow_side(
+    slot: @mutable OverflowSlot,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: SpecifiedOverflow = parse_overflow_single(token);
+    let valid: bool8 = match value in SpecifiedOverflow::Unset {
+        true -> false,
+        false -> {
+            apply_overflow(slot, value, important);
+            true
+        }
+    };
+    valid
+}
+
+// CSS Overflow 3: overflow shorthand takes 1 or 2 axis keywords atomically.
+// CSS-wide keywords (inherit/initial/unset) are valid only as a single token.
+machine overflow_shorthand(
+    winners: @mutable Winners,
+    input: @[u8],
+    first: @[u8],
+    rest: u64
+) -> bool8
+    requires rest <= input.length
+    reaches none
+{
+    let ok: bool8 = match {
+        first.length == 0 -> false,
+        rest == input.length || input[rest] == 33 -> {
+            let important: bool8 = rest < input.length;
+            let value: SpecifiedOverflow = parse_overflow_single(first);
+            match {
+                (value in SpecifiedOverflow::Unset) || (important && !priority(input, rest)) -> false,
+                _ -> {
+                    apply_overflow(@mutable winners.overflow_x, value, important);
+                    apply_overflow(@mutable winners.overflow_y, value, important);
+                    true
+                }
+            }
+        },
+        _ -> {
+            let first_val: SpecifiedOverflow = parse_overflow_component(first);
+            let second_end: u64 = |syntax|::value_end(input, rest);
+            let after_second: u64 = |syntax|::skip(input, second_end);
+            let second_val: SpecifiedOverflow = parse_overflow_component(@input[rest..second_end]);
+            match {
+                (first_val in SpecifiedOverflow::Unset) || second_end == rest || (second_val in SpecifiedOverflow::Unset) -> false,
+                after_second == input.length || input[after_second] == 33 -> {
+                    let important: bool8 = after_second < input.length;
+                    match important && !priority(input, after_second) {
+                        true -> false,
+                        false -> {
+                            apply_overflow(@mutable winners.overflow_x, first_val, important);
+                            apply_overflow(@mutable winners.overflow_y, second_val, important);
+                            true
+                        }
+                    }
+                },
+                _ -> false
+            }
+        }
+    };
+    ok
 }
 
 machine apply_padding(
@@ -1655,6 +1792,7 @@ machine declaration(
             let important: bool8 = rest < input.length;
             match {
                 equal(property, "font") -> fixture_font(@mutable winners.font, input, token, rest),
+                equal(property, "overflow") -> overflow_shorthand(winners, input, token, rest),
                 equal(property, "margin") -> margin_shorthand(winners, input, token, rest),
                 equal(property, "padding") -> padding_shorthand(winners, input, token, rest),
                 equal(property, "gap") -> gap_shorthand(winners, input, token, rest),
@@ -1712,6 +1850,8 @@ machine declaration(
                 equal(property, "flex-shrink") -> flex_number(@mutable winners.flex_shrink, token, 1000000, important),
                 equal(property, "flex-basis") -> dimension(@mutable winners.flex_basis, token, important),
                 equal(property, "box-sizing") -> box_sizing(@mutable winners.box_sizing, token, important),
+                equal(property, "overflow-x") -> overflow_side(@mutable winners.overflow_x, token, important),
+                equal(property, "overflow-y") -> overflow_side(@mutable winners.overflow_y, token, important),
                 equal(property, "width") -> dimension(@mutable winners.width, token, important),
                 equal(property, "min-width") -> dimension(@mutable winners.min_width, token, important),
                 equal(property, "max-width") -> dimension_max(@mutable winners.max_width, token, important),
@@ -1918,6 +2058,23 @@ machine offer_border_style(
     };
 }
 
+machine offer_overflow(
+    current: @mutable OverflowSlot,
+    candidate: OverflowSlot,
+    specificity: u64
+)
+    reaches none
+{
+    match !(candidate.value in SpecifiedOverflow::Unset) && outranks(candidate.important, specificity, current.important, current.specificity) {
+        true -> {
+            current.value = candidate.value;
+            current.important = candidate.important;
+            current.specificity = specificity;
+        },
+        false -> {}
+    };
+}
+
 machine offer_number(
     current: @mutable NumberSlot,
     candidate: NumberSlot,
@@ -2011,6 +2168,20 @@ machine resolve_border_style(
     }
 }
 
+machine resolve_overflow(
+    value: SpecifiedOverflow,
+    parent: Overflow
+) -> Overflow
+    reaches none
+{
+    transition value {
+        SpecifiedOverflow::Hidden -> Overflow::Hidden,
+        SpecifiedOverflow::Clip -> Overflow::Clip,
+        SpecifiedOverflow::Inherit -> parent,
+        _ -> Overflow::Visible
+    }
+}
+
 public machine cascade(
     winners: @mutable Winners,
     rule: Winners,
@@ -2091,6 +2262,8 @@ public machine cascade(
         },
         false -> {}
     };
+    offer_overflow(@mutable winners.overflow_x, rule.overflow_x, specificity);
+    offer_overflow(@mutable winners.overflow_y, rule.overflow_y, specificity);
     offer_color(@mutable winners.foreground, rule.foreground, specificity);
     offer_color(@mutable winners.background, rule.background, specificity);
     offer_size(@mutable winners.width, rule.width, specificity);
@@ -2148,6 +2321,12 @@ machine finish_margin(
         SpecifiedBoxSizing::Inherit -> parent.box_sizing,
         _ -> BoxSizing::ContentBox
     };
+    let resolved_overflow_x: Overflow = resolve_overflow(winners.overflow_x.value, parent.overflow_x);
+    let resolved_overflow_y: Overflow = resolve_overflow(winners.overflow_y.value, parent.overflow_y);
+    // CSS Overflow 3 section 3.1: pairing hidden with visible computes the
+    // visible axis to auto, which requires scrollbar handling and fails closed.
+    let mixed_auto: bool8 = ((resolved_overflow_x in Overflow::Hidden) && (resolved_overflow_y in Overflow::Visible)) || ((resolved_overflow_x in Overflow::Visible)
+        && (resolved_overflow_y in Overflow::Hidden));
     let top_style: BorderStyle = resolve_border_style(winners.border_top_style.value, parent.border_top_style);
     let right_style: BorderStyle = resolve_border_style(winners.border_right_style.value, parent.border_right_style);
     let bottom_style: BorderStyle = resolve_border_style(winners.border_bottom_style.value, parent.border_bottom_style);
@@ -2165,6 +2344,8 @@ machine finish_margin(
             flex_shrink: |size|::resolve_number(winners.flex_shrink.value, parent.flex_shrink, 1000000),
             flex_basis: |size|::resolve(winners.flex_basis.value, parent.flex_basis),
             box_sizing: resolved_sizing,
+            overflow_x: resolved_overflow_x,
+            overflow_y: resolved_overflow_y,
             face: match winners.font.value in Face::Default {
                 true -> parent.face,
                 false -> winners.font.value
@@ -2198,7 +2379,7 @@ machine finish_margin(
             foreground: foreground,
             background: background
         },
-        rejected: !ok
+        rejected: !ok || mixed_auto
     }
 }
 
