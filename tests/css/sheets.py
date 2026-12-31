@@ -231,7 +231,7 @@ class EmbeddedRules(unittest.TestCase):
 
     def test_unsupported_sheets_emit_nothing(self):
         invalid = [
-            "div{", "div", "}div{color:red}", "div{width:25%}", "div{color:prose}",
+            "div{", "div", "}div{color:red}", "div{width:25em}", "div{color:prose}",
             "div{.red{color:red}}", "@media all{div{height:2px}}", "@import 'x';",
             ":is(.x, :root){color:blue}", "div:not(){color:red}", "div:is(.x > .y){color:red}",
             ":where(::before){color:red}", "div:is(.x{color:red}", "div:not(:checked){color:red}",

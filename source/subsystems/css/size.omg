@@ -2,9 +2,13 @@ use subsystems/css/syntax.omg;
 
 // The first layout path uses 64 subpixels per CSS pixel. Keep Auto
 // distinguishable from a definite zero until a containing block exists.
+// Relative units store millionths of 1%, 1vw, or 1vh up to MAX_RELATIVE.
 public data Length [copy] {
     case Auto;
     case Fixed(units: u32);
+    case Percent(millionths: u32);
+    case Vw(millionths: u32);
+    case Vh(millionths: u32);
 }
 
 public data Specified [copy] {
@@ -15,6 +19,18 @@ public data Specified [copy] {
 
 // Blink's largest observed integral CSS px width on the pinned revision.
 const MAX_PX: u32 = 33554428;
+
+// Cap relative units at 4000% / 4000vw / 4000vh so scaled millionths fit in u32
+// and multiply safely by any layout coordinate <= 2147483647 without overflow.
+const MAX_RELATIVE: u32 = 4000;
+
+data Unit [copy] {
+    case None;
+    case Px;
+    case Percent;
+    case Vw;
+    case Vh;
+}
 
 data Decimal {
     whole: u32;
@@ -28,17 +44,34 @@ data Decimal {
 machine finish(
     value: @Decimal,
     negative: bool8,
-    unit: bool8
+    unit: Unit
 ) -> Specified
     reaches none
 {
     let result: Specified = match {
-        !value.seen || (value.nonzero && (negative || !unit)) -> Specified::Invalid,
-        value.whole >= MAX_PX -> Specified::Explicit { length: Length::Fixed { units: MAX_PX * 64 } },
-        value.millionths >= 1000000 -> Specified::Invalid,
+        !value.seen || (value.nonzero && negative) || value.millionths >= 1000000 -> Specified::Invalid,
+        unit in Unit::None ->
+            match value.nonzero {
+                true -> Specified::Invalid,
+                false -> Specified::Explicit { length: Length::Fixed { units: 0 } }
+            },
+        unit in Unit::Px ->
+            match value.whole >= MAX_PX {
+                true -> Specified::Explicit { length: Length::Fixed { units: MAX_PX * 64 } },
+                false -> {
+                    let units: u32 = value.whole * 64 + value.millionths / 15625;
+                    Specified::Explicit { length: Length::Fixed { units: units } }
+                }
+            },
+        value.whole > MAX_RELATIVE || (value.whole == MAX_RELATIVE && value.millionths > 0) -> Specified::Invalid,
         _ -> {
-            let units: u32 = value.whole * 64 + value.millionths / 15625;
-            Specified::Explicit { length: Length::Fixed { units: units } }
+            let scaled: u32 = value.whole * 1000000 + value.millionths;
+            match unit {
+                Unit::Percent -> Specified::Explicit { length: Length::Percent { millionths: scaled } },
+                Unit::Vw -> Specified::Explicit { length: Length::Vw { millionths: scaled } },
+                Unit::Vh -> Specified::Explicit { length: Length::Vh { millionths: scaled } },
+                _ -> Specified::Invalid
+            }
         }
     };
     result
@@ -51,7 +84,7 @@ machine decimal(
     input: @[u8],
     cursor: u64,
     negative: bool8,
-    unit: bool8
+    unit: Unit
 ) -> Specified
     requires cursor <= input.length
     terminates by input.length - cursor
@@ -91,22 +124,33 @@ machine numeric(
     reaches none
 {
     let length: u64 = input.length;
+    let percent: bool8 = length >= 1 && input[length - 1] == 37;
     let px: bool8 = length >= 2 && (input[length - 2] == 80 || input[length - 2] == 112) && (input[length - 1] == 88 || input[length - 1] == 120);
-    let stop: u64 = match px && length >= 2 {
-        true -> length - 2,
-        false -> length
+    let vw: bool8 = length >= 2 && (input[length - 2] == 86 || input[length - 2] == 118) && (input[length - 1] == 87 || input[length - 1] == 119);
+    let vh: bool8 = length >= 2 && (input[length - 2] == 86 || input[length - 2] == 118) && (input[length - 1] == 72 || input[length - 1] == 104);
+    let unit: Unit = match {
+        percent -> Unit::Percent,
+        px -> Unit::Px,
+        vw -> Unit::Vw,
+        vh -> Unit::Vh,
+        _ -> Unit::None
+    };
+    let stop: u64 = match {
+        percent && length >= 1 -> length - 1,
+        (px || vw || vh) && length >= 2 -> length - 2,
+        _ -> length
     };
     mutable value: Decimal;
     value.scale = 100000;
     let result: Specified = match {
         stop == 0 || stop > length -> Specified::Invalid,
-        input[0] == 43 || input[0] == 45 -> decimal(@mutable value, @input[..stop], 1, input[0] == 45, px),
-        _ -> decimal(@mutable value, @input[..stop], 0, false, px)
+        input[0] == 43 || input[0] == 45 -> decimal(@mutable value, @input[..stop], 1, input[0] == 45, unit),
+        _ -> decimal(@mutable value, @input[..stop], 0, false, unit)
     };
     result
 }
 
-// One unescaped token for a non-negative length or unitless zero.
+// One unescaped token for a non-negative length, percentage, or unitless zero.
 public machine parse_length(
     input: @[u8]
 ) -> Specified
@@ -294,20 +338,15 @@ public machine parse_border_width(
 
 public machine resolve_zero(
     value: Specified,
-    parent: u32
-) -> u32
+    parent: Length
+) -> Length
     reaches none
 {
-    let result: u32 = match value {
-        Specified::Explicit { length } ->
-            match length {
-                Length::Fixed { units } -> units,
-                Length::Auto -> 0
-            },
+    transition value {
+        Specified::Explicit { length } -> length,
         Specified::Inherit -> parent,
-        Specified::Invalid -> 0
-    };
-    result
+        Specified::Invalid -> Length::Fixed { units: 0 }
+    }
 }
 
 // CSS Backgrounds 3 section 4.3: computed border-width is 0 when border-style
@@ -326,7 +365,7 @@ public machine resolve_border_width(
                 Specified::Explicit { length } ->
                     match length {
                         Length::Fixed { units } -> units,
-                        Length::Auto -> 192
+                        _ -> 192
                     },
                 Specified::Inherit -> parent,
                 Specified::Invalid -> 192

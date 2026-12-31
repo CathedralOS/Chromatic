@@ -118,8 +118,21 @@ class BackgroundTests(unittest.TestCase):
                 expected[offset:offset + 3] = RED
         self.assertEqual(pixels, bytes(expected))
 
+    def test_relative_and_viewport_units_paint(self):
+        pixels = paint("<html style='height:100%'><body style='margin:0;height:100%'>"
+                       "<div style='width:50%;height:10vh;margin:5% auto;background-color:blue'>"
+                       "<div style='width:50%;height:50%;background-color:red'></div></div></body></html>")
+        # Blue: x=[200,600), y=[40,100). Red: x=[200,400), y=[40,70).
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(40, 100):
+            for x in range(200, 600):
+                color = RED if y < 70 and x < 400 else BLUE
+                offset = (y * WIDTH + x) * 3
+                expected[offset:offset + 3] = color
+        self.assertEqual(pixels, bytes(expected))
+
     def test_reject_without_output(self):
-        for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50%'>",
+        for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
                        DOCTYPE + "<div style='margin:-2px'>",
                        DOCTYPE + "<div style='padding:-2px'>",
                        DOCTYPE + "<div style='box-sizing:invalid'>",

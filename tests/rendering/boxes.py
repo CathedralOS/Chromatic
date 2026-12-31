@@ -208,6 +208,51 @@ class BlockTests(unittest.TestCase):
             ["div", 1664, 1152, 47872, 640],
         ])
 
+    def test_relative_and_viewport_units(self):
+        source = DOCTYPE + """
+            <style>
+              html { height: 100% }
+              body { margin: 0; height: 50% }
+              main { width: 50%; height: 50%; margin: 5% auto; padding: 2vw; box-sizing: border-box; border: 4px solid red }
+              main > div { width: 50%; height: 50% }
+              section { width: 33.33%; height: 10vh; padding: 5% }
+              section > div { padding: inherit; height: 50% }
+              section > div > div { height: 20px }
+            </style>
+            <main><div></div></main>
+            <section><div><div></div></div></section>"""
+        # Viewport is 800x600 (51200x38400).
+        # html: 800x600; body: 800x300, y=40 (main 5% of 800px = 40px top margin collapses with body).
+        # main: x=200, y=40, w=400 (border-box), h=150 (50% of 300), content_w=400-32-8=360, content_h=150-32-8=110.
+        # main>div: x=220, y=60, w=180 (50% of 360), h=55 (50% of 110).
+        # section: x=0, y=230 (40+150+40), w=floor(33.33%*800)=266.625 (17064) + 2*40px (5% of 800) = 346.625 (22184),
+        #          h=60 (10vh) + 80 (padding) = 140 (8960), content_w=17064, content_h=3840.
+        # section>div: x=40 (2560), y=270 (17280), padding=5% of 17064=853 subpx, w=17064,
+        #              h=50% of 3840 (1920) + 2*853 (1706) = 3626.
+        # section>div>div: x=2560+853=3413, y=17280+853=18133, w=17064-1706=15358, h=1280.
+        expected = [
+            ["html", 0, 0, 51200, 38400],
+            ["body", 0, 2560, 51200, 19200],
+            ["main", 12800, 2560, 25600, 9600],
+            ["div", 14080, 3840, 11520, 3520],
+            ["section", 0, 14720, 22184, 8960],
+            ["div", 2560, 17280, 17064, 3626],
+            ["div", 3413, 18133, 15358, 1280],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+        # Percentage height inside an auto-height parent behaves as auto, including bottom margin collapsing.
+        self.assertEqual(boxes(DOCTYPE + "<body style='margin:0'>"
+                               "<div style='height:50%'><div style='height:20px;margin-bottom:30px'></div></div>"
+                               "<div style='height:10px;margin-top:10px'></div></body>"), [
+            ["html", 0, 0, 51200, 3840],
+            ["body", 0, 0, 51200, 3840],
+            ["div", 0, 0, 51200, 1280],
+            ["div", 0, 0, 51200, 1280],
+            ["div", 0, 3200, 51200, 640],
+        ])
+
     def test_unsupported(self):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
@@ -218,15 +263,17 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<link rel=stylesheet disabled type=text/plain>",
                        DOCTYPE + "<link rel=stylesheet>", DOCTYPE + "<link>", "<div>", "<!doctype svg>", DOCTYPE + "visible text",
                        DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>@media print{div{}}</style>",
-                       DOCTYPE + "<div style='margin:-1px'>", DOCTYPE + "<div style='margin:10%'>",
+                       DOCTYPE + "<div style='margin:-1px'>", DOCTYPE + "<div style='margin:10em'>",
                        DOCTYPE + "<div style='margin:inherit 5px'>", DOCTYPE + "<div style='margin:1px 2px 3px 4px 5px'>",
-                       DOCTYPE + "<div style='height:20%'>",
+                       DOCTYPE + "<div style='height:20rem'>", DOCTYPE + "<div style='width:5000%'>",
+                       DOCTYPE + "<div style='width:-5vw'>", DOCTYPE + "<div style='height:calc(10px + 5px)'>",
                        DOCTYPE + "<div style='padding:-1px'>", DOCTYPE + "<div style='padding:auto'>",
-                       DOCTYPE + "<div style='padding:10%'>", DOCTYPE + "<div style='padding:inherit 5px'>",
+                       DOCTYPE + "<div style='padding:10em'>", DOCTYPE + "<div style='padding:inherit 5px'>",
                        DOCTYPE + "<div style='padding:1px 2px 3px 4px 5px'>",
                        DOCTYPE + "<div style='box-sizing:padding-box'>",
                        DOCTYPE + "<div style='border-style:dashed'>",
                        DOCTYPE + "<div style='border-width:-1px'>",
+                       DOCTYPE + "<div style='border-width:10%'>",
                        DOCTYPE + "<div style='border:1px 2px solid red'>",
                        DOCTYPE + "<div style='border-top:solid solid'>"):
             with self.subTest(source=source):
