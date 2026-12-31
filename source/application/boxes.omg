@@ -5,6 +5,7 @@ use application/trace.omg;
 use subsystems/dom/tree.omg;
 use subsystems/css/computed.omg;
 use subsystems/layout/blocks.omg;
+use subsystems/graphics/image_table.omg;
 use {system}/virtual_memory/dynamic_buffer.omg as buffer;
 use {system}/virtual_memory/virtual_memory.omg;
 use {omega}/language/core/authority/process_authority.omg as process;
@@ -56,6 +57,8 @@ machine present(
     rows: @[|computed|::Row],
     boxes: @mutable [|blocks|::Box],
     glyphs: @mutable [|lines|::Glyph],
+    images: @|image_table|::Table,
+    rgba_pool: @[u8],
     mode: |output|::Output
 ) -> i32
     reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
@@ -66,7 +69,107 @@ machine present(
         rows.length == 0 -> 70,
         !|blocks|::layout(store, rows, boxes, |screenshot|::WIDTH * 64, |screenshot|::HEIGHT * 64, glyphs) -> 65,
         (mode in |output|::Output::Boxes) || (mode in |output|::Output::AhemBoxes) -> print_rows(nodes, bytes, rows, boxes, rows[0].next, nodes.length),
-        _ -> |screenshot|::render(nodes, rows, boxes, glyphs, mode in |output|::Output::Session)
+        _ -> |screenshot|::render_with_images(nodes, rows, boxes, glyphs, images, rgba_pool, mode in |output|::Output::Session)
+    };
+    code
+}
+
+machine present_with_fixture(
+    store: @|tree|::Store,
+    rows: @[|computed|::Row],
+    boxes: @mutable [|blocks|::Box],
+    images: @|image_table|::Table,
+    rgba_pool: @[u8],
+    mode: |output|::Output
+) -> i32
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let fixture: bool8 = (mode in |output|::Output::AhemBoxes) || (mode in |output|::Output::AhemPng);
+    let code: i32 = match fixture {
+        false -> {
+            mutable empty: [|lines|::Glyph; 1];
+            present(store, rows, boxes, @mutable empty[..0], images, rgba_pool, mode)
+        },
+        true ->
+            match |buffer|::allocate_zeroed::<|lines|::Glyph>(|lines|::LIMIT) {
+                |buffer|::CreateOutcome::Failed -> 71,
+                |buffer|::CreateOutcome::Ok { buffer as ink } -> {
+                    mutable storage: |buffer|::DynamicBuffer<|lines|::Glyph> = move ink;
+                    let glyphs: @mutable [|lines|::Glyph] = |buffer|::as_mut_slice::<|lines|::Glyph>(@mutable storage);
+                    let result: i32 = present(store, rows, boxes, glyphs, images, rgba_pool, mode);
+                    |buffer|::release::<|lines|::Glyph>(move storage);
+                    result
+                }
+            }
+    };
+    code
+}
+
+machine decode_and_present(
+    store: @|tree|::Store,
+    rows: @[|computed|::Row],
+    boxes: @mutable [|blocks|::Box],
+    mode: |output|::Output
+) -> i32
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let code: i32 = match !|image_table|::has_images(store) {
+        true -> {
+            mutable empty_table: |image_table|::Table;
+            mutable empty_pool: [u8; 1];
+            present_with_fixture(store, rows, boxes, @empty_table, @empty_pool[..0], mode)
+        },
+        false ->
+            match |buffer|::allocate_zeroed::<u8>(|image_table|::DEFAULT_POOL_BYTES) {
+                |buffer|::CreateOutcome::Failed -> 71,
+                |buffer|::CreateOutcome::Ok { buffer as owned_pool } -> {
+                    mutable pool_buf: |buffer|::DynamicBuffer<u8> = move owned_pool;
+                    let rgba_pool: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable pool_buf);
+                    let status: i32 = match |buffer|::allocate_zeroed::<u8>(|image_table|::DEFAULT_PNG_SCRATCH) {
+                        |buffer|::CreateOutcome::Failed -> 71,
+                        |buffer|::CreateOutcome::Ok { buffer as owned_png } -> {
+                            mutable png_buf: |buffer|::DynamicBuffer<u8> = move owned_png;
+                            let png_scratch: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable png_buf);
+                            let s1: i32 = match |buffer|::allocate_zeroed::<u8>(|image_table|::DEFAULT_IDAT_SCRATCH) {
+                                |buffer|::CreateOutcome::Failed -> 71,
+                                |buffer|::CreateOutcome::Ok { buffer as owned_idat } -> {
+                                    mutable idat_buf: |buffer|::DynamicBuffer<u8> = move owned_idat;
+                                    let idat_scratch: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable idat_buf);
+                                    let s2: i32 = match |buffer|::allocate_zeroed::<u8>(|image_table|::DEFAULT_RAW_SCRATCH) {
+                                        |buffer|::CreateOutcome::Failed -> 71,
+                                        |buffer|::CreateOutcome::Ok { buffer as owned_raw } -> {
+                                            mutable raw_buf: |buffer|::DynamicBuffer<u8> = move owned_raw;
+                                            let raw_scratch: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable raw_buf);
+                                            mutable img_table: |image_table|::Table;
+                                            let decoded: |image_table|::DecodeStatus = |image_table|::decode_document(
+                                                store,
+                                                rows,
+                                                boxes,
+                                                @mutable img_table,
+                                                rgba_pool,
+                                                png_scratch,
+                                                idat_scratch,
+                                                raw_scratch
+                                            );
+                                            |buffer|::release::<u8>(move raw_buf);
+                                            match decoded {
+                                                |image_table|::DecodeStatus::Ok -> present_with_fixture(store, rows, boxes, @img_table, @rgba_pool[..], mode),
+                                                _ -> 65
+                                            }
+                                        }
+                                    };
+                                    |buffer|::release::<u8>(move idat_buf);
+                                    s2
+                                }
+                            };
+                            |buffer|::release::<u8>(move png_buf);
+                            s1
+                        }
+                    };
+                    |buffer|::release::<u8>(move pool_buf);
+                    status
+                }
+            }
     };
     code
 }
@@ -84,25 +187,7 @@ public machine document(
         |buffer|::CreateOutcome::Ok { buffer as owned } -> {
             mutable table: |buffer|::DynamicBuffer<|blocks|::Box> = move owned;
             let boxes: @mutable [|blocks|::Box] = |buffer|::as_mut_slice::<|blocks|::Box>(@mutable table);
-            let fixture: bool8 = (mode in |output|::Output::AhemBoxes) || (mode in |output|::Output::AhemPng);
-            let code: i32 = match fixture {
-                false -> {
-                    mutable empty: [|lines|::Glyph; 1];
-                    present(store, rows, boxes, @mutable empty[..0], mode)
-                },
-                true -> {
-                    match |buffer|::allocate_zeroed::<|lines|::Glyph>(|lines|::LIMIT) {
-                        |buffer|::CreateOutcome::Failed -> 71,
-                        |buffer|::CreateOutcome::Ok { buffer as ink } -> {
-                            mutable storage: |buffer|::DynamicBuffer<|lines|::Glyph> = move ink;
-                            let glyphs: @mutable [|lines|::Glyph] = |buffer|::as_mut_slice::<|lines|::Glyph>(@mutable storage);
-                            let result: i32 = present(store, rows, boxes, glyphs, mode);
-                            |buffer|::release::<|lines|::Glyph>(move storage);
-                            result
-                        }
-                    }
-                }
-            };
+            let code: i32 = decode_and_present(store, rows, boxes, mode);
             |buffer|::release::<|blocks|::Box>(move table);
             code
         }

@@ -743,6 +743,86 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(px(205, 25), b"\xff\xff\x00")  # scaled interior at x=204..284
         self.assertEqual(px(360, 30), b"\xff\xff\xff")  # scale(0) box suppressed
 
+    def test_img_replaced_paint(self):
+        import base64
+        import struct
+        import zlib
+
+        def chunk(kind, payload):
+            crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+            return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+        def make_png_url(w, h, bit_depth, color_type, raw_rows, *, plte=None, trns=None):
+            raw = b"".join(b"\x00" + r for r in raw_rows)
+            parts = [
+                b"\x89PNG\r\n\x1a\n",
+                chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, bit_depth, color_type, 0, 0, 0)),
+            ]
+            if plte is not None:
+                parts.append(chunk(b"PLTE", plte))
+            if trns is not None:
+                parts.append(chunk(b"tRNS", trns))
+            parts.append(chunk(b"IDAT", zlib.compress(raw)))
+            parts.append(chunk(b"IEND", b""))
+            return "data:image/png;base64," + base64.b64encode(b"".join(parts)).decode()
+
+        # 2x1 RGBA PNG: left=red(255,0,0,255), right=blue(0,0,255,255)
+        url_2x1 = make_png_url(2, 1, 8, 6, [bytes([255, 0, 0, 255, 0, 0, 255, 255])])
+        # 2x1 semi-transparent RGBA PNG: left=(200,100,50,128), right=(0,0,0,0)
+        url_alpha = make_png_url(2, 1, 8, 6, [bytes([200, 100, 50, 128, 0, 0, 0, 0])])
+        # 2x1 Indexed PNG with partial tRNS: idx 0 = (0,255,0,0) transparent, idx 1 = (10,20,30,255) opaque
+        url_indexed = make_png_url(2, 1, 8, 3, [bytes([0, 1])], plte=bytes([0, 255, 0, 10, 20, 30]), trns=bytes([0]))
+
+        pixels = paint(
+            "<style>body{margin:0;background:rgb(40,80,120)}img{display:block}</style>"
+            # y=0..4: 2x1 upscaled to 8x4 (exact Skia bilinear ramp verified 0-pixel-diff against Chrome 158)
+            f'<img style="width:8px;height:4px" src="{url_2x1}">'
+            # y=4..5: 1:1 alpha composited over rgb(40,80,120) -> (120,90,85) and untouched (40,80,120)
+            f'<img src="{url_alpha}">'
+            # y=5..6: Indexed + partial tRNS: x=0 transparent -> (40,80,120), x=1 opaque -> (10,20,30)
+            f'<img src="{url_indexed}">'
+            # y=6..26: rounded 20x20 red/blue image with 2px black border and 6px radius (corners clipped!)
+            f'<img style="width:20px;height:20px;border:2px solid #000;border-radius:6px" src="{url_2x1}">'
+            # y=30..34: visibility:hidden must not paint
+            f'<img style="position:absolute;left:40px;top:30px;width:8px;height:4px;visibility:hidden" src="{url_2x1}">'
+            # y=30..34 at x=60..64: opacity:0.5 red/blue over rgb(40,80,120)
+            f'<img style="position:absolute;left:60px;top:30px;width:4px;height:4px;opacity:0.5" src="{url_2x1}">'
+        )
+        def px(x, y):
+            o = (y * WIDTH + x) * 3
+            return pixels[o:o + 3]
+
+        # Exact Chrome 158 Skia bilinear ramp on row y=0..3:
+        expected_ramp = [
+            b"\xff\x00\x00", b"\xff\x00\x00", b"\xdf\x00\x1f", b"\x9f\x00\x5f",
+            b"\x5f\x00\x9f", b"\x1f\x00\xdf", b"\x00\x00\xff", b"\x00\x00\xff",
+        ]
+        for x, exp in enumerate(expected_ramp):
+            self.assertEqual(px(x, 0), exp)
+            self.assertEqual(px(x, 3), exp)
+        # Alpha over rgb(40,80,120):
+        self.assertEqual(px(0, 4), bytes([120, 90, 85]))
+        self.assertEqual(px(1, 4), bytes([40, 80, 120]))
+        # Indexed + partial tRNS:
+        self.assertEqual(px(0, 5), bytes([40, 80, 120]))
+        self.assertEqual(px(1, 5), bytes([10, 20, 30]))
+        # Rounded bordered img at y=6..30, x=0..24:
+        self.assertEqual(px(0, 6), bytes([40, 80, 120]))   # outer corner clipped to canvas
+        self.assertEqual(px(10, 6), b"\x00\x00\x00")       # top border
+        self.assertEqual(px(4, 15), b"\xff\x00\x00")       # left red interior
+        self.assertEqual(px(19, 15), b"\x00\x00\xff")      # right blue interior
+        # visibility:hidden suppressed:
+        self.assertEqual(px(42, 31), bytes([40, 80, 120]))
+        # opacity:0.5 red over rgb(40,80,120) -> ~(148,40,60):
+        r, g, b = px(60, 31)
+        self.assertTrue(146 <= r <= 149 and 39 <= g <= 41 and 59 <= b <= 61)
+
+        # Fail-closed refusal on remote img URL -> exit 65, zero output.
+        refused = invoke(DOCTYPE + '<img style="display:block" src="https://example.invalid/x.png">')
+        self.assertEqual(refused.returncode, 65)
+        self.assertEqual(refused.stdout, b"")
+
 
 if __name__ == "__main__":
     unittest.main()
+

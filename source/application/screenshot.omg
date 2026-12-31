@@ -6,6 +6,7 @@ use subsystems/css/computed.omg;
 use subsystems/layout/blocks.omg;
 use subsystems/graphics/paint_order.omg;
 use subsystems/graphics/png.omg;
+use subsystems/graphics/image_table.omg;
 use subsystems/graphics/raster.omg;
 use {system}/virtual_memory/dynamic_buffer.omg as buffer;
 use {system}/virtual_memory/virtual_memory.omg;
@@ -42,6 +43,8 @@ machine run_steps(
     styles: @[|computed|::Row],
     boxes: @[|blocks|::Box],
     glyphs: @[|lines|::Glyph],
+    images: @|image_table|::Table,
+    rgba_pool: @[u8],
     steps: @[|paint_order|::Step],
     index: u64,
     pixels: @mutable [u8],
@@ -69,7 +72,7 @@ machine run_steps(
                                 true -> false,
                                 false ->
                                     match |raster|::copy_surface(@pixels[..], @mutable layers[start..stop]) {
-                                        true -> run_steps(styles, boxes, glyphs, steps, index + 1, pixels, layers, depth + 1, max_depth),
+                                        true -> run_steps(styles, boxes, glyphs, images, rgba_pool, steps, index + 1, pixels, layers, depth + 1, max_depth),
                                         false -> false
                                     }
                             }
@@ -83,7 +86,7 @@ machine run_steps(
                             let start: u64 = prev * surface_bytes;
                             let stop: u64 = start + surface_bytes;
                             match |raster|::blend_layer(pixels, @layers[start..stop], styles[step.id].style.opacity) {
-                                true -> run_steps(styles, boxes, glyphs, steps, index + 1, pixels, layers, prev, max_depth),
+                                true -> run_steps(styles, boxes, glyphs, images, rgba_pool, steps, index + 1, pixels, layers, prev, max_depth),
                                 false -> false
                             }
                         }
@@ -92,12 +95,12 @@ machine run_steps(
                     let step_ok: bool8 = match step.kind {
                         |paint_order|::Kind::Canvas -> |raster|::paint_canvas_box(styles, boxes, step.id, pixels, WIDTH, HEIGHT),
                         |paint_order|::Kind::BorderOnly -> |raster|::paint_border_only(styles, boxes, step.id, pixels, WIDTH, HEIGHT),
-                        |paint_order|::Kind::Box -> |raster|::paint_box(styles, boxes, step.id, pixels, WIDTH, HEIGHT),
+                        |paint_order|::Kind::Box -> |raster|::paint_box_with_images(styles, boxes, step.id, images, rgba_pool, pixels, WIDTH, HEIGHT),
                         |paint_order|::Kind::Text -> glyphs.length == 0 || |raster|::paint_ahem_box(styles, boxes, glyphs, step.id, pixels, WIDTH, HEIGHT),
                         _ -> false
                     };
                     match step_ok {
-                        true -> run_steps(styles, boxes, glyphs, steps, index + 1, pixels, layers, depth, max_depth),
+                        true -> run_steps(styles, boxes, glyphs, images, rgba_pool, steps, index + 1, pixels, layers, depth, max_depth),
                         false -> false
                     }
                 }
@@ -111,6 +114,8 @@ machine render_with_layers(
     styles: @[|computed|::Row],
     boxes: @[|blocks|::Box],
     glyphs: @[|lines|::Glyph],
+    images: @|image_table|::Table,
+    rgba_pool: @[u8],
     steps: @[|paint_order|::Step],
     pixels: @mutable [u8],
     max_depth: u64,
@@ -122,7 +127,7 @@ machine render_with_layers(
     let status: i32 = match max_depth == 0 {
         true -> {
             mutable empty: [u8; 1];
-            match !run_steps(styles, boxes, glyphs, steps, 0, pixels, @mutable empty[..0], 0, 0) {
+            match !run_steps(styles, boxes, glyphs, images, rgba_pool, steps, 0, pixels, @mutable empty[..0], 0, 0) {
                 true -> 70,
                 false -> write(pixels, framed)
             }
@@ -133,7 +138,7 @@ machine render_with_layers(
                 |buffer|::CreateOutcome::Ok { buffer as owned_layers } -> {
                     mutable layer_buf: |buffer|::DynamicBuffer<u8> = move owned_layers;
                     let layers: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable layer_buf);
-                    let painted: i32 = match !run_steps(styles, boxes, glyphs, steps, 0, pixels, layers, 0, max_depth) {
+                    let painted: i32 = match !run_steps(styles, boxes, glyphs, images, rgba_pool, steps, 0, pixels, layers, 0, max_depth) {
                         true -> 70,
                         false -> write(pixels, framed)
                     };
@@ -145,11 +150,13 @@ machine render_with_layers(
     status
 }
 
-public machine render(
+public machine render_with_images(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
     boxes: @[|blocks|::Box],
     glyphs: @[|lines|::Glyph],
+    images: @|image_table|::Table,
+    rgba_pool: @[u8],
     framed: bool8
 ) -> i32
     reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
@@ -174,7 +181,18 @@ public machine render(
                                     let pixels: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable surface);
                                     let painted: i32 = match !|raster|::clear(pixels, WIDTH, HEIGHT) {
                                         true -> 70,
-                                        false -> render_with_layers(styles, boxes, glyphs, @steps[..plan.count], pixels, plan.max_layer_depth, framed)
+                                        false ->
+                                            render_with_layers(
+                                                styles,
+                                                boxes,
+                                                glyphs,
+                                                images,
+                                                rgba_pool,
+                                                @steps[..plan.count],
+                                                pixels,
+                                                plan.max_layer_depth,
+                                                framed
+                                            )
                                     };
                                     |buffer|::release::<u8>(move surface);
                                     painted
@@ -187,4 +205,18 @@ public machine render(
             }
     };
     status
+}
+
+public machine render(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    glyphs: @[|lines|::Glyph],
+    framed: bool8
+) -> i32
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    mutable empty_table: |image_table|::Table;
+    mutable empty_pool: [u8; 1];
+    render_with_images(nodes, styles, boxes, glyphs, @empty_table, @empty_pool[..0], framed)
 }

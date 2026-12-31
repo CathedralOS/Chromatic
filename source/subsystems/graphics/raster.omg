@@ -5,6 +5,7 @@ use subsystems/css/computed.omg;
 use subsystems/layout/blocks.omg;
 use subsystems/graphics/gradient_paint.omg;
 use subsystems/graphics/shadow_paint.omg;
+use subsystems/graphics/image_table.omg;
 use subsystems/css/shadow.omg;
 use {omega}/language/core/float/float_operations.omg;
 
@@ -1433,13 +1434,387 @@ machine paint_box_shadows(
     };
 }
 
-machine paint_box_inner(
+machine empty_image_entry(
+) -> |image_table|::Entry
+    reaches none
+{
+    |image_table|::Entry {
+        valid: false,
+        node_id: 0,
+        width: 0,
+        height: 0,
+        rgba_offset: 0,
+        rgba_length: 0
+    }
+}
+
+machine clamp_sub_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a
+    reaches none
+{
+    transition a <= b {
+        true -> 0,
+        false -> a - b
+    }
+}
+
+machine floor_div_i64(
+    num: i64,
+    den: i64
+) -> i64
+    requires den > 0, num > - 4611686018427387904, num < 4611686018427387904
+    reaches none
+{
+    let q: i64 = num / den;
+    let r: i64 = num % den;
+    transition r < 0 {
+        true -> q - 1,
+        false -> q
+    }
+}
+
+machine sample_texel(
+    rgba: @[u8],
+    src_w: u64,
+    x: u64,
+    y: u64
+) -> Color
+    requires src_w > 0, src_w <= 4096, x < src_w, y <= 4096
+    reaches none
+{
+    let off: u64 = (y * src_w + x) * 4;
+    let res: Color = match rgba.length >= 4 && off <= rgba.length - 4 {
+        false -> Color { red: 0, green: 0, blue: 0, scale: 256 },
+        true -> {
+            let r: u32 = rgba[off] as u32;
+            let g: u32 = rgba[off + 1] as u32;
+            let b: u32 = rgba[off + 2] as u32;
+            let a: u32 = rgba[off + 3] as u32;
+            Color {
+                red: (r * a + 127u32) / 255u32,
+                green: (g * a + 127u32) / 255u32,
+                blue: (b * a + 127u32) / 255u32,
+                scale: 256u32 - a
+            }
+        }
+    };
+    res
+}
+
+machine bilerp_u32(
+    c00: u32,
+    c10: u32,
+    c01: u32,
+    c11: u32,
+    wx0: u32,
+    wx1: u32,
+    wy0: u32,
+    wy1: u32
+) -> u32
+    requires c00 <= 255, c10 <= 255, c01 <= 255, c11 <= 255, wx0 <= 256, wx1 <= 256, wy0 <= 256, wy1 <= 256
+    ensures result <= 255
+    reaches none
+{
+    let top: u32 = (c00 * wx0 + c10 * wx1) >> 8u32;
+    let bot: u32 = (c01 * wx0 + c11 * wx1) >> 8u32;
+    let val: u32 = (top * wy0 + bot * wy1) >> 8u32;
+    clamp_u32(val, 255u32)
+}
+
+// Skia-compatible 8-bit fixed-point premultiplied bilinear sampling.
+// Collapses to exact 1:1 texel lookup when fx == 0 and fy == 0.
+machine sample_bilinear(
+    rgba: @[u8],
+    src_w: u64,
+    src_h: u64,
+    u_256: i64,
+    v_256: i64
+) -> Color
+    requires src_w > 0, src_w <= 4096, src_h > 0, src_h <= 4096
+    reaches none
+{
+    let max_u: i64 = ((src_w - 1) as i64) * 256;
+    let max_v: i64 = ((src_h - 1) as i64) * 256;
+    let cu: u64 = match {
+        u_256 <= 0 -> 0,
+        u_256 >= max_u -> max_u as u64,
+        _ -> u_256 as u64
+    };
+    let cv: u64 = match {
+        v_256 <= 0 -> 0,
+        v_256 >= max_v -> max_v as u64,
+        _ -> v_256 as u64
+    };
+    let x0_raw: u64 = cu >> 8u64;
+    let y0_raw: u64 = cv >> 8u64;
+    let x0: u64 = match x0_raw < src_w {
+        true -> x0_raw,
+        false -> src_w - 1
+    };
+    let y0: u64 = match y0_raw < src_h {
+        true -> y0_raw,
+        false -> src_h - 1
+    };
+    let x1: u64 = match x0 + 1 < src_w {
+        true -> x0 + 1,
+        false -> x0
+    };
+    let y1: u64 = match y0 + 1 < src_h {
+        true -> y0 + 1,
+        false -> y0
+    };
+    let wx1: u32 = (cu & 255u64) as u32;
+    let wy1: u32 = (cv & 255u64) as u32;
+    let c00: Color = sample_texel(rgba, src_w, x0, y0);
+    let res: Color = match wx1 == 0u32 && wy1 == 0u32 {
+        true -> c00,
+        false -> {
+            let c10: Color = sample_texel(rgba, src_w, x1, y0);
+            let c01: Color = sample_texel(rgba, src_w, x0, y1);
+            let c11: Color = sample_texel(rgba, src_w, x1, y1);
+            let wx0: u32 = 256u32 - wx1;
+            let wy0: u32 = 256u32 - wy1;
+            let r: u32 = bilerp_u32(c00.red, c10.red, c01.red, c11.red, wx0, wx1, wy0, wy1);
+            let g: u32 = bilerp_u32(c00.green, c10.green, c01.green, c11.green, wx0, wx1, wy0, wy1);
+            let b: u32 = bilerp_u32(c00.blue, c10.blue, c01.blue, c11.blue, wx0, wx1, wy0, wy1);
+            let a00: u32 = 256u32 - c00.scale;
+            let a10: u32 = 256u32 - c10.scale;
+            let a01: u32 = 256u32 - c01.scale;
+            let a11: u32 = 256u32 - c11.scale;
+            let a: u32 = match a00 <= 255 && a10 <= 255 && a01 <= 255 && a11 <= 255 {
+                true -> bilerp_u32(a00, a10, a01, a11, wx0, wx1, wy0, wy1),
+                false -> 255u32
+            };
+            Color { red: r, green: g, blue: b, scale: 256u32 - a }
+        }
+    };
+    res
+}
+
+machine paint_image_strip(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    px: u64,
+    stop_x: u64,
+    rgba: @[u8],
+    src_w: u64,
+    src_h: u64,
+    cx_64: i64,
+    cw_64: i64,
+    v_256: i64,
+    clip_round: |blocks|::RoundedRect,
+    content_round: |blocks|::RoundedRect
+)
+    requires width <= 4096, py <= 4096, px <= stop_x, stop_x <= width, src_w > 0, src_w <= 4096, src_h > 0, src_h <= 4096, cw_64 > 0, cx_64 >= 0, cx_64 <= 2147483647
+    terminates by stop_x - px
+    reaches none
+{
+    let more: bool8 = px < stop_x;
+    match more {
+        true -> {
+            let c_anc: u32 = match clip_round.has_radius {
+                true -> |blocks|::pixel_rounded_coverage_16(px, py, clip_round),
+                false -> 16
+            };
+            let cov: u32 = match c_anc > 0 && content_round.has_radius {
+                true -> {
+                    let c_self: u32 = |blocks|::pixel_rounded_coverage_16(px, py, content_round);
+                    (c_anc * c_self + 8u32) / 16u32
+                },
+                false -> c_anc
+            };
+            match cov > 0 {
+                true -> {
+                    let dx_64: i64 = (px as i64) * 64 + 32 - cx_64;
+                    let dx_w: i64 = dx_64 * (src_w as i64);
+                    match dx_w > - 18000000000000000 && dx_w < 18000000000000000 {
+                        true -> {
+                            let num_x: i64 = dx_w * 256;
+                            match num_x > - 4611686018427387904 && num_x < 4611686018427387904 {
+                                true -> {
+                                    let raw_u: i64 = floor_div_i64(num_x, cw_64);
+                                    match raw_u > - 4611686018427387904 {
+                                        true -> {
+                                            let u_256: i64 = raw_u - 128;
+                                            let sampled: Color = sample_bilinear(rgba, src_w, src_h, u_256, v_256);
+                                            let off: u64 = (py * width + px) * 3;
+                                            match cov == 16 && pixels.length >= 3 && off <= pixels.length - 3 {
+                                                true ->
+                                                    match sampled.scale < 256 {
+                                                        true -> {
+                                                            pixels[off] = channel(sampled.red, pixels[off], sampled.scale);
+                                                            pixels[off + 1] = channel(sampled.green, pixels[off + 1], sampled.scale);
+                                                            pixels[off + 2] = channel(sampled.blue, pixels[off + 2], sampled.scale);
+                                                        },
+                                                        false -> {}
+                                                    },
+                                                false -> {
+                                                    blend_pixel_weighted(pixels, off, sampled, sampled, cov, 0);
+                                                }
+                                            };
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> paint_image_strip(pixels, width, py, px + 1, stop_x, rgba, src_w, src_h, cx_64, cw_64, v_256, clip_round, content_round),
+        false -> {}
+    }
+}
+
+machine paint_image_rows(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    stop_y: u64,
+    x0: u64,
+    x1: u64,
+    rgba: @[u8],
+    src_w: u64,
+    src_h: u64,
+    cx_64: i64,
+    cy_64: i64,
+    cw_64: i64,
+    ch_64: i64,
+    clip_round: |blocks|::RoundedRect,
+    content_round: |blocks|::RoundedRect
+)
+    requires width <= 4096, py <= stop_y, stop_y <= 4096, x0 <= x1, x1 <= width, src_w > 0, src_w <= 4096, src_h > 0, src_h <= 4096, cw_64 > 0, ch_64 > 0, cx_64 >= 0, cx_64 <= 2147483647, cy_64 >= 0, cy_64 <= 2147483647
+    terminates by stop_y - py
+    reaches none
+{
+    let more: bool8 = py < stop_y;
+    match more {
+        true -> {
+            let dy_64: i64 = (py as i64) * 64 + 32 - cy_64;
+            let dy_h: i64 = dy_64 * (src_h as i64);
+            match dy_h > - 18000000000000000 && dy_h < 18000000000000000 {
+                true -> {
+                    let num_y: i64 = dy_h * 256;
+                    match num_y > - 4611686018427387904 && num_y < 4611686018427387904 {
+                        true -> {
+                            let raw_v: i64 = floor_div_i64(num_y, ch_64);
+                            match raw_v > - 4611686018427387904 {
+                                true -> {
+                                    let v_256: i64 = raw_v - 128;
+                                    paint_image_strip(pixels, width, py, x0, x1, rgba, src_w, src_h, cx_64, cw_64, v_256, clip_round, content_round);
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> paint_image_rows(pixels, width, py + 1, stop_y, x0, x1, rgba, src_w, src_h, cx_64, cy_64, cw_64, ch_64, clip_round, content_round),
+        false -> {}
+    }
+}
+
+machine paint_image_content(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    box: |blocks|::Box,
+    entry: |image_table|::Entry,
+    rgba_pool: @[u8],
+    content_round: |blocks|::RoundedRect
+) -> bool8
+    requires width <= 4096, height <= 4096
+    reaches none
+{
+    let ok: bool8 = match {
+        !entry.valid || entry.width == 0 || entry.height == 0 || (entry.width as u64) > 4096 || (entry.height as u64) > 4096 -> false,
+        entry.rgba_offset > rgba_pool.length || entry.rgba_length > rgba_pool.length - entry.rgba_offset -> false,
+        box.collapsed_transform || box.content_width == 0 || box.content_height == 0 -> true,
+        box.content_x > 2147483647 || box.content_y > 2147483647 || box.content_width > 2147483647 || box.content_height > 2147483647 -> false,
+        _ -> {
+            let cl_raw: u64 = (box.content_x + 32) / 64;
+            let ct_raw: u64 = (box.content_y + 32) / 64;
+            let cr_raw: u64 = far_edge(box.content_x, box.content_width);
+            let cb_raw: u64 = far_edge(box.content_y, box.content_height);
+            let cl: u64 = match box.clip.has_x && box.clip.left > cl_raw {
+                true -> box.clip.left,
+                false -> cl_raw
+            };
+            let cr: u64 = match box.clip.has_x && box.clip.right < cr_raw {
+                true -> box.clip.right,
+                false -> cr_raw
+            };
+            let ct: u64 = match box.clip.has_y && box.clip.top > ct_raw {
+                true -> box.clip.top,
+                false -> ct_raw
+            };
+            let cb: u64 = match box.clip.has_y && box.clip.bottom < cb_raw {
+                true -> box.clip.bottom,
+                false -> cb_raw
+            };
+            match cl >= width || ct >= height || cr <= cl || cb <= ct {
+                true -> true,
+                false -> {
+                    let x1: u64 = min_u64(cr, width);
+                    let y1: u64 = min_u64(cb, height);
+                    match cl <= x1 && ct <= y1 {
+                        false -> true,
+                        true -> {
+                            let img_rgba: @[u8] = @rgba_pool[entry.rgba_offset..entry.rgba_offset + entry.rgba_length];
+                            paint_image_rows(
+                                pixels,
+                                width,
+                                ct,
+                                y1,
+                                cl,
+                                x1,
+                                img_rgba,
+                                entry.width as u64,
+                                entry.height as u64,
+                                box.content_x as i64,
+                                box.content_y as i64,
+                                box.content_width as i64,
+                                box.content_height as i64,
+                                box.clip.round,
+                                content_round
+                            );
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine paint_box_inner_ext(
     pixels: @mutable [u8],
     width: u64,
     height: u64,
     box: |blocks|::Box,
     style: |declarations|::Style,
-    include_bg: bool8
+    include_bg: bool8,
+    has_image: bool8,
+    entry: |image_table|::Entry,
+    rgba_pool: @[u8]
 ) -> bool8
     reaches none
 {
@@ -1493,7 +1868,16 @@ machine paint_box_inner(
                                 },
                                 false -> {}
                             };
-                            grad_ok && paint_borders(pixels, width, height, box, style)
+                            let img_ok: bool8 = grad_ok && (!has_image || paint_image_content(
+                                pixels,
+                                width,
+                                height,
+                                box,
+                                entry,
+                                rgba_pool,
+                                |blocks|::empty_rounded_rect()
+                            ));
+                            img_ok && paint_borders(pixels, width, height, box, style)
                         },
                         false -> {
                             match has_inset_shadow {
@@ -1502,7 +1886,8 @@ machine paint_box_inner(
                                 },
                                 false -> {}
                             };
-                            paint_borders(pixels, width, height, box, style)
+                            let img_ok: bool8 = !has_image || paint_image_content(pixels, width, height, box, entry, rgba_pool, |blocks|::empty_rounded_rect());
+                            img_ok && paint_borders(pixels, width, height, box, style)
                         }
                     },
                 false -> {
@@ -1535,7 +1920,7 @@ machine paint_box_inner(
                     };
                     match {
                         cl >= width || ct >= height || cr <= cl || cb <= ct -> true,
-                        (bg_rgba & 255u32) == 0 && !has_grad && !has_inset_shadow && (!has_border || (bd_rgba & 255u32) == 0) -> true,
+                        !has_image && (bg_rgba & 255u32) == 0 && !has_grad && !has_inset_shadow && (!has_border || (bd_rgba & 255u32) == 0) -> true,
                         _ -> {
                             let bg_color: Color = premultiply(bg_rgba);
                             let x1: u64 = match cr > width {
@@ -1546,7 +1931,7 @@ machine paint_box_inner(
                                 true -> height,
                                 false -> cb
                             };
-                            match !has_inset_shadow {
+                            match !has_inset_shadow && !has_image {
                                 true ->
                                     match has_grad {
                                         true -> {
@@ -1649,14 +2034,63 @@ machine paint_box_inner(
                                     match bg_done {
                                         false -> false,
                                         true -> {
-                                            paint_box_shadows(pixels, width, height, box, style, outer, inner, true);
-                                            match has_border && (bd_rgba & 255u32) > 0u32 {
+                                            match has_inset_shadow {
                                                 true -> {
-                                                    let clear_bg: Color = Color { red: 0, green: 0, blue: 0, scale: 256 };
-                                                    let bd_color: Color = premultiply(bd_rgba);
-                                                    rounded_box_rows(pixels, width, ct, y1, cl, x1, outer, inner, true, box.clip.round, clear_bg, bd_color)
+                                                    paint_box_shadows(pixels, width, height, box, style, outer, inner, true);
                                                 },
-                                                false -> true
+                                                false -> {}
+                                            };
+                                            let img_ok: bool8 = match !has_image {
+                                                true -> true,
+                                                false -> {
+                                                    let c_l_px: u64 = match box.content_x <= 2147483647 {
+                                                        true -> (box.content_x + 32) / 64,
+                                                        false -> outer_l
+                                                    };
+                                                    let c_t_px: u64 = match box.content_y <= 2147483647 {
+                                                        true -> (box.content_y + 32) / 64,
+                                                        false -> outer_t
+                                                    };
+                                                    let c_r_px: u64 = match box.content_x <= 2147483647 && box.content_width <= 2147483647 {
+                                                        true -> far_edge(box.content_x, box.content_width),
+                                                        false -> outer_r
+                                                    };
+                                                    let c_b_px: u64 = match box.content_y <= 2147483647 && box.content_height <= 2147483647 {
+                                                        true -> far_edge(box.content_y, box.content_height),
+                                                        false -> outer_b
+                                                    };
+                                                    let pl_px: u64 = clamp_sub_u64(clamp_sub_u64(c_l_px, outer_l), bl);
+                                                    let pt_px: u64 = clamp_sub_u64(clamp_sub_u64(c_t_px, outer_t), bt);
+                                                    let pr_px: u64 = clamp_sub_u64(clamp_sub_u64(outer_r, br), c_r_px);
+                                                    let pb_px: u64 = clamp_sub_u64(clamp_sub_u64(outer_b, bb), c_b_px);
+                                                    let content_round: |blocks|::RoundedRect = |blocks|::inner_rounded_rect(inner, pt_px, pr_px, pb_px, pl_px);
+                                                    paint_image_content(pixels, width, height, box, entry, rgba_pool, content_round)
+                                                }
+                                            };
+                                            match img_ok {
+                                                false -> false,
+                                                true ->
+                                                    match has_border && (bd_rgba & 255u32) > 0u32 {
+                                                        true -> {
+                                                            let clear_bg: Color = Color { red: 0, green: 0, blue: 0, scale: 256 };
+                                                            let bd_color: Color = premultiply(bd_rgba);
+                                                            rounded_box_rows(
+                                                                pixels,
+                                                                width,
+                                                                ct,
+                                                                y1,
+                                                                cl,
+                                                                x1,
+                                                                outer,
+                                                                inner,
+                                                                true,
+                                                                box.clip.round,
+                                                                clear_bg,
+                                                                bd_color
+                                                            )
+                                                        },
+                                                        false -> true
+                                                    }
                                             }
                                         }
                                     }
@@ -1669,6 +2103,20 @@ machine paint_box_inner(
         }
     };
     ok
+}
+
+machine paint_box_inner(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    box: |blocks|::Box,
+    style: |declarations|::Style,
+    include_bg: bool8
+) -> bool8
+    reaches none
+{
+    mutable empty: [u8; 1];
+    paint_box_inner_ext(pixels, width, height, box, style, include_bg, false, empty_image_entry(), @empty[..0])
 }
 
 data Layer [copy] {
@@ -2025,6 +2473,33 @@ public machine paint_box(
         id >= styles.length || styles.length != boxes.length || width == 0 || width > 4096 || height == 0 || height > 4096 || pixels.length != width * height * 3 ->
             false,
         _ -> paint_box_inner(pixels, width, height, boxes[id], styles[id].style, true)
+    };
+    ok
+}
+
+public machine paint_box_with_images(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    id: u64,
+    images: @|image_table|::Table,
+    rgba_pool: @[u8],
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        id >= styles.length || styles.length != boxes.length || width == 0 || width > 4096 || height == 0 || height > 4096 || pixels.length != width * height * 3 ->
+            false,
+        !boxes[id].is_replaced -> paint_box_inner(pixels, width, height, boxes[id], styles[id].style, true),
+        _ -> {
+            let slot: u64 = |image_table|::find_entry(images, id);
+            match slot >= |image_table|::MAX_IMAGES {
+                true -> false,
+                false -> paint_box_inner_ext(pixels, width, height, boxes[id], styles[id].style, true, true, images.entries[slot], rgba_pool)
+            }
+        }
     };
     ok
 }
