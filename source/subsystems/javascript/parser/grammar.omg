@@ -6,6 +6,12 @@ use subsystems/javascript/tokens.omg as lex;
 use subsystems/javascript/words.omg;
 use subsystems/javascript/templates.omg;
 
+public data DeclKind [copy] {
+    case Var;
+    case Let;
+    case Const;
+}
+
 public data Phase [copy] {
     case Statement;
     case If;
@@ -36,8 +42,8 @@ public data Phase [copy] {
     case DefaultColon;
     case Break;
     case Continue;
-    case Binding;
-    case Bound;
+    case Binding(kind: DeclKind);
+    case Bound(kind: DeclKind);
     case Initializer;
     case Throw;
     case Constructor;
@@ -76,7 +82,25 @@ machine context(
     }
 }
 
+machine is_let_name(
+    raw: @[u8],
+    escaped: bool8
+) -> bool8
+    reaches none
+{
+    mutable buffer: [u8; 4];
+    let matched: bool8 = match escaped {
+        false -> raw == "let",
+        true -> {
+            let size: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+            size == 3 && @buffer[..3] == "let"
+        }
+    };
+    matched
+}
+
 machine binding(
+    decl: DeclKind,
     kind: |lex|::Kind,
     raw: @[u8],
     strict: bool8
@@ -86,9 +110,10 @@ machine binding(
     let action: Action = match kind {
         |lex|::Kind::Identifier { escaped } -> {
             let word: |words|::Class = |words|::classify(raw, escaped);
-            match |words|::binding_identifier(word, context(strict)) {
-                true -> Action::Advance { phase: Phase::Bound },
-                false -> Action::Invalid
+            match {
+                !(decl in DeclKind::Var) && is_let_name(raw, escaped) -> Action::Invalid,
+                |words|::binding_identifier(word, context(strict)) -> Action::Advance { phase: Phase::Bound { kind: decl } },
+                _ -> Action::Invalid
             }
         },
         |lex|::Kind::Punctuation ->
@@ -152,7 +177,9 @@ machine primary<const Resolve: |properties|::Resolver, const Decode: |text|::Dec
                 statement && raw == "break" -> Action::Advance { phase: Phase::Break },
                 statement && raw == "continue" -> Action::Advance { phase: Phase::Continue },
                 statement && raw == "throw" -> Action::Advance { phase: Phase::Throw },
-                statement && raw == "var" -> Action::Advance { phase: Phase::Binding },
+                statement && raw == "var" -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Var } },
+                statement && raw == "const" -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Const } },
+                statement && raw == "let" && strict -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Let } },
                 raw == "true" || raw == "false" || raw == "null" || raw == "this" -> complete,
                 strict && (word in |words|::Class::RestrictedBinding) -> Action::Advance { phase: Phase::Restricted },
                 reference && statement && raw == "let" -> Action::Advance { phase: Phase::LeadingLet },
@@ -247,13 +274,13 @@ public data Enclosure [copy] {
     case Statement;
     case AfterIf;
     case AfterCatch;
-    case Declaration;
+    case Declaration(kind: DeclKind);
     case Call;
     case Import(options: bool8);
     case Member;
     case Condition(kind: ConditionKind);
     case CaseExpr;
-    case ForInit(declaration: bool8);
+    case ForInit(has_decl: bool8, kind: DeclKind);
     case ForTest;
     case ForUpdate;
     case Group(composite: bool8);
@@ -275,10 +302,10 @@ machine comma(
                 false -> Phase::Arguments
             },
         Enclosure::Group { composite as _ } -> Phase::Group,
-        Enclosure::Declaration -> Phase::Binding,
-        Enclosure::ForInit { declaration } ->
-            match declaration {
-                true -> Phase::Binding,
+        Enclosure::Declaration { kind } -> Phase::Binding { kind: kind },
+        Enclosure::ForInit { has_decl, kind } ->
+            match has_decl {
+                true -> Phase::Binding { kind: kind },
                 false -> Phase::Initializer
             },
         _ -> Phase::Initializer
@@ -353,6 +380,14 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         || (phase in Phase::End) || (phase in Phase::StringStatement);
     let expect: bool8 = (phase in Phase::Statement) || (phase in Phase::Group) || (phase in Phase::Initializer) || (phase in Phase::Arguments)
         || (phase in Phase::Throw) || (phase in Phase::CaseExpr);
+    let bound_const: bool8 = match phase {
+        Phase::Bound { kind } -> kind in DeclKind::Const,
+        _ -> false
+    };
+    let leading_let_bind: bool8 = (phase in Phase::LeadingLet) && match token.kind {
+        |lex|::Kind::Identifier { escaped } -> is_let_name(raw, escaped) || |words|::binding_identifier(|words|::classify(raw, escaped), context(strict)),
+        _ -> false
+    };
     let operator: |operators|::Family = |operators|::classify(raw);
     let action: Action = match {
         // Block statements are distinct from object literals. A restricted
@@ -425,7 +460,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 _ -> Action::Invalid
             },
         phase in Phase::CatchParam ->
-            match binding(token.kind, raw, strict) {
+            match binding(DeclKind::Var, token.kind, raw, strict) {
                 Action::Advance { phase as _ } -> Action::Advance { phase: Phase::CatchParamEnd },
                 Action::Invalid -> Action::Invalid,
                 Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -494,28 +529,44 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == "{" -> Action::Advance { phase: Phase::Statement },
                 raw == ";" -> Action::Advance { phase: Phase::DoWhile },
                 terminator || raw == "else" -> Action::Invalid,
+                (token.kind in |lex|::Kind::Identifier) && (raw == "const" || (strict && raw == "let")) -> Action::Invalid,
                 _ -> Action::Unsupported
             },
         (phase in Phase::Body) || (phase in Phase::Alternative) || (phase in Phase::WhileBody) || (phase in Phase::ForBody) ->
             match {
                 raw == "{" || raw == ";" -> Action::Advance { phase: Phase::Statement },
                 terminator || raw == "else" -> Action::Invalid,
+                (token.kind in |lex|::Kind::Identifier) && (raw == "const" || (strict && raw == "let")) -> Action::Invalid,
                 _ -> Action::Unsupported
             },
         (for_init || for_test || for_update) && ((token.kind in |lex|::Kind::End) || raw == "}") -> Action::Invalid,
         for_init && (phase in Phase::ForInit) ->
             match {
                 raw == ";" -> Action::Advance { phase: Phase::ForTest },
-                (token.kind in |lex|::Kind::Identifier) && raw == "var" -> Action::Advance { phase: Phase::Binding },
-                (token.kind in |lex|::Kind::Identifier) && (raw == "let" || raw == "const") -> Action::Unsupported,
+                (token.kind in |lex|::Kind::Identifier) && raw == "var" -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Var } },
+                (token.kind in |lex|::Kind::Identifier) && raw == "const" -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Const } },
+                (token.kind in |lex|::Kind::Identifier) && raw == "let" ->
+                    match strict {
+                        true -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Let } },
+                        false -> Action::Advance { phase: Phase::LeadingLet }
+                    },
                 raw == ")" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
                 |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, |operators|::Family::Prefix)),
                 _ -> primary::<Resolve,
                 Decode>(token.kind, raw, token.start, false, strict)
             },
         for_init && (complete || (phase in Phase::Bound)) && (token.kind in |lex|::Kind::Identifier) && (raw == "in" || raw == "of") -> Action::Unsupported,
+        leading_let_bind ->
+            match token.kind {
+                |lex|::Kind::Identifier { escaped } ->
+                    match is_let_name(raw, escaped) {
+                        true -> Action::Invalid,
+                        false -> Action::Advance { phase: Phase::Bound { kind: DeclKind::Let } }
+                    },
+                _ -> Action::Unsupported
+            },
         for_init && raw == ";" ->
-            match complete || (phase in Phase::Bound) {
+            match complete || ((phase in Phase::Bound) && !bound_const) {
                 true -> Action::Advance { phase: Phase::ForTest },
                 false -> Action::Invalid
             },
@@ -560,7 +611,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 Decode>(token.kind, raw, token.start, false, strict)
             },
         phase in Phase::Constructor -> constructor::<Resolve,
-        Decode>(token, raw, strict), phase in Phase::Binding -> binding(token.kind, raw, strict),
+        Decode>(token, raw, strict), phase in Phase::Binding ->
+            match phase {
+                Phase::Binding { kind } -> binding(kind, token.kind, raw, strict),
+                _ -> Action::Invalid
+            },
         (phase in Phase::Property) || (phase in Phase::ConstructorProperty) ->
             match {
                 (token.kind in |lex|::Kind::Identifier) && (phase in Phase::ConstructorProperty) -> Action::Advance { phase: Phase::Callee },
@@ -616,6 +671,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 Decode>(token.kind, raw, token.start, false, strict)
             },
         (phase in Phase::Initializer) && (terminator || raw == "," || raw == ")") -> Action::Invalid,
+        bound_const && raw != "=" -> Action::Invalid,
         raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
         raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
         terminator -> Action::Advance { phase: Phase::Statement },
@@ -629,7 +685,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         callee && (raw == "[" || (token.kind in |lex|::Kind::Template)) -> Action::Unsupported,
         callee && raw == "." -> Action::Advance { phase: Phase::ConstructorProperty },
         complete && (token.kind in |lex|::Kind::Template) -> template(token.kind, true),
-        (phase in Phase::LeadingLet) && raw == "[" -> Action::Unsupported,
+        (phase in Phase::LeadingLet) && (raw == "[" || raw == "{") -> Action::Unsupported,
         complete && raw == "[" -> Action::Advance { phase: Phase::Initializer },
         complete && raw == "." -> Action::Advance { phase: Phase::Property },
         complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
@@ -640,6 +696,17 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         Decode>(token.kind, raw, token.start, phase in Phase::Statement, strict), _ -> Action::Unsupported
     };
     action
+}
+
+machine asi_after_leading_let(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    raw == "if" || raw == "while" || raw == "do" || raw == "for" || raw == "try" || raw == "switch" || raw == "break" || raw == "continue" || raw == "throw"
+        || raw == "var" || raw == "const" || raw == "case" || raw == "default" || raw == "return" || raw == "function" || raw == "class" || raw == "debugger"
+        || raw == "with" || raw == "true" || raw == "false" || raw == "null" || raw == "this" || raw == "void" || raw == "typeof" || raw == "delete"
+        || raw == "new"
 }
 
 // These tokens cannot continue a literal, call or completed binding.
@@ -653,9 +720,16 @@ public machine separates(
 ) -> bool8
     reaches none
 {
-    transition {
+    let is_bound_const: bool8 = match phase {
+        Phase::Bound { kind } -> kind in DeclKind::Const,
+        _ -> false
+    };
+    let sep: bool8 = match {
         phase in Phase::DoEnd -> !(token.kind in |lex|::Kind::End) && raw != ";" && raw != "}",
-        !token.line -> false,
+        !token.line || is_bound_const -> false,
+        phase in Phase::LeadingLet ->
+            raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || ((token.kind in |lex|::Kind::Identifier)
+                && asi_after_leading_let(raw)),
         (phase in Phase::Reference) || (phase in Phase::Restricted) ->
             raw == "{" || raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || ((token.kind in |lex|::Kind::Identifier)
                 && (raw == "case" || raw == "default")),
@@ -663,5 +737,6 @@ public machine separates(
         raw == "{" || raw == "!" || raw == "~" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) -> true,
         token.kind in |lex|::Kind::Identifier -> raw != "in" && raw != "instanceof",
         _ -> false
-    }
+    };
+    sep
 }

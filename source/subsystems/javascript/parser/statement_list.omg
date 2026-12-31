@@ -10,6 +10,10 @@ public data Kind [copy] {
     case Jump;
     case Declare;
     case Init;
+    case LexDeclare;
+    case LexInit;
+    case ScopeEnter;
+    case ScopeExit;
     case Clear;
     case LoopBranch;
     case LoopBack;
@@ -82,13 +86,21 @@ data SwitchEntry [copy] {
     break_base: u64;
 }
 
+data ScopeEntry [copy] {
+    enter_slot: u64;
+    has_lex: bool8;
+}
+
 public data Writer {
     enabled: bool8;
     result: Result;
     active: bool8;
     kind: Kind;
     start: u64;
+    active_target: u64;
     binding_start: u64;
+    binding_decl_slot: u64;
+    awaiting_lex_init: bool8;
     awaiting_condition: bool8;
     awaiting_case_expr: bool8;
     awaiting_for_init: bool8;
@@ -112,7 +124,6 @@ public data Writer {
     awaiting_finally: bool8;
     finally_try_slot: u64;
     pending_switch_enter: u64;
-    pending_switch_jump: u64;
     consequent_depth: [u64; 128];
     consequent_branch: [u64; 128];
     consequent_count: u64;
@@ -125,6 +136,8 @@ public data Writer {
     try_count: u64;
     switches: [SwitchEntry; 128];
     switch_count: u64;
+    scopes: [ScopeEntry; 128];
+    scope_count: u64;
     breaks: [u64; 256];
     break_count: u64;
     continues: [u64; 256];
@@ -421,6 +434,80 @@ machine push_switch(
     };
 }
 
+machine open_scope(
+    writer: @mutable Writer,
+    spans: @mutable [Span]
+)
+    reaches none
+{
+    let slot: u64 = emit(writer, spans, Span { kind: Kind::ScopeEnter, start: 0, stop: 0, target: 0 });
+    let used: u64 = writer.scope_count;
+    match writer.result in Result::Ready {
+        true ->
+            match used < writer.scopes.length {
+                true -> {
+                    writer.scopes[used] = ScopeEntry { enter_slot: slot, has_lex: false };
+                    writer.scope_count = used + 1;
+                },
+                false -> {
+                    writer.result = Result::Limit;
+                }
+            },
+        false -> {}
+    };
+}
+
+machine mark_scope_lex(
+    writer: @mutable Writer,
+    spans: @mutable [Span]
+)
+    reaches none
+{
+    let used: u64 = writer.scope_count;
+    match used > 0 && used <= writer.scopes.length {
+        true -> {
+            writer.scopes[used - 1].has_lex = true;
+            patch_start(spans, writer.scopes[used - 1].enter_slot, 1);
+        },
+        false -> {}
+    };
+}
+
+machine close_scope(
+    writer: @mutable Writer,
+    spans: @mutable [Span]
+) -> u64
+    reaches none
+{
+    let used: u64 = writer.scope_count;
+    let exit_slot: u64 = match used > 0 && used <= writer.scopes.length {
+        true -> {
+            let top: ScopeEntry = writer.scopes[used - 1];
+            writer.scope_count = used - 1;
+            let has_lex_flag: u64 = match top.has_lex {
+                true -> 1,
+                false -> 0
+            };
+            let slot: u64 = emit(writer, spans, Span { kind: Kind::ScopeExit, start: has_lex_flag, stop: 0, target: 0 });
+            patch_target(spans, top.enter_slot, current_count(writer));
+            slot
+        },
+        false -> current_count(writer)
+    };
+    exit_slot
+}
+
+machine is_bound_let(
+    phase: |grammar|::Phase
+) -> bool8
+    reaches none
+{
+    transition phase {
+        |grammar|::Phase::Bound { kind } -> kind in |grammar|::DeclKind::Let,
+        _ -> false
+    }
+}
+
 // A statement can end at the same transition that starts another.
 // Stop at the end of the previous token, before intervening trivia.
 // Keep recognizing after a lowering failure so syntax errors win.
@@ -431,6 +518,7 @@ public machine advance(
     start: u64,
     raw: @[u8],
     blocks: u64,
+    previous: |grammar|::Phase,
     phase: |grammar|::Phase,
     next: |grammar|::Phase
 )
@@ -449,10 +537,15 @@ public machine advance(
     let switch_block_starts: bool8 = next in |grammar|::Phase::SwitchBlock;
     let case_expr_starts: bool8 = next in |grammar|::Phase::CaseExpr;
     let default_colon_starts: bool8 = next in |grammar|::Phase::DefaultColon;
+    let leading_let_decl: bool8 = (phase in |grammar|::Phase::LeadingLet) && (next in |grammar|::Phase::Bound);
+    let bound_let_no_init: bool8 = (is_bound_let(previous) && begins) || (is_bound_let(phase) && !(next in |grammar|::Phase::Initializer));
     match writer.result in Result::Ready {
         true -> {
             // 1. Close any active expression, throw, init, or condition span.
             match {
+                writer.active && leading_let_decl -> {
+                    writer.active = false;
+                },
                 writer.active && (writer.kind in Kind::SwitchCase) && ends -> {
                     let case_slot: u64 = emit(writer, spans, Span { kind: Kind::SwitchCase, start: writer.start, stop: previous_end, target: 0 });
                     writer.active = false;
@@ -476,13 +569,15 @@ public machine advance(
                 },
                 writer.active && switch_block_starts -> {
                     let enter_slot: u64 = emit(writer, spans, Span { kind: Kind::SwitchEnter, start: writer.start, stop: previous_end, target: 0 });
-                    let jump_slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
                     writer.pending_switch_enter = enter_slot;
-                    writer.pending_switch_jump = jump_slot;
                     writer.active = false;
                 },
                 writer.active && (begins || ends || (next in |grammar|::Phase::Binding) || do_while_starts || for_test_starts || after_try_starts || case_expr_starts || default_colon_starts) -> {
-                    _ = emit(writer, spans, Span { kind: writer.kind, start: writer.start, stop: previous_end, target: 0 });
+                    let span_target: u64 = match writer.kind in Kind::LexInit {
+                        true -> writer.active_target,
+                        false -> 0
+                    };
+                    _ = emit(writer, spans, Span { kind: writer.kind, start: writer.start, stop: previous_end, target: span_target });
                     writer.active = false;
                 },
                 writer.active && (body_starts || while_body_starts || for_update_starts) -> {
@@ -499,6 +594,13 @@ public machine advance(
                     patch_breaks(writer, spans, writer.do_break_base, after_do, open_breaks);
                 },
                 _ -> {}
+            };
+            // 1b. Emit default undefined initialization for an uninitialized let binding.
+            match (writer.result in Result::Ready) && bound_let_no_init {
+                true -> {
+                    _ = emit(writer, spans, Span { kind: Kind::LexInit, start: 0, stop: 0, target: writer.binding_decl_slot });
+                },
+                false -> {}
             };
             // 2. Resolve any completed if-consequent awaiting a possible else.
             match (writer.result in Result::Ready) && writer.awaiting_else {
@@ -542,10 +644,13 @@ public machine advance(
                 },
                 false -> {}
             };
-            // 3. Handle structural transitions for conditions, arms, loops, try/catch/finally, jumps, blocks, and var bindings.
+            // 3. Handle structural transitions for conditions, arms, loops, try/catch/finally, jumps, blocks, and bindings.
             match writer.result in Result::Ready {
                 true -> {
                     match {
+                        begins && raw == "{" -> {
+                            open_scope(writer, spans);
+                        },
                         begins && (next in |grammar|::Phase::Try) -> {
                             let slot: u64 = emit(writer, spans, Span { kind: Kind::TryEnter, start: 0, stop: 0, target: 0 });
                             writer.pending_try_slot = slot;
@@ -553,6 +658,7 @@ public machine advance(
                         (phase in |grammar|::Phase::Try) && raw == "{" ->
                             match blocks < 0xffffffffffffffff {
                                 true -> {
+                                    open_scope(writer, spans);
                                     push_try(writer, TryEntry { depth: blocks + 1, kind: TryKind::Try, enter_slot: writer.pending_try_slot });
                                 },
                                 false -> {
@@ -565,6 +671,7 @@ public machine advance(
                                 true -> {
                                     let top: TryEntry = writer.tries[used_tries - 1];
                                     writer.try_count = used_tries - 1;
+                                    _ = close_scope(writer, spans);
                                     _ = emit(writer, spans, Span { kind: Kind::TryEnd, start: 0, stop: 0, target: 0 });
                                     writer.pending_try_slot = top.enter_slot;
                                 },
@@ -600,6 +707,7 @@ public machine advance(
                                             target: 0
                                         }
                                     );
+                                    open_scope(writer, spans);
                                     match writer.result in Result::Ready {
                                         true -> {
                                             push_try(writer, TryEntry { depth: blocks + 1, kind: TryKind::Catch, enter_slot: writer.pending_try_slot });
@@ -616,6 +724,7 @@ public machine advance(
                                 true -> {
                                     let finally_pc: u64 = current_count(writer);
                                     patch_stop(spans, writer.pending_try_slot, finally_pc);
+                                    open_scope(writer, spans);
                                     push_try(writer, TryEntry { depth: blocks + 1, kind: TryKind::Finally, enter_slot: writer.pending_try_slot });
                                 },
                                 false -> {
@@ -677,12 +786,14 @@ public machine advance(
                         (phase in |grammar|::Phase::SwitchBlock) && raw == "{" ->
                             match blocks < 0xffffffffffffffff {
                                 true -> {
+                                    open_scope(writer, spans);
+                                    let jump_slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
                                     push_switch(
                                         writer,
                                         SwitchEntry {
                                             depth: blocks + 1,
                                             enter_slot: writer.pending_switch_enter,
-                                            dispatch_jump_slot: writer.pending_switch_jump,
+                                            dispatch_jump_slot: jump_slot,
                                             has_first_case: false,
                                             first_case_pc: 0,
                                             has_prev_case: false,
@@ -712,6 +823,7 @@ public machine advance(
                             };
                         },
                         (phase in |grammar|::Phase::For) && raw == "(" -> {
+                            open_scope(writer, spans);
                             writer.awaiting_for_init = true;
                             writer.pending_has_test = false;
                             writer.pending_has_update = false;
@@ -736,6 +848,13 @@ public machine advance(
                                 },
                                 false -> {}
                             };
+                        },
+                        writer.awaiting_lex_init -> {
+                            writer.awaiting_lex_init = false;
+                            writer.active = true;
+                            writer.kind = Kind::LexInit;
+                            writer.start = start;
+                            writer.active_target = writer.binding_decl_slot;
                         },
                         writer.awaiting_condition -> {
                             writer.awaiting_condition = false;
@@ -779,12 +898,16 @@ public machine advance(
                         (phase in |grammar|::Phase::Body) && raw == "{" ->
                             match blocks < 0xffffffffffffffff {
                                 true -> {
+                                    open_scope(writer, spans);
                                     push_consequent(writer, blocks + 1, writer.pending_branch);
                                 },
                                 false -> {
                                     writer.result = Result::Limit;
                                 }
                             },
+                        (phase in |grammar|::Phase::Alternative) && raw == "{" -> {
+                            open_scope(writer, spans);
+                        },
                         (phase in |grammar|::Phase::WhileBody) && raw == ";" -> {
                             _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: writer.pending_loop_head });
                             patch_target(spans, writer.pending_branch, current_count(writer));
@@ -792,6 +915,7 @@ public machine advance(
                         (phase in |grammar|::Phase::WhileBody) && raw == "{" ->
                             match blocks < 0xffffffffffffffff {
                                 true -> {
+                                    open_scope(writer, spans);
                                     push_loop(
                                         writer,
                                         LoopEntry {
@@ -829,16 +953,19 @@ public machine advance(
                                 false -> {}
                             };
                             _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: writer.pending_loop_head });
+                            let after_loop: u64 = current_count(writer);
                             match writer.pending_has_test {
                                 true -> {
-                                    patch_target(spans, writer.pending_branch, current_count(writer));
+                                    patch_target(spans, writer.pending_branch, after_loop);
                                 },
                                 false -> {}
                             };
+                            _ = close_scope(writer, spans);
                         },
                         (phase in |grammar|::Phase::ForBody) && raw == "{" ->
                             match blocks < 0xffffffffffffffff {
                                 true -> {
+                                    open_scope(writer, spans);
                                     push_loop(
                                         writer,
                                         LoopEntry {
@@ -866,6 +993,7 @@ public machine advance(
                         (phase in |grammar|::Phase::Do) && raw == "{" ->
                             match blocks < 0xffffffffffffffff {
                                 true -> {
+                                    open_scope(writer, spans);
                                     push_loop(
                                         writer,
                                         LoopEntry {
@@ -892,6 +1020,7 @@ public machine advance(
                                 true -> {
                                     let top: LoopEntry = writer.loops[used_loops - 1];
                                     writer.loop_count = used_loops - 1;
+                                    _ = close_scope(writer, spans);
                                     let cond_pc: u64 = current_count(writer);
                                     let open_cont: u64 = writer.continue_count;
                                     patch_continues(writer, spans, top.continue_base, cond_pc, open_cont);
@@ -915,6 +1044,7 @@ public machine advance(
                                 used > 0 && used <= writer.consequent_depth.length && writer.consequent_depth[used - 1] == blocks -> {
                                     let branch_slot: u64 = writer.consequent_branch[used - 1];
                                     writer.consequent_count = used - 1;
+                                    _ = close_scope(writer, spans);
                                     writer.awaiting_else = true;
                                     writer.else_branch = branch_slot;
                                     writer.else_depth = blocks - 1;
@@ -922,6 +1052,7 @@ public machine advance(
                                 used_loops > 0 && used_loops <= writer.loops.length && writer.loops[used_loops - 1].depth == blocks && (writer.loops[used_loops - 1].kind in LoopKind::While) -> {
                                     let top: LoopEntry = writer.loops[used_loops - 1];
                                     writer.loop_count = used_loops - 1;
+                                    _ = close_scope(writer, spans);
                                     _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: top.head });
                                     let after_loop: u64 = current_count(writer);
                                     patch_target(spans, top.branch_slot, after_loop);
@@ -931,6 +1062,7 @@ public machine advance(
                                 used_loops > 0 && used_loops <= writer.loops.length && writer.loops[used_loops - 1].depth == blocks && (writer.loops[used_loops - 1].kind in LoopKind::For) -> {
                                     let top: LoopEntry = writer.loops[used_loops - 1];
                                     writer.loop_count = used_loops - 1;
+                                    _ = close_scope(writer, spans);
                                     let update_pc: u64 = current_count(writer);
                                     let open_cont: u64 = writer.continue_count;
                                     patch_continues(writer, spans, top.continue_base, update_pc, open_cont);
@@ -950,10 +1082,12 @@ public machine advance(
                                     };
                                     let open_breaks: u64 = writer.break_count;
                                     patch_breaks(writer, spans, top.break_base, after_loop, open_breaks);
+                                    _ = close_scope(writer, spans);
                                 },
                                 used_tries > 0 && used_tries <= writer.tries.length && writer.tries[used_tries - 1].depth == blocks && (writer.tries[used_tries - 1].kind in TryKind::Catch) -> {
                                     let top: TryEntry = writer.tries[used_tries - 1];
                                     writer.try_count = used_tries - 1;
+                                    _ = close_scope(writer, spans);
                                     _ = emit(writer, spans, Span { kind: Kind::CatchEnd, start: 0, stop: 0, target: 0 });
                                     writer.awaiting_finally = true;
                                     writer.finally_try_slot = top.enter_slot;
@@ -961,17 +1095,19 @@ public machine advance(
                                 used_tries > 0 && used_tries <= writer.tries.length && writer.tries[used_tries - 1].depth == blocks && (writer.tries[used_tries - 1].kind in TryKind::Finally) -> {
                                     let top: TryEntry = writer.tries[used_tries - 1];
                                     writer.try_count = used_tries - 1;
+                                    _ = close_scope(writer, spans);
                                     _ = emit(writer, spans, Span { kind: Kind::FinallyEnd, start: 0, stop: 0, target: 0 });
                                     patch_target(spans, top.enter_slot, current_count(writer));
                                 },
                                 used_switches > 0 && used_switches <= writer.switches.length && writer.switches[used_switches - 1].depth == blocks -> {
                                     let top: SwitchEntry = writer.switches[used_switches - 1];
                                     writer.switch_count = used_switches - 1;
-                                    let end_slot: u64 = emit(writer, spans, Span { kind: Kind::SwitchEnd, start: 0, stop: 0, target: 0 });
+                                    let scope_exit_pc: u64 = close_scope(writer, spans);
+                                    _ = emit(writer, spans, Span { kind: Kind::SwitchEnd, start: 0, stop: 0, target: 0 });
                                     let after_switch: u64 = current_count(writer);
                                     let fallback_pc: u64 = match top.has_default {
                                         true -> top.default_pc,
-                                        false -> end_slot
+                                        false -> scope_exit_pc
                                     };
                                     let dispatch_pc: u64 = match top.has_first_case {
                                         true -> top.first_case_pc,
@@ -989,27 +1125,63 @@ public machine advance(
                                     patch_breaks(writer, spans, top.break_base, after_switch, open_breaks);
                                 },
                                 _ -> {
+                                    _ = close_scope(writer, spans);
                                     let after_block: u64 = current_count(writer);
                                     let open_jumps: u64 = writer.jump_count;
                                     patch_jumps(writer, spans, blocks - 1, after_block, open_jumps);
                                 }
                             };
                         },
-                        (phase in |grammar|::Phase::Binding) && (next in |grammar|::Phase::Bound) ->
+                        ((phase in |grammar|::Phase::Binding) || leading_let_decl) && (next in |grammar|::Phase::Bound) ->
                             match raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
-                                true -> {
-                                    _ = emit(writer, spans, Span { kind: Kind::Declare, start: start, stop: start + raw.length, target: 0 });
-                                    writer.binding_start = start;
-                                },
+                                true ->
+                                    match next {
+                                        |grammar|::Phase::Bound { kind } ->
+                                            match kind in |grammar|::DeclKind::Var {
+                                                true -> {
+                                                    _ = emit(writer, spans, Span { kind: Kind::Declare, start: start, stop: start + raw.length, target: 0 });
+                                                    writer.binding_start = start;
+                                                },
+                                                false -> {
+                                                    let is_const: u64 = match kind in |grammar|::DeclKind::Const {
+                                                        true -> 1,
+                                                        false -> 0
+                                                    };
+                                                    let decl_slot: u64 = emit(
+                                                        writer,
+                                                        spans,
+                                                        Span {
+                                                            kind: Kind::LexDeclare,
+                                                            start: start,
+                                                            stop: start + raw.length,
+                                                            target: is_const
+                                                        }
+                                                    );
+                                                    mark_scope_lex(writer, spans);
+                                                    writer.binding_decl_slot = decl_slot;
+                                                }
+                                            },
+                                        _ -> {}
+                                    },
                                 false -> {
                                     writer.result = Result::Limit;
                                 }
                             },
-                        (phase in |grammar|::Phase::Bound) && raw == "=" && (next in |grammar|::Phase::Initializer) -> {
-                            writer.active = true;
-                            writer.kind = Kind::Init;
-                            writer.start = writer.binding_start;
-                        },
+                        (phase in |grammar|::Phase::Bound) && raw == "=" && (next in |grammar|::Phase::Initializer) ->
+                            match phase {
+                                |grammar|::Phase::Bound { kind } ->
+                                    match kind in |grammar|::DeclKind::Var {
+                                        true -> {
+                                            writer.active = true;
+                                            writer.kind = Kind::Init;
+                                            writer.start = writer.binding_start;
+                                        },
+                                        false -> {
+                                            writer.awaiting_lex_init = true;
+                                        }
+                                    },
+                                _ -> {}
+                            },
                         _ -> {}
                     };
                 },

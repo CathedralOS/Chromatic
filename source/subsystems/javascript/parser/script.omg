@@ -9,6 +9,7 @@ use subsystems/javascript/trivia.omg;
 use subsystems/javascript/punctuation.omg as punct;
 use subsystems/javascript/directives.omg;
 use subsystems/javascript/parser/statement_list.omg as list;
+use subsystems/javascript/parser/scopes.omg;
 
 // Recognition only. Accepted requires a complete Script in this
 // grammar. Unsupported makes no claim about syntax or execution.
@@ -49,12 +50,61 @@ machine update(
     result
 }
 
+machine record_scope_step(
+    scopes: @mutable |scopes|::Stack,
+    stack: @|delimiters|::Stack,
+    nesting: |delimiters|::Cursor,
+    phase: |grammar|::Phase,
+    raw: @[u8],
+    next: |grammar|::Phase
+) -> |scopes|::Outcome
+    reaches none
+{
+    let outcome: |scopes|::Outcome = match {
+        phase in |grammar|::Phase::CatchParam -> |scopes|::stage_catch_param(scopes, raw),
+        ((phase in |grammar|::Phase::Binding) || (phase in |grammar|::Phase::LeadingLet)) && (next in |grammar|::Phase::Bound) ->
+            match next {
+                |grammar|::Phase::Bound { kind } ->
+                    match kind in |grammar|::DeclKind::Var {
+                        true -> |scopes|::declare_var(scopes, raw),
+                        false -> |scopes|::declare_lex(scopes, raw)
+                    },
+                _ -> |scopes|::Outcome::Ok
+            },
+        (phase in |grammar|::Phase::For) && raw == "(" -> {
+            |scopes|::enter(scopes);
+            |scopes|::Outcome::Ok
+        },
+        (phase in |grammar|::Phase::ForBody) && raw == ";" -> {
+            |scopes|::exit(scopes);
+            |scopes|::Outcome::Ok
+        },
+        raw == "{" -> {
+            |scopes|::enter(scopes);
+            |scopes|::Outcome::Ok
+        },
+        raw == "}" -> {
+            |scopes|::exit(scopes);
+            match |delimiters|::closing_for(stack, nesting) {
+                true -> {
+                    |scopes|::exit(scopes);
+                },
+                false -> {}
+            };
+            |scopes|::Outcome::Ok
+        },
+        _ -> |scopes|::Outcome::Ok
+    };
+    outcome
+}
+
 machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
     input: @[u8],
     i: u64,
     previous: |grammar|::Phase,
     stack: @mutable |delimiters|::Stack,
     operators: @mutable |operators|::Stack,
+    scopes: @mutable |scopes|::Stack,
     nesting: |delimiters|::Cursor,
     before: |directives|::Prologue,
     writer: @mutable |list|::Writer,
@@ -187,33 +237,59 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                 strict: scope.strict
             },
             |grammar|::Action::Advance { phase as next } -> {
-                match writer.enabled {
-                    true -> {
-                        |list|::advance(writer, spans, i, token.start, raw, blocks, phase, next);
-                    },
-                    false -> {}
-                };
-                let state: |directives|::Prologue = update(input, i, phase, next, scope);
-                match state.phase {
-                    |directives|::Phase::Invalid { offset } ->
-                        match offset <= input.length {
-                            true -> Result { status: Status::Invalid, next: offset, strict: state.strict },
-                            false -> unsupported
+                let scope_check: |scopes|::Outcome = record_scope_step(scopes, stack, nesting, phase, raw, next);
+                match scope_check {
+                    |scopes|::Outcome::Duplicate -> Result {
+                            status: Status::Invalid,
+                            next: token.start,
+                            strict: scope.strict
                         },
-                    _ ->
-                        match {
-                            token.kind in |lex|::Kind::End -> Result {
-                                    status: Status::Accepted,
-                                    next: input.length,
-                                    strict: state.strict
-                                },
-                            token.next == i -> unsupported,
-                            _ -> {
-                                let after: |delimiters|::Cursor = |delimiters|::advance(stack, nesting, enclosure, binding_list, phase, raw, next, token.next);
-                                match {
-                                    after.limit || after.calls > token.next || after.blocks > token.next || after.used > stack.frames.length -> unsupported,
-                                    _ -> run::<Read,
-                                    Check, Resolve, Decode>(input, token.next, next, stack, operators, after, state, writer, spans)
+                    |scopes|::Outcome::Unsupported -> unsupported,
+                    |scopes|::Outcome::Limit -> unsupported,
+                    |scopes|::Outcome::Ok ->
+                        match scopes.limit {
+                            true -> unsupported,
+                            false -> {
+                                match writer.enabled {
+                                    true -> {
+                                        |list|::advance(writer, spans, i, token.start, raw, blocks, previous, phase, next);
+                                    },
+                                    false -> {}
+                                };
+                                let state: |directives|::Prologue = update(input, i, phase, next, scope);
+                                match state.phase {
+                                    |directives|::Phase::Invalid { offset } ->
+                                        match offset <= input.length {
+                                            true -> Result { status: Status::Invalid, next: offset, strict: state.strict },
+                                            false -> unsupported
+                                        },
+                                    _ ->
+                                        match {
+                                            token.kind in |lex|::Kind::End -> Result {
+                                                    status: Status::Accepted,
+                                                    next: input.length,
+                                                    strict: state.strict
+                                                },
+                                            token.next == i -> unsupported,
+                                            _ -> {
+                                                let after: |delimiters|::Cursor = |delimiters|::advance(
+                                                    stack,
+                                                    nesting,
+                                                    enclosure,
+                                                    binding_list,
+                                                    phase,
+                                                    raw,
+                                                    next,
+                                                    token.next
+                                                );
+                                                match {
+                                                    after.limit || after.calls > token.next || after.blocks > token.next || after.used > stack.frames.length ->
+                                                        unsupported,
+                                                    _ -> run::<Read,
+                                                    Check, Resolve, Decode>(input, token.next, next, stack, operators, scopes, after, state, writer, spans)
+                                                }
+                                            }
+                                        }
                                 }
                             }
                         }
@@ -232,6 +308,7 @@ public machine parse_with_unicode<const Read: |lex|::NameReader, const Check: |n
 {
     mutable stack: |delimiters|::Stack;
     mutable operators: |operators|::Stack;
+    mutable scopes: |scopes|::Stack;
     mutable empty: |delimiters|::Cursor;
     mutable disabled: |list|::Writer;
     mutable unused: [|list|::Span; 1];
@@ -241,6 +318,7 @@ public machine parse_with_unicode<const Read: |lex|::NameReader, const Check: |n
         |grammar|::Phase::Statement,
         @mutable stack,
         @mutable operators,
+        @mutable scopes,
         empty,
         |directives|::begin(false),
         @mutable disabled,
@@ -284,6 +362,7 @@ public machine statements(
 {
     mutable stack: |delimiters|::Stack;
     mutable operators: |operators|::Stack;
+    mutable scopes: |scopes|::Stack;
     mutable empty: |delimiters|::Cursor;
     mutable writer: |list|::Writer;
     writer.enabled = true;
@@ -293,6 +372,7 @@ public machine statements(
         |grammar|::Phase::Statement,
         @mutable stack,
         @mutable operators,
+        @mutable scopes,
         empty,
         |directives|::begin(false),
         @mutable writer,

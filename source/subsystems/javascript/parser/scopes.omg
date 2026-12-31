@@ -1,0 +1,311 @@
+use subsystems/javascript/words.omg;
+
+// Compile-time lexical and var redeclaration checker for isolated Scripts.
+// Tracks live lexical bindings per open block/switch/catch/for-header scope
+// and var bindings via the shallowest enclosing scope depth they have hoisted
+// into, enforcing ECMA-262 early errors (sections 14.2.1, 14.7.4.1, 14.12.1,
+// 14.15.1, 16.1.1) and Annex B section B.3.5 for simple catch parameters.
+public data Outcome [copy] {
+    case Ok;
+    case Duplicate;
+    case Unsupported;
+    case Limit;
+}
+
+data LexEntry [copy] {
+    name: [u8; 64];
+    name_length: u64;
+    depth: u64;
+    catch_param: bool8;
+}
+
+data VarEntry [copy] {
+    name: [u8; 64];
+    name_length: u64;
+    depth: u64;
+}
+
+public data Stack {
+    depth: u64;
+    lex_entries: [LexEntry; 128];
+    lex_count: u64;
+    var_entries: [VarEntry; 128];
+    var_count: u64;
+    has_pending_catch: bool8;
+    pending_catch: [u8; 64];
+    pending_catch_length: u64;
+    has_non_ascii_var: bool8;
+    var_overflow: bool8;
+    limit: bool8;
+}
+
+machine copy_bytes(
+    source: @[u8],
+    destination: @mutable [u8],
+    offset: u64
+)
+    requires offset <= source.length, source.length <= destination.length
+    terminates by source.length - offset
+    reaches none
+{
+    let more: bool8 = offset < source.length;
+    match more {
+        true -> {
+            destination[offset] = source[offset];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_bytes(source, destination, offset + 1),
+        false -> {}
+    }
+}
+
+machine has_lex_at_depth(
+    stack: @Stack,
+    name: @[u8],
+    depth: u64,
+    remaining: u64
+) -> bool8
+    requires remaining <= stack.lex_count, stack.lex_count <= stack.lex_entries.length
+    terminates by remaining
+    reaches none
+{
+    let found: bool8 = match {
+        remaining == 0 -> false,
+        stack.lex_entries[remaining - 1].depth < depth -> false,
+        stack.lex_entries[remaining - 1].depth == depth && stack.lex_entries[remaining - 1].name_length == name.length && name.length <= stack.lex_entries[remaining - 1].name.length && @stack.lex_entries[remaining - 1].name[..name.length] == name ->
+            true,
+        _ -> has_lex_at_depth(stack, name, depth, remaining - 1)
+    };
+    found
+}
+
+machine has_non_catch_lex(
+    stack: @Stack,
+    name: @[u8],
+    remaining: u64
+) -> bool8
+    requires remaining <= stack.lex_count, stack.lex_count <= stack.lex_entries.length
+    terminates by remaining
+    reaches none
+{
+    let found: bool8 = match {
+        remaining == 0 -> false,
+        !stack.lex_entries[remaining - 1].catch_param && stack.lex_entries[remaining - 1].name_length == name.length && name.length <= stack.lex_entries[remaining - 1].name.length && @stack.lex_entries[remaining - 1].name[..name.length] == name ->
+            true,
+        _ -> has_non_catch_lex(stack, name, remaining - 1)
+    };
+    found
+}
+
+machine has_var_at_depth(
+    stack: @Stack,
+    name: @[u8],
+    depth: u64,
+    remaining: u64
+) -> bool8
+    requires remaining <= stack.var_count, stack.var_count <= stack.var_entries.length
+    terminates by remaining
+    reaches none
+{
+    let found: bool8 = match {
+        remaining == 0 -> false,
+        stack.var_entries[remaining - 1].depth == depth && stack.var_entries[remaining - 1].name_length == name.length && name.length <= stack.var_entries[remaining - 1].name.length && @stack.var_entries[remaining - 1].name[..name.length] == name ->
+            true,
+        _ -> has_var_at_depth(stack, name, depth, remaining - 1)
+    };
+    found
+}
+
+machine pop_lex_count(
+    stack: @Stack,
+    count: u64,
+    depth: u64
+) -> u64
+    requires count <= stack.lex_entries.length
+    ensures result <= count
+    terminates by count
+    reaches none
+{
+    let remaining: u64 = match count == 0 {
+        true -> 0,
+        false ->
+            match stack.lex_entries[count - 1].depth >= depth {
+                true -> pop_lex_count(stack, count - 1, depth),
+                false -> count
+            }
+    };
+    remaining
+}
+
+machine lower_vars(
+    stack: @mutable Stack,
+    index: u64,
+    new_depth: u64
+)
+    requires index <= stack.var_count, stack.var_count <= stack.var_entries.length
+    terminates by stack.var_count - index
+    reaches none
+{
+    let more: bool8 = index < stack.var_count;
+    match more {
+        true -> {
+            match stack.var_entries[index].depth > new_depth {
+                true -> {
+                    stack.var_entries[index].depth = new_depth;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> lower_vars(stack, index + 1, new_depth),
+        false -> {}
+    }
+}
+
+public machine stage_catch_param(
+    stack: @mutable Stack,
+    raw: @[u8]
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let outcome: Outcome = match length == 0 {
+        true -> Outcome::Unsupported,
+        false -> {
+            copy_bytes(@buffer[..length], @mutable stack.pending_catch[..], 0);
+            stack.pending_catch_length = length;
+            stack.has_pending_catch = true;
+            Outcome::Ok
+        }
+    };
+    outcome
+}
+
+public machine enter(
+    stack: @mutable Stack
+)
+    reaches none
+{
+    match stack.depth < 128 {
+        true -> {
+            let next_depth: u64 = stack.depth + 1;
+            stack.depth = next_depth;
+            match stack.has_pending_catch {
+                true -> {
+                    stack.has_pending_catch = false;
+                    let count: u64 = stack.lex_count;
+                    let length: u64 = stack.pending_catch_length;
+                    match count < stack.lex_entries.length && length <= stack.pending_catch.length {
+                        true -> {
+                            mutable copy: [u8; 64];
+                            copy_bytes(@stack.pending_catch[..length], @mutable copy[..], 0);
+                            copy_bytes(@copy[..length], @mutable stack.lex_entries[count].name[..], 0);
+                            stack.lex_entries[count].name_length = length;
+                            stack.lex_entries[count].depth = next_depth;
+                            stack.lex_entries[count].catch_param = true;
+                            stack.lex_count = count + 1;
+                        },
+                        false -> {
+                            stack.limit = true;
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            stack.limit = true;
+        }
+    };
+}
+
+public machine exit(
+    stack: @mutable Stack
+)
+    reaches none
+{
+    match stack.depth > 0 && stack.lex_count <= stack.lex_entries.length && stack.var_count <= stack.var_entries.length {
+        true -> {
+            let leaving: u64 = stack.depth;
+            let parent: u64 = leaving - 1;
+            stack.lex_count = pop_lex_count(stack, stack.lex_count, leaving);
+            lower_vars(stack, 0, parent);
+            stack.depth = parent;
+        },
+        false -> {}
+    };
+}
+
+public machine declare_lex(
+    stack: @mutable Stack,
+    raw: @[u8]
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let outcome: Outcome = match {
+        length == 0 || stack.has_non_ascii_var -> Outcome::Unsupported,
+        stack.var_overflow || stack.lex_count > stack.lex_entries.length || stack.var_count > stack.var_entries.length -> Outcome::Limit,
+        has_lex_at_depth(stack, name, stack.depth, stack.lex_count) -> Outcome::Duplicate,
+        has_var_at_depth(stack, name, stack.depth, stack.var_count) -> Outcome::Duplicate,
+        stack.lex_count == stack.lex_entries.length -> Outcome::Limit,
+        _ -> {
+            let slot: u64 = stack.lex_count;
+            copy_bytes(name, @mutable stack.lex_entries[slot].name[..], 0);
+            stack.lex_entries[slot].name_length = length;
+            stack.lex_entries[slot].depth = stack.depth;
+            stack.lex_entries[slot].catch_param = false;
+            stack.lex_count = slot + 1;
+            Outcome::Ok
+        }
+    };
+    outcome
+}
+
+public machine declare_var(
+    stack: @mutable Stack,
+    raw: @[u8]
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let outcome: Outcome = match {
+        length == 0 ->
+            match stack.lex_count > 0 {
+                true -> Outcome::Unsupported,
+                false -> {
+                    stack.has_non_ascii_var = true;
+                    Outcome::Ok
+                }
+            },
+        stack.lex_count > stack.lex_entries.length || stack.var_count > stack.var_entries.length -> Outcome::Limit,
+        has_non_catch_lex(stack, name, stack.lex_count) -> Outcome::Duplicate,
+        has_var_at_depth(stack, name, stack.depth, stack.var_count) -> Outcome::Ok,
+        stack.var_count == stack.var_entries.length ->
+            match stack.lex_count > 0 {
+                true -> Outcome::Limit,
+                false -> {
+                    stack.var_overflow = true;
+                    Outcome::Ok
+                }
+            },
+        _ -> {
+            let slot: u64 = stack.var_count;
+            copy_bytes(name, @mutable stack.var_entries[slot].name[..], 0);
+            stack.var_entries[slot].name_length = length;
+            stack.var_entries[slot].depth = stack.depth;
+            stack.var_count = slot + 1;
+            Outcome::Ok
+        }
+    };
+    outcome
+}

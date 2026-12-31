@@ -178,7 +178,7 @@ def controls():
     yield "for () {}", ["invalid", 5]
     yield "for (a; b; c; d) {}", ["invalid", 12]
     yield "for (var x in y) {}", ["unsupported", 11]
-    yield "for (let i = 0; i < 3; i += 1) {}", ["unsupported", 5]
+    yield "for (let i = 0; i < 3; i += 1) {}", "undefined"
     yield "try { 1; } catch (e) { 2; }", pack(">d", 1).hex()
     yield "try { throw 7; } catch (e) { e + 1; }", pack(">d", 8).hex()
     yield "try { throw 'boom'; } catch (e) { e + '!'; }", "s:" + "boom!".encode("utf-16be").hex()
@@ -239,8 +239,47 @@ def controls():
     yield "var before = typeof v; switch (0) { case 1: var v = 42; } before + ':' + v;", "s:" + "undefined:undefined".encode("utf-16be").hex()
     yield "switch (x) { default: default: }", ["invalid", 22]
     yield "switch (x) { case 1: continue; }", ["invalid", 29]
-    yield "switch (1) { case 1: let a = 1; }", ["unsupported", 25]
+    yield "switch (1) { case 1: let a = 1; }", "undefined"
     yield "switch (missing) { case 1: 2; }", ["unsupported", 8]
+    # Lexical declarations (let / const), block scoping, TDZ, and early errors.
+    yield "let a = 1; a", pack(">d", 1).hex()
+    yield "let a; a", "undefined"
+    yield "let a = 1, b, c = a + 2; b === undefined && c === 3", "true"
+    yield "const x = 42; x", pack(">d", 42).hex()
+    yield "const a = 1, b = a + 2; a + b", pack(">d", 4).hex()
+    yield "1; let a = 2;", pack(">d", 1).hex()
+    yield "1; const a = 2;", pack(">d", 1).hex()
+    yield "1; { let a = 2; }", pack(">d", 1).hex()
+    yield "let x = 1; { let x = 2; x = 3; } x", pack(">d", 1).hex()
+    yield "var x = 1; let y = 0; { let x = 2; y = x; } x * 10 + y", pack(">d", 12).hex()
+    yield "const x = 1; let r = 0; { const x = 2; { const x = 3; r += x; } r += x; } r + x", pack(">d", 6).hex()
+    yield "let x = 5; let seen = 1; { let x; seen = x === undefined ? 2 : 3; x = 9; } x * 10 + seen", pack(">d", 52).hex()
+    yield "let r = 0; { let x = 10; r += x; } { let x = 20; r += x; } r", pack(">d", 30).hex()
+    yield "let s = 0; for (let i = 0; i < 5; i += 1) { s += i; } s", pack(">d", 10).hex()
+    yield "let i = 99; let s = 0; for (let i = 0; i < 4; i += 1) { s += i; } i * 100 + s", pack(">d", 9906).hex()
+    yield "let s = 0; for (let i = 0; i < 5; i += 1) { if (i === 2) { continue; } if (i === 4) { break; } let k = i + 10; s += k; } s", pack(">d", 34).hex()
+    yield "let x = 7; for (const c = 1; x < 10; x += c) { let d = c + 1; } x", pack(">d", 10).hex()
+    yield "let x = 1; let r = 0; switch (x) { case 1: let x = 2; r = x; break; default: r = 9; } x * 10 + r", pack(">d", 12).hex()
+    yield "let r = 0; switch (1) { case 1: const a = 5; r += a; case 2: r += a; break; } r", pack(">d", 10).hex()
+    yield "let x = 1; let r = 0; try { let x = 2; { let x = 3; throw x; } } catch (e) { r = e * 10 + x; } r", pack(">d", 31).hex()
+    yield "let x = 1; let r = 0; for (let i = 0; i < 3; i += 1) { try { let k = i + 1; if (i === 1) { break; } r += k; } finally { r += 10; } } r", pack(">d", 21).hex()
+    yield "let s = 'he' + 'llo'; { let t = s + '!'; } s", "s:" + "hello".encode("utf-16be").hex()
+    yield "var let = 5; let = 7; let", pack(">d", 7).hex()
+    yield "let\nx = 12; x", pack(">d", 12).hex()
+    yield "let a\na = 4; a", pack(">d", 4).hex()
+    yield "'use strict'; let a = 1; const b = 2; { let a = 3; a + b }", pack(">d", 5).hex()
+    yield "x; let x = 1;", ["unsupported", 0]
+    yield "let x = x;", ["unsupported", 8]
+    yield "let a = 1; { a; let a = 2; }", ["unsupported", 13]
+    yield "const c = 1; c = 2;", ["unsupported", 13]
+    yield "const c = 1; c += 2;", ["unsupported", 13]
+    yield "switch (1) { case x: break; case 1: let x = 2; }", ["unsupported", 18]
+    yield "const x;", ["invalid", 7]
+    yield "const x\n1", ["invalid", 8]
+    yield "let let = 1;", ["invalid", 4]
+    yield "let x = 1; let x = 2;", ["invalid", 15]
+    yield "let x = 1; { var x = 2; }", ["invalid", 17]
+    yield "try {} catch (e) { let e = 1; }", ["invalid", 23]
     for source, value in [
         ("throw undefined", "undefined"), ("throw null", "null"),
         ("throw false", "false"), ("throw /**/ true", "true"),

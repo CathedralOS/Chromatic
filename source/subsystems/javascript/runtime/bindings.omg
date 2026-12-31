@@ -16,6 +16,8 @@ data Slot [copy] {
     name: [u8; 64];
     name_length: u64;
     value: |primitive|::Value;
+    initialized: bool8;
+    immutable: bool8;
 }
 
 // Bounded, caller-owned variable storage for one isolated Script.
@@ -91,8 +93,8 @@ machine copy_units(
     }
 }
 
-// Search from innermost to outermost slot so lexical catch parameters
-// shadow outer var bindings without mutating them.
+// Search from innermost to outermost slot so lexical block and catch bindings
+// shadow outer bindings without mutating them.
 machine find_slot(
     env: @Environment,
     name: @[u8],
@@ -163,6 +165,8 @@ public machine declare(
                     copy_bytes(name, @mutable env.slots[slot_index].name[..], 0);
                     env.slots[slot_index].name_length = length;
                     env.slots[slot_index].value = |primitive|::Value::Undefined;
+                    env.slots[slot_index].initialized = true;
+                    env.slots[slot_index].immutable = false;
                     env.count = slot_index + 1;
                     Outcome::Ready
                 }
@@ -250,8 +254,88 @@ public machine push_local(
             copy_bytes(name, @mutable env.slots[slot_index].name[..], 0);
             env.slots[slot_index].name_length = length;
             env.slots[slot_index].value = stored;
+            env.slots[slot_index].initialized = true;
+            env.slots[slot_index].immutable = false;
             env.count = slot_index + 1;
             Outcome::Ready
+        }
+    };
+    outcome
+}
+
+// Push an uninitialized (TDZ) lexical binding on scope entry.
+public machine push_lexical(
+    env: @mutable Environment,
+    raw: @[u8],
+    immutable: bool8
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let outcome: Outcome = match {
+        length == 0 || is_global_value(name) -> Outcome::Unsupported,
+        env.count >= env.slots.length -> Outcome::Limit,
+        _ -> {
+            let slot_index: u64 = env.count;
+            copy_bytes(name, @mutable env.slots[slot_index].name[..], 0);
+            env.slots[slot_index].name_length = length;
+            env.slots[slot_index].value = |primitive|::Value::Undefined;
+            env.slots[slot_index].initialized = false;
+            env.slots[slot_index].immutable = immutable;
+            env.count = slot_index + 1;
+            Outcome::Ready
+        }
+    };
+    outcome
+}
+
+// Initialize the innermost uninitialized lexical binding for raw.
+public machine init_lexical(
+    env: @mutable Environment,
+    env_units: @mutable [u16],
+    raw: @[u8],
+    value: |primitive|::Value,
+    units: @[u16]
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let outcome: Outcome = match {
+        length == 0 || is_global_value(name) -> Outcome::Unsupported,
+        value in |primitive|::Value::Unsupported -> Outcome::Unsupported,
+        env.count > env.slots.length -> Outcome::Limit,
+        _ -> {
+            let slot_index: u64 = find_slot(env, name, env.count);
+            match slot_index < env.slots.length && !env.slots[slot_index].initialized {
+                false -> Outcome::Unsupported,
+                true ->
+                    match value {
+                        |primitive|::Value::String { start, stop } -> {
+                            let used: u64 = env.string_used;
+                            match {
+                                start > stop || stop > units.length -> Outcome::Limit,
+                                used > env_units.length || stop - start > env_units.length - used -> Outcome::Limit,
+                                _ -> {
+                                    let count: u64 = stop - start;
+                                    copy_units(@units[start..stop], @mutable env_units[used..used + count], 0);
+                                    env.string_used = used + count;
+                                    env.slots[slot_index].value = |primitive|::Value::String { start: used, stop: used + count };
+                                    env.slots[slot_index].initialized = true;
+                                    Outcome::Ready
+                                }
+                            }
+                        },
+                        _ -> {
+                            env.slots[slot_index].value = value;
+                            env.slots[slot_index].initialized = true;
+                            Outcome::Ready
+                        }
+                    }
+            }
         }
     };
     outcome
@@ -271,8 +355,9 @@ public machine pop_to(
     };
 }
 
-// Only declared var or catch bindings are writable. Assigning to undeclared
-// names or non-writable global value properties fails closed as Unsupported.
+// Only initialized, mutable var, let, or catch bindings are writable.
+// Assigning to undeclared names, TDZ slots, const bindings, or non-writable
+// global value properties fails closed as Unsupported.
 public machine can_assign(
     env: @Environment,
     raw: @[u8]
@@ -284,14 +369,17 @@ public machine can_assign(
     let name: @[u8] = @buffer[..length];
     let writable: bool8 = match {
         length == 0 || is_global_value(name) || env.count > env.slots.length -> false,
-        _ -> find_slot(env, name, env.count) < env.slots.length
+        _ -> {
+            let slot_index: u64 = find_slot(env, name, env.count);
+            slot_index < env.slots.length && env.slots[slot_index].initialized && !env.slots[slot_index].immutable
+        }
     };
     writable
 }
 
-// Resolve a binding against declared var/catch slots first, then the initial
-// global value properties. Copy any stored string into the evaluator's
-// scratch buffer at cursor so operations see contiguous UTF-16 slices.
+// Resolve a binding against declared slots first, then the initial global
+// value properties. Uninitialized lexical slots (TDZ) fail closed as
+// Unsupported rather than falling through to outer bindings or globals.
 public machine read(
     env: @Environment,
     env_units: @[u16],
@@ -310,27 +398,31 @@ public machine read(
         _ -> {
             let slot_index: u64 = find_slot(env, name, env.count);
             match slot_index < env.slots.length {
-                true -> {
-                    let stored: |primitive|::Value = env.slots[slot_index].value;
-                    match stored {
-                        |primitive|::Value::String { start, stop } -> {
-                            let base: u64 = $cursor;
-                            match {
-                                start > stop || stop > env_units.length -> ReadResult::Limit,
-                                base > units.length || stop - start > units.length - base -> ReadResult::Limit,
-                                _ -> {
-                                    let count: u64 = stop - start;
-                                    copy_units(@env_units[start..stop], @mutable units[base..base + count], 0);
-                                    $cursor = base + count;
-                                    ReadResult::Value {
-                                        value: |primitive|::Value::String { start: base, stop: base + count }
+                true ->
+                    match env.slots[slot_index].initialized {
+                        false -> ReadResult::Unsupported,
+                        true -> {
+                            let stored: |primitive|::Value = env.slots[slot_index].value;
+                            match stored {
+                                |primitive|::Value::String { start, stop } -> {
+                                    let base: u64 = $cursor;
+                                    match {
+                                        start > stop || stop > env_units.length -> ReadResult::Limit,
+                                        base > units.length || stop - start > units.length - base -> ReadResult::Limit,
+                                        _ -> {
+                                            let count: u64 = stop - start;
+                                            copy_units(@env_units[start..stop], @mutable units[base..base + count], 0);
+                                            $cursor = base + count;
+                                            ReadResult::Value {
+                                                value: |primitive|::Value::String { start: base, stop: base + count }
+                                            }
+                                        }
                                     }
-                                }
+                                },
+                                _ -> ReadResult::Value { value: stored }
                             }
-                        },
-                        _ -> ReadResult::Value { value: stored }
-                    }
-                },
+                        }
+                    },
                 false -> {
                     let fallback: |primitive|::Value = lookup(env.scope, raw);
                     match fallback in |primitive|::Value::Unsupported {
@@ -344,7 +436,7 @@ public machine read(
     result
 }
 
-// Store a primitive value into a declared var or catch binding. Strings are
+// Store a primitive value into an initialized mutable binding. Strings are
 // copied into env_units so the evaluator can safely reclaim its scratch buffer.
 public machine write(
     env: @mutable Environment,
@@ -364,7 +456,7 @@ public machine write(
         env.count > env.slots.length -> Outcome::Limit,
         _ -> {
             let slot_index: u64 = find_slot(env, name, env.count);
-            match slot_index < env.slots.length {
+            match slot_index < env.slots.length && env.slots[slot_index].initialized && !env.slots[slot_index].immutable {
                 false -> Outcome::Unsupported,
                 true ->
                     match value {
