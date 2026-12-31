@@ -4,6 +4,7 @@ from struct import pack
 
 from ..corpus import INVENTORY, ROOT, UPSTREAM
 from .compile import sources
+from .native import BATCH
 from .values import evaluate
 
 NATIVE = ["build/tests/script_value/script_value"]
@@ -1081,6 +1082,71 @@ def controls():
         ("for (var x = 1 in {a: 1}) {}", 15),
     ]:
         yield source, ["unsupported", offset]
+    # ES6 template literals (substitution-free, ${...} interpolation, nesting, escapes, fail-closed limits).
+    for source, text in [
+        ("``", ""),
+        ("`hello`", "hello"),
+        (r"`a\nb\tc\rd`", "a\nb\tc\rd"),
+        ("`line1\nline2`", "line1\nline2"),
+        ("`line1\r\nline2`", "line1\nline2"),
+        ("`line1\rline2`", "line1\nline2"),
+        (r"`\u0041\x42\u{1F600}`", "AB\U0001F600"),
+        (r"`\$ {1} \${1} \` \\`", "$ {1} ${1} ` \\"),
+        ("`a\\\r\nb`", "ab"),
+        ("`${1}`", "1"),
+        ("`a${1}b`", "a1b"),
+        ("`${1}${2}${3}`", "123"),
+        ("`sum=${1 + 2 * 3}`", "sum=7"),
+        ("`${undefined}|${null}|${true}|${false}|${0}|${-0}|${NaN}|${Infinity}|${-Infinity}|${42}`",
+         "undefined|null|true|false|0|0|NaN|Infinity|-Infinity|42"),
+        ("let x = 'hi'; `${x} ${x}!`", "hi hi!"),
+        ("let a = 'foo', b = 'bar'; `${a}-${b}-${a + b}`", "foo-bar-foobar"),
+        ("`${1, 2, 3}`", "3"),
+        ("`${true ? 'yes' : 'no'}`", "yes"),
+        ("let k = 1; `${k = k + 4}:${k}`", "5:5"),
+        ("`${null ?? 'fallback'}`", "fallback"),
+        ("`a ${`b ${1 + 2} c`} d`", "a b 3 c d"),
+        ("let n = 3; `outer:${`inner:${n * 2}`}:end`", "outer:inner:6:end"),
+        ("`${({a: 7}).a}`", "7"),
+        ("`${{a: 7}.a}`", "7"),
+        ("`${[10, 20, 30][1]}`", "20"),
+        ("`hello ${'world'}`.toUpperCase()", "HELLO WORLD"),
+        ("`${(() => 99)()}`", "99"),
+        ("`${((x) => { return x + 1; })(41)}`", "42"),
+        ("let f = x => `v=${x}`; `${f(1)},${f(2)}`", "v=1,v=2"),
+        ("let mk = x => `(${x})`; `${mk(1)}${mk(`a${2}`)}`", "(1)(a2)"),
+        ("let fn = null; `${typeof (fn = x => x + 1)}:${fn(5)}`", "function:6"),
+        ("let out = ''; for (let i = 0; i < 3; i++) { out += `[${i}]`; } out", "[0][1][2]"),
+        ("let r = ''; try { throw `err:${1 + 1}`; } catch (e) { r = `caught:${e}`; } r", "caught:err:2"),
+        ("let s = 'keep'; `pre:${('a' + 'b', s)}:post`", "pre:keep:post"),
+        ("`${[1, 2, 3].map(x => `${x * 10}`).join('-')}`", "10-20-30"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    yield "`${'abcdef'.slice(1, 4)}`.length", pack(">d", 3).hex()
+    yield "`abc`.length / 3", pack(">d", 1).hex()
+    for source, offset in [
+        ("`unterminated", 13),
+        ("`${}`", 3),
+        ("`${1; 2}`", 4),
+        ("`${,}`", 3),
+        ("`${1)}`", 4),
+        ("`${1]}`", 4),
+        (r"`\unicode`", 1),
+        (r"`a ${1} \unicode`", 8),
+        (r"`\u{110000}`", 1),
+        (r"`\01`", 1),
+        ("`${1 + }`", 7),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("function tag() { return 1; } tag`hello`", 32),
+        ("function tag() { return 1; } tag`a ${1} b`", 32),
+        ("function tag() { return 1; } tag`\\unicode`", 32),
+        ("`${{}}`", 0),
+        ("`${[1, 2]}`", 0),
+        ("`${x => x + 1}`", 0),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):
@@ -1110,8 +1176,11 @@ def main():
     checks = list(controls())
     # No strict prefix, harness, source rewriting or injected assert calls.
     inputs = [s.encode("utf-8") for s, _ in checks] + [s.encode("utf-8") for _, _, _, s in cases]
-    native = evaluate(NATIVE, inputs, script=True)
-    psi = evaluate(PSI, inputs, script=True)
+    native, psi = [], []
+    for start in range(0, len(inputs), BATCH):
+        batch = inputs[start:start + BATCH]
+        native.extend(evaluate(NATIVE, batch, script=True))
+        psi.extend(evaluate(PSI, batch, script=True))
     if native != psi:
         raise ValueError(f"Script completion disagreement: {list(zip(native, psi, strict=True))}")
     for (source, expected), actual in zip(checks, native[:len(checks)], strict=True):

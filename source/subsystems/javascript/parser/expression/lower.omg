@@ -3,6 +3,7 @@ use subsystems/javascript/parser/operators.omg;
 use subsystems/javascript/parser/script.omg;
 use subsystems/javascript/parser/statement_list.omg as list;
 use subsystems/javascript/tokens.omg as lex;
+use subsystems/javascript/templates.omg;
 use subsystems/javascript/punctuation.omg as punct;
 use subsystems/javascript/trivia.omg;
 
@@ -61,9 +62,12 @@ machine read(
     terminates by source.length - cursor
     reaches none
 {
-    let goal: |punct|::Goal = match operand && !obj_key {
-        true -> |punct|::Goal::RegExp,
-        false -> |punct|::Goal::Div
+    let in_template: bool8 = !obj_key && |tree|::in_template_expr(state);
+    let goal: |punct|::Goal = match {
+        operand && !obj_key && in_template -> |punct|::Goal::RegExpOrTemplateTail,
+        operand && !obj_key -> |punct|::Goal::RegExp,
+        in_template -> |punct|::Goal::TemplateTail,
+        _ -> |punct|::Goal::Div
     };
     let token: |lex|::Token = |lex|::scan(source, cursor, |trivia|::Goal::Script, goal, false);
     let start: u64 = token.start;
@@ -186,12 +190,50 @@ machine read(
                 true -> read(source, stop, true, false, false, expr_offset, pending, state, nodes),
                 false -> Result::Limit
             },
+        operand && (token.kind in |lex|::Kind::Template) ->
+            match token.kind {
+                |lex|::Kind::Template { form, cooking } ->
+                    match {
+                        !(cooking in |templates|::Cooking::Valid) -> skip,
+                        form in |templates|::Form::Whole ->
+                            match |tree|::template_part(state, nodes, start, stop) {
+                                true -> read(source, stop, false, false, false, expr_offset, pending, state, nodes),
+                                false -> Result::Limit
+                            },
+                        form in |templates|::Form::Head ->
+                            match |tree|::open_template(state, nodes, start, stop) {
+                                true -> read(source, stop, true, false, false, expr_offset, pending, state, nodes),
+                                false -> Result::Limit
+                            },
+                        _ -> skip
+                    },
+                _ -> skip
+            },
         operand && leaf(token.kind, raw) ->
             match |tree|::atom(state, nodes, start, stop) {
                 true -> read(source, stop, false, false, false, expr_offset, pending, state, nodes),
                 false -> Result::Limit
             },
         operand -> skip,
+        token.kind in |lex|::Kind::Template ->
+            match token.kind {
+                |lex|::Kind::Template { form, cooking } ->
+                    match {
+                        !(cooking in |templates|::Cooking::Valid) -> skip,
+                        form in |templates|::Form::Middle ->
+                            match |tree|::continue_template(state, nodes, start, stop, budget) {
+                                true -> read(source, stop, true, false, false, expr_offset, pending, state, nodes),
+                                false -> Result::Limit
+                            },
+                        form in |templates|::Form::Tail ->
+                            match |tree|::close_template(state, nodes, start, stop, budget) {
+                                true -> read(source, stop, false, false, false, expr_offset, pending, state, nodes),
+                                false -> Result::Limit
+                            },
+                        _ -> skip
+                    },
+                _ -> skip
+            },
         |operators|::update(raw) ->
             match |tree|::update_postfix(state, nodes, start, stop) {
                 true -> read(source, stop, false, false, false, expr_offset, pending, state, nodes),

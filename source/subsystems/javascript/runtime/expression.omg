@@ -52,6 +52,7 @@ public data Frame [copy] {
     case CallMethodObj(parent: u64, base: u64, argc: u64, arg_base: u64, is_index: bool8, callee_node: u64);
     case CallMethodKey(parent: u64, base: u64, argc: u64, arg_base: u64, receiver: |primitive|::Value);
     case Array(parent: u64, base: u64, arr_id: u64, elem_index: u64, count: u64);
+    case Template(parent: u64, base: u64, acc_stop: u64, elem_index: u64, count: u64);
     case IndexObj(parent: u64, base: u64);
     case IndexKey(parent: u64, base: u64, obj: |primitive|::Value);
     case PropAssignObj(parent: u64, base: u64, is_index: bool8, lhs_node: u64);
@@ -202,6 +203,94 @@ machine atom<const Read: |text|::Decode>(
         }
     };
     result
+}
+
+machine template_part<const Read: |text|::Decode>(
+    raw: @[u8],
+    offset: u64,
+    units: @mutable [u16],
+    cursor: @mutable u64
+) -> Step
+    reaches none
+{
+    let start: u64 = $cursor;
+    let result: Step = match start > units.length {
+        true -> Step::Stop { result: Result::Limit },
+        false -> {
+            let decoded: |quoted|::Result = |quoted|::template::<Read>(raw, |quoted|::Mode::Cooked, @mutable units[start..]);
+            match decoded.status {
+                |quoted|::Status::Full -> Step::Stop { result: Result::Limit },
+                |quoted|::Status::Ready -> {
+                    let stop: u64 = start + decoded.written;
+                    $cursor = stop;
+                    Step::Return {
+                        value: |primitive|::Value::String { start: start, stop: stop }
+                    }
+                },
+                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+            }
+        }
+    };
+    result
+}
+
+machine copy_u16_leftward(
+    units: @mutable [u16],
+    dst: u64,
+    src: u64,
+    remaining: u64
+)
+    requires dst <= units.length, src <= units.length, remaining <= units.length - dst, remaining <= units.length - src
+    terminates by remaining
+    reaches none
+{
+    let can_step: bool8 = remaining > 0 && dst < units.length && src < units.length;
+    match can_step {
+        true -> {
+            units[dst] = units[src];
+        },
+        false -> {}
+    };
+    transition can_step {
+        true -> copy_u16_leftward(units, dst + 1, src + 1, remaining - 1),
+        false -> {}
+    }
+}
+
+machine advance_template(
+    nodes: @[|tree|::Node],
+    parent: u64,
+    base: u64,
+    acc_stop: u64,
+    elem_index: u64,
+    count: u64,
+    frame: @mutable Frame
+) -> Step
+    requires parent > 0, parent <= nodes.length, elem_index <= count
+    reaches none
+{
+    let step: Step = match elem_index == count {
+        true -> Step::Return {
+                value: |primitive|::Value::String { start: base, stop: acc_stop }
+            },
+        false -> {
+            let child_idx: u64 = child_root(nodes, parent - 1, count - 1 - elem_index);
+            match child_idx >= parent {
+                true -> Step::Stop { result: Result::Limit },
+                false -> {
+                    $frame = Frame::Template {
+                        parent: parent,
+                        base: base,
+                        acc_stop: acc_stop,
+                        elem_index: elem_index,
+                        count: count
+                    };
+                    Step::Enter { index: child_idx }
+                }
+            }
+        }
+    };
+    step
 }
 
 machine is_length_prop(
@@ -1027,6 +1116,16 @@ machine enter<const Read: |text|::Decode>(
             match {
                 node.start > node.stop || node.stop > source.length -> limit,
                 node.form in |tree|::Form::Atom -> atom::<Read>(env, @env_units[..], @source[node.start..node.stop], node.start, units, cursor),
+                node.form in |tree|::Form::TemplatePart -> template_part::<Read>(@source[node.start..node.stop], node.start, units, cursor),
+                node.form in |tree|::Form::Template ->
+                    match node.form {
+                        |tree|::Form::Template { count } ->
+                            match count == 0 || index == 0 || depth >= frames.length {
+                                true -> limit,
+                                false -> advance_template(nodes, index, $cursor, $cursor, 0, count, @mutable frames[depth])
+                            },
+                        _ -> limit
+                    },
                 node.form in |tree|::Form::Hole -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                 (node.form in |tree|::Form::PropStatic) || (node.form in |tree|::Form::PropComputed) ->
                     Step::Stop { result: Result::Unsupported { offset: node.start } },
@@ -2455,6 +2554,7 @@ machine resume<const Read: |text|::Decode>(
         Frame::CallMethodObj { parent,.. } -> parent,
         Frame::CallMethodKey { parent,.. } -> parent,
         Frame::Array { parent,.. } -> parent,
+        Frame::Template { parent,.. } -> parent,
         Frame::IndexObj { parent,.. } -> parent,
         Frame::IndexKey { parent,.. } -> parent,
         Frame::PropAssignObj { parent,.. } -> parent,
@@ -2732,6 +2832,43 @@ machine resume<const Read: |text|::Decode>(
                                                     $cursor = base;
                                                     advance_array(nodes, index, base, arr_id, elem_index + 1, count, frame)
                                                 }
+                                            }
+                                    }
+                            },
+                        Frame::Template { parent as _, base, acc_stop, elem_index, count } ->
+                            match elem_index >= count || base > acc_stop || acc_stop > units.length {
+                                true -> limit,
+                                false ->
+                                    match value {
+                                        |primitive|::Value::String { start as s_start, stop as s_stop } ->
+                                            match {
+                                                s_start > s_stop || s_stop > units.length -> limit,
+                                                s_start == acc_stop -> {
+                                                    $cursor = s_stop;
+                                                    advance_template(nodes, index, base, s_stop, elem_index + 1, count, frame)
+                                                },
+                                                (s_stop - s_start) <= units.length - acc_stop && (s_start >= acc_stop || s_stop <= acc_stop) -> {
+                                                    let len: u64 = s_stop - s_start;
+                                                    copy_u16_leftward(units, acc_stop, s_start, len);
+                                                    let next_stop: u64 = acc_stop + len;
+                                                    $cursor = next_stop;
+                                                    advance_template(nodes, index, base, next_stop, elem_index + 1, count, frame)
+                                                },
+                                                _ -> limit
+                                            },
+                                        _ ->
+                                            match |string_result|::join(value, false, acc_stop - base, @mutable units[base..]) {
+                                                |string_result|::Result::Full -> limit,
+                                                |string_result|::Result::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                |string_result|::Result::Written { count as total } ->
+                                                    match total > units.length - base {
+                                                        true -> limit,
+                                                        false -> {
+                                                            let next_stop: u64 = base + total;
+                                                            $cursor = next_stop;
+                                                            advance_template(nodes, index, base, next_stop, elem_index + 1, count, frame)
+                                                        }
+                                                    }
                                             }
                                     }
                             },
