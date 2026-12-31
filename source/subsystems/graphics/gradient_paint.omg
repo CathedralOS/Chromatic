@@ -1,0 +1,549 @@
+use {omega}/language/core/float/float.omg as ieee;
+use {omega}/language/core/float/float_operations.omg;
+use subsystems/css/gradient.omg;
+use subsystems/css/size.omg;
+
+// Pure-Omega CSS Images Level 3 linear-gradient() geometry, stop-position
+// fixup, and premultiplied sRGB pixel sampling. Deterministic across
+// native and Psi execution without external math libraries.
+
+public data Sample [copy]
+    requires red <= 255, green <= 255, blue <= 255, alpha <= 255
+{
+    red: u32;
+    green: u32;
+    blue: u32;
+    alpha: u32;
+}
+
+public data Prepared [copy] {
+    active: bool8;
+    pad_l: i64;
+    pad_t: i64;
+    pad_w: u64;
+    pad_h: u64;
+    cx: f64;
+    cy: f64;
+    ux: f64;
+    uy: f64;
+    half_len: f64;
+    count: u64;
+    pos: [f64; 8];
+    r: [f64; 8];
+    g: [f64; 8];
+    b: [f64; 8];
+    a: [f64; 8];
+}
+
+data TrigPair [copy] {
+    sin_v: f64;
+    cos_v: f64;
+}
+
+const PI: f64 = 3.14159265358979323846f64;
+
+machine abs_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition x < 0.0f64 {
+        true -> -x,
+        false -> x
+    }
+}
+
+// Taylor polynomial for sin(x) on [0, pi/4], error < 1e-14.
+machine poly_sin(
+    x: f64
+) -> f64
+    reaches none
+{
+    let x2: f64 = x * x;
+    let t6: f64 = -1.0f64 / 6227020800.0f64;
+    let t5: f64 = 1.0f64 / 39916800.0f64 + x2 * t6;
+    let t4: f64 = -1.0f64 / 362880.0f64 + x2 * t5;
+    let t3: f64 = 1.0f64 / 5040.0f64 + x2 * t4;
+    let t2: f64 = -1.0f64 / 120.0f64 + x2 * t3;
+    let t1: f64 = 1.0f64 / 6.0f64 + x2 * t2;
+    x * (1.0f64 - x2 * t1)
+}
+
+// Taylor polynomial for cos(x) on [0, pi/4], error < 1e-14.
+machine poly_cos(
+    x: f64
+) -> f64
+    reaches none
+{
+    let x2: f64 = x * x;
+    let t6: f64 = 1.0f64 / 479001600.0f64;
+    let t5: f64 = -1.0f64 / 3628800.0f64 + x2 * t6;
+    let t4: f64 = 1.0f64 / 40320.0f64 + x2 * t5;
+    let t3: f64 = -1.0f64 / 720.0f64 + x2 * t4;
+    let t2: f64 = 1.0f64 / 24.0f64 + x2 * t3;
+    let t1: f64 = -0.5f64 + x2 * t2;
+    1.0f64 + x2 * t1
+}
+
+// Exact trig for microdegrees in [0, 360_000_000), with exact cardinal values.
+machine sin_cos_microdeg(
+    microdeg: u32
+) -> TrigPair
+    reaches none
+{
+    let m: u32 = microdeg % 360000000u32;
+    let result: TrigPair = match {
+        m == 0u32 -> TrigPair { sin_v: 0.0f64, cos_v: 1.0f64 },
+        m == 90000000u32 -> TrigPair { sin_v: 1.0f64, cos_v: 0.0f64 },
+        m == 180000000u32 -> TrigPair { sin_v: 0.0f64, cos_v: -1.0f64 },
+        m == 270000000u32 -> TrigPair { sin_v: -1.0f64, cos_v: 0.0f64 },
+        _ -> {
+            let quad: u32 = m / 90000000u32;
+            let rem: u32 = m % 90000000u32;
+            let rad_q: f64 = (|float_operations|::F64::from_u32(rem) / 180000000.0f64) * PI;
+            let s0: f64 = match rem <= 45000000u32 {
+                true -> poly_sin(rad_q),
+                false -> poly_cos((PI * 0.5f64) - rad_q)
+            };
+            let c0: f64 = match rem <= 45000000u32 {
+                true -> poly_cos(rad_q),
+                false -> poly_sin((PI * 0.5f64) - rad_q)
+            };
+            match {
+                quad == 0u32 -> TrigPair { sin_v: s0, cos_v: c0 },
+                quad == 1u32 -> TrigPair { sin_v: c0, cos_v: -s0 },
+                quad == 2u32 -> TrigPair { sin_v: -s0, cos_v: -c0 },
+                _ -> TrigPair { sin_v: -c0, cos_v: s0 }
+            }
+        }
+    };
+    result
+}
+
+machine resolve_stop_px(
+    length: |size|::Length,
+    grad_len: f64,
+    vw: f64,
+    vh: f64
+) -> f64
+    reaches none
+{
+    let vmin: f64 = match vw <= vh {
+        true -> vw,
+        false -> vh
+    };
+    let vmax: f64 = match vw >= vh {
+        true -> vw,
+        false -> vh
+    };
+    let result: f64 = match length {
+        |size|::Length::Fixed { units } -> |float_operations|::F64::from_u32(units) / 64.0f64,
+        |size|::Length::Percent { millionths } -> grad_len * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Vw { millionths } -> vw * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Vh { millionths } -> vh * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Vmin { millionths } -> vmin * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Vmax { millionths } -> vmax * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Calc { px, pct, vw as c_vw, vh as c_vh, vmin as c_vmin, vmax as c_vmax, em as _, rem as _ } ->
+            (|float_operations|::F64::from_i32(px) / 64.0f64) + grad_len * (|float_operations|::F64::from_i32(pct) / 100000000.0f64) + vw * (|float_operations|::F64::from_i32(c_vw) / 100000000.0f64) + vh * (|float_operations|::F64::from_i32(c_vh) / 100000000.0f64) + vmin * (|float_operations|::F64::from_i32(c_vmin) / 100000000.0f64) + vmax * (|float_operations|::F64::from_i32(c_vmax) / 100000000.0f64),
+        _ -> 0.0f64
+    };
+    result
+}
+
+machine init_stops(
+    prep: @mutable Prepared,
+    has_pos: @mutable [bool8; 8],
+    grad: @|gradient|::LinearGradient,
+    grad_len: f64,
+    vw: f64,
+    vh: f64,
+    index: u64
+)
+    requires index <= 8
+    terminates by 8 - index
+    reaches none
+{
+    let more: bool8 = index < prep.count && index < 8;
+    match more {
+        true -> {
+            let s: |gradient|::Stop = grad.stops[index];
+            let alpha_u: u32 = s.rgba & 255u32;
+            let a_f: f64 = |float_operations|::F64::from_u32(alpha_u);
+            let scale: f64 = a_f / 255.0f64;
+            prep.r[index] = |float_operations|::F64::from_u32(s.rgba >> 24u32) * scale;
+            prep.g[index] = |float_operations|::F64::from_u32((s.rgba >> 16u32) & 255u32) * scale;
+            prep.b[index] = |float_operations|::F64::from_u32((s.rgba >> 8u32) & 255u32) * scale;
+            prep.a[index] = a_f;
+            has_pos[index] = s.has_pos;
+            prep.pos[index] = match s.has_pos {
+                true -> resolve_stop_px(s.pos, grad_len, vw, vh),
+                false -> 0.0f64
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> init_stops(prep, has_pos, grad, grad_len, vw, vh, index + 1),
+        false -> {}
+    }
+}
+
+// CSS Images 3 section 3.4.3 step 2: clamp specified stop positions so they
+// never decrease relative to any preceding specified stop.
+machine enforce_monotonic(
+    prep: @mutable Prepared,
+    has_pos: @[bool8; 8],
+    index: u64,
+    max_so_far: f64
+)
+    requires index <= 8
+    terminates by 8 - index
+    reaches none
+{
+    let more: bool8 = index < prep.count && index < 8;
+    let next_max: f64 = match more {
+        false -> max_so_far,
+        true ->
+            match has_pos[index] {
+                false -> max_so_far,
+                true ->
+                    match prep.pos[index] < max_so_far {
+                        true -> {
+                            prep.pos[index] = max_so_far;
+                            max_so_far
+                        },
+                        false -> prep.pos[index]
+                    }
+            }
+    };
+    transition more {
+        true -> enforce_monotonic(prep, has_pos, index + 1, next_max),
+        false -> {}
+    }
+}
+
+machine find_next_positioned(
+    has_pos: @[bool8; 8],
+    count: u64,
+    index: u64
+) -> u64
+    requires index <= 8, count <= 8
+    ensures result <= 8
+    terminates by 8 - index
+    reaches none
+{
+    transition {
+        index >= count || index >= 8 -> index,
+        has_pos[index] -> index,
+        _ -> find_next_positioned(has_pos, count, index + 1)
+    }
+}
+
+machine fill_gap(
+    prep: @mutable Prepared,
+    start_idx: u64,
+    end_idx: u64,
+    start_pos: f64,
+    end_pos: f64,
+    cursor: u64
+)
+    requires start_idx < end_idx, end_idx < 8, cursor >= start_idx, cursor <= end_idx
+    terminates by end_idx - cursor
+    reaches none
+{
+    let more: bool8 = cursor < end_idx;
+    match more {
+        true -> {
+            let span: f64 = |float_operations|::F64::from_u64(end_idx - start_idx);
+            let step: f64 = |float_operations|::F64::from_u64(cursor - start_idx);
+            prep.pos[cursor] = start_pos + (end_pos - start_pos) * (step / span);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> fill_gap(prep, start_idx, end_idx, start_pos, end_pos, cursor + 1),
+        false -> {}
+    }
+}
+
+// CSS Images 3 section 3.4.3 step 3: evenly distribute omitted stop positions.
+machine distribute_unpositioned(
+    prep: @mutable Prepared,
+    has_pos: @[bool8; 8],
+    count: u64,
+    anchor: u64
+)
+    requires count >= 2, count <= 8, anchor < count
+    terminates by count - anchor
+    reaches none
+{
+    let last: u64 = count - 1;
+    let more: bool8 = anchor < last;
+    let next_anchor: u64 = match more {
+        false -> last,
+        true -> {
+            let found: u64 = find_next_positioned(has_pos, count, anchor + 1);
+            let target: u64 = match found >= count {
+                true -> last,
+                false -> found
+            };
+            match target > anchor + 1 {
+                true -> {
+                    fill_gap(prep, anchor, target, prep.pos[anchor], prep.pos[target], anchor + 1);
+                },
+                false -> {}
+            };
+            target
+        }
+    };
+    transition more && next_anchor > anchor && next_anchor < count {
+        true -> distribute_unpositioned(prep, has_pos, count, next_anchor),
+        false -> {}
+    }
+}
+
+public machine empty_prepared(
+) -> Prepared
+    reaches none
+{
+    Prepared {
+        active: false,
+        pad_l: 0,
+        pad_t: 0,
+        pad_w: 0,
+        pad_h: 0,
+        cx: 0.0f64,
+        cy: 0.0f64,
+        ux: 0.0f64,
+        uy: 1.0f64,
+        half_len: 0.0f64,
+        count: 0,
+        pos: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        r: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        g: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        b: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        a: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    }
+}
+
+public machine prepare(
+    grad: @|gradient|::LinearGradient,
+    pad_l: i64,
+    pad_t: i64,
+    pad_w: u64,
+    pad_h: u64,
+    vw: u64,
+    vh: u64
+) -> Prepared
+    reaches none
+{
+    let count: u64 = grad.count as u64;
+    let result: Prepared = match {
+        !grad.active || count < 2 || count > 8 || pad_w == 0 || pad_h == 0 -> empty_prepared(),
+        _ -> {
+            let wf: f64 = |float_operations|::F64::from_u64(pad_w);
+            let hf: f64 = |float_operations|::F64::from_u64(pad_h);
+            let ux: f64 = match grad.direction {
+                |gradient|::Direction::Angle { microdeg } -> sin_cos_microdeg(microdeg).sin_v,
+                |gradient|::Direction::Corner { to_right, to_bottom as _ } -> {
+                    let diag: f64 = |float_operations|::F64::square_root(wf * wf + hf * hf);
+                    let sx: f64 = match to_right {
+                        true -> 1.0f64,
+                        false -> -1.0f64
+                    };
+                    (sx * hf) / diag
+                }
+            };
+            let uy: f64 = match grad.direction {
+                |gradient|::Direction::Angle { microdeg } -> -sin_cos_microdeg(microdeg).cos_v,
+                |gradient|::Direction::Corner { to_right as _, to_bottom } -> {
+                    let diag: f64 = |float_operations|::F64::square_root(wf * wf + hf * hf);
+                    let sy: f64 = match to_bottom {
+                        true -> 1.0f64,
+                        false -> -1.0f64
+                    };
+                    (sy * wf) / diag
+                }
+            };
+            let grad_len: f64 = match grad.direction {
+                |gradient|::Direction::Angle { microdeg as _ } -> abs_f64(wf * ux) + abs_f64(hf * uy),
+                |gradient|::Direction::Corner { to_right as _, to_bottom as _ } -> {
+                    let diag: f64 = |float_operations|::F64::square_root(wf * wf + hf * hf);
+                    (2.0f64 * wf * hf) / diag
+                }
+            };
+            mutable prep: Prepared = empty_prepared();
+            prep.active = true;
+            prep.pad_l = pad_l;
+            prep.pad_t = pad_t;
+            prep.pad_w = pad_w;
+            prep.pad_h = pad_h;
+            prep.cx = wf * 0.5f64;
+            prep.cy = hf * 0.5f64;
+            prep.ux = ux;
+            prep.uy = uy;
+            prep.half_len = grad_len * 0.5f64;
+            prep.count = count;
+            mutable has_pos: [bool8; 8];
+            init_stops(@mutable prep, @mutable has_pos, grad, grad_len, |float_operations|::F64::from_u64(vw), |float_operations|::F64::from_u64(vh), 0);
+            match !has_pos[0] {
+                true -> {
+                    prep.pos[0] = 0.0f64;
+                    has_pos[0] = true;
+                },
+                false -> {}
+            };
+            let last: u64 = count - 1;
+            match !has_pos[last] {
+                true -> {
+                    prep.pos[last] = grad_len;
+                    has_pos[last] = true;
+                },
+                false -> {}
+            };
+            enforce_monotonic(@mutable prep, @has_pos, 1, prep.pos[0]);
+            distribute_unpositioned(@mutable prep, @has_pos, count, 0);
+            prep
+        }
+    };
+    result
+}
+
+// Round a non-negative channel value in [0.0, 255.0] to u32 using exact
+// IEEE-754 binary64 exponent/mantissa extraction (no float-to-int cast).
+machine round_u8_u32(
+    v: f64
+) -> u32
+    ensures result <= 255
+    reaches none
+{
+    let result: u32 = match {
+        !(v > 0.0f64) -> 0u32,
+        v >= 254.5f64 -> 255u32,
+        _ -> {
+            let shifted: f64 = v + 0.5f64;
+            let bits: u64 = |ieee|::to_bits(shifted);
+            let exp: u64 = (bits >> 52u64) & 0x7ffu64;
+            match {
+                exp < 1023 -> 0u32,
+                exp >= 1031 -> 255u32,
+                _ -> {
+                    let mant: u64 = (bits & 0x000fffffffffffffu64) | 0x0010000000000000u64;
+                    let shift: u64 = 1075 - exp;
+                    let n: u64 = mant >> shift;
+                    match n > 255 {
+                        true -> 255u32,
+                        false -> n as u32
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine find_segment(
+    prep: @Prepared,
+    d: f64,
+    index: u64
+) -> u64
+    requires prep.count >= 2, prep.count <= 8, index < prep.count
+    ensures result < 7, result + 1 < prep.count
+    terminates by prep.count - index
+    reaches none
+{
+    let last_seg: u64 = prep.count - 2;
+    transition {
+        index >= last_seg -> last_seg,
+        d < prep.pos[index + 1] -> index,
+        _ -> find_segment(prep, d, index + 1)
+    }
+}
+
+machine wrap_coord(
+    px: u64,
+    origin: i64,
+    span: u64
+) -> u64
+    requires span > 0, px <= 4096, origin >= -100000000, origin <= 100000000, span <= 100000000
+    reaches none
+{
+    let diff: i64 = (px as i64) - origin;
+    let span_i: i64 = span as i64;
+    let rem: i64 = diff % span_i;
+    let wrapped: i64 = match rem < 0 {
+        true -> rem + span_i,
+        false -> rem
+    };
+    transition wrapped < 0 {
+        true -> 0,
+        false -> wrapped as u64
+    }
+}
+
+public machine sample(
+    prep: @Prepared,
+    px: u64,
+    py: u64
+) -> Sample
+    requires px <= 4096, py <= 4096
+    reaches none
+{
+    let result: Sample = match {
+        !prep.active || prep.count < 2 || prep.count > 8 || prep.pad_w == 0 || prep.pad_h == 0 || prep.pad_w > 100000000 || prep.pad_h > 100000000 || prep.pad_l < -100000000 || prep.pad_l > 100000000 || prep.pad_t < -100000000 || prep.pad_t > 100000000 ->
+            Sample { red: 0, green: 0, blue: 0, alpha: 0 },
+        _ -> {
+            let lx: u64 = wrap_coord(px, prep.pad_l, prep.pad_w);
+            let ly: u64 = wrap_coord(py, prep.pad_t, prep.pad_h);
+            let d: f64 = ((|float_operations|::F64::from_u64(lx) + 0.5f64) - prep.cx) * prep.ux + ((|float_operations|::F64::from_u64(ly) + 0.5f64) - prep.cy) * prep.uy + prep.half_len;
+            let last: u64 = prep.count - 1;
+            match {
+                d < prep.pos[0] ->
+                    Sample {
+                        red: round_u8_u32(prep.r[0]),
+                        green: round_u8_u32(prep.g[0]),
+                        blue: round_u8_u32(prep.b[0]),
+                        alpha: round_u8_u32(prep.a[0])
+                    },
+                d >= prep.pos[last] ->
+                    Sample {
+                        red: round_u8_u32(prep.r[last]),
+                        green: round_u8_u32(prep.g[last]),
+                        blue: round_u8_u32(prep.b[last]),
+                        alpha: round_u8_u32(prep.a[last])
+                    },
+                _ -> {
+                    let seg: u64 = find_segment(prep, d, 0);
+                    let p0: f64 = prep.pos[seg];
+                    let p1: f64 = prep.pos[seg + 1];
+                    let span: f64 = p1 - p0;
+                    match span <= 0.0f64 {
+                        true ->
+                            Sample {
+                                red: round_u8_u32(prep.r[seg + 1]),
+                                green: round_u8_u32(prep.g[seg + 1]),
+                                blue: round_u8_u32(prep.b[seg + 1]),
+                                alpha: round_u8_u32(prep.a[seg + 1])
+                            },
+                        false -> {
+                            let raw_t: f64 = (d - p0) / span;
+                            let t: f64 = match {
+                                raw_t < 0.0f64 -> 0.0f64,
+                                raw_t > 1.0f64 -> 1.0f64,
+                                _ -> raw_t
+                            };
+                            let inv: f64 = 1.0f64 - t;
+                            Sample {
+                                red: round_u8_u32(prep.r[seg] * inv + prep.r[seg + 1] * t),
+                                green: round_u8_u32(prep.g[seg] * inv + prep.g[seg + 1] * t),
+                                blue: round_u8_u32(prep.b[seg] * inv + prep.b[seg + 1] * t),
+                                alpha: round_u8_u32(prep.a[seg] * inv + prep.a[seg + 1] * t)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}

@@ -1,0 +1,839 @@
+use subsystems/css/syntax.omg;
+use subsystems/css/color.omg;
+use subsystems/css/size.omg;
+use subsystems/infra/ascii.omg;
+
+// CSS Images Level 3 linear-gradient() parsing and representation.
+// Bounded to MAX_STOPS color stops (including expanded CSS Images 4
+// double-position stops). Unsupported image functions, color hints,
+// color-space interpolation keywords, and multiple layers fail closed.
+public const MAX_STOPS: u64 = 8;
+
+public data Direction [copy] {
+    // Normalized clockwise angle in microdegrees [0, 360_000_000):
+    // 0 = to top, 90_000_000 = to right, 180_000_000 = to bottom, 270_000_000 = to left.
+    case Angle(microdeg: u32);
+    // Exact corner keyword (perpendicular to the adjacent-corners diagonal).
+    case Corner(to_right: bool8, to_bottom: bool8);
+}
+
+public data Stop [copy] {
+    rgba: u32;
+    is_currentcolor: bool8;
+    has_pos: bool8;
+    pos: |size|::Length;
+}
+
+public data LinearGradient [copy] {
+    active: bool8;
+    direction: Direction;
+    count: u8;
+    stops: [Stop; 8];
+}
+
+public data SpecifiedImage [copy] {
+    case Unset;
+    case NoneVal;
+    case Inherit;
+    case Gradient(grad: LinearGradient);
+}
+
+public data ParsedImage [copy] {
+    ok: bool8;
+    value: SpecifiedImage;
+    important: bool8;
+}
+
+public data ParsedBackground [copy] {
+    ok: bool8;
+    color: |color|::Value;
+    image: SpecifiedImage;
+    important: bool8;
+}
+
+data AngleResult [copy] {
+    ok: bool8;
+    microdeg: u32;
+}
+
+data DirResult [copy] {
+    ok: bool8;
+    direction: Direction;
+}
+
+data GradResult [copy] {
+    ok: bool8;
+    grad: LinearGradient;
+}
+
+data Split [copy] {
+    ok: bool8;
+    stop: u64;
+}
+
+public machine empty_stop(
+) -> Stop
+    reaches none
+{
+    Stop {
+        rgba: 0,
+        is_currentcolor: false,
+        has_pos: false,
+        pos: |size|::Length::Fixed { units: 0 }
+    }
+}
+
+public machine none_gradient(
+) -> LinearGradient
+    reaches none
+{
+    let zero: Stop = empty_stop();
+    LinearGradient {
+        active: false,
+        direction: Direction::Angle { microdeg: 180000000 },
+        count: 0,
+        stops: [zero, zero, zero, zero, zero, zero, zero, zero]
+    }
+}
+
+machine equal_lower(
+    input: @[u8],
+    word: @[u8]
+) -> bool8
+    reaches none
+{
+    equal_lower_at(input, word, 0)
+}
+
+machine equal_lower_at(
+    input: @[u8],
+    word: @[u8],
+    index: u64
+) -> bool8
+    requires index <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let ok: bool8 = match {
+        input.length != word.length -> false,
+        index == input.length -> true,
+        |ascii|::lower(input[index]) != word[index] -> false,
+        _ -> equal_lower_at(input, word, index + 1)
+    };
+    ok
+}
+
+machine parse_priority(
+    input: @[u8],
+    start: u64
+) -> bool8
+    requires start <= input.length
+    reaches none
+{
+    let bang: u64 = |syntax|::skip(input, start);
+    let ok: bool8 = match {
+        bang == input.length || input[bang] != 33 -> false,
+        _ -> {
+            let word_start: u64 = |syntax|::skip(input, bang + 1);
+            let word_end: u64 = |syntax|::token_end(input, word_start);
+            let trailing: u64 = |syntax|::skip(input, word_end);
+            trailing == input.length && equal_lower(@input[word_start..word_end], "important")
+        }
+    };
+    ok
+}
+
+machine match_tail(
+    input: @[u8],
+    suffix: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match input.length < suffix.length {
+        true -> false,
+        false -> equal_lower(@input[input.length - suffix.length..], suffix)
+    };
+    ok
+}
+
+data AngleDecimal [copy] {
+    ok: bool8;
+    seen_digit: bool8;
+    dot: bool8;
+    nonzero: bool8;
+    whole: u64;
+    micro: u64;
+    scale: u64;
+}
+
+machine scan_angle_digits(
+    input: @[u8],
+    index: u64,
+    state: AngleDecimal
+) -> AngleDecimal
+    requires index <= input.length, state.whole <= 100000000, state.micro <= 1000000
+    ensures result.whole <= 100000000, result.micro <= 1000000
+    terminates by input.length - index
+    reaches none
+{
+    let next_state: AngleDecimal = match {
+        index == input.length ->
+            AngleDecimal {
+                ok: state.ok && state.seen_digit,
+                seen_digit: state.seen_digit,
+                dot: state.dot,
+                nonzero: state.nonzero,
+                whole: state.whole,
+                micro: state.micro,
+                scale: state.scale
+            },
+        input[index] == 46 && !state.dot ->
+            scan_angle_digits(
+                input,
+                index + 1,
+                AngleDecimal {
+                    ok: state.ok,
+                    seen_digit: false,
+                    dot: true,
+                    nonzero: state.nonzero,
+                    whole: state.whole,
+                    micro: state.micro,
+                    scale: state.scale
+                }
+            ),
+        input[index] < 48 || input[index] > 57 ->
+            AngleDecimal {
+                ok: false,
+                seen_digit: false,
+                dot: state.dot,
+                nonzero: state.nonzero,
+                whole: 0,
+                micro: 0,
+                scale: 0
+            },
+        _ -> {
+            let digit: u64 = (input[index] - 48) as u64;
+            let nz: bool8 = state.nonzero || digit != 0;
+            match !state.dot {
+                true ->
+                    match state.whole >= 10000000 {
+                        true -> AngleDecimal {
+                                ok: false,
+                                seen_digit: false,
+                                dot: false,
+                                nonzero: nz,
+                                whole: 0,
+                                micro: 0,
+                                scale: 0
+                            },
+                        false ->
+                            scan_angle_digits(
+                                input,
+                                index + 1,
+                                AngleDecimal {
+                                    ok: state.ok,
+                                    seen_digit: true,
+                                    dot: false,
+                                    nonzero: nz,
+                                    whole: state.whole * 10 + digit,
+                                    micro: state.micro,
+                                    scale: state.scale
+                                }
+                            )
+                    },
+                false -> {
+                    let added_raw: u64 = match state.scale > 0 && state.scale <= 100000 && state.micro < 1000000 {
+                        true -> state.micro + digit * state.scale,
+                        false -> state.micro
+                    };
+                    let added: u64 = match added_raw > 1000000 {
+                        true -> 1000000,
+                        false -> added_raw
+                    };
+                    let next_scale: u64 = match state.scale > 0 {
+                        true -> state.scale / 10,
+                        false -> 0
+                    };
+                    scan_angle_digits(
+                        input,
+                        index + 1,
+                        AngleDecimal {
+                            ok: state.ok,
+                            seen_digit: true,
+                            dot: true,
+                            nonzero: nz,
+                            whole: state.whole,
+                            micro: added,
+                            scale: next_scale
+                        }
+                    )
+                }
+            }
+        }
+    };
+    next_state
+}
+
+machine wrap_microdeg(
+    raw: u64,
+    negative: bool8
+) -> u32
+    reaches none
+{
+    let rem: u64 = raw % 360000000;
+    let wrapped: u64 = match negative && rem != 0 {
+        true -> 360000000 - rem,
+        false -> rem
+    };
+    wrapped as u32
+}
+
+machine parse_angle(
+    token: @[u8]
+) -> AngleResult
+    reaches none
+{
+    let is_turn: bool8 = match_tail(token, "turn");
+    let is_grad: bool8 = match_tail(token, "grad");
+    let is_deg: bool8 = match_tail(token, "deg");
+    let is_rad: bool8 = match_tail(token, "rad");
+    let num_end: u64 = match {
+        (is_turn || is_grad) && token.length >= 4 -> token.length - 4,
+        (is_deg || is_rad) && token.length >= 3 -> token.length - 3,
+        _ -> token.length
+    };
+    let has_unit: bool8 = is_turn || is_grad || is_deg || is_rad;
+    let init: AngleDecimal = AngleDecimal {
+        ok: true,
+        seen_digit: false,
+        dot: false,
+        nonzero: false,
+        whole: 0,
+        micro: 0,
+        scale: 100000
+    };
+    let result: AngleResult = match num_end == 0 {
+        true -> AngleResult { ok: false, microdeg: 0 },
+        false -> {
+            let signed: bool8 = token[0] == 43 || token[0] == 45;
+            let negative: bool8 = token[0] == 45;
+            let start: u64 = match signed {
+                true -> 1,
+                false -> 0
+            };
+            let parsed: AngleDecimal = scan_angle_digits(@token[..num_end], start, init);
+            match {
+                !parsed.ok -> AngleResult { ok: false, microdeg: 0 },
+                !has_unit && parsed.nonzero -> AngleResult { ok: false, microdeg: 0 },
+                !has_unit -> AngleResult { ok: true, microdeg: 0 },
+                is_deg -> {
+                    let whole_mod: u64 = parsed.whole % 360;
+                    let raw: u64 = whole_mod * 1000000 + parsed.micro;
+                    AngleResult { ok: true, microdeg: wrap_microdeg(raw, negative) }
+                },
+                is_grad -> {
+                    let whole_mod: u64 = parsed.whole % 400;
+                    let raw: u64 = whole_mod * 900000 + (parsed.micro * 9 + 5) / 10;
+                    AngleResult { ok: true, microdeg: wrap_microdeg(raw, negative) }
+                },
+                is_turn -> {
+                    let raw: u64 = parsed.micro * 360;
+                    AngleResult { ok: true, microdeg: wrap_microdeg(raw, negative) }
+                },
+                _ -> {
+                    // Radians: 1 rad = 57,295,779.51308232 microdeg (exact bounded integer math).
+                    let raw: u64 = (parsed.whole * 57295779513 + 500) / 1000 + (parsed.micro * 57295780 + 500000) / 1000000;
+                    AngleResult { ok: true, microdeg: wrap_microdeg(raw, negative) }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Side codes: 0 = invalid, 1 = top, 2 = bottom, 3 = left, 4 = right.
+machine side_code(
+    token: @[u8]
+) -> u8
+    reaches none
+{
+    let code: u8 = match {
+        equal_lower(token, "top") -> 1,
+        equal_lower(token, "bottom") -> 2,
+        equal_lower(token, "left") -> 3,
+        equal_lower(token, "right") -> 4,
+        _ -> 0
+    };
+    code
+}
+
+machine parse_to_direction(
+    segment: @[u8],
+    after_to: u64
+) -> DirResult
+    requires after_to <= segment.length
+    reaches none
+{
+    let s1_start: u64 = |syntax|::skip(segment, after_to);
+    let s1_end: u64 = |syntax|::token_end(segment, s1_start);
+    let s2_start: u64 = |syntax|::skip(segment, s1_end);
+    let c1: u8 = side_code(@segment[s1_start..s1_end]);
+    let result: DirResult = match {
+        c1 == 0 -> DirResult {
+                ok: false,
+                direction: Direction::Angle { microdeg: 180000000 }
+            },
+        s2_start == segment.length -> {
+            let deg: u32 = match {
+                c1 == 1 -> 0,
+                c1 == 2 -> 180000000,
+                c1 == 3 -> 270000000,
+                _ -> 90000000
+            };
+            DirResult { ok: true, direction: Direction::Angle { microdeg: deg } }
+        },
+        _ -> {
+            let s2_end: u64 = |syntax|::token_end(segment, s2_start);
+            let tail: u64 = |syntax|::skip(segment, s2_end);
+            let c2: u8 = side_code(@segment[s2_start..s2_end]);
+            let v1: bool8 = c1 == 1 || c1 == 2;
+            let v2: bool8 = c2 == 1 || c2 == 2;
+            match {
+                c2 == 0 || tail != segment.length || v1 == v2 -> DirResult {
+                        ok: false,
+                        direction: Direction::Angle { microdeg: 180000000 }
+                    },
+                v1 -> DirResult {
+                        ok: true,
+                        direction: Direction::Corner { to_right: c2 == 4, to_bottom: c1 == 2 }
+                    },
+                _ -> DirResult {
+                        ok: true,
+                        direction: Direction::Corner { to_right: c1 == 4, to_bottom: c2 == 2 }
+                    }
+            }
+        }
+    };
+    result
+}
+
+machine parse_direction(
+    segment: @[u8]
+) -> DirResult
+    reaches none
+{
+    let t_start: u64 = |syntax|::skip(segment, 0);
+    let t_end: u64 = |syntax|::value_end(segment, t_start);
+    let after: u64 = |syntax|::skip(segment, t_end);
+    let tok: @[u8] = @segment[t_start..t_end];
+    let result: DirResult = match {
+        t_start == t_end -> DirResult {
+                ok: false,
+                direction: Direction::Angle { microdeg: 180000000 }
+            },
+        equal_lower(tok, "to") -> parse_to_direction(segment, after),
+        after != segment.length -> DirResult {
+                ok: false,
+                direction: Direction::Angle { microdeg: 180000000 }
+            },
+        _ -> {
+            let ang: AngleResult = parse_angle(tok);
+            DirResult {
+                ok: ang.ok,
+                direction: Direction::Angle { microdeg: ang.microdeg }
+            }
+        }
+    };
+    result
+}
+
+// Find next top-level comma (byte 44) outside comments and nested parentheses.
+machine scan_comma(
+    input: @[u8],
+    index: u64,
+    comment: bool8,
+    depth: u64
+) -> Split
+    requires index <= input.length
+    ensures index <= result.stop, result.stop <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    transition {
+        index == input.length -> Split { ok: !comment && depth == 0, stop: index },
+        comment && input.length - index >= 2 && input[index] == 42 && input[index + 1] == 47 -> scan_comma(input, index + 2, false, depth),
+        comment -> scan_comma(input, index + 1, true, depth),
+        input.length - index >= 2 && input[index] == 47 && input[index + 1] == 42 -> scan_comma(input, index + 2, true, depth),
+        input[index] == 40 && depth < 64 -> scan_comma(input, index + 1, false, depth + 1),
+        input[index] == 40 -> Split { ok: false, stop: index },
+        input[index] == 41 && depth == 0 -> Split { ok: false, stop: index },
+        input[index] == 41 -> scan_comma(input, index + 1, false, depth - 1),
+        input[index] == 44 && depth == 0 -> Split { ok: true, stop: index },
+        _ -> scan_comma(input, index + 1, false, depth)
+    }
+}
+
+machine parse_stop_into(
+    grad: @mutable LinearGradient,
+    segment: @[u8]
+) -> bool8
+    reaches none
+{
+    let t1_start: u64 = |syntax|::skip(segment, 0);
+    let t1_end: u64 = |syntax|::value_end(segment, t1_start);
+    let t2_start: u64 = |syntax|::skip(segment, t1_end);
+    let color_val: |color|::Value = |color|::parse(@segment[t1_start..t1_end]);
+    let color_ok: bool8 = (color_val in |color|::Value::Rgba) || (color_val in |color|::Value::Current);
+    let rgba: u32 = match color_val {
+        |color|::Value::Rgba { value } -> value,
+        _ -> 0
+    };
+    let is_curr: bool8 = color_val in |color|::Value::Current;
+    let count: u64 = grad.count as u64;
+    let ok: bool8 = match {
+        t1_start == t1_end || !color_ok || count >= MAX_STOPS -> false,
+        t2_start == segment.length -> {
+            grad.stops[count] = Stop {
+                rgba: rgba,
+                is_currentcolor: is_curr,
+                has_pos: false,
+                pos: |size|::Length::Fixed { units: 0 }
+            };
+            grad.count = (count + 1) as u8;
+            true
+        },
+        _ -> {
+            let t2_end: u64 = |syntax|::value_end(segment, t2_start);
+            let t3_start: u64 = |syntax|::skip(segment, t2_end);
+            let pos1: |size|::Specified = |size|::parse_signed_length(@segment[t2_start..t2_end]);
+            match pos1 {
+                |size|::Specified::Explicit { length as len1 } ->
+                    match t3_start == segment.length {
+                        true -> {
+                            grad.stops[count] = Stop {
+                                rgba: rgba,
+                                is_currentcolor: is_curr,
+                                has_pos: true,
+                                pos: len1
+                            };
+                            grad.count = (count + 1) as u8;
+                            true
+                        },
+                        false -> {
+                            // CSS Images 4 double-position color stop: <color> <pos1> <pos2>.
+                            let t3_end: u64 = |syntax|::value_end(segment, t3_start);
+                            let tail: u64 = |syntax|::skip(segment, t3_end);
+                            let pos2: |size|::Specified = |size|::parse_signed_length(@segment[t3_start..t3_end]);
+                            match pos2 {
+                                |size|::Specified::Explicit { length as len2 } ->
+                                    match tail == segment.length && count + 1 < MAX_STOPS {
+                                        true -> {
+                                            grad.stops[count] = Stop {
+                                                rgba: rgba,
+                                                is_currentcolor: is_curr,
+                                                has_pos: true,
+                                                pos: len1
+                                            };
+                                            grad.stops[count + 1] = Stop {
+                                                rgba: rgba,
+                                                is_currentcolor: is_curr,
+                                                has_pos: true,
+                                                pos: len2
+                                            };
+                                            grad.count = (count + 2) as u8;
+                                            true
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            }
+                        }
+                    },
+                _ -> false
+            }
+        }
+    };
+    ok
+}
+
+machine parse_stops(
+    grad: @mutable LinearGradient,
+    body: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= body.length
+    terminates by body.length - cursor
+    reaches none
+{
+    let split: Split = scan_comma(body, cursor, false, 0);
+    let ok: bool8 = match {
+        !split.ok -> false,
+        !parse_stop_into(grad, @body[cursor..split.stop]) -> false,
+        split.stop == body.length -> true,
+        split.stop + 1 == body.length -> false,
+        _ -> parse_stops(grad, body, split.stop + 1)
+    };
+    ok
+}
+
+machine parse_linear_gradient(
+    token: @[u8]
+) -> GradResult
+    reaches none
+{
+    let zero: LinearGradient = none_gradient();
+    let result: GradResult = match {
+        token.length < 17 || token[token.length - 1] != 41 -> GradResult { ok: false, grad: zero },
+        !equal_lower(@token[..16], "linear-gradient(") -> GradResult { ok: false, grad: zero },
+        _ -> {
+            let body: @[u8] = @token[16..token.length - 1];
+            let first: Split = scan_comma(body, 0, false, 0);
+            match !first.ok || first.stop == body.length || first.stop + 1 == body.length {
+                true -> GradResult { ok: false, grad: zero },
+                false -> {
+                    mutable grad: LinearGradient = none_gradient();
+                    let seg0: @[u8] = @body[..first.stop];
+                    let dir: DirResult = parse_direction(seg0);
+                    let parsed_ok: bool8 = match dir.ok {
+                        true -> {
+                            grad.direction = dir.direction;
+                            parse_stops(@mutable grad, body, first.stop + 1)
+                        },
+                        false -> {
+                            // If first arg starts with "to" it was a malformed direction, not a color.
+                            let s0: u64 = |syntax|::skip(seg0, 0);
+                            let e0: u64 = |syntax|::token_end(seg0, s0);
+                            match equal_lower(@seg0[s0..e0], "to") {
+                                true -> false,
+                                false -> parse_stops(@mutable grad, body, 0)
+                            }
+                        }
+                    };
+                    match parsed_ok && (grad.count as u64) >= 2 {
+                        true -> {
+                            grad.active = true;
+                            GradResult { ok: true, grad: grad }
+                        },
+                        false -> GradResult { ok: false, grad: zero }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Parse one image token: none or linear-gradient(...).
+machine parse_image_token(
+    token: @[u8]
+) -> ParsedImage
+    reaches none
+{
+    let result: ParsedImage = match {
+        equal_lower(token, "none") -> ParsedImage { ok: true, value: SpecifiedImage::NoneVal, important: false },
+        _ -> {
+            let grad: GradResult = parse_linear_gradient(token);
+            match grad.ok {
+                true -> ParsedImage {
+                        ok: true,
+                        value: SpecifiedImage::Gradient { grad: grad.grad },
+                        important: false
+                    },
+                false -> ParsedImage { ok: false, value: SpecifiedImage::Unset, important: false }
+            }
+        }
+    };
+    result
+}
+
+public machine parse_background_image(
+    value_slice: @[u8]
+) -> ParsedImage
+    reaches none
+{
+    let start: u64 = |syntax|::skip(value_slice, 0);
+    let end: u64 = |syntax|::value_end(value_slice, start);
+    let rest: u64 = |syntax|::skip(value_slice, end);
+    let important: bool8 = rest < value_slice.length;
+    let tok: @[u8] = @value_slice[start..end];
+    let result: ParsedImage = match {
+        start == end -> ParsedImage { ok: false, value: SpecifiedImage::Unset, important: false },
+        important && !parse_priority(value_slice, rest) -> ParsedImage { ok: false, value: SpecifiedImage::Unset, important: false },
+        equal_lower(tok, "inherit") -> ParsedImage {
+                ok: true,
+                value: SpecifiedImage::Inherit,
+                important: important
+            },
+        equal_lower(tok, "initial") || equal_lower(tok, "unset") || equal_lower(tok, "none") ->
+            ParsedImage {
+                ok: true,
+                value: SpecifiedImage::NoneVal,
+                important: important
+            },
+        _ -> {
+            let grad: GradResult = parse_linear_gradient(tok);
+            match grad.ok {
+                true -> ParsedImage {
+                        ok: true,
+                        value: SpecifiedImage::Gradient { grad: grad.grad },
+                        important: important
+                    },
+                false -> ParsedImage { ok: false, value: SpecifiedImage::Unset, important: false }
+            }
+        }
+    };
+    result
+}
+
+// Parse background shorthand: CSS-wide keyword, <color>, <image>, or
+// <color> <image> in either order, with optional !important.
+// Unspecified longhands reset to their initial values (transparent / none).
+public machine parse_background_shorthand(
+    value_slice: @[u8]
+) -> ParsedBackground
+    reaches none
+{
+    let t1_start: u64 = |syntax|::skip(value_slice, 0);
+    let t1_end: u64 = |syntax|::value_end(value_slice, t1_start);
+    let t2_start: u64 = |syntax|::skip(value_slice, t1_end);
+    let tok1: @[u8] = @value_slice[t1_start..t1_end];
+    let bad: ParsedBackground = ParsedBackground {
+        ok: false,
+        color: |color|::Value::Invalid,
+        image: SpecifiedImage::Unset,
+        important: false
+    };
+    let result: ParsedBackground = match {
+        t1_start == t1_end -> bad,
+        // Single token (with optional !important)
+        t2_start == value_slice.length || value_slice[t2_start] == 33 -> {
+            let imp: bool8 = t2_start < value_slice.length;
+            match imp && !parse_priority(value_slice, t2_start) {
+                true -> bad,
+                false ->
+                    match {
+                        equal_lower(tok1, "inherit") ->
+                            ParsedBackground {
+                                ok: true,
+                                color: |color|::Value::Inherit,
+                                image: SpecifiedImage::Inherit,
+                                important: imp
+                            },
+                        equal_lower(tok1, "initial") || equal_lower(tok1, "unset") ->
+                            ParsedBackground {
+                                ok: true,
+                                color: |color|::Value::Rgba { value: 0 },
+                                image: SpecifiedImage::NoneVal,
+                                important: imp
+                            },
+                        _ -> {
+                            let img: ParsedImage = parse_image_token(tok1);
+                            match img.ok {
+                                true -> ParsedBackground {
+                                        ok: true,
+                                        color: |color|::Value::Rgba { value: 0 },
+                                        image: img.value,
+                                        important: imp
+                                    },
+                                false -> {
+                                    let col: |color|::Value = |color|::parse(tok1);
+                                    match (col in |color|::Value::Rgba) || (col in |color|::Value::Current) {
+                                        true -> ParsedBackground {
+                                                ok: true,
+                                                color: col,
+                                                image: SpecifiedImage::NoneVal,
+                                                important: imp
+                                            },
+                                        false -> bad
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        },
+        // Two tokens (color + image in either order) with optional !important
+        _ -> {
+            let t2_end: u64 = |syntax|::value_end(value_slice, t2_start);
+            let rest: u64 = |syntax|::skip(value_slice, t2_end);
+            let imp: bool8 = rest < value_slice.length;
+            let tok2: @[u8] = @value_slice[t2_start..t2_end];
+            match {
+                t2_start == t2_end || (imp && !parse_priority(value_slice, rest)) -> bad,
+                _ -> {
+                    let img1: ParsedImage = parse_image_token(tok1);
+                    let img2: ParsedImage = parse_image_token(tok2);
+                    let col1: |color|::Value = |color|::parse(tok1);
+                    let col2: |color|::Value = |color|::parse(tok2);
+                    let col1_ok: bool8 = (col1 in |color|::Value::Rgba) || (col1 in |color|::Value::Current);
+                    let col2_ok: bool8 = (col2 in |color|::Value::Rgba) || (col2 in |color|::Value::Current);
+                    match {
+                        img1.ok && col2_ok -> ParsedBackground { ok: true, color: col2, image: img1.value, important: imp },
+                        col1_ok && img2.ok -> ParsedBackground { ok: true, color: col1, image: img2.value, important: imp },
+                        _ -> bad
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine resolve_stops(
+    grad: @mutable LinearGradient,
+    foreground: u32,
+    font_size: u32,
+    root_font_size: u32,
+    index: u64
+)
+    requires index <= MAX_STOPS
+    terminates by MAX_STOPS - index
+    reaches none
+{
+    let more: bool8 = index < (grad.count as u64) && index < MAX_STOPS;
+    match more {
+        true -> {
+            let s: Stop = grad.stops[index];
+            let rgba: u32 = match s.is_currentcolor {
+                true -> foreground,
+                false -> s.rgba
+            };
+            let pos: |size|::Length = match s.has_pos {
+                true -> |size|::resolve_signed_font_units(s.pos, font_size, root_font_size),
+                false -> s.pos
+            };
+            grad.stops[index] = Stop {
+                rgba: rgba,
+                is_currentcolor: false,
+                has_pos: s.has_pos,
+                pos: pos
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> resolve_stops(grad, foreground, font_size, root_font_size, index + 1),
+        false -> {}
+    }
+}
+
+public machine resolve(
+    spec: SpecifiedImage,
+    parent: LinearGradient,
+    foreground: u32,
+    font_size: u32,
+    root_font_size: u32
+) -> LinearGradient
+    reaches none
+{
+    let result: LinearGradient = match spec {
+        SpecifiedImage::Inherit -> parent,
+        SpecifiedImage::Gradient { grad } -> {
+            mutable resolved: LinearGradient = grad;
+            resolve_stops(@mutable resolved, foreground, font_size, root_font_size, 0);
+            resolved
+        },
+        _ -> none_gradient()
+    };
+    result
+}
