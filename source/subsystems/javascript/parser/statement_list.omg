@@ -34,7 +34,10 @@ public data Kind [copy] {
     case FuncExprEnter;
     case FuncExprName;
     case FuncParam;
+    case FuncParamWithDefault;
+    case FuncParamDefault;
     case FuncRestParam;
+    case FuncBodyStart;
     case FuncEnd;
     case Return;
 }
@@ -102,6 +105,19 @@ data ScopeEntry [copy] {
     has_lex: bool8;
 }
 
+data PendingFunc [copy] {
+    enter_slot: u64;
+    param_count: u64;
+    is_expr: bool8;
+    is_arrow: bool8;
+    has_defaults: bool8;
+    last_param_slot: u64;
+    saved_active: bool8;
+    saved_kind: Kind;
+    saved_start: u64;
+    saved_active_target: u64;
+}
+
 data FuncEntry [copy] {
     depth: u64;
     enter_slot: u64;
@@ -116,6 +132,7 @@ data FuncEntry [copy] {
     saved_binding_stop: u64;
     saved_binding_decl_slot: u64;
     saved_awaiting_lex_init: bool8;
+    saved_awaiting_param_default: bool8;
     saved_awaiting_arrow_expr: bool8;
     saved_awaiting_condition: bool8;
     saved_awaiting_case_expr: bool8;
@@ -151,6 +168,7 @@ public data Writer {
     binding_stop: u64;
     binding_decl_slot: u64;
     awaiting_lex_init: bool8;
+    awaiting_param_default: bool8;
     awaiting_arrow_expr: bool8;
     awaiting_condition: bool8;
     awaiting_case_expr: bool8;
@@ -180,10 +198,8 @@ public data Writer {
     awaiting_finally: bool8;
     finally_try_slot: u64;
     pending_switch_enter: u64;
-    pending_func_enter: u64;
-    pending_func_param_count: u64;
-    pending_func_is_expr: bool8;
-    pending_func_is_arrow: bool8;
+    pending_funcs: [PendingFunc; 32];
+    pending_func_count: u64;
     consequent_depth: [u64; 128];
     consequent_branch: [u64; 128];
     consequent_count: u64;
@@ -559,6 +575,24 @@ machine close_scope(
     exit_slot
 }
 
+machine push_pending_func(
+    writer: @mutable Writer,
+    entry: PendingFunc
+)
+    reaches none
+{
+    let used: u64 = writer.pending_func_count;
+    match used < writer.pending_funcs.length {
+        true -> {
+            writer.pending_funcs[used] = entry;
+            writer.pending_func_count = used + 1;
+        },
+        false -> {
+            writer.result = Result::Limit;
+        }
+    };
+}
+
 machine push_func(
     writer: @mutable Writer,
     entry: FuncEntry
@@ -614,6 +648,7 @@ public machine advance(
     phase: |grammar|::Phase,
     next: |grammar|::Phase,
     closing_fn_expr: bool8,
+    closing_param_default: bool8,
     strict: bool8
 )
     reaches none
@@ -644,6 +679,10 @@ public machine advance(
         true -> {
             // 1. Close any active expression, throw, return, init, or condition span.
             match {
+                writer.active && (writer.kind in Kind::FuncParamDefault) && closing_param_default -> {
+                    _ = emit(writer, spans, Span { kind: Kind::FuncParamDefault, start: writer.start, stop: previous_end, target: writer.active_target });
+                    writer.active = false;
+                },
                 writer.active && leading_let_decl -> {
                     writer.active = false;
                 },
@@ -785,10 +824,21 @@ public machine advance(
                                         false -> Kind::BlockFuncEnter
                                     };
                                     let slot: u64 = emit(writer, spans, Span { kind: fn_kind, start: start, stop: start + raw.length, target: 0 });
-                                    writer.pending_func_enter = slot;
-                                    writer.pending_func_param_count = 0;
-                                    writer.pending_func_is_expr = false;
-                                    writer.pending_func_is_arrow = false;
+                                    push_pending_func(
+                                        writer,
+                                        PendingFunc {
+                                            enter_slot: slot,
+                                            param_count: 0,
+                                            is_expr: false,
+                                            is_arrow: false,
+                                            has_defaults: false,
+                                            last_param_slot: 0,
+                                            saved_active: false,
+                                            saved_kind: Kind::Expression,
+                                            saved_start: 0,
+                                            saved_active_target: 0
+                                        }
+                                    );
                                 },
                                 false -> {
                                     writer.result = Result::Limit;
@@ -804,11 +854,51 @@ public machine advance(
                                 }
                             },
                         ((phase in |grammar|::Phase::FunctionParam) && (next in |grammar|::Phase::FunctionParamSep)) || (((phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam)) && (next in |grammar|::Phase::ArrowParamSep)) -> {
-                            let p_idx: u64 = writer.pending_func_param_count;
-                            match raw.length > 0 && start <= 0xffffffffffffffff - raw.length && p_idx < 0xffffffffffffffff {
+                            let used_pf: u64 = writer.pending_func_count;
+                            match used_pf > 0 && used_pf <= writer.pending_funcs.length {
                                 true -> {
-                                    _ = emit(writer, spans, Span { kind: Kind::FuncParam, start: start, stop: start + raw.length, target: p_idx });
-                                    writer.pending_func_param_count = p_idx + 1;
+                                    let p_idx: u64 = writer.pending_funcs[used_pf - 1].param_count;
+                                    match raw.length > 0 && start <= 0xffffffffffffffff - raw.length && p_idx < 0xffffffffffffffff {
+                                        true -> {
+                                            let p_slot: u64 = emit(
+                                                writer,
+                                                spans,
+                                                Span {
+                                                    kind: Kind::FuncParam,
+                                                    start: start,
+                                                    stop: start + raw.length,
+                                                    target: p_idx
+                                                }
+                                            );
+                                            writer.pending_funcs[used_pf - 1].param_count = p_idx + 1;
+                                            writer.pending_funcs[used_pf - 1].last_param_slot = p_slot;
+                                        },
+                                        false -> {
+                                            writer.result = Result::Limit;
+                                        }
+                                    };
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        ((phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::ArrowParamSep)) && raw == "=" -> {
+                            let used_pf: u64 = writer.pending_func_count;
+                            match used_pf > 0 && used_pf <= writer.pending_funcs.length {
+                                true -> {
+                                    let p_slot: u64 = writer.pending_funcs[used_pf - 1].last_param_slot;
+                                    match p_slot < spans.length {
+                                        true -> {
+                                            spans[p_slot].kind = Kind::FuncParamWithDefault;
+                                            writer.pending_funcs[used_pf - 1].has_defaults = true;
+                                            writer.awaiting_param_default = true;
+                                            writer.active_target = p_slot;
+                                        },
+                                        false -> {
+                                            writer.result = Result::Limit;
+                                        }
+                                    };
                                 },
                                 false -> {
                                     writer.result = Result::Limit;
@@ -816,11 +906,19 @@ public machine advance(
                             };
                         },
                         ((phase in |grammar|::Phase::FunctionRestParam) && (next in |grammar|::Phase::FunctionRestClose)) || ((phase in |grammar|::Phase::ArrowRestParam) && (next in |grammar|::Phase::ArrowRestClose)) -> {
-                            let p_idx: u64 = writer.pending_func_param_count;
-                            match raw.length > 0 && start <= 0xffffffffffffffff - raw.length && p_idx < 0xffffffffffffffff {
+                            let used_pf: u64 = writer.pending_func_count;
+                            match used_pf > 0 && used_pf <= writer.pending_funcs.length {
                                 true -> {
-                                    _ = emit(writer, spans, Span { kind: Kind::FuncRestParam, start: start, stop: start + raw.length, target: p_idx });
-                                    writer.pending_func_param_count = p_idx + 1;
+                                    let p_idx: u64 = writer.pending_funcs[used_pf - 1].param_count;
+                                    match raw.length > 0 && start <= 0xffffffffffffffff - raw.length && p_idx < 0xffffffffffffffff {
+                                        true -> {
+                                            _ = emit(writer, spans, Span { kind: Kind::FuncRestParam, start: start, stop: start + raw.length, target: p_idx });
+                                            writer.pending_funcs[used_pf - 1].param_count = p_idx + 1;
+                                        },
+                                        false -> {
+                                            writer.result = Result::Limit;
+                                        }
+                                    };
                                 },
                                 false -> {
                                     writer.result = Result::Limit;
@@ -828,81 +926,109 @@ public machine advance(
                             };
                         },
                         (phase in |grammar|::Phase::ArrowArrow) && (next in |grammar|::Phase::ArrowExprBody) -> {
-                            push_func(
-                                writer,
-                                FuncEntry {
-                                    depth: blocks,
-                                    enter_slot: writer.pending_func_enter,
-                                    is_expr: true,
-                                    is_arrow: true,
-                                    is_concise: true,
-                                    saved_active: writer.active,
-                                    saved_kind: writer.kind,
-                                    saved_start: writer.start,
-                                    saved_active_target: writer.active_target,
-                                    saved_binding_start: writer.binding_start,
-                                    saved_binding_stop: writer.binding_stop,
-                                    saved_binding_decl_slot: writer.binding_decl_slot,
-                                    saved_awaiting_lex_init: writer.awaiting_lex_init,
-                                    saved_awaiting_arrow_expr: writer.awaiting_arrow_expr,
-                                    saved_awaiting_condition: writer.awaiting_condition,
-                                    saved_awaiting_case_expr: writer.awaiting_case_expr,
-                                    saved_awaiting_for_init: writer.awaiting_for_init,
-                                    saved_awaiting_for_test: writer.awaiting_for_test,
-                                    saved_awaiting_for_update: writer.awaiting_for_update,
-                                    saved_awaiting_for_rhs: writer.awaiting_for_rhs,
-                                    saved_pending_for_is_of: writer.pending_for_is_of,
-                                    saved_for_lhs_start: writer.for_lhs_start,
-                                    saved_for_lhs_stop: writer.for_lhs_stop,
-                                    saved_for_lhs_mode: writer.for_lhs_mode,
-                                    saved_pending_has_test: writer.pending_has_test,
-                                    saved_pending_has_update: writer.pending_has_update,
-                                    saved_pending_update_start: writer.pending_update_start,
-                                    saved_pending_update_stop: writer.pending_update_stop,
-                                    saved_pending_branch: writer.pending_branch,
-                                    saved_pending_loop_head: writer.pending_loop_head,
-                                    saved_awaiting_else: writer.awaiting_else,
-                                    saved_else_branch: writer.else_branch,
-                                    saved_else_depth: writer.else_depth,
-                                    saved_awaiting_finally: writer.awaiting_finally,
-                                    saved_finally_try_slot: writer.finally_try_slot
-                                }
-                            );
-                            writer.active = false;
-                            writer.awaiting_lex_init = false;
-                            writer.awaiting_arrow_expr = true;
-                            writer.awaiting_condition = false;
-                            writer.awaiting_case_expr = false;
-                            writer.awaiting_for_init = false;
-                            writer.awaiting_for_test = false;
-                            writer.awaiting_for_update = false;
-                            writer.awaiting_for_rhs = false;
-                            writer.pending_has_test = false;
-                            writer.pending_has_update = false;
-                            writer.awaiting_else = false;
-                            writer.awaiting_finally = false;
-                        },
-                        (phase in |grammar|::Phase::FunctionBodyOpen) && raw == "{" ->
-                            match blocks < 0xffffffffffffffff {
+                            let used_pf: u64 = writer.pending_func_count;
+                            match used_pf > 0 && used_pf <= writer.pending_funcs.length {
                                 true -> {
-                                    let is_expr: bool8 = writer.pending_func_is_expr;
-                                    let is_arrow: bool8 = writer.pending_func_is_arrow;
+                                    let pf: PendingFunc = writer.pending_funcs[used_pf - 1];
+                                    writer.pending_func_count = used_pf - 1;
+                                    match pf.has_defaults {
+                                        true -> {
+                                            _ = emit(writer, spans, Span { kind: Kind::FuncBodyStart, start: 0, stop: 0, target: pf.enter_slot });
+                                        },
+                                        false -> {}
+                                    };
                                     push_func(
                                         writer,
                                         FuncEntry {
-                                            depth: blocks + 1,
-                                            enter_slot: writer.pending_func_enter,
-                                            is_expr: is_expr,
-                                            is_arrow: is_arrow,
-                                            is_concise: false,
-                                            saved_active: writer.active,
-                                            saved_kind: writer.kind,
-                                            saved_start: writer.start,
-                                            saved_active_target: writer.active_target,
+                                            depth: blocks,
+                                            enter_slot: pf.enter_slot,
+                                            is_expr: true,
+                                            is_arrow: true,
+                                            is_concise: true,
+                                            saved_active: pf.saved_active,
+                                            saved_kind: pf.saved_kind,
+                                            saved_start: pf.saved_start,
+                                            saved_active_target: pf.saved_active_target,
                                             saved_binding_start: writer.binding_start,
                                             saved_binding_stop: writer.binding_stop,
                                             saved_binding_decl_slot: writer.binding_decl_slot,
                                             saved_awaiting_lex_init: writer.awaiting_lex_init,
+                                            saved_awaiting_param_default: writer.awaiting_param_default,
+                                            saved_awaiting_arrow_expr: writer.awaiting_arrow_expr,
+                                            saved_awaiting_condition: writer.awaiting_condition,
+                                            saved_awaiting_case_expr: writer.awaiting_case_expr,
+                                            saved_awaiting_for_init: writer.awaiting_for_init,
+                                            saved_awaiting_for_test: writer.awaiting_for_test,
+                                            saved_awaiting_for_update: writer.awaiting_for_update,
+                                            saved_awaiting_for_rhs: writer.awaiting_for_rhs,
+                                            saved_pending_for_is_of: writer.pending_for_is_of,
+                                            saved_for_lhs_start: writer.for_lhs_start,
+                                            saved_for_lhs_stop: writer.for_lhs_stop,
+                                            saved_for_lhs_mode: writer.for_lhs_mode,
+                                            saved_pending_has_test: writer.pending_has_test,
+                                            saved_pending_has_update: writer.pending_has_update,
+                                            saved_pending_update_start: writer.pending_update_start,
+                                            saved_pending_update_stop: writer.pending_update_stop,
+                                            saved_pending_branch: writer.pending_branch,
+                                            saved_pending_loop_head: writer.pending_loop_head,
+                                            saved_awaiting_else: writer.awaiting_else,
+                                            saved_else_branch: writer.else_branch,
+                                            saved_else_depth: writer.else_depth,
+                                            saved_awaiting_finally: writer.awaiting_finally,
+                                            saved_finally_try_slot: writer.finally_try_slot
+                                        }
+                                    );
+                                    writer.active = false;
+                                    writer.awaiting_lex_init = false;
+                                    writer.awaiting_param_default = false;
+                                    writer.awaiting_arrow_expr = true;
+                                    writer.awaiting_condition = false;
+                                    writer.awaiting_case_expr = false;
+                                    writer.awaiting_for_init = false;
+                                    writer.awaiting_for_test = false;
+                                    writer.awaiting_for_update = false;
+                                    writer.awaiting_for_rhs = false;
+                                    writer.pending_has_test = false;
+                                    writer.pending_has_update = false;
+                                    writer.awaiting_else = false;
+                                    writer.awaiting_finally = false;
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            };
+                        },
+                        (phase in |grammar|::Phase::FunctionBodyOpen) && raw == "{" -> {
+                            let used_pf: u64 = writer.pending_func_count;
+                            match blocks < 0xffffffffffffffff && used_pf > 0 && used_pf <= writer.pending_funcs.length {
+                                true -> {
+                                    let pf: PendingFunc = writer.pending_funcs[used_pf - 1];
+                                    writer.pending_func_count = used_pf - 1;
+                                    match pf.has_defaults {
+                                        true -> {
+                                            _ = emit(writer, spans, Span { kind: Kind::FuncBodyStart, start: 0, stop: 0, target: pf.enter_slot });
+                                        },
+                                        false -> {}
+                                    };
+                                    let is_expr: bool8 = pf.is_expr;
+                                    let is_arrow: bool8 = pf.is_arrow;
+                                    push_func(
+                                        writer,
+                                        FuncEntry {
+                                            depth: blocks + 1,
+                                            enter_slot: pf.enter_slot,
+                                            is_expr: is_expr,
+                                            is_arrow: is_arrow,
+                                            is_concise: false,
+                                            saved_active: pf.saved_active,
+                                            saved_kind: pf.saved_kind,
+                                            saved_start: pf.saved_start,
+                                            saved_active_target: pf.saved_active_target,
+                                            saved_binding_start: writer.binding_start,
+                                            saved_binding_stop: writer.binding_stop,
+                                            saved_binding_decl_slot: writer.binding_decl_slot,
+                                            saved_awaiting_lex_init: writer.awaiting_lex_init,
+                                            saved_awaiting_param_default: writer.awaiting_param_default,
                                             saved_awaiting_arrow_expr: writer.awaiting_arrow_expr,
                                             saved_awaiting_condition: writer.awaiting_condition,
                                             saved_awaiting_case_expr: writer.awaiting_case_expr,
@@ -931,6 +1057,7 @@ public machine advance(
                                         true -> {
                                             writer.active = false;
                                             writer.awaiting_lex_init = false;
+                                            writer.awaiting_param_default = false;
                                             writer.awaiting_arrow_expr = false;
                                             writer.awaiting_condition = false;
                                             writer.awaiting_case_expr = false;
@@ -949,7 +1076,8 @@ public machine advance(
                                 false -> {
                                     writer.result = Result::Limit;
                                 }
-                            },
+                            };
+                        },
                         begins && raw == "{" -> {
                             open_scope(writer, spans);
                         },
@@ -1180,6 +1308,12 @@ public machine advance(
                             writer.kind = Kind::LexInit;
                             writer.start = start;
                             writer.active_target = writer.binding_decl_slot;
+                        },
+                        writer.awaiting_param_default -> {
+                            writer.awaiting_param_default = false;
+                            writer.active = true;
+                            writer.kind = Kind::FuncParamDefault;
+                            writer.start = start;
                         },
                         writer.awaiting_arrow_expr -> {
                             writer.awaiting_arrow_expr = false;
@@ -1421,6 +1555,7 @@ public machine advance(
                                             writer.binding_stop = top.saved_binding_stop;
                                             writer.binding_decl_slot = top.saved_binding_decl_slot;
                                             writer.awaiting_lex_init = top.saved_awaiting_lex_init;
+                                            writer.awaiting_param_default = top.saved_awaiting_param_default;
                                             writer.awaiting_arrow_expr = top.saved_awaiting_arrow_expr;
                                             writer.awaiting_condition = top.saved_awaiting_condition;
                                             writer.awaiting_case_expr = top.saved_awaiting_case_expr;
@@ -1623,34 +1758,69 @@ public machine advance(
                 false -> {}
             };
             // 4b. Emit FuncExprEnter after any outer expression span has started on this token.
-            let single_arrow: bool8 = (next in |grammar|::Phase::ArrowArrow) && !((phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam)
-                || (phase in |grammar|::Phase::ArrowParamSep) || (phase in |grammar|::Phase::ArrowRestClose));
+            let single_arrow: bool8 = (next in |grammar|::Phase::ArrowArrow) && raw != ")";
             match writer.result in Result::Ready {
                 true ->
                     match {
                         next in |grammar|::Phase::FuncExprName -> {
                             let slot: u64 = emit(writer, spans, Span { kind: Kind::FuncExprEnter, start: start, stop: 0, target: 0 });
-                            writer.pending_func_enter = slot;
-                            writer.pending_func_param_count = 0;
-                            writer.pending_func_is_expr = true;
-                            writer.pending_func_is_arrow = false;
+                            push_pending_func(
+                                writer,
+                                PendingFunc {
+                                    enter_slot: slot,
+                                    param_count: 0,
+                                    is_expr: true,
+                                    is_arrow: false,
+                                    has_defaults: false,
+                                    last_param_slot: 0,
+                                    saved_active: writer.active,
+                                    saved_kind: writer.kind,
+                                    saved_start: writer.start,
+                                    saved_active_target: writer.active_target
+                                }
+                            );
+                            writer.active = false;
                         },
                         next in |grammar|::Phase::ArrowParamFirst -> {
                             let slot: u64 = emit(writer, spans, Span { kind: Kind::FuncExprEnter, start: start, stop: 0, target: 0 });
-                            writer.pending_func_enter = slot;
-                            writer.pending_func_param_count = 0;
-                            writer.pending_func_is_expr = true;
-                            writer.pending_func_is_arrow = true;
+                            push_pending_func(
+                                writer,
+                                PendingFunc {
+                                    enter_slot: slot,
+                                    param_count: 0,
+                                    is_expr: true,
+                                    is_arrow: true,
+                                    has_defaults: false,
+                                    last_param_slot: 0,
+                                    saved_active: writer.active,
+                                    saved_kind: writer.kind,
+                                    saved_start: writer.start,
+                                    saved_active_target: writer.active_target
+                                }
+                            );
+                            writer.active = false;
                         },
                         single_arrow ->
                             match raw.length > 0 && start <= 0xffffffffffffffff - raw.length {
                                 true -> {
                                     let slot: u64 = emit(writer, spans, Span { kind: Kind::FuncExprEnter, start: start, stop: 0, target: 0 });
-                                    writer.pending_func_enter = slot;
-                                    writer.pending_func_param_count = 1;
-                                    writer.pending_func_is_expr = true;
-                                    writer.pending_func_is_arrow = true;
-                                    _ = emit(writer, spans, Span { kind: Kind::FuncParam, start: start, stop: start + raw.length, target: 0 });
+                                    let p_slot: u64 = emit(writer, spans, Span { kind: Kind::FuncParam, start: start, stop: start + raw.length, target: 0 });
+                                    push_pending_func(
+                                        writer,
+                                        PendingFunc {
+                                            enter_slot: slot,
+                                            param_count: 1,
+                                            is_expr: true,
+                                            is_arrow: true,
+                                            has_defaults: false,
+                                            last_param_slot: p_slot,
+                                            saved_active: writer.active,
+                                            saved_kind: writer.kind,
+                                            saved_start: writer.start,
+                                            saved_active_target: writer.active_target
+                                        }
+                                    );
+                                    writer.active = false;
                                 },
                                 false -> {
                                     writer.result = Result::Limit;
@@ -1697,6 +1867,7 @@ public machine close_concise_arrow(
                     writer.binding_stop = top.saved_binding_stop;
                     writer.binding_decl_slot = top.saved_binding_decl_slot;
                     writer.awaiting_lex_init = top.saved_awaiting_lex_init;
+                    writer.awaiting_param_default = top.saved_awaiting_param_default;
                     writer.awaiting_arrow_expr = top.saved_awaiting_arrow_expr;
                     writer.awaiting_condition = top.saved_awaiting_condition;
                     writer.awaiting_case_expr = top.saved_awaiting_case_expr;

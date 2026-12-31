@@ -1246,6 +1246,80 @@ def controls():
         ("(...{a}) => a", 0),
     ]:
         yield source, ["unsupported", offset]
+    # ES6 default function parameters (declarations, expressions, arrows, TDZ, varEnv separation)
+    for source, value in [
+        ("function f(a = 10) { return a; } f()", 10),
+        ("function f(a = 10) { return a; } f(undefined)", 10),
+        ("function f(a = 10) { return a; } f(0)", 0),
+        ("function f(a = 10) { return a; } f(42)", 42),
+        ("function f(a = 2, b = a * 3, c = a + b) { return c; } f()", 8),
+        ("function f(a = 2, b = a * 3, c = a + b) { return c; } f(5)", 20),
+        ("function f(a = 2, b = a * 3, c = a + b) { return c; } f(undefined, 10)", 12),
+        ("function f(a = 7, b) { return a + (b === undefined ? 100 : b); } f()", 107),
+        ("function f(a = 7, b) { return a + (b === undefined ? 100 : b); } f(undefined, 3)", 10),
+        ("const f = (a = 3, b = a + 4) => a * b; f()", 21),
+        ("const f = (a = 3, b = a + 4) => a * b; f(5)", 45),
+        ("const f = (a = 3, b = a + 4) => { return a * b; }; f(undefined, 2)", 6),
+        ("const f = (a = 1,) => a + 10; f()", 11),
+        ("function f(a = 1,) { return a + 10; } f()", 11),
+        ("const f = function(a = 4, b = a * 2) { return a + b; }; f()", 12),
+        ("const f = function fact(n = 5) { return n <= 1 ? 1 : n * fact(n - 1); }; f()", 120),
+        ("function f(a = (x = 5) => x + 1, b = a()) { return a(10) + b; } f()", 17),
+        ("function f(a = function(y = 3) { return y * 2; }(), b = a + 1) { return b; } f()", 7),
+        ("const f = (a = (x = 2) => x * 3, b = a()) => b + a(4); f()", 18),
+        ("function f(a = [1, 2, 3], b = { x: 10, y: 20 }) { return a.length + b.x + b.y; } f()", 33),
+        ("function f(a = true ? 11 : 22, b = (1, 2)) { return a + b; } f()", 13),
+        ("function f(a = 1) { var a; return a; } f()", 1),
+        ("function f(a = 1) { var a; return a; } f(42)", 42),
+        ("function f(a = 1) { function a() { return 7; } return a(); } f()", 7),
+        ("const o = { base: 100, add: function(x = this.base) { return x + 1; } }; o.add()", 101),
+        ("const o = { base: 100, add: function(x = 5) { return this.base + x; } }; o.add()", 105),
+        ("function f(a = 1, b = 2, c = 3) { return a + b + c; } f(...[10, undefined])", 15),
+    ]:
+        yield source, pack(">d", value).hex()
+    for source, text in [
+        ("function f(a = 1, b = a + 1, ...rest) { return a + ':' + b + ':' + rest.join(','); } f()", "1:2:"),
+        ("function f(a = 1, b = a + 1, ...rest) { return a + ':' + b + ':' + rest.join(','); } f(undefined, 5, 6, 7)", "1:5:6,7"),
+        ("let calls = 0; function bump() { calls++; return 99; } function f(a = bump()) { return a; } f(5) + ':' + calls", "5:0"),
+        ("let calls = 0; function bump() { calls++; return 99; } function f(a = bump()) { return a; } f(undefined) + ':' + calls", "99:1"),
+        ("let log = ''; function mark(s, v) { log += s; return v; } function f(a = mark('a', 1), b = mark('b', a + 2)) { return a + b; } f() + ':' + log", "4:ab"),
+        ("const f = (a = `v=${1 + 2}`, b = a + '!') => b; f()", "v=3!"),
+        ("function f(a = 1, g = () => a) { var a = 2; return a + ':' + g(); } f()", "2:1"),
+        ("var x = 'outer'; function f(a = 1, g = () => x) { var x = 'inner'; return x + ':' + g(); } f()", "inner:outer"),
+        ("function f(a = 1, g = () => a) { a = 9; return a + ':' + g(); } f()", "9:9"),
+        ("function boom() { throw 'err'; } function f(a = boom()) { return a; } let out = ''; try { f(); } catch (e) { out = e; } out", "err"),
+        ("[1, undefined, 3].map((x = 10) => x * 2).join(',')", "2,20,6"),
+        ("function f(a = 'hello', b = a + ' world') { return b; } f()", "hello world"),
+        ("function f(a = 'hello', b = a + ' world') { return b; } f('hi')", "hi world"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    yield "function f(a = 10) { return a; } f(null)", "null"
+    yield "function f(a = 10) { return a; } f(false)", "false"
+    for source, offset in [
+        ("function f(a = ) {}", 15),
+        ("function f(a = , b) {}", 15),
+        ("function f(a, a = 1) {}", 16),
+        ("function f(a = 1, a) {}", 18),
+        ("function f(a = 1) { 'use strict'; }", 32),
+        ("function f(a = 1) { let a = 2; }", 24),
+        ("(a = ) => 1", 0),
+        ("(a = , b) => 1", 0),
+        ("(a = 1, a) => 1", 8),
+        ("(a = 1) => { 'use strict'; }", 25),
+        ("(a = 1) => { let a = 2; }", 17),
+        ("function f(a = 1;) {}", 16),
+        ("function f(a = 1}) {}", 16),
+        ("function f(a = 1]) {}", 16),
+        ("(a = [1) => 1", 0),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("var a = 99; function f(a = a) { return a; } f()", 27),
+        ("var b = 99; function f(a = b, b = 1) { return a; } f()", 27),
+        ("var b = 99; const f = (a = b, b = 1) => a; f()", 27),
+        ("var r = 99; function f(a = r, ...r) { return a; } f()", 27),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):

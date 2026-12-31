@@ -429,6 +429,20 @@ prologue. It has no access to a page, realm or external services.
   spreads, trailing commas or defaults after a rest parameter, duplicate
   parameters with a rest parameter, and an explicit `'use strict'` directive
   inside a function or arrow with a rest parameter are rejected as `Invalid`.
+- ES6 default function parameters (`function f(a = 1, b = a + 2)`,
+  `(a = 1, ...rest) => ...`, including nested functions/arrows, templates,
+  and expressions inside default initializers) are recognized, lowered via
+  `Kind::FuncParamWithDefault` / `Kind::FuncParamDefault` /
+  `Kind::FuncBodyStart`, and evaluated left-to-right only when the argument is
+  omitted or `undefined`. Parameter bindings are pre-declared in TDZ before
+  evaluating defaults (reading an uninitialized self or forward parameter fails
+  closed as `Unsupported`), and body `var` declarations are hoisted into a
+  separate `varEnv` (copying matching parameter values per ECMA-262 §9.2.12
+  step 27). Empty defaults, duplicate parameter names with defaults, defaults
+  on rest parameters, and explicit `'use strict'` directives inside functions
+  or arrows with default parameters are rejected as `Invalid`; destructuring
+  parameter patterns (`function f([a] = [])`, `({a} = {}) => a`) fail closed
+  as `Unsupported`.
 - End a statement at a semicolon, a closing block brace or EOF. A line break after a literal,
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line

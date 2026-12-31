@@ -43,6 +43,13 @@ data FnScope [copy] {
     prev_var_overflow: bool8;
 }
 
+data PendingFn [copy] {
+    param_base: u64;
+    dup_param: bool8;
+    strict_bad: bool8;
+    has_non_simple: bool8;
+}
+
 public data Stack {
     depth: u64;
     lex_entries: [LexEntry; 128];
@@ -53,11 +60,8 @@ public data Stack {
     param_count: u64;
     fn_scopes: [FnScope; 64];
     fn_count: u64;
-    pending_fn_param_base: u64;
-    pending_fn_dup_param: bool8;
-    pending_fn_strict_bad: bool8;
-    pending_fn_has_rest: bool8;
-    pending_fn_active: bool8;
+    pending_fns: [PendingFn; 32];
+    pending_fn_count: u64;
     has_pending_catch: bool8;
     pending_catch: [u8; 64];
     pending_catch_length: u64;
@@ -302,12 +306,22 @@ public machine declare_function(
 {
     let base_depth: u64 = fn_base_depth(stack);
     let strict_bad: bool8 = is_strict_bad_name(raw);
-    stack.pending_fn_param_base = stack.param_count;
-    stack.pending_fn_dup_param = false;
-    stack.pending_fn_strict_bad = strict_bad;
-    stack.pending_fn_has_rest = false;
-    stack.pending_fn_active = true;
+    let p_count: u64 = stack.pending_fn_count;
+    let push_ok: bool8 = p_count < stack.pending_fns.length;
+    match push_ok {
+        true -> {
+            stack.pending_fns[p_count] = PendingFn {
+                param_base: stack.param_count,
+                dup_param: false,
+                strict_bad: strict_bad,
+                has_non_simple: false
+            };
+            stack.pending_fn_count = p_count + 1;
+        },
+        false -> {}
+    };
     let outcome: Outcome = match {
+        !push_ok -> Outcome::Limit,
         stack.depth == base_depth -> declare_var(stack, raw),
         strict -> declare_lex(stack, raw),
         _ -> {
@@ -352,12 +366,21 @@ public machine stage_func_expr(
         true -> is_strict_bad_name(raw),
         false -> false
     };
-    stack.pending_fn_param_base = stack.param_count;
-    stack.pending_fn_dup_param = false;
-    stack.pending_fn_strict_bad = strict_bad;
-    stack.pending_fn_has_rest = false;
-    stack.pending_fn_active = true;
-    Outcome::Ok
+    let p_count: u64 = stack.pending_fn_count;
+    let outcome: Outcome = match p_count < stack.pending_fns.length {
+        true -> {
+            stack.pending_fns[p_count] = PendingFn {
+                param_base: stack.param_count,
+                dup_param: false,
+                strict_bad: strict_bad,
+                has_non_simple: false
+            };
+            stack.pending_fn_count = p_count + 1;
+            Outcome::Ok
+        },
+        false -> Outcome::Limit
+    };
+    outcome
 }
 
 public machine stage_function_param(
@@ -368,35 +391,66 @@ public machine stage_function_param(
 ) -> Outcome
     reaches none
 {
-    mutable buffer: [u8; 64];
-    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
-    let name: @[u8] = @buffer[..length];
-    let base: u64 = stack.pending_fn_param_base;
-    let strict_bad: bool8 = is_strict_bad_name(raw);
-    match strict_bad {
-        true -> {
-            stack.pending_fn_strict_bad = true;
-        },
-        false -> {}
-    };
-    let outcome: Outcome = match {
-        length == 0 -> Outcome::Unsupported,
-        stack.param_count > stack.params.length || base > stack.param_count -> Outcome::Limit,
-        has_param_in_range(stack, name, base, stack.param_count) ->
-            match strict || disallow_duplicates {
-                true -> Outcome::Duplicate,
-                false -> {
-                    stack.pending_fn_dup_param = true;
+    let p_count: u64 = stack.pending_fn_count;
+    let outcome: Outcome = match p_count == 0 || p_count > stack.pending_fns.length {
+        true -> Outcome::Limit,
+        false -> {
+            let p_idx: u64 = p_count - 1;
+            mutable buffer: [u8; 64];
+            let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+            let name: @[u8] = @buffer[..length];
+            let base: u64 = stack.pending_fns[p_idx].param_base;
+            let strict_bad: bool8 = is_strict_bad_name(raw);
+            let non_simple: bool8 = stack.pending_fns[p_idx].has_non_simple;
+            match strict_bad {
+                true -> {
+                    stack.pending_fns[p_idx].strict_bad = true;
+                },
+                false -> {}
+            };
+            match {
+                length == 0 -> Outcome::Unsupported,
+                stack.param_count > stack.params.length || base > stack.param_count -> Outcome::Limit,
+                has_param_in_range(stack, name, base, stack.param_count) ->
+                    match strict || disallow_duplicates || non_simple {
+                        true -> Outcome::Duplicate,
+                        false -> {
+                            stack.pending_fns[p_idx].dup_param = true;
+                            Outcome::Ok
+                        }
+                    },
+                stack.param_count == stack.params.length -> Outcome::Limit,
+                _ -> {
+                    let slot: u64 = stack.param_count;
+                    copy_bytes(name, @mutable stack.params[slot].name[..], 0);
+                    stack.params[slot].name_length = length;
+                    stack.param_count = slot + 1;
                     Outcome::Ok
                 }
-            },
-        stack.param_count == stack.params.length -> Outcome::Limit,
-        _ -> {
-            let slot: u64 = stack.param_count;
-            copy_bytes(name, @mutable stack.params[slot].name[..], 0);
-            stack.params[slot].name_length = length;
-            stack.param_count = slot + 1;
-            Outcome::Ok
+            }
+        }
+    };
+    outcome
+}
+
+// ECMA-262 section 15.1.1: a default initializer makes the parameter list non-simple,
+// so any earlier duplicate parameter name is an early SyntaxError even in sloppy mode,
+// and a "use strict" directive in the body is forbidden.
+public machine stage_param_default(
+    stack: @mutable Stack
+) -> Outcome
+    reaches none
+{
+    let p_count: u64 = stack.pending_fn_count;
+    let outcome: Outcome = match p_count == 0 || p_count > stack.pending_fns.length {
+        true -> Outcome::Limit,
+        false -> {
+            let p_idx: u64 = p_count - 1;
+            stack.pending_fns[p_idx].has_non_simple = true;
+            match stack.pending_fns[p_idx].dup_param {
+                true -> Outcome::Duplicate,
+                false -> Outcome::Ok
+            }
         }
     };
     outcome
@@ -413,11 +467,19 @@ public machine stage_function_rest_param(
 ) -> Outcome
     reaches none
 {
-    stack.pending_fn_has_rest = true;
-    transition stack.pending_fn_dup_param {
-        true -> Outcome::Duplicate,
-        false -> stage_function_param(stack, raw, strict, true)
-    }
+    let p_count: u64 = stack.pending_fn_count;
+    let outcome: Outcome = match p_count == 0 || p_count > stack.pending_fns.length {
+        true -> Outcome::Limit,
+        false -> {
+            let p_idx: u64 = p_count - 1;
+            stack.pending_fns[p_idx].has_non_simple = true;
+            match stack.pending_fns[p_idx].dup_param {
+                true -> Outcome::Duplicate,
+                false -> stage_function_param(stack, raw, strict, true)
+            }
+        }
+    };
+    outcome
 }
 
 public machine enter_function(
@@ -426,24 +488,25 @@ public machine enter_function(
     reaches none
 {
     let count: u64 = stack.fn_count;
-    match stack.depth < 128 && count < stack.fn_scopes.length {
+    let p_count: u64 = stack.pending_fn_count;
+    match stack.depth < 128 && count < stack.fn_scopes.length && p_count > 0 && p_count <= stack.pending_fns.length {
         true -> {
+            let pf: PendingFn = stack.pending_fns[p_count - 1];
+            stack.pending_fn_count = p_count - 1;
             let next_depth: u64 = stack.depth + 1;
             stack.depth = next_depth;
             stack.fn_scopes[count] = FnScope {
                 base_depth: next_depth,
                 lex_base: stack.lex_count,
                 var_base: stack.var_count,
-                param_base: stack.pending_fn_param_base,
-                has_dup_param: stack.pending_fn_dup_param,
-                has_strict_bad_name: stack.pending_fn_strict_bad,
-                has_non_simple_params: stack.pending_fn_has_rest,
+                param_base: pf.param_base,
+                has_dup_param: pf.dup_param,
+                has_strict_bad_name: pf.strict_bad,
+                has_non_simple_params: pf.has_non_simple,
                 prev_has_non_ascii_var: stack.has_non_ascii_var,
                 prev_var_overflow: stack.var_overflow
             };
             stack.fn_count = count + 1;
-            stack.pending_fn_active = false;
-            stack.pending_fn_has_rest = false;
             stack.has_non_ascii_var = false;
             stack.var_overflow = false;
         },
