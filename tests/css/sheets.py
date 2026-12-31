@@ -368,7 +368,7 @@ class EmbeddedRules(unittest.TestCase):
             "div{color:red}[x='unterminated]{color:blue}", "[x='line\nbreak']{color:red}",
             r"[x='\']{color:red}", ".x\\\ny{color:teal}", r"div{color:\72 ed}", "div{color:'red'}", "'div'{color:blue}",
             "div{--a:}", "div{--:red}", "div{color:var()}", "div{color:var(foo)}",
-            "div{color:var(--a}", "div{color:var(--a, red) !bad}", "div{transform:var(--t)}",
+            "div{color:var(--a}", "div{color:var(--a, red) !bad}", "div{filter:var(--t)}",
             "div{color:red}" * 1025,
         ]
         documents = [DOCTYPE + "<style>" + css + "</style><div>" for css in invalid]

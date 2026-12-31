@@ -644,6 +644,17 @@ class BackgroundTests(unittest.TestCase):
                         DOCTYPE + "<div><span></span></div>",
                         DOCTYPE + "<style>html,body{margin:0}.b{display:inline-block;width:20px;height:20px}</style><div><div class=b></div></div>",
                         DOCTYPE + "<style>html,body{margin:0}.c{font-size:0}.b{display:inline-block;width:20px;height:20px}</style><div class=c><div class=b></div><div></div></div>",
+                        DOCTYPE + "<div style='width:20px;height:20px;transform:rotate(45deg)'>",
+                        DOCTYPE + "<div style='width:20px;height:20px;transform:skew(10deg)'>",
+                        DOCTYPE + "<div style='width:20px;height:20px;transform:scale(-1)'>",
+                        DOCTYPE + "<div style='width:20px;height:20px;transform:matrix(0,1,-1,0,0,0)'>",
+                        DOCTYPE + "<div style='width:20px;height:20px;transform:translate3d(0,0,5px)'>",
+                        DOCTYPE + "<div style='width:20px;height:20px;transform:scale(2);transform-origin:50% 50% 5px'>",
+                        DOCTYPE + "<body style='margin:0'><div style='width:20px;height:20px;transform:translate(-30px,0)'></div></body>",
+                        DOCTYPE + "<div style='width:40px;height:40px;border-radius:5px;transform:scale(2);transform-origin:0 0'>",
+                        DOCTYPE + "<div style='width:40px;height:40px;box-shadow:2px 2px 0 #000;transform:scale(2);transform-origin:0 0'>",
+                        DOCTYPE + "<div style='width:40px;height:40px;background:linear-gradient(red,blue);transform:scale(2);transform-origin:0 0'>",
+                        DOCTYPE + "<div style='width:40px;height:40px;border:1px solid #000;transform:scale(0.5);transform-origin:0 0'>",
                         DOCTYPE + "<body style='margin:0'>" + nested_layers + "</body>"):
             with self.subTest(source=source):
                 result = invoke(source)
@@ -706,6 +717,31 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(px(80, 10), b"\xff\x00\x00")   # b1 red
         self.assertEqual(px(105, 10), b"\x00\x00\xff")  # b1 shadow visible above b2 (y=10)
         self.assertEqual(px(105, 30), b"\x00\xff\x00")  # b2 green paints atomically on top of b1's shadow!
+
+    def test_css_2d_transforms_paint(self):
+        # 1) Stacking context isolation (transformed #t traps #child z-index:100 under #after z-index:1),
+        #    scaled integer border (#sc has 2px * 2 = 4px border), overflow clip on scaled box (#cl),
+        #    and scale(0) collapse (#z0 paints nothing).
+        pixels = paint(
+            "<style>body{margin:0;background:#fff}"
+            "#t{position:absolute;left:20px;top:20px;width:80px;height:80px;background:#f00;transform:translate(20px,20px)}"
+            "#child{position:relative;z-index:100;width:50px;height:50px;background:#0f0}"
+            "#after{position:absolute;left:50px;top:50px;z-index:1;width:80px;height:80px;background:#00f}"
+            "#sc{position:absolute;left:200px;top:20px;width:40px;height:30px;background:#ff0;border:2px solid #000;"
+            "transform:scale(2);transform-origin:0 0}"
+            "#z0{position:absolute;left:350px;top:20px;width:40px;height:40px;background:#f0f;transform:scale(0)}"
+            "</style>"
+            "<div id=t><div id=child></div></div><div id=after></div><div id=sc></div><div id=z0></div>"
+        )
+        def px(x, y):
+            o = (y * WIDTH + x) * 3
+            return pixels[o:o + 3]
+        self.assertEqual(px(45, 45), b"\x00\xff\x00")   # #child inside #t outside #after
+        self.assertEqual(px(60, 60), b"\x00\x00\xff")   # #after (z=1) paints OVER #child (z=100 inside #t SC)
+        self.assertEqual(px(100, 100), b"\x00\x00\xff") # #after outside #t
+        self.assertEqual(px(202, 22), b"\x00\x00\x00")  # scaled 4px border at x=200..204
+        self.assertEqual(px(205, 25), b"\xff\xff\x00")  # scaled interior at x=204..284
+        self.assertEqual(px(360, 30), b"\xff\xff\xff")  # scale(0) box suppressed
 
 
 if __name__ == "__main__":

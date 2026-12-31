@@ -827,6 +827,52 @@ class BlockTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(boxes(source, psi=psi)[2:], expected)
 
+    def test_css_2d_transforms(self):
+        source = DOCTYPE + """
+            <style>
+              html, body { margin: 0; padding: 0; font-size: 16px; }
+              #t1 { position: absolute; left: 100px; top: 80px; width: 60px; height: 40px;
+                    transform: translate(-50%, -50%); }
+              #s1 { position: absolute; left: 40px; top: 40px; width: 40px; height: 30px;
+                    transform: scale(2); }
+              #s2 { position: absolute; left: 40px; top: 140px; width: 60px; height: 40px;
+                    transform: scale(0.5); transform-origin: right bottom; }
+              #z0 { position: absolute; left: 120px; top: 20px; width: 40px; height: 40px;
+                    transform: scale(0); }
+              #m1 { position: absolute; left: 120px; top: 100px; width: 40px; height: 30px;
+                    transform: matrix(2, 0, 0, 1.5, 10, 20); transform-origin: 0 0; }
+              #c1 { position: absolute; left: 20px; top: 20px; width: 40px; height: 20px;
+                    transform: translate(10px, 5px) scale(2); transform-origin: 0 0; }
+              #c2 { position: absolute; left: 150px; top: 20px; width: 40px; height: 20px;
+                    transform: scale(2) translate(10px, 5px); transform-origin: 0 0; }
+              #p  { position: static; margin-left: 40px; margin-top: 200px; width: 120px; height: 100px;
+                    transform: translate(20px, 10px); }
+              #ab { position: absolute; left: 10px; top: 15px; width: 30px; height: 20px; }
+              #fx { position: fixed; right: 10px; bottom: 15px; width: 30px; height: 20px; }
+            </style>
+            <div id=t1></div><div id=s1></div><div id=s2></div><div id=z0></div>
+            <div id=m1></div><div id=c1></div><div id=c2></div>
+            <div id=p><div id=ab></div><div id=fx></div></div>"""
+        # Exact 1/64-px border-box coordinates verified 0px against Chrome 158:
+        # t1=(70,60,60,40), s1=(20,25,80,60), s2=(70,160,30,20), z0=(140,40,0,0),
+        # m1=(130,120,80,45), c1=(30,25,80,40), c2=(170,30,80,40),
+        # p=(60,210,120,100), ab=(70,225,30,20), fx=(140,275,30,20)
+        expected = [
+            ["div", 4480, 3840, 3840, 2560],
+            ["div", 1280, 1600, 5120, 3840],
+            ["div", 4480, 10240, 1920, 1280],
+            ["div", 8960, 2560, 0, 0],
+            ["div", 8320, 7680, 5120, 2880],
+            ["div", 1920, 1600, 5120, 2560],
+            ["div", 10880, 1920, 5120, 2560],
+            ["div", 3840, 13440, 7680, 6400],
+            ["div", 4480, 14400, 1920, 1280],
+            ["div", 8960, 17600, 1920, 1280],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi)[2:], expected)
+
 
 if __name__ == "__main__":
     unittest.main()
