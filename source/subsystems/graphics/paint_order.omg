@@ -4,13 +4,15 @@ use subsystems/css/computed.omg;
 use subsystems/layout/blocks.omg;
 
 // CSS 2.1 Appendix E stacking-context paint order over finalized layout boxes.
-// Emits a flat bounded sequence of canvas, border/background, and text steps
-// shared by both the Ahem and DejaVu Sans rasterizers using an explicit stack.
+// Emits a flat bounded sequence of canvas, border/background, text, and
+// opacity-layer steps shared by both the Ahem and DejaVu Sans rasterizers.
 public data Kind [copy] {
     case Canvas;
     case BorderOnly;
     case Box;
     case Text;
+    case LayerBegin;
+    case LayerEnd;
 }
 
 public data Step [copy] {
@@ -21,6 +23,7 @@ public data Step [copy] {
 public data Plan [copy] {
     ok: bool8;
     count: u64;
+    max_layer_depth: u64;
 }
 
 data ScEntry [copy] {
@@ -32,6 +35,7 @@ data Frame [copy] {
     id: u64;
     is_sc: bool8;
     is_root: bool8;
+    has_layer: bool8;
     stage: u8;
     pool_start: u64;
     pool_len: u64;
@@ -41,6 +45,7 @@ data Frame [copy] {
 
 const MAX_POOL: u64 = 512;
 const MAX_DEPTH: u64 = 64;
+public const MAX_LAYER_DEPTH: u64 = 8;
 
 machine is_positioned(
     style: |declarations|::Style
@@ -61,6 +66,22 @@ machine z_value(
     }
 }
 
+// Per CSS Color 4 section 3.2 and CSS Positioned Layout 3, z-index only
+// applies to positioned elements and flex items; non-positioned opacity
+// stacking contexts paint at stack level 0.
+machine sc_z_value(
+    style: |declarations|::Style,
+    box: |blocks|::Box
+) -> i32
+    reaches none
+{
+    let applies: bool8 = is_positioned(style) || box.flex_item;
+    transition applies {
+        false -> 0,
+        true -> z_value(style)
+    }
+}
+
 machine creates_sc(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
@@ -72,22 +93,23 @@ machine creates_sc(
 {
     let s: |declarations|::Style = styles[id].style;
     let has_z: bool8 = s.z_index in |declarations|::ZIndex::Integer;
-    nodes[id].parent == 0 || (s.position in |declarations|::Position::Fixed) || ((is_positioned(s) || boxes[id].flex_item) && has_z)
+    nodes[id].parent == 0 || (s.position in |declarations|::Position::Fixed) || ((is_positioned(s) || boxes[id].flex_item) && has_z) || s.opacity_sc
 }
 
 machine push_step(
     steps: @mutable [Step],
     count: u64,
+    max_layer_depth: u64,
     id: u64,
     kind: Kind
 ) -> Plan
     reaches none
 {
     let result: Plan = match count < steps.length {
-        false -> Plan { ok: false, count: count },
+        false -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
         true -> {
             steps[count] = Step { id: id, kind: kind };
-            Plan { ok: true, count: count + 1 }
+            Plan { ok: true, count: count + 1, max_layer_depth: max_layer_depth }
         }
     };
     result
@@ -151,7 +173,7 @@ machine collect_sc(
             match top >= MAX_POOL {
                 true -> fail,
                 false -> {
-                    pool[top] = ScEntry { id: cur, z: z_value(styles[cur].style) };
+                    pool[top] = ScEntry { id: cur, z: sc_z_value(styles[cur].style, boxes[cur]) };
                     collect_sc(nodes, styles, boxes, subtree_skip(nodes, cur, stop_root, nodes.length), stop_root, pool, top + 1, remaining - 1)
                 }
             },
@@ -217,6 +239,7 @@ machine emit_inflow_boxes(
     skip_bg_id: u64,
     steps: @mutable [Step],
     count: u64,
+    max_layer_depth: u64,
     remaining: u64
 ) -> Plan
     requires nodes.length == styles.length, nodes.length == boxes.length
@@ -224,19 +247,42 @@ machine emit_inflow_boxes(
     reaches none
 {
     let result: Plan = match {
-        cur == 0 -> Plan { ok: true, count: count },
-        cur >= nodes.length || remaining == 0 -> Plan { ok: false, count: count },
+        cur == 0 -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
+        cur >= nodes.length || remaining == 0 -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
         !boxes[cur].visible || creates_sc(nodes, styles, boxes, cur) || is_positioned(styles[cur].style) ->
-            emit_inflow_boxes(nodes, styles, boxes, subtree_skip(nodes, cur, stop_root, nodes.length), stop_root, skip_bg_id, steps, count, remaining - 1),
+            emit_inflow_boxes(
+                nodes,
+                styles,
+                boxes,
+                subtree_skip(nodes, cur, stop_root, nodes.length),
+                stop_root,
+                skip_bg_id,
+                steps,
+                count,
+                max_layer_depth,
+                remaining - 1
+            ),
         _ -> {
             let kind: Kind = match cur == skip_bg_id {
                 true -> Kind::BorderOnly,
                 false -> Kind::Box
             };
-            let p1: Plan = push_step(steps, count, cur, kind);
+            let p1: Plan = push_step(steps, count, max_layer_depth, cur, kind);
             match !p1.ok {
                 true -> p1,
-                false -> emit_inflow_boxes(nodes, styles, boxes, subtree_enter(nodes, cur, stop_root), stop_root, skip_bg_id, steps, p1.count, remaining - 1)
+                false ->
+                    emit_inflow_boxes(
+                        nodes,
+                        styles,
+                        boxes,
+                        subtree_enter(nodes, cur, stop_root),
+                        stop_root,
+                        skip_bg_id,
+                        steps,
+                        p1.count,
+                        max_layer_depth,
+                        remaining - 1
+                    )
             }
         }
     };
@@ -252,6 +298,7 @@ machine emit_inflow_text(
     stop_root: u64,
     steps: @mutable [Step],
     count: u64,
+    max_layer_depth: u64,
     remaining: u64
 ) -> Plan
     requires nodes.length == styles.length, nodes.length == boxes.length
@@ -259,18 +306,19 @@ machine emit_inflow_text(
     reaches none
 {
     let result: Plan = match {
-        cur == 0 -> Plan { ok: true, count: count },
-        cur >= nodes.length || remaining == 0 -> Plan { ok: false, count: count },
+        cur == 0 -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
+        cur >= nodes.length || remaining == 0 -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
         !boxes[cur].visible || creates_sc(nodes, styles, boxes, cur) || is_positioned(styles[cur].style) ->
-            emit_inflow_text(nodes, styles, boxes, subtree_skip(nodes, cur, stop_root, nodes.length), stop_root, steps, count, remaining - 1),
+            emit_inflow_text(nodes, styles, boxes, subtree_skip(nodes, cur, stop_root, nodes.length), stop_root, steps, count, max_layer_depth, remaining - 1),
         _ -> {
             let p1: Plan = match boxes[cur].glyph_start < boxes[cur].glyph_end {
-                true -> push_step(steps, count, cur, Kind::Text),
-                false -> Plan { ok: true, count: count }
+                true -> push_step(steps, count, max_layer_depth, cur, Kind::Text),
+                false -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth }
             };
             match !p1.ok {
                 true -> p1,
-                false -> emit_inflow_text(nodes, styles, boxes, subtree_enter(nodes, cur, stop_root), stop_root, steps, p1.count, remaining - 1)
+                false ->
+                    emit_inflow_text(nodes, styles, boxes, subtree_enter(nodes, cur, stop_root), stop_root, steps, p1.count, max_layer_depth, remaining - 1)
             }
         }
     };
@@ -289,96 +337,187 @@ machine drive(
     sp: u64,
     pool: @mutable [ScEntry],
     pool_top: u64,
+    layer_depth: u64,
+    max_layer_depth: u64,
     fuel: u64
 ) -> Plan
-    requires nodes.length == styles.length, nodes.length == boxes.length, frames.length == MAX_DEPTH, pool.length == MAX_POOL, sp <= MAX_DEPTH, pool_top <= MAX_POOL
+    requires nodes.length == styles.length, nodes.length == boxes.length, frames.length == MAX_DEPTH, pool.length == MAX_POOL, sp <= MAX_DEPTH, pool_top <= MAX_POOL, layer_depth <= MAX_LAYER_DEPTH
     terminates by fuel
     reaches none
 {
     let result: Plan = match {
-        sp == 0 -> Plan { ok: true, count: count },
-        fuel == 0 -> Plan { ok: false, count: count },
+        sp == 0 -> Plan {
+                ok: layer_depth == 0,
+                count: count,
+                max_layer_depth: max_layer_depth
+            },
+        fuel == 0 -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
         _ -> {
             let f_idx: u64 = sp - 1;
             let f: Frame = frames[f_idx];
             match {
-                f.id >= nodes.length -> Plan { ok: false, count: count },
+                f.id >= nodes.length -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                 f.stage == 0 -> {
-                    let p1: Plan = match f.is_root {
-                        true -> Plan { ok: true, count: count },
+                    let opacity: u8 = styles[f.id].style.opacity;
+                    match !f.is_root && opacity == 0 {
+                        true -> drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp - 1, pool, pool_top, layer_depth, max_layer_depth, fuel - 1),
                         false -> {
-                            let kind: Kind = match f.id == skip_bg_id {
-                                true -> Kind::BorderOnly,
-                                false -> Kind::Box
-                            };
-                            push_step(steps, count, f.id, kind)
-                        }
-                    };
-                    match !p1.ok {
-                        true -> p1,
-                        false ->
-                            match !f.is_sc {
-                                true -> {
-                                    frames[f_idx].stage = 2;
-                                    drive(nodes, styles, boxes, skip_bg_id, steps, p1.count, frames, sp, pool, pool_top, fuel - 1)
-                                },
+                            let needs_layer: bool8 = !f.is_root && opacity < 255;
+                            match needs_layer && layer_depth >= MAX_LAYER_DEPTH {
+                                true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                 false -> {
-                                    let next_top: u64 = collect_sc(nodes, styles, boxes, nodes[f.id].first, f.id, pool, pool_top, nodes.length);
-                                    match next_top > MAX_POOL || next_top < pool_top {
-                                        true -> Plan { ok: false, count: p1.count },
-                                        false -> {
-                                            let len: u64 = next_top - pool_top;
-                                            match len > 1 {
-                                                true -> sort_sc(@mutable pool[pool_top..next_top], len, 1),
-                                                false -> {}
+                                    let next_depth: u64 = match needs_layer {
+                                        true -> layer_depth + 1,
+                                        false -> layer_depth
+                                    };
+                                    let next_max: u64 = match next_depth > max_layer_depth {
+                                        true -> next_depth,
+                                        false -> max_layer_depth
+                                    };
+                                    let p0: Plan = match needs_layer {
+                                        true -> {
+                                            frames[f_idx].has_layer = true;
+                                            push_step(steps, count, next_max, f.id, Kind::LayerBegin)
+                                        },
+                                        false -> Plan { ok: true, count: count, max_layer_depth: next_max }
+                                    };
+                                    let p1: Plan = match {
+                                        !p0.ok -> p0,
+                                        f.is_root -> p0,
+                                        _ -> {
+                                            let kind: Kind = match f.id == skip_bg_id {
+                                                true -> Kind::BorderOnly,
+                                                false -> Kind::Box
                                             };
-                                            frames[f_idx].pool_start = pool_top;
-                                            frames[f_idx].pool_len = len;
-                                            frames[f_idx].entry_index = 0;
-                                            frames[f_idx].stage = 1;
-                                            drive(nodes, styles, boxes, skip_bg_id, steps, p1.count, frames, sp, pool, next_top, fuel - 1)
+                                            push_step(steps, p0.count, next_max, f.id, kind)
                                         }
+                                    };
+                                    match !p1.ok {
+                                        true -> p1,
+                                        false ->
+                                            match !f.is_sc {
+                                                true -> {
+                                                    frames[f_idx].stage = 2;
+                                                    drive(
+                                                        nodes,
+                                                        styles,
+                                                        boxes,
+                                                        skip_bg_id,
+                                                        steps,
+                                                        p1.count,
+                                                        frames,
+                                                        sp,
+                                                        pool,
+                                                        pool_top,
+                                                        next_depth,
+                                                        next_max,
+                                                        fuel - 1
+                                                    )
+                                                },
+                                                false -> {
+                                                    let next_top: u64 = collect_sc(nodes, styles, boxes, nodes[f.id].first, f.id, pool, pool_top, nodes.length);
+                                                    match next_top > MAX_POOL || next_top < pool_top {
+                                                        true -> Plan { ok: false, count: p1.count, max_layer_depth: next_max },
+                                                        false -> {
+                                                            let len: u64 = next_top - pool_top;
+                                                            match len > 1 {
+                                                                true -> sort_sc(@mutable pool[pool_top..next_top], len, 1),
+                                                                false -> {}
+                                                            };
+                                                            frames[f_idx].pool_start = pool_top;
+                                                            frames[f_idx].pool_len = len;
+                                                            frames[f_idx].entry_index = 0;
+                                                            frames[f_idx].stage = 1;
+                                                            drive(
+                                                                nodes,
+                                                                styles,
+                                                                boxes,
+                                                                skip_bg_id,
+                                                                steps,
+                                                                p1.count,
+                                                                frames,
+                                                                sp,
+                                                                pool,
+                                                                next_top,
+                                                                next_depth,
+                                                                next_max,
+                                                                fuel - 1
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
                                     }
                                 }
                             }
+                        }
                     }
                 },
                 f.stage == 1 -> {
                     match f.pool_start > MAX_POOL || f.pool_len > MAX_POOL {
-                        true -> Plan { ok: false, count: count },
+                        true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                         false ->
                             match f.entry_index >= f.pool_len {
                                 true -> {
                                     frames[f_idx].stage = 2;
-                                    drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, fuel - 1)
+                                    drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
                                 },
                                 false -> {
                                     let slot: u64 = f.pool_start + f.entry_index;
                                     match slot >= MAX_POOL {
-                                        true -> Plan { ok: false, count: count },
+                                        true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                         false -> {
                                             let entry: ScEntry = pool[slot];
                                             match entry.z < 0 {
                                                 false -> {
                                                     frames[f_idx].stage = 2;
-                                                    drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, fuel - 1)
+                                                    drive(
+                                                        nodes,
+                                                        styles,
+                                                        boxes,
+                                                        skip_bg_id,
+                                                        steps,
+                                                        count,
+                                                        frames,
+                                                        sp,
+                                                        pool,
+                                                        pool_top,
+                                                        layer_depth,
+                                                        max_layer_depth,
+                                                        fuel - 1
+                                                    )
                                                 },
                                                 true ->
                                                     match sp >= MAX_DEPTH {
-                                                        true -> Plan { ok: false, count: count },
+                                                        true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                                         false -> {
                                                             frames[f_idx].entry_index = f.entry_index + 1;
                                                             frames[sp] = Frame {
                                                                 id: entry.id,
                                                                 is_sc: true,
                                                                 is_root: false,
+                                                                has_layer: false,
                                                                 stage: 0,
                                                                 pool_start: 0,
                                                                 pool_len: 0,
                                                                 entry_index: 0,
                                                                 cursor: 0
                                                             };
-                                                            drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp + 1, pool, pool_top, fuel - 1)
+                                                            drive(
+                                                                nodes,
+                                                                styles,
+                                                                boxes,
+                                                                skip_bg_id,
+                                                                steps,
+                                                                count,
+                                                                frames,
+                                                                sp + 1,
+                                                                pool,
+                                                                pool_top,
+                                                                layer_depth,
+                                                                max_layer_depth,
+                                                                fuel - 1
+                                                            )
                                                         }
                                                     }
                                             }
@@ -389,25 +528,25 @@ machine drive(
                     }
                 },
                 f.stage == 2 -> {
-                    let p1: Plan = emit_inflow_boxes(nodes, styles, boxes, nodes[f.id].first, f.id, skip_bg_id, steps, count, nodes.length);
+                    let p1: Plan = emit_inflow_boxes(nodes, styles, boxes, nodes[f.id].first, f.id, skip_bg_id, steps, count, max_layer_depth, nodes.length);
                     let p2: Plan = match !p1.ok {
                         true -> p1,
                         false ->
                             match boxes[f.id].glyph_start < boxes[f.id].glyph_end {
-                                true -> push_step(steps, p1.count, f.id, Kind::Text),
+                                true -> push_step(steps, p1.count, max_layer_depth, f.id, Kind::Text),
                                 false -> p1
                             }
                     };
                     let p3: Plan = match !p2.ok {
                         true -> p2,
-                        false -> emit_inflow_text(nodes, styles, boxes, nodes[f.id].first, f.id, steps, p2.count, nodes.length)
+                        false -> emit_inflow_text(nodes, styles, boxes, nodes[f.id].first, f.id, steps, p2.count, max_layer_depth, nodes.length)
                     };
                     match !p3.ok {
                         true -> p3,
                         false -> {
                             frames[f_idx].cursor = nodes[f.id].first;
                             frames[f_idx].stage = 3;
-                            drive(nodes, styles, boxes, skip_bg_id, steps, p3.count, frames, sp, pool, pool_top, fuel - 1)
+                            drive(nodes, styles, boxes, skip_bg_id, steps, p3.count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
                         }
                     }
                 },
@@ -419,92 +558,212 @@ machine drive(
                                 true -> {
                                     frames[f_idx].entry_index = 0;
                                     frames[f_idx].stage = 4;
-                                    drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, fuel - 1)
+                                    drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
                                 },
-                                false -> drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp - 1, pool, pool_top, fuel - 1)
+                                false ->
+                                    drive(
+                                        nodes,
+                                        styles,
+                                        boxes,
+                                        skip_bg_id,
+                                        steps,
+                                        count,
+                                        frames,
+                                        sp - 1,
+                                        pool,
+                                        pool_top,
+                                        layer_depth,
+                                        max_layer_depth,
+                                        fuel - 1
+                                    )
                             },
-                        c >= nodes.length -> Plan { ok: false, count: count },
+                        c >= nodes.length -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                         !boxes[c].visible -> {
                             frames[f_idx].cursor = subtree_skip(nodes, c, f.id, nodes.length);
-                            drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, fuel - 1)
+                            drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
                         },
                         creates_sc(nodes, styles, boxes, c) -> {
                             frames[f_idx].cursor = subtree_skip(nodes, c, f.id, nodes.length);
-                            match z_value(styles[c].style) == 0 {
-                                false -> drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, fuel - 1),
+                            match sc_z_value(styles[c].style, boxes[c]) == 0 {
+                                false ->
+                                    drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1),
                                 true ->
                                     match sp >= MAX_DEPTH {
-                                        true -> Plan { ok: false, count: count },
+                                        true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                         false -> {
                                             frames[sp] = Frame {
                                                 id: c,
                                                 is_sc: true,
                                                 is_root: false,
+                                                has_layer: false,
                                                 stage: 0,
                                                 pool_start: 0,
                                                 pool_len: 0,
                                                 entry_index: 0,
                                                 cursor: 0
                                             };
-                                            drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp + 1, pool, pool_top, fuel - 1)
+                                            drive(
+                                                nodes,
+                                                styles,
+                                                boxes,
+                                                skip_bg_id,
+                                                steps,
+                                                count,
+                                                frames,
+                                                sp + 1,
+                                                pool,
+                                                pool_top,
+                                                layer_depth,
+                                                max_layer_depth,
+                                                fuel - 1
+                                            )
                                         }
                                     }
                             }
                         },
                         is_positioned(styles[c].style) ->
                             match sp >= MAX_DEPTH {
-                                true -> Plan { ok: false, count: count },
+                                true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                 false -> {
                                     frames[f_idx].cursor = subtree_skip(nodes, c, f.id, nodes.length);
                                     frames[sp] = Frame {
                                         id: c,
                                         is_sc: false,
                                         is_root: false,
+                                        has_layer: false,
                                         stage: 0,
                                         pool_start: 0,
                                         pool_len: 0,
                                         entry_index: 0,
                                         cursor: 0
                                     };
-                                    drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp + 1, pool, pool_top, fuel - 1)
+                                    drive(
+                                        nodes,
+                                        styles,
+                                        boxes,
+                                        skip_bg_id,
+                                        steps,
+                                        count,
+                                        frames,
+                                        sp + 1,
+                                        pool,
+                                        pool_top,
+                                        layer_depth,
+                                        max_layer_depth,
+                                        fuel - 1
+                                    )
                                 }
                             },
                         _ -> {
                             frames[f_idx].cursor = subtree_enter(nodes, c, f.id);
-                            drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, fuel - 1)
+                            drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
                         }
                     }
                 },
                 _ -> {
                     match f.pool_start > MAX_POOL || f.pool_len > MAX_POOL {
-                        true -> Plan { ok: false, count: count },
+                        true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                         false ->
                             match f.entry_index >= f.pool_len {
-                                true -> drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp - 1, pool, f.pool_start, fuel - 1),
+                                true ->
+                                    match f.has_layer {
+                                        false ->
+                                            drive(
+                                                nodes,
+                                                styles,
+                                                boxes,
+                                                skip_bg_id,
+                                                steps,
+                                                count,
+                                                frames,
+                                                sp - 1,
+                                                pool,
+                                                f.pool_start,
+                                                layer_depth,
+                                                max_layer_depth,
+                                                fuel - 1
+                                            ),
+                                        true ->
+                                            match layer_depth == 0 {
+                                                true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
+                                                false -> {
+                                                    let p_end: Plan = push_step(steps, count, max_layer_depth, f.id, Kind::LayerEnd);
+                                                    match !p_end.ok {
+                                                        true -> p_end,
+                                                        false ->
+                                                            drive(
+                                                                nodes,
+                                                                styles,
+                                                                boxes,
+                                                                skip_bg_id,
+                                                                steps,
+                                                                p_end.count,
+                                                                frames,
+                                                                sp - 1,
+                                                                pool,
+                                                                f.pool_start,
+                                                                layer_depth - 1,
+                                                                max_layer_depth,
+                                                                fuel - 1
+                                                            )
+                                                    }
+                                                }
+                                            }
+                                    },
                                 false -> {
                                     let slot: u64 = f.pool_start + f.entry_index;
                                     match slot >= MAX_POOL {
-                                        true -> Plan { ok: false, count: count },
+                                        true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                         false -> {
                                             let entry: ScEntry = pool[slot];
                                             frames[f_idx].entry_index = f.entry_index + 1;
                                             match entry.z > 0 {
-                                                false -> drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp, pool, pool_top, fuel - 1),
+                                                false ->
+                                                    drive(
+                                                        nodes,
+                                                        styles,
+                                                        boxes,
+                                                        skip_bg_id,
+                                                        steps,
+                                                        count,
+                                                        frames,
+                                                        sp,
+                                                        pool,
+                                                        pool_top,
+                                                        layer_depth,
+                                                        max_layer_depth,
+                                                        fuel - 1
+                                                    ),
                                                 true ->
                                                     match sp >= MAX_DEPTH {
-                                                        true -> Plan { ok: false, count: count },
+                                                        true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                                         false -> {
                                                             frames[sp] = Frame {
                                                                 id: entry.id,
                                                                 is_sc: true,
                                                                 is_root: false,
+                                                                has_layer: false,
                                                                 stage: 0,
                                                                 pool_start: 0,
                                                                 pool_len: 0,
                                                                 entry_index: 0,
                                                                 cursor: 0
                                                             };
-                                                            drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp + 1, pool, pool_top, fuel - 1)
+                                                            drive(
+                                                                nodes,
+                                                                styles,
+                                                                boxes,
+                                                                skip_bg_id,
+                                                                steps,
+                                                                count,
+                                                                frames,
+                                                                sp + 1,
+                                                                pool,
+                                                                pool_top,
+                                                                layer_depth,
+                                                                max_layer_depth,
+                                                                fuel - 1
+                                                            )
                                                         }
                                                     }
                                             }
@@ -557,7 +816,7 @@ machine find_body(
     found
 }
 
-// Build the full document paint order into caller-provided steps (at least 2 * nodes.length + 2).
+// Build the full document paint order into caller-provided steps (at least 4 * nodes.length + 2).
 public machine build(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
@@ -567,14 +826,24 @@ public machine build(
     reaches none
 {
     let result: Plan = match nodes.length == 0 || nodes.length > 1048576 || nodes.length != styles.length || nodes.length != boxes.length {
-        true -> Plan { ok: false, count: 0 },
+        true -> Plan { ok: false, count: 0, max_layer_depth: 0 },
         false -> {
             let root_id: u64 = find_root(nodes, boxes, nodes[0].first, nodes.length);
             match {
-                root_id == 0 || root_id >= nodes.length -> Plan { ok: true, count: 0 },
-                boxes[root_id].suppressed_canvas -> Plan { ok: true, count: 0 },
-                !boxes[root_id].visible -> Plan { ok: false, count: 0 },
+                root_id == 0 || root_id >= nodes.length -> Plan { ok: true, count: 0, max_layer_depth: 0 },
+                boxes[root_id].suppressed_canvas -> Plan { ok: true, count: 0, max_layer_depth: 0 },
+                !boxes[root_id].visible -> Plan { ok: false, count: 0, max_layer_depth: 0 },
+                styles[root_id].style.opacity == 0 -> Plan { ok: true, count: 0, max_layer_depth: 0 },
                 _ -> {
+                    let root_has_layer: bool8 = styles[root_id].style.opacity < 255;
+                    let init_depth: u64 = match root_has_layer {
+                        true -> 1,
+                        false -> 0
+                    };
+                    let p_layer: Plan = match root_has_layer {
+                        true -> push_step(steps, 0, init_depth, root_id, Kind::LayerBegin),
+                        false -> Plan { ok: true, count: 0, max_layer_depth: 0 }
+                    };
                     let root_bg: u32 = styles[root_id].style.background;
                     let root_transparent: bool8 = (root_bg & 255u32) == 0;
                     let body_id: u64 = match root_transparent {
@@ -583,13 +852,14 @@ public machine build(
                     };
                     let body_canvas: bool8 = root_transparent && body_id != 0 && body_id < nodes.length && boxes[body_id].visible && !boxes[body_id].suppressed_canvas;
                     let p0: Plan = match {
-                        !root_transparent -> push_step(steps, 0, root_id, Kind::Canvas),
-                        body_canvas -> push_step(steps, 0, body_id, Kind::Canvas),
-                        _ -> Plan { ok: true, count: 0 }
+                        !p_layer.ok -> p_layer,
+                        !root_transparent -> push_step(steps, p_layer.count, init_depth, root_id, Kind::Canvas),
+                        body_canvas -> push_step(steps, p_layer.count, init_depth, body_id, Kind::Canvas),
+                        _ -> p_layer
                     };
                     let p1: Plan = match !p0.ok {
                         true -> p0,
-                        false -> push_step(steps, p0.count, root_id, Kind::BorderOnly)
+                        false -> push_step(steps, p0.count, init_depth, root_id, Kind::BorderOnly)
                     };
                     let skip_bg_id: u64 = match body_canvas {
                         true -> body_id,
@@ -604,13 +874,28 @@ public machine build(
                                 id: root_id,
                                 is_sc: true,
                                 is_root: true,
+                                has_layer: root_has_layer,
                                 stage: 0,
                                 pool_start: 0,
                                 pool_len: 0,
                                 entry_index: 0,
                                 cursor: 0
                             };
-                            drive(nodes, styles, boxes, skip_bg_id, steps, p1.count, @mutable frames[..], 1, @mutable pool[..], 0, nodes.length * 12 + 64)
+                            drive(
+                                nodes,
+                                styles,
+                                boxes,
+                                skip_bg_id,
+                                steps,
+                                p1.count,
+                                @mutable frames[..],
+                                1,
+                                @mutable pool[..],
+                                0,
+                                init_depth,
+                                init_depth,
+                                nodes.length * 12 + 64
+                            )
                         }
                     }
                 }
