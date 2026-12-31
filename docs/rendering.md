@@ -920,14 +920,23 @@ side longhands), `padding` (and side longhands), `box-sizing`, solid `border`
 `var()` substitution with fallbacks, computed-value inheritance, cycle
 detection, and invalid-at-computed-value-time `unset` semantics per CSS
 Variables Level 1, implemented in [variables.omg](../source/subsystems/css/variables.omg)
-with bounded 256-binding / 8,192-byte storage). Each property is selected by
+with bounded 256-binding / 8,192-byte storage). Stylesheets also support
+`@media` rule blocks (nested up to depth 8, evaluated against the 800×600
+screen viewport by [media.omg](../source/subsystems/css/media.omg)): `all`,
+`screen`, and `print` media types; `not`, `only`, `and`, `or`, parenthesized
+grouping, and comma-separated query lists; and `width`, `height`,
+`orientation` (`portrait`/`landscape`), and `aspect-ratio` features in colon
+(`min-`/`max-`/exact), boolean, and Media Queries Level 4 range syntax
+(`<`, `<=`, `>`, `>=`, `=`). Each property is selected by
 importance, inline priority, selector specificity and document order. Later
 sheets can style earlier elements. A quoted selector operand such as
 `[title="}"]` can contain braces and comment markers. Escaped braces inside a
 class or ID also leave the rule intact. String values in declarations remain
-unsupported. Unsupported selectors, at-rules, nesting, unsupported declarations
-in a sheet and mixing rules with foreign elements give exit 65 before `style`,
-`boxes` or `png` writes any output.
+unsupported. Unsupported selectors, other at-rules (`@import`, `@supports`,
+`@keyframes`, etc.), unknown media types or features, nesting, unsupported
+declarations in a sheet (including inside non-matching `@media` blocks) and
+mixing rules with foreign elements give exit 65 before `style`, `boxes` or
+`png` writes any output.
 
 The [specificity calculation](../source/subsystems/css/matching/specificity.omg)
 tracks the strongest matching selector and the strongest selector overall,

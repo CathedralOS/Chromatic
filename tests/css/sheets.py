@@ -301,10 +301,63 @@ class EmbeddedRules(unittest.TestCase):
         override_box = next(b for b in boxes(vars_source) if b[0] == "div")
         self.assertEqual((override_box[3], override_box[4]), (6400, 15360))
 
+    def test_media_queries(self):
+        source = DOCTYPE + """
+            <style>
+              :root { --theme: red; }
+              @media all { .a { color: teal; height: 2px } }
+              @media print { .a { color: red } }
+              @media not print { .b { color: navy } }
+              @media screen and (min-width: 768px) and (max-width: 1000px) { .c { color: green } }
+              @media (width = 800px) and (height = 600px) { .d { color: blue } }
+              @media (600px <= width <= 900px) and (1/1 <= aspect-ratio <= 16/9) { .e { color: purple } }
+              @media (orientation: landscape) and (aspect-ratio: 4/3) { .f { color: lime } }
+              @media (orientation: portrait) { .f { color: red } }
+              @media only screen and ((max-width: 400px) or (min-width: 700px)) { .g { color: olive } }
+              @media not screen and (max-width: 500px) { .h { color: maroon } }
+              @media screen {
+                @media (min-width: 600px) { :root { --theme: #112233; } }
+                @media (max-width: 400px) { :root { --theme: #ff0000; } }
+              }
+              @media print, (max-width: 300px), (width >= 800px) { .i { color: var(--theme) } }
+              @media { .j { color: aqua } }
+            </style>
+            <div class=a></div><div class=b></div><div class=c></div><div class=d></div>
+            <div class=e></div><div class=f></div><div class=g></div><div class=h></div>
+            <div class=i></div><div class=j></div>"""
+        expected = [
+            row("div", "#008080ff"),
+            row("div", "#000080ff"),
+            row("div", "#008000ff"),
+            row("div", "#0000ffff"),
+            row("div", "#800080ff"),
+            row("div", "#00ff00ff"),
+            row("div", "#808000ff"),
+            row("div", "#800000ff"),
+            row("div", "#112233ff"),
+            row("div", "#00ffffff"),
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(styles(source, psi=psi)[-10:], expected)
+        first_box = next(b for b in boxes(source) if b[0] == "div")
+        self.assertEqual(first_box[4], 128)
+
     def test_unsupported_sheets_emit_nothing(self):
         invalid = [
             "div{", "div", "}div{color:red}", "div{width:25em}", "div{color:prose}",
-            "div{.red{color:red}}", "@media all{div{height:2px}}", "@import 'x';",
+            "div{.red{color:red}}", "@import 'x';",
+            "@supports (display:flex){div{color:red}}", "@keyframes k{}",
+            "@media speech{div{color:red}}",
+            "@media (prefers-color-scheme:dark){div{color:red}}",
+            "@media (min-width:20em){div{color:red}}",
+            "@media (min-width:-1px){div{color:red}}",
+            "@media (min-width:400px) and (max-width:900px) or (orientation:landscape){div{color:red}}",
+            "@media (400px <= width >= 200px){div{color:red}}",
+            "@media screen and (width:800px) or (height:600px){div{color:red}}",
+            "@media screen{div{color:red}",
+            "@media screen,{div{color:red}}",
+            "@media print{div{width:25em}}",
             "div:not(){color:red}", "div:is(.x > .y){color:red}",
             ":where(::before){color:red}", "div:is(.x{color:red}", "div:not(:checked){color:red}",
             "p:first-child{color:blue}",

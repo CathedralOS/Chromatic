@@ -296,6 +296,27 @@ class BackgroundTests(unittest.TestCase):
                     expected[off:off + 3] = RED
         self.assertEqual(pixels, bytes(expected))
 
+    def test_media_queries_paint(self):
+        pixels = paint(
+            "<style>"
+            ":root{--c:#ff0000}"
+            "body{margin:0}"
+            ".box{width:20px;height:20px;background:var(--c)}"
+            "@media screen and (600px <= width <= 900px) and (aspect-ratio: 4/3){"
+            ":root{--c:#0000ff}"
+            ".box{width:40px}"
+            "}"
+            "@media (max-width: 500px){.box{background:#00ff00}}"
+            "</style>"
+            "<div class=box></div>"
+        )
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(20):
+            for x in range(40):
+                off = (y * WIDTH + x) * 3
+                expected[off:off + 3] = BLUE
+        self.assertEqual(pixels, bytes(expected))
+
     def test_reject_without_output(self):
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
                        DOCTYPE + "<div style='margin:-2px'>",
