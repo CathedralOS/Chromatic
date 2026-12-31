@@ -1,0 +1,262 @@
+// Pure forgiving-base64 (WHATWG Infra / RFC 4648) and PNG data-URL decoder.
+// Bounded, allocation-free, and fail-closed on invalid characters or padding.
+
+public data Outcome [copy] {
+    case Ready(written: u64);
+    case Invalid;
+    case Limit;
+}
+
+public data DataUrlOutcome [copy] {
+    case Ready(written: u64);
+    case NotPngDataUrl;
+    case Invalid;
+    case Limit;
+}
+
+machine is_ascii_whitespace(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    byte == 9 || byte == 10 || byte == 12 || byte == 13 || byte == 32
+}
+
+machine lower_ascii(
+    byte: u8
+) -> u8
+    reaches none
+{
+    transition byte >= 65 && byte <= 90 {
+        true -> byte + 32,
+        false -> byte
+    }
+}
+
+// Decode one base64 alphabet byte to 0..63, 64 for '=', 65 for ASCII whitespace,
+// or 255 for invalid.
+machine classify_b64(
+    byte: u8
+) -> u8
+    reaches none
+{
+    let val: u8 = match {
+        byte >= 65 && byte <= 90 -> byte - 65,
+        byte >= 97 && byte <= 122 -> (byte - 97) + 26,
+        byte >= 48 && byte <= 57 -> (byte - 48) + 52,
+        byte == 43 -> 62,
+        byte == 47 -> 63,
+        byte == 61 -> 64,
+        is_ascii_whitespace(byte) -> 65,
+        _ -> 255
+    };
+    val
+}
+
+machine decode_loop(
+    input: @[u8],
+    offset: u64,
+    output: @mutable [u8],
+    out_pos: u64,
+    acc: u32,
+    q_count: u8,
+    pad_count: u8
+) -> Outcome
+    requires offset <= input.length, out_pos <= output.length, q_count <= 3, pad_count <= 2
+    terminates by input.length - offset
+    reaches none
+{
+    let res: Outcome = match offset == input.length {
+        true ->
+            match {
+                pad_count > 0 ->
+                    // After '=' padding, total symbols in the final quartet must be 4.
+                    match (q_count + pad_count) == 4 {
+                        true -> Outcome::Ready { written: out_pos },
+                        false -> Outcome::Invalid
+                    },
+                q_count == 0 -> Outcome::Ready { written: out_pos },
+                q_count == 1 -> Outcome::Invalid,
+                q_count == 2 ->
+                    match out_pos < output.length {
+                        true -> {
+                            output[out_pos] = ((acc >> 4u32) & 255u32) as u8;
+                            Outcome::Ready { written: out_pos + 1 }
+                        },
+                        false -> Outcome::Limit
+                    },
+                _ ->
+                    // q_count == 3
+                    match output.length - out_pos >= 2 {
+                        true -> {
+                            output[out_pos] = ((acc >> 10u32) & 255u32) as u8;
+                            output[out_pos + 1] = ((acc >> 2u32) & 255u32) as u8;
+                            Outcome::Ready { written: out_pos + 2 }
+                        },
+                        false -> Outcome::Limit
+                    }
+            },
+        false -> {
+            let cls: u8 = classify_b64(input[offset]);
+            match {
+                cls == 65 -> decode_loop(input, offset + 1, output, out_pos, acc, q_count, pad_count),
+                cls == 255 -> Outcome::Invalid,
+                cls == 64 ->
+                    // Padding '=': valid only after 2 or 3 base64 digits, and total <= 4.
+                    match {
+                        q_count < 2 || pad_count >= 2 || (q_count + pad_count) >= 4 -> Outcome::Invalid,
+                        pad_count == 0 && q_count == 2 ->
+                            match out_pos < output.length {
+                                true -> {
+                                    output[out_pos] = ((acc >> 4u32) & 255u32) as u8;
+                                    decode_loop(input, offset + 1, output, out_pos + 1, 0, 2, 1)
+                                },
+                                false -> Outcome::Limit
+                            },
+                        pad_count == 1 && q_count == 2 -> decode_loop(input, offset + 1, output, out_pos, 0, 2, 2),
+                        pad_count == 0 && q_count == 3 ->
+                            match output.length - out_pos >= 2 {
+                                true -> {
+                                    output[out_pos] = ((acc >> 10u32) & 255u32) as u8;
+                                    output[out_pos + 1] = ((acc >> 2u32) & 255u32) as u8;
+                                    decode_loop(input, offset + 1, output, out_pos + 2, 0, 3, 1)
+                                },
+                                false -> Outcome::Limit
+                            },
+                        _ -> Outcome::Invalid
+                    },
+                pad_count > 0 ->
+                    // Non-whitespace data after '=' padding is invalid.
+                    Outcome::Invalid,
+                _ -> {
+                    let next_acc: u32 = ((acc & 0x3ffffu32) << 6u32) | (cls as u32);
+                    match q_count == 3 {
+                        true ->
+                            match output.length - out_pos >= 3 {
+                                true -> {
+                                    output[out_pos] = ((next_acc >> 16u32) & 255u32) as u8;
+                                    output[out_pos + 1] = ((next_acc >> 8u32) & 255u32) as u8;
+                                    output[out_pos + 2] = (next_acc & 255u32) as u8;
+                                    decode_loop(input, offset + 1, output, out_pos + 3, 0, 0, 0)
+                                },
+                                false -> Outcome::Limit
+                            },
+                        false -> decode_loop(input, offset + 1, output, out_pos, next_acc, q_count + 1, 0)
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+// Forgiving-base64 decode (WHATWG Infra): skips ASCII whitespace, accepts optional
+// '=' padding on the final 2- or 3-character group, rejects invalid bytes or stray padding.
+public machine decode(
+    input: @[u8],
+    output: @mutable [u8]
+) -> Outcome
+    reaches none
+{
+    decode_loop(input, 0, output, 0, 0, 0, 0)
+}
+
+machine skip_ws(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length
+    ensures result <= bytes.length
+    terminates by bytes.length - offset
+    reaches none
+{
+    let pos: u64 = match offset < bytes.length && is_ascii_whitespace(bytes[offset]) {
+        true -> skip_ws(bytes, offset + 1),
+        false -> offset
+    };
+    pos
+}
+
+machine match_prefix_ci(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @[u8],
+    index: u64
+) -> bool8
+    requires offset <= bytes.length, index <= pattern.length
+    terminates by pattern.length - index
+    reaches none
+{
+    let ok: bool8 = match {
+        index == pattern.length -> true,
+        index >= bytes.length - offset -> false,
+        lower_ascii(bytes[offset + index]) != pattern[index] -> false,
+        _ -> match_prefix_ci(bytes, offset, pattern, index + 1)
+    };
+    ok
+}
+
+machine find_comma(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length
+    ensures result <= bytes.length
+    terminates by bytes.length - offset
+    reaches none
+{
+    let pos: u64 = match {
+        offset == bytes.length -> bytes.length,
+        bytes[offset] == 44 -> offset,
+        _ -> find_comma(bytes, offset + 1)
+    };
+    pos
+}
+
+// Parse a `data:image/png;base64,<payload>` URL (case-insensitive prefix) and
+// decode its base64 payload into `output`.
+public machine parse_png_data_url(
+    url: @[u8],
+    output: @mutable [u8]
+) -> DataUrlOutcome
+    reaches none
+{
+    let start: u64 = skip_ws(url, 0);
+    let prefix: @[u8] = "data:image/png;base64,";
+    let res: DataUrlOutcome = match url.length - start >= prefix.length && match_prefix_ci(url, start, prefix, 0) {
+        true -> {
+            let payload_start: u64 = start + prefix.length;
+            match decode(@url[payload_start..], output) {
+                Outcome::Ready { written } -> DataUrlOutcome::Ready { written: written },
+                Outcome::Invalid -> DataUrlOutcome::Invalid,
+                Outcome::Limit -> DataUrlOutcome::Limit
+            }
+        },
+        false -> {
+            // Also check `data:image/png;...;base64,` with optional parameters before `;base64,`
+            let scheme: @[u8] = "data:image/png;";
+            match url.length - start >= scheme.length && match_prefix_ci(url, start, scheme, 0) {
+                true -> {
+                    let comma: u64 = find_comma(url, start + scheme.length);
+                    let suffix: @[u8] = ";base64";
+                    match comma < url.length && comma >= suffix.length && comma - suffix.length >= start && match_prefix_ci(
+                            url,
+                            comma - suffix.length,
+                            suffix,
+                            0
+                        ) {
+                        true ->
+                            match decode(@url[comma + 1..], output) {
+                                Outcome::Ready { written } -> DataUrlOutcome::Ready { written: written },
+                                Outcome::Invalid -> DataUrlOutcome::Invalid,
+                                Outcome::Limit -> DataUrlOutcome::Limit
+                            },
+                        false -> DataUrlOutcome::NotPngDataUrl
+                    }
+                },
+                false -> DataUrlOutcome::NotPngDataUrl
+            }
+        }
+    };
+    res
+}

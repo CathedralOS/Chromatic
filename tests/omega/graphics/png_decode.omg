@@ -1,0 +1,319 @@
+use {chromatic_engine}/subsystems/graphics/base64.omg;
+use {chromatic_engine}/subsystems/graphics/inflate.omg;
+use {chromatic_engine}/subsystems/graphics/png.omg;
+use {chromatic_engine}/subsystems/graphics/png_decode.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+machine check_b64_eq(
+    input: @[u8],
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable out: [u8; 64];
+    let ok: bool8 = match |base64|::decode(input, @mutable out[..]) {
+        |base64|::Outcome::Ready { written } -> written == expected.length && written <= out.length && @out[..written] == expected,
+        _ -> false
+    };
+    ok
+}
+
+machine check_data_url_eq(
+    input: @[u8],
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable ubuf: [u8; 16];
+    let ok: bool8 = match |base64|::parse_png_data_url(input, @mutable ubuf[..]) {
+        |base64|::DataUrlOutcome::Ready { written } -> written == expected.length && written <= ubuf.length && @ubuf[..written] == expected,
+        _ -> false
+    };
+    ok
+}
+
+machine test_base64(
+) -> i32
+    reaches none
+{
+    mutable tiny: [u8; 2];
+    mutable ubuf: [u8; 16];
+    let url_ok: bool8 = check_data_url_eq("  DATA:image/PNG;base64,SGVs bG8= ", "Hello");
+    let url_param_ok: bool8 = check_data_url_eq("data:image/png;charset=utf-8;base64,Zm9v", "foo");
+    let url_other_ok: bool8 = |base64|::parse_png_data_url("data:text/plain;base64,Zm9v", @mutable ubuf[..]) in |base64|::DataUrlOutcome::NotPngDataUrl;
+    let url_bad_ok: bool8 = |base64|::parse_png_data_url("data:image/png;base64,***", @mutable ubuf[..]) in |base64|::DataUrlOutcome::Invalid;
+    let code: i32 = match {
+        !check_b64_eq("", "") -> 1,
+        !check_b64_eq("Zg==", "f") -> 2,
+        !check_b64_eq("Zg", "f") -> 3,
+        !check_b64_eq("Zm8=", "fo") -> 4,
+        !check_b64_eq("Zm8", "fo") -> 5,
+        !check_b64_eq("Zm9v", "foo") -> 6,
+        !check_b64_eq(" Zm 9v\nYm\tFy ", "foobar") -> 7,
+        !(|base64|::decode("A", @mutable tiny[..]) in |base64|::Outcome::Invalid) -> 8,
+        !(|base64|::decode("====", @mutable tiny[..]) in |base64|::Outcome::Invalid) -> 9,
+        !(|base64|::decode("Zg=A", @mutable tiny[..]) in |base64|::Outcome::Invalid) -> 10,
+        !(|base64|::decode("Zg==A", @mutable tiny[..]) in |base64|::Outcome::Invalid) -> 11,
+        !(|base64|::decode("Zm!v", @mutable tiny[..]) in |base64|::Outcome::Invalid) -> 12,
+        !(|base64|::decode("Zm9v", @mutable tiny[..]) in |base64|::Outcome::Limit) -> 13,
+        !url_ok -> 14,
+        !url_param_ok -> 15,
+        !url_other_ok -> 16,
+        !url_bad_ok -> 17,
+        _ -> 0
+    };
+    code
+}
+
+machine fill_pattern(
+    bytes: @mutable [u8],
+    index: u64
+)
+    requires index <= bytes.length
+    terminates by bytes.length - index
+    reaches none
+{
+    let more: bool8 = index < bytes.length;
+    match more {
+        true -> {
+            bytes[index] = ((((index & 255u64) * 37u64) + 29u64) & 255u64) as u8;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> fill_pattern(bytes, index + 1),
+        false -> {}
+    }
+}
+
+machine check_rgb_vs_rgba(
+    rgb: @[u8],
+    rgba: @[u8],
+    pixel: u64,
+    count: u64
+) -> bool8
+    requires count <= 1024, pixel <= count, rgb.length >= count * 3, rgba.length >= count * 4
+    terminates by count - pixel
+    reaches none
+{
+    let ok: bool8 = match pixel == count {
+        true -> true,
+        false -> {
+            let s: u64 = pixel * 3;
+            let d: u64 = pixel * 4;
+            match s + 2 < rgb.length && d + 3 < rgba.length && rgba[d] == rgb[s] && rgba[d + 1] == rgb[s + 1] && rgba[d + 2] == rgb[s + 2] && rgba[d + 3] == 255 {
+                true -> check_rgb_vs_rgba(rgb, rgba, pixel + 1, count),
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine test_roundtrip(
+    width: u64,
+    height: u64
+) -> bool8
+    requires width > 0, height > 0, width <= 256, height <= 256, width * height <= 256
+    reaches none
+{
+    mutable rgb: [u8; 768];
+    mutable encoded: [u8; 2048];
+    mutable idat: [u8; 2048];
+    mutable raw: [u8; 2048];
+    mutable rgba: [u8; 1024];
+    let rgb_len: u64 = width * height * 3;
+    let req: u64 = |png|::required(width, height);
+    let ok: bool8 = match req == 0 || req > encoded.length || rgb_len > rgb.length {
+        true -> false,
+        false -> {
+            fill_pattern(@mutable rgb[..rgb_len], 0);
+            match |png|::encode(@rgb[..rgb_len], width, height, @mutable encoded[..req]) {
+                false -> false,
+                true ->
+                    match |png_decode|::decode_rgba(@encoded[..req], @mutable idat[..], @mutable raw[..], @mutable rgba[..]) {
+                        |png_decode|::DecodeResult::Ready { width as dw, height as dh, rgba_length } ->
+                            (dw as u64) == width && (dh as u64) == height && rgba_length == width * height * 4 && rgba_length <= rgba.length && check_rgb_vs_rgba(
+                                @rgb[..rgb_len],
+                                @rgba[..rgba_length],
+                                0,
+                                width * height
+                            ),
+                        _ -> false
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine test_inflate_errors(
+) -> i32
+    reaches none
+{
+    mutable out: [u8; 32];
+    // Invalid zlib header checksum (0x78, 0x00 -> 0x7800 % 31 != 0)
+    let bad_hdr: [u8; 6] = [0x78, 0x00, 0x01, 0x00, 0x00, 0x01];
+    // Preset dictionary flag set (0x78, 0xbb -> 0x78bb % 31 == 0, FDICT=1)
+    let fdict_hdr: [u8; 6] = [0x78, 0xbb, 0x00, 0x00, 0x00, 0x01];
+    // Valid empty stored block (0x78 0x01, 0x01 0x00 0x00 0xff 0xff, adler32=0x00000001)
+    let empty_zlib: [u8; 11] = [
+        0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01
+    ];
+    // Same with corrupted Adler-32
+    let bad_adler: [u8; 11] = [
+        0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x02
+    ];
+    let code: i32 = match {
+        !(|inflate|::inflate_zlib(@bad_hdr[..], @mutable out[..]) in |inflate|::Outcome::Invalid) -> 20,
+        !(|inflate|::inflate_zlib(@fdict_hdr[..], @mutable out[..]) in |inflate|::Outcome::Unsupported) -> 21,
+        !(|inflate|::inflate_zlib(@bad_adler[..], @mutable out[..]) in |inflate|::Outcome::Invalid) -> 22,
+        _ ->
+            match |inflate|::inflate_zlib(@empty_zlib[..], @mutable out[..]) {
+                |inflate|::Outcome::Ready { written } ->
+                    match written == 0 {
+                        true -> 0,
+                        false -> 23
+                    },
+                _ -> 24
+            }
+    };
+    code
+}
+
+machine unit_tests(
+) -> i32
+    reaches none
+{
+    let b64: i32 = test_base64();
+    let code: i32 = match {
+        b64 != 0 -> b64,
+        !test_roundtrip(1, 1) -> 30,
+        !test_roundtrip(3, 2) -> 31,
+        !test_roundtrip(17, 9) -> 32,
+        _ -> test_inflate_errors()
+    };
+    code
+}
+
+machine read_all_stdin(
+    buf: @mutable [u8],
+    offset: u64
+) -> u64
+    requires offset <= buf.length
+    ensures result <= buf.length
+    terminates by buf.length - offset
+    blocks?
+    reaches |process|::StandardInput
+{
+    let total: u64 = match offset == buf.length {
+        true -> offset,
+        false ->
+            match blocks? |console|::Console::read_stdin_bytes(@mutable buf[offset..]) {
+                |fs|::IoResult::Ok { count } ->
+                    match count == 0 || count > buf.length - offset {
+                        true -> offset,
+                        false -> blocks? read_all_stdin(buf, offset + count)
+                    },
+                _ -> offset
+            }
+    };
+    total
+}
+
+machine write_be32(
+    out: @mutable [u8],
+    offset: u64,
+    value: u32
+)
+    requires offset <= out.length, out.length - offset >= 4
+    reaches none
+{
+    out[offset] = ((value >> 24u32) & 255u32) as u8;
+    out[offset + 1] = ((value >> 16u32) & 255u32) as u8;
+    out[offset + 2] = ((value >> 8u32) & 255u32) as u8;
+    out[offset + 3] = (value & 255u32) as u8;
+}
+
+machine write_all_stdout(
+    bytes: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= bytes.length
+    terminates by bytes.length - offset
+    reaches |process|::StandardOutput
+{
+    let ok: bool8 = match offset == bytes.length {
+        true -> true,
+        false ->
+            match |console|::Console::write_stdout_bytes(@bytes[offset..]) {
+                |fs|::IoResult::Ok { count } ->
+                    match count == 0 || count > bytes.length - offset {
+                        true -> false,
+                        false -> write_all_stdout(bytes, offset + count)
+                    },
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine run_probe(
+    input: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    mutable idat: [u8; 65536];
+    mutable raw: [u8; 70000];
+    mutable rgba: [u8; 65536];
+    mutable header: [u8; 9];
+    let code: i32 = match |png_decode|::decode_rgba(input, @mutable idat[..], @mutable raw[..], @mutable rgba[..]) {
+        |png_decode|::DecodeResult::Ready { width, height, rgba_length } -> {
+            header[0] = 0;
+            write_be32(@mutable header[..], 1, width);
+            write_be32(@mutable header[..], 5, height);
+            match write_all_stdout(@header[..], 0) && rgba_length <= rgba.length && write_all_stdout(@rgba[..rgba_length], 0) {
+                true -> 0,
+                false -> 74
+            }
+        },
+        |png_decode|::DecodeResult::Invalid -> {
+            header[0] = 1;
+            match write_all_stdout(@header[..], 0) {
+                true -> 0,
+                false -> 74
+            }
+        },
+        |png_decode|::DecodeResult::Unsupported -> {
+            header[0] = 2;
+            match write_all_stdout(@header[..], 0) {
+                true -> 0,
+                false -> 74
+            }
+        },
+        |png_decode|::DecodeResult::Limit -> {
+            header[0] = 3;
+            match write_all_stdout(@header[..], 0) {
+                true -> 0,
+                false -> 74
+            }
+        }
+    };
+    code
+}
+
+machine entry_start()
+    blocks?
+    reaches |process_exit|::ProcessExit + |process|::StandardOutput + |process|::StandardInput
+{
+    mutable input: [u8; 65536];
+    let n: u64 = blocks? read_all_stdin(@mutable input[..], 0);
+    let code: i32 = match n == 0 {
+        true -> unit_tests(),
+        false -> run_probe(@input[..n])
+    };
+    |process_exit|::ProcessExit::exit_process(code);
+}

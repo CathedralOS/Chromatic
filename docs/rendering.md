@@ -1266,3 +1266,33 @@ top-down RGB8 data. Each dimension must be between 1 and 4096. Call
 The encoder uses uncompressed DEFLATE blocks and takes 1,443,663 bytes
 for 800×600. The test harness validates the PNG chunks and scanlines
 with Python's standard library and compares native and Psi bytes.
+
+## PNG decoder, DEFLATE/zlib and base64
+
+```sh
+omega build --build-dir build/tests/png_decode --profile png_decode tests/omega/build.omg </dev/null
+python3 -m tests.rendering.png_decode -v
+```
+
+The pure-Omega graphics decoders live under `source/subsystems/graphics/` with
+bounded caller-provided buffers, zero ambient I/O and fail-closed
+`Invalid`/`Unsupported`/`Limit` outcomes:
+
+- [inflate.omg](../source/subsystems/graphics/inflate.omg) decodes RFC 1950
+  zlib streams and RFC 1951 DEFLATE blocks (stored `BTYPE=0`, fixed Huffman
+  `BTYPE=1`, and dynamic Huffman `BTYPE=2` with canonical Kraft validation,
+  single-symbol/empty distance tables, overlapping LZ77 run-length copies, and
+  Adler-32 verification). Preset dictionaries (`FDICT=1`) and non-DEFLATE
+  methods return `Unsupported`; malformed streams return `Invalid`; output
+  overflow returns `Limit`.
+- [png_decode.omg](../source/subsystems/graphics/png_decode.omg) decodes
+  non-interlaced ISO/IEC 15948 PNG images into tightly packed top-down RGBA8
+  across all five color types (Grayscale 1/2/4/8-bit + `tRNS`, Truecolor RGB8 +
+  `tRNS`, Indexed 1/2/4/8-bit + `PLTE` + partial/full `tRNS`, Grayscale+Alpha8,
+  and RGBA8), all five scanline filters (`None`, `Sub`, `Up`, `Average`,
+  `Paeth`), multi-IDAT concatenation, full CRC-32 verification on every chunk,
+  and ancillary chunk skipping. Adam7 interlaced images, 16-bit depths, and
+  unknown critical chunks return `Unsupported`.
+- [base64.omg](../source/subsystems/graphics/base64.omg) implements WHATWG
+  Infra forgiving-base64 decoding and `data:image/png;base64,...` URL parsing.
+
