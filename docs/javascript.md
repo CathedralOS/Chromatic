@@ -603,17 +603,18 @@ and `else if` chains up to 128 pending branch or jump slots. At runtime,
 evaluating the condition resets the completion value to Undefined per
 `UpdateEmpty` and skips the unselected arm without evaluating it. For
 example, `1; if (false) { missing }` yields Undefined while
-`if (false) { 1 } else if (true) { 2 } else { 3 }` yields two. A `while` or
-`do ... while` loop emits a `Clear` span to reset completion to Undefined on
-entry, evaluates conditions via `LoopBranch` or `LoopBack` while preserving the
-previous completion value and its live string units, and supports nested blocks,
-empty bodies and unlabeled `break` and `continue` statements (diagnosing bare
-`break` or `continue` outside a loop as an early SyntaxError). Execution is
-bounded to 8,192 steps per Script so non-terminating loops fail closed with
-`Limit`. A later syntax error still prevents execution. Lexical `let`/`const`
-declarations, `for`/`switch` statements, labeled jumps, calls, objects, error
-objects, catch and finally clauses, event dispatch and page access remain
-unavailable.
+`if (false) { 1 } else if (true) { 2 } else { 3 }` yields two. A `while`,
+`do ... while` or `for (init; test; update)` loop emits a `Clear` span to reset
+completion to Undefined on entry, evaluates conditions via `LoopBranch` or
+`LoopBack` (and `for` init/update expressions via `Init`) while preserving the
+previous completion value and its live string units, and supports `var`
+initializations, omitted clauses, nested blocks, empty bodies and unlabeled
+`break` and `continue` statements (diagnosing bare `break` or `continue` outside
+a loop as an early SyntaxError). Execution is bounded to 8,192 steps per Script
+so non-terminating loops fail closed with `Limit`. A later syntax error still
+prevents execution. Lexical `let`/`const` declarations, `for-in`/`for-of`/`switch`
+statements, labeled jumps, calls, objects, error objects, catch and finally
+clauses, event dispatch and page access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
 separate build profile. It uses the expression wire format for normal

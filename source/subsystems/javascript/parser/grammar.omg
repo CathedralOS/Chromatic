@@ -17,6 +17,11 @@ public data Phase [copy] {
     case DoWhile;
     case DoConditionOpen;
     case DoEnd;
+    case For;
+    case ForInit;
+    case ForTest;
+    case ForUpdate;
+    case ForBody;
     case Jump;
     case Binding;
     case Bound;
@@ -128,6 +133,7 @@ machine primary<const Resolve: |properties|::Resolver, const Decode: |text|::Dec
                 statement && raw == "if" -> Action::Advance { phase: Phase::If },
                 statement && raw == "while" -> Action::Advance { phase: Phase::While },
                 statement && raw == "do" -> Action::Advance { phase: Phase::Do },
+                statement && raw == "for" -> Action::Advance { phase: Phase::For },
                 statement && (raw == "break" || raw == "continue") -> Action::Advance { phase: Phase::Jump },
                 statement && raw == "throw" -> Action::Advance { phase: Phase::Throw },
                 statement && raw == "var" -> Action::Advance { phase: Phase::Binding },
@@ -228,6 +234,9 @@ public data Enclosure [copy] {
     case Import(options: bool8);
     case Member;
     case Condition(kind: ConditionKind);
+    case ForInit(declaration: bool8);
+    case ForTest;
+    case ForUpdate;
     case Group(composite: bool8);
 }
 
@@ -248,6 +257,11 @@ machine comma(
             },
         Enclosure::Group { composite as _ } -> Phase::Group,
         Enclosure::Declaration -> Phase::Binding,
+        Enclosure::ForInit { declaration } ->
+            match declaration {
+                true -> Phase::Binding,
+                false -> Phase::Initializer
+            },
         _ -> Phase::Initializer
     };
     next
@@ -307,6 +321,9 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let member: bool8 = enclosure in Enclosure::Member;
     let group: bool8 = enclosure in Enclosure::Group;
     let condition: bool8 = enclosure in Enclosure::Condition;
+    let for_init: bool8 = enclosure in Enclosure::ForInit;
+    let for_test: bool8 = enclosure in Enclosure::ForTest;
+    let for_update: bool8 = enclosure in Enclosure::ForUpdate;
     let callee: bool8 = phase in Phase::Callee;
     let complete: bool8 = callee || (phase in Phase::Reference) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call)
         || (phase in Phase::End) || (phase in Phase::StringStatement);
@@ -332,6 +349,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         (phase in Phase::If) || (phase in Phase::While) || (phase in Phase::DoConditionOpen) ->
             match raw == "(" {
                 true -> Action::Advance { phase: Phase::Initializer },
+                false -> Action::Invalid
+            },
+        phase in Phase::For ->
+            match raw == "(" {
+                true -> Action::Advance { phase: Phase::ForInit },
                 false -> Action::Invalid
             },
         phase in Phase::DoWhile ->
@@ -369,12 +391,58 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 terminator || raw == "else" -> Action::Invalid,
                 _ -> Action::Unsupported
             },
-        (phase in Phase::Body) || (phase in Phase::Alternative) || (phase in Phase::WhileBody) ->
+        (phase in Phase::Body) || (phase in Phase::Alternative) || (phase in Phase::WhileBody) || (phase in Phase::ForBody) ->
             match {
                 raw == "{" || raw == ";" -> Action::Advance { phase: Phase::Statement },
                 terminator || raw == "else" -> Action::Invalid,
                 _ -> Action::Unsupported
             },
+        (for_init || for_test || for_update) && ((token.kind in |lex|::Kind::End) || raw == "}") -> Action::Invalid,
+        for_init && (phase in Phase::ForInit) ->
+            match {
+                raw == ";" -> Action::Advance { phase: Phase::ForTest },
+                (token.kind in |lex|::Kind::Identifier) && raw == "var" -> Action::Advance { phase: Phase::Binding },
+                (token.kind in |lex|::Kind::Identifier) && (raw == "let" || raw == "const") -> Action::Unsupported,
+                raw == ")" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
+                |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, |operators|::Family::Prefix)),
+                _ -> primary::<Resolve,
+                Decode>(token.kind, raw, token.start, false, strict)
+            },
+        for_init && (complete || (phase in Phase::Bound)) && (token.kind in |lex|::Kind::Identifier) && (raw == "in" || raw == "of") -> Action::Unsupported,
+        for_init && raw == ";" ->
+            match complete || (phase in Phase::Bound) {
+                true -> Action::Advance { phase: Phase::ForTest },
+                false -> Action::Invalid
+            },
+        for_init && raw == ")" -> Action::Invalid,
+        for_test && (phase in Phase::ForTest) ->
+            match {
+                raw == ";" -> Action::Advance { phase: Phase::ForUpdate },
+                raw == ")" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
+                |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, |operators|::Family::Prefix)),
+                _ -> primary::<Resolve,
+                Decode>(token.kind, raw, token.start, false, strict)
+            },
+        for_test && raw == ";" ->
+            match complete {
+                true -> Action::Advance { phase: Phase::ForUpdate },
+                false -> Action::Invalid
+            },
+        for_test && raw == ")" -> Action::Invalid,
+        for_update && (phase in Phase::ForUpdate) ->
+            match {
+                raw == ")" -> Action::Advance { phase: Phase::ForBody },
+                raw == ";" || raw == "," || raw == "?" || raw == ":" -> Action::Invalid,
+                |operators|::prefix(raw) -> operand(|operators|::extend(operators, calls, keys, |operators|::Family::Prefix)),
+                _ -> primary::<Resolve,
+                Decode>(token.kind, raw, token.start, false, strict)
+            },
+        for_update && raw == ")" ->
+            match complete {
+                true -> Action::Advance { phase: Phase::ForBody },
+                false -> Action::Invalid
+            },
+        for_update && raw == ";" -> Action::Invalid,
         (phase in Phase::Throw) && token.line -> Action::Invalid,
         expect && (raw == "?" || raw == ":") -> Action::Invalid,
         complete && (raw == "?" || raw == ":") -> operand(|operators|::branch(operators, calls, keys, raw == "?")),
