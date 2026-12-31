@@ -102,8 +102,25 @@ class BackgroundTests(unittest.TestCase):
                     expected[offset:offset + 3] = RED
         self.assertEqual(pixels, bytes(expected))
 
+    def test_centered_margin_paint(self):
+        pixels = paint("<body style='margin:0'>"
+                       "<div style='width:20px;height:10px;margin:5px auto;background-color:blue'></div>"
+                       "<div style='width:10px;height:6px;margin-left:auto;margin-top:8px;background-color:red'></div></body>")
+        # Blue centered: x=[390,410), y=[5,15). Bottom margin 5 collapses with red top margin 8 -> red at y=[23,29), x=[790,800).
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(5, 15):
+            for x in range(390, 410):
+                offset = (y * WIDTH + x) * 3
+                expected[offset:offset + 3] = BLUE
+        for y in range(23, 29):
+            for x in range(790, 800):
+                offset = (y * WIDTH + x) * 3
+                expected[offset:offset + 3] = RED
+        self.assertEqual(pixels, bytes(expected))
+
     def test_reject_without_output(self):
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50%'>",
+                       DOCTYPE + "<div style='margin:-2px'>",
                        DOCTYPE + "<div style='padding:-2px'>",
                        DOCTYPE + "<div style='box-sizing:invalid'>",
                        DOCTYPE + "<div style='border-style:dotted'>",

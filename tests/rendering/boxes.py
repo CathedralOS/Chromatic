@@ -164,6 +164,50 @@ class BlockTests(unittest.TestCase):
             ["div", 832, 832, 49536, 768],
         ])
 
+    def test_margins_and_collapsing(self):
+        source = DOCTYPE + """
+            <style>
+              body { margin: 0 }
+              main { width: 200px; margin: 10px auto; padding-top: 5px }
+              main > div { height: 20px; margin: 15px 0 }
+              section { margin-top: 10px }
+              section > div { height: 10px; margin-top: 25px; margin-bottom: 20px }
+              footer { width: 100px; height: 10px; margin-left: auto; margin-top: 12px }
+            </style>
+            <main><div></div><div></div></main>
+            <section><div></div></section>
+            <footer></footer>"""
+        expected = [
+            ["html", 0, 0, 51200, 9600],
+            ["body", 0, 640, 51200, 8960],
+            ["main", 19200, 640, 12800, 4800],
+            ["div", 19200, 1920, 12800, 1280],
+            ["div", 19200, 4160, 12800, 1280],
+            ["section", 0, 7040, 51200, 640],
+            ["div", 0, 7040, 51200, 640],
+            ["footer", 44800, 8960, 6400, 640],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+        # Self-collapsing blocks between siblings and inside padded parents.
+        self.assertEqual(boxes(DOCTYPE + "<body style='margin:0'>"
+                               "<div style='height:10px;margin-bottom:15px'></div>"
+                               "<div style='margin-top:30px;margin-bottom:20px'></div>"
+                               "<div style='height:10px;margin-top:25px'></div></body>"), [
+            ["html", 0, 0, 51200, 3200],
+            ["body", 0, 0, 51200, 3200],
+            ["div", 0, 0, 51200, 640],
+            ["div", 0, 2560, 51200, 0],
+            ["div", 0, 2560, 51200, 640],
+        ])
+        # Root html does not collapse margins with body; body UA 8px margin is inheritable.
+        self.assertEqual(boxes(DOCTYPE + "<html style='margin:10px'><body><div style='margin:inherit;height:10px'></div></body></html>"), [
+            ["html", 640, 640, 49920, 1664],
+            ["body", 1152, 1152, 48896, 640],
+            ["div", 1664, 1152, 47872, 640],
+        ])
+
     def test_unsupported(self):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
@@ -174,7 +218,9 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<link rel=stylesheet disabled type=text/plain>",
                        DOCTYPE + "<link rel=stylesheet>", DOCTYPE + "<link>", "<div>", "<!doctype svg>", DOCTYPE + "visible text",
                        DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>@media print{div{}}</style>",
-                       DOCTYPE + "<div style='margin:0'>", DOCTYPE + "<div style='height:20%'>",
+                       DOCTYPE + "<div style='margin:-1px'>", DOCTYPE + "<div style='margin:10%'>",
+                       DOCTYPE + "<div style='margin:inherit 5px'>", DOCTYPE + "<div style='margin:1px 2px 3px 4px 5px'>",
+                       DOCTYPE + "<div style='height:20%'>",
                        DOCTYPE + "<div style='padding:-1px'>", DOCTYPE + "<div style='padding:auto'>",
                        DOCTYPE + "<div style='padding:10%'>", DOCTYPE + "<div style='padding:inherit 5px'>",
                        DOCTYPE + "<div style='padding:1px 2px 3px 4px 5px'>",

@@ -31,35 +31,41 @@ python3 -m tests.css.colors
 The [runner](../tests/css/colors.py) reads 685 data rows from five pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local color checks, 62 declaration
+as the fixtures. Each executable also runs 37 local color checks, 70 declaration
 checks and 17 sizing checks.
 The declaration tests exercise inline `color`, `background-color`, `display`,
-`box-sizing`, `padding` and `border` values, source order, `!important`, inheritance and
-recovery after invalid syntax. A flag reports rejected declarations. Recovery
-stops beyond 64 nested blocks.
+`box-sizing`, `margin`, `padding` and `border` values, source order, `!important`,
+inheritance and recovery after invalid syntax. A flag reports rejected
+declarations. Recovery stops beyond 64 nested blocks.
 
-### Inline dimensions, padding, borders and box-sizing
+### Inline dimensions, margins, padding, borders and box-sizing
 
 Computed rows retain `width` and `height` as `auto` or a nonnegative length
-in units of 1/64 CSS pixel, `padding-top`, `padding-right`, `padding-bottom`
-and `padding-left` (plus the 1- to 4-value `padding` shorthand) as nonnegative
-lengths, `border-{top,right,bottom,left}-{width,style,color}` (plus the
-`border-width`, `border-style`, `border-color`, `border-{top,right,bottom,left}`
-and `border` shorthands) for `none`, `hidden` and `solid` borders, and
-`box-sizing` as `content-box` (initial) or `border-box`. Supported length
-inputs include decimal `px`, unitless zero, `inherit`, `initial` and `unset`;
-border widths also accept `thin` (1px), `medium` (3px) and `thick` (5px),
-snap positive widths at scale 1 (snapping `(0, 1px)` up to `1px` and flooring
-values `>= 1px`), and compute to `0` when the side's `border-style` is `none`
-or `hidden`. Padding and border widths reject `auto`, negative lengths,
-percentages and CSS-wide keywords mixed into multi-value shorthands. Values
-above 33,554,428px saturate. Block layout tracks border-box coordinates (`x`,
-`y`, `width`, `height`) alongside content-box origin and width (`content_x`,
-`content_y`, `content_width`) so backgrounds and non-overlapping solid border
-strips paint the border box while child blocks and text lay out inside the
-content box. Adjacent nonzero borders of different colors fail closed on PNG
-output until antialiased miter joins are implemented. The `style` command still
-prints only colors and declaration status.
+in units of 1/64 CSS pixel, `margin-top`, `margin-right`, `margin-bottom` and
+`margin-left` (plus the 1- to 4-value `margin` shorthand) as `auto` or a
+nonnegative length (defaulting `body` to 8px when unspecified), `padding-top`,
+`padding-right`, `padding-bottom` and `padding-left` (plus the 1- to 4-value
+`padding` shorthand) as nonnegative lengths,
+`border-{top,right,bottom,left}-{width,style,color}` (plus the `border-width`,
+`border-style`, `border-color`, `border-{top,right,bottom,left}` and `border`
+shorthands) for `none`, `hidden` and `solid` borders, and `box-sizing` as
+`content-box` (initial) or `border-box`. Supported length inputs include
+decimal `px`, unitless zero, `inherit`, `initial` and `unset`; border widths
+also accept `thin` (1px), `medium` (3px) and `thick` (5px), snap positive
+widths at scale 1 (snapping `(0, 1px)` up to `1px` and flooring values
+`>= 1px`), and compute to `0` when the side's `border-style` is `none` or
+`hidden`. Margins, padding and border widths reject negative lengths,
+percentages and CSS-wide keywords mixed into multi-value shorthands; padding
+and border widths also reject `auto`. Values above 33,554,428px saturate.
+Block layout implements CSS 2.2 horizontal `auto` margin centering/alignment
+and positive vertical margin collapsing (adjoining siblings, parent/child and
+self-collapsing empty blocks, excluding root `html`) while tracking border-box
+coordinates (`x`, `y`, `width`, `height`) alongside content-box origin and
+width (`content_x`, `content_y`, `content_width`) so backgrounds and
+non-overlapping solid border strips paint the border box while child blocks and
+text lay out inside the content box. Adjacent nonzero borders of different
+colors fail closed on PNG output until antialiased miter joins are implemented.
+The `style` command still prints only colors and declaration status.
 
 ### Compound selectors
 
@@ -842,9 +848,9 @@ and up to 1,024 flat rules in total. Rules support compound selectors as well
 as complex selectors combining descendant (whitespace), child (`>`), adjacent
 sibling (`+`) and subsequent sibling (`~`) combinators (up to 128 compounds per
 complex rule). The supported properties are `color`, `background-color`,
-single-color `background`, `width`, `height`, `padding` (and side longhands),
-`box-sizing`, solid `border` (and side/component longhands) and `display` with
-`none` or `block`. Each property is selected by importance, inline priority,
+single-color `background`, `width`, `height`, `margin` (and side longhands),
+`padding` (and side longhands), `box-sizing`, solid `border` (and
+side/component longhands) and `display` with `none` or `block`. Each property is selected by importance, inline priority,
 selector specificity and document order. Later sheets can style earlier
 elements. A quoted selector operand such as `[title="}"]` can contain braces
 and comment markers. Escaped braces inside a class or ID also leave the rule
