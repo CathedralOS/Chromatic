@@ -456,7 +456,297 @@ public machine array_delete(
     outcome
 }
 
-machine units_eq_ascii(
+public data ArrayLenResult [copy] {
+    case Ready(length: u64);
+    case Unsupported;
+}
+
+public data ElemResult [copy] {
+    case Ready(elem: Elem);
+    case Unsupported;
+}
+
+public machine array_len_u64(
+    heap: @Heap,
+    id: u64
+) -> ArrayLenResult
+    reaches none
+{
+    let result: ArrayLenResult = match id < heap.array_count && id < heap.arrays.length {
+        true -> ArrayLenResult::Ready { length: heap.arrays[id].length },
+        false -> ArrayLenResult::Unsupported
+    };
+    result
+}
+
+public machine array_get_elem(
+    heap: @Heap,
+    id: u64,
+    index: u64
+) -> ElemResult
+    reaches none
+{
+    let result: ElemResult = match id < heap.array_count && id < heap.arrays.length {
+        false -> ElemResult::Unsupported,
+        true -> {
+            let h: ArrayHeader = heap.arrays[id];
+            match index < h.length && index < h.capacity && h.start <= heap.elements.length && index < heap.elements.length - h.start {
+                true -> ElemResult::Ready { elem: heap.elements[h.start + index] },
+                false -> ElemResult::Ready {
+                        elem: Elem { present: false, value: |primitive|::Value::Undefined }
+                    }
+            }
+        }
+    };
+    result
+}
+
+public machine array_set_elem(
+    heap: @mutable Heap,
+    id: u64,
+    index: u64,
+    elem: Elem
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match elem.present {
+        true -> array_set(heap, id, index, elem.value),
+        false ->
+            match {
+                id >= heap.array_count || id >= heap.arrays.length -> Outcome::Unsupported,
+                index >= MAX_ARRAY_CAP -> Outcome::Limit,
+                _ -> {
+                    let h: ArrayHeader = heap.arrays[id];
+                    match index < h.capacity && h.start <= heap.elements.length && index < heap.elements.length - h.start {
+                        true -> {
+                            heap.elements[h.start + index] = Elem { present: false, value: |primitive|::Value::Undefined };
+                        },
+                        false -> {}
+                    };
+                    match index >= h.length {
+                        true -> {
+                            heap.arrays[id].length = index + 1;
+                        },
+                        false -> {}
+                    };
+                    Outcome::Ready
+                }
+            }
+    };
+    outcome
+}
+
+machine shift_elems_down(
+    elements: @mutable [Elem],
+    start: u64,
+    count: u64,
+    offset: u64
+)
+    requires count > 0, start <= elements.length, count <= elements.length - start, offset < count
+    terminates by count - 1 - offset
+    reaches none
+{
+    let more: bool8 = offset < count - 1;
+    match offset < count - 1 {
+        true -> {
+            let next: u64 = offset + 1;
+            match next < elements.length - start {
+                true -> {
+                    elements[start + offset] = elements[start + next];
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> shift_elems_down(elements, start, count, offset + 1),
+        false -> {}
+    }
+}
+
+public machine array_shift_down(
+    heap: @mutable Heap,
+    id: u64
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match id < heap.array_count && id < heap.arrays.length {
+        false -> Outcome::Unsupported,
+        true -> {
+            let h: ArrayHeader = heap.arrays[id];
+            match h.length == 0 {
+                true -> Outcome::Ready,
+                false -> {
+                    let stored: u64 = match h.length < h.capacity {
+                        true -> h.length,
+                        false -> h.capacity
+                    };
+                    match stored > 0 && h.start <= heap.elements.length && stored <= heap.elements.length - h.start {
+                        true -> {
+                            shift_elems_down(@mutable heap.elements[..], h.start, stored, 0);
+                            heap.elements[h.start + stored - 1] = Elem { present: false, value: |primitive|::Value::Undefined };
+                        },
+                        false -> {}
+                    };
+                    heap.arrays[id].length = h.length - 1;
+                    Outcome::Ready
+                }
+            }
+        }
+    };
+    outcome
+}
+
+machine write_prefix_values(
+    elements: @mutable [Elem],
+    start: u64,
+    items: @[|primitive|::Value],
+    index: u64
+)
+    requires start <= elements.length, items.length <= elements.length - start, index <= items.length
+    terminates by items.length - index
+    reaches none
+{
+    let more: bool8 = index < items.length;
+    match more {
+        true -> {
+            elements[start + index] = Elem { present: true, value: items[index] };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> write_prefix_values(elements, start, items, index + 1),
+        false -> {}
+    }
+}
+
+public machine array_unshift_items(
+    heap: @mutable Heap,
+    id: u64,
+    items: @[|primitive|::Value]
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match id < heap.array_count && id < heap.arrays.length {
+        false -> Outcome::Unsupported,
+        true -> {
+            let h: ArrayHeader = heap.arrays[id];
+            let add: u64 = items.length;
+            match {
+                add == 0 -> Outcome::Ready,
+                add > MAX_ARRAY_CAP || h.length > MAX_ARRAY_CAP - add -> Outcome::Limit,
+                _ -> {
+                    let new_len: u64 = h.length + add;
+                    let used: u64 = heap.elem_used;
+                    let stored: u64 = match h.length < h.capacity {
+                        true -> h.length,
+                        false -> h.capacity
+                    };
+                    match used > heap.elements.length || new_len > heap.elements.length - used || h.start > heap.elements.length || stored > heap.elements.length - h.start
+                            || stored > new_len - add {
+                        true -> Outcome::Limit,
+                        false -> {
+                            clear_elems(@mutable heap.elements[used..used + new_len], 0);
+                            write_prefix_values(@mutable heap.elements[..], used, items, 0);
+                            copy_heap_elems(@mutable heap.elements[..], h.start, used + add, stored, 0);
+                            heap.arrays[id].start = used;
+                            heap.arrays[id].capacity = new_len;
+                            heap.arrays[id].length = new_len;
+                            heap.elem_used = used + new_len;
+                            Outcome::Ready
+                        }
+                    }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+machine swap_elems(
+    elements: @mutable [Elem],
+    start: u64,
+    lo: u64,
+    hi: u64
+)
+    requires start <= elements.length, hi < elements.length - start, lo <= hi
+    terminates by hi - lo
+    reaches none
+{
+    let more: bool8 = lo < hi;
+    match more {
+        true -> {
+            let tmp: Elem = elements[start + lo];
+            elements[start + lo] = elements[start + hi];
+            elements[start + hi] = tmp;
+        },
+        false -> {}
+    };
+    let next_lo: u64 = lo + 1;
+    let next_hi: u64 = match hi > 0 {
+        true -> hi - 1,
+        false -> 0
+    };
+    transition more && next_lo < next_hi {
+        true -> swap_elems(elements, start, next_lo, next_hi),
+        false -> {}
+    }
+}
+
+public machine array_reverse_in_place(
+    heap: @mutable Heap,
+    id: u64
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match id < heap.array_count && id < heap.arrays.length {
+        false -> Outcome::Unsupported,
+        true -> {
+            let h: ArrayHeader = heap.arrays[id];
+            match {
+                h.length <= 1 -> Outcome::Ready,
+                h.length > MAX_ARRAY_CAP -> Outcome::Limit,
+                _ -> {
+                    let ensure_ok: bool8 = match h.length <= h.capacity {
+                        true -> true,
+                        false -> {
+                            let used: u64 = heap.elem_used;
+                            match used <= heap.elements.length && h.length <= heap.elements.length - used && h.start <= heap.elements.length && h.capacity <= heap.elements.length - h.start
+                                    && h.capacity <= h.length {
+                                false -> false,
+                                true -> {
+                                    copy_heap_elems(@mutable heap.elements[..], h.start, used, h.capacity, 0);
+                                    clear_elems(@mutable heap.elements[used + h.capacity..used + h.length], 0);
+                                    heap.arrays[id].start = used;
+                                    heap.arrays[id].capacity = h.length;
+                                    heap.elem_used = used + h.length;
+                                    true
+                                }
+                            }
+                        }
+                    };
+                    match !ensure_ok {
+                        true -> Outcome::Limit,
+                        false -> {
+                            let cur: ArrayHeader = heap.arrays[id];
+                            match cur.start <= heap.elements.length && cur.length <= heap.elements.length - cur.start && cur.length >= 2 {
+                                true -> {
+                                    swap_elems(@mutable heap.elements[..], cur.start, 0, cur.length - 1);
+                                    Outcome::Ready
+                                },
+                                false -> Outcome::Limit
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+public machine units_eq_ascii(
     units: @[u16],
     word: @[u8],
     index: u64
@@ -474,7 +764,7 @@ machine units_eq_ascii(
     eq
 }
 
-machine units_eq(
+public machine units_eq(
     left: @[u16],
     right: @[u16],
     index: u64

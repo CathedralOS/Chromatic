@@ -878,6 +878,30 @@ build/tests/format/format_tests </dev/null
 omega run --profile format tests/omega/javascript/build.omg </dev/null
 ```
 
+### Method calls, `this` binding and built-in methods
+
+In isolated Script execution (`runtime/script.omg`), calling an object or array
+property (`obj.m(...)`, `obj[k](...)`, `(obj.m)(...)`, `arr[0](...)`) binds
+`this` in the callee's lexical environment (`runtime/bindings.omg`). Arrow
+functions inherit their enclosing lexical `this`, including when returned as
+closures and attached to another object. Plain calls (`f(...)`, `(0, o.m)()`)
+bind `this` to `undefined` inside strict functions and fail closed as
+`Unsupported` in sloppy mode or at top level (no global object is modeled).
+
+Pure, bounded built-in methods live in
+[builtins.omg](../source/subsystems/javascript/runtime/builtins.omg) and
+execute synchronously without host I/O:
+- `Array.prototype`: `push`, `pop`, `shift`, `unshift`, `at`, `indexOf`,
+  `includes`, `slice`, `reverse`, `concat`, `join` (preserving sparse holes).
+- `String.prototype`: `charAt`, `charCodeAt`, `at`, `slice`, `substring`,
+  `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `concat`,
+  `repeat`, `trim`, `trimStart`/`trimLeft`, `trimEnd`/`trimRight`,
+  `toLowerCase`, `toUpperCase` (ASCII-only; non-ASCII fails closed as
+  `Unsupported`), `padStart`, `padEnd`, and `split` (string separators only).
+Method tear-offs (`let p = arr.push`), unsupported built-ins, RegExp arguments,
+and non-primitive coercions fail closed as `Unsupported`; array/buffer bounds
+fail closed as `Limit`.
+
 ## Verification
 
 Run the Script grammar cases with the `parser` profile.
