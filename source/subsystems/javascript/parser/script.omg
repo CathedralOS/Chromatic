@@ -175,14 +175,14 @@ machine scan_paren_arrow<const Read: |lex|::NameReader, const Check: |names|::Lo
                 raw == ")" -> scan_paren_arrow::<Read,
                 Check>(input, tok.next, strict, paren_depth - 1, false, false, has_unsupported, has_invalid), _ -> {
                     let next_re: bool8 = raw == "[" || raw == "{" || raw == "," || raw == "=" || raw == "?" || raw == ":" || |operators|::prefix(raw)
-                        || |operators|::precedence(raw) > 0;
+                        || |operators|::update(raw) || |operators|::precedence(raw) > 0;
                     scan_paren_arrow::<Read, Check>(input, tok.next, strict, paren_depth, false, next_re, has_unsupported, has_invalid)
                 }
             },
         raw == "(" -> scan_paren_arrow::<Read,
         Check>(input, tok.next, strict, 2, false, true, has_unsupported, has_invalid || !has_unsupported), has_unsupported -> {
             let next_re: bool8 = raw == "[" || raw == "{" || raw == "," || raw == "=" || raw == "?" || raw == ":" || |operators|::prefix(raw)
-                || |operators|::precedence(raw) > 0;
+                || |operators|::update(raw) || |operators|::precedence(raw) > 0;
             scan_paren_arrow::<Read, Check>(input, tok.next, strict, 1, false, next_re, true, has_invalid)
         },
         expect_param && (raw == "..." || raw == "[" || raw == "{") -> scan_paren_arrow::<Read,
@@ -240,6 +240,7 @@ machine peek_is_brace<const Read: |lex|::NameReader, const Check: |names|::Looka
 
 data UnwindResult [copy] {
     ok: bool8;
+    unsupported: bool8;
     limit: bool8;
     phase: |grammar|::Phase;
     nesting: |delimiters|::Cursor;
@@ -276,11 +277,30 @@ machine unwind_concise_arrows(
         || look_raw == "]" || (look_raw == ":" && !|operators|::has_question(operators, nesting.calls, nesting.used, nesting.functions));
     let can_unwind: bool8 = remaining > 0 && is_expr_complete(previous) && boundary_tok && |delimiters|::can_close_concise_arrow(stack, nesting);
     let result: UnwindResult = match can_unwind {
-        false -> UnwindResult { ok: true, limit: false, phase: previous, nesting: nesting },
+        false -> UnwindResult {
+                ok: true,
+                unsupported: false,
+                limit: false,
+                phase: previous,
+                nesting: nesting
+            },
         true ->
-            match !|operators|::finish(operators, nesting.calls, nesting.used, nesting.functions) {
-                true -> UnwindResult { ok: false, limit: false, phase: previous, nesting: nesting },
-                false -> {
+            match |operators|::finish_with_target(operators, nesting.calls, nesting.used, nesting.functions, |grammar|::update_target_kind(previous)) {
+                |operators|::FinishResult::Invalid -> UnwindResult {
+                        ok: false,
+                        unsupported: false,
+                        limit: false,
+                        phase: previous,
+                        nesting: nesting
+                    },
+                |operators|::FinishResult::Unsupported -> UnwindResult {
+                        ok: false,
+                        unsupported: true,
+                        limit: false,
+                        phase: previous,
+                        nesting: nesting
+                    },
+                |operators|::FinishResult::Ready -> {
                     |scopes|::exit_function(scopes);
                     match writer.enabled {
                         true -> {
@@ -292,6 +312,7 @@ machine unwind_concise_arrows(
                     match popped.limit || scopes.limit {
                         true -> UnwindResult {
                                 ok: true,
+                                unsupported: false,
                                 limit: true,
                                 phase: |grammar|::Phase::ArrowEnd,
                                 nesting: popped
@@ -428,9 +449,9 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
     let case_colon: bool8 = (enclosure in |grammar|::Enclosure::CaseExpr) && raw == ":" && !|operators|::has_question(operators, depth, used, funcs);
     let boundary: bool8 = !in_func_header && (insert || case_colon || (token.kind in |lex|::Kind::End) || raw == ";" || raw == "}" || raw == ","
         || raw == ")" || raw == "]");
-    let complete: bool8 = match boundary {
-        true -> |operators|::finish(operators, depth, used, funcs),
-        false -> true
+    let finished: |operators|::FinishResult = match boundary {
+        true -> |operators|::finish_with_target(operators, depth, used, funcs, |grammar|::update_target_kind(active_previous)),
+        false -> |operators|::FinishResult::Ready
     };
     let arrow_head: |grammar|::ArrowHead = match (token.kind in |lex|::Kind::Invalid) || (token.kind in |lex|::Kind::Unsupported) {
         true -> |grammar|::ArrowHead::None,
@@ -448,6 +469,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
         strict: scope.strict
     };
     let result: Result = match {
+        !unwound.ok && unwound.unsupported -> unsupported,
         !unwound.ok -> Result {
                 status: Status::Invalid,
                 next: token.start,
@@ -474,7 +496,8 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                 strict: scope.strict
             },
         token.kind in |lex|::Kind::Unsupported -> unsupported,
-        !complete || (raw == "}" && blocks == 0 && !in_object) || ((token.kind in |lex|::Kind::End) && blocks != 0) ->
+        finished in |operators|::FinishResult::Unsupported -> unsupported,
+        (finished in |operators|::FinishResult::Invalid) || (raw == "}" && blocks == 0 && !in_object) || ((token.kind in |lex|::Kind::End) && blocks != 0) ->
             Result {
                 status: Status::Invalid,
                 next: token.start,
