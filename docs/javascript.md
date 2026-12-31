@@ -416,6 +416,19 @@ prologue. It has no access to a page, realm or external services.
   CR/CRLF normalization, cooked escapes, and primitive `ToString` coercion)
   while failing closed as `Unsupported` on tagged template calls and
   non-primitive interpolation coercions.
+- ES6 spread elements (`[...a]`, `f(...args)`), ES2018 object spread
+  properties (`{...o}`), and function/arrow rest parameters
+  (`function f(a, ...rest)`, `(a, ...rest) => ...`) are recognized, lowered
+  via `Form::Spread` / `Kind::FuncRestParam`, and evaluated in the runtime.
+  Array and call spread iterate arrays (turning holes into present `undefined`
+  values) and strings by UTF-16 code points; object spread follows ES2018
+  `CopyDataProperties` (ignoring `null`/`undefined`/primitives/functions,
+  copying own enumerable properties from objects, non-hole array indices, and
+  UTF-16 string code units). Non-iterable array/call spreads and destructuring
+  rest patterns (`...[a]`, `...{a}`) fail closed as `Unsupported`; malformed
+  spreads, trailing commas or defaults after a rest parameter, duplicate
+  parameters with a rest parameter, and an explicit `'use strict'` directive
+  inside a function or arrow with a rest parameter are rejected as `Invalid`.
 - End a statement at a semicolon, a closing block brace or EOF. A line break after a literal,
   call or uninitialized binding can also separate statements before a
   number, quoted string or name other than `in` or `instanceof`. Line
