@@ -839,12 +839,13 @@ execution variants. The [isolated Script evaluator](javascript.md#script-complet
 handles empty and expression statements, hoisted `var` bindings with
 plain, compound and logical assignments, blocks, `if`/`else`/`else if`
 branches, bounded `while`/`do ... while`/`for` loops with unlabeled `break` and
-`continue`, and primitive throws.
+`continue`, `try`/`catch`/`finally` blocks with lexical catch parameters, and
+primitive throws.
 Of five [positive raw Scripts](verification.md#raw-script-execution),
 four finish normally and one needs `with`. The other 103,967 variants
 remain unrun. In the
 [native syntax comparison](verification.md#native-script-recognition),
-1,829 negative cases and 213 acceptance controls match. Another 6,948
+1,879 negative cases and 213 acceptance controls match. Another 6,898
 Scripts are unsupported and 205 Module cases remain unrun. The
 [Chromium parse comparison](verification.md#test262-script-parsing)
 tracks 18 discrepancies and leaves Module inputs unrun. Track parse and early errors

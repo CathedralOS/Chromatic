@@ -22,6 +22,13 @@ public data Phase [copy] {
     case ForTest;
     case ForUpdate;
     case ForBody;
+    case Try;
+    case AfterTry;
+    case Catch;
+    case CatchParam;
+    case CatchParamEnd;
+    case CatchBlock;
+    case Finally;
     case Jump;
     case Binding;
     case Bound;
@@ -134,6 +141,7 @@ machine primary<const Resolve: |properties|::Resolver, const Decode: |text|::Dec
                 statement && raw == "while" -> Action::Advance { phase: Phase::While },
                 statement && raw == "do" -> Action::Advance { phase: Phase::Do },
                 statement && raw == "for" -> Action::Advance { phase: Phase::For },
+                statement && raw == "try" -> Action::Advance { phase: Phase::Try },
                 statement && (raw == "break" || raw == "continue") -> Action::Advance { phase: Phase::Jump },
                 statement && raw == "throw" -> Action::Advance { phase: Phase::Throw },
                 statement && raw == "var" -> Action::Advance { phase: Phase::Binding },
@@ -229,6 +237,7 @@ public data ConditionKind [copy] {
 public data Enclosure [copy] {
     case Statement;
     case AfterIf;
+    case AfterCatch;
     case Declaration;
     case Call;
     case Import(options: bool8);
@@ -309,6 +318,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     enclosure: Enclosure,
     in_loop: bool8,
     closing_do: bool8,
+    closing_try: bool8,
     operators: @mutable |operators|::Stack,
     calls: u64,
     keys: u64
@@ -356,6 +366,40 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 true -> Action::Advance { phase: Phase::ForInit },
                 false -> Action::Invalid
             },
+        phase in Phase::Try ->
+            match raw == "{" {
+                true -> Action::Advance { phase: Phase::Statement },
+                false -> Action::Invalid
+            },
+        phase in Phase::AfterTry ->
+            match {
+                (token.kind in |lex|::Kind::Identifier) && raw == "catch" -> Action::Advance { phase: Phase::Catch },
+                (token.kind in |lex|::Kind::Identifier) && raw == "finally" -> Action::Advance { phase: Phase::Finally },
+                _ -> Action::Invalid
+            },
+        phase in Phase::Catch ->
+            match {
+                raw == "(" -> Action::Advance { phase: Phase::CatchParam },
+                raw == "{" -> Action::Advance { phase: Phase::Statement },
+                _ -> Action::Invalid
+            },
+        phase in Phase::CatchParam ->
+            match binding(token.kind, raw, strict) {
+                Action::Advance { phase as _ } -> Action::Advance { phase: Phase::CatchParamEnd },
+                Action::Invalid -> Action::Invalid,
+                Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                Action::Unsupported -> Action::Unsupported
+            },
+        phase in Phase::CatchParamEnd ->
+            match raw == ")" {
+                true -> Action::Advance { phase: Phase::CatchBlock },
+                false -> Action::Invalid
+            },
+        (phase in Phase::CatchBlock) || (phase in Phase::Finally) ->
+            match raw == "{" {
+                true -> Action::Advance { phase: Phase::Statement },
+                false -> Action::Invalid
+            },
         phase in Phase::DoWhile ->
             match (token.kind in |lex|::Kind::Identifier) && raw == "while" {
                 true -> Action::Advance { phase: Phase::DoConditionOpen },
@@ -364,6 +408,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         phase in Phase::DoEnd ->
             match {
                 raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
+                raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
                 terminator -> Action::Advance { phase: Phase::Statement },
                 _ -> Action::Invalid
             },
@@ -373,6 +418,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     match {
                         !in_loop -> Action::Invalid,
                         raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
+                        raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
                         terminator -> Action::Advance { phase: Phase::Statement },
                         _ -> Action::Invalid
                     },
@@ -383,6 +429,12 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 true -> Action::Advance { phase: Phase::Alternative },
                 false -> Action::Invalid
             },
+        (phase in Phase::Statement) && raw == "finally" ->
+            match enclosure in Enclosure::AfterCatch {
+                true -> Action::Advance { phase: Phase::Finally },
+                false -> Action::Invalid
+            },
+        (phase in Phase::Statement) && raw == "catch" -> Action::Invalid,
         (phase in Phase::Alternative) && raw == "if" -> Action::Advance { phase: Phase::If },
         phase in Phase::Do ->
             match {
@@ -509,6 +561,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         (phase in Phase::Initializer) && (terminator || raw == "," || raw == ")") -> Action::Invalid,
         raw == "}" && closing_do -> Action::Advance { phase: Phase::DoWhile },
+        raw == "}" && closing_try -> Action::Advance { phase: Phase::AfterTry },
         terminator -> Action::Advance { phase: Phase::Statement },
         (phase in Phase::Bound) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
         complete && (token.kind in |lex|::Kind::Punctuation) && assignment(raw) ->

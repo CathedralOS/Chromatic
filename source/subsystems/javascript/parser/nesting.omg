@@ -13,16 +13,24 @@ data LoopFrame [copy] {
     is_do: bool8;
 }
 
+data TryFrame [copy] {
+    block: u64;
+    is_try: bool8;
+}
+
 public data Stack {
     frames: [Frame; 128];
     consequents: [u64; 128];
     loops: [LoopFrame; 128];
+    tries: [TryFrame; 128];
 }
 
 public data Cursor [copy] {
     branches: u64;
     loops: u64;
+    tries: u64;
     eligible: bool8;
+    after_catch: bool8;
     calls: u64;
     blocks: u64;
     used: u64;
@@ -44,6 +52,7 @@ public machine enclosure(
         current.calls > 0 -> |grammar|::Enclosure::Call,
         declaration -> |grammar|::Enclosure::Declaration,
         current.eligible -> |grammar|::Enclosure::AfterIf,
+        current.after_catch -> |grammar|::Enclosure::AfterCatch,
         _ -> |grammar|::Enclosure::Statement
     };
     result
@@ -59,6 +68,18 @@ public machine closing_do(
 {
     current.calls == 0 && current.used == 0 && current.loops > 0 && current.loops <= stack.loops.length && stack.loops[current.loops - 1].block == current.blocks
         && stack.loops[current.loops - 1].is_do
+}
+
+// Report whether a closing brace at statement level finishes a try block
+// that must be immediately followed by catch or finally.
+public machine closing_try(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.calls == 0 && current.used == 0 && current.tries > 0 && current.tries <= stack.tries.length && stack.tries[current.tries - 1].block == current.blocks
+        && stack.tries[current.tries - 1].is_try
 }
 
 // Advance after the grammar has accepted the token. Within a group
@@ -79,23 +100,30 @@ public machine advance(
 {
     mutable after: Cursor = current;
     // Only the very next token after a consequent can be its else.
-    // Remember block depths solely for braced consequents and loop bodies.
-    // Ordinary blocks, alternatives and empty statements need no slots.
+    // Remember block depths solely for braced consequents, loop bodies, and try/catch blocks.
+    // Ordinary blocks, alternatives, finally blocks and empty statements need no slots.
     let count: u64 = current.branches;
     let loop_count: u64 = current.loops;
+    let try_count: u64 = current.tries;
     let body: bool8 = phase in |grammar|::Phase::Body;
     let while_body: bool8 = (phase in |grammar|::Phase::WhileBody) || (phase in |grammar|::Phase::ForBody);
     let do_body: bool8 = phase in |grammar|::Phase::Do;
+    let try_body: bool8 = phase in |grammar|::Phase::Try;
+    let catch_body: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchBlock);
     after.eligible = body && raw == ";";
+    after.after_catch = false;
     let for_init: bool8 = context in |grammar|::Enclosure::ForInit;
     let for_test: bool8 = context in |grammar|::Enclosure::ForTest;
     let for_update: bool8 = context in |grammar|::Enclosure::ForUpdate;
-    after.declaration = !for_init && !(next in |grammar|::Phase::Statement) && !(next in |grammar|::Phase::DoWhile) && (declaration || (next in |grammar|::Phase::Binding));
+    let catch_param: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchParam) || (phase in |grammar|::Phase::CatchParamEnd);
+    after.declaration = !for_init && !(next in |grammar|::Phase::Statement) && !(next in |grammar|::Phase::DoWhile) && !(next in |grammar|::Phase::AfterTry)
+        && (declaration || (next in |grammar|::Phase::Binding));
     let n: u64 = current.used;
     let group: bool8 = context in |grammar|::Enclosure::Group;
     let importing: bool8 = context in |grammar|::Enclosure::Import;
     let condition: bool8 = context in |grammar|::Enclosure::Condition;
     match {
+        catch_param && (raw == "(" || raw == ")") -> {},
         raw == "[" || (raw == "(" && !(next in |grammar|::Phase::Arguments)) ->
             match n < stack.frames.length {
                 true -> {
@@ -156,6 +184,16 @@ public machine advance(
                             after.limit = true;
                         }
                     },
+                try_body || catch_body ->
+                    match try_count < stack.tries.length {
+                        true -> {
+                            stack.tries[try_count] = TryFrame { block: after.blocks, is_try: try_body };
+                            after.tries = try_count + 1;
+                        },
+                        false -> {
+                            after.limit = true;
+                        }
+                    },
                 _ -> {}
             };
         },
@@ -171,6 +209,14 @@ public machine advance(
             match loop_count > 0 && loop_count <= stack.loops.length && stack.loops[loop_count - 1].block == current.blocks {
                 true -> {
                     after.loops = loop_count - 1;
+                },
+                false -> {}
+            };
+            match try_count > 0 && try_count <= stack.tries.length && stack.tries[try_count - 1].block == current.blocks {
+                true -> {
+                    let was_try: bool8 = stack.tries[try_count - 1].is_try;
+                    after.tries = try_count - 1;
+                    after.after_catch = !was_try;
                 },
                 false -> {}
             };
