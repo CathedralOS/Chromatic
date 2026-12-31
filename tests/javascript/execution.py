@@ -212,7 +212,7 @@ def controls():
     yield "var e = 5; var r = 0; while (true) { try { throw 1; } catch (e) { break; } finally { r = e; } } r;", pack(">d", 5).hex()
     yield "try { while (true) {} } finally {}", ["limit", 0]
     yield "try {}", ["invalid", 6]
-    yield "try {} catch ({a}) {}", ["unsupported", 14]
+    yield "try {} catch ({a}) {}", "undefined"
     yield "try { missing; } catch (e) { 1; }", ["unsupported", 6]
     yield "1; switch (2) {}", "undefined"
     yield "1; switch (2) { case 3: 4; }", "undefined"
@@ -1240,8 +1240,6 @@ def controls():
         ("[...{}]", 0),
         ("function f(a) { return a; } f(...123)", 29),
         ("function f(a) { return a; } f(...{})", 29),
-        ("function f(...[a]) {}", 14),
-        ("function f(...{a}) {}", 14),
         ("(...[a]) => a", 0),
         ("(...{a}) => a", 0),
     ]:
@@ -1318,6 +1316,112 @@ def controls():
         ("var b = 99; function f(a = b, b = 1) { return a; } f()", 27),
         ("var b = 99; const f = (a = b, b = 1) => a; f()", 27),
         ("var r = 99; function f(a = r, ...r) { return a; } f()", 27),
+    ]:
+        yield source, ["unsupported", offset]
+    # ES6 array & object destructuring binding patterns (decl, defaults, rest, computed keys, loops, params, catch)
+    for source, value in [
+        ("const [a, b, c] = [1, 2, 3]; a + b * 10 + c * 100", 321),
+        ("let [x, y] = [10, 20]; x = 5; x + y", 25),
+        ("var [p, q] = [7, 8]; p * q", 56),
+        ("const [, second, , fourth,] = [10, 20, 30, 40, 50]; second + fourth", 60),
+        ("const [,,] = [1, 2, 3]; 42", 42),
+        ("const [] = []; 99", 99),
+        ("const { a, b } = { a: 1, b: 2 }; a + b", 3),
+        ("const { a: x, b: y = 20 } = { a: 5 }; x + y", 25),
+        ("const { 'a-b': x, '1': y, 2: z } = { 'a-b': 10, 1: 20, '2': 30 }; x + y + z", 60),
+        ("const { if: a, return: b, let: c } = { if: 1, return: 2, let: 3 }; a + b + c", 6),
+        ("let k = 'foo'; const { [k]: v, [1 + 1]: w } = { foo: 7, 2: 8 }; v * w", 56),
+        ("const key = 'x'; const { [key]: { [key]: deep } } = { x: { x: 42 } }; deep", 42),
+        ("const {} = 42; 7", 7),
+        ("const { max, min } = Math; max(3, 9) - min(3, 9)", 6),
+        ("const a = 1, [b, { c: [d = 4] }] = [2, { c: [] }], e = a + b + d; e", 7),
+        ("var x = 1, [y, z] = [2, 3]; x + y + z", 6),
+        ("var [v, v] = [1, 2]; v", 2),
+        ("let[m]=[99]; m", 99),
+        ("let\n{n}={n:77}; n", 77),
+        ("const [a = 10, f = () => a + 1] = []; f()", 11),
+        ("function add([a, b]) { return a + b; } add([3, 4])", 7),
+        ("function shadow([a]) { var a = 99; return a; } shadow([1])", 99),
+        ("const f = ([a, b]) => a * b; f([6, 7])", 42),
+        ("[{ v: 2 }, { v: 5 }].reduce((acc, { v }) => acc + v, 0)", 7),
+        ("let s = 0; for (const [a, b] of [[1, 2], [3, 4], [5, 6]]) { s += a * b; } s", 44),
+        ("try { throw [10, 20]; } catch ([a, b]) { a + b }", 30),
+        ("try { throw {}; } catch ({ x = 42 }) { x }", 42),
+    ]:
+        yield source, pack(">d", value).hex()
+    for source, text in [
+        ("const [a, b = 5, c = a + b] = [10]; `${a},${b},${c}`", "10,5,15"),
+        ("const [a = 1, b = 2, c = 3] = [undefined, null, 0]; `${a},${b},${c}`", "1,null,0"),
+        ("const [head, ...tail] = [1, 2, 3, 4]; `${head}|${tail.join(',')}`", "1|2,3,4"),
+        ("const [a, b, ...empty] = [1, 2]; `${a},${b},${empty.length}`", "1,2,0"),
+        ("const [a, [b, [c = 9]], ...[d, e = 5]] = [1, [2, []], 4]; `${a},${b},${c},${d},${e}`", "1,2,9,4,5"),
+        ("const [[a = 1, b = 2] = [10]] = [[, 20]]; `${a},${b}`", "1,20"),
+        ("const [c0, c1, ...rest] = 'hello'; `${c0}-${c1}-${rest.join('')}`", "h-e-llo"),
+        ("const { a = 1, b = a + 10 } = {}; `${a},${b}`", "1,11"),
+        ("const { user: { name, age = 30 } = {} } = { user: { name: 'Ada' } }; `${name}:${age}`", "Ada:30"),
+        ("const { a, ...rest } = { a: 1, b: 2, c: 3 }; `${a}|${rest.b},${rest.c},${rest.a}`", "1|2,3,undefined"),
+        ("const { 'a': x, 1: y, ...r } = { a: 1, 1: 2, 0: 3, z: 4 }; `${x},${y}|${r[0]},${r.z},${r[1]},${r.a}`", "1,2|3,4,undefined,undefined"),
+        ("const k = 'b'; const { [k]: bval, ...rest } = { a: 1, b: 2, c: 3 }; `${bval}|${rest.a},${rest.b},${rest.c}`", "2|1,undefined,3"),
+        ("const { ...r } = 'hi'; `${r[0]}${r[1]}${r.length}`", "hiundefined"),
+        ("const { ...r } = [10, 20]; `${r[0]},${r[1]}`", "10,20"),
+        ("const { length, 0: first, 2: third } = [10, 20, 30]; `${length}:${first}:${third}`", "3:10:30"),
+        ("const { length, 1: ch } = 'abc'; `${length}:${ch}`", "3:b"),
+        ("'prev'; const [a, b] = ['x', 'y'];", "prev"),
+        ("let log = ''; const { [(log += 'k', 'a')]: x = (log += 'd', 5), b = (log += 'B', 9) } = { b: 2 }; `${log}|${x}|${b}`", "kd|5|2"),
+        ("let calls = 0; function f() { calls++; return 10; } const [a = f(), b = f()] = [1]; `${a},${b},${calls}`", "1,10,1"),
+        ("function greet({ name = 'world', hi = 'hi' } = {}) { return `${hi} ${name}`; } `${greet()}|${greet({ name: 'Ada' })}`", "hi world|hi Ada"),
+        ("function sum(first, ...[a, b = 10]) { return first + a + b; } `${sum(1, 2, 3)}|${sum(1, 2)}`", "6|13"),
+        ("function combo([a, b = a * 2] = [3], { c = b + 1 } = {}) { return a + b + c; } `${combo()}|${combo([5], { c: 1 })}`", "16|16"),
+        ("const g = ({ x, y = 10 } = { x: 2 }) => x + y; `${g()}|${g({ x: 3, y: 4 })}`", "12|7"),
+        ("const h = (...[a, ...rest]) => `${a}:${rest.join(',')}`; h(1, 2, 3, 4)", "1:2,3,4"),
+        ("[[1, 2], [3, 4]].map(([a, b]) => a + b).join(',')", "3,7"),
+        ("let out = ''; for (const { k, v = 0 } of [{ k: 'a', v: 1 }, { k: 'b' }]) { out += `${k}=${v};`; } out", "a=1;b=0;"),
+        ("let fns = []; for (let [x] of [[10], [20], [30]]) { fns.push(() => x); } fns.map(f => f()).join(',')", "10,20,30"),
+        ("var sum2 = 0; for (var [p, q] of [[2, 3], [4, 5]]) { sum2 += p + q; } `${sum2}:${p}:${q}`", "14:4:5"),
+        ("let ks = ''; for (const [c] in { ab: 1, cd: 2 }) { ks += c; } ks", "ac"),
+        ("try { throw { msg: 'boom', code: 500 }; } catch ({ msg, code = 0 }) { `${msg}:${code}` }", "boom:500"),
+        ("function boom() { throw 'err'; } try { const [a = boom()] = []; } catch (e) { e }", "err"),
+        ("function boom() { throw 'inner'; } try { try { throw []; } catch ([a = boom()]) { 'no' } } catch (e) { e }", "inner"),
+        ("let ok = 'bad'; try { const { [(() => { throw 'key_err'; })()]: x } = {}; } catch (e) { ok = e; } ok", "key_err"),
+        ("function f([a = (() => { throw 'param_err'; })()]) { return a; } try { f([]); } catch (e) { e }", "param_err"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    yield "const { ...r } = 42; r.a", "undefined"
+    yield "function f(...[a]) {}", "undefined"
+    yield "function f(...{a}) {}", "undefined"
+    for source, offset in [
+        ("const [a];", 9),
+        ("let {a};", 7),
+        ("var [a];", 7),
+        ("const [a, a] = [1, 2];", 10),
+        ("let { x: a, y: a } = {};", 15),
+        ("const [let] = [1];", 7),
+        ("let { let } = {};", 10),
+        ("const [...a,] = [1];", 11),
+        ("const [...a = 1] = [1];", 12),
+        ("const { ...a, } = {};", 12),
+        ("const { ...{ a } } = {};", 11),
+        ("const { if } = {};", 11),
+        ("for (var [a] = [1] in {}) {}", 19),
+        ("function f(a, [a]) {}", 15),
+        ("function f([a]) { 'use strict'; }", 30),
+        ("([a]) => { 'use strict'; }", 23),
+        ("try {} catch ([a, a]) {}", 18),
+        ("try {} catch ({ a }) { var a; }", 27),
+        ("let\n[x]", 7),
+        ("'use strict'; var [eval] = [1];", 19),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("const [a] = null;", 0),
+        ("const [a] = undefined;", 0),
+        ("const [a] = 123;", 0),
+        ("const [a] = {};", 0),
+        ("const { a } = null;", 0),
+        ("const { a } = undefined;", 0),
+        ("const [a = b, b = 1] = [];", 11),
+        ("function f([a = b, b = 1]) { return a; } f([]);", 16),
+        ("for (const [a] of a) {}", 18),
     ]:
         yield source, ["unsupported", offset]
 

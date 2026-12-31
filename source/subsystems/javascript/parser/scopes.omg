@@ -62,9 +62,9 @@ public data Stack {
     fn_count: u64;
     pending_fns: [PendingFn; 32];
     pending_fn_count: u64;
-    has_pending_catch: bool8;
-    pending_catch: [u8; 64];
-    pending_catch_length: u64;
+    pending_catch_entries: [ParamEntry; 16];
+    pending_catch_count: u64;
+    pending_catch_is_pattern: bool8;
     has_non_ascii_var: bool8;
     var_overflow: bool8;
     limit: bool8;
@@ -277,6 +277,28 @@ machine lower_vars(
     }
 }
 
+machine has_pending_catch_name(
+    stack: @Stack,
+    name: @[u8],
+    remaining: u64
+) -> bool8
+    requires remaining <= stack.pending_catch_count, stack.pending_catch_count <= stack.pending_catch_entries.length
+    terminates by remaining
+    reaches none
+{
+    let found: bool8 = match remaining == 0 {
+        true -> false,
+        false -> {
+            let entry: ParamEntry = stack.pending_catch_entries[remaining - 1];
+            match entry.name_length <= entry.name.length && @entry.name[..entry.name_length] == name {
+                true -> true,
+                false -> has_pending_catch_name(stack, name, remaining - 1)
+            }
+        }
+    };
+    found
+}
+
 public machine stage_catch_param(
     stack: @mutable Stack,
     raw: @[u8]
@@ -288,9 +310,36 @@ public machine stage_catch_param(
     let outcome: Outcome = match length == 0 {
         true -> Outcome::Unsupported,
         false -> {
-            copy_bytes(@buffer[..length], @mutable stack.pending_catch[..], 0);
-            stack.pending_catch_length = length;
-            stack.has_pending_catch = true;
+            copy_bytes(@buffer[..length], @mutable stack.pending_catch_entries[0].name[..], 0);
+            stack.pending_catch_entries[0].name_length = length;
+            stack.pending_catch_count = 1;
+            stack.pending_catch_is_pattern = false;
+            Outcome::Ok
+        }
+    };
+    outcome
+}
+
+public machine stage_catch_pat_binding(
+    stack: @mutable Stack,
+    raw: @[u8]
+) -> Outcome
+    reaches none
+{
+    mutable buffer: [u8; 64];
+    let length: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+    let name: @[u8] = @buffer[..length];
+    let count: u64 = stack.pending_catch_count;
+    let outcome: Outcome = match {
+        length == 0 -> Outcome::Unsupported,
+        count > stack.pending_catch_entries.length -> Outcome::Limit,
+        has_pending_catch_name(stack, name, count) -> Outcome::Duplicate,
+        count == stack.pending_catch_entries.length -> Outcome::Limit,
+        _ -> {
+            copy_bytes(name, @mutable stack.pending_catch_entries[count].name[..], 0);
+            stack.pending_catch_entries[count].name_length = length;
+            stack.pending_catch_count = count + 1;
+            stack.pending_catch_is_pattern = true;
             Outcome::Ok
         }
     };
@@ -562,6 +611,44 @@ public machine exit_function(
     };
 }
 
+machine flush_pending_catch(
+    stack: @mutable Stack,
+    index: u64,
+    total: u64,
+    next_depth: u64,
+    is_simple_catch: bool8
+)
+    requires index <= total, total <= stack.pending_catch_entries.length
+    terminates by total - index
+    reaches none
+{
+    let more: bool8 = index < total;
+    match more {
+        true -> {
+            let count: u64 = stack.lex_count;
+            let entry: ParamEntry = stack.pending_catch_entries[index];
+            match count < stack.lex_entries.length && entry.name_length <= entry.name.length {
+                true -> {
+                    copy_bytes(@entry.name[..entry.name_length], @mutable stack.lex_entries[count].name[..], 0);
+                    stack.lex_entries[count].name_length = entry.name_length;
+                    stack.lex_entries[count].depth = next_depth;
+                    stack.lex_entries[count].catch_param = is_simple_catch;
+                    stack.lex_entries[count].block_func = false;
+                    stack.lex_count = count + 1;
+                },
+                false -> {
+                    stack.limit = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> flush_pending_catch(stack, index + 1, total, next_depth, is_simple_catch),
+        false -> {}
+    }
+}
+
 public machine enter(
     stack: @mutable Stack
 )
@@ -571,26 +658,13 @@ public machine enter(
         true -> {
             let next_depth: u64 = stack.depth + 1;
             stack.depth = next_depth;
-            match stack.has_pending_catch {
+            let pcount: u64 = stack.pending_catch_count;
+            let is_simple: bool8 = !stack.pending_catch_is_pattern;
+            match pcount > 0 && pcount <= stack.pending_catch_entries.length {
                 true -> {
-                    stack.has_pending_catch = false;
-                    let count: u64 = stack.lex_count;
-                    let length: u64 = stack.pending_catch_length;
-                    match count < stack.lex_entries.length && length <= stack.pending_catch.length {
-                        true -> {
-                            mutable copy: [u8; 64];
-                            copy_bytes(@stack.pending_catch[..length], @mutable copy[..], 0);
-                            copy_bytes(@copy[..length], @mutable stack.lex_entries[count].name[..], 0);
-                            stack.lex_entries[count].name_length = length;
-                            stack.lex_entries[count].depth = next_depth;
-                            stack.lex_entries[count].catch_param = true;
-                            stack.lex_entries[count].block_func = false;
-                            stack.lex_count = count + 1;
-                        },
-                        false -> {
-                            stack.limit = true;
-                        }
-                    };
+                    stack.pending_catch_count = 0;
+                    stack.pending_catch_is_pattern = false;
+                    flush_pending_catch(stack, 0, pcount, next_depth, is_simple);
                 },
                 false -> {}
             };

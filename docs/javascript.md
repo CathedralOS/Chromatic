@@ -981,6 +981,28 @@ RegExp arguments, and non-primitive coercions fail closed as `Unsupported`;
 array and buffer bounds fail closed as `Limit`. Static built-in functions (for
 example `let f = Math.max; f(1, 5)`) are first-class callable values.
 
+### Destructuring binding patterns
+
+`var`, `let`, and `const` declarations, `for..of` and `for..in` loop targets,
+function and arrow parameters (including rest parameters), and `catch` clauses
+support nested ES6 array and object destructuring binding patterns:
+- Array patterns support elisions, trailing commas, default initializers, rest
+  elements (`...id` and nested `...[a, b]`), and iterable arrays or UTF-16
+  strings (code-point aware for surrogate pairs).
+- Object patterns support shorthand and renamed properties, quoted/numeric/
+  keyword keys, computed keys (`{[expr]: target}`), default initializers,
+  `...rest` (excluding all previously read static and computed keys in
+  `OrdinaryOwnPropertyKeys` order), and property reads on plain objects,
+  arrays, strings, and static built-in namespaces.
+- Syntax and early errors (missing initializers, `let` in lexical patterns,
+  duplicate lexical/parameter/catch-pattern bindings, non-simple `"use strict"`
+  directives, trailing commas or initializers on rest elements, `for-in`/`for-of`
+  initializers) fail with `Invalid`.
+- Non-iterable array targets, `null`/`undefined` object targets, TDZ reads in
+  defaults, and destructuring assignment expressions (`[a, b] = [b, a]`,
+  `({ a } = o)`) fail closed as `Unsupported`; stack and heap capacities fail
+  closed as `Limit`.
+
 ## Verification
 
 Run the Script grammar cases with the `parser` profile.

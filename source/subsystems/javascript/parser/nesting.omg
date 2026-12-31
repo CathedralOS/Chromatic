@@ -402,19 +402,38 @@ public machine advance(
     let for_of_rhs: bool8 = context in |grammar|::Enclosure::ForOfRhs;
     let case_expr: bool8 = context in |grammar|::Enclosure::CaseExpr;
     let param_default: bool8 = context in |grammar|::Enclosure::ParamDefault;
+    let pat_array: bool8 = context in |grammar|::Enclosure::PatArray;
+    let pat_object: bool8 = context in |grammar|::Enclosure::PatObject;
+    let pat_computed_key: bool8 = context in |grammar|::Enclosure::PatComputedKey;
+    let pat_default: bool8 = context in |grammar|::Enclosure::PatDefault;
+    let pat_default_in_obj: bool8 = match context {
+        |grammar|::Enclosure::PatDefault { in_object,.. } -> in_object,
+        _ -> false
+    };
     let catch_param: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchParam) || (phase in |grammar|::Phase::CatchParamEnd);
     let func_header: bool8 = (phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::FunctionOpen) || (phase in |grammar|::Phase::FunctionParam)
         || (phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::FunctionRestParam) || (phase in |grammar|::Phase::FunctionRestClose)
         || (phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam) || (phase in |grammar|::Phase::ArrowParamSep)
         || (phase in |grammar|::Phase::ArrowRestParam) || (phase in |grammar|::Phase::ArrowRestClose) || (next in |grammar|::Phase::ArrowParamFirst);
-    let starts_let: bool8 = (phase in |grammar|::Phase::LeadingLet) && (next in |grammar|::Phase::Bound);
+    let starts_let: bool8 = (phase in |grammar|::Phase::LeadingLet) && ((next in |grammar|::Phase::Bound) || (next in |grammar|::Phase::PatArrayElem)
+        || (next in |grammar|::Phase::PatObjectKey));
+    let opens_pat_array: bool8 = raw == "[" && (next in |grammar|::Phase::PatArrayElem);
+    let opens_pat_object: bool8 = raw == "{" && (next in |grammar|::Phase::PatObjectKey);
+    let opens_pat_computed: bool8 = raw == "[" && (phase in |grammar|::Phase::PatObjectKey);
+    let opens_pat_default: bool8 = raw == "=" && ((phase in |grammar|::Phase::PatArrayElemSep) || (phase in |grammar|::Phase::PatObjectIdentKey)
+        || (phase in |grammar|::Phase::PatObjectPropSep));
     after.declaration = !for_init && !(next in |grammar|::Phase::Statement) && !(next in |grammar|::Phase::DoWhile) && !(next in |grammar|::Phase::AfterTry)
         && !(next in |grammar|::Phase::CaseExpr) && !(next in |grammar|::Phase::DefaultColon) && (declaration || (next in |grammar|::Phase::Binding)
         || starts_let);
-    after.decl_kind = match next {
-        |grammar|::Phase::Binding { kind } -> kind,
-        |grammar|::Phase::Bound { kind } -> kind,
-        _ -> current.decl_kind
+    after.decl_kind = match {
+        starts_let -> |grammar|::DeclKind::Let,
+        _ ->
+            match next {
+                |grammar|::Phase::Binding { kind } -> kind,
+                |grammar|::Phase::Bound { kind } -> kind,
+                |grammar|::Phase::BoundPattern { kind } -> kind,
+                _ -> current.decl_kind
+            }
     };
     let n: u64 = current.used;
     let base: u64 = current.frame_base;
@@ -427,7 +446,7 @@ public machine advance(
     match for_init && n > base {
         true ->
             match context {
-                |grammar|::Enclosure::ForInit { has_decl, kind, multi, simple_ident as _, leading_async as _ } ->
+                |grammar|::Enclosure::ForInit { has_decl, kind, multi, simple_ident as _, leading_async as _, is_pattern } ->
                     match {
                         (phase in |grammar|::Phase::ForInit) && (next in |grammar|::Phase::Binding) ->
                             match next {
@@ -437,7 +456,8 @@ public machine advance(
                                         kind: bkind,
                                         multi: false,
                                         simple_ident: false,
-                                        leading_async: false
+                                        leading_async: false,
+                                        is_pattern: false
                                     };
                                 },
                                 _ -> {}
@@ -448,7 +468,8 @@ public machine advance(
                                 kind: |grammar|::DeclKind::Var,
                                 multi: false,
                                 simple_ident: true,
-                                leading_async: raw == "async"
+                                leading_async: raw == "async",
+                                is_pattern: false
                             };
                         },
                         starts_let -> {
@@ -457,7 +478,18 @@ public machine advance(
                                 kind: |grammar|::DeclKind::Let,
                                 multi: multi,
                                 simple_ident: false,
-                                leading_async: false
+                                leading_async: false,
+                                is_pattern: opens_pat_array || opens_pat_object
+                            };
+                        },
+                        opens_pat_array || opens_pat_object -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit {
+                                has_decl: has_decl,
+                                kind: kind,
+                                multi: multi,
+                                simple_ident: false,
+                                leading_async: false,
+                                is_pattern: true
                             };
                         },
                         next in |grammar|::Phase::ForInRhs -> {
@@ -475,7 +507,8 @@ public machine advance(
                                 kind: kind,
                                 multi: multi || raw == ",",
                                 simple_ident: false,
-                                leading_async: false
+                                leading_async: false,
+                                is_pattern: is_pattern
                             };
                         }
                     },
@@ -509,6 +542,84 @@ public machine advance(
                     after.declaration = false;
                     after.eligible = false;
                     after.after_catch = false;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
+        opens_pat_array || opens_pat_object ->
+            match n < stack.frames.length {
+                true -> {
+                    let owner: |grammar|::PatternOwner = match phase {
+                        |grammar|::Phase::Binding { kind } -> |grammar|::PatternOwner::Decl { kind: kind },
+                        |grammar|::Phase::LeadingLet -> |grammar|::PatternOwner::Decl { kind: |grammar|::DeclKind::Let },
+                        |grammar|::Phase::FunctionParam -> |grammar|::PatternOwner::FuncParam { is_arrow: false },
+                        |grammar|::Phase::ArrowParamFirst -> |grammar|::PatternOwner::FuncParam { is_arrow: true },
+                        |grammar|::Phase::ArrowParam -> |grammar|::PatternOwner::FuncParam { is_arrow: true },
+                        |grammar|::Phase::FunctionRestParam -> |grammar|::PatternOwner::RestParam { is_arrow: false },
+                        |grammar|::Phase::ArrowRestParam -> |grammar|::PatternOwner::RestParam { is_arrow: true },
+                        |grammar|::Phase::CatchParam -> |grammar|::PatternOwner::CatchParam,
+                        |grammar|::Phase::PatArrayElem { kind } -> |grammar|::PatternOwner::ArrayElem { kind: kind },
+                        |grammar|::Phase::PatArrayRest { kind } -> |grammar|::PatternOwner::ArrayRest { kind: kind },
+                        |grammar|::Phase::PatObjectTarget { kind } -> |grammar|::PatternOwner::ObjectProp { kind: kind },
+                        _ -> |grammar|::PatternOwner::Decl { kind: |grammar|::DeclKind::Var }
+                    };
+                    let pkind: |grammar|::PatKind = match next {
+                        |grammar|::Phase::PatArrayElem { kind } -> kind,
+                        |grammar|::Phase::PatObjectKey { kind } -> kind,
+                        _ -> |grammar|::PatKind::Var
+                    };
+                    let enc: |grammar|::Enclosure = match opens_pat_array {
+                        true -> |grammar|::Enclosure::PatArray { owner: owner, kind: pkind },
+                        false -> |grammar|::Enclosure::PatObject { owner: owner, kind: pkind }
+                    };
+                    stack.frames[n] = Frame { calls: current.calls, kind: enc };
+                    after.used = n + 1;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
+        opens_pat_computed ->
+            match n < stack.frames.length {
+                true -> {
+                    let pkind: |grammar|::PatKind = match phase {
+                        |grammar|::Phase::PatObjectKey { kind } -> kind,
+                        _ -> |grammar|::PatKind::Var
+                    };
+                    stack.frames[n] = Frame {
+                        calls: current.calls,
+                        kind: |grammar|::Enclosure::PatComputedKey { kind: pkind }
+                    };
+                    after.used = n + 1;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
+        opens_pat_default ->
+            match n < stack.frames.length {
+                true -> {
+                    let pkind: |grammar|::PatKind = match phase {
+                        |grammar|::Phase::PatArrayElemSep { kind } -> kind,
+                        |grammar|::Phase::PatObjectIdentKey { kind, valid_bind as _ } -> kind,
+                        |grammar|::Phase::PatObjectPropSep { kind } -> kind,
+                        _ -> |grammar|::PatKind::Var
+                    };
+                    let owner: |grammar|::PatternOwner = match context {
+                        |grammar|::Enclosure::PatArray { owner as o,.. } -> o,
+                        |grammar|::Enclosure::PatObject { owner as o,.. } -> o,
+                        _ -> |grammar|::PatternOwner::Decl { kind: |grammar|::DeclKind::Var }
+                    };
+                    stack.frames[n] = Frame {
+                        calls: current.calls,
+                        kind: |grammar|::Enclosure::PatDefault {
+                            in_object: !(phase in |grammar|::Phase::PatArrayElemSep),
+                            kind: pkind,
+                            owner: owner
+                        }
+                    };
+                    after.used = n + 1;
                 },
                 false -> {
                     after.limit = true;
@@ -551,6 +662,12 @@ public machine advance(
         param_default && !func_header && n > base && (raw == "," || raw == ")") -> {
             after.used = n - 1;
         },
+        pat_default && n > base && raw == "," -> {
+            after.used = n - 1;
+        },
+        pat_default && n > base && n - base >= 2 && ((pat_default_in_obj && raw == "}") || (!pat_default_in_obj && raw == "]")) -> {
+            after.used = n - 2;
+        },
         (raw == "{" && (next in |grammar|::Phase::ObjectKey)) || raw == "[" || (raw == "(" && !(next in |grammar|::Phase::Arguments)) || (raw.length >= 3 && raw[0] == 96 && (next in |grammar|::Phase::TemplateExpr)) ->
             match n < stack.frames.length {
                 true -> {
@@ -572,7 +689,8 @@ public machine advance(
                                 kind: |grammar|::DeclKind::Var,
                                 multi: false,
                                 simple_ident: false,
-                                leading_async: false
+                                leading_async: false,
+                                is_pattern: false
                             },
                         phase in |grammar|::Phase::While -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::While },
                         phase in |grammar|::Phase::DoConditionOpen -> |grammar|::Enclosure::Condition { kind: |grammar|::ConditionKind::Do },
@@ -602,7 +720,7 @@ public machine advance(
         for_test && n > base && raw == ";" -> {
             stack.frames[n - 1].kind = |grammar|::Enclosure::ForUpdate;
         },
-        n > base && ((object && raw == "}") || raw == "]" || ((group || condition || importing || for_update || for_in_rhs || for_of_rhs) && raw == ")") || ((context in |grammar|::Enclosure::TemplateExpr) && raw.length >= 2 && raw[0] == 125 && (next in |grammar|::Phase::End))) -> {
+        n > base && (((object || pat_object) && raw == "}") || raw == "]" || ((group || condition || importing || for_update || for_in_rhs || for_of_rhs) && raw == ")") || ((context in |grammar|::Enclosure::TemplateExpr) && raw.length >= 2 && raw[0] == 125 && (next in |grammar|::Phase::End))) -> {
             after.used = n - 1;
         },
         raw == "(" && current.calls < stop -> {
