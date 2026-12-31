@@ -511,7 +511,9 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<link rel=stylesheet media='screen,print'>",
                        DOCTYPE + "<link rel=stylesheet disabled type=text/plain>",
                        DOCTYPE + "<link rel=stylesheet>", DOCTYPE + "<link>", "<div>", "<!doctype svg>", DOCTYPE + "visible text",
-                       DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>@media print{div{}}</style>",
+                       DOCTYPE + "<span>", DOCTYPE + "<div hidden>",
+                       DOCTYPE + "<style>@supports (display:block){div{}}</style>",
+                       DOCTYPE + "<style>@media (prefers-color-scheme:dark){div{}}</style>",
                        DOCTYPE + "<div style='margin:-1px'>", DOCTYPE + "<div style='margin:10em'>",
                        DOCTYPE + "<div style='margin:inherit 5px'>", DOCTYPE + "<div style='margin:1px 2px 3px 4px 5px'>",
                        DOCTYPE + "<div style='height:20rem'>", DOCTYPE + "<div style='width:5000%'>",
@@ -549,6 +551,8 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<div style='top:-5px'>",
                        DOCTYPE + "<div style='inset:1px 2px 3px 4px 5px'>",
                        DOCTYPE + "<div style='z-index:1.5'>",
+                       DOCTYPE + "<div style='opacity:50px'>",
+                       DOCTYPE + "<div style='opacity:auto'>",
                        DOCTYPE + "<body style='margin:0'><div style='position:relative;right:20px;width:40px;height:20px'></div></body>",
                        DOCTYPE + "<body style='margin:0'><div style='position:absolute;top:0;left:0'><div style='width:20px;height:20px'></div></div></body>"):
             with self.subTest(source=source):

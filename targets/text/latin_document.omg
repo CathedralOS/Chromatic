@@ -38,30 +38,113 @@ machine run_steps(
     steps: @[|paint_order|::Step],
     index: u64,
     pixels: @mutable [u8],
+    layers: @mutable [u8],
+    depth: u64,
+    max_depth: u64,
     width: u64,
     height: u64
 ) -> bool8
-    requires index <= steps.length
+    requires index <= steps.length, width <= 4096, height <= 4096, max_depth <= |paint_order|::MAX_LAYER_DEPTH, depth <= max_depth, pixels.length == width * height * 3, layers.length == max_depth * width * height * 3
     terminates by steps.length - index
     reaches none
 {
+    let surface_bytes: u64 = width * height * 3;
     let ok: bool8 = match index == steps.length {
-        true -> true,
+        true -> depth == 0,
         false -> {
             let step: |paint_order|::Step = steps[index];
-            let step_ok: bool8 = match step.kind {
-                |paint_order|::Kind::Canvas -> |raster|::paint_canvas(styles, step.id, pixels, width, height),
-                |paint_order|::Kind::BorderOnly -> |raster|::paint_border_only(styles, boxes, step.id, pixels, width, height),
-                |paint_order|::Kind::Box -> |raster|::paint_box(styles, boxes, step.id, pixels, width, height),
-                |paint_order|::Kind::Text -> |latin_paint|::paint_box(styles, boxes, page, font, step.id, pixels, width, height)
-            };
-            match step_ok {
-                true -> run_steps(styles, boxes, page, font, steps, index + 1, pixels, width, height),
-                false -> false
+            match step.kind {
+                |paint_order|::Kind::LayerBegin ->
+                    match depth >= max_depth {
+                        true -> false,
+                        false -> {
+                            let start: u64 = depth * surface_bytes;
+                            let stop: u64 = start + surface_bytes;
+                            match start > stop || stop > layers.length {
+                                true -> false,
+                                false ->
+                                    match |raster|::copy_surface(@pixels[..], @mutable layers[start..stop]) {
+                                        true -> run_steps(styles, boxes, page, font, steps, index + 1, pixels, layers, depth + 1, max_depth, width, height),
+                                        false -> false
+                                    }
+                            }
+                        }
+                    },
+                |paint_order|::Kind::LayerEnd ->
+                    match depth == 0 || step.id >= styles.length {
+                        true -> false,
+                        false -> {
+                            let prev: u64 = depth - 1;
+                            let start: u64 = prev * surface_bytes;
+                            let stop: u64 = start + surface_bytes;
+                            match start > stop || stop > layers.length {
+                                true -> false,
+                                false ->
+                                    match |raster|::blend_layer(pixels, @layers[start..stop], styles[step.id].style.opacity) {
+                                        true -> run_steps(styles, boxes, page, font, steps, index + 1, pixels, layers, prev, max_depth, width, height),
+                                        false -> false
+                                    }
+                            }
+                        }
+                    },
+                _ -> {
+                    let step_ok: bool8 = match step.kind {
+                        |paint_order|::Kind::Canvas -> |raster|::paint_canvas(styles, step.id, pixels, width, height),
+                        |paint_order|::Kind::BorderOnly -> |raster|::paint_border_only(styles, boxes, step.id, pixels, width, height),
+                        |paint_order|::Kind::Box -> |raster|::paint_box(styles, boxes, step.id, pixels, width, height),
+                        |paint_order|::Kind::Text -> |latin_paint|::paint_box(styles, boxes, page, font, step.id, pixels, width, height),
+                        _ -> false
+                    };
+                    match step_ok {
+                        true -> run_steps(styles, boxes, page, font, steps, index + 1, pixels, layers, depth, max_depth, width, height),
+                        false -> false
+                    }
+                }
             }
         }
     };
     ok
+}
+
+machine screenshot_with_layers(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    page: @|latin|::Page,
+    font: @[u8; 759720],
+    steps: @[|paint_order|::Step],
+    pixels: @mutable [u8],
+    max_depth: u64,
+    width: u64,
+    height: u64,
+    framed: bool8
+) -> i32
+    requires width <= 4096, height <= 4096, max_depth <= |paint_order|::MAX_LAYER_DEPTH, pixels.length == width * height * 3
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    let code: i32 = match max_depth == 0 {
+        true -> {
+            mutable empty: [u8; 1];
+            match !run_steps(styles, boxes, page, font, steps, 0, pixels, @mutable empty[..0], 0, 0, width, height) {
+                true -> 70,
+                false -> |screenshot|::write(pixels, framed)
+            }
+        },
+        false ->
+            match |buffer|::allocate_zeroed::<u8>(max_depth * width * height * 3) {
+                |buffer|::CreateOutcome::Failed -> 71,
+                |buffer|::CreateOutcome::Ok { buffer as owned_layers } -> {
+                    mutable layer_buf: |buffer|::DynamicBuffer<u8> = move owned_layers;
+                    let layers: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable layer_buf);
+                    let painted: i32 = match !run_steps(styles, boxes, page, font, steps, 0, pixels, layers, 0, max_depth, width, height) {
+                        true -> 70,
+                        false -> |screenshot|::write(pixels, framed)
+                    };
+                    |buffer|::release::<u8>(move layer_buf);
+                    painted
+                }
+            }
+    };
+    code
 }
 
 machine screenshot(
@@ -76,21 +159,20 @@ machine screenshot(
 {
     let width: u64 = |screenshot|::WIDTH;
     let height: u64 = |screenshot|::HEIGHT;
-    mutable steps: [|paint_order|::Step; 514];
+    mutable steps: [|paint_order|::Step; 1028];
     let plan: |paint_order|::Plan = |paint_order|::build(nodes, styles, boxes, @mutable steps[..]);
     let status: i32 = match {
         !|raster|::borders_supported(styles, boxes) -> 65,
-        !plan.ok || plan.count > steps.length -> 65,
+        !plan.ok || plan.count > steps.length || plan.max_layer_depth > |paint_order|::MAX_LAYER_DEPTH -> 65,
         _ ->
             match |buffer|::allocate_zeroed::<u8>(width * height * 3) {
                 |buffer|::CreateOutcome::Failed -> 71,
                 |buffer|::CreateOutcome::Ok { buffer as owned } -> {
                     mutable surface: |buffer|::DynamicBuffer<u8> = move owned;
                     let pixels: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable surface);
-                    let code: i32 = match {
-                        !|raster|::clear(pixels, width, height) -> 70,
-                        !run_steps(styles, boxes, page, font, @steps[..plan.count], 0, pixels, width, height) -> 70,
-                        _ -> |screenshot|::write(pixels, framed)
+                    let code: i32 = match !|raster|::clear(pixels, width, height) {
+                        true -> 70,
+                        false -> screenshot_with_layers(styles, boxes, page, font, @steps[..plan.count], pixels, plan.max_layer_depth, width, height, framed)
                     };
                     |buffer|::release::<u8>(move surface);
                     code

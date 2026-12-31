@@ -31,15 +31,15 @@ python3 -m tests.css.colors
 The [runner](../tests/css/colors.py) reads 685 data rows from five pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local color checks, 180 declaration
+as the fixtures. Each executable also runs 37 local color checks, 200 declaration
 checks and 24 sizing checks.
 The declaration tests exercise inline `color`, `background-color`, `display`,
 `box-sizing`, `margin`, `padding`, `border`, Flexbox, `overflow`, `position`,
-`top`/`right`/`bottom`/`left`/`inset` and `z-index` values, source order, `!important`,
+`top`/`right`/`bottom`/`left`/`inset`, `z-index` and `opacity` values, source order, `!important`,
 inheritance and recovery after invalid syntax. A flag reports rejected
 declarations. Recovery stops beyond 64 nested blocks.
 
-### Inline dimensions, margins, padding, borders, box-sizing, Flexbox, overflow and positioning
+### Inline dimensions, margins, padding, borders, box-sizing, Flexbox, overflow, positioning and opacity
 
 Computed rows retain `width`, `min-width`, `max-width`, `height`, `min-height`,
 `max-height`, `margin-{top,right,bottom,left}` (plus
@@ -115,17 +115,25 @@ margins (`margin: auto` centering) and insets against the nearest positioned
 ancestor's padding box (or the 800×600 viewport for `fixed`, including deferred
 percentage resolution against `auto`-height containing blocks and Flexbox §4.1
 static positioning inside flex containers), and inherit overflow clips from
-their containing block rather than intermediate DOM ancestors. The paint planner
+their containing block rather than intermediate DOM ancestors. CSS Color Level 4
+`opacity` accepts `<number>` or `<percentage>` clamped to `[0, 1]` (plus
+`inherit`, `initial`, `unset` and `var()`). Any computed `opacity < 1` creates
+a stacking context per CSS Color 4 §3.2 (with `z-index` ignored on static
+non-flex elements), skips painting entirely at `opacity: 0`, and composites
+the element and its entire subtree as a single group layer over the saved
+backdrop up to 8 nested layers deep (failing closed with exit 65 beyond that
+limit, and allocating zero layer buffers when a document has no translucent
+layers). The paint planner
 ([paint_order.omg](../source/subsystems/graphics/paint_order.omg)) orders
-backgrounds, borders, in-flow text and stacking contexts per CSS 2.1 Appendix E
-(creating stacking contexts on `html`, `position: fixed`, and positioned elements
-or flex items with integer `z-index`, up to 64 nested contexts and 512 entries).
-`position: sticky`, negative inset lengths, non-integer `z-index`, negative
-final box coordinates and shrink-to-fit auto-width absolutely positioned boxes
-with non-empty content fail closed with exit 65. Adjacent
-nonzero borders of different colors fail closed on PNG output until antialiased
-miter joins are implemented. The `style` command still prints only colors and
-declaration status.
+backgrounds, borders, in-flow text, opacity layers and stacking contexts per
+CSS 2.1 Appendix E (creating stacking contexts on `html`, `position: fixed`,
+`opacity < 1`, and positioned elements or flex items with integer `z-index`, up
+to 64 nested contexts and 512 entries). `position: sticky`, negative inset
+lengths, non-integer `z-index`, negative final box coordinates and
+shrink-to-fit auto-width absolutely positioned boxes with non-empty content
+fail closed with exit 65. Adjacent nonzero borders of different colors fail
+closed on PNG output until antialiased miter joins are implemented. The `style`
+command still prints only colors and declaration status.
 
 ### Compound selectors
 

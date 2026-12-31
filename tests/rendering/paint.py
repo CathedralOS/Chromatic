@@ -317,7 +317,73 @@ class BackgroundTests(unittest.TestCase):
                 expected[off:off + 3] = BLUE
         self.assertEqual(pixels, bytes(expected))
 
+    def test_opacity_paint(self):
+        # 1) Group compositing: parent opacity 0.5 with red background + opaque blue child.
+        #    Inside the group layer blue fully replaces red, then the group blends at 128/255
+        #    over white -> red area is (255, 127, 127), blue child area is (127, 127, 255).
+        # 2) Nested opacity: outer 0.5 containing inner 0.5 blue -> inner blends to (127,127,255)
+        #    against white, then outer blends that against white -> (191, 191, 255).
+        # 3) opacity: 0 hides the element and its positioned descendants.
+        # 4) opacity: 0.999 rounds alpha byte to 255 yet still creates a stacking context,
+        #    trapping inner z-index: 99 under sibling z-index: 1.
+        # 5) Static non-flex opacity: 0.5 with z-index: 10 stays at stack level 0 (behind z-index: 1).
+        pixels = paint(
+            "<style>"
+            ":root{--half:50%}"
+            "body{margin:0}"
+            "#grp{position:absolute;top:0;left:0;width:40px;height:20px;background:red;opacity:var(--half)}"
+            "#grp_c{width:20px;height:20px;background:blue}"
+            "#out{position:absolute;top:30px;left:0;width:20px;height:20px;opacity:0.5}"
+            "#in{width:20px;height:20px;background:blue;opacity:0.5}"
+            "#zero{position:absolute;top:60px;left:0;width:20px;height:20px;background:red;opacity:0}"
+            "#zero_c{position:relative;z-index:50;width:20px;height:20px;background:blue}"
+            "#sc999{position:absolute;top:90px;left:0;width:40px;height:20px;opacity:0.999}"
+            "#sc999_in{position:relative;z-index:99;width:40px;height:20px;background:red}"
+            "#over999{position:absolute;top:90px;left:0;width:20px;height:20px;background:blue;z-index:1}"
+            "#stat{margin-top:120px;width:40px;height:20px;background:red;opacity:0.5;z-index:10}"
+            "#over_stat{position:absolute;top:120px;left:0;width:20px;height:20px;background:blue;z-index:1}"
+            "</style>"
+            "<div id=grp><div id=grp_c></div></div>"
+            "<div id=out><div id=in></div></div>"
+            "<div id=zero><div id=zero_c></div></div>"
+            "<div id=sc999><div id=sc999_in></div></div><div id=over999></div>"
+            "<div id=stat></div><div id=over_stat></div>"
+        )
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        def fill(x0, y0, w, h, color):
+            for y in range(y0, y0 + h):
+                for x in range(x0, x0 + w):
+                    off = (y * WIDTH + x) * 3
+                    expected[off:off + 3] = color
+        RED_HALF = b"\xff\x7f\x7f"
+        BLUE_HALF = b"\x7f\x7f\xff"
+        BLUE_QUARTER = b"\xbf\xbf\xff"
+        fill(0, 0, 40, 20, RED_HALF)
+        fill(0, 0, 20, 20, BLUE_HALF)
+        fill(0, 30, 20, 20, BLUE_QUARTER)
+        fill(0, 90, 40, 20, RED)
+        fill(0, 90, 20, 20, BLUE)
+        fill(0, 120, 40, 20, RED_HALF)
+        fill(0, 120, 20, 20, BLUE)
+        self.assertEqual(pixels, bytes(expected))
+
+        # html root opacity applies to the viewport canvas.
+        root_op = paint("<html style='background:red;opacity:0.5'><body style='margin:0'></body></html>")
+        self.assertEqual(root_op, RED_HALF * WIDTH * HEIGHT)
+
+        # body background propagated to viewport canvas stays full opacity when html is transparent,
+        # while body's descendants render inside body's 0.5 layer.
+        body_op = paint("<body style='margin:0;background:red;opacity:0.5'>"
+                        "<div style='width:20px;height:20px;background:blue'></div></body>")
+        expected_body = bytearray(RED * WIDTH * HEIGHT)
+        for y in range(20):
+            for x in range(20):
+                off = (y * WIDTH + x) * 3
+                expected_body[off:off + 3] = b"\x7f\x00\x80"
+        self.assertEqual(body_op, bytes(expected_body))
+
     def test_reject_without_output(self):
+        nested_layers = "<div style='opacity:0.5'>" * 9 + "</div>" * 9
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
                        DOCTYPE + "<div style='margin:-2px'>",
                        DOCTYPE + "<div style='padding:-2px'>",
@@ -339,7 +405,11 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<body style='margin:0'><div style='position:absolute;top:0;left:0'><div style='width:20px;height:20px'></div></div></body>",
                        DOCTYPE + "<style>div{--u:25em;width:var(--u)}</style><div></div>",
                        DOCTYPE + "<style>div{--u:revert;color:var(--u, red)}</style><div></div>",
-                       DOCTYPE + "<style>div{--n:10;width:var(--n)px}</style><div></div>"):
+                       DOCTYPE + "<style>div{--n:10;width:var(--n)px}</style><div></div>",
+                       DOCTYPE + "<div style='opacity:50px'>",
+                       DOCTYPE + "<div style='opacity:auto'>",
+                       DOCTYPE + "<div style='opacity:0.5 0.5'>",
+                       DOCTYPE + "<body style='margin:0'>" + nested_layers + "</body>"):
             with self.subTest(source=source):
                 result = invoke(source)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
