@@ -1,10 +1,11 @@
 use subsystems/css/declarations.omg;
 
-// Pure single-line CSS Flexible Box Layout Level 1 (sections 9.5, 9.6, 9.7)
-// solver over caller-owned fixed-capacity item arrays. All coordinates and
-// lengths use 1/64 CSS pixel units bounded by LIMIT.
+// Pure CSS Flexible Box Layout Level 1 (sections 9.3, 9.4, 9.5, 9.6, 9.7)
+// solver over caller-owned fixed-capacity item and line arrays. All coordinates
+// and lengths use 1/64 CSS pixel units bounded by LIMIT.
 public const LIMIT: u64 = 2147483647;
 public const MAX_ITEMS: u64 = 128;
+public const MAX_LINES: u64 = 128;
 
 // Upper bound on weighted shrink sums so 2 * d fits safely in u64 without overflow.
 const MAX_WEIGHT: u64 = 0x3fffffffffffffff;
@@ -32,6 +33,13 @@ public data Item [copy] {
     violation: Violation;
     final_size: u64;
     position: u64;
+}
+
+public data Line [copy] {
+    start: u64;
+    count: u64;
+    cross_size: u64;
+    cross_pos: u64;
 }
 
 public data CrossPos [copy] {
@@ -877,8 +885,8 @@ public machine wants_stretch(
 }
 
 // Cross-Axis Alignment (CSS Flexbox Level 1 section 9.6).
-// Returns offset relative to container content start; fails closed on negative overflow offsets.
-public machine align_cross(
+// Returns offset relative to line cross-start edge; fails closed on negative overflow offsets.
+public machine align_cross_dir(
     avail: u64,
     item_size: u64,
     margin_start: u64,
@@ -886,12 +894,22 @@ public machine align_cross(
     start_auto: bool8,
     end_auto: bool8,
     align_items: |declarations|::AlignItems,
-    align_self: |declarations|::AlignSelf
+    align_self: |declarations|::AlignSelf,
+    wrap_reverse: bool8
 ) -> CrossPos
     requires avail <= LIMIT, item_size <= LIMIT, margin_start <= LIMIT, margin_end <= LIMIT
     reaches none
 {
-    let eff: |declarations|::AlignItems = effective_align(align_items, align_self);
+    let raw_eff: |declarations|::AlignItems = effective_align(align_items, align_self);
+    let eff: |declarations|::AlignItems = match wrap_reverse {
+        false -> raw_eff,
+        true ->
+            match raw_eff {
+                |declarations|::AlignItems::FlexStart -> |declarations|::AlignItems::FlexEnd,
+                |declarations|::AlignItems::FlexEnd -> |declarations|::AlignItems::FlexStart,
+                _ -> raw_eff
+            }
+    };
     let result: CrossPos = match {
         start_auto && end_auto ->
             match item_size <= avail {
@@ -920,4 +938,311 @@ public machine align_cross(
             }
     };
     result
+}
+
+public machine align_cross(
+    avail: u64,
+    item_size: u64,
+    margin_start: u64,
+    margin_end: u64,
+    start_auto: bool8,
+    end_auto: bool8,
+    align_items: |declarations|::AlignItems,
+    align_self: |declarations|::AlignSelf
+) -> CrossPos
+    requires avail <= LIMIT, item_size <= LIMIT, margin_start <= LIMIT, margin_end <= LIMIT
+    reaches none
+{
+    align_cross_dir(avail, item_size, margin_start, margin_end, start_auto, end_auto, align_items, align_self, false)
+}
+
+machine pack_lines(
+    items: @[Item],
+    count: u64,
+    index: u64,
+    avail: u64,
+    gap: u64,
+    lines: @mutable [Line],
+    line_count: u64,
+    cur_start: u64,
+    cur_count: u64,
+    cur_sum: u64
+) -> u64
+    requires count <= items.length, count <= MAX_ITEMS, index <= count, avail <= LIMIT, gap <= LIMIT, lines.length == MAX_LINES, line_count <= MAX_LINES, cur_start <= index, cur_count <= index
+    terminates by count - index
+    reaches none
+{
+    let fail: u64 = MAX_LINES + 1;
+    let total: u64 = match index == count {
+        true ->
+            match cur_count == 0 {
+                true -> line_count,
+                false ->
+                    match line_count >= MAX_LINES {
+                        true -> fail,
+                        false -> {
+                            lines[line_count] = Line {
+                                start: cur_start,
+                                count: cur_count,
+                                cross_size: 0,
+                                cross_pos: 0
+                            };
+                            line_count + 1
+                        }
+                    }
+            },
+        false -> {
+            let item: Item = items[index];
+            match item.base > LIMIT || item.min_size > LIMIT || item.max_size > LIMIT || item.inset > LIMIT || item.margin_start > LIMIT || item.margin_end > LIMIT {
+                true -> fail,
+                false -> {
+                    let hyp: u64 = clamp_bounds(item.base, item.min_size, item.has_max, item.max_size);
+                    let outer: u64 = hyp + item.inset + item.margin_start + item.margin_end;
+                    match outer > LIMIT {
+                        true -> fail,
+                        false ->
+                            match cur_count == 0 {
+                                true -> pack_lines(items, count, index + 1, avail, gap, lines, line_count, index, 1, outer),
+                                false -> {
+                                    let fits: bool8 = cur_sum <= avail && gap <= avail - cur_sum && outer <= avail - cur_sum - gap;
+                                    match fits {
+                                        true ->
+                                            pack_lines(items, count, index + 1, avail, gap, lines, line_count, cur_start, cur_count + 1, cur_sum + gap + outer),
+                                        false ->
+                                            match line_count >= MAX_LINES {
+                                                true -> fail,
+                                                false -> {
+                                                    lines[line_count] = Line {
+                                                        start: cur_start,
+                                                        count: cur_count,
+                                                        cross_size: 0,
+                                                        cross_pos: 0
+                                                    };
+                                                    pack_lines(items, count, index + 1, avail, gap, lines, line_count + 1, index, 1, outer)
+                                                }
+                                            }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    total
+}
+
+// Collect flex items into flex lines (CSS Flexbox Level 1 section 9.3).
+// Returns line_count <= MAX_LINES, or MAX_LINES + 1 on overflow.
+public machine break_lines(
+    items: @[Item],
+    count: u64,
+    avail: u64,
+    gap: u64,
+    wrap: bool8,
+    lines: @mutable [Line]
+) -> u64
+    requires count <= items.length, count <= MAX_ITEMS, avail <= LIMIT, gap <= LIMIT, lines.length == MAX_LINES
+    reaches none
+{
+    let result: u64 = match {
+        count == 0 -> 0,
+        !wrap -> {
+            lines[0] = Line { start: 0, count: count, cross_size: 0, cross_pos: 0 };
+            1
+        },
+        _ -> pack_lines(items, count, 0, avail, gap, lines, 0, 0, 0, 0)
+    };
+    result
+}
+
+machine sum_line_cross(
+    lines: @[Line],
+    line_count: u64,
+    index: u64,
+    used: u64
+) -> u64
+    requires line_count <= lines.length, line_count <= MAX_LINES, index <= line_count
+    terminates by line_count - index
+    reaches none
+{
+    let result: u64 = match {
+        used > LIMIT -> LIMIT + 1,
+        index == line_count -> used,
+        lines[index].cross_size > LIMIT || used > LIMIT - lines[index].cross_size -> LIMIT + 1,
+        _ -> sum_line_cross(lines, line_count, index + 1, used + lines[index].cross_size)
+    };
+    result
+}
+
+machine stretch_lines(
+    lines: @mutable [Line],
+    line_count: u64,
+    index: u64,
+    free: u64
+) -> bool8
+    requires line_count > 0, line_count <= lines.length, line_count <= MAX_LINES, index <= line_count, free <= LIMIT
+    terminates by line_count - index
+    reaches none
+{
+    let ok: bool8 = match index == line_count {
+        true -> true,
+        false -> {
+            let hi: u64 = ((index + 1) * free) / line_count;
+            let lo: u64 = (index * free) / line_count;
+            let delta: u64 = match hi >= lo {
+                true -> hi - lo,
+                false -> 0
+            };
+            match lines[index].cross_size > LIMIT || delta > LIMIT - lines[index].cross_size {
+                true -> false,
+                false -> {
+                    lines[index].cross_size = lines[index].cross_size + delta;
+                    stretch_lines(lines, line_count, index + 1, free)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine align_content_offset(
+    free: u64,
+    line_count: u64,
+    vis_index: u64,
+    align: |declarations|::AlignContent,
+    wrap_reverse: bool8
+) -> u64
+    requires free <= LIMIT, line_count > 0, line_count <= MAX_LINES, vis_index < line_count
+    ensures result <= free
+    reaches none
+{
+    let effective: |declarations|::AlignContent = match wrap_reverse {
+        false -> align,
+        true ->
+            match align {
+                |declarations|::AlignContent::FlexStart -> |declarations|::AlignContent::FlexEnd,
+                |declarations|::AlignContent::FlexEnd -> |declarations|::AlignContent::FlexStart,
+                |declarations|::AlignContent::Stretch -> |declarations|::AlignContent::FlexEnd,
+                _ -> align
+            }
+    };
+    let offset: u64 = match effective {
+        |declarations|::AlignContent::Stretch -> 0,
+        |declarations|::AlignContent::FlexStart -> 0,
+        |declarations|::AlignContent::FlexEnd -> free,
+        |declarations|::AlignContent::Center -> free / 2,
+        |declarations|::AlignContent::SpaceBetween ->
+            match line_count <= 1 {
+                true ->
+                    match wrap_reverse {
+                        true -> free,
+                        false -> 0
+                    },
+                false -> (vis_index * free) / (line_count - 1)
+            },
+        |declarations|::AlignContent::SpaceAround -> ((2 * vis_index + 1) * free) / (2 * line_count),
+        |declarations|::AlignContent::SpaceEvenly -> ((vis_index + 1) * free) / (line_count + 1)
+    };
+    transition offset <= free {
+        true -> offset,
+        false -> free
+    }
+}
+
+machine place_lines_visual(
+    lines: @mutable [Line],
+    line_count: u64,
+    vis_index: u64,
+    origin: u64,
+    gap: u64,
+    free: u64,
+    align: |declarations|::AlignContent,
+    wrap_reverse: bool8,
+    cursor: u64
+) -> bool8
+    requires line_count > 0, line_count <= lines.length, line_count <= MAX_LINES, vis_index <= line_count, origin <= LIMIT, gap <= LIMIT, free <= LIMIT, cursor <= LIMIT
+    terminates by line_count - vis_index
+    reaches none
+{
+    let ok: bool8 = match vis_index == line_count {
+        true -> true,
+        false -> {
+            let line_index: u64 = match wrap_reverse {
+                false -> vis_index,
+                true -> line_count - 1 - vis_index
+            };
+            let gap_before: u64 = vis_index * gap;
+            let cross_size: u64 = lines[line_index].cross_size;
+            match gap_before > LIMIT || cross_size > LIMIT {
+                true -> false,
+                false -> {
+                    let a_off: u64 = align_content_offset(free, line_count, vis_index, align, wrap_reverse);
+                    let pos: u64 = origin + cursor + gap_before + a_off;
+                    let next_cursor: u64 = cursor + cross_size;
+                    match pos > LIMIT || next_cursor > LIMIT {
+                        true -> false,
+                        false -> {
+                            lines[line_index].cross_pos = pos;
+                            place_lines_visual(lines, line_count, vis_index + 1, origin, gap, free, align, wrap_reverse, next_cursor)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Multi-line cross-axis distribution and alignment (CSS Flexbox Level 1 sections 9.4 & 9.6).
+// Fails closed on negative-offset overflow alignments.
+public machine align_lines(
+    lines: @mutable [Line],
+    line_count: u64,
+    avail: u64,
+    gap: u64,
+    origin: u64,
+    align: |declarations|::AlignContent,
+    wrap_reverse: bool8
+) -> bool8
+    requires line_count <= lines.length, line_count <= MAX_LINES, avail <= LIMIT, gap <= LIMIT, origin <= LIMIT
+    reaches none
+{
+    let ok: bool8 = match line_count == 0 {
+        true -> true,
+        false -> {
+            let gap_count: u64 = line_count - 1;
+            let total_gaps: u64 = gap_count * gap;
+            match total_gaps > LIMIT {
+                true -> false,
+                false -> {
+                    let used: u64 = sum_line_cross(@lines[..], line_count, 0, total_gaps);
+                    match used > LIMIT {
+                        true -> false,
+                        false -> {
+                            let overflows: bool8 = used > avail;
+                            let neg_overflow: bool8 = overflows && (wrap_reverse || (align in |declarations|::AlignContent::FlexEnd) || (align in |declarations|::AlignContent::Center)
+                                || (align in |declarations|::AlignContent::SpaceAround) || (align in |declarations|::AlignContent::SpaceEvenly));
+                            match neg_overflow {
+                                true -> false,
+                                false -> {
+                                    let raw_free: u64 = clamp_sub(avail, used);
+                                    let stretched: bool8 = match (align in |declarations|::AlignContent::Stretch) && raw_free > 0 {
+                                        true -> stretch_lines(lines, line_count, 0, raw_free),
+                                        false -> true
+                                    };
+                                    let free: u64 = match (align in |declarations|::AlignContent::Stretch) && raw_free > 0 {
+                                        true -> 0,
+                                        false -> raw_free
+                                    };
+                                    stretched && place_lines_visual(lines, line_count, 0, origin, gap, free, align, wrap_reverse, 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
 }
