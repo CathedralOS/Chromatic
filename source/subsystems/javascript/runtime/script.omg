@@ -50,11 +50,13 @@ machine hoist(
     result
 }
 
+const MAX_STEPS: u64 = 8192;
+
 // A normal completion carries the most recent nonempty value. Only a
-// successful expression or if statement replaces it; var initializers
-// preserve the previous completion value and its live string units.
-// An if statement evaluates its condition, resets the completion to
-// undefined per UpdateEmpty, and skips the unselected arm without evaluating it.
+// successful expression or if/loop statement replaces it; var initializers
+// and loop conditions preserve the previous completion value and its live
+// string units. Control flow is bounded by an explicit step budget so loops
+// terminate statically and infinite loops fail closed with Result::Limit.
 machine statements(
     source: @[u8],
     pending: @[|list|::Span],
@@ -64,23 +66,26 @@ machine statements(
     env_units: @mutable [u16],
     nodes: @mutable [|tree|::Node],
     frames: @mutable [|expression|::Frame],
-    units: @mutable [u16]
+    units: @mutable [u16],
+    fuel: u64
 ) -> Result
     requires pc <= pending.length
-    terminates by pending.length - pc
+    terminates by fuel
     reaches none
 {
     let limit: Result = Result::Limit;
     let result: Result = match {
         pc == pending.length -> Result::Normal { value: previous },
+        fuel == 0 -> limit,
         _ -> {
             let item: |list|::Span = pending[pc];
             match item.kind {
-                |list|::Kind::Declare -> statements(source, pending, pc + 1, previous, env, env_units, nodes, frames, units),
+                |list|::Kind::Declare -> statements(source, pending, pc + 1, previous, env, env_units, nodes, frames, units, fuel - 1),
+                |list|::Kind::Clear -> statements(source, pending, pc + 1, |primitive|::Value::Undefined, env, env_units, nodes, frames, units, fuel - 1),
                 |list|::Kind::Jump ->
                     match {
-                        item.target <= pc || item.target > pending.length -> limit,
-                        _ -> statements(source, pending, item.target, previous, env, env_units, nodes, frames, units)
+                        item.target > pending.length -> limit,
+                        _ -> statements(source, pending, item.target, previous, env, env_units, nodes, frames, units, fuel - 1)
                     },
                 |list|::Kind::Init -> {
                     let start: u64 = item.start;
@@ -102,7 +107,77 @@ machine statements(
                             );
                             match value {
                                 |expression|::Result::Ready { value as _ } ->
-                                    statements(source, pending, pc + 1, previous, env, env_units, nodes, frames, units),
+                                    statements(source, pending, pc + 1, previous, env, env_units, nodes, frames, units, fuel - 1),
+                                |expression|::Result::Limit -> limit,
+                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
+                                |expression|::Result::Unsupported { offset } ->
+                                    match offset <= stop - start {
+                                        true -> Result::Unsupported { offset: start + offset },
+                                        false -> limit
+                                    }
+                            }
+                        }
+                    }
+                },
+                |list|::Kind::LoopBranch -> {
+                    let start: u64 = item.start;
+                    let stop: u64 = item.stop;
+                    let scratch_start: u64 = match previous {
+                        |primitive|::Value::String { start as _, stop as end } -> end,
+                        _ -> 0
+                    };
+                    match {
+                        stop <= start || stop > source.length || scratch_start > units.length || item.target > pending.length -> limit,
+                        _ -> {
+                            let value: |expression|::Result = |expression|::evaluate_env::<|text|::defer>(
+                                env,
+                                env_units,
+                                @source[start..stop],
+                                nodes,
+                                frames,
+                                @mutable units[scratch_start..]
+                            );
+                            match value {
+                                |expression|::Result::Ready { value as current } ->
+                                    match |primitive|::truthy(current) {
+                                        true -> statements(source, pending, pc + 1, previous, env, env_units, nodes, frames, units, fuel - 1),
+                                        false -> statements(source, pending, item.target, previous, env, env_units, nodes, frames, units, fuel - 1)
+                                    },
+                                |expression|::Result::Limit -> limit,
+                                |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
+                                |expression|::Result::Unsupported { offset } ->
+                                    match offset <= stop - start {
+                                        true -> Result::Unsupported { offset: start + offset },
+                                        false -> limit
+                                    }
+                            }
+                        }
+                    }
+                },
+                |list|::Kind::LoopBack -> {
+                    let start: u64 = item.start;
+                    let stop: u64 = item.stop;
+                    let scratch_start: u64 = match previous {
+                        |primitive|::Value::String { start as _, stop as end } -> end,
+                        _ -> 0
+                    };
+                    match {
+                        stop <= start || stop > source.length || scratch_start > units.length || item.target > pending.length -> limit,
+                        _ -> {
+                            let value: |expression|::Result = |expression|::evaluate_env::<|text|::defer>(
+                                env,
+                                env_units,
+                                @source[start..stop],
+                                nodes,
+                                frames,
+                                @mutable units[scratch_start..]
+                            );
+                            match value {
+                                |expression|::Result::Ready { value as current } ->
+                                    match |primitive|::truthy(current) {
+                                        true -> statements(source, pending, item.target, previous, env, env_units, nodes, frames, units, fuel - 1),
+                                        false -> statements(source, pending, pc + 1, previous, env, env_units, nodes, frames, units, fuel - 1)
+                                    },
                                 |expression|::Result::Limit -> limit,
                                 |expression|::Result::Invalid { offset as _ } -> Result::Unsupported { offset: start },
                                 |expression|::Result::Unsupported { offset } ->
@@ -132,12 +207,23 @@ machine statements(
                                 |expression|::Result::Ready { value as current } ->
                                     match item.kind {
                                         |list|::Kind::Throw -> Result::Thrown { value: current },
-                                        |list|::Kind::Expression -> statements(source, pending, pc + 1, current, env, env_units, nodes, frames, units),
+                                        |list|::Kind::Expression -> statements(source, pending, pc + 1, current, env, env_units, nodes, frames, units, fuel - 1),
                                         |list|::Kind::Branch ->
                                             match {
                                                 item.target <= pc || item.target > pending.length -> limit,
                                                 |primitive|::truthy(current) ->
-                                                    statements(source, pending, pc + 1, |primitive|::Value::Undefined, env, env_units, nodes, frames, units),
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        pc + 1,
+                                                        |primitive|::Value::Undefined,
+                                                        env,
+                                                        env_units,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    ),
                                                 _ ->
                                                     statements(
                                                         source,
@@ -148,7 +234,8 @@ machine statements(
                                                         env_units,
                                                         nodes,
                                                         frames,
-                                                        units
+                                                        units,
+                                                        fuel - 1
                                                     )
                                             },
                                         _ -> limit
@@ -197,7 +284,18 @@ public machine evaluate(
                     let hoisted: Result = hoist(source, @spans[..count], 0, @mutable env);
                     match hoisted in Result::Normal {
                         true ->
-                            statements(source, @spans[..count], 0, |primitive|::Value::Undefined, @mutable env, @mutable env_units[..], nodes, frames, units),
+                            statements(
+                                source,
+                                @spans[..count],
+                                0,
+                                |primitive|::Value::Undefined,
+                                @mutable env,
+                                @mutable env_units[..],
+                                nodes,
+                                frames,
+                                units,
+                                MAX_STEPS
+                            ),
                         false -> hoisted
                     }
                 },

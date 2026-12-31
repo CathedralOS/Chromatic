@@ -120,6 +120,43 @@ def controls():
     yield "'use strict'; var eval = 1", ["invalid", 18]
     yield "'use strict'; var x = 1; arguments = 2", ["invalid", 35]
     yield "var " + ", ".join(f"v{i}" for i in range(65)), ["limit", 0]
+    yield "1; while (false) { 2 }", "undefined"
+    yield "1; while (false) ;", "undefined"
+    yield "var i = 0; while (i < 5) { i += 1; }", pack(">d", 5).hex()
+    yield "var i = 0, s = 0; while (i < 10) { i += 1; s += i; } s", pack(">d", 55).hex()
+    yield "var i = 0; while ((i += 1) < 4) ; i", pack(">d", 4).hex()
+    yield "1; while (true) { break; }", "undefined"
+    yield "1; while (true) { 5; break; }", pack(">d", 5).hex()
+    yield "var i = 0; while (i < 10) { i += 1; if (i === 4) { break; } } i", pack(">d", 4).hex()
+    yield "var i = 0, s = 0; while (i < 6) { i += 1; if (i % 2 === 0) { continue; } s += i; } s", pack(">d", 9).hex()
+    yield "var i = 0; while (i < 2) { 99; i += 1; if (i === 2) { break; } }", "undefined"
+    yield "var i = 0; while (i < 2) { if (i === 0) { i = 1; 99; continue; } break; }", "undefined"
+    yield "var i = 0; while (i < 2) { if (i === 0) { i = 1; 99; } else { 77; break; } }", pack(">d", 77).hex()
+    yield "var i = 0; while (i < 2) { if (i === 0) { i = 1; 99; } break; }", pack(">d", 99).hex()
+    yield "var i = 0; while ((i += 1) < 3) { if (i === 1) { 99; } }", "undefined"
+    yield "var s = ''; while (s !== 'aaaa') { s += 'a'; }", "s:" + "aaaa".encode("utf-16be").hex()
+    yield "var i = 0; while (i < 3) { if (i === 2) { throw 'boom'; } i += 1; }", ["throw", "s:" + "boom".encode("utf-16be").hex()]
+    yield "var i = 0; do { i += 1; } while (i < 3)", pack(">d", 3).hex()
+    yield "var i = 0; do { i += 1; } while (false) i", pack(">d", 1).hex()
+    yield "1; do {} while (false)", "undefined"
+    yield "1; do ; while (false)", "undefined"
+    yield "1; do { var x = 2; } while (false)", "undefined"
+    yield "1; do { break; } while (true)", "undefined"
+    yield "1; do { 5; break; } while (true)", pack(">d", 5).hex()
+    yield "var i = 0, s = 0; do { i += 1; if (i === 2) { continue; } s += i; } while (i < 4) s", pack(">d", 8).hex()
+    yield "var s = ''; do { s += 'x'; } while (s !== 'xxx')", "s:" + "xxx".encode("utf-16be").hex()
+    yield "var i = 0, j = 0, sum = 0; while (i < 4) { j = 0; while (j < 4) { j += 1; if (j === 2) { continue; } if (j === 4) { break; } sum += j; } i += 1; } sum", pack(">d", 16).hex()
+    yield "var i = 0, sum = 0; do { var j = 0; do { j += 1; if (j === 2) { break; } sum += 10; } while (j < 5); i += 1; if (i === 2) { continue; } sum += 1; } while (i < 3); sum", pack(">d", 32).hex()
+    yield "x; while (false) { var x = 1; }", "undefined"
+    yield "if (true) { do { 7 } while (false) } else { 8 }", pack(">d", 7).hex()
+    yield "do { 1 } while (false) + 2", pack(">d", 2).hex()
+    yield "var i = 0; while (i < 2) { i += 1; break\n99; } i", pack(">d", 1).hex()
+    yield "while (true) {}", ["limit", 0]
+    yield "do {} while (true)", ["limit", 0]
+    yield "break;", ["invalid", 5]
+    yield "continue;", ["invalid", 8]
+    yield "while () {}", ["invalid", 7]
+    yield "do {}", ["invalid", 5]
     for source, value in [
         ("throw undefined", "undefined"), ("throw null", "null"),
         ("throw false", "false"), ("throw /**/ true", "true"),
