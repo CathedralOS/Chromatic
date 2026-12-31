@@ -613,6 +613,12 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='background-image:linear-gradient(in oklch, red, blue)'>",
                        DOCTYPE + "<div style='background-image:linear-gradient(red, orange, yellow, green, blue, indigo, violet, white, black)'>",
                        DOCTYPE + "<div style='background:red blue'>",
+                       DOCTYPE + "<div style='box-shadow:10px'>",
+                       DOCTYPE + "<div style='box-shadow:10px 10px -4px #000'>",
+                       DOCTYPE + "<div style='box-shadow:10px inset 10px #000'>",
+                       DOCTYPE + "<div style='box-shadow:10px 10px #000,'>",
+                       DOCTYPE + "<div style='box-shadow:10% 10px #000'>",
+                       DOCTYPE + "<div style='box-shadow:1px 1px #000, 2px 2px #000, 3px 3px #000, 4px 4px #000, 5px 5px #000'>",
                        DOCTYPE + "<div style='position:sticky'>",
                        DOCTYPE + "<div style='top:-5px'>",
                        DOCTYPE + "<div style='z-index:1.5'>",
@@ -637,6 +643,43 @@ class BackgroundTests(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
         result = invoke(DOCTYPE, "ignored")
         self.assertEqual((result.returncode, result.stdout), (64, b""))
+
+    def test_box_shadow_paint(self):
+        # 1) Exact outer sharp shadow + inset shadow + border + multi-layer front-to-back order.
+        # Box at (20, 20) 40x30 (x=[20..60), y=[20..50)) with 2px solid black border (inner [22..58) x [22..48)):
+        # - outer shadow 1 (top): 0 0 0 4px red -> [16..64) x [16..54) outside box
+        # - outer shadow 2 (bottom): 0 0 0 8px blue -> [12..68) x [12..58) outside shadow 1
+        # - inset shadow: 4px 0 0 0 lime -> inside inner [22..26) x [22..48)
+        pixels = paint(
+            "<style>body{margin:0;background:#fff}"
+            ".b{margin:20px;width:36px;height:26px;border:2px solid #000;background:#fff;"
+            "box-shadow:0 0 0 4px #f00, 0 0 0 8px #00f, inset 4px 0 0 0 #0f0}</style>"
+            "<div class=b></div>"
+        )
+        def px(x, y):
+            o = (y * WIDTH + x) * 3
+            return pixels[o:o + 3]
+        self.assertEqual(px(14, 30), b"\x00\x00\xff")  # outer bottom blue ring
+        self.assertEqual(px(18, 30), b"\xff\x00\x00")  # outer top red ring
+        self.assertEqual(px(20, 30), b"\x00\x00\x00")  # black border
+        self.assertEqual(px(23, 30), b"\x00\xff\x00")  # inset lime strip inside padding box
+        self.assertEqual(px(40, 30), b"\xff\xff\xff")  # white interior
+        self.assertEqual(px(5, 5), b"\xff\xff\xff")    # untouched canvas
+
+        # 2) Blurred outer shadow over transparent box verifies border-box cutout + Gaussian falloff.
+        blur_pixels = paint(
+            "<style>body{margin:0;background:#fff}"
+            ".b{margin:40px;width:40px;height:40px;background:transparent;"
+            "box-shadow:0 0 16px rgba(0,0,0,0.5)}</style>"
+            "<div class=b></div>"
+        )
+        def bpx(x, y):
+            o = (y * WIDTH + x) * 3
+            return blur_pixels[o:o + 3]
+        self.assertEqual(bpx(60, 60), b"\xff\xff\xff")  # center cut out (pure white)
+        near = bpx(82, 60)[0]
+        far = bpx(90, 60)[0]
+        self.assertTrue(160 < near < far < 255)
 
 
 if __name__ == "__main__":

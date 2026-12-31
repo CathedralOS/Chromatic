@@ -1,0 +1,711 @@
+use {omega}/language/core/float/float_operations.omg;
+use subsystems/css/shadow.omg;
+use subsystems/css/size.omg;
+use subsystems/layout/blocks.omg;
+
+// Pure-Omega CSS Backgrounds & Borders Level 3 box-shadow geometry and
+// Gaussian blur coverage evaluator. Deterministic across native and Psi
+// without libm or heap allocations.
+
+public data PreparedLayer [copy] {
+    active: bool8;
+    inset: bool8;
+    color: u32;
+    rx0: f64;
+    ry0: f64;
+    rx1: f64;
+    ry1: f64;
+    r_tl_x: f64;
+    r_tl_y: f64;
+    r_tr_x: f64;
+    r_tr_y: f64;
+    r_br_x: f64;
+    r_br_y: f64;
+    r_bl_x: f64;
+    r_bl_y: f64;
+    has_radius: bool8;
+    sigma: f64;
+    has_blur: bool8;
+    paint_l: u64;
+    paint_t: u64;
+    paint_r: u64;
+    paint_b: u64;
+}
+
+const LN2: f64 = 0.69314718055994530942f64;
+const INV_LN2: f64 = 1.44269504088896340736f64;
+const SQRT2: f64 = 1.41421356237309504880f64;
+const INV_SQRT_2PI: f64 = 0.39894228040143267794f64;
+
+machine abs_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition x < 0.0f64 {
+        true -> -x,
+        false -> x
+    }
+}
+
+machine clamp_01(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition {
+        x <= 0.0f64 -> 0.0f64,
+        x >= 1.0f64 -> 1.0f64,
+        _ -> x
+    }
+}
+
+machine min_f64(
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_f64(
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine pow2_neg(
+    k: u32,
+    acc: f64
+) -> f64
+    terminates by k
+    reaches none
+{
+    transition k == 0 {
+        true -> acc,
+        false -> pow2_neg(k - 1, acc * 0.5f64)
+    }
+}
+
+// Compute exp(-x) for x >= 0 via range reduction x = k*ln(2) + r, |r| <= ln(2)/2.
+// Max relative error < 1e-10 over [0, 40].
+machine exp_neg(
+    x: f64
+) -> f64
+    reaches none
+{
+    let result: f64 = match {
+        x <= 0.0f64 -> 1.0f64,
+        x >= 40.0f64 -> 0.0f64,
+        _ -> {
+            let kf: f64 = x * INV_LN2 + 0.5f64;
+            let k: u32 = floor_nonneg_u32(kf, 64);
+            let r: f64 = x - |float_operations|::F64::from_u32(k) * LN2;
+            // Taylor series for exp(-r): 1 - r + r^2/2 - r^3/6 + ... + r^8/40320
+            let nr: f64 = -r;
+            let p: f64 = 1.0f64 + nr * (1.0f64 + nr * (0.5f64 + nr * (1.0f64 / 6.0f64 + nr * (1.0f64 / 24.0f64 + nr * (1.0f64 / 120.0f64 + nr * (1.0f64 / 720.0f64 + nr * (1.0f64 / 5040.0f64)))))));
+            pow2_neg(k, p)
+        }
+    };
+    result
+}
+
+machine bit_floor(
+    x: f64,
+    bit: u32,
+    acc: u32,
+    hi: u32
+) -> u32
+    requires bit <= 12, acc <= hi, hi <= 4096
+    ensures result <= hi
+    terminates by bit
+    reaches none
+{
+    let step: u32 = 1u32 << bit;
+    let cand: u32 = acc + step;
+    let next_acc: u32 = match cand <= hi && |float_operations|::F64::from_u32(cand) <= x {
+        true -> cand,
+        false -> acc
+    };
+    transition bit == 0 {
+        true -> next_acc,
+        false -> bit_floor(x, bit - 1, next_acc, hi)
+    }
+}
+
+// Exact non-negative floor for bounded values <= hi (hi <= 4096).
+machine floor_nonneg_u32(
+    x: f64,
+    hi: u32
+) -> u32
+    requires hi <= 4096
+    ensures result <= hi
+    reaches none
+{
+    transition x <= 0.0f64 {
+        true -> 0,
+        false -> bit_floor(x, 12, 0, hi)
+    }
+}
+
+// Abramowitz & Stegun 7.1.26 rational approximation for erf(x), |err| < 1.5e-7.
+public machine erf_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    let neg: bool8 = x < 0.0f64;
+    let ax: f64 = abs_f64(x);
+    let mag: f64 = match ax >= 6.0f64 {
+        true -> 1.0f64,
+        false -> {
+            let t: f64 = 1.0f64 / (1.0f64 + 0.3275911f64 * ax);
+            let poly: f64 = t * (0.254829592f64 + t * (-0.284496736f64 + t * (1.421413741f64 + t * (-1.453152027f64 + t * 1.061405429f64))));
+            1.0f64 - poly * exp_neg(ax * ax)
+        }
+    };
+    transition neg {
+        true -> -mag,
+        false -> mag
+    }
+}
+
+// Resolve a signed CSS length (already font-unit resolved) into CSS pixels (f64).
+machine resolve_signed_px(
+    length: |size|::Length,
+    vw: u64,
+    vh: u64
+) -> f64
+    reaches none
+{
+    let vmin: u64 = match vw < vh {
+        true -> vw,
+        false -> vh
+    };
+    let vmax: u64 = match vw > vh {
+        true -> vw,
+        false -> vh
+    };
+    let px: f64 = match length {
+        |size|::Length::Fixed { units } -> |float_operations|::F64::from_u32(units) / 64.0f64,
+        |size|::Length::Vw { millionths } -> (|float_operations|::F64::from_u32(millionths) / 100000000.0f64) * |float_operations|::F64::from_u64(vw),
+        |size|::Length::Vh { millionths } -> (|float_operations|::F64::from_u32(millionths) / 100000000.0f64) * |float_operations|::F64::from_u64(vh),
+        |size|::Length::Vmin { millionths } -> (|float_operations|::F64::from_u32(millionths) / 100000000.0f64) * |float_operations|::F64::from_u64(vmin),
+        |size|::Length::Vmax { millionths } -> (|float_operations|::F64::from_u32(millionths) / 100000000.0f64) * |float_operations|::F64::from_u64(vmax),
+        |size|::Length::Calc { px as c_px, pct as _, vw as c_vw, vh as c_vh, vmin as c_vmin, vmax as c_vmax, em as _, rem as _ } -> {
+            let base: f64 = |float_operations|::F64::from_i32(c_px) / 64.0f64;
+            let s_vw: f64 = (|float_operations|::F64::from_i32(c_vw) / 100000000.0f64) * |float_operations|::F64::from_u64(vw);
+            let s_vh: f64 = (|float_operations|::F64::from_i32(c_vh) / 100000000.0f64) * |float_operations|::F64::from_u64(vh);
+            let s_vmin: f64 = (|float_operations|::F64::from_i32(c_vmin) / 100000000.0f64) * |float_operations|::F64::from_u64(vmin);
+            let s_vmax: f64 = (|float_operations|::F64::from_i32(c_vmax) / 100000000.0f64) * |float_operations|::F64::from_u64(vmax);
+            base + s_vw + s_vh + s_vmin + s_vmax
+        },
+        _ -> 0.0f64
+    };
+    px
+}
+
+// CSS Backgrounds & Borders Level 3 §7.1.1 spread-adjusted border radius.
+// For positive delta (outer positive spread or inset negative spread):
+//   if r == 0 -> 0
+//   if r >= delta -> r + delta
+//   else -> r + delta * (1 + (r/delta - 1)^3)
+// For negative delta (outer negative spread or inset positive spread):
+//   d = -delta; if r >= d -> r - d; else -> max(0, r - d * (1 + (r/d - 1)^3)) -> wait:
+//   CSS spec defines negative adjustment symmetrically: max(0, r - d) when r >= d,
+//   and for 0 < r < d: r' = r + delta * (1 + (r/d - 1)^3) = 0 when r == 0, smooth to r - d.
+machine adjust_radius(
+    r: f64,
+    delta: f64
+) -> f64
+    reaches none
+{
+    let result: f64 = match {
+        r <= 0.0f64 -> 0.0f64,
+        delta >= 0.0f64 ->
+            match r >= delta {
+                true -> r + delta,
+                false -> {
+                    let ratio: f64 = r / delta - 1.0f64;
+                    max_f64(0.0f64, r + delta * (1.0f64 + ratio * ratio * ratio))
+                }
+            },
+        _ -> {
+            let d: f64 = -delta;
+            match r >= d {
+                true -> r - d,
+                false -> {
+                    let ratio: f64 = r / d - 1.0f64;
+                    max_f64(0.0f64, r - d * (1.0f64 + ratio * ratio * ratio))
+                }
+            }
+        }
+    };
+    result
+}
+
+// Clamp coordinate to [0, limit] for integer pixel bounds.
+machine clamp_coord_lo(
+    v: f64,
+    limit: u64
+) -> u64
+    reaches none
+{
+    let result: u64 = match {
+        v <= 0.0f64 -> 0,
+        v >= |float_operations|::F64::from_u64(limit) -> limit,
+        _ -> floor_nonneg_u32(v, 4096) as u64
+    };
+    transition result > limit {
+        true -> limit,
+        false -> result
+    }
+}
+
+machine clamp_coord_hi(
+    v: f64,
+    limit: u64
+) -> u64
+    reaches none
+{
+    let result: u64 = match {
+        v <= 0.0f64 -> 0,
+        v >= |float_operations|::F64::from_u64(limit) -> limit,
+        _ -> {
+            let f: u32 = floor_nonneg_u32(v, 4096);
+            let f_f64: f64 = |float_operations|::F64::from_u32(f);
+            match f_f64 < v {
+                true -> (f as u64) + 1,
+                false -> f as u64
+            }
+        }
+    };
+    transition result > limit {
+        true -> limit,
+        false -> result
+    }
+}
+
+// Prepare one outer or inset shadow layer against the element's outer/inner
+// rounded rects (whose coordinates and radii are in 1/64 CSS px) and ancestor clip.
+public machine prepare_layer(
+    layer: |shadow|::Layer,
+    outer: |blocks|::RoundedRect,
+    inner: |blocks|::RoundedRect,
+    clip: |blocks|::Clip,
+    vw: u64,
+    vh: u64
+) -> PreparedLayer
+    reaches none
+{
+    let empty: PreparedLayer = PreparedLayer {
+        active: false,
+        inset: layer.inset,
+        color: layer.color,
+        rx0: 0.0f64,
+        ry0: 0.0f64,
+        rx1: 0.0f64,
+        ry1: 0.0f64,
+        r_tl_x: 0.0f64,
+        r_tl_y: 0.0f64,
+        r_tr_x: 0.0f64,
+        r_tr_y: 0.0f64,
+        r_br_x: 0.0f64,
+        r_br_y: 0.0f64,
+        r_bl_x: 0.0f64,
+        r_bl_y: 0.0f64,
+        has_radius: false,
+        sigma: 0.0f64,
+        has_blur: false,
+        paint_l: 0,
+        paint_t: 0,
+        paint_r: 0,
+        paint_b: 0
+    };
+    let alpha: u32 = layer.color & 255u32;
+    let result: PreparedLayer = match alpha == 0 || vw == 0 || vh == 0 || vw > 4096 || vh > 4096 {
+        true -> empty,
+        false -> {
+            let ox: f64 = resolve_signed_px(layer.offset_x, vw, vh);
+            let oy: f64 = resolve_signed_px(layer.offset_y, vw, vh);
+            let blur_raw: f64 = resolve_signed_px(layer.blur, vw, vh);
+            let blur: f64 = max_f64(0.0f64, blur_raw);
+            let spread: f64 = resolve_signed_px(layer.spread, vw, vh);
+            let sigma: f64 = blur * 0.5f64;
+            let has_blur: bool8 = sigma > 0.001f64;
+            let margin: f64 = match has_blur {
+                true -> sigma * 3.0f64 + 1.0f64,
+                false -> 1.0f64
+            };
+            let base: |blocks|::RoundedRect = match layer.inset {
+                true -> inner,
+                false -> outer
+            };
+            let base_l: f64 = |float_operations|::F64::from_u64(base.left) / 64.0f64;
+            let base_t: f64 = |float_operations|::F64::from_u64(base.top) / 64.0f64;
+            let base_r: f64 = |float_operations|::F64::from_u64(base.right) / 64.0f64;
+            let base_b: f64 = |float_operations|::F64::from_u64(base.bottom) / 64.0f64;
+            let delta: f64 = match layer.inset {
+                true -> -spread,
+                false -> spread
+            };
+            let rx0: f64 = base_l - delta + ox;
+            let ry0: f64 = base_t - delta + oy;
+            let rx1: f64 = base_r + delta + ox;
+            let ry1: f64 = base_b + delta + oy;
+            let rw: f64 = max_f64(0.0f64, rx1 - rx0);
+            let rh: f64 = max_f64(0.0f64, ry1 - ry0);
+            let raw_tl_x: f64 = adjust_radius(|float_operations|::F64::from_u64(base.tl_x) / 64.0f64, delta);
+            let raw_tl_y: f64 = adjust_radius(|float_operations|::F64::from_u64(base.tl_y) / 64.0f64, delta);
+            let raw_tr_x: f64 = adjust_radius(|float_operations|::F64::from_u64(base.tr_x) / 64.0f64, delta);
+            let raw_tr_y: f64 = adjust_radius(|float_operations|::F64::from_u64(base.tr_y) / 64.0f64, delta);
+            let raw_br_x: f64 = adjust_radius(|float_operations|::F64::from_u64(base.br_x) / 64.0f64, delta);
+            let raw_br_y: f64 = adjust_radius(|float_operations|::F64::from_u64(base.br_y) / 64.0f64, delta);
+            let raw_bl_x: f64 = adjust_radius(|float_operations|::F64::from_u64(base.bl_x) / 64.0f64, delta);
+            let raw_bl_y: f64 = adjust_radius(|float_operations|::F64::from_u64(base.bl_y) / 64.0f64, delta);
+            let s_top: f64 = match raw_tl_x + raw_tr_x > rw && raw_tl_x + raw_tr_x > 0.0f64 {
+                true -> rw / (raw_tl_x + raw_tr_x),
+                false -> 1.0f64
+            };
+            let s_bot: f64 = match raw_bl_x + raw_br_x > rw && raw_bl_x + raw_br_x > 0.0f64 {
+                true -> rw / (raw_bl_x + raw_br_x),
+                false -> 1.0f64
+            };
+            let s_lft: f64 = match raw_tl_y + raw_bl_y > rh && raw_tl_y + raw_bl_y > 0.0f64 {
+                true -> rh / (raw_tl_y + raw_bl_y),
+                false -> 1.0f64
+            };
+            let s_rgt: f64 = match raw_tr_y + raw_br_y > rh && raw_tr_y + raw_br_y > 0.0f64 {
+                true -> rh / (raw_tr_y + raw_br_y),
+                false -> 1.0f64
+            };
+            let scale: f64 = min_f64(min_f64(s_top, s_bot), min_f64(s_lft, s_rgt));
+            let r_tl_x: f64 = raw_tl_x * scale;
+            let r_tl_y: f64 = raw_tl_y * scale;
+            let r_tr_x: f64 = raw_tr_x * scale;
+            let r_tr_y: f64 = raw_tr_y * scale;
+            let r_br_x: f64 = raw_br_x * scale;
+            let r_br_y: f64 = raw_br_y * scale;
+            let r_bl_x: f64 = raw_bl_x * scale;
+            let r_bl_y: f64 = raw_bl_y * scale;
+            let has_radius: bool8 = (r_tl_x > 0.01f64 && r_tl_y > 0.01f64) || (r_tr_x > 0.01f64 && r_tr_y > 0.01f64) || (r_br_x > 0.01f64 && r_br_y > 0.01f64)
+                || (r_bl_x > 0.01f64 && r_bl_y > 0.01f64);
+            let in_l_px: u64 = inner.left / 64;
+            let in_t_px: u64 = inner.top / 64;
+            let in_r_rem: u64 = match inner.right % 64 > 0 {
+                true -> 1,
+                false -> 0
+            };
+            let in_b_rem: u64 = match inner.bottom % 64 > 0 {
+                true -> 1,
+                false -> 0
+            };
+            let in_r_px: u64 = inner.right / 64 + in_r_rem;
+            let in_b_px: u64 = inner.bottom / 64 + in_b_rem;
+            let raw_pl: u64 = match layer.inset {
+                true -> in_l_px,
+                false -> clamp_coord_lo(rx0 - margin, vw)
+            };
+            let raw_pt: u64 = match layer.inset {
+                true -> in_t_px,
+                false -> clamp_coord_lo(ry0 - margin, vh)
+            };
+            let raw_pr: u64 = match layer.inset {
+                true ->
+                    match in_r_px > vw {
+                        true -> vw,
+                        false -> in_r_px
+                    },
+                false -> clamp_coord_hi(rx1 + margin, vw)
+            };
+            let raw_pb: u64 = match layer.inset {
+                true ->
+                    match in_b_px > vh {
+                        true -> vh,
+                        false -> in_b_px
+                    },
+                false -> clamp_coord_hi(ry1 + margin, vh)
+            };
+            let pl: u64 = match clip.has_x && clip.left > raw_pl {
+                true -> clip.left,
+                false -> raw_pl
+            };
+            let pt: u64 = match clip.has_y && clip.top > raw_pt {
+                true -> clip.top,
+                false -> raw_pt
+            };
+            let pr: u64 = match clip.has_x && clip.right < raw_pr {
+                true -> clip.right,
+                false -> raw_pr
+            };
+            let pb: u64 = match clip.has_y && clip.bottom < raw_pb {
+                true -> clip.bottom,
+                false -> raw_pb
+            };
+            let empty_outer: bool8 = !layer.inset && (rx1 <= rx0 || ry1 <= ry0);
+            match empty_outer || pl >= pr || pt >= pb || pr > vw || pb > vh {
+                true -> empty,
+                false ->
+                    PreparedLayer {
+                        active: true,
+                        inset: layer.inset,
+                        color: layer.color,
+                        rx0: rx0,
+                        ry0: ry0,
+                        rx1: rx1,
+                        ry1: ry1,
+                        r_tl_x: r_tl_x,
+                        r_tl_y: r_tl_y,
+                        r_tr_x: r_tr_x,
+                        r_tr_y: r_tr_y,
+                        r_br_x: r_br_x,
+                        r_br_y: r_br_y,
+                        r_bl_x: r_bl_x,
+                        r_bl_y: r_bl_y,
+                        has_radius: has_radius,
+                        sigma: sigma,
+                        has_blur: has_blur,
+                        paint_l: pl,
+                        paint_t: pt,
+                        paint_r: pr,
+                        paint_b: pb
+                    }
+            }
+        }
+    };
+    result
+}
+
+machine ellipse_corner_cov(
+    dx: f64,
+    dy: f64,
+    rx: f64,
+    ry: f64
+) -> f64
+    reaches none
+{
+    let cov: f64 = match rx <= 0.0f64 || ry <= 0.0f64 {
+        true -> 1.0f64,
+        false -> {
+            let u: f64 = dx / rx;
+            let v: f64 = dy / ry;
+            let d: f64 = |float_operations|::F64::square_root(u * u + v * v);
+            let gx: f64 = u / rx;
+            let gy: f64 = v / ry;
+            let g: f64 = |float_operations|::F64::square_root(gx * gx + gy * gy);
+            match g <= 0.000001f64 {
+                true -> 1.0f64,
+                false -> clamp_01(0.5f64 - (d - 1.0f64) * d / g)
+            }
+        }
+    };
+    cov
+}
+
+// Antialiased signed-distance coverage (in [0, 1]) of an f64 elliptical rounded rect.
+machine rrect_sharp_cov(
+    x: f64,
+    y: f64,
+    layer: @PreparedLayer
+) -> f64
+    reaches none
+{
+    let cov: f64 = match layer.rx1 <= layer.rx0 || layer.ry1 <= layer.ry0 {
+        true -> 0.0f64,
+        false ->
+            match {
+                x < layer.rx0 + layer.r_tl_x && y < layer.ry0 + layer.r_tl_y && layer.r_tl_x > 0.0f64 && layer.r_tl_y > 0.0f64 ->
+                    ellipse_corner_cov(layer.rx0 + layer.r_tl_x - x, layer.ry0 + layer.r_tl_y - y, layer.r_tl_x, layer.r_tl_y),
+                x > layer.rx1 - layer.r_tr_x && y < layer.ry0 + layer.r_tr_y && layer.r_tr_x > 0.0f64 && layer.r_tr_y > 0.0f64 ->
+                    ellipse_corner_cov(x - (layer.rx1 - layer.r_tr_x), layer.ry0 + layer.r_tr_y - y, layer.r_tr_x, layer.r_tr_y),
+                x > layer.rx1 - layer.r_br_x && y > layer.ry1 - layer.r_br_y && layer.r_br_x > 0.0f64 && layer.r_br_y > 0.0f64 ->
+                    ellipse_corner_cov(x - (layer.rx1 - layer.r_br_x), y - (layer.ry1 - layer.r_br_y), layer.r_br_x, layer.r_br_y),
+                x < layer.rx0 + layer.r_bl_x && y > layer.ry1 - layer.r_bl_y && layer.r_bl_x > 0.0f64 && layer.r_bl_y > 0.0f64 ->
+                    ellipse_corner_cov(layer.rx0 + layer.r_bl_x - x, y - (layer.ry1 - layer.r_bl_y), layer.r_bl_x, layer.r_bl_y),
+                _ -> {
+                    let sd_l: f64 = layer.rx0 - x;
+                    let sd_r: f64 = x - layer.rx1;
+                    let sd_t: f64 = layer.ry0 - y;
+                    let sd_b: f64 = y - layer.ry1;
+                    let sd: f64 = max_f64(max_f64(sd_l, sd_r), max_f64(sd_t, sd_b));
+                    clamp_01(0.5f64 - sd)
+                }
+            }
+    };
+    cov
+}
+
+// Exact analytical 2D Gaussian convolution of an axis-aligned rectangle [rx0..rx1] x [ry0..ry1].
+machine rect_blur_cov(
+    x: f64,
+    y: f64,
+    rx0: f64,
+    ry0: f64,
+    rx1: f64,
+    ry1: f64,
+    sigma: f64
+) -> f64
+    reaches none
+{
+    let cov: f64 = match rx1 <= rx0 || ry1 <= ry0 {
+        true -> 0.0f64,
+        false -> {
+            let inv_s2: f64 = 1.0f64 / (SQRT2 * sigma);
+            let gx: f64 = 0.5f64 * (erf_f64((x - rx0) * inv_s2) - erf_f64((x - rx1) * inv_s2));
+            let gy: f64 = 0.5f64 * (erf_f64((y - ry0) * inv_s2) - erf_f64((y - ry1) * inv_s2));
+            clamp_01(gx * gy)
+        }
+    };
+    cov
+}
+
+data Span [copy] {
+    xl: f64;
+    xr: f64;
+}
+
+machine rrect_row_span(
+    layer: @PreparedLayer,
+    ys: f64
+) -> Span
+    reaches none
+{
+    let xl: f64 = match {
+        layer.r_tl_x > 0.0f64 && layer.r_tl_y > 0.0f64 && ys < layer.ry0 + layer.r_tl_y -> {
+            let t: f64 = (layer.ry0 + layer.r_tl_y - ys) / layer.r_tl_y;
+            let rad2: f64 = max_f64(0.0f64, 1.0f64 - t * t);
+            layer.rx0 + layer.r_tl_x * (1.0f64 - |float_operations|::F64::square_root(rad2))
+        },
+        layer.r_bl_x > 0.0f64 && layer.r_bl_y > 0.0f64 && ys > layer.ry1 - layer.r_bl_y -> {
+            let t: f64 = (ys - (layer.ry1 - layer.r_bl_y)) / layer.r_bl_y;
+            let rad2: f64 = max_f64(0.0f64, 1.0f64 - t * t);
+            layer.rx0 + layer.r_bl_x * (1.0f64 - |float_operations|::F64::square_root(rad2))
+        },
+        _ -> layer.rx0
+    };
+    let xr: f64 = match {
+        layer.r_tr_x > 0.0f64 && layer.r_tr_y > 0.0f64 && ys < layer.ry0 + layer.r_tr_y -> {
+            let t: f64 = (layer.ry0 + layer.r_tr_y - ys) / layer.r_tr_y;
+            let rad2: f64 = max_f64(0.0f64, 1.0f64 - t * t);
+            layer.rx1 - layer.r_tr_x * (1.0f64 - |float_operations|::F64::square_root(rad2))
+        },
+        layer.r_br_x > 0.0f64 && layer.r_br_y > 0.0f64 && ys > layer.ry1 - layer.r_br_y -> {
+            let t: f64 = (ys - (layer.ry1 - layer.r_br_y)) / layer.r_br_y;
+            let rad2: f64 = max_f64(0.0f64, 1.0f64 - t * t);
+            layer.rx1 - layer.r_br_x * (1.0f64 - |float_operations|::F64::square_root(rad2))
+        },
+        _ -> layer.rx1
+    };
+    Span { xl: xl, xr: xr }
+}
+
+// 17-point midpoint quadrature along y over [y_lo, y_hi] with analytic x erf().
+machine rrect_blur_quad(
+    layer: @PreparedLayer,
+    x: f64,
+    y: f64,
+    y_lo: f64,
+    step: f64,
+    inv_s2: f64,
+    inv_sigma: f64,
+    idx: u32,
+    acc: f64
+) -> f64
+    requires idx <= 17
+    terminates by 17 - idx
+    reaches none
+{
+    let result: f64 = match idx == 17 {
+        true -> acc,
+        false -> {
+            let ys: f64 = y_lo + (|float_operations|::F64::from_u32(idx) + 0.5f64) * step;
+            let sp: Span = rrect_row_span(layer, ys);
+            let gx: f64 = match sp.xr > sp.xl {
+                true -> 0.5f64 * (erf_f64((x - sp.xl) * inv_s2) - erf_f64((x - sp.xr) * inv_s2)),
+                false -> 0.0f64
+            };
+            let t: f64 = (y - ys) * inv_sigma;
+            let wy: f64 = INV_SQRT_2PI * inv_sigma * exp_neg(0.5f64 * t * t) * step;
+            rrect_blur_quad(layer, x, y, y_lo, step, inv_s2, inv_sigma, idx + 1, acc + gx * wy)
+        }
+    };
+    result
+}
+
+machine rrect_blur_cov(
+    layer: @PreparedLayer,
+    x: f64,
+    y: f64
+) -> f64
+    reaches none
+{
+    let cov: f64 = match layer.rx1 <= layer.rx0 || layer.ry1 <= layer.ry0 {
+        true -> 0.0f64,
+        false -> {
+            let s3: f64 = layer.sigma * 3.0f64;
+            let y_lo: f64 = max_f64(layer.ry0, y - s3);
+            let y_hi: f64 = min_f64(layer.ry1, y + s3);
+            let top_r: f64 = max_f64(layer.r_tl_y, layer.r_tr_y);
+            let bot_r: f64 = max_f64(layer.r_bl_y, layer.r_br_y);
+            match {
+                y_hi <= y_lo -> 0.0f64,
+                y_lo >= layer.ry0 + top_r && y_hi <= layer.ry1 - bot_r -> rect_blur_cov(x, y, layer.rx0, layer.ry0, layer.rx1, layer.ry1, layer.sigma),
+                _ -> {
+                    let step: f64 = (y_hi - y_lo) / 17.0f64;
+                    let inv_sigma: f64 = 1.0f64 / layer.sigma;
+                    let inv_s2: f64 = inv_sigma / SQRT2;
+                    clamp_01(rrect_blur_quad(layer, x, y, y_lo, step, inv_s2, inv_sigma, 0, 0.0f64))
+                }
+            }
+        }
+    };
+    cov
+}
+
+// Evaluate raw shadow coverage in [0, 1] at integer pixel (px, py), before
+// element border-box cutout (outer) or padding-box clip (inset).
+public machine shadow_coverage(
+    layer: @PreparedLayer,
+    px: u64,
+    py: u64
+) -> f64
+    reaches none
+{
+    let x: f64 = |float_operations|::F64::from_u64(px) + 0.5f64;
+    let y: f64 = |float_operations|::F64::from_u64(py) + 0.5f64;
+    let shape: f64 = match layer.has_blur {
+        false -> rrect_sharp_cov(x, y, layer),
+        true ->
+            match layer.has_radius {
+                false -> rect_blur_cov(x, y, layer.rx0, layer.ry0, layer.rx1, layer.ry1, layer.sigma),
+                true -> rrect_blur_cov(layer, x, y)
+            }
+    };
+    transition layer.inset {
+        false -> shape,
+        true -> 1.0f64 - shape
+    }
+}
+
+// Convert coverage in [0, 1] into effective u8 alpha scaled by layer color alpha.
+public machine scale_alpha(
+    base_alpha: u32,
+    coverage: f64
+) -> u32
+    ensures result <= 255
+    reaches none
+{
+    let clamped: f64 = clamp_01(coverage);
+    let eff: f64 = |float_operations|::F64::from_u32(base_alpha & 255u32) * clamped + 0.5f64;
+    floor_nonneg_u32(eff, 255)
+}

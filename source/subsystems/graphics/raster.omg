@@ -4,6 +4,9 @@ use subsystems/layout/lines.omg;
 use subsystems/css/computed.omg;
 use subsystems/layout/blocks.omg;
 use subsystems/graphics/gradient_paint.omg;
+use subsystems/graphics/shadow_paint.omg;
+use subsystems/css/shadow.omg;
+use {omega}/language/core/float/float_operations.omg;
 
 // Opaque RGB8 surface. Coordinates here use device pixels at scale one.
 // Premultiply once per fill, then scale the destination by (256-alpha)
@@ -1195,6 +1198,210 @@ machine rounded_gradient_box_rows(
     ok
 }
 
+machine has_shadow_kind(
+    shadow: |shadow|::BoxShadow,
+    want_inset: bool8,
+    idx: u64
+) -> bool8
+    requires idx <= 4
+    terminates by 4 - idx
+    reaches none
+{
+    let count: u64 = shadow.count as u64;
+    let found: bool8 = match !shadow.active || idx >= count || idx >= 4 {
+        true -> false,
+        false ->
+            match shadow.layers[idx].inset == want_inset {
+                true -> true,
+                false -> has_shadow_kind(shadow, want_inset, idx + 1)
+            }
+    };
+    found
+}
+
+machine blend_shadow_row(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    px: u64,
+    stop_x: u64,
+    layer: @|shadow_paint|::PreparedLayer,
+    outer: |blocks|::RoundedRect,
+    inner: |blocks|::RoundedRect,
+    clip_round: |blocks|::RoundedRect
+)
+    requires py <= 4096, px <= stop_x, stop_x <= width, width <= 4096
+    terminates by stop_x - px
+    reaches none
+{
+    let more: bool8 = px < stop_x;
+    match more {
+        true -> {
+            let box_mask: u32 = match layer.inset {
+                false ->
+                    match outer.has_radius {
+                        true -> 16u32 - |blocks|::pixel_rounded_coverage_16(px, py, outer),
+                        false -> {
+                            let ol: u64 = outer.left / 64;
+                            let ot: u64 = outer.top / 64;
+                            let or_px: u64 = outer.right / 64;
+                            let ob_px: u64 = outer.bottom / 64;
+                            match px >= ol && px < or_px && py >= ot && py < ob_px {
+                                true -> 0u32,
+                                false -> 16u32
+                            }
+                        }
+                    },
+                true ->
+                    match inner.has_radius {
+                        true -> |blocks|::pixel_rounded_coverage_16(px, py, inner),
+                        false -> {
+                            let il: u64 = inner.left / 64;
+                            let it: u64 = inner.top / 64;
+                            let ir: u64 = inner.right / 64;
+                            let ib: u64 = inner.bottom / 64;
+                            match px >= il && px < ir && py >= it && py < ib {
+                                true -> 16u32,
+                                false -> 0u32
+                            }
+                        }
+                    }
+            };
+            let clip_mask: u32 = match box_mask == 0u32 {
+                true -> 0u32,
+                false ->
+                    match clip_round.has_radius {
+                        true -> |blocks|::pixel_rounded_coverage_16(px, py, clip_round),
+                        false -> 16u32
+                    }
+            };
+            let mask256: u32 = box_mask * clip_mask;
+            match mask256 > 0u32 {
+                true -> {
+                    let raw_cov: f64 = |shadow_paint|::shadow_coverage(layer, px, py);
+                    let scaled_cov: f64 = match mask256 == 256u32 {
+                        true -> raw_cov,
+                        false -> raw_cov * (|float_operations|::F64::from_u32(mask256) / 256.0f64)
+                    };
+                    let eff_a: u32 = |shadow_paint|::scale_alpha(layer.color & 255u32, scaled_cov);
+                    let off: u64 = (py * width + px) * 3;
+                    match eff_a > 0u32 && off + 2 < pixels.length {
+                        true -> {
+                            let eff_rgba: u32 = (layer.color & 0xffffff00u32) | eff_a;
+                            let c: Color = premultiply(eff_rgba);
+                            pixels[off] = channel(c.red, pixels[off], c.scale);
+                            pixels[off + 1] = channel(c.green, pixels[off + 1], c.scale);
+                            pixels[off + 2] = channel(c.blue, pixels[off + 2], c.scale);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> blend_shadow_row(pixels, width, py, px + 1, stop_x, layer, outer, inner, clip_round),
+        false -> {}
+    }
+}
+
+machine blend_shadow_rows(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    stop_y: u64,
+    x0: u64,
+    x1: u64,
+    layer: @|shadow_paint|::PreparedLayer,
+    outer: |blocks|::RoundedRect,
+    inner: |blocks|::RoundedRect,
+    clip_round: |blocks|::RoundedRect
+)
+    requires py <= stop_y, stop_y <= 4096, x0 <= x1, x1 <= width, width <= 4096
+    terminates by stop_y - py
+    reaches none
+{
+    let more: bool8 = py < stop_y;
+    match more {
+        true -> {
+            blend_shadow_row(pixels, width, py, x0, x1, layer, outer, inner, clip_round);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> blend_shadow_rows(pixels, width, py + 1, stop_y, x0, x1, layer, outer, inner, clip_round),
+        false -> {}
+    }
+}
+
+machine paint_shadow_layers(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    shadow: |shadow|::BoxShadow,
+    remaining: u64,
+    want_inset: bool8,
+    outer: |blocks|::RoundedRect,
+    inner: |blocks|::RoundedRect,
+    clip: |blocks|::Clip
+)
+    requires width <= 4096, height <= 4096, remaining <= 4
+    terminates by remaining
+    reaches none
+{
+    let more: bool8 = remaining > 0;
+    match more {
+        true -> {
+            let idx: u64 = remaining - 1;
+            let layer: |shadow|::Layer = shadow.layers[idx];
+            match layer.inset == want_inset {
+                true -> {
+                    let prep: |shadow_paint|::PreparedLayer = |shadow_paint|::prepare_layer(layer, outer, inner, clip, width, height);
+                    match prep.active && prep.paint_l <= prep.paint_r && prep.paint_r <= width && prep.paint_t <= prep.paint_b && prep.paint_b <= height {
+                        true -> {
+                            blend_shadow_rows(pixels, width, prep.paint_t, prep.paint_b, prep.paint_l, prep.paint_r, @prep, outer, inner, clip.round);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> paint_shadow_layers(pixels, width, height, shadow, remaining - 1, want_inset, outer, inner, clip),
+        false -> {}
+    }
+}
+
+machine paint_box_shadows(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    box: |blocks|::Box,
+    style: |declarations|::Style,
+    outer: |blocks|::RoundedRect,
+    inner: |blocks|::RoundedRect,
+    want_inset: bool8
+)
+    requires width <= 4096, height <= 4096
+    reaches none
+{
+    let count: u64 = match style.box_shadow.count > 4 {
+        true -> 4,
+        false -> style.box_shadow.count as u64
+    };
+    match style.box_shadow.active && count > 0 {
+        true -> {
+            paint_shadow_layers(pixels, width, height, style.box_shadow, count, want_inset, outer, inner, box.clip);
+        },
+        false -> {}
+    };
+}
+
 machine paint_box_inner(
     pixels: @mutable [u8],
     width: u64,
@@ -1215,6 +1422,23 @@ machine paint_box_inner(
             let outer_r: u64 = far_edge(box.x, box.width);
             let outer_b: u64 = far_edge(box.y, box.height);
             let outer: |blocks|::RoundedRect = |blocks|::resolve_outer_rounded_rect(outer_l, outer_t, outer_r, outer_b, style, width, height);
+            let bt: u64 = (style.border_top_width / 64) as u64;
+            let br: u64 = (style.border_right_width / 64) as u64;
+            let bb: u64 = (style.border_bottom_width / 64) as u64;
+            let bl: u64 = (style.border_left_width / 64) as u64;
+            let has_border: bool8 = bt > 0 || br > 0 || bb > 0 || bl > 0;
+            let inner: |blocks|::RoundedRect = match has_border {
+                true -> |blocks|::inner_rounded_rect(outer, bt, br, bb, bl),
+                false -> outer
+            };
+            let has_outer_shadow: bool8 = has_shadow_kind(style.box_shadow, false, 0);
+            let has_inset_shadow: bool8 = has_shadow_kind(style.box_shadow, true, 0);
+            match has_outer_shadow {
+                true -> {
+                    paint_box_shadows(pixels, width, height, box, style, outer, inner, false);
+                },
+                false -> {}
+            };
             let has_grad: bool8 = include_bg && style.background_image.active;
             match !outer.has_radius {
                 true ->
@@ -1232,9 +1456,23 @@ machine paint_box_inner(
                                 outer_r,
                                 outer_b
                             ));
+                            match grad_ok && has_inset_shadow {
+                                true -> {
+                                    paint_box_shadows(pixels, width, height, box, style, outer, inner, true);
+                                },
+                                false -> {}
+                            };
                             grad_ok && paint_borders(pixels, width, height, box, style)
                         },
-                        false -> paint_borders(pixels, width, height, box, style)
+                        false -> {
+                            match has_inset_shadow {
+                                true -> {
+                                    paint_box_shadows(pixels, width, height, box, style, outer, inner, true);
+                                },
+                                false -> {}
+                            };
+                            paint_borders(pixels, width, height, box, style)
+                        }
                     },
                 false -> {
                     let cl: u64 = match box.clip.has_x && box.clip.left > outer_l {
@@ -1253,11 +1491,6 @@ machine paint_box_inner(
                         true -> box.clip.bottom,
                         false -> outer_b
                     };
-                    let bt: u64 = (style.border_top_width / 64) as u64;
-                    let br: u64 = (style.border_right_width / 64) as u64;
-                    let bb: u64 = (style.border_bottom_width / 64) as u64;
-                    let bl: u64 = (style.border_left_width / 64) as u64;
-                    let has_border: bool8 = bt > 0 || br > 0 || bb > 0 || bl > 0;
                     let bg_rgba: u32 = match include_bg {
                         true -> style.background,
                         false -> 0
@@ -1271,13 +1504,9 @@ machine paint_box_inner(
                     };
                     match {
                         cl >= width || ct >= height || cr <= cl || cb <= ct -> true,
-                        (bg_rgba & 255u32) == 0 && !has_grad && (!has_border || (bd_rgba & 255u32) == 0) -> true,
+                        (bg_rgba & 255u32) == 0 && !has_grad && !has_inset_shadow && (!has_border || (bd_rgba & 255u32) == 0) -> true,
                         _ -> {
                             let bg_color: Color = premultiply(bg_rgba);
-                            let inner: |blocks|::RoundedRect = match has_border {
-                                true -> |blocks|::inner_rounded_rect(outer, bt, br, bb, bl),
-                                false -> outer
-                            };
                             let x1: u64 = match cr > width {
                                 true -> width,
                                 false -> cr
@@ -1286,26 +1515,50 @@ machine paint_box_inner(
                                 true -> height,
                                 false -> cb
                             };
-                            match has_grad {
-                                true -> {
-                                    let prep: |gradient_paint|::Prepared = prepare_box_gradient(box, style, style, width, height);
-                                    match prep.active {
-                                        true ->
-                                            rounded_gradient_box_rows(
-                                                pixels,
-                                                width,
-                                                ct,
-                                                y1,
-                                                cl,
-                                                x1,
-                                                outer,
-                                                inner,
-                                                has_border,
-                                                box.clip.round,
-                                                bg_color,
-                                                bd_rgba,
-                                                @prep
-                                            ),
+                            match !has_inset_shadow {
+                                true ->
+                                    match has_grad {
+                                        true -> {
+                                            let prep: |gradient_paint|::Prepared = prepare_box_gradient(box, style, style, width, height);
+                                            match prep.active {
+                                                true ->
+                                                    rounded_gradient_box_rows(
+                                                        pixels,
+                                                        width,
+                                                        ct,
+                                                        y1,
+                                                        cl,
+                                                        x1,
+                                                        outer,
+                                                        inner,
+                                                        has_border,
+                                                        box.clip.round,
+                                                        bg_color,
+                                                        bd_rgba,
+                                                        @prep
+                                                    ),
+                                                false -> {
+                                                    let bo_color: Color = match has_border {
+                                                        true -> over_color(bd_rgba, bg_color),
+                                                        false -> bg_color
+                                                    };
+                                                    rounded_box_rows(
+                                                        pixels,
+                                                        width,
+                                                        ct,
+                                                        y1,
+                                                        cl,
+                                                        x1,
+                                                        outer,
+                                                        inner,
+                                                        has_border,
+                                                        box.clip.round,
+                                                        bg_color,
+                                                        bo_color
+                                                    )
+                                                }
+                                            }
+                                        },
                                         false -> {
                                             let bo_color: Color = match has_border {
                                                 true -> over_color(bd_rgba, bg_color),
@@ -1313,14 +1566,69 @@ machine paint_box_inner(
                                             };
                                             rounded_box_rows(pixels, width, ct, y1, cl, x1, outer, inner, has_border, box.clip.round, bg_color, bo_color)
                                         }
-                                    }
-                                },
+                                    },
                                 false -> {
-                                    let bo_color: Color = match has_border {
-                                        true -> over_color(bd_rgba, bg_color),
-                                        false -> bg_color
+                                    let bg_done: bool8 = match has_grad {
+                                        true -> {
+                                            let prep: |gradient_paint|::Prepared = prepare_box_gradient(box, style, style, width, height);
+                                            match prep.active {
+                                                true ->
+                                                    rounded_gradient_box_rows(
+                                                        pixels,
+                                                        width,
+                                                        ct,
+                                                        y1,
+                                                        cl,
+                                                        x1,
+                                                        outer,
+                                                        inner,
+                                                        false,
+                                                        box.clip.round,
+                                                        bg_color,
+                                                        0,
+                                                        @prep
+                                                    ),
+                                                false ->
+                                                    match (bg_rgba & 255u32) > 0u32 {
+                                                        true ->
+                                                            rounded_box_rows(
+                                                                pixels,
+                                                                width,
+                                                                ct,
+                                                                y1,
+                                                                cl,
+                                                                x1,
+                                                                outer,
+                                                                inner,
+                                                                false,
+                                                                box.clip.round,
+                                                                bg_color,
+                                                                bg_color
+                                                            ),
+                                                        false -> true
+                                                    }
+                                            }
+                                        },
+                                        false ->
+                                            match (bg_rgba & 255u32) > 0u32 {
+                                                true -> rounded_box_rows(pixels, width, ct, y1, cl, x1, outer, inner, false, box.clip.round, bg_color, bg_color),
+                                                false -> true
+                                            }
                                     };
-                                    rounded_box_rows(pixels, width, ct, y1, cl, x1, outer, inner, has_border, box.clip.round, bg_color, bo_color)
+                                    match bg_done {
+                                        false -> false,
+                                        true -> {
+                                            paint_box_shadows(pixels, width, height, box, style, outer, inner, true);
+                                            match has_border && (bd_rgba & 255u32) > 0u32 {
+                                                true -> {
+                                                    let clear_bg: Color = Color { red: 0, green: 0, blue: 0, scale: 256 };
+                                                    let bd_color: Color = premultiply(bd_rgba);
+                                                    rounded_box_rows(pixels, width, ct, y1, cl, x1, outer, inner, true, box.clip.round, clear_bg, bd_color)
+                                                },
+                                                false -> true
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
