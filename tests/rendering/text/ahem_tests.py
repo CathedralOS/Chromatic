@@ -67,6 +67,20 @@ class TextTests(unittest.TestCase):
 
     def test_fractional_origin(self):
         self.render(f'<div style="height:0.5px"></div><div style="{FONT}">X', status=65)
+        self.render(f'<div style="{FONT};padding-left:0.5px">X', status=65)
+        self.render(f'<div style="{FONT};padding-top:0.5px">X', status=65)
+
+    def test_padded_text_wrapping_and_offset(self):
+        # 60px border-box with 10px left/right padding leaves 40px content width,
+        # so "A B" (3 * 20px = 60px) wraps to two 20px lines (40px + 10px top/bottom = 60px).
+        source = f'<div style="{FONT};box-sizing:border-box;width:60px;padding:10px;background:#eeeeee;color:red">A B</div>'
+        self.assertIn(b"512 512 3840 3840 div\n", self.render(source))
+        pixels = decode(self.render(source, "png-ahem"), 800, 600)
+        # Padding area at (8, 8) is background #eeeeee; glyph A starts at (18, 18) in red.
+        self.assertEqual(pixels[(8 * 800 + 8) * 3:(8 * 800 + 8) * 3 + 3], bytes.fromhex("eeeeee"))
+        self.assertEqual(pixels[(18 * 800 + 18) * 3:(18 * 800 + 18) * 3 + 3], bytes.fromhex("ff0000"))
+        # Second line glyph B starts at (18, 38) in red.
+        self.assertEqual(pixels[(38 * 800 + 18) * 3:(38 * 800 + 18) * 3 + 3], bytes.fromhex("ff0000"))
 
 
 if __name__ == "__main__":

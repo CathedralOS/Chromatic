@@ -42,11 +42,34 @@ data FontSlot [copy] {
     specificity: u64;
 }
 
+public data BoxSizing [copy] {
+    case ContentBox;
+    case BorderBox;
+}
+
+data SpecifiedBoxSizing [copy] {
+    case Unset;
+    case Inherit;
+    case ContentBox;
+    case BorderBox;
+}
+
+data BoxSizingSlot [copy] {
+    value: SpecifiedBoxSizing;
+    important: bool8;
+    specificity: u64;
+}
+
 public data Winners [copy] {
     display: DisplaySlot;
+    box_sizing: BoxSizingSlot;
     font: FontSlot;
     width: Dimension;
     height: Dimension;
+    padding_top: Dimension;
+    padding_right: Dimension;
+    padding_bottom: Dimension;
+    padding_left: Dimension;
     foreground: Slot;
     background: Slot;
     rejected: bool8;
@@ -54,9 +77,14 @@ public data Winners [copy] {
 
 public data Style [copy] {
     display: Display;
+    box_sizing: BoxSizing;
     face: Face;
     width: |size|::Length;
     height: |size|::Length;
+    padding_top: u32;
+    padding_right: u32;
+    padding_bottom: u32;
+    padding_left: u32;
     foreground: u32;
     background: u32;
 }
@@ -64,6 +92,22 @@ public data Style [copy] {
 public data Result [copy] {
     style: Style;
     rejected: bool8;
+}
+
+machine apply_dimension(
+    slot: @mutable Dimension,
+    value: |size|::Specified,
+    important: bool8
+)
+    reaches none
+{
+    match slot.important && !important {
+        true -> {},
+        false -> {
+            slot.value = value;
+            slot.important = important;
+        }
+    };
 }
 
 machine dimension(
@@ -74,12 +118,28 @@ machine dimension(
     reaches none
 {
     let value: |size|::Specified = |size|::parse(token);
-    let ok: bool8 = match {
-        value in |size|::Specified::Invalid -> false,
-        slot.important && !important -> true,
-        _ -> {
-            slot.value = value;
-            slot.important = important;
+    let ok: bool8 = match value in |size|::Specified::Invalid {
+        true -> false,
+        false -> {
+            apply_dimension(slot, value, important);
+            true
+        }
+    };
+    ok
+}
+
+machine padding_side(
+    slot: @mutable Dimension,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: |size|::Specified = |size|::parse_padding(token);
+    let ok: bool8 = match value in |size|::Specified::Invalid {
+        true -> false,
+        false -> {
+            apply_dimension(slot, value, important);
             true
         }
     };
@@ -148,6 +208,47 @@ machine display(
     valid
 }
 
+machine box_sizing(
+    slot: @mutable BoxSizingSlot,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: SpecifiedBoxSizing = match {
+        equal(token, "content-box") || equal(token, "initial") || equal(token, "unset") -> SpecifiedBoxSizing::ContentBox,
+        equal(token, "border-box") -> SpecifiedBoxSizing::BorderBox,
+        equal(token, "inherit") -> SpecifiedBoxSizing::Inherit,
+        _ -> SpecifiedBoxSizing::Unset
+    };
+    let valid: bool8 = match {
+        value in SpecifiedBoxSizing::Unset -> false,
+        slot.important && !important -> true,
+        _ -> {
+            slot.value = value;
+            slot.important = important;
+            true
+        }
+    };
+    valid
+}
+
+machine apply_padding(
+    winners: @mutable Winners,
+    top: |size|::Specified,
+    right: |size|::Specified,
+    bottom: |size|::Specified,
+    left: |size|::Specified,
+    important: bool8
+)
+    reaches none
+{
+    apply_dimension(@mutable winners.padding_top, top, important);
+    apply_dimension(@mutable winners.padding_right, right, important);
+    apply_dimension(@mutable winners.padding_bottom, bottom, important);
+    apply_dimension(@mutable winners.padding_left, left, important);
+}
+
 machine priority(
     input: @[u8],
     start: u64
@@ -158,6 +259,85 @@ machine priority(
     let word: u64 = |syntax|::skip(input, start + 1);
     let stop: u64 = |syntax|::token_end(input, word);
     input[start] == 33 && equal(@input[word..stop], "important") && |syntax|::skip(input, stop) == input.length
+}
+
+// Expand 1 to 4 padding lengths atomically. CSS-wide keywords are valid
+// only as a single token. Reject any extra or malformed component value.
+machine padding_shorthand(
+    winners: @mutable Winners,
+    input: @[u8],
+    first: @[u8],
+    rest: u64
+) -> bool8
+    requires rest <= input.length
+    reaches none
+{
+    let ok: bool8 = match {
+        first.length == 0 -> false,
+        rest == input.length || input[rest] == 33 -> {
+            let important: bool8 = rest < input.length;
+            let v1: |size|::Specified = |size|::parse_padding(first);
+            match {
+                (v1 in |size|::Specified::Invalid) || (important && !priority(input, rest)) -> false,
+                _ -> {
+                    apply_padding(winners, v1, v1, v1, v1, important);
+                    true
+                }
+            }
+        },
+        _ -> {
+            let v1: |size|::Specified = |size|::parse_length(first);
+            let end2: u64 = |syntax|::value_end(input, rest);
+            let next2: u64 = |syntax|::skip(input, end2);
+            let v2: |size|::Specified = |size|::parse_length(@input[rest..end2]);
+            match {
+                (v1 in |size|::Specified::Invalid) || end2 == rest || (v2 in |size|::Specified::Invalid) -> false,
+                next2 == input.length || input[next2] == 33 -> {
+                    let important: bool8 = next2 < input.length;
+                    match important && !priority(input, next2) {
+                        true -> false,
+                        false -> {
+                            apply_padding(winners, v1, v2, v1, v2, important);
+                            true
+                        }
+                    }
+                },
+                _ -> {
+                    let end3: u64 = |syntax|::value_end(input, next2);
+                    let next3: u64 = |syntax|::skip(input, end3);
+                    let v3: |size|::Specified = |size|::parse_length(@input[next2..end3]);
+                    match {
+                        end3 == next2 || (v3 in |size|::Specified::Invalid) -> false,
+                        next3 == input.length || input[next3] == 33 -> {
+                            let important: bool8 = next3 < input.length;
+                            match important && !priority(input, next3) {
+                                true -> false,
+                                false -> {
+                                    apply_padding(winners, v1, v2, v3, v2, important);
+                                    true
+                                }
+                            }
+                        },
+                        _ -> {
+                            let end4: u64 = |syntax|::value_end(input, next3);
+                            let next4: u64 = |syntax|::skip(input, end4);
+                            let v4: |size|::Specified = |size|::parse_length(@input[next3..end4]);
+                            let important: bool8 = next4 < input.length;
+                            match {
+                                end4 == next3 || (v4 in |size|::Specified::Invalid) -> false,
+                                important && !priority(input, next4) -> false,
+                                _ -> {
+                                    apply_padding(winners, v1, v2, v3, v4, important);
+                                    true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
 }
 
 // Only the controlled 20px/20px shorthand is supported. Read the
@@ -221,10 +401,16 @@ machine declaration(
             let important: bool8 = rest < input.length;
             match {
                 equal(property, "font") -> fixture_font(@mutable winners.font, input, token, rest),
+                equal(property, "padding") -> padding_shorthand(winners, input, token, rest),
                 rest < input.length && !priority(input, rest) -> false,
                 equal(property, "display") -> display(@mutable winners.display, token, important),
+                equal(property, "box-sizing") -> box_sizing(@mutable winners.box_sizing, token, important),
                 equal(property, "width") -> dimension(@mutable winners.width, token, important),
                 equal(property, "height") -> dimension(@mutable winners.height, token, important),
+                equal(property, "padding-top") -> padding_side(@mutable winners.padding_top, token, important),
+                equal(property, "padding-right") -> padding_side(@mutable winners.padding_right, token, important),
+                equal(property, "padding-bottom") -> padding_side(@mutable winners.padding_bottom, token, important),
+                equal(property, "padding-left") -> padding_side(@mutable winners.padding_left, token, important),
                 equal(property, "color") -> assign(@mutable winners.foreground, token, important),
                 equal(property, "background-color") || equal(property, "background") -> assign(@mutable winners.background, token, important),
                 _ -> false
@@ -403,10 +589,22 @@ public machine cascade(
         },
         false -> {}
     };
+    let sizing: BoxSizingSlot = rule.box_sizing;
+    match !(sizing.value in SpecifiedBoxSizing::Unset) && outranks(sizing.important, specificity, winners.box_sizing.important, winners.box_sizing.specificity) {
+        true -> {
+            winners.box_sizing = sizing;
+            winners.box_sizing.specificity = specificity;
+        },
+        false -> {}
+    };
     offer_color(@mutable winners.foreground, rule.foreground, specificity);
     offer_color(@mutable winners.background, rule.background, specificity);
     offer_size(@mutable winners.width, rule.width, specificity);
     offer_size(@mutable winners.height, rule.height, specificity);
+    offer_size(@mutable winners.padding_top, rule.padding_top, specificity);
+    offer_size(@mutable winners.padding_right, rule.padding_right, specificity);
+    offer_size(@mutable winners.padding_bottom, rule.padding_bottom, specificity);
+    offer_size(@mutable winners.padding_left, rule.padding_left, specificity);
     let font: FontSlot = rule.font;
     match !(font.value in Face::Default) && outranks(font.important, specificity, winners.font.important, winners.font.specificity) {
         true -> {
@@ -432,15 +630,25 @@ public machine finish(
     let ok: bool8 = collect(winners, @mutable scan, input, 0, 0);
     let foreground: u32 = |color|::foreground(winners.foreground.value, parent.foreground, initial);
     let background: u32 = |color|::background(winners.background.value, parent.background, foreground);
+    let resolved_sizing: BoxSizing = match winners.box_sizing.value {
+        SpecifiedBoxSizing::BorderBox -> BoxSizing::BorderBox,
+        SpecifiedBoxSizing::Inherit -> parent.box_sizing,
+        _ -> BoxSizing::ContentBox
+    };
     Result {
         style: Style {
             display: winners.display.value,
+            box_sizing: resolved_sizing,
             face: match winners.font.value in Face::Default {
                 true -> parent.face,
                 false -> winners.font.value
             },
             width: |size|::resolve(winners.width.value, parent.width),
             height: |size|::resolve(winners.height.value, parent.height),
+            padding_top: |size|::resolve_zero(winners.padding_top.value, parent.padding_top),
+            padding_right: |size|::resolve_zero(winners.padding_right.value, parent.padding_right),
+            padding_bottom: |size|::resolve_zero(winners.padding_bottom.value, parent.padding_bottom),
+            padding_left: |size|::resolve_zero(winners.padding_left.value, parent.padding_left),
             foreground: foreground,
             background: background
         },

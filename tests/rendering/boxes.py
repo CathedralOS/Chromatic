@@ -90,6 +90,49 @@ class BlockTests(unittest.TestCase):
         source = DOCTYPE + "<div>" * 512 + "<div style=height:1px>"
         self.assertEqual(boxes(source)[2:], [["div", 512, 512, 50176, 64]] * 513)
 
+    def test_padding_and_box_sizing(self):
+        source = DOCTYPE + """
+            <div style="width:100px;padding:10px 20px;box-sizing:border-box">
+              <div style="height:15px"></div>
+            </div>
+            <div style="width:100px;height:40px;padding:2px 4px 6px 8px">
+              <div style="height:10px"></div>
+            </div>
+            <div style="width:10px;height:10px;padding:12px 15px;box-sizing:border-box">
+              <div style="height:5px"></div>
+            </div>
+            <div style="padding:4px 8px">
+              <div style="padding:inherit;height:10px"></div>
+            </div>"""
+        expected = [
+            ["html", 0, 0, 51200, 9536],
+            ["body", 512, 512, 50176, 8512],
+            ["div", 512, 512, 6400, 2240],
+            ["div", 1792, 1152, 3840, 960],
+            ["div", 512, 2752, 7168, 3072],
+            ["div", 1024, 2880, 6400, 640],
+            ["div", 512, 5824, 1920, 1536],
+            ["div", 1472, 6592, 0, 320],
+            ["div", 512, 7360, 50176, 1664],
+            ["div", 1024, 7616, 49152, 1152],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+        self.assertEqual(boxes(DOCTYPE + "<body style='padding:0 10px'>"), [
+            ["html", 0, 0, 51200, 512], ["body", 512, 512, 50176, 0],
+        ])
+        self.assertEqual(boxes(DOCTYPE + "<body style='padding:5px 0'>"), [
+            ["html", 0, 0, 51200, 1664], ["body", 512, 512, 50176, 640],
+        ])
+        self.assertEqual(boxes(DOCTYPE + "<html style='padding:10px'><body>"), [
+            ["html", 0, 0, 51200, 1792], ["body", 1152, 1152, 48896, 0],
+        ])
+        self.assertEqual(boxes(DOCTYPE + "<div style='width:10px'><div style='padding:0 20px;height:5px'>"), [
+            ["html", 0, 0, 51200, 1344], ["body", 512, 512, 50176, 320],
+            ["div", 512, 512, 640, 320], ["div", 512, 512, 2560, 320],
+        ])
+
     def test_unsupported(self):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
@@ -100,7 +143,11 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<link rel=stylesheet disabled type=text/plain>",
                        DOCTYPE + "<link rel=stylesheet>", DOCTYPE + "<link>", "<div>", "<!doctype svg>", DOCTYPE + "visible text",
                        DOCTYPE + "<span>", DOCTYPE + "<div hidden>", DOCTYPE + "<style>@media print{div{}}</style>",
-                       DOCTYPE + "<div style='margin:0'>", DOCTYPE + "<div style='height:20%'>"):
+                       DOCTYPE + "<div style='margin:0'>", DOCTYPE + "<div style='height:20%'>",
+                       DOCTYPE + "<div style='padding:-1px'>", DOCTYPE + "<div style='padding:auto'>",
+                       DOCTYPE + "<div style='padding:10%'>", DOCTYPE + "<div style='padding:inherit 5px'>",
+                       DOCTYPE + "<div style='padding:1px 2px 3px 4px 5px'>",
+                       DOCTYPE + "<div style='box-sizing:padding-box'>"):
             with self.subTest(source=source):
                 result = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT,
                              input=source.encode(), stdout=PIPE, timeout=5)

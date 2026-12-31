@@ -60,8 +60,23 @@ class BackgroundTests(unittest.TestCase):
         i = WIDTH * 9 + 8
         self.assertEqual(pixels, WHITE * i + BLUE + WHITE * (WIDTH * HEIGHT - i - 1))
 
+    def test_padding_and_box_sizing_paint(self):
+        pixels = paint("<div style='box-sizing:border-box;width:10px;height:8px;"
+                       "padding:2px 3px 1px 4px;background-color:blue'>"
+                       "<div style='height:3px;background-color:red'></div></div>")
+        # Outer blue box: x=[8,18), y=[8,16). Inner red box: x=[12,15), y=[10,13).
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(8, 16):
+            for x in range(8, 18):
+                color = RED if 10 <= y < 13 and 12 <= x < 15 else BLUE
+                offset = (y * WIDTH + x) * 3
+                expected[offset:offset + 3] = color
+        self.assertEqual(pixels, bytes(expected))
+
     def test_reject_without_output(self):
-        for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50%'>"):
+        for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50%'>",
+                       DOCTYPE + "<div style='padding:-2px'>",
+                       DOCTYPE + "<div style='box-sizing:invalid'>"):
             with self.subTest(source=source):
                 result = invoke(source)
                 self.assertEqual((result.returncode, result.stdout), (65, b""))
