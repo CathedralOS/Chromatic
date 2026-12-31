@@ -493,6 +493,10 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='opacity:50px'>",
                        DOCTYPE + "<div style='opacity:auto'>",
                        DOCTYPE + "<div style='opacity:0.5 0.5'>",
+                       DOCTYPE + "<div style='width:calc(10px+20px)'>",
+                       DOCTYPE + "<div style='width:calc(10px * 2px)'>",
+                       DOCTYPE + "<div style='width:calc(10px / 0)'>",
+                       DOCTYPE + "<div style='margin:calc(5px - 20px)'>",
                        DOCTYPE + "<body style='margin:0'>" + nested_layers + "</body>"):
             with self.subTest(source=source):
                 result = invoke(source)

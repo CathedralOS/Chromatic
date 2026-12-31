@@ -1,14 +1,33 @@
 use subsystems/css/syntax.omg;
+use subsystems/css/calc.omg;
+use subsystems/infra/ascii.omg;
 
 // The first layout path uses 64 subpixels per CSS pixel. Keep Auto
 // distinguishable from a definite zero until a containing block exists.
-// Relative units store millionths of 1%, 1vw, or 1vh up to MAX_RELATIVE.
+// Relative units store millionths of 1%, 1vw, 1vh, 1vmin, or 1vmax up to MAX_RELATIVE.
+// Calc stores a canonical linear combination of signed 1/64 CSS pixels and
+// signed millionths of 1% for each relative unit.
 public data Length [copy] {
     case Auto;
     case Fixed(units: u32);
     case Percent(millionths: u32);
     case Vw(millionths: u32);
     case Vh(millionths: u32);
+    case Vmin(millionths: u32);
+    case Vmax(millionths: u32);
+    case Calc(px: i32, pct: i32, vw: i32, vh: i32, vmin: i32, vmax: i32);
+}
+
+public machine has_percent(
+    length: Length
+) -> bool8
+    reaches none
+{
+    transition length {
+        Length::Percent { millionths as _ } -> true,
+        Length::Calc { pct,.. } -> pct != 0,
+        _ -> false
+    }
 }
 
 public data Specified [copy] {
@@ -20,9 +39,10 @@ public data Specified [copy] {
 // Blink's largest observed integral CSS px width on the pinned revision.
 const MAX_PX: u32 = 33554428;
 
-// Cap relative units at 4000% / 4000vw / 4000vh so scaled millionths fit in u32
-// and multiply safely by any layout coordinate <= 2147483647 without overflow.
+// Cap relative units at 4000% / 4000vw / 4000vh / 4000vmin / 4000vmax so scaled
+// millionths fit in u32 and multiply safely by any layout coordinate <= 2147483647.
 const MAX_RELATIVE: u32 = 4000;
+const MAX_CALC_REL: i64 = 2000000000;
 
 data Unit [copy] {
     case None;
@@ -30,6 +50,14 @@ data Unit [copy] {
     case Percent;
     case Vw;
     case Vh;
+    case Vmin;
+    case Vmax;
+    case Pt;
+    case Pc;
+    case In;
+    case Cm;
+    case Mm;
+    case Q;
 }
 
 data Decimal {
@@ -41,6 +69,80 @@ data Decimal {
     nonzero: bool8;
 }
 
+machine clamp_px_units(
+    units: u64
+) -> u32
+    reaches none
+{
+    let cap: u64 = (MAX_PX as u64) * 64;
+    let clamped: u32 = match units >= cap {
+        true -> MAX_PX * 64,
+        false -> units as u32
+    };
+    clamped
+}
+
+machine physical_units(
+    whole: u32,
+    millionths: u32,
+    unit: Unit
+) -> u32
+    requires millionths < 1000000
+    reaches none
+{
+    let units: u32 = match unit {
+        Unit::Px ->
+            match whole >= MAX_PX {
+                true -> MAX_PX * 64,
+                false -> whole * 64 + millionths / 15625
+            },
+        Unit::In ->
+            match whole >= 350000 {
+                true -> MAX_PX * 64,
+                false -> clamp_px_units((whole as u64) * 6144 + ((millionths as u64) * 6144) / 1000000)
+            },
+        Unit::Pc ->
+            match whole >= 2100000 {
+                true -> MAX_PX * 64,
+                false -> clamp_px_units((whole as u64) * 1024 + ((millionths as u64) * 1024) / 1000000)
+            },
+        Unit::Pt ->
+            match whole >= 25200000 {
+                true -> MAX_PX * 64,
+                false -> {
+                    let m: u64 = (whole as u64) * 1000000 + (millionths as u64);
+                    clamp_px_units((m * 256) / 3000000)
+                }
+            },
+        Unit::Cm ->
+            match whole >= 900000 {
+                true -> MAX_PX * 64,
+                false -> {
+                    let m: u64 = (whole as u64) * 1000000 + (millionths as u64);
+                    clamp_px_units((m * 307200) / 127000000)
+                }
+            },
+        Unit::Mm ->
+            match whole >= 9000000 {
+                true -> MAX_PX * 64,
+                false -> {
+                    let m: u64 = (whole as u64) * 1000000 + (millionths as u64);
+                    clamp_px_units((m * 30720) / 127000000)
+                }
+            },
+        Unit::Q ->
+            match whole >= 36000000 {
+                true -> MAX_PX * 64,
+                false -> {
+                    let m: u64 = (whole as u64) * 1000000 + (millionths as u64);
+                    clamp_px_units((m * 7680) / 127000000)
+                }
+            },
+        _ -> 0
+    };
+    units
+}
+
 machine finish(
     value: @Decimal,
     negative: bool8,
@@ -48,6 +150,8 @@ machine finish(
 ) -> Specified
     reaches none
 {
+    let is_physical: bool8 = (unit in Unit::Px) || (unit in Unit::Pt) || (unit in Unit::Pc) || (unit in Unit::In) || (unit in Unit::Cm) || (unit in Unit::Mm)
+        || (unit in Unit::Q);
     let result: Specified = match {
         !value.seen || (value.nonzero && negative) || value.millionths >= 1000000 -> Specified::Invalid,
         unit in Unit::None ->
@@ -55,13 +159,8 @@ machine finish(
                 true -> Specified::Invalid,
                 false -> Specified::Explicit { length: Length::Fixed { units: 0 } }
             },
-        unit in Unit::Px ->
-            match value.whole >= MAX_PX {
-                true -> Specified::Explicit { length: Length::Fixed { units: MAX_PX * 64 } },
-                false -> {
-                    let units: u32 = value.whole * 64 + value.millionths / 15625;
-                    Specified::Explicit { length: Length::Fixed { units: units } }
-                }
+        is_physical -> Specified::Explicit {
+                length: Length::Fixed { units: physical_units(value.whole, value.millionths, unit) }
             },
         value.whole > MAX_RELATIVE || (value.whole == MAX_RELATIVE && value.millionths > 0) -> Specified::Invalid,
         _ -> {
@@ -70,6 +169,8 @@ machine finish(
                 Unit::Percent -> Specified::Explicit { length: Length::Percent { millionths: scaled } },
                 Unit::Vw -> Specified::Explicit { length: Length::Vw { millionths: scaled } },
                 Unit::Vh -> Specified::Explicit { length: Length::Vh { millionths: scaled } },
+                Unit::Vmin -> Specified::Explicit { length: Length::Vmin { millionths: scaled } },
+                Unit::Vmax -> Specified::Explicit { length: Length::Vmax { millionths: scaled } },
                 _ -> Specified::Invalid
             }
         }
@@ -118,39 +219,151 @@ machine decimal(
     result
 }
 
+machine calc_to_specified(
+    val: |calc|::CalcVal,
+    clamp_negative_const: bool8
+) -> Specified
+    reaches none
+{
+    let has_rel: bool8 = val.pct != 0 || val.vw != 0 || val.vh != 0 || val.vmin != 0 || val.vmax != 0;
+    let max_px_i64: i64 = (MAX_PX as i64) * 64;
+    let result: Specified = match val.px < -1000000000000 || val.px > 1000000000000 {
+        true -> Specified::Invalid,
+        false -> {
+            let q: i64 = val.px / 1000000;
+            let r: i64 = val.px % 1000000;
+            let px_units: i64 = q * 64 + (r * 64) / 1000000;
+            match !has_rel {
+                true ->
+                    match {
+                        px_units < 0 ->
+                            match clamp_negative_const {
+                                true -> Specified::Explicit { length: Length::Fixed { units: 0 } },
+                                false -> Specified::Invalid
+                            },
+                        px_units >= max_px_i64 -> Specified::Explicit { length: Length::Fixed { units: MAX_PX * 64 } },
+                        _ -> Specified::Explicit { length: Length::Fixed { units: px_units as u32 } }
+                    },
+                false ->
+                    match px_units >= -max_px_i64 && px_units <= max_px_i64 && val.pct >= -MAX_CALC_REL && val.pct <= MAX_CALC_REL && val.vw >= -MAX_CALC_REL
+                            && val.vw <= MAX_CALC_REL && val.vh >= -MAX_CALC_REL && val.vh <= MAX_CALC_REL && val.vmin >= -MAX_CALC_REL && val.vmin <= MAX_CALC_REL
+                            && val.vmax >= -MAX_CALC_REL && val.vmax <= MAX_CALC_REL {
+                        true ->
+                            Specified::Explicit {
+                                length: Length::Calc {
+                                    px: px_units as i32,
+                                    pct: val.pct as i32,
+                                    vw: val.vw as i32,
+                                    vh: val.vh as i32,
+                                    vmin: val.vmin as i32,
+                                    vmax: val.vmax as i32
+                                }
+                            },
+                        false -> Specified::Invalid
+                    }
+            }
+        }
+    };
+    result
+}
+
+machine match_tail4(
+    input: @[u8],
+    word: @[u8]
+) -> bool8
+    requires word.length == 4
+    reaches none
+{
+    input.length >= 4 && |ascii|::lower(input[input.length - 4]) == word[0] && |ascii|::lower(input[input.length - 3]) == word[1] && |ascii|::lower(input[input.length - 2]) == word[2]
+        && |ascii|::lower(input[input.length - 1]) == word[3]
+}
+
+machine match_tail2(
+    input: @[u8],
+    a: u8,
+    b: u8
+) -> bool8
+    reaches none
+{
+    input.length >= 2 && |ascii|::lower(input[input.length - 2]) == a && |ascii|::lower(input[input.length - 1]) == b
+}
+
+machine numeric_mode(
+    input: @[u8],
+    clamp_negative_const: bool8
+) -> Specified
+    reaches none
+{
+    let result: Specified = match |calc|::starts_with_calc(input, 0) {
+        true ->
+            match |calc|::parse_length_calc(input) {
+                |calc|::ParseResult::Ready { val } -> calc_to_specified(val, clamp_negative_const),
+                |calc|::ParseResult::Invalid -> Specified::Invalid
+            },
+        false -> {
+            let length: u64 = input.length;
+            let percent: bool8 = length >= 1 && input[length - 1] == 37;
+            let q_unit: bool8 = length >= 1 && |ascii|::lower(input[length - 1]) == 113;
+            let vmin: bool8 = match_tail4(input, "vmin");
+            let vmax: bool8 = match_tail4(input, "vmax");
+            let px: bool8 = match_tail2(input, 112, 120);
+            let vw: bool8 = match_tail2(input, 118, 119);
+            let vh: bool8 = match_tail2(input, 118, 104);
+            let pt: bool8 = match_tail2(input, 112, 116);
+            let pc: bool8 = match_tail2(input, 112, 99);
+            let in_u: bool8 = match_tail2(input, 105, 110);
+            let cm: bool8 = match_tail2(input, 99, 109);
+            let mm: bool8 = match_tail2(input, 109, 109);
+            let unit: Unit = match {
+                vmin -> Unit::Vmin,
+                vmax -> Unit::Vmax,
+                percent -> Unit::Percent,
+                px -> Unit::Px,
+                vw -> Unit::Vw,
+                vh -> Unit::Vh,
+                pt -> Unit::Pt,
+                pc -> Unit::Pc,
+                in_u -> Unit::In,
+                cm -> Unit::Cm,
+                mm -> Unit::Mm,
+                q_unit -> Unit::Q,
+                _ -> Unit::None
+            };
+            let stop: u64 = match {
+                (vmin || vmax) && length >= 4 -> length - 4,
+                (percent || q_unit) && length >= 1 -> length - 1,
+                (px || vw || vh || pt || pc || in_u || cm || mm) && length >= 2 -> length - 2,
+                _ -> length
+            };
+            mutable value: Decimal;
+            value.scale = 100000;
+            match {
+                stop == 0 || stop > length -> Specified::Invalid,
+                input[0] == 43 || input[0] == 45 -> decimal(@mutable value, @input[..stop], 1, input[0] == 45, unit),
+                _ -> decimal(@mutable value, @input[..stop], 0, false, unit)
+            }
+        }
+    };
+    result
+}
+
 machine numeric(
     input: @[u8]
 ) -> Specified
     reaches none
 {
-    let length: u64 = input.length;
-    let percent: bool8 = length >= 1 && input[length - 1] == 37;
-    let px: bool8 = length >= 2 && (input[length - 2] == 80 || input[length - 2] == 112) && (input[length - 1] == 88 || input[length - 1] == 120);
-    let vw: bool8 = length >= 2 && (input[length - 2] == 86 || input[length - 2] == 118) && (input[length - 1] == 87 || input[length - 1] == 119);
-    let vh: bool8 = length >= 2 && (input[length - 2] == 86 || input[length - 2] == 118) && (input[length - 1] == 72 || input[length - 1] == 104);
-    let unit: Unit = match {
-        percent -> Unit::Percent,
-        px -> Unit::Px,
-        vw -> Unit::Vw,
-        vh -> Unit::Vh,
-        _ -> Unit::None
-    };
-    let stop: u64 = match {
-        percent && length >= 1 -> length - 1,
-        (px || vw || vh) && length >= 2 -> length - 2,
-        _ -> length
-    };
-    mutable value: Decimal;
-    value.scale = 100000;
-    let result: Specified = match {
-        stop == 0 || stop > length -> Specified::Invalid,
-        input[0] == 43 || input[0] == 45 -> decimal(@mutable value, @input[..stop], 1, input[0] == 45, unit),
-        _ -> decimal(@mutable value, @input[..stop], 0, false, unit)
-    };
-    result
+    numeric_mode(input, true)
 }
 
-// One unescaped token for a non-negative length, percentage, or unitless zero.
+machine numeric_margin(
+    input: @[u8]
+) -> Specified
+    reaches none
+{
+    numeric_mode(input, false)
+}
+
+// One unescaped token for a non-negative length, percentage, calc(), or unitless zero.
 public machine parse_length(
     input: @[u8]
 ) -> Specified
@@ -159,7 +372,7 @@ public machine parse_length(
     numeric(input)
 }
 
-// One unescaped token for a padding side. Rejects auto and negative lengths.
+// One unescaped token for a padding side. Rejects auto and negative bare lengths.
 public machine parse_padding(
     input: @[u8]
 ) -> Specified
@@ -205,7 +418,7 @@ public machine parse(
 
 // One unescaped token for max-width or max-height. Accepts none (represented as
 // Length::Auto = unbounded), CSS-wide keywords, or a nonnegative length/percentage.
-// Rejects auto and negative lengths.
+// Rejects auto and negative bare lengths.
 public machine parse_max(
     input: @[u8]
 ) -> Specified
@@ -240,19 +453,51 @@ public machine resolve(
     }
 }
 
-machine finish_border(
-    value: @Decimal,
-    negative: bool8,
-    unit: bool8
+machine snap_border_micro(
+    px_micro: i64
 ) -> Specified
     reaches none
 {
     let result: Specified = match {
-        !value.seen || (value.nonzero && (negative || !unit)) -> Specified::Invalid,
+        px_micro <= 0 -> Specified::Explicit { length: Length::Fixed { units: 0 } },
+        px_micro < 1000000 -> Specified::Explicit { length: Length::Fixed { units: 64 } },
+        _ -> {
+            let whole: u64 = (px_micro / 1000000) as u64;
+            match whole >= (MAX_PX as u64) {
+                true -> Specified::Explicit { length: Length::Fixed { units: MAX_PX * 64 } },
+                false -> Specified::Explicit { length: Length::Fixed { units: (whole as u32) * 64 } }
+            }
+        }
+    };
+    result
+}
+
+machine finish_border(
+    value: @Decimal,
+    negative: bool8,
+    unit: Unit
+) -> Specified
+    reaches none
+{
+    let has_unit: bool8 = !(unit in Unit::None);
+    let result: Specified = match {
+        !value.seen || (value.nonzero && (negative || !has_unit)) || value.millionths >= 1000000 -> Specified::Invalid,
         !value.nonzero -> Specified::Explicit { length: Length::Fixed { units: 0 } },
-        value.whole == 0 -> Specified::Explicit { length: Length::Fixed { units: 64 } },
-        value.whole >= MAX_PX -> Specified::Explicit { length: Length::Fixed { units: MAX_PX * 64 } },
-        _ -> Specified::Explicit { length: Length::Fixed { units: value.whole * 64 } }
+        unit in Unit::Px ->
+            match {
+                value.whole == 0 -> Specified::Explicit { length: Length::Fixed { units: 64 } },
+                value.whole >= MAX_PX -> Specified::Explicit { length: Length::Fixed { units: MAX_PX * 64 } },
+                _ -> Specified::Explicit { length: Length::Fixed { units: value.whole * 64 } }
+            },
+        _ -> {
+            let px_u: u32 = physical_units(value.whole, value.millionths, unit);
+            let whole_px: u32 = px_u / 64;
+            match {
+                whole_px == 0 -> Specified::Explicit { length: Length::Fixed { units: 64 } },
+                whole_px >= MAX_PX -> Specified::Explicit { length: Length::Fixed { units: MAX_PX * 64 } },
+                _ -> Specified::Explicit { length: Length::Fixed { units: whole_px * 64 } }
+            }
+        }
     };
     result
 }
@@ -262,7 +507,7 @@ machine decimal_border(
     input: @[u8],
     cursor: u64,
     negative: bool8,
-    unit: bool8
+    unit: Unit
 ) -> Specified
     requires cursor <= input.length
     terminates by input.length - cursor
@@ -280,11 +525,15 @@ machine decimal_border(
             let digit: u32 = (input[cursor] - 48) as u32;
             value.seen = true;
             value.nonzero = value.nonzero || digit != 0;
-            match !value.dot && value.whole < MAX_PX {
-                true -> {
+            match {
+                !value.dot && value.whole < MAX_PX -> {
                     value.whole = value.whole * 10 + digit;
                 },
-                false -> {}
+                value.dot && value.scale > 0 && value.scale <= 100000 && value.millionths < 1000000 -> {
+                    value.millionths = value.millionths + digit * value.scale;
+                    value.scale = value.scale / 10;
+                },
+                _ -> {}
             };
             decimal_border(value, input, cursor + 1, negative, unit)
         }
@@ -297,23 +546,54 @@ machine numeric_border(
 ) -> Specified
     reaches none
 {
-    let length: u64 = input.length;
-    let px: bool8 = length >= 2 && (input[length - 2] == 80 || input[length - 2] == 112) && (input[length - 1] == 88 || input[length - 1] == 120);
-    let stop: u64 = match px && length >= 2 {
-        true -> length - 2,
-        false -> length
-    };
-    mutable value: Decimal;
-    let result: Specified = match {
-        stop == 0 || stop > length -> Specified::Invalid,
-        input[0] == 43 || input[0] == 45 -> decimal_border(@mutable value, @input[..stop], 1, input[0] == 45, px),
-        _ -> decimal_border(@mutable value, @input[..stop], 0, false, px)
+    let result: Specified = match |calc|::starts_with_calc(input, 0) {
+        true ->
+            match |calc|::parse_length_calc(input) {
+                |calc|::ParseResult::Ready { val } ->
+                    match val.pct != 0 || val.vw != 0 || val.vh != 0 || val.vmin != 0 || val.vmax != 0 {
+                        true -> Specified::Invalid,
+                        false -> snap_border_micro(val.px)
+                    },
+                |calc|::ParseResult::Invalid -> Specified::Invalid
+            },
+        false -> {
+            let length: u64 = input.length;
+            let q_unit: bool8 = length >= 1 && |ascii|::lower(input[length - 1]) == 113;
+            let px: bool8 = match_tail2(input, 112, 120);
+            let pt: bool8 = match_tail2(input, 112, 116);
+            let pc: bool8 = match_tail2(input, 112, 99);
+            let in_u: bool8 = match_tail2(input, 105, 110);
+            let cm: bool8 = match_tail2(input, 99, 109);
+            let mm: bool8 = match_tail2(input, 109, 109);
+            let unit: Unit = match {
+                px -> Unit::Px,
+                pt -> Unit::Pt,
+                pc -> Unit::Pc,
+                in_u -> Unit::In,
+                cm -> Unit::Cm,
+                mm -> Unit::Mm,
+                q_unit -> Unit::Q,
+                _ -> Unit::None
+            };
+            let stop: u64 = match {
+                q_unit && length >= 1 -> length - 1,
+                (px || pt || pc || in_u || cm || mm) && length >= 2 -> length - 2,
+                _ -> length
+            };
+            mutable value: Decimal;
+            value.scale = 100000;
+            match {
+                stop == 0 || stop > length -> Specified::Invalid,
+                input[0] == 43 || input[0] == 45 -> decimal_border(@mutable value, @input[..stop], 1, input[0] == 45, unit),
+                _ -> decimal_border(@mutable value, @input[..stop], 0, false, unit)
+            }
+        }
     };
     result
 }
 
 // Non-keyword border width component: thin (1px), medium (3px), thick (5px),
-// or a nonnegative px length / unitless zero snapped to integer CSS pixels.
+// or a nonnegative physical length / constant calc() / unitless zero snapped to integer CSS pixels.
 public machine parse_border_component(
     input: @[u8]
 ) -> Specified
@@ -398,21 +678,21 @@ public machine resolve_border_width(
     result
 }
 
-// One component inside a multi-value margin shorthand: auto or nonnegative px / 0.
+// One component inside a multi-value margin shorthand: auto or nonnegative length/percentage/calc.
 public machine parse_margin_component(
     input: @[u8]
 ) -> Specified
     reaches none
 {
     let result: Specified = match input.length <= 4 {
-        false -> numeric(input),
+        false -> numeric_margin(input),
         true -> {
             mutable lower: [u8; 4];
             let length: u64 = |syntax|::fold(input, @mutable lower[..input.length], 0);
             let word: @[u8] = @lower[..length];
             match word == "auto" {
                 true -> Specified::Explicit { length: Length::Auto },
-                false -> numeric(input)
+                false -> numeric_margin(input)
             }
         }
     };
@@ -426,7 +706,7 @@ public machine parse_margin(
     reaches none
 {
     let result: Specified = match input.length <= 7 {
-        false -> numeric(input),
+        false -> numeric_margin(input),
         true -> {
             mutable lower: [u8; 7];
             let length: u64 = |syntax|::fold(input, @mutable lower[..input.length], 0);
@@ -435,7 +715,7 @@ public machine parse_margin(
                 word == "inherit" -> Specified::Inherit,
                 word == "initial" || word == "unset" -> Specified::Explicit { length: Length::Fixed { units: 0 } },
                 word == "auto" -> Specified::Explicit { length: Length::Auto },
-                _ -> numeric(input)
+                _ -> numeric_margin(input)
             }
         }
     };
