@@ -18,6 +18,10 @@ public data Kind [copy] {
     case CatchEnter;
     case CatchEnd;
     case FinallyEnd;
+    case SwitchEnter;
+    case SwitchCase;
+    case SwitchDefault;
+    case SwitchEnd;
 }
 
 public data Span [copy] {
@@ -65,6 +69,19 @@ data TryEntry [copy] {
     enter_slot: u64;
 }
 
+data SwitchEntry [copy] {
+    depth: u64;
+    enter_slot: u64;
+    dispatch_jump_slot: u64;
+    has_first_case: bool8;
+    first_case_pc: u64;
+    has_prev_case: bool8;
+    prev_case_slot: u64;
+    has_default: bool8;
+    default_pc: u64;
+    break_base: u64;
+}
+
 public data Writer {
     enabled: bool8;
     result: Result;
@@ -73,6 +90,7 @@ public data Writer {
     start: u64;
     binding_start: u64;
     awaiting_condition: bool8;
+    awaiting_case_expr: bool8;
     awaiting_for_init: bool8;
     awaiting_for_test: bool8;
     awaiting_for_update: bool8;
@@ -93,6 +111,8 @@ public data Writer {
     pending_catch_stop: u64;
     awaiting_finally: bool8;
     finally_try_slot: u64;
+    pending_switch_enter: u64;
+    pending_switch_jump: u64;
     consequent_depth: [u64; 128];
     consequent_branch: [u64; 128];
     consequent_count: u64;
@@ -103,6 +123,8 @@ public data Writer {
     loop_count: u64;
     tries: [TryEntry; 128];
     try_count: u64;
+    switches: [SwitchEntry; 128];
+    switch_count: u64;
     breaks: [u64; 256];
     break_count: u64;
     continues: [u64; 256];
@@ -381,6 +403,24 @@ machine push_try(
     };
 }
 
+machine push_switch(
+    writer: @mutable Writer,
+    entry: SwitchEntry
+)
+    reaches none
+{
+    let used: u64 = writer.switch_count;
+    match used < writer.switches.length {
+        true -> {
+            writer.switches[used] = entry;
+            writer.switch_count = used + 1;
+        },
+        false -> {
+            writer.result = Result::Limit;
+        }
+    };
+}
+
 // A statement can end at the same transition that starts another.
 // Stop at the end of the previous token, before intervening trivia.
 // Keep recognizing after a lowering failure so syntax errors win.
@@ -406,11 +446,42 @@ public machine advance(
     let for_update_starts: bool8 = next in |grammar|::Phase::ForUpdate;
     let for_body_starts: bool8 = next in |grammar|::Phase::ForBody;
     let after_try_starts: bool8 = next in |grammar|::Phase::AfterTry;
+    let switch_block_starts: bool8 = next in |grammar|::Phase::SwitchBlock;
+    let case_expr_starts: bool8 = next in |grammar|::Phase::CaseExpr;
+    let default_colon_starts: bool8 = next in |grammar|::Phase::DefaultColon;
     match writer.result in Result::Ready {
         true -> {
             // 1. Close any active expression, throw, init, or condition span.
             match {
-                writer.active && (begins || ends || (next in |grammar|::Phase::Binding) || do_while_starts || for_test_starts || after_try_starts) -> {
+                writer.active && (writer.kind in Kind::SwitchCase) && ends -> {
+                    let case_slot: u64 = emit(writer, spans, Span { kind: Kind::SwitchCase, start: writer.start, stop: previous_end, target: 0 });
+                    writer.active = false;
+                    let used_sw: u64 = writer.switch_count;
+                    match (writer.result in Result::Ready) && used_sw > 0 && used_sw <= writer.switches.length {
+                        true -> {
+                            match writer.switches[used_sw - 1].has_first_case {
+                                false -> {
+                                    writer.switches[used_sw - 1].has_first_case = true;
+                                    writer.switches[used_sw - 1].first_case_pc = case_slot;
+                                },
+                                true -> {
+                                    patch_target(spans, writer.switches[used_sw - 1].prev_case_slot, case_slot);
+                                }
+                            };
+                            writer.switches[used_sw - 1].has_prev_case = true;
+                            writer.switches[used_sw - 1].prev_case_slot = case_slot;
+                        },
+                        false -> {}
+                    };
+                },
+                writer.active && switch_block_starts -> {
+                    let enter_slot: u64 = emit(writer, spans, Span { kind: Kind::SwitchEnter, start: writer.start, stop: previous_end, target: 0 });
+                    let jump_slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
+                    writer.pending_switch_enter = enter_slot;
+                    writer.pending_switch_jump = jump_slot;
+                    writer.active = false;
+                },
+                writer.active && (begins || ends || (next in |grammar|::Phase::Binding) || do_while_starts || for_test_starts || after_try_starts || case_expr_starts || default_colon_starts) -> {
                     _ = emit(writer, spans, Span { kind: writer.kind, start: writer.start, stop: previous_end, target: 0 });
                     writer.active = false;
                 },
@@ -555,10 +626,10 @@ public machine advance(
                             _ = emit(writer, spans, Span { kind: Kind::Clear, start: 0, stop: 0, target: 0 });
                             writer.pending_loop_head = current_count(writer);
                         },
-                        begins && (next in |grammar|::Phase::Jump) -> {
+                        begins && ((next in |grammar|::Phase::Break) || (next in |grammar|::Phase::Continue)) -> {
                             let used_loops: u64 = writer.loop_count;
                             match {
-                                raw == "break" -> {
+                                next in |grammar|::Phase::Break -> {
                                     let slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
                                     match writer.result in Result::Ready {
                                         true -> {
@@ -567,7 +638,7 @@ public machine advance(
                                         false -> {}
                                     };
                                 },
-                                raw == "continue" && used_loops > 0 && used_loops <= writer.loops.length -> {
+                                (next in |grammar|::Phase::Continue) && used_loops > 0 && used_loops <= writer.loops.length -> {
                                     let top: LoopEntry = writer.loops[used_loops - 1];
                                     match top.kind {
                                         LoopKind::While -> {
@@ -599,6 +670,47 @@ public machine advance(
                             writer.awaiting_condition = true;
                             writer.condition_kind = Kind::LoopBack;
                         },
+                        (phase in |grammar|::Phase::Switch) && raw == "(" -> {
+                            writer.awaiting_condition = true;
+                            writer.condition_kind = Kind::SwitchEnter;
+                        },
+                        (phase in |grammar|::Phase::SwitchBlock) && raw == "{" ->
+                            match blocks < 0xffffffffffffffff {
+                                true -> {
+                                    push_switch(
+                                        writer,
+                                        SwitchEntry {
+                                            depth: blocks + 1,
+                                            enter_slot: writer.pending_switch_enter,
+                                            dispatch_jump_slot: writer.pending_switch_jump,
+                                            has_first_case: false,
+                                            first_case_pc: 0,
+                                            has_prev_case: false,
+                                            prev_case_slot: 0,
+                                            has_default: false,
+                                            default_pc: 0,
+                                            break_base: writer.break_count
+                                        }
+                                    );
+                                },
+                                false -> {
+                                    writer.result = Result::Limit;
+                                }
+                            },
+                        case_expr_starts -> {
+                            writer.awaiting_case_expr = true;
+                        },
+                        (phase in |grammar|::Phase::DefaultColon) && raw == ":" -> {
+                            let def_slot: u64 = emit(writer, spans, Span { kind: Kind::SwitchDefault, start: 0, stop: 0, target: 0 });
+                            let used_sw: u64 = writer.switch_count;
+                            match (writer.result in Result::Ready) && used_sw > 0 && used_sw <= writer.switches.length {
+                                true -> {
+                                    writer.switches[used_sw - 1].has_default = true;
+                                    writer.switches[used_sw - 1].default_pc = def_slot;
+                                },
+                                false -> {}
+                            };
+                        },
                         (phase in |grammar|::Phase::For) && raw == "(" -> {
                             writer.awaiting_for_init = true;
                             writer.pending_has_test = false;
@@ -629,6 +741,12 @@ public machine advance(
                             writer.awaiting_condition = false;
                             writer.active = true;
                             writer.kind = writer.condition_kind;
+                            writer.start = start;
+                        },
+                        writer.awaiting_case_expr -> {
+                            writer.awaiting_case_expr = false;
+                            writer.active = true;
+                            writer.kind = Kind::SwitchCase;
                             writer.start = start;
                         },
                         writer.awaiting_for_init -> {
@@ -792,6 +910,7 @@ public machine advance(
                             let used: u64 = writer.consequent_count;
                             let used_loops: u64 = writer.loop_count;
                             let used_tries: u64 = writer.try_count;
+                            let used_switches: u64 = writer.switch_count;
                             match {
                                 used > 0 && used <= writer.consequent_depth.length && writer.consequent_depth[used - 1] == blocks -> {
                                     let branch_slot: u64 = writer.consequent_branch[used - 1];
@@ -845,6 +964,30 @@ public machine advance(
                                     _ = emit(writer, spans, Span { kind: Kind::FinallyEnd, start: 0, stop: 0, target: 0 });
                                     patch_target(spans, top.enter_slot, current_count(writer));
                                 },
+                                used_switches > 0 && used_switches <= writer.switches.length && writer.switches[used_switches - 1].depth == blocks -> {
+                                    let top: SwitchEntry = writer.switches[used_switches - 1];
+                                    writer.switch_count = used_switches - 1;
+                                    let end_slot: u64 = emit(writer, spans, Span { kind: Kind::SwitchEnd, start: 0, stop: 0, target: 0 });
+                                    let after_switch: u64 = current_count(writer);
+                                    let fallback_pc: u64 = match top.has_default {
+                                        true -> top.default_pc,
+                                        false -> end_slot
+                                    };
+                                    let dispatch_pc: u64 = match top.has_first_case {
+                                        true -> top.first_case_pc,
+                                        false -> fallback_pc
+                                    };
+                                    patch_target(spans, top.enter_slot, after_switch);
+                                    patch_target(spans, top.dispatch_jump_slot, dispatch_pc);
+                                    match top.has_prev_case {
+                                        true -> {
+                                            patch_target(spans, top.prev_case_slot, fallback_pc);
+                                        },
+                                        false -> {}
+                                    };
+                                    let open_breaks: u64 = writer.break_count;
+                                    patch_breaks(writer, spans, top.break_base, after_switch, open_breaks);
+                                },
                                 _ -> {
                                     let after_block: u64 = current_count(writer);
                                     let open_jumps: u64 = writer.jump_count;
@@ -883,7 +1026,7 @@ public machine advance(
                             writer.kind = Kind::Throw;
                             writer.start = start;
                         },
-                        !begins || ends || (next in |grammar|::Phase::Throw) || (next in |grammar|::Phase::If) || (next in |grammar|::Phase::While) || (next in |grammar|::Phase::Do) || (next in |grammar|::Phase::For) || (next in |grammar|::Phase::Try) || (next in |grammar|::Phase::Catch) || (next in |grammar|::Phase::Finally) || (next in |grammar|::Phase::Jump) || (next in |grammar|::Phase::Alternative) || (next in |grammar|::Phase::Binding) -> {},
+                        !begins || ends || after_try_starts || do_while_starts || (next in |grammar|::Phase::Throw) || (next in |grammar|::Phase::If) || (next in |grammar|::Phase::While) || (next in |grammar|::Phase::Do) || (next in |grammar|::Phase::For) || (next in |grammar|::Phase::Try) || (next in |grammar|::Phase::Catch) || (next in |grammar|::Phase::Finally) || (next in |grammar|::Phase::Switch) || (next in |grammar|::Phase::CaseExpr) || (next in |grammar|::Phase::DefaultColon) || (next in |grammar|::Phase::Break) || (next in |grammar|::Phase::Continue) || (next in |grammar|::Phase::Alternative) || (next in |grammar|::Phase::Binding) -> {},
                         _ -> {
                             writer.active = true;
                             writer.kind = Kind::Expression;

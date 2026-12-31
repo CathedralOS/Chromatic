@@ -213,6 +213,34 @@ def controls():
     yield "try {}", ["invalid", 6]
     yield "try {} catch ({a}) {}", ["unsupported", 14]
     yield "try { missing; } catch (e) { 1; }", ["unsupported", 6]
+    yield "1; switch (2) {}", "undefined"
+    yield "1; switch (2) { case 3: 4; }", "undefined"
+    yield "1; switch (2) { case 2: ; }", "undefined"
+    yield "1; switch (2) { case 2: 5; break; }", pack(">d", 5).hex()
+    yield "1; switch (2) { case 2: 5; case 3: ; }", pack(">d", 5).hex()
+    yield "switch (2) { case 1: 10; break; case 2: 20; break; case 3: 30; }", pack(">d", 20).hex()
+    yield "var r = 0; switch (1) { case 1: r += 1; case 2: r += 10; case 3: r += 100; break; case 4: r += 1000; } r;", pack(">d", 111).hex()
+    yield "var r = ''; switch (2) { default: r += 'd'; case 1: r += '1'; case 2: r += '2'; case 3: r += '3'; } r;", "s:" + "23".encode("utf-16be").hex()
+    yield "var r = ''; switch (9) { default: r += 'd'; case 1: r += '1'; case 2: r += '2'; } r;", "s:" + "d12".encode("utf-16be").hex()
+    yield "var r = ''; switch (9) { case 1: r += '1'; default: r += 'd'; case 2: r += '2'; break; case 3: r += '3'; } r;", "s:" + "d2".encode("utf-16be").hex()
+    yield "var log = ''; switch (2) { case (log += '1', 1): log += 'A'; case (log += '2', 2): log += 'B'; case (log += '3', 3): log += 'C'; } log;", "s:" + "12BC".encode("utf-16be").hex()
+    yield "var log = ''; switch (9) { default: log += 'D'; case (log += '1', 1): log += 'A'; case (log += '2', 2): log += 'B'; } log;", "s:" + "12DAB".encode("utf-16be").hex()
+    yield "switch (NaN) { case NaN: 1; break; default: 2; }", pack(">d", 2).hex()
+    yield "switch (-0) { case +0: 'zero'; break; default: 'no'; }", "s:" + "zero".encode("utf-16be").hex()
+    yield "switch (1) { case '1': 'str'; break; case true: 'bool'; break; case 1: 'num'; break; }", "s:" + "num".encode("utf-16be").hex()
+    yield "var s = 'he' + 'llo'; switch (s) { case 'world': 1; break; case 'hel' + 'lo': 2; break; default: 3; }", pack(">d", 2).hex()
+    yield "var f = true; switch (20) { case f ? 10 : 20: 'a'; break; case !f ? 10 : 20: 'b'; break; }", "s:" + "b".encode("utf-16be").hex()
+    yield "var r = ''; switch (1) { case 1: r += 'a'; switch (2) { case 2: r += 'b'; break; case 3: r += 'X'; } r += 'c'; case 2: r += 'd'; } r;", "s:" + "abcd".encode("utf-16be").hex()
+    yield "var sum = 0; for (var i = 0; i < 5; i += 1) { switch (i) { case 1: continue; case 3: break; default: sum += i; } sum += 10; } sum;", pack(">d", 46).hex()
+    yield "var log = ''; switch (1) { case 1: try { log += 't'; break; } finally { log += 'f'; } log += 'X'; case 2: log += '2'; } log;", "s:" + "tf".encode("utf-16be").hex()
+    yield "switch (1) { case 1: try { 'saved' + '!'; break; } finally { 'drop' + '?'; } }", "s:" + "saved!".encode("utf-16be").hex()
+    yield "var log = ''; switch (1) { case 1: try { switch (2) { case 2: throw 'boom'; } } catch (e) { log += e; } case 2: log += '+fall'; } log;", "s:" + "boom+fall".encode("utf-16be").hex()
+    yield "var log = ''; for (var i = 0; i < 3; i += 1) { switch (i) { case 1: try { log += 'c'; continue; } finally { log += 'f'; } default: log += 'd'; } log += '.'; } log;", "s:" + "d.cfd.".encode("utf-16be").hex()
+    yield "var before = typeof v; switch (0) { case 1: var v = 42; } before + ':' + v;", "s:" + "undefined:undefined".encode("utf-16be").hex()
+    yield "switch (x) { default: default: }", ["invalid", 22]
+    yield "switch (x) { case 1: continue; }", ["invalid", 29]
+    yield "switch (1) { case 1: let a = 1; }", ["unsupported", 25]
+    yield "switch (missing) { case 1: 2; }", ["unsupported", 8]
     for source, value in [
         ("throw undefined", "undefined"), ("throw null", "null"),
         ("throw false", "false"), ("throw /**/ true", "true"),
