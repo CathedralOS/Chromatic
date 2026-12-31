@@ -63,8 +63,7 @@ machine record_scope_step(
 ) -> |scopes|::Outcome
     reaches none
 {
-    let single_arrow: bool8 = (next in |grammar|::Phase::ArrowArrow) && !((phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam)
-        || (phase in |grammar|::Phase::ArrowParamSep) || (phase in |grammar|::Phase::ArrowRestClose));
+    let single_arrow: bool8 = (next in |grammar|::Phase::ArrowArrow) && raw != ")";
     let outcome: |scopes|::Outcome = match {
         (phase in |grammar|::Phase::FunctionName) && (next in |grammar|::Phase::FunctionOpen) -> |scopes|::declare_function(scopes, raw, strict),
         (phase in |grammar|::Phase::FuncExprName) && (next in |grammar|::Phase::FunctionOpen) -> |scopes|::stage_func_expr(scopes, true, raw),
@@ -77,6 +76,7 @@ machine record_scope_step(
         (phase in |grammar|::Phase::FunctionParam) && (next in |grammar|::Phase::FunctionParamSep) -> |scopes|::stage_function_param(scopes, raw, strict, false),
         ((phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam)) && (next in |grammar|::Phase::ArrowParamSep) ->
             |scopes|::stage_function_param(scopes, raw, strict, true),
+        ((phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::ArrowParamSep)) && raw == "=" -> |scopes|::stage_param_default(scopes),
         ((phase in |grammar|::Phase::FunctionRestParam) && (next in |grammar|::Phase::FunctionRestClose)) || ((phase in |grammar|::Phase::ArrowRestParam) && (next in |grammar|::Phase::ArrowRestClose)) ->
             |scopes|::stage_function_rest_param(scopes, raw, strict),
         (phase in |grammar|::Phase::ArrowArrow) && (next in |grammar|::Phase::ArrowExprBody) -> {
@@ -137,7 +137,12 @@ machine scan_paren_arrow<const Read: |lex|::NameReader, const Check: |names|::Lo
     cursor: u64,
     strict: bool8,
     paren_depth: u64,
+    bracket_depth: u64,
+    brace_depth: u64,
+    template_mask: u64,
     expect_param: bool8,
+    in_default: bool8,
+    default_has_tok: bool8,
     rest_state: u8,
     regexp_ok: bool8,
     has_unsupported: bool8,
@@ -147,12 +152,30 @@ machine scan_paren_arrow<const Read: |lex|::NameReader, const Check: |names|::Lo
     terminates by input.length - cursor
     reaches none
 {
-    let goal: |punct|::Goal = match regexp_ok {
-        true -> |punct|::Goal::RegExp,
-        false -> |punct|::Goal::Div
+    let in_template: bool8 = brace_depth > 0 && brace_depth <= 64 && ((template_mask >>(brace_depth - 1)) & 1) == 1;
+    let goal: |punct|::Goal = match {
+        regexp_ok && in_template -> |punct|::Goal::RegExpOrTemplateTail,
+        regexp_ok -> |punct|::Goal::RegExp,
+        in_template -> |punct|::Goal::TemplateTail,
+        _ -> |punct|::Goal::Div
     };
     let tok: |lex|::Token = |lex|::scan_with::<Read, Check>(input, cursor, |trivia|::Goal::Script, goal, strict);
     let raw: @[u8] = @input[tok.start..tok.next];
+    let is_tmpl_head: bool8 = match tok.kind {
+        |lex|::Kind::Template { form, cooking as _ } -> form in |templates|::Form::Head,
+        _ -> false
+    };
+    let is_tmpl_mid: bool8 = match tok.kind {
+        |lex|::Kind::Template { form, cooking as _ } -> form in |templates|::Form::Middle,
+        _ -> false
+    };
+    let is_tmpl_tail: bool8 = match tok.kind {
+        |lex|::Kind::Template { form, cooking as _ } -> form in |templates|::Form::Tail,
+        _ -> false
+    };
+    let next_re_expr: bool8 = raw == "[" || raw == "{" || raw == "(" || raw == "," || raw == "=" || raw == "?" || raw == ":" || |operators|::prefix(raw)
+        || |operators|::update(raw) || |operators|::precedence(raw) > 0;
+    let nested: bool8 = paren_depth > 1 || bracket_depth > 0 || brace_depth > 0;
     let head: |grammar|::ArrowHead = match {
         (tok.kind in |lex|::Kind::End) || (tok.kind in |lex|::Kind::Invalid) || (tok.kind in |lex|::Kind::Unsupported) || tok.next <= cursor ->
             |grammar|::ArrowHead::None,
@@ -163,45 +186,260 @@ machine scan_paren_arrow<const Read: |lex|::NameReader, const Check: |names|::Lo
                 false -> |grammar|::ArrowHead::None,
                 true ->
                     match {
-                        has_invalid || rest_state == 1 -> |grammar|::ArrowHead::Invalid,
+                        has_invalid || rest_state == 1 || bracket_depth > 0 || brace_depth > 0 || (in_default && !default_has_tok) ->
+                            |grammar|::ArrowHead::Invalid,
                         has_unsupported -> |grammar|::ArrowHead::Unsupported,
                         _ -> |grammar|::ArrowHead::Paren
                     }
             }
         },
-        paren_depth > 1 ->
+        nested ->
             match {
                 raw == "(" ->
                     match paren_depth >= 64 {
                         true -> |grammar|::ArrowHead::None,
                         false -> scan_paren_arrow::<Read,
-                        Check>(input, tok.next, strict, paren_depth + 1, false, 0, true, has_unsupported, has_invalid)
+                        Check>(
+                            input,
+                            tok.next,
+                            strict,
+                            paren_depth + 1,
+                            bracket_depth,
+                            brace_depth,
+                            template_mask,
+                            expect_param,
+                            in_default,
+                            default_has_tok,
+                            rest_state,
+                            true,
+                            has_unsupported,
+                            has_invalid
+                        )
                     },
-                raw == ")" -> scan_paren_arrow::<Read,
-                Check>(input, tok.next, strict, paren_depth - 1, false, 0, false, has_unsupported, has_invalid), _ -> {
-                    let next_re: bool8 = raw == "[" || raw == "{" || raw == "," || raw == "=" || raw == "?" || raw == ":" || |operators|::prefix(raw)
-                        || |operators|::update(raw) || |operators|::precedence(raw) > 0;
-                    scan_paren_arrow::<Read, Check>(input, tok.next, strict, paren_depth, false, 0, next_re, has_unsupported, has_invalid)
-                }
+                raw == ")" ->
+                    match paren_depth > 1 {
+                        true -> scan_paren_arrow::<Read,
+                        Check>(input, tok.next, strict, paren_depth - 1, bracket_depth, brace_depth, template_mask, expect_param, in_default, default_has_tok, rest_state, false, has_unsupported, has_invalid), false ->
+                            |grammar|::ArrowHead::None
+                    },
+                raw == "[" ->
+                    match bracket_depth >= 64 {
+                        true -> |grammar|::ArrowHead::None,
+                        false -> scan_paren_arrow::<Read,
+                        Check>(
+                            input,
+                            tok.next,
+                            strict,
+                            paren_depth,
+                            bracket_depth + 1,
+                            brace_depth,
+                            template_mask,
+                            expect_param,
+                            in_default,
+                            default_has_tok,
+                            rest_state,
+                            true,
+                            has_unsupported,
+                            has_invalid
+                        )
+                    },
+                raw == "]" ->
+                    match bracket_depth > 0 {
+                        true -> scan_paren_arrow::<Read,
+                        Check>(input, tok.next, strict, paren_depth, bracket_depth - 1, brace_depth, template_mask, expect_param, in_default, default_has_tok, rest_state, false, has_unsupported, has_invalid), false ->
+                            scan_paren_arrow::<Read,
+                        Check>(
+                            input,
+                            tok.next,
+                            strict,
+                            paren_depth,
+                            bracket_depth,
+                            brace_depth,
+                            template_mask,
+                            expect_param,
+                            in_default,
+                            default_has_tok,
+                            rest_state,
+                            false,
+                            has_unsupported,
+                            true
+                        )
+                    },
+                is_tmpl_head ->
+                    match brace_depth >= 64 {
+                        true -> |grammar|::ArrowHead::None,
+                        false -> {
+                            let next_mask: u64 = template_mask | (1 << brace_depth);
+                            scan_paren_arrow::<Read, Check>(
+                                input,
+                                tok.next,
+                                strict,
+                                paren_depth,
+                                bracket_depth,
+                                brace_depth + 1,
+                                next_mask,
+                                expect_param,
+                                in_default,
+                                default_has_tok,
+                                rest_state,
+                                true,
+                                has_unsupported,
+                                has_invalid
+                            )
+                        }
+                    },
+                is_tmpl_mid -> scan_paren_arrow::<Read,
+                Check>(input, tok.next, strict, paren_depth, bracket_depth, brace_depth, template_mask, expect_param, in_default, default_has_tok, rest_state, true, has_unsupported, has_invalid), is_tmpl_tail ->
+                    match brace_depth > 0 && brace_depth <= 64 {
+                        true -> {
+                            let next_mask: u64 = template_mask & (0xffffffffffffffff ^ (1 << (brace_depth - 1)));
+                            scan_paren_arrow::<Read, Check>(
+                                input,
+                                tok.next,
+                                strict,
+                                paren_depth,
+                                bracket_depth,
+                                brace_depth - 1,
+                                next_mask,
+                                expect_param,
+                                in_default,
+                                default_has_tok,
+                                rest_state,
+                                false,
+                                has_unsupported,
+                                has_invalid
+                            )
+                        },
+                        false -> scan_paren_arrow::<Read,
+                        Check>(
+                            input,
+                            tok.next,
+                            strict,
+                            paren_depth,
+                            bracket_depth,
+                            brace_depth,
+                            template_mask,
+                            expect_param,
+                            in_default,
+                            default_has_tok,
+                            rest_state,
+                            false,
+                            has_unsupported,
+                            true
+                        )
+                    },
+                raw == "{" ->
+                    match brace_depth >= 64 {
+                        true -> |grammar|::ArrowHead::None,
+                        false -> {
+                            let next_mask: u64 = template_mask & (0xffffffffffffffff ^ (1 << brace_depth));
+                            scan_paren_arrow::<Read, Check>(
+                                input,
+                                tok.next,
+                                strict,
+                                paren_depth,
+                                bracket_depth,
+                                brace_depth + 1,
+                                next_mask,
+                                expect_param,
+                                in_default,
+                                default_has_tok,
+                                rest_state,
+                                true,
+                                has_unsupported,
+                                has_invalid
+                            )
+                        }
+                    },
+                raw == "}" ->
+                    match brace_depth > 0 && brace_depth <= 64 {
+                        true -> {
+                            let next_mask: u64 = template_mask & (0xffffffffffffffff ^ (1 << (brace_depth - 1)));
+                            scan_paren_arrow::<Read, Check>(
+                                input,
+                                tok.next,
+                                strict,
+                                paren_depth,
+                                bracket_depth,
+                                brace_depth - 1,
+                                next_mask,
+                                expect_param,
+                                in_default,
+                                default_has_tok,
+                                rest_state,
+                                false,
+                                has_unsupported,
+                                has_invalid
+                            )
+                        },
+                        false -> scan_paren_arrow::<Read,
+                        Check>(
+                            input,
+                            tok.next,
+                            strict,
+                            paren_depth,
+                            bracket_depth,
+                            brace_depth,
+                            template_mask,
+                            expect_param,
+                            in_default,
+                            default_has_tok,
+                            rest_state,
+                            false,
+                            has_unsupported,
+                            true
+                        )
+                    },
+                _ -> scan_paren_arrow::<Read,
+                Check>(
+                    input,
+                    tok.next,
+                    strict,
+                    paren_depth,
+                    bracket_depth,
+                    brace_depth,
+                    template_mask,
+                    expect_param,
+                    in_default,
+                    default_has_tok,
+                    rest_state,
+                    next_re_expr,
+                    has_unsupported,
+                    has_invalid
+                )
+            },
+        in_default ->
+            match {
+                raw == "," -> scan_paren_arrow::<Read,
+                Check>(input, tok.next, strict, 1, 0, 0, 0, true, false, false, 0, true, has_unsupported, has_invalid || !default_has_tok), raw == "(" ->
+                    scan_paren_arrow::<Read,
+                Check>(input, tok.next, strict, 2, 0, 0, 0, false, true, true, 0, true, has_unsupported, has_invalid), raw == "[" -> scan_paren_arrow::<Read,
+                Check>(input, tok.next, strict, 1, 1, 0, 0, false, true, true, 0, true, has_unsupported, has_invalid), is_tmpl_head -> scan_paren_arrow::<Read,
+                Check>(input, tok.next, strict, 1, 0, 1, 1, false, true, true, 0, true, has_unsupported, has_invalid), raw == "{" -> scan_paren_arrow::<Read,
+                Check>(input, tok.next, strict, 1, 0, 1, 0, false, true, true, 0, true, has_unsupported, has_invalid), raw == "]" || raw == "}" ->
+                    scan_paren_arrow::<Read,
+                Check>(input, tok.next, strict, 1, 0, 0, 0, false, true, true, 0, false, has_unsupported, true), _ -> scan_paren_arrow::<Read,
+                Check>(input, tok.next, strict, 1, 0, 0, 0, false, true, true, 0, next_re_expr, has_unsupported, has_invalid)
             },
         raw == "(" -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 2, false, 0, true, has_unsupported, has_invalid || !has_unsupported), has_unsupported -> {
-            let next_re: bool8 = raw == "[" || raw == "{" || raw == "," || raw == "=" || raw == "?" || raw == ":" || |operators|::prefix(raw)
-                || |operators|::update(raw) || |operators|::precedence(raw) > 0;
-            scan_paren_arrow::<Read, Check>(input, tok.next, strict, 1, false, 0, next_re, true, has_invalid)
-        },
-        rest_state == 2 -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 2, false, false, true), rest_state == 1 && (raw == "[" || raw == "{") -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 0, true, true, false), rest_state == 1 && (tok.kind in |lex|::Kind::Identifier) -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 2, false, false, has_invalid), rest_state == 1 -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 2, false, false, true), expect_param && raw == "..." -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 1, false, false, has_invalid), expect_param && (raw == "[" || raw == "{") -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 0, true, true, false), expect_param && (tok.kind in |lex|::Kind::Identifier) -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 0, false, false, has_invalid), expect_param -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 0, false, false, true), raw == "," -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, true, 0, true, false, has_invalid), raw == "=" -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 0, true, true, has_invalid), _ -> scan_paren_arrow::<Read,
-        Check>(input, tok.next, strict, 1, false, 0, false, false, true)
+        Check>(input, tok.next, strict, 2, 0, 0, 0, false, false, false, 0, true, has_unsupported, has_invalid || !has_unsupported), has_unsupported ->
+            scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, next_re_expr, true, has_invalid), rest_state == 2 -> scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 2, false, false, true), rest_state == 1 && (raw == "[" || raw == "{") ->
+            scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, true, true, false), rest_state == 1 && (tok.kind in |lex|::Kind::Identifier) ->
+            scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 2, false, false, has_invalid), rest_state == 1 -> scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 2, false, false, true), expect_param && raw == "..." -> scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 1, false, false, has_invalid), expect_param && (raw == "[" || raw == "{") ->
+            scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, true, true, false), expect_param && (tok.kind in |lex|::Kind::Identifier) ->
+            scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, false, false, has_invalid), expect_param -> scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, false, false, true), raw == "," -> scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, true, false, false, 0, true, false, has_invalid), raw == "=" -> scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, true, false, 0, true, false, has_invalid), _ -> scan_paren_arrow::<Read,
+        Check>(input, tok.next, strict, 1, 0, 0, 0, false, false, false, 0, false, false, true)
     };
     head
 }
@@ -232,7 +470,7 @@ machine peek_arrow_head<const Read: |lex|::NameReader, const Check: |names|::Loo
             }
         },
         raw == "(" -> scan_paren_arrow::<Read,
-        Check>(input, token.next, strict, 1, true, 0, true, false, false), _ -> |grammar|::ArrowHead::None
+        Check>(input, token.next, strict, 1, 0, 0, 0, true, false, false, 0, true, false, false), _ -> |grammar|::ArrowHead::None
     };
     head
 }
@@ -615,6 +853,8 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                                     false -> {
                                         match writer.enabled {
                                             true -> {
+                                                let closing_param_default: bool8 = !in_func_header && (enclosure in |grammar|::Enclosure::ParamDefault)
+                                                    && (raw == "," || raw == ")");
                                                 |list|::advance(
                                                     writer,
                                                     spans,
@@ -626,6 +866,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                                                     phase,
                                                     next,
                                                     raw == "}" && closing_fn_expr,
+                                                    closing_param_default,
                                                     body_state.strict
                                                 );
                                             },

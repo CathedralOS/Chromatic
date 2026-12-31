@@ -41,6 +41,11 @@ data FunctionFrame [copy] {
     saved_after_catch: bool8;
 }
 
+data PendingFuncMeta [copy] {
+    is_expr: bool8;
+    is_arrow: bool8;
+}
+
 public data Stack {
     frames: [Frame; 128];
     consequents: [u64; 128];
@@ -48,6 +53,7 @@ public data Stack {
     tries: [TryFrame; 128];
     switches: [SwitchFrame; 128];
     functions: [FunctionFrame; 64];
+    pending_funcs: [PendingFuncMeta; 32];
 }
 
 public data Cursor [copy] {
@@ -64,8 +70,7 @@ public data Cursor [copy] {
     frame_base: u64;
     declaration: bool8;
     decl_kind: |grammar|::DeclKind;
-    pending_func_is_expr: bool8;
-    pending_func_is_arrow: bool8;
+    pending_func_count: u64;
     limit: bool8;
 }
 
@@ -356,19 +361,38 @@ public machine advance(
     let arrow_expr_open: bool8 = (phase in |grammar|::Phase::ArrowArrow) && (next in |grammar|::Phase::ArrowExprBody);
     after.eligible = body && raw == ";";
     after.after_catch = false;
+    let single_arrow: bool8 = (next in |grammar|::Phase::ArrowArrow) && raw != ")";
     match {
-        next in |grammar|::Phase::FunctionName -> {
-            after.pending_func_is_expr = false;
-            after.pending_func_is_arrow = false;
-        },
-        next in |grammar|::Phase::FuncExprName -> {
-            after.pending_func_is_expr = true;
-            after.pending_func_is_arrow = false;
-        },
-        (next in |grammar|::Phase::ArrowParamFirst) || (next in |grammar|::Phase::ArrowArrow) -> {
-            after.pending_func_is_expr = true;
-            after.pending_func_is_arrow = true;
-        },
+        next in |grammar|::Phase::FunctionName ->
+            match current.pending_func_count < stack.pending_funcs.length {
+                true -> {
+                    stack.pending_funcs[current.pending_func_count] = PendingFuncMeta { is_expr: false, is_arrow: false };
+                    after.pending_func_count = current.pending_func_count + 1;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
+        next in |grammar|::Phase::FuncExprName ->
+            match current.pending_func_count < stack.pending_funcs.length {
+                true -> {
+                    stack.pending_funcs[current.pending_func_count] = PendingFuncMeta { is_expr: true, is_arrow: false };
+                    after.pending_func_count = current.pending_func_count + 1;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
+        (next in |grammar|::Phase::ArrowParamFirst) || single_arrow ->
+            match current.pending_func_count < stack.pending_funcs.length {
+                true -> {
+                    stack.pending_funcs[current.pending_func_count] = PendingFuncMeta { is_expr: true, is_arrow: true };
+                    after.pending_func_count = current.pending_func_count + 1;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
         _ -> {}
     };
     let for_init: bool8 = context in |grammar|::Enclosure::ForInit;
@@ -377,6 +401,7 @@ public machine advance(
     let for_in_rhs: bool8 = context in |grammar|::Enclosure::ForInRhs;
     let for_of_rhs: bool8 = context in |grammar|::Enclosure::ForOfRhs;
     let case_expr: bool8 = context in |grammar|::Enclosure::CaseExpr;
+    let param_default: bool8 = context in |grammar|::Enclosure::ParamDefault;
     let catch_param: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchParam) || (phase in |grammar|::Phase::CatchParamEnd);
     let func_header: bool8 = (phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::FunctionOpen) || (phase in |grammar|::Phase::FunctionParam)
         || (phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::FunctionRestParam) || (phase in |grammar|::Phase::FunctionRestClose)
@@ -460,8 +485,9 @@ public machine advance(
     };
     match {
         arrow_expr_open ->
-            match func_count < stack.functions.length {
+            match func_count < stack.functions.length && after.pending_func_count > 0 {
                 true -> {
+                    after.pending_func_count = after.pending_func_count - 1;
                     stack.functions[func_count] = FunctionFrame {
                         block: current.blocks,
                         loop_base: loop_count,
@@ -488,6 +514,19 @@ public machine advance(
                     after.limit = true;
                 }
             },
+        ((phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::ArrowParamSep)) && raw == "=" ->
+            match n < stack.frames.length {
+                true -> {
+                    stack.frames[n] = Frame {
+                        calls: current.calls,
+                        kind: |grammar|::Enclosure::ParamDefault { is_arrow: phase in |grammar|::Phase::ArrowParamSep }
+                    };
+                    after.used = n + 1;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
         (catch_param || func_header) && (raw == "(" || raw == ")") -> {},
         next in |grammar|::Phase::CaseExpr ->
             match n < stack.frames.length {
@@ -507,6 +546,9 @@ public machine advance(
                 false -> {}
             },
         case_expr && n > base && raw == ":" && (next in |grammar|::Phase::Statement) -> {
+            after.used = n - 1;
+        },
+        param_default && !func_header && n > base && (raw == "," || raw == ")") -> {
             after.used = n - 1;
         },
         (raw == "{" && (next in |grammar|::Phase::ObjectKey)) || raw == "[" || (raw == "(" && !(next in |grammar|::Phase::Arguments)) || (raw.length >= 3 && raw[0] == 96 && (next in |grammar|::Phase::TemplateExpr)) ->
@@ -613,15 +655,17 @@ public machine advance(
                         }
                     },
                 func_body ->
-                    match func_count < stack.functions.length {
+                    match func_count < stack.functions.length && after.pending_func_count > 0 && after.pending_func_count <= stack.pending_funcs.length {
                         true -> {
+                            let pf: PendingFuncMeta = stack.pending_funcs[after.pending_func_count - 1];
+                            after.pending_func_count = after.pending_func_count - 1;
                             stack.functions[func_count] = FunctionFrame {
                                 block: after.blocks,
                                 loop_base: loop_count,
                                 switch_base: switch_count,
                                 outer_prologue: saved_prologue,
-                                is_expr: current.pending_func_is_expr,
-                                is_arrow: current.pending_func_is_arrow,
+                                is_expr: pf.is_expr,
+                                is_arrow: pf.is_arrow,
                                 is_concise: false,
                                 saved_frame_base: current.frame_base,
                                 saved_calls: current.calls,
