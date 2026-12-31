@@ -174,6 +174,47 @@ class BackgroundTests(unittest.TestCase):
                 expected[offset:offset + 3] = BLUE
         self.assertEqual(pixels, bytes(expected))
 
+    def test_overflow_clipping_paint(self):
+        # Outer box: x=[10, 40), y=[10, 30), border 3px blue, padding 2px, overflow: hidden.
+        # Padding-box clip is x=[13, 37), y=[13, 27). Child starts at (15, 15) and overflows to 100x100 red.
+        pixels = paint("""<style>body{margin:0}</style>
+            <div style="margin:10px;width:20px;height:10px;border:3px solid blue;padding:2px;overflow:hidden">
+              <div style="width:100px;height:100px;background:red"></div>
+            </div>""")
+        expected = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(10, 30):
+            for x in range(10, 40):
+                on_border = y < 13 or y >= 27 or x < 13 or x >= 37
+                in_child = 15 <= y < 27 and 15 <= x < 37
+                if on_border:
+                    offset = (y * WIDTH + x) * 3
+                    expected[offset:offset + 3] = BLUE
+                elif in_child:
+                    offset = (y * WIDTH + x) * 3
+                    expected[offset:offset + 3] = RED
+        self.assertEqual(pixels, bytes(expected))
+
+        # Single-axis overflow-x: clip clips horizontally to [0, 30) while allowing vertical overflow to [0, 50).
+        pixels_x = paint("<body style='margin:0'>"
+                         "<div style='width:30px;height:20px;overflow-x:clip'>"
+                         "<div style='width:80px;height:50px;background:red'></div></div></body>")
+        expected_x = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(50):
+            for x in range(30):
+                offset = (y * WIDTH + x) * 3
+                expected_x[offset:offset + 3] = RED
+        self.assertEqual(pixels_x, bytes(expected_x))
+
+        # Body overflow: hidden propagates to viewport when html is visible, so child is NOT clipped to body.
+        pixels_body = paint("<style>html{margin:0}body{margin:0;width:20px;height:20px;overflow:hidden}</style>"
+                            "<div style='width:40px;height:40px;background:blue'></div>")
+        expected_body = bytearray(WHITE * WIDTH * HEIGHT)
+        for y in range(40):
+            for x in range(40):
+                offset = (y * WIDTH + x) * 3
+                expected_body[offset:offset + 3] = BLUE
+        self.assertEqual(pixels_body, bytes(expected_body))
+
     def test_reject_without_output(self):
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50em'>",
                        DOCTYPE + "<div style='margin:-2px'>",
@@ -181,6 +222,10 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='box-sizing:invalid'>",
                        DOCTYPE + "<div style='border-style:dotted'>",
                        DOCTYPE + "<div style='width:20px;height:20px;border-top:2px solid red;border-left:2px solid blue'>",
+                       DOCTYPE + "<div style='overflow:scroll'>",
+                       DOCTYPE + "<div style='overflow:auto'>",
+                       DOCTYPE + "<div style='overflow:hidden visible'>",
+                       DOCTYPE + "<div style='overflow-x:hidden'>",
                        DOCTYPE + "<div style='display:flex;flex-wrap:wrap'>",
                        DOCTYPE + "<div style='display:flex;align-items:baseline'>",
                        DOCTYPE + "<div style='flex-grow:-1'>",

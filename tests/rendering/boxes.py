@@ -395,6 +395,60 @@ class BlockTests(unittest.TestCase):
             with self.subTest(psi=psi):
                 self.assertEqual(boxes(source, psi=psi), expected)
 
+    def test_overflow_bfc_and_propagation(self):
+        # overflow: hidden establishes a BFC (contains child margins and stops empty self-collapse);
+        # overflow: clip does not establish a BFC; overflow: hidden clip establishes a BFC.
+        source = DOCTYPE + """
+            <style>
+              body { margin: 0 }
+              #h { overflow: hidden }
+              #h > div { margin-top: 20px; height: 10px }
+              #c { overflow: clip }
+              #c > div { margin-top: 20px; height: 10px }
+              #eh { margin-top: 30px; margin-bottom: 10px; overflow: hidden }
+              #after_eh { height: 10px }
+              #ec { margin-top: 30px; margin-bottom: 10px; overflow: clip }
+              #after_ec { height: 10px }
+              #hc { overflow: hidden clip }
+              #hc > div { margin-top: 15px; height: 10px }
+            </style>
+            <div id=h><div></div></div>
+            <div id=c><div></div></div>
+            <div id=eh></div><div id=after_eh></div>
+            <div id=ec></div><div id=after_ec></div>
+            <div id=hc><div></div></div>"""
+        expected = [
+            ["html", 0, 0, 51200, 11200],
+            ["body", 0, 0, 51200, 11200],
+            ["div", 0, 0, 51200, 1920],
+            ["div", 0, 1280, 51200, 640],
+            ["div", 0, 3200, 51200, 640],
+            ["div", 0, 3200, 51200, 640],
+            ["div", 0, 5760, 51200, 0],
+            ["div", 0, 6400, 51200, 640],
+            ["div", 0, 8960, 51200, 0],
+            ["div", 0, 8960, 51200, 640],
+            ["div", 0, 9600, 51200, 1600],
+            ["div", 0, 10560, 51200, 640],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi), expected)
+        # Body overflow propagates to viewport when html is visible (so body does NOT establish a BFC),
+        # but establishes a BFC on body when html has non-visible overflow.
+        self.assertEqual(boxes(DOCTYPE + "<style>html{margin:0}body{margin:0;overflow:hidden}</style>"
+                               "<div style='margin-top:20px;height:10px'></div>"), [
+            ["html", 0, 0, 51200, 1920],
+            ["body", 0, 1280, 51200, 640],
+            ["div", 0, 1280, 51200, 640],
+        ])
+        self.assertEqual(boxes(DOCTYPE + "<style>html{margin:0;overflow:hidden}body{margin:0;overflow:hidden}</style>"
+                               "<div style='margin-top:20px;height:10px'></div>"), [
+            ["html", 0, 0, 51200, 1920],
+            ["body", 0, 0, 51200, 1920],
+            ["div", 0, 1280, 51200, 640],
+        ])
+
     def test_unsupported(self):
         for source in (DOCTYPE + "<div style='display:grid'>", DOCTYPE + "<style>head{display:block}</style>",
                        DOCTYPE + "<div style='font:20px/20px Ahem'>", DOCTYPE + "<div style='font:20px/20px Ahem'>ABC",
@@ -420,6 +474,13 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<div style='border-width:10%'>",
                        DOCTYPE + "<div style='border:1px 2px solid red'>",
                        DOCTYPE + "<div style='border-top:solid solid'>",
+                       DOCTYPE + "<div style='overflow:scroll'>",
+                       DOCTYPE + "<div style='overflow:auto'>",
+                       DOCTYPE + "<div style='overflow:hidden visible'>",
+                       DOCTYPE + "<div style='overflow:visible hidden'>",
+                       DOCTYPE + "<div style='overflow-x:hidden'>",
+                       DOCTYPE + "<div style='overflow-y:hidden'>",
+                       DOCTYPE + "<div style='overflow:inherit clip'>",
                        DOCTYPE + "<div style='display:flex;flex-wrap:wrap'>",
                        DOCTYPE + "<div style='display:flex;align-items:baseline'>",
                        DOCTYPE + "<div style='display:flex;flex-direction:sideways'>",

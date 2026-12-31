@@ -94,7 +94,17 @@ propagate finalized nested container heights top-down, and apply main-axis
 `auto` margins, `justify-content`, `gap` and cross-axis `align-items`/`align-self`
 alignment. Multi-line `flex-wrap: wrap`/`wrap-reverse`, `align-items: baseline`,
 `order`, intrinsic max-content auto-width sizing of non-empty flex items, and
-negative-coordinate overflow alignments fail closed with exit 65. Adjacent
+negative-coordinate overflow alignments fail closed with exit 65. CSS Overflow
+Level 3 `overflow` (1- and 2-value shorthand), `overflow-x` and `overflow-y`
+accept `visible`, `hidden`, `clip`, `inherit`, `initial` and `unset`. Non-root
+boxes (and `body` when `html` has non-visible overflow) clip descendant
+backgrounds, borders and text (both Ahem and DejaVu Sans) to the snapped
+padding box per axis, and establish a block formatting context when either
+used axis is `hidden` (while `clip` does not establish a BFC). `overflow`
+values propagated from `html` (or from `body` when `html` is `visible`) apply
+to the viewport rather than clipping the element's own box. Scrollable
+containers (`scroll`, `auto`, and mixed `hidden`+`visible` pairs whose visible
+axis computes to `auto`) fail closed with exit 65. Adjacent
 nonzero borders of different colors fail closed on PNG output until antialiased
 miter joins are implemented. The `style` command still prints only colors and
 declaration status.

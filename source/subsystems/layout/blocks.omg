@@ -12,6 +12,15 @@ use subsystems/layout/flex.omg;
 // individual dimension and vertical offset to the signed layout range.
 const LIMIT: u64 = 2147483647;
 
+public data Clip [copy] {
+    has_x: bool8;
+    has_y: bool8;
+    left: u64;
+    top: u64;
+    right: u64;
+    bottom: u64;
+}
+
 public data Box [copy] {
     visible: bool8;
     suppressed_canvas: bool8;
@@ -58,6 +67,8 @@ public data Box [copy] {
     cursor: u64;
     glyph_start: u64;
     glyph_end: u64;
+    clip: Clip;
+    content_clip: Clip;
 }
 
 machine clamp_sub(
@@ -1771,6 +1782,34 @@ machine finish_flex_heights(
     ok
 }
 
+machine propagates_overflow(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[Box],
+    id: u64
+) -> bool8
+    requires id < nodes.length, nodes.length == styles.length, nodes.length == boxes.length
+    reaches none
+{
+    let parent: u64 = nodes[id].parent;
+    let root_visible: bool8 = parent < styles.length && nodes[parent].parent == 0 && (styles[parent].style.overflow_x in |declarations|::Overflow::Visible)
+        && (styles[parent].style.overflow_y in |declarations|::Overflow::Visible);
+    parent == 0 || (boxes[id].body && root_visible)
+}
+
+machine establishes_overflow_bfc(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[Box],
+    id: u64
+) -> bool8
+    requires id < nodes.length, nodes.length == styles.length, nodes.length == boxes.length
+    reaches none
+{
+    let s: |declarations|::Style = styles[id].style;
+    !propagates_overflow(nodes, styles, boxes, id) && ((s.overflow_x in |declarations|::Overflow::Hidden) || (s.overflow_y in |declarations|::Overflow::Hidden))
+}
+
 machine heights(
     nodes: @[|tree|::Node],
     styles: @[|computed|::Row],
@@ -1790,7 +1829,8 @@ machine heights(
             let box: Box = boxes[id];
             let parent: u64 = nodes[id].parent;
             let is_root: bool8 = parent == 0;
-            let is_bfc: bool8 = is_root || box.flex_item;
+            let skip_fold: bool8 = is_root || box.flex_item;
+            let is_bfc: bool8 = skip_fold || establishes_overflow_bfc(nodes, styles, @boxes[..], id);
             let mt: u64 = box.margin_top;
             let mb: u64 = box.margin_bottom;
             let pad_top: u64 = box.pad_top;
@@ -1811,7 +1851,7 @@ machine heights(
                             boxes[id].out_top = mt;
                             boxes[id].out_bottom = mb;
                             boxes[id].self_top = mt;
-                            let folded: bool8 = match is_bfc {
+                            let folded: bool8 = match skip_fold {
                                 true -> true,
                                 false -> fold_into_parent(@mutable boxes[parent], boxes[id].height, false, mt, mb)
                             };
@@ -1903,7 +1943,7 @@ machine heights(
                                             boxes[id].out_top = out_top;
                                             boxes[id].out_bottom = out_bottom;
                                             boxes[id].self_top = self_top;
-                                            let folded: bool8 = match is_bfc {
+                                            let folded: bool8 = match skip_fold {
                                                 true -> true,
                                                 false -> fold_into_parent(@mutable boxes[parent], height, through, out_top, out_bottom)
                                             };
@@ -2148,12 +2188,14 @@ machine offsets(
                             match boxes[id].glyph_start == boxes[id].glyph_end || (boxes[id].content_x % 64 == 0 && content_y % 64 == 0) {
                                 false -> false,
                                 true -> {
+                                    let overflow_bfc: bool8 = establishes_overflow_bfc(nodes, styles, @boxes[..], id);
+                                    let is_flex_box: bool8 = boxes[id].is_flex;
                                     boxes[id].y = y;
                                     boxes[id].content_y = content_y;
                                     boxes[id].cursor = content_y;
                                     boxes[id].placed = false;
                                     boxes[id].pending_margin = 0;
-                                    boxes[id].collapse_top = !is_root && !boxes[id].is_flex && inset_top == 0;
+                                    boxes[id].collapse_top = !is_root && !is_flex_box && !overflow_bfc && inset_top == 0;
                                     match {
                                         is_root -> {},
                                         through -> {
@@ -2177,6 +2219,159 @@ machine offsets(
                             }
                         }
                     }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Match device-pixel border-box snapping used in graphics/raster.omg.
+machine snap_far_edge(
+    origin: u64,
+    extent: u64
+) -> u64
+    requires origin <= LIMIT, extent <= LIMIT
+    reaches none
+{
+    let first: u64 = (origin + 32) / 64;
+    let last: u64 = (origin + extent + 32) / 64;
+    transition last == first && extent > 4 {
+        true -> first + 1,
+        false -> last
+    }
+}
+
+// Intersect a box's padding-box device-pixel clip with its inherited clip.
+machine box_content_clip(
+    base: Clip,
+    box: Box,
+    style: |declarations|::Style
+) -> Clip
+    requires box.x <= LIMIT, box.y <= LIMIT, box.width <= LIMIT, box.height <= LIMIT
+    reaches none
+{
+    let clips_x: bool8 = !(style.overflow_x in |declarations|::Overflow::Visible);
+    let clips_y: bool8 = !(style.overflow_y in |declarations|::Overflow::Visible);
+    let result: Clip = match !clips_x && !clips_y {
+        true -> base,
+        false -> {
+            let outer_l: u64 = (box.x + 32) / 64;
+            let outer_t: u64 = (box.y + 32) / 64;
+            let outer_r: u64 = snap_far_edge(box.x, box.width);
+            let outer_b: u64 = snap_far_edge(box.y, box.height);
+            let span_w: u64 = match outer_r > outer_l {
+                true -> outer_r - outer_l,
+                false -> 0
+            };
+            let span_h: u64 = match outer_b > outer_t {
+                true -> outer_b - outer_t,
+                false -> 0
+            };
+            let bt: u64 = (style.border_top_width / 64) as u64;
+            let br: u64 = (style.border_right_width / 64) as u64;
+            let bb: u64 = (style.border_bottom_width / 64) as u64;
+            let bl: u64 = (style.border_left_width / 64) as u64;
+            let inner_l: u64 = match bl < span_w {
+                true -> outer_l + bl,
+                false -> outer_r
+            };
+            let inner_r_raw: u64 = match br < span_w {
+                true -> outer_r - br,
+                false -> outer_l
+            };
+            let inner_r: u64 = match inner_r_raw > inner_l {
+                true -> inner_r_raw,
+                false -> inner_l
+            };
+            let inner_t: u64 = match bt < span_h {
+                true -> outer_t + bt,
+                false -> outer_b
+            };
+            let inner_b_raw: u64 = match bb < span_h {
+                true -> outer_b - bb,
+                false -> outer_t
+            };
+            let inner_b: u64 = match inner_b_raw > inner_t {
+                true -> inner_b_raw,
+                false -> inner_t
+            };
+            let next_left: u64 = match {
+                !clips_x -> base.left,
+                !base.has_x -> inner_l,
+                inner_l > base.left -> inner_l,
+                _ -> base.left
+            };
+            let next_right_raw: u64 = match {
+                !clips_x -> base.right,
+                !base.has_x -> inner_r,
+                inner_r < base.right -> inner_r,
+                _ -> base.right
+            };
+            let next_right: u64 = match clips_x && next_right_raw < next_left {
+                true -> next_left,
+                false -> next_right_raw
+            };
+            let next_top: u64 = match {
+                !clips_y -> base.top,
+                !base.has_y -> inner_t,
+                inner_t > base.top -> inner_t,
+                _ -> base.top
+            };
+            let next_bottom_raw: u64 = match {
+                !clips_y -> base.bottom,
+                !base.has_y -> inner_b,
+                inner_b < base.bottom -> inner_b,
+                _ -> base.bottom
+            };
+            let next_bottom: u64 = match clips_y && next_bottom_raw < next_top {
+                true -> next_top,
+                false -> next_bottom_raw
+            };
+            Clip {
+                has_x: base.has_x || clips_x,
+                has_y: base.has_y || clips_y,
+                left: next_left,
+                top: next_top,
+                right: next_right,
+                bottom: next_bottom
+            }
+        }
+    };
+    result
+}
+
+// Propagate padding-box overflow clips in document preorder after all box
+// geometry (including deferred flex offsets) is finalized.
+machine clips(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @mutable [Box],
+    id: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match {
+        id == 0 -> true,
+        id >= nodes.length || remaining == 0 -> false,
+        !boxes[id].visible -> clips(nodes, styles, boxes, styles[id].next, remaining - 1),
+        _ -> {
+            let parent: u64 = nodes[id].parent;
+            let box: Box = boxes[id];
+            match parent >= boxes.length || box.x > LIMIT || box.y > LIMIT || box.width > LIMIT || box.height > LIMIT {
+                true -> false,
+                false -> {
+                    let parent_clip: Clip = boxes[parent].content_clip;
+                    let content_clip: Clip = match propagates_overflow(nodes, styles, @boxes[..], id) {
+                        true -> parent_clip,
+                        false -> box_content_clip(parent_clip, box, styles[id].style)
+                    };
+                    boxes[id].clip = parent_clip;
+                    boxes[id].content_clip = content_clip;
+                    clips(nodes, styles, boxes, styles[id].next, remaining - 1)
                 }
             }
         }
@@ -2226,7 +2421,14 @@ public machine finish(
 {
     let ok: bool8 = match {
         nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length || last == 0 -> false,
-        _ -> heights(nodes, styles, boxes, last, nodes.length - 1) && offsets(nodes, styles, boxes, styles[0].next, nodes.length - 1)
+        _ ->
+            heights(nodes, styles, boxes, last, nodes.length - 1) && offsets(nodes, styles, boxes, styles[0].next, nodes.length - 1) && clips(
+                nodes,
+                styles,
+                boxes,
+                styles[0].next,
+                nodes.length - 1
+            )
     };
     ok
 }
