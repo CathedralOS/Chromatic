@@ -1655,3 +1655,501 @@ public machine valign_offset(
     };
     min_u64(raw, inner_h)
 }
+
+// --- CSS 2.2 section 17.6.2 Collapsing Border Model ---
+
+public const H_EDGE_SLOTS: u64 = 528; // (MAX_ROWS + 1) * MAX_COLS = 33 * 16
+public const V_EDGE_SLOTS: u64 = 544; // MAX_ROWS * (MAX_COLS + 1) = 32 * 17
+
+public const PRIO_NONE: u8 = 0;
+public const PRIO_TABLE: u8 = 1;
+public const PRIO_GROUP: u8 = 2;
+public const PRIO_ROW: u8 = 3;
+public const PRIO_CELL: u8 = 4;
+public const PRIO_HIDDEN: u8 = 5;
+
+public data CollapsedEdge [copy] {
+    width: u64;
+    color: u32;
+    prio: u8;
+    origin_row: u64;
+    origin_col: u64;
+}
+
+public data CollapsedGrid {
+    row_count: u64;
+    col_count: u64;
+    h_edges: [CollapsedEdge; 528];
+    v_edges: [CollapsedEdge; 544];
+    h_interior: [bool8; 528];
+    v_interior: [bool8; 544];
+    outer_top: u64;
+    outer_right: u64;
+    outer_bottom: u64;
+    outer_left: u64;
+}
+
+// Half of a collapsed border placed to the left (vertical) or above (horizontal)
+// the grid centerline, matching Blink's floor(px / 2) split.
+public machine before_half(
+    w: u64
+) -> u64
+    requires w <= LIMIT
+    ensures result <= LIMIT
+    reaches none
+{
+    ((w / 64) / 2) * 64
+}
+
+// Half of a collapsed border placed to the right (vertical) or below (horizontal)
+// the grid centerline, matching Blink's ceil(px / 2) split.
+public machine after_half(
+    w: u64
+) -> u64
+    requires w <= LIMIT
+    ensures result <= LIMIT
+    reaches none
+{
+    (((w / 64) + 1) / 2) * 64
+}
+
+// CSS 2.2 section 17.6.2.1 conflict resolution:
+// 1. hidden always wins (PRIO_HIDDEN = 5)
+// 2. wider border wins
+// 3. higher element priority wins (cell > row > row-group > table)
+// 4. top-most, then left-most origin cell/row/group wins (LTR)
+public machine edge_beats(
+    cand: CollapsedEdge,
+    cur: CollapsedEdge
+) -> bool8
+    reaches none
+{
+    let wins: bool8 = match {
+        cur.prio == PRIO_HIDDEN -> false,
+        cand.prio == PRIO_HIDDEN -> true,
+        cand.prio == PRIO_NONE || cand.width == 0 -> false,
+        cur.prio == PRIO_NONE || cur.width == 0 -> true,
+        cand.width != cur.width -> cand.width > cur.width,
+        cand.prio != cur.prio -> cand.prio > cur.prio,
+        cand.origin_row != cur.origin_row -> cand.origin_row < cur.origin_row,
+        _ -> cand.origin_col < cur.origin_col
+    };
+    wins
+}
+
+// Strict visual painting order (ascending precedence: weaker borders first,
+// stronger borders on top so corner joints match CSS 2.2 / Blink).
+public machine edge_weaker_than(
+    a: CollapsedEdge,
+    b: CollapsedEdge
+) -> bool8
+    reaches none
+{
+    let weaker: bool8 = match {
+        a.width != b.width -> a.width < b.width,
+        a.prio != b.prio -> a.prio < b.prio,
+        a.origin_row != b.origin_row -> a.origin_row > b.origin_row,
+        _ -> a.origin_col > b.origin_col
+    };
+    weaker
+}
+
+machine mark_h_interior_row(
+    grid: @mutable CollapsedGrid,
+    r: u64,
+    c: u64,
+    c_end: u64
+)
+    requires r <= MAX_ROWS, c <= c_end, c_end <= MAX_COLS
+    terminates by c_end - c
+    reaches none
+{
+    let more: bool8 = c < c_end;
+    match more {
+        true -> {
+            let slot: u64 = r * MAX_COLS + c;
+            grid.h_interior[slot] = true;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> mark_h_interior_row(grid, r, c + 1, c_end),
+        false -> {}
+    }
+}
+
+machine mark_h_interior_rect(
+    grid: @mutable CollapsedGrid,
+    r: u64,
+    r_end: u64,
+    c_start: u64,
+    c_end: u64
+)
+    requires r <= r_end, r_end <= MAX_ROWS, c_start <= c_end, c_end <= MAX_COLS
+    terminates by r_end - r
+    reaches none
+{
+    let more: bool8 = r < r_end;
+    match more {
+        true -> {
+            mark_h_interior_row(grid, r, c_start, c_end);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> mark_h_interior_rect(grid, r + 1, r_end, c_start, c_end),
+        false -> {}
+    }
+}
+
+machine mark_v_interior_col(
+    grid: @mutable CollapsedGrid,
+    r: u64,
+    r_end: u64,
+    c: u64
+)
+    requires r <= r_end, r_end <= MAX_ROWS, c <= MAX_COLS
+    terminates by r_end - r
+    reaches none
+{
+    let more: bool8 = r < r_end;
+    match more {
+        true -> {
+            let slot: u64 = r * (MAX_COLS + 1) + c;
+            grid.v_interior[slot] = true;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> mark_v_interior_col(grid, r + 1, r_end, c),
+        false -> {}
+    }
+}
+
+machine mark_v_interior_rect(
+    grid: @mutable CollapsedGrid,
+    r_start: u64,
+    r_end: u64,
+    c: u64,
+    c_end: u64
+)
+    requires r_start <= r_end, r_end <= MAX_ROWS, c <= c_end, c_end <= MAX_COLS
+    terminates by c_end - c
+    reaches none
+{
+    let more: bool8 = c < c_end;
+    match more {
+        true -> {
+            mark_v_interior_col(grid, r_start, r_end, c);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> mark_v_interior_rect(grid, r_start, r_end, c + 1, c_end),
+        false -> {}
+    }
+}
+
+public machine mark_cell_interiors(
+    grid: @mutable CollapsedGrid,
+    cells: @[Cell],
+    cell_count: u64,
+    idx: u64
+)
+    requires cell_count <= cells.length, idx <= cell_count
+    terminates by cell_count - idx
+    reaches none
+{
+    let more: bool8 = idx < cell_count;
+    match more {
+        true -> {
+            let c: Cell = cells[idx];
+            match c.row < MAX_ROWS && c.col < MAX_COLS && c.rowspan > 0 && c.colspan > 0 && c.rowspan <= MAX_ROWS - c.row && c.colspan <= MAX_COLS - c.col {
+                true -> {
+                    let r_end: u64 = c.row + c.rowspan;
+                    let c_end: u64 = c.col + c.colspan;
+                    match c.rowspan > 1 {
+                        true -> {
+                            mark_h_interior_rect(grid, c.row + 1, r_end, c.col, c_end);
+                        },
+                        false -> {}
+                    };
+                    match c.colspan > 1 {
+                        true -> {
+                            mark_v_interior_rect(grid, c.row, r_end, c.col + 1, c_end);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> mark_cell_interiors(grid, cells, cell_count, idx + 1),
+        false -> {}
+    }
+}
+
+public machine offer_h_span(
+    grid: @mutable CollapsedGrid,
+    r: u64,
+    c: u64,
+    c_end: u64,
+    cand: CollapsedEdge
+)
+    requires r <= MAX_ROWS, c <= c_end, c_end <= MAX_COLS
+    terminates by c_end - c
+    reaches none
+{
+    let more: bool8 = c < c_end;
+    match more {
+        true -> {
+            let slot: u64 = r * MAX_COLS + c;
+            match !grid.h_interior[slot] && edge_beats(cand, grid.h_edges[slot]) {
+                true -> {
+                    grid.h_edges[slot] = cand;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> offer_h_span(grid, r, c + 1, c_end, cand),
+        false -> {}
+    }
+}
+
+public machine offer_v_span(
+    grid: @mutable CollapsedGrid,
+    r: u64,
+    r_end: u64,
+    c: u64,
+    cand: CollapsedEdge
+)
+    requires r <= r_end, r_end <= MAX_ROWS, c <= MAX_COLS
+    terminates by r_end - r
+    reaches none
+{
+    let more: bool8 = r < r_end;
+    match more {
+        true -> {
+            let slot: u64 = r * (MAX_COLS + 1) + c;
+            match !grid.v_interior[slot] && edge_beats(cand, grid.v_edges[slot]) {
+                true -> {
+                    grid.v_edges[slot] = cand;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> offer_v_span(grid, r + 1, r_end, c, cand),
+        false -> {}
+    }
+}
+
+machine clear_hidden_h(
+    grid: @mutable CollapsedGrid,
+    idx: u64
+)
+    requires idx <= H_EDGE_SLOTS
+    terminates by H_EDGE_SLOTS - idx
+    reaches none
+{
+    let more: bool8 = idx < H_EDGE_SLOTS;
+    match more {
+        true -> {
+            match grid.h_edges[idx].prio == PRIO_HIDDEN {
+                true -> {
+                    grid.h_edges[idx].width = 0;
+                    grid.h_edges[idx].color = 0;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> clear_hidden_h(grid, idx + 1),
+        false -> {}
+    }
+}
+
+machine clear_hidden_v(
+    grid: @mutable CollapsedGrid,
+    idx: u64
+)
+    requires idx <= V_EDGE_SLOTS
+    terminates by V_EDGE_SLOTS - idx
+    reaches none
+{
+    let more: bool8 = idx < V_EDGE_SLOTS;
+    match more {
+        true -> {
+            match grid.v_edges[idx].prio == PRIO_HIDDEN {
+                true -> {
+                    grid.v_edges[idx].width = 0;
+                    grid.v_edges[idx].color = 0;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> clear_hidden_v(grid, idx + 1),
+        false -> {}
+    }
+}
+
+machine max_h_span_width(
+    grid: @CollapsedGrid,
+    r: u64,
+    c: u64,
+    c_end: u64,
+    acc: u64
+) -> u64
+    requires r <= MAX_ROWS, c <= c_end, c_end <= MAX_COLS, acc <= LIMIT
+    ensures result <= LIMIT
+    terminates by c_end - c
+    reaches none
+{
+    let best: u64 = match c == c_end {
+        true -> acc,
+        false -> {
+            let raw: u64 = grid.h_edges[r * MAX_COLS + c].width;
+            let w: u64 = match raw <= LIMIT {
+                true -> raw,
+                false -> LIMIT
+            };
+            let next_acc: u64 = match w > acc {
+                true -> w,
+                false -> acc
+            };
+            max_h_span_width(grid, r, c + 1, c_end, next_acc)
+        }
+    };
+    best
+}
+
+machine max_v_span_width(
+    grid: @CollapsedGrid,
+    r: u64,
+    r_end: u64,
+    c: u64,
+    acc: u64
+) -> u64
+    requires r <= r_end, r_end <= MAX_ROWS, c <= MAX_COLS, acc <= LIMIT
+    ensures result <= LIMIT
+    terminates by r_end - r
+    reaches none
+{
+    let best: u64 = match r == r_end {
+        true -> acc,
+        false -> {
+            let raw: u64 = grid.v_edges[r * (MAX_COLS + 1) + c].width;
+            let w: u64 = match raw <= LIMIT {
+                true -> raw,
+                false -> LIMIT
+            };
+            let next_acc: u64 = match w > acc {
+                true -> w,
+                false -> acc
+            };
+            max_v_span_width(grid, r + 1, r_end, c, next_acc)
+        }
+    };
+    best
+}
+
+public machine finalize_collapsed_grid(
+    grid: @mutable CollapsedGrid,
+    row_count: u64,
+    col_count: u64
+)
+    requires row_count <= MAX_ROWS, col_count <= MAX_COLS
+    reaches none
+{
+    grid.row_count = row_count;
+    grid.col_count = col_count;
+    clear_hidden_h(grid, 0);
+    clear_hidden_v(grid, 0);
+    let top_max: u64 = match row_count > 0 && col_count > 0 {
+        true -> max_h_span_width(@$grid, 0, 0, col_count, 0),
+        false -> 0
+    };
+    let bot_max: u64 = match row_count > 0 && col_count > 0 {
+        true -> max_h_span_width(@$grid, row_count, 0, col_count, 0),
+        false -> 0
+    };
+    let left_max: u64 = match row_count > 0 && col_count > 0 {
+        true -> max_v_span_width(@$grid, 0, row_count, 0, 0),
+        false -> 0
+    };
+    let right_max: u64 = match row_count > 0 && col_count > 0 {
+        true -> max_v_span_width(@$grid, 0, row_count, col_count, 0),
+        false -> 0
+    };
+    grid.outer_top = before_half(top_max);
+    grid.outer_bottom = after_half(bot_max);
+    grid.outer_left = before_half(left_max);
+    grid.outer_right = after_half(right_max);
+}
+
+public machine cell_collapsed_top(
+    grid: @CollapsedGrid,
+    r: u64,
+    c: u64,
+    cs: u64
+) -> u64
+    requires r <= MAX_ROWS, c <= MAX_COLS, cs <= MAX_COLS - c
+    ensures result <= LIMIT
+    reaches none
+{
+    after_half(max_h_span_width(grid, r, c, c + cs, 0))
+}
+
+public machine cell_collapsed_bottom(
+    grid: @CollapsedGrid,
+    r: u64,
+    rs: u64,
+    c: u64,
+    cs: u64
+) -> u64
+    requires r <= MAX_ROWS, rs <= MAX_ROWS - r, c <= MAX_COLS, cs <= MAX_COLS - c
+    ensures result <= LIMIT
+    reaches none
+{
+    before_half(max_h_span_width(grid, r + rs, c, c + cs, 0))
+}
+
+public machine cell_collapsed_left(
+    grid: @CollapsedGrid,
+    r: u64,
+    rs: u64,
+    c: u64
+) -> u64
+    requires r <= MAX_ROWS, rs <= MAX_ROWS - r, c <= MAX_COLS
+    ensures result <= LIMIT
+    reaches none
+{
+    after_half(max_v_span_width(grid, r, r + rs, c, 0))
+}
+
+public machine cell_collapsed_right(
+    grid: @CollapsedGrid,
+    r: u64,
+    rs: u64,
+    c: u64,
+    cs: u64
+) -> u64
+    requires r <= MAX_ROWS, rs <= MAX_ROWS - r, c <= MAX_COLS, cs <= MAX_COLS - c
+    ensures result <= LIMIT
+    reaches none
+{
+    before_half(max_v_span_width(grid, r, r + rs, c + cs, 0))
+}

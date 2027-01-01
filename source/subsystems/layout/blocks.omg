@@ -71,6 +71,7 @@ public data Box [copy] {
     ib_item: bool8;
     is_table: bool8;
     table_part: bool8;
+    table_collapsed: bool8;
     table_has_def_w: bool8;
     table_has_max_w: bool8;
     flex_stretch_h: bool8;
@@ -96,7 +97,12 @@ public data Box [copy] {
     grid_row_end: u8;
     table_colspan: u8;
     table_rowspan: u8;
+    table_row: u8;
+    table_col: u8;
+    table_row_count: u8;
+    table_col_count: u8;
     cb_id: u64;
+    table_owner: u64;
     order_first: u64;
     order_next: u64;
     x: u64;
@@ -122,6 +128,10 @@ public data Box [copy] {
     table_h_spacing: u64;
     table_v_spacing: u64;
     table_valign_shift: u64;
+    table_border_top: u64;
+    table_border_right: u64;
+    table_border_bottom: u64;
+    table_border_left: u64;
     table_section_bg: u32;
     table_row_bg: u32;
     pad_top: u64;
@@ -6163,6 +6173,303 @@ machine measure_cell_intrinsic(
     res
 }
 
+machine eff_border_top(
+    b: Box,
+    s: |declarations|::Style
+) -> u64
+    reaches none
+{
+    transition b.table_collapsed {
+        true -> b.table_border_top,
+        false -> s.border_top_width as u64
+    }
+}
+
+machine eff_border_right(
+    b: Box,
+    s: |declarations|::Style
+) -> u64
+    reaches none
+{
+    transition b.table_collapsed {
+        true -> b.table_border_right,
+        false -> s.border_right_width as u64
+    }
+}
+
+machine eff_border_bottom(
+    b: Box,
+    s: |declarations|::Style
+) -> u64
+    reaches none
+{
+    transition b.table_collapsed {
+        true -> b.table_border_bottom,
+        false -> s.border_bottom_width as u64
+    }
+}
+
+machine eff_border_left(
+    b: Box,
+    s: |declarations|::Style
+) -> u64
+    reaches none
+{
+    transition b.table_collapsed {
+        true -> b.table_border_left,
+        false -> s.border_left_width as u64
+    }
+}
+
+// Convert one side of a CSS Style into a CSS 2.2 section 17.6.2.1 CollapsedEdge candidate.
+// side: 0=top, 1=right, 2=bottom, 3=left.
+public machine style_edge_to_collapsed(
+    s: |declarations|::Style,
+    side: u8,
+    prio: u8,
+    origin_row: u64,
+    origin_col: u64
+) -> |table|::CollapsedEdge
+    reaches none
+{
+    let bstyle: |declarations|::BorderStyle = match side {
+        0 -> s.border_top_style,
+        1 -> s.border_right_style,
+        2 -> s.border_bottom_style,
+        _ -> s.border_left_style
+    };
+    let bw: u64 = match side {
+        0 -> s.border_top_width as u64,
+        1 -> s.border_right_width as u64,
+        2 -> s.border_bottom_width as u64,
+        _ -> s.border_left_width as u64
+    };
+    let bcol: u32 = match side {
+        0 -> s.border_top_color,
+        1 -> s.border_right_color,
+        2 -> s.border_bottom_color,
+        _ -> s.border_left_color
+    };
+    let edge: |table|::CollapsedEdge = match bstyle {
+        |declarations|::BorderStyle::Hidden ->
+            |table|::CollapsedEdge {
+                width: 0,
+                color: 0,
+                prio: |table|::PRIO_HIDDEN,
+                origin_row: origin_row,
+                origin_col: origin_col
+            },
+        |declarations|::BorderStyle::Solid ->
+            match bw > 0 {
+                true -> |table|::CollapsedEdge {
+                        width: bw,
+                        color: bcol,
+                        prio: prio,
+                        origin_row: origin_row,
+                        origin_col: origin_col
+                    },
+                false -> |table|::CollapsedEdge {
+                        width: 0,
+                        color: 0,
+                        prio: |table|::PRIO_NONE,
+                        origin_row: 0,
+                        origin_col: 0
+                    }
+            },
+        |declarations|::BorderStyle::None -> |table|::CollapsedEdge {
+                width: 0,
+                color: 0,
+                prio: |table|::PRIO_NONE,
+                origin_row: 0,
+                origin_col: 0
+            }
+    };
+    edge
+}
+
+machine offer_collapsed_sections(
+    styles: @[|computed|::Row],
+    sections: @[|table|::SectionInfo],
+    sec_count: u64,
+    row_count: u64,
+    col_count: u64,
+    grid: @mutable |table|::CollapsedGrid,
+    idx: u64
+)
+    requires sec_count <= sections.length, row_count <= |table|::MAX_ROWS, col_count <= |table|::MAX_COLS, idx <= sec_count
+    terminates by sec_count - idx
+    reaches none
+{
+    let more: bool8 = idx < sec_count;
+    match more {
+        true -> {
+            let sec: |table|::SectionInfo = sections[idx];
+            match sec.node_id < styles.length && sec.row_start < sec.row_end && sec.row_end <= row_count && col_count > 0 {
+                true -> {
+                    let s: |declarations|::Style = styles[sec.node_id].style;
+                    |table|::offer_h_span(grid, sec.row_start, 0, col_count, style_edge_to_collapsed(s, 0, |table|::PRIO_GROUP, sec.row_start, 0));
+                    |table|::offer_h_span(grid, sec.row_end, 0, col_count, style_edge_to_collapsed(s, 2, |table|::PRIO_GROUP, sec.row_start, 0));
+                    |table|::offer_v_span(grid, sec.row_start, sec.row_end, 0, style_edge_to_collapsed(s, 3, |table|::PRIO_GROUP, sec.row_start, 0));
+                    |table|::offer_v_span(grid, sec.row_start, sec.row_end, col_count, style_edge_to_collapsed(s, 1, |table|::PRIO_GROUP, sec.row_start, 0));
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> offer_collapsed_sections(styles, sections, sec_count, row_count, col_count, grid, idx + 1),
+        false -> {}
+    }
+}
+
+machine offer_collapsed_rows(
+    styles: @[|computed|::Row],
+    rows: @[|table|::RowInfo],
+    row_count: u64,
+    col_count: u64,
+    grid: @mutable |table|::CollapsedGrid,
+    idx: u64
+)
+    requires row_count <= rows.length, row_count <= |table|::MAX_ROWS, col_count <= |table|::MAX_COLS, idx <= row_count
+    terminates by row_count - idx
+    reaches none
+{
+    let more: bool8 = idx < row_count;
+    match more {
+        true -> {
+            let rid: u64 = rows[idx].node_id;
+            match rid < styles.length && col_count > 0 {
+                true -> {
+                    let s: |declarations|::Style = styles[rid].style;
+                    |table|::offer_h_span(grid, idx, 0, col_count, style_edge_to_collapsed(s, 0, |table|::PRIO_ROW, idx, 0));
+                    |table|::offer_h_span(grid, idx + 1, 0, col_count, style_edge_to_collapsed(s, 2, |table|::PRIO_ROW, idx, 0));
+                    |table|::offer_v_span(grid, idx, idx + 1, 0, style_edge_to_collapsed(s, 3, |table|::PRIO_ROW, idx, 0));
+                    |table|::offer_v_span(grid, idx, idx + 1, col_count, style_edge_to_collapsed(s, 1, |table|::PRIO_ROW, idx, 0));
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> offer_collapsed_rows(styles, rows, row_count, col_count, grid, idx + 1),
+        false -> {}
+    }
+}
+
+machine offer_collapsed_cells(
+    styles: @[|computed|::Row],
+    cells: @[|table|::Cell],
+    cell_count: u64,
+    row_count: u64,
+    col_count: u64,
+    grid: @mutable |table|::CollapsedGrid,
+    idx: u64
+)
+    requires cell_count <= cells.length, row_count <= |table|::MAX_ROWS, col_count <= |table|::MAX_COLS, idx <= cell_count
+    terminates by cell_count - idx
+    reaches none
+{
+    let more: bool8 = idx < cell_count;
+    match more {
+        true -> {
+            let c: |table|::Cell = cells[idx];
+            match c.node_id < styles.length && c.row < row_count && c.col < col_count && c.rowspan > 0 && c.colspan > 0 && c.rowspan <= row_count - c.row
+                    && c.colspan <= col_count - c.col {
+                true -> {
+                    let s: |declarations|::Style = styles[c.node_id].style;
+                    let r_end: u64 = c.row + c.rowspan;
+                    let c_end: u64 = c.col + c.colspan;
+                    |table|::offer_h_span(grid, c.row, c.col, c_end, style_edge_to_collapsed(s, 0, |table|::PRIO_CELL, c.row, c.col));
+                    |table|::offer_h_span(grid, r_end, c.col, c_end, style_edge_to_collapsed(s, 2, |table|::PRIO_CELL, c.row, c.col));
+                    |table|::offer_v_span(grid, c.row, r_end, c.col, style_edge_to_collapsed(s, 3, |table|::PRIO_CELL, c.row, c.col));
+                    |table|::offer_v_span(grid, c.row, r_end, c_end, style_edge_to_collapsed(s, 1, |table|::PRIO_CELL, c.row, c.col));
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> offer_collapsed_cells(styles, cells, cell_count, row_count, col_count, grid, idx + 1),
+        false -> {}
+    }
+}
+
+public machine build_collapsed_grid(
+    table_id: u64,
+    styles: @[|computed|::Row],
+    sections: @[|table|::SectionInfo],
+    sec_count: u64,
+    rows: @[|table|::RowInfo],
+    row_count: u64,
+    cells: @[|table|::Cell],
+    cell_count: u64,
+    col_count: u64,
+    grid: @mutable |table|::CollapsedGrid
+)
+    requires table_id < styles.length, sec_count <= sections.length, row_count <= rows.length, row_count <= |table|::MAX_ROWS, cell_count <= cells.length, col_count <= |table|::MAX_COLS
+    reaches none
+{
+    |table|::mark_cell_interiors(grid, cells, cell_count, 0);
+    match row_count > 0 && col_count > 0 {
+        true -> {
+            let ts: |declarations|::Style = styles[table_id].style;
+            |table|::offer_h_span(grid, 0, 0, col_count, style_edge_to_collapsed(ts, 0, |table|::PRIO_TABLE, 0, 0));
+            |table|::offer_h_span(grid, row_count, 0, col_count, style_edge_to_collapsed(ts, 2, |table|::PRIO_TABLE, 0, 0));
+            |table|::offer_v_span(grid, 0, row_count, 0, style_edge_to_collapsed(ts, 3, |table|::PRIO_TABLE, 0, 0));
+            |table|::offer_v_span(grid, 0, row_count, col_count, style_edge_to_collapsed(ts, 1, |table|::PRIO_TABLE, 0, 0));
+            offer_collapsed_sections(styles, sections, sec_count, row_count, col_count, grid, 0);
+            offer_collapsed_rows(styles, rows, row_count, col_count, grid, 0);
+            offer_collapsed_cells(styles, cells, cell_count, row_count, col_count, grid, 0);
+        },
+        false -> {}
+    };
+    |table|::finalize_collapsed_grid(grid, row_count, col_count);
+}
+
+machine init_collapsed_cell_insets(
+    table_id: u64,
+    boxes: @mutable [Box],
+    cells: @[|table|::Cell],
+    cell_count: u64,
+    row_count: u64,
+    col_count: u64,
+    grid: @|table|::CollapsedGrid,
+    idx: u64
+)
+    requires cell_count <= cells.length, row_count <= |table|::MAX_ROWS, col_count <= |table|::MAX_COLS, idx <= cell_count
+    terminates by cell_count - idx
+    reaches none
+{
+    let more: bool8 = idx < cell_count;
+    match more {
+        true -> {
+            let c: |table|::Cell = cells[idx];
+            match c.node_id < boxes.length && c.row < row_count && c.col < col_count && c.rowspan > 0 && c.colspan > 0 && c.rowspan <= row_count - c.row
+                    && c.colspan <= col_count - c.col {
+                true -> {
+                    boxes[c.node_id].table_collapsed = true;
+                    boxes[c.node_id].table_owner = table_id;
+                    boxes[c.node_id].table_row = c.row as u8;
+                    boxes[c.node_id].table_col = c.col as u8;
+                    boxes[c.node_id].table_border_top = |table|::cell_collapsed_top(grid, c.row, c.col, c.colspan);
+                    boxes[c.node_id].table_border_right = |table|::cell_collapsed_right(grid, c.row, c.rowspan, c.col, c.colspan);
+                    boxes[c.node_id].table_border_bottom = |table|::cell_collapsed_bottom(grid, c.row, c.rowspan, c.col, c.colspan);
+                    boxes[c.node_id].table_border_left = |table|::cell_collapsed_left(grid, c.row, c.rowspan, c.col);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> init_collapsed_cell_insets(table_id, boxes, cells, cell_count, row_count, col_count, grid, idx + 1),
+        false -> {}
+    }
+}
+
 machine measure_table_cells_loop(
     nodes: @[|tree|::Node],
     bytes: @[u8],
@@ -6192,8 +6499,8 @@ machine measure_table_cells_loop(
                         false -> {
                             let pad_l: u64 = resolve_length(s.padding_left, 0, viewport_width, viewport_height);
                             let pad_r: u64 = resolve_length(s.padding_right, 0, viewport_width, viewport_height);
-                            let bl: u64 = s.border_left_width as u64;
-                            let br: u64 = s.border_right_width as u64;
+                            let bl: u64 = eff_border_left(boxes[cid], s);
+                            let br: u64 = eff_border_right(boxes[cid], s);
                             match pad_l > LIMIT || pad_r > LIMIT || bl > LIMIT || br > LIMIT || pad_l + pad_r > LIMIT || bl + br > LIMIT || pad_l + pad_r > LIMIT - (bl + br) {
                                 true -> false,
                                 false -> {
@@ -6270,6 +6577,8 @@ machine measure_table_cells_loop(
 }
 
 machine mark_table_sections_prep(
+    table_id: u64,
+    is_collapsed: bool8,
     sections: @[|table|::SectionInfo],
     sec_count: u64,
     boxes: @mutable [Box],
@@ -6284,11 +6593,22 @@ machine mark_table_sections_prep(
     let more: bool8 = idx < sec_count;
     match more {
         true -> {
-            let sid: u64 = sections[idx].node_id;
+            let sec: |table|::SectionInfo = sections[idx];
+            let sid: u64 = sec.node_id;
             match sid < boxes.length {
                 true -> {
                     boxes[sid].visible = true;
                     boxes[sid].table_part = true;
+                    boxes[sid].table_collapsed = is_collapsed;
+                    boxes[sid].table_owner = table_id;
+                    boxes[sid].table_row = match sec.row_start <= |table|::MAX_ROWS {
+                        true -> sec.row_start as u8,
+                        false -> 0
+                    };
+                    boxes[sid].table_rowspan = match sec.row_end >= sec.row_start && sec.row_end - sec.row_start <= |table|::MAX_ROWS {
+                        true -> (sec.row_end - sec.row_start) as u8,
+                        false -> 0
+                    };
                     boxes[sid].x = inner_x;
                     boxes[sid].content_x = inner_x;
                     boxes[sid].width = inner_w;
@@ -6300,12 +6620,14 @@ machine mark_table_sections_prep(
         false -> {}
     };
     transition more {
-        true -> mark_table_sections_prep(sections, sec_count, boxes, inner_x, inner_w, idx + 1),
+        true -> mark_table_sections_prep(table_id, is_collapsed, sections, sec_count, boxes, inner_x, inner_w, idx + 1),
         false -> {}
     }
 }
 
 machine mark_table_rows_prep(
+    table_id: u64,
+    is_collapsed: bool8,
     rows: @[|table|::RowInfo],
     row_count: u64,
     boxes: @mutable [Box],
@@ -6325,6 +6647,12 @@ machine mark_table_rows_prep(
                 true -> {
                     boxes[rid].visible = true;
                     boxes[rid].table_part = true;
+                    boxes[rid].table_collapsed = is_collapsed;
+                    boxes[rid].table_owner = table_id;
+                    boxes[rid].table_row = match idx <= |table|::MAX_ROWS {
+                        true -> idx as u8,
+                        false -> 0
+                    };
                     boxes[rid].x = inner_x;
                     boxes[rid].content_x = inner_x;
                     boxes[rid].width = inner_w;
@@ -6336,12 +6664,13 @@ machine mark_table_rows_prep(
         false -> {}
     };
     transition more {
-        true -> mark_table_rows_prep(rows, row_count, boxes, inner_x, inner_w, idx + 1),
+        true -> mark_table_rows_prep(table_id, is_collapsed, rows, row_count, boxes, inner_x, inner_w, idx + 1),
         false -> {}
     }
 }
 
 machine mark_table_cells_prep(
+    table_id: u64,
     styles: @[|computed|::Row],
     boxes: @mutable [Box],
     sections: @[|table|::SectionInfo],
@@ -6379,10 +6708,10 @@ machine mark_table_cells_prep(
                             let pad_r: u64 = resolve_length(s.padding_right, 0, viewport_width, viewport_height);
                             let pad_t: u64 = resolve_length(s.padding_top, 0, viewport_width, viewport_height);
                             let pad_b: u64 = resolve_length(s.padding_bottom, 0, viewport_width, viewport_height);
-                            let bl: u64 = s.border_left_width as u64;
-                            let br: u64 = s.border_right_width as u64;
-                            let bt: u64 = s.border_top_width as u64;
-                            let bb_w: u64 = s.border_bottom_width as u64;
+                            let bl: u64 = eff_border_left(boxes[cid], s);
+                            let br: u64 = eff_border_right(boxes[cid], s);
+                            let bt: u64 = eff_border_top(boxes[cid], s);
+                            let bb_w: u64 = eff_border_bottom(boxes[cid], s);
                             let col_x: u64 = cols[c.col].x;
                             let cell_w: u64 = |table|::span_col_width(cols, col_count, c.col, c.colspan, h_spacing);
                             match pad_l > LIMIT || pad_r > LIMIT || pad_t > LIMIT || pad_b > LIMIT || bl > LIMIT || br > LIMIT || bt > LIMIT || bb_w > LIMIT
@@ -6405,6 +6734,7 @@ machine mark_table_cells_prep(
                                     };
                                     boxes[cid].visible = true;
                                     boxes[cid].table_part = true;
+                                    boxes[cid].table_owner = table_id;
                                     boxes[cid].x = cx_pos;
                                     boxes[cid].content_x = cx_pos + inset_l;
                                     boxes[cid].width = cell_w;
@@ -6418,6 +6748,14 @@ machine mark_table_cells_prep(
                                     boxes[cid].max_content_height = 0;
                                     boxes[cid].table_row_bg = row_bg;
                                     boxes[cid].table_section_bg = sec_bg;
+                                    boxes[cid].table_row = match c.row <= |table|::MAX_ROWS {
+                                        true -> c.row as u8,
+                                        false -> 0
+                                    };
+                                    boxes[cid].table_col = match c.col <= |table|::MAX_COLS {
+                                        true -> c.col as u8,
+                                        false -> 0
+                                    };
                                     boxes[cid].table_colspan = match c.colspan <= |table|::MAX_COLS {
                                         true -> c.colspan as u8,
                                         false -> 1
@@ -6427,6 +6765,7 @@ machine mark_table_cells_prep(
                                         false -> 1
                                     };
                                     mark_table_cells_prep(
+                                        table_id,
                                         styles,
                                         boxes,
                                         sections,
@@ -6470,39 +6809,104 @@ machine prepare_table_children(
 {
     let t_style: |declarations|::Style = styles[table_id].style;
     let t_box: Box = boxes[table_id];
-    let ok: bool8 = match (t_style.border_collapse in |declarations|::BorderCollapse::Collapse) || t_box.table_avail_w > LIMIT {
-        true -> false, // Fail closed until collapsing border painting is implemented
+    let is_collapsed: bool8 = t_style.border_collapse in |declarations|::BorderCollapse::Collapse;
+    let ok: bool8 = match t_box.table_avail_w > LIMIT {
+        true -> false,
         false -> {
-            let h_sp: u64 = resolve_length(t_style.border_spacing_x, 0, viewport_width, viewport_height);
-            let v_sp: u64 = resolve_length(t_style.border_spacing_y, 0, viewport_width, viewport_height);
-            let pad_l: u64 = resolve_length(t_style.padding_left, t_box.table_avail_w, viewport_width, viewport_height);
-            let pad_r: u64 = resolve_length(t_style.padding_right, t_box.table_avail_w, viewport_width, viewport_height);
-            let bl: u64 = t_style.border_left_width as u64;
-            let br: u64 = t_style.border_right_width as u64;
-            match h_sp > LIMIT || v_sp > LIMIT || pad_l > LIMIT || pad_r > LIMIT || bl > LIMIT || br > LIMIT || pad_l + bl > LIMIT || pad_r + br > LIMIT
-                    || pad_l + bl > LIMIT - (pad_r + br) || t_box.content_width > LIMIT || t_box.table_min_inner_w > LIMIT || t_box.table_max_inner_w > LIMIT
-                    || t_box.margin_left > LIMIT || t_box.margin_right > LIMIT || t_box.margin_left + t_box.margin_right > LIMIT {
+            mutable sections: [|table|::SectionInfo; 16];
+            mutable rows: [|table|::RowInfo; 32];
+            mutable cells: [|table|::Cell; 128];
+            let col_res: TableCollect = collect_table_structure(table_id, nodes, bytes, styles, @mutable sections[..], @mutable rows[..], @mutable cells[..]);
+            match !col_res.ok || col_res.sec_count > |table|::MAX_SECTIONS || col_res.row_count > |table|::MAX_ROWS || col_res.cell_count > |table|::MAX_CELLS
+                    || col_res.col_count > |table|::MAX_COLS {
                 true -> false,
                 false -> {
-                    let inset_l: u64 = pad_l + bl;
-                    let inset_h: u64 = inset_l + pad_r + br;
-                    mutable sections: [|table|::SectionInfo; 16];
-                    mutable rows: [|table|::RowInfo; 32];
-                    mutable cells: [|table|::Cell; 128];
-                    let col_res: TableCollect = collect_table_structure(
-                        table_id,
-                        nodes,
-                        bytes,
-                        styles,
-                        @mutable sections[..],
-                        @mutable rows[..],
-                        @mutable cells[..]
-                    );
-                    match !col_res.ok || col_res.sec_count > |table|::MAX_SECTIONS || col_res.row_count > |table|::MAX_ROWS || col_res.cell_count > |table|::MAX_CELLS
-                            || col_res.col_count > |table|::MAX_COLS {
+                    mutable grid: |table|::CollapsedGrid;
+                    match is_collapsed {
+                        true -> {
+                            build_collapsed_grid(
+                                table_id,
+                                styles,
+                                @sections[..],
+                                col_res.sec_count,
+                                @rows[..],
+                                col_res.row_count,
+                                @cells[..],
+                                col_res.cell_count,
+                                col_res.col_count,
+                                @mutable grid
+                            );
+                            boxes[table_id].table_collapsed = true;
+                            boxes[table_id].table_row_count = col_res.row_count as u8;
+                            boxes[table_id].table_col_count = col_res.col_count as u8;
+                            boxes[table_id].table_border_top = grid.outer_top;
+                            boxes[table_id].table_border_right = grid.outer_right;
+                            boxes[table_id].table_border_bottom = grid.outer_bottom;
+                            boxes[table_id].table_border_left = grid.outer_left;
+                            boxes[table_id].pad_top = 0;
+                            boxes[table_id].pad_bottom = 0;
+                            init_collapsed_cell_insets(table_id, boxes, @cells[..], col_res.cell_count, col_res.row_count, col_res.col_count, @grid, 0);
+                        },
+                        false -> {}
+                    };
+                    let h_sp: u64 = match is_collapsed {
+                        true -> 0,
+                        false -> resolve_length(t_style.border_spacing_x, 0, viewport_width, viewport_height)
+                    };
+                    let v_sp: u64 = match is_collapsed {
+                        true -> 0,
+                        false -> resolve_length(t_style.border_spacing_y, 0, viewport_width, viewport_height)
+                    };
+                    let pad_l: u64 = match is_collapsed {
+                        true -> 0,
+                        false -> resolve_length(t_style.padding_left, t_box.table_avail_w, viewport_width, viewport_height)
+                    };
+                    let pad_r: u64 = match is_collapsed {
+                        true -> 0,
+                        false -> resolve_length(t_style.padding_right, t_box.table_avail_w, viewport_width, viewport_height)
+                    };
+                    let bl: u64 = match is_collapsed {
+                        true -> grid.outer_left,
+                        false -> t_style.border_left_width as u64
+                    };
+                    let br: u64 = match is_collapsed {
+                        true -> grid.outer_right,
+                        false -> t_style.border_right_width as u64
+                    };
+                    match h_sp > LIMIT || v_sp > LIMIT || pad_l > LIMIT || pad_r > LIMIT || bl > LIMIT || br > LIMIT || pad_l + bl > LIMIT || pad_r + br > LIMIT
+                            || pad_l + bl > LIMIT - (pad_r + br) || t_box.content_width > LIMIT || t_box.table_min_inner_w > LIMIT || t_box.table_max_inner_w > LIMIT
+                            || t_box.margin_left > LIMIT || t_box.margin_right > LIMIT || t_box.margin_left + t_box.margin_right > LIMIT {
                         true -> false,
-                        false ->
-                            match !measure_table_cells_loop(
+                        false -> {
+                            let inset_l: u64 = pad_l + bl;
+                            let inset_h: u64 = inset_l + pad_r + br;
+                            let is_bb: bool8 = t_style.box_sizing in |declarations|::BoxSizing::BorderBox;
+                            // In border-collapse: collapse, table padding is 0 and outer border
+                            // insets come from the resolved outer half-borders, so re-resolve
+                            // border-box definite/min/max widths against inset_h.
+                            let eff_def_w: u64 = match is_collapsed && is_bb && t_box.table_has_def_w {
+                                true -> clamp_sub(resolve_length(t_style.width, t_box.table_avail_w, viewport_width, viewport_height), inset_h),
+                                false -> t_box.content_width
+                            };
+                            let eff_min_w: u64 = match is_collapsed && is_bb && !(t_style.min_width in |size|::Length::Auto) {
+                                true -> clamp_sub(resolve_length(t_style.min_width, t_box.table_avail_w, viewport_width, viewport_height), inset_h),
+                                false -> t_box.table_min_inner_w
+                            };
+                            let eff_max_w: u64 = match is_collapsed && is_bb && t_box.table_has_max_w {
+                                true -> clamp_sub(resolve_length(t_style.max_width, t_box.table_avail_w, viewport_width, viewport_height), inset_h),
+                                false -> t_box.table_max_inner_w
+                            };
+                            match is_collapsed && is_bb && t_box.definite_height && !|size|::has_percent(t_style.height) {
+                                true -> {
+                                    let outer_v: u64 = match grid.outer_top <= LIMIT && grid.outer_bottom <= LIMIT - grid.outer_top {
+                                        true -> grid.outer_top + grid.outer_bottom,
+                                        false -> LIMIT
+                                    };
+                                    boxes[table_id].content_height = clamp_sub(resolve_length(t_style.height, 0, viewport_width, viewport_height), outer_v);
+                                },
+                                false -> {}
+                            };
+                            match eff_def_w > LIMIT || eff_min_w > LIMIT || eff_max_w > LIMIT || !measure_table_cells_loop(
                                     nodes,
                                     bytes,
                                     styles,
@@ -6521,14 +6925,7 @@ machine prepare_table_children(
                                     let use_fixed: bool8 = (t_style.table_layout in |declarations|::TableLayout::Fixed) && t_box.table_has_def_w;
                                     let sized: |table|::ColSizeResult = match use_fixed {
                                         true ->
-                                            |table|::size_columns_fixed(
-                                                @mutable cols[..],
-                                                col_res.col_count,
-                                                @cells[..],
-                                                col_res.cell_count,
-                                                t_box.content_width,
-                                                h_sp
-                                            ),
+                                            |table|::size_columns_fixed(@mutable cols[..], col_res.col_count, @cells[..], col_res.cell_count, eff_def_w, h_sp),
                                         false ->
                                             |table|::size_columns_auto(
                                                 @mutable cols[..],
@@ -6536,11 +6933,11 @@ machine prepare_table_children(
                                                 @cells[..],
                                                 col_res.cell_count,
                                                 t_box.table_has_def_w,
-                                                t_box.content_width,
+                                                eff_def_w,
                                                 avail_inner,
-                                                t_box.table_min_inner_w,
+                                                eff_min_w,
                                                 t_box.table_has_max_w,
-                                                t_box.table_max_inner_w,
+                                                eff_max_w,
                                                 h_sp
                                             )
                                     };
@@ -6588,9 +6985,10 @@ machine prepare_table_children(
                                                         true -> clamp_sub(new_cw, 2 * h_sp),
                                                         false -> 0
                                                     };
-                                                    mark_table_sections_prep(@sections[..], col_res.sec_count, boxes, sec_x, sec_w, 0);
-                                                    mark_table_rows_prep(@rows[..], col_res.row_count, boxes, sec_x, sec_w, 0);
+                                                    mark_table_sections_prep(table_id, is_collapsed, @sections[..], col_res.sec_count, boxes, sec_x, sec_w, 0);
+                                                    mark_table_rows_prep(table_id, is_collapsed, @rows[..], col_res.row_count, boxes, sec_x, sec_w, 0);
                                                     mark_table_cells_prep(
+                                                        table_id,
                                                         styles,
                                                         boxes,
                                                         @sections[..],
@@ -6614,6 +7012,7 @@ machine prepare_table_children(
                                     }
                                 }
                             }
+                        }
                     }
                 }
             }
@@ -6684,8 +7083,8 @@ machine fill_cell_heights(
                 false -> {
                     let b: Box = boxes[cid];
                     let s: |declarations|::Style = styles[cid].style;
-                    let bt: u64 = s.border_top_width as u64;
-                    let bb_w: u64 = s.border_bottom_width as u64;
+                    let bt: u64 = eff_border_top(b, s);
+                    let bb_w: u64 = eff_border_bottom(b, s);
                     match b.height > LIMIT || b.pad_top > LIMIT || b.pad_bottom > LIMIT || bt > LIMIT || bb_w > LIMIT || b.pad_top + bt > LIMIT
                             || b.pad_bottom + bb_w > LIMIT || b.pad_top + bt > LIMIT - (b.pad_bottom + bb_w) {
                         true -> false,
@@ -6819,8 +7218,8 @@ machine apply_table_cell_heights(
                     let span_h: u64 = |table|::span_row_height(rows, row_count, c.row, c.rowspan, v_spacing);
                     let b: Box = boxes[cid];
                     let s: |declarations|::Style = styles[cid].style;
-                    let bt: u64 = s.border_top_width as u64;
-                    let bb_w: u64 = s.border_bottom_width as u64;
+                    let bt: u64 = eff_border_top(b, s);
+                    let bb_w: u64 = eff_border_bottom(b, s);
                     match span_h > LIMIT || b.pad_top > LIMIT || b.pad_bottom > LIMIT || bt > LIMIT || bb_w > LIMIT || b.auto_content_height > LIMIT
                             || b.pad_top + bt > LIMIT || b.pad_bottom + bb_w > LIMIT || b.pad_top + bt > LIMIT - (b.pad_bottom + bb_w) {
                         true -> false,
@@ -7167,8 +7566,8 @@ machine finish_table_heights(
     let t_style: |declarations|::Style = styles[table_id].style;
     let vw: u64 = boxes[0].width;
     let vh: u64 = boxes[0].height;
-    let bt: u64 = t_style.border_top_width as u64;
-    let bb_w: u64 = t_style.border_bottom_width as u64;
+    let bt: u64 = eff_border_top(t_box, t_style);
+    let bb_w: u64 = eff_border_bottom(t_box, t_style);
     let v_sp: u64 = t_box.table_v_spacing;
     let ok: bool8 = match vw > LIMIT || vh > LIMIT || v_sp > LIMIT || t_box.content_height > LIMIT || t_box.min_content_height > LIMIT || t_box.max_content_height > LIMIT
             || t_box.pad_top > LIMIT || t_box.pad_bottom > LIMIT || bt > LIMIT || bb_w > LIMIT || t_box.pad_top + bt > LIMIT || t_box.pad_bottom + bb_w > LIMIT
@@ -7345,7 +7744,7 @@ machine place_cells_y_loop(
                 false -> {
                     let ry: u64 = rows[c.row].y;
                     let b: Box = boxes[cid];
-                    let bt: u64 = styles[cid].style.border_top_width as u64;
+                    let bt: u64 = eff_border_top(b, styles[cid].style);
                     let shift: u64 = b.table_valign_shift;
                     match ry > LIMIT || table_cy > LIMIT - ry || b.pad_top > LIMIT || bt > LIMIT || shift > LIMIT || b.pad_top + bt > LIMIT || b.pad_top + bt > LIMIT - shift
                             || table_cy + ry > LIMIT - (b.pad_top + bt + shift) {
@@ -8094,8 +8493,8 @@ machine heights(
             let mb: u64 = box.margin_bottom;
             let pad_top: u64 = box.pad_top;
             let pad_bottom: u64 = box.pad_bottom;
-            let b_top: u64 = styles[id].style.border_top_width as u64;
-            let b_bottom: u64 = styles[id].style.border_bottom_width as u64;
+            let b_top: u64 = eff_border_top(box, styles[id].style);
+            let b_bottom: u64 = eff_border_bottom(box, styles[id].style);
             match {
                 parent >= boxes.length || mt > LIMIT || mb > LIMIT -> false,
                 pad_top > LIMIT || pad_bottom > LIMIT || b_top > LIMIT || b_bottom > LIMIT -> false,
@@ -8299,7 +8698,7 @@ machine place_row_cross_offsets(
             let c_style: |declarations|::Style = styles[container_id].style;
             let b: Box = boxes[child];
             let s: |declarations|::Style = styles[child].style;
-            let b_top: u64 = s.border_top_width as u64;
+            let b_top: u64 = eff_border_top(b, s);
             match c_box.content_y > LIMIT || c_box.content_height > LIMIT || b.height > LIMIT || b.margin_top > LIMIT || b.margin_bottom > LIMIT
                     || b.pad_top > LIMIT || b_top > LIMIT || b.pad_top + b_top > LIMIT {
                 true -> false,
@@ -8356,7 +8755,7 @@ machine commit_col_offsets(
                 true -> false,
                 false -> {
                     let b: Box = boxes[id];
-                    let b_top: u64 = styles[id].style.border_top_width as u64;
+                    let b_top: u64 = eff_border_top(b, styles[id].style);
                     match item.position > LIMIT || b.height > LIMIT || b.pad_top > LIMIT || b_top > LIMIT || b.pad_top + b_top > LIMIT {
                         true -> false,
                         false -> {
@@ -8403,8 +8802,8 @@ machine place_multi_row_children(
             let b: Box = boxes[child];
             let s: |declarations|::Style = styles[child].style;
             let li: u64 = b.flex_line as u64;
-            let b_top: u64 = s.border_top_width as u64;
-            let b_bottom: u64 = s.border_bottom_width as u64;
+            let b_top: u64 = eff_border_top(b, s);
+            let b_bottom: u64 = eff_border_bottom(b, s);
             match li >= line_count || b.pad_top > LIMIT || b.pad_bottom > LIMIT || b_top > LIMIT || b_bottom > LIMIT || b.margin_top > LIMIT || b.margin_bottom > LIMIT
                     || b.min_content_height > LIMIT || b.max_content_height > LIMIT || b.height > LIMIT {
                 true -> false,
@@ -9141,7 +9540,7 @@ machine offsets(
             let out_bottom: u64 = boxes[id].out_bottom;
             let self_top: u64 = boxes[id].self_top;
             let pad_top: u64 = boxes[id].pad_top;
-            let b_top: u64 = styles[id].style.border_top_width as u64;
+            let b_top: u64 = eff_border_top(boxes[id], styles[id].style);
             match {
                 parent >= boxes.length || vw > LIMIT || vh > LIMIT || width > LIMIT || height > LIMIT || out_top > LIMIT || out_bottom > LIMIT || self_top > LIMIT ->
                     false,
@@ -9307,10 +9706,22 @@ machine box_content_clip(
                 true -> outer_b - outer_t,
                 false -> 0
             };
-            let bt: u64 = scaled_clip_border(style.border_top_width, box.tf_sy, box.has_transform);
-            let br: u64 = scaled_clip_border(style.border_right_width, box.tf_sx, box.has_transform);
-            let bb: u64 = scaled_clip_border(style.border_bottom_width, box.tf_sy, box.has_transform);
-            let bl: u64 = scaled_clip_border(style.border_left_width, box.tf_sx, box.has_transform);
+            let bt: u64 = match box.table_collapsed {
+                true -> box.table_border_top / 64,
+                false -> scaled_clip_border(style.border_top_width, box.tf_sy, box.has_transform)
+            };
+            let br: u64 = match box.table_collapsed {
+                true -> box.table_border_right / 64,
+                false -> scaled_clip_border(style.border_right_width, box.tf_sx, box.has_transform)
+            };
+            let bb: u64 = match box.table_collapsed {
+                true -> box.table_border_bottom / 64,
+                false -> scaled_clip_border(style.border_bottom_width, box.tf_sy, box.has_transform)
+            };
+            let bl: u64 = match box.table_collapsed {
+                true -> box.table_border_left / 64,
+                false -> scaled_clip_border(style.border_left_width, box.tf_sx, box.has_transform)
+            };
             let inner_l: u64 = match bl < span_w {
                 true -> outer_l + bl,
                 false -> outer_r
