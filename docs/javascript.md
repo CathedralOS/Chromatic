@@ -1178,6 +1178,39 @@ support nested ES6 array and object destructuring binding patterns:
   protocols, and incompatible receivers (such as `Map.prototype.size` or
   `Map.prototype.get.call({}, k)`) fail closed as `Unsupported`.
 
+### Property descriptors, Object integrity, and `Object.prototype.toString`
+
+- Own data properties on plain objects track ECMA-262 `writable`, `enumerable`,
+  and `configurable` attributes alongside per-object `[[Extensible]]` state:
+  - `Object.defineProperty(obj, key, desc)` and `Object.defineProperties(obj, props)`
+    (plus the optional `propertiesObject` argument to `Object.create(proto, props)`)
+    validate and apply data descriptors per ECMA-262 §10.1.6.3 (`SameValue`
+    checks on non-configurable non-writable properties, omitted attributes
+    defaulting to `false` on creation, inherited descriptor fields read from
+    `desc`'s prototype chain). Accessor descriptors (`get`/`set`) fail closed as
+    `Unsupported`.
+  - Writing to a non-writable own or inherited data property, adding properties
+    to a non-extensible object, changing the prototype of a non-extensible object
+    to a different value, or deleting a non-configurable own property fail closed
+    as `Unsupported`.
+  - `Object.getOwnPropertyDescriptor(obj, key)` and
+    `Object.getOwnPropertyNames(obj)` cover objects (all own properties including
+    non-enumerable in `OrdinaryOwnPropertyKeys` order), arrays (elements and
+    `"length"`), strings (character indices and `"length"`), and non-nullish
+    primitives.
+  - `Object.preventExtensions`, `Object.isExtensible`, `Object.seal`,
+    `Object.isSealed`, `Object.freeze`, and `Object.isFrozen` enforce object
+    integrity transitions and follow ES6+ primitive semantics.
+  - `Object.fromEntries(iterable)` builds plain objects from arrays of `[k, v]`
+    pairs, `Map`, and collection iterators.
+  - `Object.prototype.toString()` returns exact ECMA-262 tags (`[object Undefined]`,
+    `[object Null]`, `[object Boolean]`, `[object Number]`, `[object String]`,
+    `[object Object]`, `[object Array]`, `[object Function]`, `[object RegExp]`,
+    `[object Error]` via `[[ErrorData]]`, `[object Map]`, `[object Set]`,
+    `[object Map Iterator]`, `[object Set Iterator]`, `[object Math]`,
+    `[object JSON]`), and `Object.prototype.propertyIsEnumerable(key)` reports
+    own enumerability on objects, arrays, strings, and primitives.
+
 ## Verification
 
 Run the Script grammar cases with the `parser` profile.

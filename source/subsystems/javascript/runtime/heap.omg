@@ -108,7 +108,9 @@ data PropEntry [copy] {
     key_start: u64;
     key_stop: u64;
     present: bool8;
+    writable: bool8;
     enumerable: bool8;
+    configurable: bool8;
     value: |primitive|::Value;
 }
 
@@ -139,6 +141,8 @@ public data Heap {
     elements: [Elem; 1024];
     elem_used: u64;
     object_protos: [Proto; 128];
+    object_extensible: [bool8; 128];
+    object_is_error: [bool8; 128];
     object_coll_kind: [u8; 128];
     object_coll_id: [u64; 128];
     object_count: u64;
@@ -160,6 +164,13 @@ public data Heap {
     coll_entry_count: u64;
     coll_iters: [CollIter; 32];
     coll_iter_count: u64;
+}
+
+public data PropDescResult [copy] {
+    case Missing;
+    case Present(value: |primitive|::Value, writable: bool8, enumerable: bool8, configurable: bool8);
+    case Unsupported;
+    case Limit;
 }
 
 public data CollStepResult [copy] {
@@ -999,6 +1010,13 @@ machine object_proto_builtin_value(
         units_eq_ascii(key, "isPrototypeOf", 0) -> ReadResult::Value {
                 value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_OBJ_PROTO_IS_PROTO_OF }
             },
+        units_eq_ascii(key, "toString", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_OBJ_PROTO_TO_STRING }
+            },
+        units_eq_ascii(key, "propertyIsEnumerable", 0) ->
+            ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_OBJ_PROTO_PROP_IS_ENUM }
+            },
         units_eq_ascii(key, "constructor", 0) -> ReadResult::Value {
                 value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_OBJECT }
             },
@@ -1014,7 +1032,7 @@ machine object_proto_builtin_has(
     reaches none
 {
     let res: ReadResult = match {
-        units_eq_ascii(key, "hasOwnProperty", 0) || units_eq_ascii(key, "isPrototypeOf", 0) || units_eq_ascii(key, "constructor", 0) ->
+        units_eq_ascii(key, "hasOwnProperty", 0) || units_eq_ascii(key, "isPrototypeOf", 0) || units_eq_ascii(key, "toString", 0) || units_eq_ascii(key, "propertyIsEnumerable", 0) || units_eq_ascii(key, "constructor", 0) ->
             ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
         is_object_proto_builtin(key) -> ReadResult::Unsupported,
         _ -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: false } }
@@ -1340,10 +1358,13 @@ public machine alloc_object_with_proto(
     reaches none
 {
     let id: u64 = heap.object_count;
-    let result: AllocResult = match id >= MAX_OBJECTS || id >= heap.object_protos.length || id >= heap.object_coll_kind.length || id >= heap.object_coll_id.length {
+    let result: AllocResult = match id >= MAX_OBJECTS || id >= heap.object_protos.length || id >= heap.object_extensible.length || id >= heap.object_is_error.length
+            || id >= heap.object_coll_kind.length || id >= heap.object_coll_id.length {
         true -> AllocResult::Limit,
         false -> {
             heap.object_protos[id] = proto;
+            heap.object_extensible[id] = true;
+            heap.object_is_error[id] = false;
             heap.object_coll_kind[id] = COLL_NONE;
             heap.object_coll_id[id] = 0;
             heap.object_count = id + 1;
@@ -1604,7 +1625,9 @@ public machine object_set_attr(
                     heap.props[slot].present = true;
                     match !was_present {
                         true -> {
+                            heap.props[slot].writable = true;
                             heap.props[slot].enumerable = enumerable;
+                            heap.props[slot].configurable = true;
                         },
                         false -> {}
                     };
@@ -1623,7 +1646,9 @@ public machine object_set_attr(
                                 key_start: used,
                                 key_stop: used + key.length,
                                 present: true,
+                                writable: true,
                                 enumerable: enumerable,
+                                configurable: true,
                                 value: value
                             };
                             heap.prop_count = count + 1;
@@ -1638,6 +1663,37 @@ public machine object_set_attr(
     outcome
 }
 
+machine proto_has_nonwritable_data(
+    heap: @Heap,
+    cur: Proto,
+    key: @[u16],
+    depth: u64
+) -> bool8
+    requires heap.prop_count <= heap.props.length
+    terminates by depth
+    reaches none
+{
+    let blocked: bool8 = match {
+        depth == 0 -> false,
+        _ ->
+            match cur {
+                Proto::Object { id } ->
+                    match id < heap.object_count && id < heap.object_protos.length {
+                        false -> false,
+                        true -> {
+                            let slot: u64 = find_prop(heap, id, key, 0);
+                            match slot < heap.props.length && heap.props[slot].present {
+                                true -> !heap.props[slot].writable,
+                                false -> proto_has_nonwritable_data(heap, heap.object_protos[id], key, depth - 1)
+                            }
+                        }
+                    },
+                _ -> false
+            }
+    };
+    blocked
+}
+
 public machine object_set(
     heap: @mutable Heap,
     id: u64,
@@ -1646,21 +1702,35 @@ public machine object_set(
 ) -> Outcome
     reaches none
 {
-    let is_readonly_coll_size: bool8 = match id < heap.object_count && heap.prop_count <= heap.props.length && units_eq_ascii(key, "size", 0) {
-        false -> false,
-        true -> {
+    let outcome: Outcome = match {
+        id >= heap.object_count || id >= heap.object_extensible.length || id >= heap.object_protos.length || is_proto_key(key) -> Outcome::Unsupported,
+        heap.prop_count > heap.props.length || heap.key_used > heap.key_units.length -> Outcome::Limit,
+        _ -> {
             let slot: u64 = find_prop(heap, id, key, 0);
-            let has_own: bool8 = slot < heap.props.length && heap.props[slot].present;
-            !has_own && (is_prototype_in_chain(heap, Proto::MapProto, |primitive|::Value::Object { id: id }) || is_prototype_in_chain(
-                heap,
-                Proto::SetProto,
-                |primitive|::Value::Object { id: id }
-            ))
+            match slot < heap.props.length && heap.props[slot].present {
+                true ->
+                    match heap.props[slot].writable {
+                        false -> Outcome::Unsupported,
+                        true -> {
+                            heap.props[slot].value = value;
+                            Outcome::Ready
+                        }
+                    },
+                false -> {
+                    let is_readonly_coll_size: bool8 = units_eq_ascii(key, "size", 0) && (is_prototype_in_chain(
+                        heap,
+                        Proto::MapProto,
+                        |primitive|::Value::Object { id: id }
+                    ) || is_prototype_in_chain(heap, Proto::SetProto, |primitive|::Value::Object { id: id }));
+                    match {
+                        is_readonly_coll_size -> Outcome::Unsupported,
+                        proto_has_nonwritable_data(heap, heap.object_protos[id], key, MAX_PROTO_DEPTH) -> Outcome::Unsupported,
+                        !heap.object_extensible[id] -> Outcome::Unsupported,
+                        _ -> object_set_attr(heap, id, key, value, true)
+                    }
+                }
+            }
         }
-    };
-    let outcome: Outcome = match is_readonly_coll_size {
-        true -> Outcome::Unsupported,
-        false -> object_set_attr(heap, id, key, value, true)
     };
     outcome
 }
@@ -1677,14 +1747,18 @@ public machine object_delete(
         heap.prop_count > heap.props.length -> Outcome::Limit,
         _ -> {
             let slot: u64 = find_prop(heap, id, key, 0);
-            match slot < heap.props.length {
-                true -> {
-                    heap.props[slot].present = false;
-                    heap.props[slot].value = |primitive|::Value::Undefined;
-                },
-                false -> {}
-            };
-            Outcome::Ready
+            match slot < heap.props.length && heap.props[slot].present {
+                true ->
+                    match heap.props[slot].configurable {
+                        false -> Outcome::Unsupported,
+                        true -> {
+                            heap.props[slot].present = false;
+                            heap.props[slot].value = |primitive|::Value::Undefined;
+                            Outcome::Ready
+                        }
+                    },
+                false -> Outcome::Ready
+            }
         }
     };
     outcome
@@ -1766,6 +1840,7 @@ machine insert_sorted_slot(
 machine collect_index_slots(
     heap: @Heap,
     id: u64,
+    include_non_enum: bool8,
     cursor: u64,
     slots: @mutable [u64],
     keys: @mutable [u64],
@@ -1780,7 +1855,8 @@ machine collect_index_slots(
         true -> count,
         false -> {
             let entry: PropEntry = heap.props[cursor];
-            let next_count: u64 = match entry.obj_id == id && entry.present && entry.enumerable && entry.key_start <= entry.key_stop && entry.key_stop <= heap.key_units.length {
+            let next_count: u64 = match entry.obj_id == id && entry.present && (include_non_enum || entry.enumerable) && entry.key_start <= entry.key_stop
+                    && entry.key_stop <= heap.key_units.length {
                 true ->
                     match key_array_index(@heap.key_units[entry.key_start..entry.key_stop]) {
                         LengthValue::Valid { length as idx_val } -> {
@@ -1791,7 +1867,7 @@ machine collect_index_slots(
                     },
                 false -> count
             };
-            collect_index_slots(heap, id, cursor + 1, slots, keys, next_count)
+            collect_index_slots(heap, id, include_non_enum, cursor + 1, slots, keys, next_count)
         }
     };
     done
@@ -1800,6 +1876,7 @@ machine collect_index_slots(
 machine collect_string_slots(
     heap: @Heap,
     id: u64,
+    include_non_enum: bool8,
     cursor: u64,
     slots: @mutable [u64],
     count: u64
@@ -1813,7 +1890,8 @@ machine collect_string_slots(
         true -> count,
         false -> {
             let entry: PropEntry = heap.props[cursor];
-            let next_count: u64 = match entry.obj_id == id && entry.present && entry.enumerable && entry.key_start <= entry.key_stop && entry.key_stop <= heap.key_units.length {
+            let next_count: u64 = match entry.obj_id == id && entry.present && (include_non_enum || entry.enumerable) && entry.key_start <= entry.key_stop
+                    && entry.key_stop <= heap.key_units.length {
                 true ->
                     match key_array_index(@heap.key_units[entry.key_start..entry.key_stop]) {
                         LengthValue::Invalid -> {
@@ -1824,17 +1902,16 @@ machine collect_string_slots(
                     },
                 false -> count
             };
-            collect_string_slots(heap, id, cursor + 1, slots, next_count)
+            collect_string_slots(heap, id, include_non_enum, cursor + 1, slots, next_count)
         }
     };
     done
 }
 
-// Collect own enumerable property slot indices of plain object `id` in ECMA-262
-// OrdinaryOwnPropertyKeys order (ascending array indices first, then creation order).
-public machine object_ordered_slots(
+machine object_ordered_slots_mode(
     heap: @Heap,
     id: u64,
+    include_non_enum: bool8,
     out_slots: @mutable [u64]
 ) -> u64
     ensures result <= out_slots.length
@@ -1847,12 +1924,38 @@ public machine object_ordered_slots(
     };
     let total: u64 = match id < heap.object_count && heap.prop_count <= heap.props.length {
         true -> {
-            let idx_count: u64 = collect_index_slots(heap, id, 0, @mutable out_slots[..cap], @mutable idx_keys[..cap], 0);
-            collect_string_slots(heap, id, 0, @mutable out_slots[..cap], idx_count)
+            let idx_count: u64 = collect_index_slots(heap, id, include_non_enum, 0, @mutable out_slots[..cap], @mutable idx_keys[..cap], 0);
+            collect_string_slots(heap, id, include_non_enum, 0, @mutable out_slots[..cap], idx_count)
         },
         false -> 0
     };
     total
+}
+
+// Collect own enumerable property slot indices of plain object `id` in ECMA-262
+// OrdinaryOwnPropertyKeys order (ascending array indices first, then creation order).
+public machine object_ordered_slots(
+    heap: @Heap,
+    id: u64,
+    out_slots: @mutable [u64]
+) -> u64
+    ensures result <= out_slots.length
+    reaches none
+{
+    object_ordered_slots_mode(heap, id, false, out_slots)
+}
+
+// Collect all own string property slot indices (including non-enumerable) of plain
+// object `id` in ECMA-262 OrdinaryOwnPropertyKeys order.
+public machine object_all_ordered_slots(
+    heap: @Heap,
+    id: u64,
+    out_slots: @mutable [u64]
+) -> u64
+    ensures result <= out_slots.length
+    reaches none
+{
+    object_ordered_slots_mode(heap, id, true, out_slots)
 }
 
 machine slot_key_shadowed(
@@ -2353,8 +2456,9 @@ public machine object_set_proto(
     reaches none
 {
     let outcome: Outcome = match {
-        id >= heap.object_count || id >= heap.object_protos.length -> Outcome::Unsupported,
+        id >= heap.object_count || id >= heap.object_protos.length || id >= heap.object_extensible.length -> Outcome::Unsupported,
         proto_eq(heap.object_protos[id], proto) -> Outcome::Ready,
+        !heap.object_extensible[id] -> Outcome::Unsupported,
         proto_contains_obj(heap, proto, id, MAX_PROTO_DEPTH) -> Outcome::Unsupported,
         _ -> {
             heap.object_protos[id] = proto;
@@ -3132,13 +3236,15 @@ public machine alloc_coll_with_proto(
     let cid: u64 = heap.coll_count;
     let oid: u64 = heap.object_count;
     let res: AllocResult = match cid >= MAX_COLLS || cid >= heap.coll_is_map.length || cid >= heap.coll_sizes.length || oid >= MAX_OBJECTS || oid >= heap.object_protos.length
-            || oid >= heap.object_coll_kind.length || oid >= heap.object_coll_id.length {
+            || oid >= heap.object_extensible.length || oid >= heap.object_is_error.length || oid >= heap.object_coll_kind.length || oid >= heap.object_coll_id.length {
         true -> AllocResult::Limit,
         false -> {
             heap.coll_is_map[cid] = is_map;
             heap.coll_sizes[cid] = 0;
             heap.coll_count = cid + 1;
             heap.object_protos[oid] = proto;
+            heap.object_extensible[oid] = true;
+            heap.object_is_error[oid] = false;
             heap.object_coll_kind[oid] = match is_map {
                 true -> COLL_MAP,
                 false -> COLL_SET
@@ -3471,8 +3577,8 @@ public machine coll_make_iter(
             let cid: u64 = object_coll_id(heap, obj_id);
             let iid: u64 = heap.coll_iter_count;
             let oid: u64 = heap.object_count;
-            match iid >= MAX_COLL_ITERS || iid >= heap.coll_iters.length || oid >= MAX_OBJECTS || oid >= heap.object_protos.length || oid >= heap.object_coll_kind.length
-                    || oid >= heap.object_coll_id.length {
+            match iid >= MAX_COLL_ITERS || iid >= heap.coll_iters.length || oid >= MAX_OBJECTS || oid >= heap.object_protos.length || oid >= heap.object_extensible.length
+                    || oid >= heap.object_is_error.length || oid >= heap.object_coll_kind.length || oid >= heap.object_coll_id.length {
                 true -> ReadResult::Limit,
                 false -> {
                     heap.coll_iters[iid] = CollIter { coll_id: cid, kind: iter_kind, cursor: 0, done: false };
@@ -3481,6 +3587,8 @@ public machine coll_make_iter(
                         true -> Proto::MapIterProto,
                         false -> Proto::SetIterProto
                     };
+                    heap.object_extensible[oid] = true;
+                    heap.object_is_error[oid] = false;
                     heap.object_coll_kind[oid] = COLL_ITER;
                     heap.object_coll_id[oid] = iid;
                     heap.object_count = oid + 1;
@@ -3751,6 +3859,417 @@ public machine coll_materialize_array(
                         Outcome::Limit -> ReadResult::Limit,
                         Outcome::Unsupported -> ReadResult::Unsupported
                     }
+                }
+            }
+    };
+    res
+}
+
+// --- [[ErrorData]] internal slot, property descriptors, and object integrity ---
+
+public machine mark_object_error(
+    heap: @mutable Heap,
+    id: u64
+)
+    reaches none
+{
+    match id < heap.object_count && id < heap.object_is_error.length {
+        true -> {
+            heap.object_is_error[id] = true;
+        },
+        false -> {}
+    };
+}
+
+public machine is_object_error(
+    heap: @Heap,
+    id: u64
+) -> bool8
+    reaches none
+{
+    id < heap.object_count && id < heap.object_is_error.length && heap.object_is_error[id]
+}
+
+// ECMA-262 section 7.2.10 SameValue (NaN === NaN, -0 !== +0, exact value identity).
+public machine same_value(
+    env_units: @[u16],
+    left: |primitive|::Value,
+    right: |primitive|::Value
+) -> bool8
+    reaches none
+{
+    let eq: bool8 = match left {
+        |primitive|::Value::Undefined -> right in |primitive|::Value::Undefined,
+        |primitive|::Value::Null -> right in |primitive|::Value::Null,
+        |primitive|::Value::Boolean { flag as lf } ->
+            match right {
+                |primitive|::Value::Boolean { flag as rf } -> lf == rf,
+                _ -> false
+            },
+        |primitive|::Value::Number { number as ln } ->
+            match right {
+                |primitive|::Value::Number { number as rn } -> (|ieee|::is_nan(ln) && |ieee|::is_nan(rn)) || |ieee|::to_bits(ln) == |ieee|::to_bits(rn),
+                _ -> false
+            },
+        |primitive|::Value::String { start as ls, stop as le } ->
+            match right {
+                |primitive|::Value::String { start as rs, stop as re } ->
+                    match ls <= le && le <= env_units.length && rs <= re && re <= env_units.length && (le - ls) == (re - rs) {
+                        true -> env_units_eq(@env_units[ls..le], @env_units[rs..re], 0),
+                        false -> false
+                    },
+                _ -> false
+            },
+        |primitive|::Value::Object { id as lid } ->
+            match right {
+                |primitive|::Value::Object { id as rid } -> lid == rid,
+                _ -> false
+            },
+        |primitive|::Value::Array { id as lid } ->
+            match right {
+                |primitive|::Value::Array { id as rid } -> lid == rid,
+                _ -> false
+            },
+        |primitive|::Value::RegExp { id as lid } ->
+            match right {
+                |primitive|::Value::RegExp { id as rid } -> lid == rid,
+                _ -> false
+            },
+        |primitive|::Value::Function { pc as _, env_id as _, id as lid } ->
+            match right {
+                |primitive|::Value::Function { pc as _, env_id as _, id as rid } -> lid == rid,
+                _ -> false
+            },
+        |primitive|::Value::Builtin { kind as lk } ->
+            match right {
+                |primitive|::Value::Builtin { kind as rk } -> lk == rk,
+                _ -> false
+            },
+        |primitive|::Value::Unsupported -> false
+    };
+    eq
+}
+
+// ECMA-262 section 10.1.6.3 ValidateAndApplyPropertyDescriptor for data descriptors.
+public machine object_define_property(
+    heap: @mutable Heap,
+    env_units: @[u16],
+    id: u64,
+    key: @[u16],
+    has_value: bool8,
+    value: |primitive|::Value,
+    has_writable: bool8,
+    writable: bool8,
+    has_enumerable: bool8,
+    enumerable: bool8,
+    has_configurable: bool8,
+    configurable: bool8
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match {
+        id >= heap.object_count || id >= heap.object_extensible.length || is_proto_key(key) -> Outcome::Unsupported,
+        heap.prop_count > heap.props.length || heap.key_used > heap.key_units.length -> Outcome::Limit,
+        _ -> {
+            let slot: u64 = find_prop(heap, id, key, 0);
+            match slot < heap.props.length && heap.props[slot].present {
+                true -> {
+                    let cur: PropEntry = heap.props[slot];
+                    let invalid_reconfig: bool8 = !cur.configurable && ((has_configurable && configurable) || (has_enumerable && enumerable != cur.enumerable)
+                        || (!cur.writable && ((has_writable && writable) || (has_value && !same_value(env_units, value, cur.value)))));
+                    match invalid_reconfig {
+                        true -> Outcome::Unsupported,
+                        false -> {
+                            match has_value {
+                                true -> {
+                                    heap.props[slot].value = value;
+                                },
+                                false -> {}
+                            };
+                            match has_writable {
+                                true -> {
+                                    heap.props[slot].writable = writable;
+                                },
+                                false -> {}
+                            };
+                            match has_enumerable {
+                                true -> {
+                                    heap.props[slot].enumerable = enumerable;
+                                },
+                                false -> {}
+                            };
+                            match has_configurable {
+                                true -> {
+                                    heap.props[slot].configurable = configurable;
+                                },
+                                false -> {}
+                            };
+                            Outcome::Ready
+                        }
+                    }
+                },
+                false ->
+                    match !heap.object_extensible[id] {
+                        true -> Outcome::Unsupported,
+                        false -> {
+                            let new_val: |primitive|::Value = match has_value {
+                                true -> value,
+                                false -> |primitive|::Value::Undefined
+                            };
+                            let new_w: bool8 = has_writable && writable;
+                            let new_e: bool8 = has_enumerable && enumerable;
+                            let new_c: bool8 = has_configurable && configurable;
+                            match slot < heap.props.length {
+                                true -> {
+                                    heap.props[slot].present = true;
+                                    heap.props[slot].writable = new_w;
+                                    heap.props[slot].enumerable = new_e;
+                                    heap.props[slot].configurable = new_c;
+                                    heap.props[slot].value = new_val;
+                                    Outcome::Ready
+                                },
+                                false -> {
+                                    let count: u64 = heap.prop_count;
+                                    let used: u64 = heap.key_used;
+                                    match count >= heap.props.length || key.length > heap.key_units.length - used {
+                                        true -> Outcome::Limit,
+                                        false -> {
+                                            copy_key_units(key, @mutable heap.key_units[used..used + key.length], 0);
+                                            heap.props[count] = PropEntry {
+                                                obj_id: id,
+                                                key_start: used,
+                                                key_stop: used + key.length,
+                                                present: true,
+                                                writable: new_w,
+                                                enumerable: new_e,
+                                                configurable: new_c,
+                                                value: new_val
+                                            };
+                                            heap.prop_count = count + 1;
+                                            heap.key_used = used + key.length;
+                                            Outcome::Ready
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    outcome
+}
+
+public machine object_get_own_descriptor(
+    heap: @Heap,
+    id: u64,
+    key: @[u16]
+) -> PropDescResult
+    reaches none
+{
+    let res: PropDescResult = match {
+        id >= heap.object_count -> PropDescResult::Unsupported,
+        heap.prop_count > heap.props.length -> PropDescResult::Limit,
+        _ -> {
+            let slot: u64 = find_prop(heap, id, key, 0);
+            match slot < heap.props.length && heap.props[slot].present {
+                false -> PropDescResult::Missing,
+                true -> {
+                    let e: PropEntry = heap.props[slot];
+                    PropDescResult::Present {
+                        value: e.value,
+                        writable: e.writable,
+                        enumerable: e.enumerable,
+                        configurable: e.configurable
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine object_is_own_enumerable(
+    heap: @Heap,
+    id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match {
+        id >= heap.object_count -> ReadResult::Unsupported,
+        heap.prop_count > heap.props.length -> ReadResult::Limit,
+        _ -> {
+            let slot: u64 = find_prop(heap, id, key, 0);
+            ReadResult::Value {
+                value: |primitive|::Value::Boolean {
+                    flag: slot < heap.props.length && heap.props[slot].present && heap.props[slot].enumerable
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine object_prevent_extensions(
+    heap: @mutable Heap,
+    id: u64
+) -> Outcome
+    reaches none
+{
+    let res: Outcome = match id < heap.object_count && id < heap.object_extensible.length {
+        false -> Outcome::Unsupported,
+        true -> {
+            heap.object_extensible[id] = false;
+            Outcome::Ready
+        }
+    };
+    res
+}
+
+public machine object_is_extensible(
+    heap: @Heap,
+    id: u64
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match id < heap.object_count && id < heap.object_extensible.length {
+        false -> ReadResult::Unsupported,
+        true -> ReadResult::Value {
+                value: |primitive|::Value::Boolean { flag: heap.object_extensible[id] }
+            }
+    };
+    res
+}
+
+machine lock_own_props_loop(
+    props: @mutable [PropEntry],
+    id: u64,
+    freeze: bool8,
+    index: u64,
+    stop: u64
+)
+    requires stop <= props.length, index <= stop
+    terminates by stop - index
+    reaches none
+{
+    let more: bool8 = index < stop;
+    match more {
+        true -> {
+            match props[index].obj_id == id && props[index].present {
+                true -> {
+                    props[index].configurable = false;
+                    match freeze {
+                        true -> {
+                            props[index].writable = false;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> lock_own_props_loop(props, id, freeze, index + 1, stop),
+        false -> {}
+    }
+}
+
+machine check_own_props_locked_loop(
+    props: @[PropEntry],
+    id: u64,
+    check_frozen: bool8,
+    index: u64,
+    stop: u64
+) -> bool8
+    requires stop <= props.length, index <= stop
+    terminates by stop - index
+    reaches none
+{
+    let ok: bool8 = match index >= stop {
+        true -> true,
+        false -> {
+            let e: PropEntry = props[index];
+            let violated: bool8 = e.obj_id == id && e.present && (e.configurable || (check_frozen && e.writable));
+            match violated {
+                true -> false,
+                false -> check_own_props_locked_loop(props, id, check_frozen, index + 1, stop)
+            }
+        }
+    };
+    ok
+}
+
+public machine object_seal(
+    heap: @mutable Heap,
+    id: u64
+) -> Outcome
+    reaches none
+{
+    let res: Outcome = match {
+        id >= heap.object_count || id >= heap.object_extensible.length -> Outcome::Unsupported,
+        heap.prop_count > heap.props.length -> Outcome::Limit,
+        _ -> {
+            heap.object_extensible[id] = false;
+            lock_own_props_loop(@mutable heap.props[..], id, false, 0, heap.prop_count);
+            Outcome::Ready
+        }
+    };
+    res
+}
+
+public machine object_freeze(
+    heap: @mutable Heap,
+    id: u64
+) -> Outcome
+    reaches none
+{
+    let res: Outcome = match {
+        id >= heap.object_count || id >= heap.object_extensible.length -> Outcome::Unsupported,
+        heap.prop_count > heap.props.length -> Outcome::Limit,
+        _ -> {
+            heap.object_extensible[id] = false;
+            lock_own_props_loop(@mutable heap.props[..], id, true, 0, heap.prop_count);
+            Outcome::Ready
+        }
+    };
+    res
+}
+
+public machine object_is_sealed(
+    heap: @Heap,
+    id: u64
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match {
+        id >= heap.object_count || id >= heap.object_extensible.length -> ReadResult::Unsupported,
+        heap.prop_count > heap.props.length -> ReadResult::Limit,
+        heap.object_extensible[id] -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: false } },
+        _ -> ReadResult::Value {
+                value: |primitive|::Value::Boolean {
+                    flag: check_own_props_locked_loop(@heap.props[..], id, false, 0, heap.prop_count)
+                }
+            }
+    };
+    res
+}
+
+public machine object_is_frozen(
+    heap: @Heap,
+    id: u64
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match {
+        id >= heap.object_count || id >= heap.object_extensible.length -> ReadResult::Unsupported,
+        heap.prop_count > heap.props.length -> ReadResult::Limit,
+        heap.object_extensible[id] -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: false } },
+        _ -> ReadResult::Value {
+                value: |primitive|::Value::Boolean {
+                    flag: check_own_props_locked_loop(@heap.props[..], id, true, 0, heap.prop_count)
                 }
             }
     };

@@ -1,4 +1,5 @@
 """Run positive raw Script variants directly in the isolated Omega evaluator."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from struct import pack
 
@@ -592,8 +593,8 @@ def controls():
     ]:
         yield source, ["invalid", offset]
     for source, offset in [
-        ("let o = {}; o.toString", 14),
-        ("let o = {}; 'toString' in o", 23),
+        ("let o = {}; o.valueOf", 14),
+        ("let o = {}; 'valueOf' in o", 22),
         ("let o = {}; o.__proto__", 14),
         ("let o = { __proto__: null }; 0", 10),
         ("let o = { ...a }; 0", 13),
@@ -2104,6 +2105,106 @@ def controls():
         ("new Map().keys().next.call({})", 26),
     ]:
         yield source, ["unsupported", offset]
+    # Property descriptors, Object.defineProperty/defineProperties/getOwnPropertyDescriptor/getOwnPropertyNames,
+    # Object.fromEntries, Object.preventExtensions/seal/freeze, and Object.prototype.toString/propertyIsEnumerable
+    for source, text in [
+        ("let o = { b: 1, 2: 'two', 0: 'zero' }; Object.defineProperty(o, 'hidden', { value: 3 }); Object.defineProperty(o, '1', { value: 'one' }); Object.getOwnPropertyNames(o).join(',')", "0,1,2,b,hidden"),
+        ("Object.getOwnPropertyNames([10, 20]).join(',')", "0,1,length"),
+        ("Object.getOwnPropertyNames('ab').join(',')", "0,1,length"),
+        ("Object.prototype.toString.call(undefined)", "[object Undefined]"),
+        ("Object.prototype.toString.call(null)", "[object Null]"),
+        ("Object.prototype.toString.call(true)", "[object Boolean]"),
+        ("Object.prototype.toString.call(42)", "[object Number]"),
+        ("Object.prototype.toString.call('hi')", "[object String]"),
+        ("({}).toString()", "[object Object]"),
+        ("Object.prototype.toString.call([])", "[object Array]"),
+        ("Object.prototype.toString.call(function(){})", "[object Function]"),
+        ("Object.prototype.toString.call(()=>{})", "[object Function]"),
+        ("Object.prototype.toString.call(/a/)", "[object RegExp]"),
+        ("Object.prototype.toString.call(new Error('x'))", "[object Error]"),
+        ("Object.prototype.toString.call(new TypeError('x'))", "[object Error]"),
+        ("class MyErr extends Error {} Object.prototype.toString.call(new MyErr())", "[object Error]"),
+        ("Object.prototype.toString.call(Error.prototype)", "[object Object]"),
+        ("Object.prototype.toString.call(Object.create(Error.prototype))", "[object Object]"),
+        ("let e = new Error(); Object.setPrototypeOf(e, null); Object.prototype.toString.call(e)", "[object Error]"),
+        ("Object.prototype.toString.call(new Map())", "[object Map]"),
+        ("Object.prototype.toString.call(new Set())", "[object Set]"),
+        ("Object.prototype.toString.call(new Map().keys())", "[object Map Iterator]"),
+        ("Object.prototype.toString.call(new Set().values())", "[object Set Iterator]"),
+        ("Object.prototype.toString.call(Object.create(Map.prototype))", "[object Map]"),
+        ("let s = new Set(); Object.setPrototypeOf(s, null); Object.prototype.toString.call(s)", "[object Object]"),
+        ("Object.prototype.toString.call(Math)", "[object Math]"),
+        ("Object.prototype.toString.call(JSON)", "[object JSON]"),
+        ("Object.prototype.toString.call(Object)", "[object Function]"),
+        ("Object.prototype.toString.call(Array.prototype)", "[object Array]"),
+        ("Object.prototype.toString.call(Function.prototype)", "[object Function]"),
+        ("Object.prototype.toString.call(RegExp.prototype)", "[object Object]"),
+        ("Object.prototype.toString.call(Object.create(null))", "[object Object]"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, flag in [
+        ("let o = {}; let r = Object.defineProperty(o, 'a', { value: 42 }); let d = Object.getOwnPropertyDescriptor(o, 'a'); r === o && o.a === 42 && d.value === 42 && d.writable === false && d.enumerable === false && d.configurable === false && Object.keys(o).length === 0", "true"),
+        ("let o = {}; Object.defineProperty(o, 'a', { value: 1, writable: true, enumerable: true, configurable: true }); o.a = 2; let d = Object.getOwnPropertyDescriptor(o, 'a'); o.a === 2 && d.value === 2 && d.writable && d.enumerable && d.configurable && Object.keys(o).join(',') === 'a'", "true"),
+        ("let o = {}; Object.defineProperty(o, 'x', {}); let d = Object.getOwnPropertyDescriptor(o, 'x'); Object.hasOwn(o, 'x') && d.value === undefined && !d.writable && !d.enumerable && !d.configurable", "true"),
+        ("let o = { a: 1 }; Object.defineProperty(o, 'a', { enumerable: false }); let d = Object.getOwnPropertyDescriptor(o, 'a'); d.value === 1 && d.writable === true && d.enumerable === false && d.configurable === true && Object.keys(o).length === 0", "true"),
+        ("let o = {}; Object.defineProperty(o, 'x', { value: 10, writable: true, configurable: false }); Object.defineProperty(o, 'x', { value: 20, writable: false }); o.x === 20 && !Object.getOwnPropertyDescriptor(o, 'x').writable", "true"),
+        ("let o = {}; Object.defineProperty(o, 'n', { value: NaN }); Object.defineProperty(o, 'n', { value: NaN }); Number.isNaN(o.n)", "true"),
+        ("let o = { a: 1 }; Object.getOwnPropertyDescriptor(o, 'missing') === undefined && Object.getOwnPropertyDescriptor(Object.create(o), 'a') === undefined", "true"),
+        ("let d1 = Object.getOwnPropertyDescriptor([10, 20], 1); let d2 = Object.getOwnPropertyDescriptor([10, 20], 'length'); d1.value === 20 && d1.writable && d1.enumerable && d1.configurable && d2.value === 2 && d2.writable && !d2.enumerable && !d2.configurable", "true"),
+        ("let d1 = Object.getOwnPropertyDescriptor('hi', 0); let d2 = Object.getOwnPropertyDescriptor('hi', 'length'); d1.value === 'h' && !d1.writable && d1.enumerable && !d1.configurable && d2.value === 2 && !d2.writable && !d2.enumerable && !d2.configurable", "true"),
+        ("Object.getOwnPropertyDescriptor(42, 'a') === undefined && Object.getOwnPropertyDescriptor(true, 'a') === undefined", "true"),
+        ("let e = new Error('boom'); let d = Object.getOwnPropertyDescriptor(e, 'message'); d.value === 'boom' && d.writable && !d.enumerable && d.configurable", "true"),
+        ("let dp = { value: 99, enumerable: true }; let desc = Object.create(dp); let o = {}; Object.defineProperty(o, 'k', desc); o.k === 99 && Object.keys(o).join(',') === 'k'", "true"),
+        ("let o = {}; let r = Object.defineProperties(o, { a: { value: 1, enumerable: true }, b: { value: 2, writable: true } }); r === o && o.a === 1 && o.b === 2 && Object.keys(o).join(',') === 'a' && Object.getOwnPropertyNames(o).join(',') === 'a,b'", "true"),
+        ("let p = { z: 9 }; let c = Object.create(p, { x: { value: 3, enumerable: true }, y: { value: 4 } }); Object.getPrototypeOf(c) === p && c.z === 9 && c.x === 3 && c.y === 4 && Object.keys(c).join(',') === 'x' && Object.getOwnPropertyNames(c).join(',') === 'x,y'", "true"),
+        ("let o = Object.create(null, { a: { value: 7, enumerable: true } }); Object.getPrototypeOf(o) === null && o.a === 7", "true"),
+        ("Object.getOwnPropertyNames(42).length === 0 && Object.getOwnPropertyNames(true).length === 0", "true"),
+        ("let o = Object.fromEntries([['a', 1], ['b', 2], ['a', 3]]); o.a === 3 && o.b === 2 && Object.keys(o).join(',') === 'a,b'", "true"),
+        ("let m = new Map([['x', 10], ['y', 20]]); let o = Object.fromEntries(m); o.x === 10 && o.y === 20 && Object.keys(o).join(',') === 'x,y'", "true"),
+        ("let m = new Map([[1, 'one'], [2, 'two']]); let o = Object.fromEntries(m.entries()); o['1'] === 'one' && o['2'] === 'two'", "true"),
+        ("let o = Object.fromEntries([{ 0: 'k', 1: 'v' }]); o.k === 'v'", "true"),
+        ("Object.keys(Object.fromEntries([])).length === 0", "true"),
+        ("let orig = { a: 1, b: 2 }; let copy = Object.fromEntries(Object.entries(orig)); copy.a === 1 && copy.b === 2 && copy !== orig", "true"),
+        ("let o = { a: 1 }; let b0 = Object.isExtensible(o); let r = Object.preventExtensions(o); o.a = 2; delete o.a; b0 === true && r === o && !Object.isExtensible(o) && !Object.hasOwn(o, 'a')", "true"),
+        ("let o = { a: 1 }; Object.preventExtensions(o); Object.setPrototypeOf(o, Object.prototype) === o", "true"),
+        ("let o = { a: 1 }; let b0 = Object.isSealed(o); let r = Object.seal(o); o.a = 9; b0 === false && r === o && Object.isSealed(o) && !Object.isExtensible(o) && !Object.isFrozen(o) && o.a === 9 && !Object.getOwnPropertyDescriptor(o, 'a').configurable && Object.getOwnPropertyDescriptor(o, 'a').writable", "true"),
+        ("let o = {}; Object.preventExtensions(o); Object.isSealed(o) && Object.isFrozen(o)", "true"),
+        ("let o = { a: 1 }; let r = Object.freeze(o); r === o && Object.isFrozen(o) && Object.isSealed(o) && !Object.isExtensible(o) && !Object.getOwnPropertyDescriptor(o, 'a').writable && !Object.getOwnPropertyDescriptor(o, 'a').configurable", "true"),
+        ("let o = { a: 1 }; Object.freeze(o); Object.defineProperty(o, 'a', { value: 1 }); o.a === 1", "true"),
+        ("let o = { a: 1 }; Object.freeze(o); delete o.missing", "true"),
+        ("Object.freeze(42) === 42 && Object.seal('hi') === 'hi' && Object.preventExtensions(null) === null && Object.freeze(undefined) === undefined", "true"),
+        ("!Object.isExtensible(42) && !Object.isExtensible(null) && !Object.isExtensible(undefined) && Object.isSealed(42) && Object.isSealed(null) && Object.isFrozen('abc') && Object.isFrozen(undefined)", "true"),
+        ("let o = { a: 1 }; Object.defineProperty(o, 'b', { value: 2, enumerable: false }); let c = Object.create(o); c.d = 3; o.propertyIsEnumerable('a') && !o.propertyIsEnumerable('b') && !o.propertyIsEnumerable('missing') && c.propertyIsEnumerable('d') && !c.propertyIsEnumerable('a')", "true"),
+        ("[10, 20].propertyIsEnumerable(0) && ![10, 20].propertyIsEnumerable('length') && ![10, 20].propertyIsEnumerable(5)", "true"),
+        ("Object.prototype.propertyIsEnumerable.call('ab', 0) && !Object.prototype.propertyIsEnumerable.call('ab', 2) && !Object.prototype.propertyIsEnumerable.call('ab', 'length')", "true"),
+        ("let o = {}; ('toString' in o) && ('propertyIsEnumerable' in o) && o.toString === Object.prototype.toString", "true"),
+    ]:
+        yield source, flag
+    for source, offset in [
+        ("Object.defineProperty(42, 'a', { value: 1 })", 21),
+        ("Object.defineProperty({}, 'a', 42)", 21),
+        ("Object.defineProperty({}, 'a', { get: function(){} })", 21),
+        ("Object.defineProperty({}, 'a', { set: function(){} })", 21),
+        ("let o = {}; Object.defineProperty(o, 'a', { value: 1 }); o.a = 2", 61),
+        ("let o = {}; Object.defineProperty(o, 'a', { value: 1 }); delete o.a", 66),
+        ("let o = {}; Object.defineProperty(o, 'a', { value: 1 }); Object.defineProperty(o, 'a', { value: 2 })", 78),
+        ("let o = {}; Object.defineProperty(o, 'a', { value: -0 }); Object.defineProperty(o, 'a', { value: +0 })", 79),
+        ("let o = {}; Object.defineProperty(o, 'a', { value: 1 }); Object.defineProperty(o, 'a', { configurable: true })", 78),
+        ("let o = {}; Object.defineProperty(o, 'a', { value: 1 }); Object.defineProperty(o, 'a', { enumerable: true })", 78),
+        ("let o = {}; Object.defineProperty(o, 'a', { value: 1 }); Object.defineProperty(o, 'a', { writable: true })", 78),
+        ("let p = {}; Object.defineProperty(p, 'x', { value: 1 }); let c = Object.create(p); c.x = 2", 87),
+        ("let o = { a: 1 }; Object.preventExtensions(o); o.b = 2", 51),
+        ("let o = { a: 1 }; Object.preventExtensions(o); Object.defineProperty(o, 'b', { value: 2 })", 68),
+        ("let o = { a: 1 }; Object.preventExtensions(o); Object.setPrototypeOf(o, null)", 68),
+        ("let o = { a: 1 }; Object.seal(o); delete o.a", 43),
+        ("let o = { a: 1 }; Object.freeze(o); o.a = 2", 40),
+        ("Object.getOwnPropertyDescriptor(null, 'a')", 31),
+        ("Object.getOwnPropertyNames(undefined)", 26),
+        ("Object.fromEntries(null)", 18),
+        ("Object.fromEntries([1])", 18),
+        ("Object.prototype.propertyIsEnumerable.call(null, 'a')", 42),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):
@@ -2133,11 +2234,12 @@ def main():
     checks = list(controls())
     # No strict prefix, harness, source rewriting or injected assert calls.
     inputs = [s.encode("utf-8") for s, _ in checks] + [s.encode("utf-8") for _, _, _, s in cases]
-    native, psi = [], []
-    for start in range(0, len(inputs), BATCH):
-        batch = inputs[start:start + BATCH]
+    batches = [inputs[start:start + BATCH] for start in range(0, len(inputs), BATCH)]
+    native = []
+    for batch in batches:
         native.extend(evaluate(NATIVE, batch, script=True))
-        psi.extend(evaluate(PSI, batch, script=True))
+    with ThreadPoolExecutor(max_workers=min(len(batches), 4)) as pool:
+        psi = [item for chunk in pool.map(lambda b: evaluate(PSI, b, script=True), batches) for item in chunk]
     if native != psi:
         raise ValueError(f"Script completion disagreement: {list(zip(native, psi, strict=True))}")
     for (source, expected), actual in zip(checks, native[:len(checks)], strict=True):
