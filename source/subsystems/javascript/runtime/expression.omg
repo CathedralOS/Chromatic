@@ -31,6 +31,8 @@ data ArrayIterMode [copy] {
     case FindLast;
     case FindLastIndex;
     case FromMap;
+    case MapForEach;
+    case SetForEach;
 }
 
 public data Frame [copy] {
@@ -765,6 +767,28 @@ machine spread_into_array(
                         _ -> SpreadAppend::Unsupported
                     }
             },
+        |primitive|::Value::Object { id as obj_id } ->
+            match |heap|::object_coll_kind(@env.heap, obj_id) == |heap|::COLL_NONE {
+                true -> SpreadAppend::Unsupported,
+                false ->
+                    match |heap|::coll_materialize_array(@mutable env.heap, obj_id) {
+                        |heap|::ReadResult::Limit -> SpreadAppend::Limit,
+                        |heap|::ReadResult::Unsupported -> SpreadAppend::Unsupported,
+                        |heap|::ReadResult::Value { value as mat } ->
+                            match mat {
+                                |primitive|::Value::Array { id as src_id } ->
+                                    match |heap|::array_len_u64(@env.heap, src_id) {
+                                        |heap|::ArrayLenResult::Unsupported -> SpreadAppend::Unsupported,
+                                        |heap|::ArrayLenResult::Ready { length as len } ->
+                                            match len > |heap|::MAX_ARRAY_CAP {
+                                                true -> SpreadAppend::Limit,
+                                                false -> spread_array_into_array(@mutable env.heap, src_id, dst_id, 0, len, out_idx)
+                                            }
+                                    },
+                                _ -> SpreadAppend::Unsupported
+                            }
+                    }
+            },
         _ -> SpreadAppend::Unsupported
     };
     result
@@ -873,6 +897,28 @@ machine spread_into_call(
                                         false -> SpreadAppend::Limit
                                     },
                                 _ -> SpreadAppend::Unsupported
+                            }
+                    },
+                |primitive|::Value::Object { id as obj_id } ->
+                    match |heap|::object_coll_kind(@env.heap, obj_id) == |heap|::COLL_NONE {
+                        true -> SpreadAppend::Unsupported,
+                        false ->
+                            match |heap|::coll_materialize_array(@mutable env.heap, obj_id) {
+                                |heap|::ReadResult::Limit -> SpreadAppend::Limit,
+                                |heap|::ReadResult::Unsupported -> SpreadAppend::Unsupported,
+                                |heap|::ReadResult::Value { value as mat } ->
+                                    match mat {
+                                        |primitive|::Value::Array { id as src_id } ->
+                                            match |heap|::array_len_u64(@env.heap, src_id) {
+                                                |heap|::ArrayLenResult::Unsupported -> SpreadAppend::Unsupported,
+                                                |heap|::ArrayLenResult::Ready { length as len } ->
+                                                    match len > call_args.length - arg_base {
+                                                        true -> SpreadAppend::Limit,
+                                                        false -> spread_array_into_call(@env.heap, src_id, 0, len, call_args, arg_base, written)
+                                                    }
+                                            },
+                                        _ -> SpreadAppend::Unsupported
+                                    }
                             }
                     },
                 _ -> SpreadAppend::Unsupported
@@ -2170,6 +2216,8 @@ machine array_iter_mode_of(
         |builtins|::BuiltinKind::ArrFindIndex -> ArrayIterMode::FindIndex,
         |builtins|::BuiltinKind::ArrFindLast -> ArrayIterMode::FindLast,
         |builtins|::BuiltinKind::ArrFindLastIndex -> ArrayIterMode::FindLastIndex,
+        |builtins|::BuiltinKind::MapForEach -> ArrayIterMode::MapForEach,
+        |builtins|::BuiltinKind::SetForEach -> ArrayIterMode::SetForEach,
         _ -> ArrayIterMode::FromMap
     }
 }
@@ -2230,6 +2278,8 @@ machine apply_iter_cb_result(
 {
     let result: IterApply = match mode {
         ArrayIterMode::ForEach -> IterApply::Continue { out_len: out_len, acc: acc, has_acc: has_acc },
+        ArrayIterMode::MapForEach -> IterApply::Continue { out_len: out_len, acc: acc, has_acc: has_acc },
+        ArrayIterMode::SetForEach -> IterApply::Continue { out_len: out_len, acc: acc, has_acc: has_acc },
         ArrayIterMode::Map ->
             match |bindings|::save_value(env, env_units, cb_ret, @units[..]) {
                 |bindings|::ReadResult::Limit -> IterApply::Limit,
@@ -2377,6 +2427,8 @@ machine finish_array_iter(
     $cursor = base;
     let step: Step = match mode {
         ArrayIterMode::ForEach -> Step::Return { value: |primitive|::Value::Undefined },
+        ArrayIterMode::MapForEach -> Step::Return { value: |primitive|::Value::Undefined },
+        ArrayIterMode::SetForEach -> Step::Return { value: |primitive|::Value::Undefined },
         ArrayIterMode::Map -> Step::Return { value: |primitive|::Value::Array { id: out_id } },
         ArrayIterMode::FromMap -> Step::Return { value: |primitive|::Value::Array { id: out_id } },
         ArrayIterMode::FlatMap -> Step::Return { value: |primitive|::Value::Array { id: out_id } },
@@ -2490,9 +2542,14 @@ machine step_array_iter(
     reaches none
 {
     let rev: bool8 = is_reverse_mode(mode);
+    let is_coll_fe: bool8 = (mode in ArrayIterMode::MapForEach) || (mode in ArrayIterMode::SetForEach);
+    let eff_len: u64 = match is_coll_fe {
+        true -> |heap|::coll_entry_count(@env.heap),
+        false -> len
+    };
     let done: bool8 = match rev {
         true -> pos == 0,
-        false -> pos >= len
+        false -> pos >= eff_len
     };
     let step: Step = match {
         done -> finish_array_iter(@env_units[..], mode, out_id, acc, has_acc, arg_base, call_arg_count, units, cursor, base, offset),
@@ -2506,7 +2563,19 @@ machine step_array_iter(
                 true -> pos - 1,
                 false -> pos + 1
             };
-            match |heap|::array_get_elem(@env.heap, arr_id, cur_index) {
+            let elem_res: |heap|::ElemResult = match is_coll_fe {
+                true -> {
+                    let ce: |heap|::CollEntry = |heap|::coll_entry_at(@env.heap, cur_index);
+                    let active: bool8 = ce.present && ce.coll_id == out_id;
+                    let ev: |primitive|::Value = match mode in ArrayIterMode::MapForEach {
+                        true -> ce.value,
+                        false -> ce.key
+                    };
+                    |heap|::ElemResult::Ready { elem: |heap|::Elem { present: active, value: ev } }
+                },
+                false -> |heap|::array_get_elem(@env.heap, arr_id, cur_index)
+            };
+            match elem_res {
                 |heap|::ElemResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
                 |heap|::ElemResult::Ready { elem } ->
                     match !elem.present && skips_holes_mode(mode) {
@@ -2577,10 +2646,14 @@ machine step_array_iter(
                                     match arg_base > call_args.length || call_args.length - arg_base < 4 {
                                         true -> Step::Stop { result: Result::Limit },
                                         false -> {
-                                            let idx_val: |primitive|::Value = |primitive|::Value::Number {
-                                                number: |float_operations|::F64::from_u64(cur_index)
+                                            let idx_val: |primitive|::Value = match is_coll_fe {
+                                                true -> |heap|::coll_entry_at(@env.heap, cur_index).key,
+                                                false -> |primitive|::Value::Number { number: |float_operations|::F64::from_u64(cur_index) }
                                             };
-                                            let arr_val: |primitive|::Value = |primitive|::Value::Array { id: arr_id };
+                                            let arr_val: |primitive|::Value = match is_coll_fe {
+                                                true -> |primitive|::Value::Object { id: arr_id },
+                                                false -> |primitive|::Value::Array { id: arr_id }
+                                            };
                                             match {
                                                 is_reduce_mode(mode) -> {
                                                     call_args[arg_base] = acc;
@@ -2834,81 +2907,131 @@ machine start_array_iter(
                         }
                     },
                 false ->
-                    match receiver {
-                        |primitive|::Value::Array { id as arr_id } ->
-                            match argc < 1 {
-                                true -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                                false -> {
-                                    let callback: |primitive|::Value = read_call_arg(@call_args[..], arg_base, argc, 0);
-                                    match !is_callable_cb(callback) {
+                    match (builtin in |builtins|::BuiltinKind::MapForEach) || (builtin in |builtins|::BuiltinKind::SetForEach) {
+                        true ->
+                            match receiver {
+                                |primitive|::Value::Object { id as obj_id } ->
+                                    match !|heap|::coll_check_kind(@env.heap, obj_id, builtin in |builtins|::BuiltinKind::MapForEach) || argc < 1 {
                                         true -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                                        false ->
-                                            match |heap|::array_len_u64(@env.heap, arr_id) {
-                                                |heap|::ArrayLenResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                                                |heap|::ArrayLenResult::Ready { length as len } -> {
-                                                    let mode: ArrayIterMode = array_iter_mode_of(builtin);
-                                                    let start_pos: u64 = match is_reverse_mode(mode) {
-                                                        true -> len,
-                                                        false -> 0
-                                                    };
-                                                    let has_second: bool8 = argc >= 2;
-                                                    let second_arg: |primitive|::Value = read_call_arg(@call_args[..], arg_base, argc, 1);
-                                                    let has_this: bool8 = !is_reduce_mode(mode) && has_second;
+                                        false -> {
+                                            let callback: |primitive|::Value = read_call_arg(@call_args[..], arg_base, argc, 0);
+                                            match !is_callable_cb(callback) {
+                                                true -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                false -> {
+                                                    let has_this: bool8 = argc >= 2;
                                                     let this_arg: |primitive|::Value = match has_this {
-                                                        true -> second_arg,
+                                                        true -> read_call_arg(@call_args[..], arg_base, argc, 1),
                                                         false -> |primitive|::Value::Undefined
                                                     };
-                                                    let has_acc: bool8 = is_reduce_mode(mode) && has_second;
-                                                    let init_acc: |primitive|::Value = match has_acc {
-                                                        true -> second_arg,
-                                                        false -> |primitive|::Value::Undefined
-                                                    };
-                                                    let needs_blank: bool8 = mode in ArrayIterMode::Map;
-                                                    let needs_empty: bool8 = (mode in ArrayIterMode::Filter) || (mode in ArrayIterMode::FlatMap);
-                                                    let alloc_res: |heap|::AllocResult = match {
-                                                        needs_blank ->
-                                                            match len > |heap|::MAX_ARRAY_CAP {
-                                                                true -> |heap|::AllocResult::Limit,
-                                                                false -> |heap|::alloc_array_blank(@mutable env.heap, len)
-                                                            },
-                                                        needs_empty -> |heap|::alloc_array_blank(@mutable env.heap, 0),
-                                                        _ -> |heap|::AllocResult::Ready { id: 0 }
-                                                    };
-                                                    match alloc_res {
-                                                        |heap|::AllocResult::Limit -> Step::Stop { result: Result::Limit },
-                                                        |heap|::AllocResult::Ready { id as out_id } ->
-                                                            step_array_iter(
-                                                                env,
-                                                                env_units,
-                                                                parent,
-                                                                base,
-                                                                mode,
-                                                                arr_id,
-                                                                out_id,
-                                                                0,
-                                                                callback,
-                                                                has_this,
-                                                                this_arg,
-                                                                start_pos,
-                                                                len,
-                                                                init_acc,
-                                                                has_acc,
-                                                                arg_base,
-                                                                frame,
-                                                                call_args,
-                                                                call_arg_count,
-                                                                units,
-                                                                cursor,
-                                                                offset,
-                                                                2048
-                                                            )
-                                                    }
+                                                    let cid: u64 = |heap|::object_coll_id(@env.heap, obj_id);
+                                                    step_array_iter(
+                                                        env,
+                                                        env_units,
+                                                        parent,
+                                                        base,
+                                                        array_iter_mode_of(builtin),
+                                                        obj_id,
+                                                        cid,
+                                                        0,
+                                                        callback,
+                                                        has_this,
+                                                        this_arg,
+                                                        0,
+                                                        |heap|::MAX_COLL_ENTRIES,
+                                                        |primitive|::Value::Undefined,
+                                                        false,
+                                                        arg_base,
+                                                        frame,
+                                                        call_args,
+                                                        call_arg_count,
+                                                        units,
+                                                        cursor,
+                                                        offset,
+                                                        2048
+                                                    )
                                                 }
                                             }
-                                    }
-                                }
+                                        }
+                                    },
+                                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
                             },
-                        _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                        false ->
+                            match receiver {
+                                |primitive|::Value::Array { id as arr_id } ->
+                                    match argc < 1 {
+                                        true -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        false -> {
+                                            let callback: |primitive|::Value = read_call_arg(@call_args[..], arg_base, argc, 0);
+                                            match !is_callable_cb(callback) {
+                                                true -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                false ->
+                                                    match |heap|::array_len_u64(@env.heap, arr_id) {
+                                                        |heap|::ArrayLenResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                        |heap|::ArrayLenResult::Ready { length as len } -> {
+                                                            let mode: ArrayIterMode = array_iter_mode_of(builtin);
+                                                            let start_pos: u64 = match is_reverse_mode(mode) {
+                                                                true -> len,
+                                                                false -> 0
+                                                            };
+                                                            let has_second: bool8 = argc >= 2;
+                                                            let second_arg: |primitive|::Value = read_call_arg(@call_args[..], arg_base, argc, 1);
+                                                            let has_this: bool8 = !is_reduce_mode(mode) && has_second;
+                                                            let this_arg: |primitive|::Value = match has_this {
+                                                                true -> second_arg,
+                                                                false -> |primitive|::Value::Undefined
+                                                            };
+                                                            let has_acc: bool8 = is_reduce_mode(mode) && has_second;
+                                                            let init_acc: |primitive|::Value = match has_acc {
+                                                                true -> second_arg,
+                                                                false -> |primitive|::Value::Undefined
+                                                            };
+                                                            let needs_blank: bool8 = mode in ArrayIterMode::Map;
+                                                            let needs_empty: bool8 = (mode in ArrayIterMode::Filter) || (mode in ArrayIterMode::FlatMap);
+                                                            let alloc_res: |heap|::AllocResult = match {
+                                                                needs_blank ->
+                                                                    match len > |heap|::MAX_ARRAY_CAP {
+                                                                        true -> |heap|::AllocResult::Limit,
+                                                                        false -> |heap|::alloc_array_blank(@mutable env.heap, len)
+                                                                    },
+                                                                needs_empty -> |heap|::alloc_array_blank(@mutable env.heap, 0),
+                                                                _ -> |heap|::AllocResult::Ready { id: 0 }
+                                                            };
+                                                            match alloc_res {
+                                                                |heap|::AllocResult::Limit -> Step::Stop { result: Result::Limit },
+                                                                |heap|::AllocResult::Ready { id as out_id } ->
+                                                                    step_array_iter(
+                                                                        env,
+                                                                        env_units,
+                                                                        parent,
+                                                                        base,
+                                                                        mode,
+                                                                        arr_id,
+                                                                        out_id,
+                                                                        0,
+                                                                        callback,
+                                                                        has_this,
+                                                                        this_arg,
+                                                                        start_pos,
+                                                                        len,
+                                                                        init_acc,
+                                                                        has_acc,
+                                                                        arg_base,
+                                                                        frame,
+                                                                        call_args,
+                                                                        call_arg_count,
+                                                                        units,
+                                                                        cursor,
+                                                                        offset,
+                                                                        2048
+                                                                    )
+                                                            }
+                                                        }
+                                                    }
+                                            }
+                                        }
+                                    },
+                                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                            }
                     }
             }
     };
@@ -3121,6 +3244,7 @@ machine is_constructible_builtin(
     reaches none
 {
     kind == |primitive|::BUILTIN_OBJECT || kind == |primitive|::BUILTIN_ARRAY || kind == |primitive|::BUILTIN_REGEXP || |primitive|::is_builtin_error_ctor(kind)
+        || kind == |primitive|::BUILTIN_MAP || kind == |primitive|::BUILTIN_SET
 }
 
 machine dispatch_call_step(
@@ -3404,6 +3528,42 @@ machine dispatch_call_step(
                                             }
                                     }
                                 },
+                                bk == |primitive|::BUILTIN_MAP -> {
+                                    $call_arg_count = arg_base;
+                                    let owner: u64 = |bindings|::this_owner(env);
+                                    let nt_proto: |heap|::Proto = match |bindings|::read_super_nt_proto(env) {
+                                        |heap|::ProtoResult::Ready { proto } -> proto,
+                                        |heap|::ProtoResult::Unsupported -> |heap|::Proto::MapProto
+                                    };
+                                    match |builtins|::construct_map_with_proto(env, @env_units[..], nt_proto, @call_args[arg_base..arg_base + argc]) {
+                                        |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit },
+                                        |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        |builtins|::CallResult::Value { value as inst } ->
+                                            match |bindings|::complete_super_this(env, owner, inst) {
+                                                |bindings|::Outcome::Ready -> Step::Return { value: inst },
+                                                |bindings|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                |bindings|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                                            }
+                                    }
+                                },
+                                bk == |primitive|::BUILTIN_SET -> {
+                                    $call_arg_count = arg_base;
+                                    let owner: u64 = |bindings|::this_owner(env);
+                                    let nt_proto: |heap|::Proto = match |bindings|::read_super_nt_proto(env) {
+                                        |heap|::ProtoResult::Ready { proto } -> proto,
+                                        |heap|::ProtoResult::Unsupported -> |heap|::Proto::SetProto
+                                    };
+                                    match |builtins|::construct_set_with_proto(env, @env_units[..], nt_proto, @call_args[arg_base..arg_base + argc]) {
+                                        |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit },
+                                        |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        |builtins|::CallResult::Value { value as inst } ->
+                                            match |bindings|::complete_super_this(env, owner, inst) {
+                                                |bindings|::Outcome::Ready -> Step::Return { value: inst },
+                                                |bindings|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                |bindings|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                                            }
+                                    }
+                                },
                                 _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
                             },
                         false ->
@@ -3411,17 +3571,35 @@ machine dispatch_call_step(
                                 false -> Step::Stop { result: Result::Unsupported { offset: offset } },
                                 true -> {
                                     $call_arg_count = arg_base;
-                                    match |builtins|::invoke (
-                                            builtin,
-                                            |primitive|::Value::Undefined,
-                                            @call_args[arg_base..arg_base + argc],
-                                            env,
-                                            env_units,
-                                            units,
-                                            cursor,
-                                            base
-                                        ) {
-                                        |builtins|::CallResult::Value { value as res } -> Step::Return { value: res },
+                                    let res: |builtins|::CallResult = match bk {
+                                        110 ->
+                                            |builtins|::construct_map_with_proto(
+                                                env,
+                                                @env_units[..],
+                                                |heap|::Proto::MapProto,
+                                                @call_args[arg_base..arg_base + argc]
+                                            ),
+                                        111 ->
+                                            |builtins|::construct_set_with_proto(
+                                                env,
+                                                @env_units[..],
+                                                |heap|::Proto::SetProto,
+                                                @call_args[arg_base..arg_base + argc]
+                                            ),
+                                        _ ->
+                                            |builtins|::invoke (
+                                                builtin,
+                                                |primitive|::Value::Undefined,
+                                                @call_args[arg_base..arg_base + argc],
+                                                env,
+                                                env_units,
+                                                units,
+                                                cursor,
+                                                base
+                                            )
+                                    };
+                                    match res {
+                                        |builtins|::CallResult::Value { value as val } -> Step::Return { value: val },
                                         |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
                                         |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit }
                                     }
@@ -3843,7 +4021,9 @@ public machine evaluate_class_def(
                         |primitive|::Value::Null -> true,
                         |primitive|::Value::Function { pc as _, env_id as _, id as sp_id } ->
                             !|heap|::func_is_arrow(@env.heap, sp_id) && !|heap|::func_is_method(@env.heap, sp_id) && !|heap|::func_is_bound(@env.heap, sp_id),
-                        |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_OBJECT || |primitive|::is_builtin_error_ctor(kind),
+                        |primitive|::Value::Builtin { kind } ->
+                            kind == |primitive|::BUILTIN_OBJECT || |primitive|::is_builtin_error_ctor(kind) || kind == |primitive|::BUILTIN_MAP
+                                || kind == |primitive|::BUILTIN_SET,
                         _ -> false
                     }
             };
@@ -4126,6 +4306,18 @@ machine eval_instanceof(
                             Step::Return {
                                 value: |primitive|::Value::Boolean {
                                     flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::EvalErrorProto, left)
+                                }
+                            },
+                        110 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::MapProto, left)
+                                }
+                            },
+                        111 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::SetProto, left)
                                 }
                             },
                         _ -> Step::Stop { result: Result::Unsupported { offset: offset } }

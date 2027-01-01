@@ -1140,6 +1140,44 @@ support nested ES6 array and object destructuring binding patterns:
   - `AggregateError`, `.stack` strings, and implicit engine-thrown runtime
     exceptions (which still fail closed as `Unsupported`) remain outside scope.
 
+### Map and Set collections
+
+- `Map` and `Set` constructors require `new` (calling `Map()` or `Set()` without
+  `new` fails closed as `Unsupported`) and accept no argument, `null`,
+  `undefined`, or a supported iterable:
+  - `new Map(iterable)` populates `[key, value]` entries from arrays of
+    entry objects/arrays, other `Map` instances, or `Map`/`Set` iterators
+    (failing closed on non-iterable arguments or non-object entries).
+  - `new Set(iterable)` populates values from arrays, strings (iterating by
+    UTF-16 code point / surrogate pairs), other `Set`/`Map` instances, or
+    collection iterators.
+- Keys and elements use ECMA-262 `SameValueZero` equality (`NaN` matches `NaN`,
+  `-0` and `+0` match and canonicalize to `+0`, strings compare by UTF-16 code
+  units, objects/arrays/functions/regexps/builtins compare by identity) and
+  preserve insertion order (updating an existing `Map` key keeps its slot;
+  deleting and re-inserting appends at the end).
+- Prototype methods and getters:
+  - `Map.prototype`: `.size` (getter-only; assigning `m.size = ...` fails closed
+    as `Unsupported`), `.get(key)`, `.set(key, value)`, `.has(key)`,
+    `.delete(key)`, `.clear()`, `.keys()`, `.values()`, `.entries()`, and
+    `.forEach(callback[, thisArg])`.
+  - `Set.prototype`: `.size`, `.add(value)`, `.has(value)`, `.delete(value)`,
+    `.clear()`, `.values()`, `.keys()` (strictly equal to `Set.prototype.values`),
+    `.entries()`, and `.forEach(callback[, thisArg])`.
+  - Collection iterators expose `.next()` returning `{ value, done }`, observe
+    live additions/deletions before exhaustion, and stay permanently exhausted
+    (`done: true`) once complete.
+- Iteration and composition: `for..of` (including destructuring `for (const [k, v] of map)`),
+  array and call spread (`[...map]`, `[...set]`, `fn(...map.keys())`),
+  `Array.from(coll[, mapFn])`, `instanceof Map`/`Set`, `Object.getPrototypeOf`,
+  and ES6 `class extends Map`/`Set` subclassing (default and explicit `super(...)`
+  constructors) are supported.
+- Bounded heap capacities (`32` collections, `512` live/tombstone entries, `32`
+  collection iterators) fail closed with `Limit`; `WeakMap`, `WeakSet`,
+  `Map.groupBy`, ES2025 `Set` set-theory methods, custom `[Symbol.iterator]`
+  protocols, and incompatible receivers (such as `Map.prototype.size` or
+  `Map.prototype.get.call({}, k)`) fail closed as `Unsupported`.
+
 ## Verification
 
 Run the Script grammar cases with the `parser` profile.

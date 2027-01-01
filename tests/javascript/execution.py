@@ -2015,6 +2015,95 @@ def controls():
         ("Error.prototype.toString.call(true)", 29),
     ]:
         yield source, ["unsupported", offset]
+    # ES6 Map and Set collections, SameValueZero, iterators, forEach, for..of, spread, Array.from, and subclassing
+    for source, text in [
+        ("let m = new Map([['a', 1], ['b', 2], ['c', 3]]); m.set('b', 20); [...m.keys()].join(',') + ':' + [...m.values()].join(',')", "a,b,c:1,20,3"),
+        ("let m = new Map([['a', 1], ['b', 2], ['c', 3]]); m.delete('b'); m.set('b', 99); [...m.keys()].join(',') + ':' + [...m.values()].join(',')", "a,c,b:1,3,99"),
+        ("let m = new Map([['a', 1], ['b', 2], ['c', 3]]); let out = ''; for (const [k, v] of m) { out += k + '=' + v + ';'; } out", "a=1;b=2;c=3;"),
+        ("let m = new Map([['a', 1], ['b', 2], ['c', 3]]); let keys = ''; for (const k of m.keys()) { if (k === 'c') { break; } keys += k; } keys", "ab"),
+        ("let m = new Map([['a', 1], ['b', 2]]); let out = ''; for (const [k, v] of m.entries()) { out += k + v; } out", "a1b2"),
+        ("let m = new Map([['a', 1], ['b', 2]]); let ctx = { p: '>' }; let out = ''; m.forEach(function(v, k, self) { if (self !== m) { throw 'bad'; } out += this.p + k + ':' + v + ' '; }, ctx); out", ">a:1 >b:2 "),
+        ("let m = new Map([['a', 1], ['b', 2]]); let out = ''; m.forEach((v, k) => { out += k; if (k === 'a') { m.delete('b'); m.set('c', 3); } }); out", "ac"),
+        ("let m = new Map([['a', 10], ['b', 20]]); Array.from(m, ([k, v]) => k + v).join(',')", "a10,b20"),
+        ("let m = new Map([['a', 1], ['b', 2]]); Array.from(m.keys()).join('-') + '/' + Array.from(m.values()).join('-')", "a-b/1-2"),
+        ("function f(a, b) { return a + ':' + b; } f(...new Map([['x', 1], ['y', 2]]).keys())", "x:y"),
+        ("let s = new Set('abca'); [...s].join(',') + ':' + s.size", "a,b,c:3"),
+        ("let s = new Set(['a', 'b']); let out = ''; s.forEach((v, k, self) => { if (v !== k || self !== s) { throw 'bad'; } out += v; }); out", "ab"),
+        ("let s = new Set([2, 4, 6]); Array.from(s, x => x * 10).join(',')", "20,40,60"),
+        ("let m = new Map([['a', 1], ['b', 2]]); let s = new Set(m.keys()); [...s].join(',')", "a,b"),
+        ("let m = new Map(); m.set('greeting', 'hello' + ' ' + 'world'); m.get('greeting') + '!'", "hello world!"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, number in [
+        ("let m = new Map([['a', 1], ['b', 2], ['c', 3]]); let sum = 0; for (const v of m.values()) { if (v === 2) { continue; } sum += v; } sum", 4),
+        ("let s = new Set([1, 2, 3]); let sum = 0; for (const x of s) { sum += x; } sum", 6),
+        ("function add3(a, b, c) { return a + b + c; } add3(...new Set([10, 20, 10, 30]))", 60),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source, flag in [
+        ("let m = new Map(); m.size === 0 && typeof m === 'object' && (m instanceof Map) && (m instanceof Object) && !(m instanceof Set)", "true"),
+        ("new Map(null).size === 0 && new Map(undefined).size === 0", "true"),
+        ("let m = new Map([['a', 1], ['b', 2], ['a', 3]]); m.size === 2 && m.get('a') === 3 && m.get('b') === 2 && m.get('c') === undefined", "true"),
+        ("let m = new Map(); let r = m.set('k', 42); r === m && m.size === 1 && m.has('k') && !m.has('other') && m.get('k') === 42", "true"),
+        ("let m = new Map([['x', 1], ['y', 2]]); let d1 = m.delete('x'); let d2 = m.delete('x'); d1 === true && d2 === false && m.size === 1 && !m.has('x') && m.has('y')", "true"),
+        ("let m = new Map([['a', 1], ['b', 2]]); let c = m.clear(); c === undefined && m.size === 0 && !m.has('a') && !m.has('b')", "true"),
+        ("let m = new Map(); m.set(NaN, 'nan'); m.has(NaN) && m.get(0/0) === 'nan' && m.size === 1", "true"),
+        ("let m = new Map(); m.set(-0, 'zero'); m.has(+0) && m.get(0) === 'zero' && Object.is([...m.keys()][0], 0)", "true"),
+        ("let m = new Map(); let o1 = {}; let o2 = {}; m.set(o1, 10); m.set(o2, 20); m.size === 2 && m.get(o1) === 10 && m.get(o2) === 20", "true"),
+        ("let m = new Map(); m.set(null, 1).set(undefined, 2).set(true, 3).set(false, 4).set(0, 5).set('0', 6); m.size === 6 && m.get(null) === 1 && m.get(undefined) === 2 && m.get(true) === 3 && m.get(false) === 4 && m.get(0) === 5 && m.get('0') === 6", "true"),
+        ("let m1 = new Map([['k1', 10], ['k2', 20]]); let m2 = new Map(m1); m1.set('k1', 99); m2.size === 2 && m2.get('k1') === 10 && m2.get('k2') === 20", "true"),
+        ("let m1 = new Map([['x', 1], ['y', 2]]); let m2 = new Map(m1.entries()); m2.size === 2 && m2.get('x') === 1 && m2.get('y') === 2", "true"),
+        ("let m = new Map([['a', 1], ['b', 2]]); let it = m.keys(); let r1 = it.next(); let r2 = it.next(); let r3 = it.next(); m.set('c', 3); let r4 = it.next(); r1.value === 'a' && !r1.done && r2.value === 'b' && !r2.done && r3.value === undefined && r3.done && r4.value === undefined && r4.done", "true"),
+        ("let m = new Map([['a', 1]]); let it = m.entries(); let r1 = it.next(); m.set('b', 2); let r2 = it.next(); let r3 = it.next(); r1.value[0] === 'a' && r1.value[1] === 1 && r2.value[0] === 'b' && r2.value[1] === 2 && r3.done", "true"),
+        ("let m = new Map([['a', 1], ['b', 2], ['c', 3]]); let it = m.values(); let r1 = it.next(); m.delete('b'); let r2 = it.next(); r1.value === 1 && r2.value === 3", "true"),
+        ("let m = new Map([['a', 1], ['b', 2]]); let a = [...m]; a.length === 2 && a[0][0] === 'a' && a[0][1] === 1 && a[1][0] === 'b' && a[1][1] === 2", "true"),
+        ("let s = new Set(); s.size === 0 && typeof s === 'object' && (s instanceof Set) && (s instanceof Object) && !(s instanceof Map)", "true"),
+        ("new Set(null).size === 0 && new Set(undefined).size === 0", "true"),
+        ("let s = new Set([1, 2, 1, 3, 2]); s.size === 3 && s.has(1) && s.has(2) && s.has(3) && !s.has(4)", "true"),
+        ("let s = new Set('a\\u{1F600}b\\u{1F600}'); [...s].length === 3 && s.has('\\u{1F600}') && s.size === 3", "true"),
+        ("let s = new Set(); let r = s.add(10); r === s && s.add(10).size === 1 && s.add(20).size === 2", "true"),
+        ("let s = new Set([1, 2, 3]); let d1 = s.delete(2); let d2 = s.delete(2); d1 === true && d2 === false && s.size === 2 && [...s].join(',') === '1,3'", "true"),
+        ("let s = new Set([1, 2]); let c = s.clear(); c === undefined && s.size === 0 && !s.has(1)", "true"),
+        ("let s = new Set([NaN, NaN, -0, +0]); s.size === 2 && s.has(NaN) && s.has(0) && Object.is([...s][1], 0)", "true"),
+        ("let s = new Set(); let o = {}; s.add(o).add(o).add({}); s.size === 2 && s.has(o)", "true"),
+        ("Set.prototype.keys === Set.prototype.values", "true"),
+        ("let s = new Set(['x', 'y']); let s2 = new Set(s); s.add('z'); s2.size === 2 && !s2.has('z')", "true"),
+        ("let s = new Set([10, 20]); let e = [...s.entries()]; e.length === 2 && e[0][0] === 10 && e[0][1] === 10 && e[1][0] === 20 && e[1][1] === 20", "true"),
+        ("let s = new Set([1, 2, 3]); let it = s.values(); let r1 = it.next(); s.add(4); let rest = [...it]; r1.value === 1 && rest.join(',') === '2,3,4'", "true"),
+        ("Object.getPrototypeOf(new Map()) === Map.prototype && Object.getPrototypeOf(Map.prototype) === Object.prototype && Map.prototype.constructor === Map", "true"),
+        ("Object.getPrototypeOf(new Set()) === Set.prototype && Object.getPrototypeOf(Set.prototype) === Object.prototype && Set.prototype.constructor === Set", "true"),
+        ("Object.getPrototypeOf(Map) === Function.prototype && Object.getPrototypeOf(Set) === Function.prototype && typeof Map === 'function' && typeof Set === 'function'", "true"),
+        ("JSON.stringify(new Map([['a', 1]])) === '{}' && JSON.stringify(new Set([1, 2])) === '{}'", "true"),
+        ("Object.keys(new Map([['a', 1]])).length === 0 && Object.keys(new Set([1, 2])).length === 0", "true"),
+        ("let m = new Map([['a', 1]]); m.extra = 99; m.extra === 99 && m.size === 1 && Object.keys(m).join(',') === 'extra'", "true"),
+        ("let m = new Map(); let it = m.keys(); Object.getPrototypeOf(it) === Object.getPrototypeOf(m.values()) && Object.getPrototypeOf(it) === Object.getPrototypeOf(m.entries())", "true"),
+        ("let s = new Set(); let it = s.values(); Object.getPrototypeOf(it) === Object.getPrototypeOf(s.keys()) && Object.getPrototypeOf(it) === Object.getPrototypeOf(s.entries())", "true"),
+        ("class MyMap extends Map {} let m = new MyMap([['a', 1]]); (m instanceof MyMap) && (m instanceof Map) && (Object.getPrototypeOf(MyMap) === Map) && m.size === 1 && m.get('a') === 1", "true"),
+        ("class TaggedMap extends Map { constructor(entries, tag) { super(entries); this.tag = tag; } sum() { let t = 0; for (const [, v] of this) { t += v; } return t; } } let m = new TaggedMap([['a', 3], ['b', 4]], 'ok'); (m instanceof TaggedMap) && (m instanceof Map) && m.tag === 'ok' && m.sum() === 7", "true"),
+        ("class MySet extends Set { hasAny(xs) { for (const x of xs) { if (this.has(x)) { return true; } } return false; } } let s = new MySet([1, 2]); (s instanceof MySet) && (s instanceof Set) && s.hasAny([5, 2]) && !s.hasAny([5, 6])", "true"),
+        ("[...new Map()].length === 0 && [...new Set()].length === 0 && Array.from(new Map()).length === 0 && Array.from(new Set()).length === 0", "true"),
+    ]:
+        yield source, flag
+    for source, offset in [
+        ("Map()", 3),
+        ("Set()", 3),
+        ("Map.prototype.size", 14),
+        ("Set.prototype.size", 14),
+        ("Object.create(Map.prototype).size", 29),
+        ("let m = new Map(); m.size = 77", 26),
+        ("let s = new Set(); s.size = 5", 26),
+        ("Map.prototype.get.call({}, 'a')", 22),
+        ("Map.prototype.set.call(new Set(), 'a', 1)", 22),
+        ("Set.prototype.add.call(new Map(), 1)", 22),
+        ("Set.prototype.has.call({}, 1)", 22),
+        ("new Map([1])", 0),
+        ("new Map(42)", 0),
+        ("new Set(42)", 0),
+        ("new Map().forEach(123)", 17),
+        ("new Set().forEach(123)", 17),
+        ("new Map().keys().next.call({})", 26),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):
