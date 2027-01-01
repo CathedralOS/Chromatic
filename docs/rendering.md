@@ -257,7 +257,25 @@ explicit box display, negative `line-height`, `text-align: justify`,
 unsupported `vertical-align` values (`sub`/`super`/lengths), Ahem `line-height`
 `< 20px` or odd half-leading, fractional Ahem `text-align` pixel origins, and
 non-default `text-align` or non-20px `line-height` on DejaVu Sans Latin text
-runs fail closed with exit 65. CSS Transforms Level 1/2 `transform` (`none`,
+runs fail closed with exit 65. CSS Text Level 3 `white-space` (`normal`,
+`nowrap`, `pre`, `pre-wrap`, `pre-line`, `inherit`, `initial`, `unset`,
+`!important`, and `var()`) controls whitespace collapsing, forced `\n`/`\r\n`/`\r`
+line breaks (including blank lines), soft wrapping, and `inline-block`
+shrink-to-fit intrinsic widths in Ahem line layout
+([lines.omg](../source/subsystems/layout/lines.omg) and
+[blocks.omg](../source/subsystems/layout/blocks.omg)); `break-spaces` and literal
+`\t` tabs inside `pre`/`pre-wrap` fail closed with exit 65. CSS Text Decoration
+Level 3 `text-decoration` shorthand, `text-decoration-line` (`none`, `underline`,
+`overline`, `line-through` combinations), `text-decoration-color` (including
+`currentcolor`), `text-decoration-style` (`solid`), and `text-decoration-skip-ink`
+(`auto`/`none`) implement §3 ancestor decoration propagation (propagating to
+in-flow block descendants while stopping at `inline-block`, flex/grid containers
+or items, and `position: absolute`/`fixed`) and paint 2px lines on Ahem runs
+with `overline` and `underline` under glyphs and `line-through` over glyphs
+([declarations.omg](../source/subsystems/css/declarations.omg) and
+[raster.omg](../source/subsystems/graphics/raster.omg)); non-solid decoration
+styles (`double`, `dotted`, `dashed`, `wavy`), duplicate line tokens, and
+unknown keywords fail closed with exit 65. CSS Transforms Level 1/2 `transform` (`none`,
 `inherit`, `initial`, `unset`, `!important`, `var()`, and up to 8 chained
 functions: `translate()`, `translateX()`, `translateY()`, `translate3d(..., 0)`,
 non-negative `scale()`/`scaleX()`/`scaleY()` with numbers or percentages, and

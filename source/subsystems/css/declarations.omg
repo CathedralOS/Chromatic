@@ -631,6 +631,47 @@ public machine used_line_height(
     result
 }
 
+public data WhiteSpace [copy] {
+    case Normal;
+    case Nowrap;
+    case Pre;
+    case PreWrap;
+    case PreLine;
+}
+
+data SpecifiedWhiteSpace [copy] {
+    case Unset;
+    case Inherit;
+    case Normal;
+    case Nowrap;
+    case Pre;
+    case PreWrap;
+    case PreLine;
+}
+
+data WhiteSpaceSlot [copy] {
+    value: SpecifiedWhiteSpace;
+    important: bool8;
+    specificity: u64;
+}
+
+public const DECO_NONE: u8 = 0;
+public const DECO_UNDERLINE: u8 = 1;
+public const DECO_OVERLINE: u8 = 2;
+public const DECO_LINE_THROUGH: u8 = 4;
+
+data SpecifiedDecoLine [copy] {
+    case Unset;
+    case Inherit;
+    case Mask(bits: u8);
+}
+
+data DecoLineSlot [copy] {
+    value: SpecifiedDecoLine;
+    important: bool8;
+    specificity: u64;
+}
+
 public data Winners [copy] {
     display: DisplaySlot;
     visibility: VisibilitySlot;
@@ -661,6 +702,9 @@ public data Winners [copy] {
     line_height: LineHeightSlot;
     text_align: TextAlignSlot;
     vertical_align: VerticalAlignSlot;
+    white_space: WhiteSpaceSlot;
+    text_decoration_line: DecoLineSlot;
+    text_decoration_color: Slot;
     width: Dimension;
     min_width: Dimension;
     max_width: Dimension;
@@ -734,6 +778,15 @@ public data Style [copy] {
     line_height: LineHeight;
     text_align: TextAlign;
     vertical_align: VerticalAlign;
+    white_space: WhiteSpace;
+    text_decoration_line: u8;
+    text_decoration_color: u32;
+    deco_underline: bool8;
+    deco_underline_color: u32;
+    deco_overline: bool8;
+    deco_overline_color: u32;
+    deco_line_through: bool8;
+    deco_line_through_color: u32;
     width: |size|::Length;
     min_width: |size|::Length;
     max_width: |size|::Length;
@@ -2803,6 +2856,373 @@ machine resolve_vertical_align(
     }
 }
 
+machine white_space_prop(
+    slot: @mutable WhiteSpaceSlot,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: SpecifiedWhiteSpace = match {
+        equal(token, "normal") || equal(token, "initial") -> SpecifiedWhiteSpace::Normal,
+        equal(token, "nowrap") -> SpecifiedWhiteSpace::Nowrap,
+        equal(token, "pre") -> SpecifiedWhiteSpace::Pre,
+        equal(token, "pre-wrap") -> SpecifiedWhiteSpace::PreWrap,
+        equal(token, "pre-line") -> SpecifiedWhiteSpace::PreLine,
+        equal(token, "inherit") || equal(token, "unset") -> SpecifiedWhiteSpace::Inherit,
+        _ -> SpecifiedWhiteSpace::Unset
+    };
+    let valid: bool8 = !(value in SpecifiedWhiteSpace::Unset);
+    match valid && (!slot.important || important) {
+        true -> {
+            slot.value = value;
+            slot.important = important;
+        },
+        false -> {}
+    };
+    valid
+}
+
+machine resolve_white_space(
+    value: SpecifiedWhiteSpace,
+    parent: WhiteSpace
+) -> WhiteSpace
+    reaches none
+{
+    transition value {
+        SpecifiedWhiteSpace::Normal -> WhiteSpace::Normal,
+        SpecifiedWhiteSpace::Nowrap -> WhiteSpace::Nowrap,
+        SpecifiedWhiteSpace::Pre -> WhiteSpace::Pre,
+        SpecifiedWhiteSpace::PreWrap -> WhiteSpace::PreWrap,
+        SpecifiedWhiteSpace::PreLine -> WhiteSpace::PreLine,
+        SpecifiedWhiteSpace::Inherit -> parent,
+        SpecifiedWhiteSpace::Unset -> parent
+    }
+}
+
+machine apply_deco_line(
+    slot: @mutable DecoLineSlot,
+    value: SpecifiedDecoLine,
+    important: bool8
+)
+    reaches none
+{
+    match !slot.important || important {
+        true -> {
+            slot.value = value;
+            slot.important = important;
+        },
+        false -> {}
+    };
+}
+
+machine deco_line_bit(
+    token: @[u8]
+) -> u8
+    reaches none
+{
+    let bit: u8 = match {
+        equal(token, "underline") -> DECO_UNDERLINE,
+        equal(token, "overline") -> DECO_OVERLINE,
+        equal(token, "line-through") -> DECO_LINE_THROUGH,
+        _ -> 0
+    };
+    bit
+}
+
+data DecoLineScan [copy] {
+    ok: bool8;
+    bits: u8;
+    important: bool8;
+}
+
+machine scan_deco_line_tokens(
+    input: @[u8],
+    cursor: u64,
+    bits: u8,
+    has_any: bool8
+) -> DecoLineScan
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let pos: u64 = |syntax|::skip(input, cursor);
+    let result: DecoLineScan = match {
+        pos == input.length -> DecoLineScan { ok: has_any, bits: bits, important: false },
+        input[pos] == 33 -> DecoLineScan {
+                ok: has_any && priority(input, pos),
+                bits: bits,
+                important: true
+            },
+        _ -> {
+            let end: u64 = |syntax|::value_end(input, pos);
+            match end <= pos {
+                true -> DecoLineScan { ok: false, bits: 0, important: false },
+                false -> {
+                    let bit: u8 = deco_line_bit(@input[pos..end]);
+                    match bit == 0 || (bits & bit) != 0 {
+                        true -> DecoLineScan { ok: false, bits: 0, important: false },
+                        false -> scan_deco_line_tokens(input, end, bits | bit, true)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine text_decoration_line_prop(
+    slot: @mutable DecoLineSlot,
+    input: @[u8],
+    first: @[u8],
+    rest: u64
+) -> bool8
+    requires rest <= input.length
+    reaches none
+{
+    let ok: bool8 = match {
+        first.length == 0 -> false,
+        equal(first, "none") || equal(first, "initial") || equal(first, "unset") || equal(first, "inherit") -> {
+            let important: bool8 = rest < input.length;
+            match important && !priority(input, rest) {
+                true -> false,
+                false -> {
+                    let val: SpecifiedDecoLine = match equal(first, "inherit") {
+                        true -> SpecifiedDecoLine::Inherit,
+                        false -> SpecifiedDecoLine::Mask { bits: DECO_NONE }
+                    };
+                    apply_deco_line(slot, val, important);
+                    true
+                }
+            }
+        },
+        _ -> {
+            let scanned: DecoLineScan = scan_deco_line_tokens(input, 0, 0, false);
+            match scanned.ok {
+                true -> {
+                    apply_deco_line(slot, SpecifiedDecoLine::Mask { bits: scanned.bits }, scanned.important);
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine text_decoration_style_prop(
+    token: @[u8]
+) -> bool8
+    reaches none
+{
+    equal(token, "solid") || equal(token, "initial") || equal(token, "unset") || equal(token, "inherit")
+}
+
+machine text_decoration_skip_ink_prop(
+    token: @[u8]
+) -> bool8
+    reaches none
+{
+    equal(token, "none") || equal(token, "auto") || equal(token, "initial") || equal(token, "unset") || equal(token, "inherit")
+}
+
+data DecoShorthandScan [copy] {
+    ok: bool8;
+    has_none: bool8;
+    line_bits: u8;
+    has_style: bool8;
+    has_color: bool8;
+    color: |color|::Value;
+    important: bool8;
+}
+
+machine scan_deco_shorthand(
+    input: @[u8],
+    cursor: u64,
+    has_none: bool8,
+    line_bits: u8,
+    has_style: bool8,
+    has_color: bool8,
+    col: |color|::Value,
+    has_any: bool8
+) -> DecoShorthandScan
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let pos: u64 = |syntax|::skip(input, cursor);
+    let result: DecoShorthandScan = match {
+        pos == input.length ->
+            DecoShorthandScan {
+                ok: has_any,
+                has_none: has_none,
+                line_bits: line_bits,
+                has_style: has_style,
+                has_color: has_color,
+                color: col,
+                important: false
+            },
+        input[pos] == 33 ->
+            DecoShorthandScan {
+                ok: has_any && priority(input, pos),
+                has_none: has_none,
+                line_bits: line_bits,
+                has_style: has_style,
+                has_color: has_color,
+                color: col,
+                important: true
+            },
+        _ -> {
+            let end: u64 = |syntax|::value_end(input, pos);
+            match end <= pos {
+                true ->
+                    DecoShorthandScan {
+                        ok: false,
+                        has_none: false,
+                        line_bits: 0,
+                        has_style: false,
+                        has_color: false,
+                        color: |color|::Value::Invalid,
+                        important: false
+                    },
+                false -> {
+                    let tok: @[u8] = @input[pos..end];
+                    let bit: u8 = deco_line_bit(tok);
+                    match {
+                        equal(tok, "none") ->
+                            match has_none || line_bits != 0 {
+                                true ->
+                                    DecoShorthandScan {
+                                        ok: false,
+                                        has_none: false,
+                                        line_bits: 0,
+                                        has_style: false,
+                                        has_color: false,
+                                        color: |color|::Value::Invalid,
+                                        important: false
+                                    },
+                                false -> scan_deco_shorthand(input, end, true, 0, has_style, has_color, col, true)
+                            },
+                        bit != 0 ->
+                            match has_none || (line_bits & bit) != 0 {
+                                true ->
+                                    DecoShorthandScan {
+                                        ok: false,
+                                        has_none: false,
+                                        line_bits: 0,
+                                        has_style: false,
+                                        has_color: false,
+                                        color: |color|::Value::Invalid,
+                                        important: false
+                                    },
+                                false -> scan_deco_shorthand(input, end, false, line_bits | bit, has_style, has_color, col, true)
+                            },
+                        equal(tok, "solid") ->
+                            match has_style {
+                                true ->
+                                    DecoShorthandScan {
+                                        ok: false,
+                                        has_none: false,
+                                        line_bits: 0,
+                                        has_style: false,
+                                        has_color: false,
+                                        color: |color|::Value::Invalid,
+                                        important: false
+                                    },
+                                false -> scan_deco_shorthand(input, end, has_none, line_bits, true, has_color, col, true)
+                            },
+                        _ -> {
+                            let parsed_col: |color|::Value = |color|::parse(tok);
+                            let is_concrete_col: bool8 = (parsed_col in |color|::Value::Rgba) || (parsed_col in |color|::Value::Current);
+                            match !is_concrete_col || has_color {
+                                true ->
+                                    DecoShorthandScan {
+                                        ok: false,
+                                        has_none: false,
+                                        line_bits: 0,
+                                        has_style: false,
+                                        has_color: false,
+                                        color: |color|::Value::Invalid,
+                                        important: false
+                                    },
+                                false -> scan_deco_shorthand(input, end, has_none, line_bits, has_style, true, parsed_col, true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine text_decoration_shorthand(
+    winners: @mutable Winners,
+    input: @[u8],
+    first: @[u8],
+    rest: u64
+) -> bool8
+    requires rest <= input.length
+    reaches none
+{
+    let ok: bool8 = match {
+        first.length == 0 -> false,
+        equal(first, "inherit") || equal(first, "initial") || equal(first, "unset") -> {
+            let important: bool8 = rest < input.length;
+            match important && !priority(input, rest) {
+                true -> false,
+                false -> {
+                    let is_inh: bool8 = equal(first, "inherit");
+                    let line_val: SpecifiedDecoLine = match is_inh {
+                        true -> SpecifiedDecoLine::Inherit,
+                        false -> SpecifiedDecoLine::Mask { bits: DECO_NONE }
+                    };
+                    let col_val: |color|::Value = match is_inh {
+                        true -> |color|::Value::Inherit,
+                        false -> |color|::Value::Current
+                    };
+                    apply_deco_line(@mutable winners.text_decoration_line, line_val, important);
+                    apply_color(@mutable winners.text_decoration_color, col_val, important);
+                    true
+                }
+            }
+        },
+        _ -> {
+            let scanned: DecoShorthandScan = scan_deco_shorthand(input, 0, false, 0, false, false, |color|::Value::Current, false);
+            match scanned.ok {
+                true -> {
+                    let resolved_bits: u8 = match scanned.has_none {
+                        true -> DECO_NONE,
+                        false -> scanned.line_bits
+                    };
+                    let resolved_col: |color|::Value = match scanned.has_color {
+                        true -> scanned.color,
+                        false -> |color|::Value::Current
+                    };
+                    apply_deco_line(@mutable winners.text_decoration_line, SpecifiedDecoLine::Mask { bits: resolved_bits }, scanned.important);
+                    apply_color(@mutable winners.text_decoration_color, resolved_col, scanned.important);
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine resolve_deco_line(
+    value: SpecifiedDecoLine,
+    parent: u8
+) -> u8
+    reaches none
+{
+    transition value {
+        SpecifiedDecoLine::Mask { bits } -> bits,
+        SpecifiedDecoLine::Inherit -> parent,
+        SpecifiedDecoLine::Unset -> DECO_NONE
+    }
+}
+
 machine font_size_prop(
     slot: @mutable Dimension,
     token: @[u8],
@@ -3889,7 +4309,11 @@ machine is_supported_property(
     ) || equal(property, "grid-column-end") || equal(property, "grid-row-start") || equal(property, "grid-row-end") || equal(property, "grid-column")
         || equal(property, "grid-row") || equal(property, "grid-area") || equal(property, "justify-items") || equal(property, "justify-self")
         || equal(property, "place-items") || equal(property, "place-self") || equal(property, "place-content") || equal(property, "line-height")
-        || equal(property, "text-align") || equal(property, "vertical-align") || equal(property, "transform") || equal(property, "transform-origin")
+        || equal(property, "text-align") || equal(property, "vertical-align") || equal(property, "white-space") || equal(property, "text-decoration")
+        || equal(property, "text-decoration-line") || equal(property, "text-decoration-color") || equal(property, "text-decoration-style") || equal(
+        property,
+        "text-decoration-skip-ink"
+    ) || equal(property, "transform") || equal(property, "transform-origin")
 }
 
 machine declaration_value(
@@ -3906,6 +4330,8 @@ machine declaration_value(
     let important: bool8 = rest < value_slice.length;
     let ok: bool8 = match {
         equal(property, "font") -> fixture_font(@mutable winners.font, @mutable winners.font_size, @mutable winners.line_height, value_slice, token, rest),
+        equal(property, "text-decoration") -> text_decoration_shorthand(winners, value_slice, token, rest),
+        equal(property, "text-decoration-line") -> text_decoration_line_prop(@mutable winners.text_decoration_line, value_slice, token, rest),
         equal(property, "background-image") -> background_image_prop(@mutable winners.background_image, value_slice),
         equal(property, "background") -> background_shorthand(winners, value_slice),
         equal(property, "box-shadow") -> box_shadow_prop(@mutable winners.box_shadow, value_slice),
@@ -3988,6 +4414,10 @@ machine declaration_value(
         equal(property, "line-height") -> line_height_prop(@mutable winners.line_height, token, important),
         equal(property, "text-align") -> text_align_prop(@mutable winners.text_align, token, important),
         equal(property, "vertical-align") -> vertical_align_prop(@mutable winners.vertical_align, token, important),
+        equal(property, "white-space") -> white_space_prop(@mutable winners.white_space, token, important),
+        equal(property, "text-decoration-color") -> assign(@mutable winners.text_decoration_color, token, important),
+        equal(property, "text-decoration-style") -> text_decoration_style_prop(token),
+        equal(property, "text-decoration-skip-ink") -> text_decoration_skip_ink_prop(token),
         equal(property, "top") -> dimension(@mutable winners.top, token, important),
         equal(property, "right") -> dimension(@mutable winners.right, token, important),
         equal(property, "bottom") -> dimension(@mutable winners.bottom, token, important),
@@ -4879,6 +5309,33 @@ public machine cascade(
         },
         false -> {}
     };
+    let ws_slot: WhiteSpaceSlot = rule.white_space;
+    match !(ws_slot.value in SpecifiedWhiteSpace::Unset) && outranks(
+            ws_slot.important,
+            specificity,
+            winners.white_space.important,
+            winners.white_space.specificity
+        ) {
+        true -> {
+            winners.white_space = ws_slot;
+            winners.white_space.specificity = specificity;
+        },
+        false -> {}
+    };
+    let td_slot: DecoLineSlot = rule.text_decoration_line;
+    match !(td_slot.value in SpecifiedDecoLine::Unset) && outranks(
+            td_slot.important,
+            specificity,
+            winners.text_decoration_line.important,
+            winners.text_decoration_line.specificity
+        ) {
+        true -> {
+            winners.text_decoration_line = td_slot;
+            winners.text_decoration_line.specificity = specificity;
+        },
+        false -> {}
+    };
+    offer_color(@mutable winners.text_decoration_color, rule.text_decoration_color, specificity);
     cascade_grid(@mutable winners.grid, rule.grid, specificity);
     winners.rejected = winners.rejected || rule.rejected;
 }
@@ -5170,11 +5627,37 @@ machine finish_margin(
     let right_style: BorderStyle = resolve_border_style(winners.border_right_style.value, parent.border_right_style);
     let bottom_style: BorderStyle = resolve_border_style(winners.border_bottom_style.value, parent.border_bottom_style);
     let left_style: BorderStyle = resolve_border_style(winners.border_left_style.value, parent.border_left_style);
+    let resolved_position: Position = resolve_position(winners.position.value, parent.position);
+    let resolved_deco_line: u8 = resolve_deco_line(winners.text_decoration_line.value, parent.text_decoration_line);
+    let resolved_deco_color: u32 = |color|::border_color(winners.text_decoration_color.value, parent.text_decoration_color, foreground);
+    // CSS Text Decoration 3 section 3: ancestor text decorations propagate to
+    // in-flow descendants, stopping at atomic inline-level boxes (inline-block),
+    // out-of-flow elements (absolute/fixed), and flex/grid containers or items.
+    let stops_deco: bool8 = (winners.display.value in Display::InlineBlock) || (winners.display.value in Display::Flex) || (winners.display.value in Display::Grid)
+        || (resolved_position in Position::Absolute) || (resolved_position in Position::Fixed) || (parent.display in Display::Flex) || (parent.display in Display::Grid);
+    let own_u: bool8 = (resolved_deco_line & DECO_UNDERLINE) != 0;
+    let own_o: bool8 = (resolved_deco_line & DECO_OVERLINE) != 0;
+    let own_l: bool8 = (resolved_deco_line & DECO_LINE_THROUGH) != 0;
+    let eff_u: bool8 = own_u || (!stops_deco && parent.deco_underline);
+    let eff_u_col: u32 = match own_u {
+        true -> resolved_deco_color,
+        false -> parent.deco_underline_color
+    };
+    let eff_o: bool8 = own_o || (!stops_deco && parent.deco_overline);
+    let eff_o_col: u32 = match own_o {
+        true -> resolved_deco_color,
+        false -> parent.deco_overline_color
+    };
+    let eff_l: bool8 = own_l || (!stops_deco && parent.deco_line_through);
+    let eff_l_col: u32 = match own_l {
+        true -> resolved_deco_color,
+        false -> parent.deco_line_through_color
+    };
     Result {
         style: Style {
             display: winners.display.value,
             visibility: resolve_visibility(winners.visibility.value, parent.visibility),
-            position: resolve_position(winners.position.value, parent.position),
+            position: resolved_position,
             z_index: resolve_z_index(winners.z_index.value, parent.z_index),
             opacity: resolve_opacity_byte(winners.opacity.value, parent.opacity),
             opacity_sc: resolve_opacity_sc(winners.opacity.value, parent.opacity_sc),
@@ -5205,6 +5688,15 @@ machine finish_margin(
             line_height: resolve_line_height(winners.line_height.value, parent.line_height, computed_fs, root_font_size),
             text_align: resolve_text_align(winners.text_align.value, parent.text_align),
             vertical_align: resolve_vertical_align(winners.vertical_align.value, parent.vertical_align),
+            white_space: resolve_white_space(winners.white_space.value, parent.white_space),
+            text_decoration_line: resolved_deco_line,
+            text_decoration_color: resolved_deco_color,
+            deco_underline: eff_u,
+            deco_underline_color: eff_u_col,
+            deco_overline: eff_o,
+            deco_overline_color: eff_o_col,
+            deco_line_through: eff_l,
+            deco_line_through_color: eff_l_col,
             width: |size|::resolve_font_units(|size|::resolve(winners.width.value, parent.width), computed_fs, root_font_size),
             min_width: |size|::resolve_font_units(|size|::resolve(winners.min_width.value, parent.min_width), computed_fs, root_font_size),
             max_width: |size|::resolve_font_units(|size|::resolve(winners.max_width.value, parent.max_width), computed_fs, root_font_size),
