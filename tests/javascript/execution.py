@@ -522,7 +522,7 @@ def controls():
         ("let a = [1]; a.length = -1", 22),
         ("let a = [1]; a.length = 1.5", 22),
         ("[...a]", 4),
-        ("[a] = [1]", 4),
+        ("[a] = [1]", 1),
         ("[]", 0),
         ("throw []", 6),
     ]:
@@ -597,7 +597,7 @@ def controls():
         ("let o = {}; o.__proto__", 14),
         ("let o = { __proto__: null }; 0", 10),
         ("let o = { ...a }; 0", 13),
-        ("({ a } = {})", 7),
+        ("({ a } = {})", 3),
         ("let a = [1]; delete a.length", 13),
         ("let x = 1; delete x", 11),
         ("({})", 0),
@@ -1647,6 +1647,93 @@ def controls():
     ]:
         yield source, ["unsupported", offset]
     yield '/(a+)+b/.test("aaaaaaaaaaaaaaaaaaaaaaaaa")', ["limit", 0]
+    # ES6 destructuring assignment expressions & bare for-in / for-of patterns.
+    for source, text in [
+        ("let a = 1, b = 2; [a, b] = [b, a]; `${a},${b}`", "2,1"),
+        ("let a, b; [, a, , b] = [1, 2, 3, 4]; `${a},${b}`", "2,4"),
+        ("let a, b, c; [a = 1, b = a + 2, c = 9] = [undefined, 10]; `${a},${b},${c}`", "1,10,9"),
+        ("let a = 1; [a = 5] = [null]; String(a)", "null"),
+        ("let a, r; [a, ...r] = [1, 2, 3, 4]; `${a}:${r.join('-')}`", "1:2-3-4"),
+        ("let a, r; [a, ...r] = [1]; `${a}:${r.length}`", "1:0"),
+        ("let a, b; [...[a, b]] = [7, 8, 9]; `${a},${b}`", "7,8"),
+        ('let a, b, r; [a, b, ...r] = "hello"; `${a}|${b}|${r.join("")}`', "h|e|llo"),
+        ('let a, b, r; [a, b, ...r] = "A\\uD83D\\uDE00B"; `${a.length},${b.length},${r.join("")}`', "1,2,B"),
+        ("let a, b; ({ a = 10, b = a + 5 } = {}); `${a},${b}`", "10,15"),
+        ("let a, b; ({ a = 10, b = a + 5 } = { a: 3 }); `${a},${b}`", "3,8"),
+        ('let x, y, z; ({ a: x, "b-c": y, 0: z } = { a: 1, "b-c": 2, 0: 3 }); `${x},${y},${z}`', "1,2,3"),
+        ('let a, b, rest, k = "x"; ({ a, [k]: b, ...rest } = { a: 1, x: 2, y: 3, z: 4 }); `${a},${b},${Object.keys(rest).join(",")}:${rest.y},${rest.z}`', "1,2,y,z:3,4"),
+        ("let a, rest; ({ 0: a, ...rest } = [10, 20, 30]); `${a}:${rest[1]},${rest[2]},${0 in rest}`", "10:20,30,false"),
+        ('let a, rest; ({ 0: a, ...rest } = "abc"); `${a}:${rest[1]}${rest[2]},${0 in rest}`', "a:bc,false"),
+        ("let x, y, r; ([{ a: [x, y = 9] }, ...r] = [{ a: [4] }, 5, 6]); `${x},${y},${r.join('-')}`", "4,9,5-6"),
+        ("let a, b, c, d; let ret = ([a, b] = [c, d] = [3, 4]); `${a},${b},${c},${d},${ret[0] + ret[1]}`", "3,4,3,4,7"),
+        ('let o = {}; [o.a, o["b"]] = [11, 22]; `${o.a},${o.b}`', "11,22"),
+        ("let arr = [1, 2]; [arr[0], arr[1]] = [arr[1], arr[0]]; arr.join(',')", "2,1"),
+        ("let log = []; let o = {}; function lhs(n) { log.push('L' + n); return o; } function key(n) { log.push('K' + n); return 'k' + n; } function def(n) { log.push('D' + n); return n * 10; } [lhs(1)[key(1)] = def(1), lhs(2)[key(2)] = def(2)] = [undefined, 5]; `${log.join(',')}|${o.k1},${o.k2}`", "L1,K1,D1,L2,K2|10,5"),
+        ("let log = []; let o = {}; function pk(n) { log.push('P' + n); return 'p' + n; } function lhs(n) { log.push('L' + n); return o; } function lk(n) { log.push('K' + n); return 'k' + n; } function def(n) { log.push('D' + n); return n * 10; } ({ [pk(1)]: lhs(1)[lk(1)] = def(1), [pk(2)]: lhs(2)[lk(2)] = def(2) } = { p2: 99 }); `${log.join(',')}|${o.k1},${o.k2}`", "P1,L1,K1,D1,P2,L2,K2|10,99"),
+        ("let length, first; ({ length, 0: first } = [10, 20, 30]); `${length},${first}`", "3,10"),
+        ('let length, ch; ({ length, 1: ch } = "abc"); `${length},${ch}`', "3,b"),
+        ("let source, flags; ({ source, flags } = /ab/gi); `${source},${flags}`", "ab,gi"),
+        ("let a, o = {}; [(a), (o.x)] = [7, 8]; `${a},${o.x}`", "7,8"),
+        ("function f(n) { return n * 2; } let a, b; ({ a = f(3), b = f(a) } = {}); `${a},${b}`", "6,12"),
+        ('let a, b, out = ""; for ([a, b] of ["xy", "zw"]) { out += b + a; } out', "yxwz"),
+        ('let c0, c1, out = ""; for ([c0, c1] in { ab: 1, cd: 2 }) { out += c1 + c0; } out', "badc"),
+        ("let o = { x: 0, y: 0 }, s = 0; for ([o.x, o.y] of [[1, 2], [3, 4]]) { s += o.x + o.y; } `${s}:${o.x},${o.y}`", "10:3,4"),
+        ("let o = {}; ({ a: o.a, ...o.rest } = { a: 1, b: 2, c: 3 }); `${o.a}:${o.rest.b},${o.rest.c}`", "1:2,3"),
+        ("let o = {}; [o.head, ...o['tail']] = [1, 2, 3]; `${o.head}:${o.tail.join(',')}`", "1:2,3"),
+        ("let a, b; ({ x: { a = 1, b = 2 } = {} } = {}); `${a},${b}`", "1,2"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, number in [
+        ("let x = ([ ] = [1, 2]); x.length", 2.0),
+        ("let a, b; ({ a, b } = { a: 10, b: 20 }); a + b", 30.0),
+        ('let k = "foo", v; ({ [k]: v = 7 } = { foo: 42 }); v', 42.0),
+        ('let k = "bar", v; ({ [k]: v = 7 } = { foo: 42 }); v', 7.0),
+        ("let r = ({} = { a: 1 }); r.a", 1.0),
+        ("let a, b; let r = ([a, b] = [10, 20]); r[0] + r[1] + a + b", 60.0),
+        ("let re = /a/g; [re.lastIndex] = [5]; re.lastIndex", 5.0),
+        ("let a, b, s = 0; for ([a, b] of [[1, 2], [3, 4]]) { s += a * 10 + b; } s", 46.0),
+        ("let a, b, s = 0; for ({ a, b = 10 } of [{ a: 1 }, { a: 2, b: 3 }]) { s += a * 100 + b; } s", 313.0),
+        ("function d(x) { return x + 100; } let a, b, s = 0; for ([a, b = d(a)] of [[1], [2, 3]]) { s += a + b; } s", 107.0),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source, offset in [
+        ("({ a = 1 });", 10),
+        ("[{ a = 1 }];", 11),
+        ("({ a = 1 } + 1);", 11),
+        ("[1] = [2];", 1),
+        ("[a + b] = [1];", 3),
+        ("[...a, b] = [1];", 5),
+        ("[...a,] = [1];", 5),
+        ("[...a = 1] = [1];", 6),
+        ("({ a: 1 } = {});", 6),
+        ("({ ...a, b } = {});", 7),
+        ("({ ...a, } = {});", 7),
+        ("({ ...[a] } = {});", 6),
+        ("({ ...{ a } } = {});", 6),
+        ("({ ...a = 1 } = {});", 8),
+        ("([a]) = [1];", 6),
+        ("({ a }) = {};", 8),
+        ("[(a = 1)] = [1];", 4),
+        ('"use strict"; [eval] = [1];', 15),
+        ('"use strict"; ({ a: arguments } = {});', 20),
+        ("[a, b] += [1, 2];", 7),
+        ("for ([a] = [1] of []) {}", 15),
+        ("for ([1] of []) {}", 6),
+        ("for ({ a = 1 } = {} of []) {}", 20),
+        ("let x = { a = 1 };", 17),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("let a; [a] = null;", 7),
+        ("let a; [a] = undefined;", 7),
+        ("let a; [a] = 42;", 7),
+        ("let a; ({ a } = null);", 8),
+        ("let a; ({ a } = undefined);", 8),
+        ("const c = 1; [c] = [2];", 14),
+        ("const c = 1; ({ c } = { c: 2 });", 16),
+        ("let a; [a] = [1]; ({ x: undeclared } = { x: 2 });", 24),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):

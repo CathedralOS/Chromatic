@@ -89,6 +89,46 @@ public data Frame [copy] {
         has_acc: bool8,
         arg_base: u64
     );
+    case DestructAssignRhs(parent: u64, base: u64, lhs_node: u64);
+    case DestructArray(
+        parent: u64,
+        base: u64,
+        pat_node: u64,
+        src_val: |primitive|::Value,
+        elem_idx: u64,
+        count: u64,
+        iter_pos: u64,
+        return_val: |primitive|::Value,
+        phase: u8,
+        cur_target: u64,
+        has_def: bool8,
+        def_node: u64,
+        is_rest: bool8,
+        lref_obj: |primitive|::Value,
+        lref_key_start: u64,
+        lref_key_stop: u64
+    );
+    case DestructObject(
+        parent: u64,
+        base: u64,
+        pat_node: u64,
+        src_val: |primitive|::Value,
+        prop_idx: u64,
+        count: u64,
+        has_excl: bool8,
+        excl_obj_id: u64,
+        return_val: |primitive|::Value,
+        phase: u8,
+        cur_target: u64,
+        has_def: bool8,
+        def_node: u64,
+        is_rest: bool8,
+        prop_key_start: u64,
+        prop_key_stop: u64,
+        lref_obj: |primitive|::Value,
+        lref_key_start: u64,
+        lref_key_stop: u64
+    );
 }
 
 public data Result [copy] {
@@ -119,6 +159,8 @@ public data StepResult [copy] {
 data Step [copy] {
     case Enter(index: u64);
     case Return(value: |primitive|::Value);
+    case ContinueFrame;
+    case PushFrame(frame: Frame);
     case SuspendCall(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
     case SuspendKeepFrame(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
     case Stop(result: Result);
@@ -1110,6 +1152,10 @@ machine enter_assign(
                             }
                         }
                     },
+                op == "=" && ((lhs.form in |tree|::Form::Array) || (lhs.form in |tree|::Form::Object)) -> {
+                    frames[depth] = Frame::DestructAssignRhs { parent: index, base: base, lhs_node: lhs_idx };
+                    Step::Enter { index: index - 1 }
+                },
                 lhs_idx != node.first || !(lhs.form in |tree|::Form::Atom) -> Step::Stop { result: Result::Unsupported { offset: lhs.start } },
                 _ -> {
                     let target_raw: @[u8] = @source[lhs.start..lhs.stop];
@@ -2886,6 +2932,2262 @@ machine resolve_method_call(
 
 // Complete a parent, or replace its first-child frame before entering
 // the right subtree. Unselected operands never reach literal conversion.
+// --- Destructuring assignment helpers (ECMA-262 13.15.5) ---
+
+machine destruct_copy_u16(
+    src: @[u16],
+    dst: @mutable [u16],
+    idx: u64
+)
+    requires src.length == dst.length, idx <= src.length
+    terminates by src.length - idx
+    reaches none
+{
+    let more: bool8 = idx < src.length;
+    match more {
+        true -> {
+            dst[idx] = src[idx];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> destruct_copy_u16(src, dst, idx + 1),
+        false -> {}
+    }
+}
+
+// Materialize an env_units-backed Value into the expression `units` buffer at `base`
+// when returning the final RHS result of a destructuring assignment expression.
+machine destruct_load_val(
+    val: |primitive|::Value,
+    env_units: @[u16],
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    base: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match val {
+        |primitive|::Value::String { start, stop } ->
+            match start > stop || stop > env_units.length || base > units.length || stop - start > units.length - base {
+                true -> Step::Stop { result: Result::Limit },
+                false -> {
+                    let len: u64 = stop - start;
+                    destruct_copy_u16(@env_units[start..stop], @mutable units[base..base + len], 0);
+                    $cursor = base + len;
+                    Step::Return {
+                        value: |primitive|::Value::String { start: base, stop: base + len }
+                    }
+                }
+            },
+        _ -> {
+            $cursor = base;
+            Step::Return { value: val }
+        }
+    };
+    step
+}
+
+data DestructUnpack [copy] {
+    ok: bool8;
+    target_node: u64;
+    has_def: bool8;
+    def_node: u64;
+}
+
+machine destruct_unpack_target(
+    source: @[u8],
+    nodes: @[|tree|::Node],
+    e_node: u64
+) -> DestructUnpack
+    requires e_node < nodes.length
+    reaches none
+{
+    let n: |tree|::Node = nodes[e_node];
+    let res: DestructUnpack = match {
+        n.start > n.stop || n.stop > source.length -> DestructUnpack { ok: false, target_node: 0, has_def: false, def_node: 0 },
+        (n.form in |tree|::Form::Assign) && @source[n.start..n.stop] == "=" ->
+            match e_node == 0 {
+                true -> DestructUnpack { ok: false, target_node: 0, has_def: false, def_node: 0 },
+                false -> {
+                    let def_node: u64 = e_node - 1;
+                    let def_first: u64 = nodes[def_node].first;
+                    match def_first == 0 || def_first >= e_node {
+                        true -> DestructUnpack { ok: false, target_node: 0, has_def: false, def_node: 0 },
+                        false -> DestructUnpack {
+                                ok: true,
+                                target_node: def_first - 1,
+                                has_def: true,
+                                def_node: def_node
+                            }
+                    }
+                }
+            },
+        _ -> DestructUnpack { ok: true, target_node: e_node, has_def: false, def_node: 0 }
+    };
+    res
+}
+
+machine destruct_object_has_spread(
+    nodes: @[|tree|::Node],
+    pat_node: u64,
+    count: u64,
+    idx: u64
+) -> bool8
+    requires pat_node < nodes.length, idx <= count
+    terminates by count - idx
+    reaches none
+{
+    let found: bool8 = match idx == count || pat_node == 0 {
+        true -> false,
+        false -> {
+            let p_node: u64 = child_root(nodes, pat_node - 1, count - 1 - idx);
+            match p_node < nodes.length && (nodes[p_node].form in |tree|::Form::Spread) {
+                true -> true,
+                false -> destruct_object_has_spread(nodes, pat_node, count, idx + 1)
+            }
+        }
+    };
+    found
+}
+
+data DestructFrameInit [copy] {
+    case Ready(frame: Frame);
+    case Unsupported;
+    case Limit;
+}
+
+machine destruct_make_frame(
+    env: @mutable |bindings|::Environment,
+    nodes: @[|tree|::Node],
+    pat_node: u64,
+    parent: u64,
+    base: u64,
+    saved_src: |primitive|::Value,
+    saved_ret: |primitive|::Value
+) -> DestructFrameInit
+    requires pat_node < nodes.length
+    reaches none
+{
+    let init: DestructFrameInit = match nodes[pat_node].form {
+        |tree|::Form::Array { count } ->
+            match saved_src {
+                |primitive|::Value::Array { id as _ } ->
+                    DestructFrameInit::Ready {
+                        frame: Frame::DestructArray {
+                            parent: parent,
+                            base: base,
+                            pat_node: pat_node,
+                            src_val: saved_src,
+                            elem_idx: 0,
+                            count: count,
+                            iter_pos: 0,
+                            return_val: saved_ret,
+                            phase: 0,
+                            cur_target: 0,
+                            has_def: false,
+                            def_node: 0,
+                            is_rest: false,
+                            lref_obj: |primitive|::Value::Undefined,
+                            lref_key_start: 0,
+                            lref_key_stop: 0
+                        }
+                    },
+                |primitive|::Value::String { start, stop as _ } ->
+                    DestructFrameInit::Ready {
+                        frame: Frame::DestructArray {
+                            parent: parent,
+                            base: base,
+                            pat_node: pat_node,
+                            src_val: saved_src,
+                            elem_idx: 0,
+                            count: count,
+                            iter_pos: start,
+                            return_val: saved_ret,
+                            phase: 0,
+                            cur_target: 0,
+                            has_def: false,
+                            def_node: 0,
+                            is_rest: false,
+                            lref_obj: |primitive|::Value::Undefined,
+                            lref_key_start: 0,
+                            lref_key_stop: 0
+                        }
+                    },
+                _ -> DestructFrameInit::Unsupported
+            },
+        |tree|::Form::Object { count } ->
+            match (saved_src in |primitive|::Value::Null) || (saved_src in |primitive|::Value::Undefined) || (saved_src in |primitive|::Value::Unsupported) {
+                true -> DestructFrameInit::Unsupported,
+                false -> {
+                    let needs_excl: bool8 = destruct_object_has_spread(nodes, pat_node, count, 0);
+                    match needs_excl {
+                        false ->
+                            DestructFrameInit::Ready {
+                                frame: Frame::DestructObject {
+                                    parent: parent,
+                                    base: base,
+                                    pat_node: pat_node,
+                                    src_val: saved_src,
+                                    prop_idx: 0,
+                                    count: count,
+                                    has_excl: false,
+                                    excl_obj_id: 0,
+                                    return_val: saved_ret,
+                                    phase: 0,
+                                    cur_target: 0,
+                                    has_def: false,
+                                    def_node: 0,
+                                    is_rest: false,
+                                    prop_key_start: 0,
+                                    prop_key_stop: 0,
+                                    lref_obj: |primitive|::Value::Undefined,
+                                    lref_key_start: 0,
+                                    lref_key_stop: 0
+                                }
+                            },
+                        true ->
+                            match |heap|::alloc_object(@mutable env.heap) {
+                                |heap|::AllocResult::Limit -> DestructFrameInit::Limit,
+                                |heap|::AllocResult::Ready { id as excl_id } ->
+                                    DestructFrameInit::Ready {
+                                        frame: Frame::DestructObject {
+                                            parent: parent,
+                                            base: base,
+                                            pat_node: pat_node,
+                                            src_val: saved_src,
+                                            prop_idx: 0,
+                                            count: count,
+                                            has_excl: true,
+                                            excl_obj_id: excl_id,
+                                            return_val: saved_ret,
+                                            phase: 0,
+                                            cur_target: 0,
+                                            has_def: false,
+                                            def_node: 0,
+                                            is_rest: false,
+                                            prop_key_start: 0,
+                                            prop_key_stop: 0,
+                                            lref_obj: |primitive|::Value::Undefined,
+                                            lref_key_start: 0,
+                                            lref_key_stop: 0
+                                        }
+                                    }
+                            }
+                    }
+                }
+            },
+        _ -> DestructFrameInit::Unsupported
+    };
+    init
+}
+
+data IterRead [copy] {
+    case Ready(next_pos: u64, value: |primitive|::Value);
+    case Unsupported;
+    case Limit;
+}
+
+machine destruct_step_iter(
+    env: @|bindings|::Environment,
+    env_units: @[u16],
+    src_val: |primitive|::Value,
+    iter_pos: u64
+) -> IterRead
+    reaches none
+{
+    let res: IterRead = match src_val {
+        |primitive|::Value::Array { id } ->
+            match |heap|::array_len_u64(@env.heap, id) {
+                |heap|::ArrayLenResult::Unsupported -> IterRead::Unsupported,
+                |heap|::ArrayLenResult::Ready { length } ->
+                    match iter_pos >= length {
+                        true -> IterRead::Ready { next_pos: iter_pos, value: |primitive|::Value::Undefined },
+                        false ->
+                            match |heap|::array_get(@env.heap, id, iter_pos) {
+                                |heap|::ReadResult::Value { value } -> IterRead::Ready { next_pos: iter_pos + 1, value: value },
+                                |heap|::ReadResult::Unsupported -> IterRead::Unsupported,
+                                |heap|::ReadResult::Limit -> IterRead::Limit
+                            }
+                    }
+            },
+        |primitive|::Value::String { start as _, stop } ->
+            match iter_pos >= stop {
+                true -> IterRead::Ready { next_pos: iter_pos, value: |primitive|::Value::Undefined },
+                false ->
+                    match stop > env_units.length {
+                        true -> IterRead::Limit,
+                        false -> {
+                            let lead: u16 = env_units[iter_pos];
+                            let step_len: u64 = match lead >= 0xd800u16 && lead <= 0xdbffu16 && iter_pos + 1 < stop && env_units[iter_pos + 1] >= 0xdc00u16
+                                    && env_units[iter_pos + 1] <= 0xdfffu16 {
+                                true -> 2,
+                                false -> 1
+                            };
+                            IterRead::Ready {
+                                next_pos: iter_pos + step_len,
+                                value: |primitive|::Value::String { start: iter_pos, stop: iter_pos + step_len }
+                            }
+                        }
+                    }
+            },
+        _ -> IterRead::Unsupported
+    };
+    res
+}
+
+machine destruct_copy_arr_rest(
+    heap: @mutable |heap|::Heap,
+    src_id: u64,
+    dst_id: u64,
+    src_idx: u64,
+    src_len: u64,
+    dst_idx: u64
+) -> |heap|::Outcome
+    requires src_idx <= src_len
+    terminates by src_len - src_idx
+    reaches none
+{
+    let out: |heap|::Outcome = match src_idx == src_len {
+        true -> |heap|::Outcome::Ready,
+        false ->
+            match |heap|::array_get(@$heap, src_id, src_idx) {
+                |heap|::ReadResult::Limit -> |heap|::Outcome::Limit,
+                |heap|::ReadResult::Unsupported -> |heap|::Outcome::Unsupported,
+                |heap|::ReadResult::Value { value } ->
+                    match |heap|::array_set(heap, dst_id, dst_idx, value) {
+                        |heap|::Outcome::Ready ->
+                            match dst_idx < 0xffffffffffffffff {
+                                true -> destruct_copy_arr_rest(heap, src_id, dst_id, src_idx + 1, src_len, dst_idx + 1),
+                                false -> |heap|::Outcome::Limit
+                            },
+                        |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported,
+                        |heap|::Outcome::Limit -> |heap|::Outcome::Limit
+                    }
+            }
+    };
+    out
+}
+
+machine destruct_count_cps(
+    env_units: @[u16],
+    pos: u64,
+    stop: u64,
+    acc: u64
+) -> u64
+    requires pos <= stop, stop <= env_units.length, acc <= stop
+    terminates by stop - pos
+    reaches none
+{
+    let total: u64 = match pos == stop {
+        true -> acc,
+        false -> {
+            let lead: u16 = env_units[pos];
+            let step_len: u64 = match lead >= 0xd800u16 && lead <= 0xdbffu16 && pos + 1 < stop && env_units[pos + 1] >= 0xdc00u16 && env_units[pos + 1] <= 0xdfffu16 {
+                true -> 2,
+                false -> 1
+            };
+            match acc < stop {
+                true -> destruct_count_cps(env_units, pos + step_len, stop, acc + 1),
+                false -> stop
+            }
+        }
+    };
+    total
+}
+
+machine destruct_fill_str_rest(
+    heap: @mutable |heap|::Heap,
+    dst_id: u64,
+    env_units: @[u16],
+    pos: u64,
+    stop: u64,
+    dst_idx: u64
+) -> |heap|::Outcome
+    requires pos <= stop, stop <= env_units.length
+    terminates by stop - pos
+    reaches none
+{
+    let out: |heap|::Outcome = match pos == stop {
+        true -> |heap|::Outcome::Ready,
+        false -> {
+            let lead: u16 = env_units[pos];
+            let step_len: u64 = match lead >= 0xd800u16 && lead <= 0xdbffu16 && pos + 1 < stop && env_units[pos + 1] >= 0xdc00u16 && env_units[pos + 1] <= 0xdfffu16 {
+                true -> 2,
+                false -> 1
+            };
+            let ch: |primitive|::Value = |primitive|::Value::String { start: pos, stop: pos + step_len };
+            match |heap|::array_set(heap, dst_id, dst_idx, ch) {
+                |heap|::Outcome::Ready ->
+                    match dst_idx < 0xffffffffffffffff {
+                        true -> destruct_fill_str_rest(heap, dst_id, env_units, pos + step_len, stop, dst_idx + 1),
+                        false -> |heap|::Outcome::Limit
+                    },
+                |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported,
+                |heap|::Outcome::Limit -> |heap|::Outcome::Limit
+            }
+        }
+    };
+    out
+}
+
+machine destruct_collect_array_rest(
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    src_val: |primitive|::Value,
+    iter_pos: u64
+) -> IterRead
+    reaches none
+{
+    let res: IterRead = match src_val {
+        |primitive|::Value::Array { id } ->
+            match |heap|::array_len_u64(@env.heap, id) {
+                |heap|::ArrayLenResult::Unsupported -> IterRead::Unsupported,
+                |heap|::ArrayLenResult::Ready { length } -> {
+                    let rem: u64 = match length > iter_pos {
+                        true -> length - iter_pos,
+                        false -> 0
+                    };
+                    match |heap|::alloc_array_blank(@mutable env.heap, rem) {
+                        |heap|::AllocResult::Limit -> IterRead::Limit,
+                        |heap|::AllocResult::Ready { id as dst_id } -> {
+                            let copied: |heap|::Outcome = match length > iter_pos {
+                                true -> destruct_copy_arr_rest(@mutable env.heap, id, dst_id, iter_pos, length, 0),
+                                false -> |heap|::Outcome::Ready
+                            };
+                            match copied {
+                                |heap|::Outcome::Ready -> IterRead::Ready {
+                                        next_pos: length,
+                                        value: |primitive|::Value::Array { id: dst_id }
+                                    },
+                                |heap|::Outcome::Unsupported -> IterRead::Unsupported,
+                                |heap|::Outcome::Limit -> IterRead::Limit
+                            }
+                        }
+                    }
+                }
+            },
+        |primitive|::Value::String { start as _, stop } ->
+            match iter_pos > stop || stop > env_units.length {
+                true -> IterRead::Limit,
+                false -> {
+                    let cp_cnt: u64 = destruct_count_cps(env_units, iter_pos, stop, 0);
+                    match |heap|::alloc_array_blank(@mutable env.heap, cp_cnt) {
+                        |heap|::AllocResult::Limit -> IterRead::Limit,
+                        |heap|::AllocResult::Ready { id as dst_id } ->
+                            match destruct_fill_str_rest(@mutable env.heap, dst_id, env_units, iter_pos, stop, 0) {
+                                |heap|::Outcome::Ready -> IterRead::Ready {
+                                        next_pos: stop,
+                                        value: |primitive|::Value::Array { id: dst_id }
+                                    },
+                                |heap|::Outcome::Unsupported -> IterRead::Unsupported,
+                                |heap|::Outcome::Limit -> IterRead::Limit
+                            }
+                    }
+                }
+            },
+        _ -> IterRead::Unsupported
+    };
+    res
+}
+
+machine destruct_read_prop(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    target: |primitive|::Value,
+    key: @[u16]
+) -> |bindings|::ReadResult
+    reaches none
+{
+    let res: |bindings|::ReadResult = match target {
+        |primitive|::Value::Object { id } ->
+            match |heap|::object_get(@env.heap, id, key) {
+                |heap|::ReadResult::Value { value } -> |bindings|::ReadResult::Value { value: value },
+                |heap|::ReadResult::Unsupported -> |bindings|::ReadResult::Unsupported,
+                |heap|::ReadResult::Limit -> |bindings|::ReadResult::Limit
+            },
+        |primitive|::Value::Builtin { kind } -> {
+            let val: |primitive|::Value = |builtins|::read_builtin_prop(kind, key);
+            match val in |primitive|::Value::Unsupported {
+                true -> |bindings|::ReadResult::Unsupported,
+                false -> |bindings|::ReadResult::Value { value: val }
+            }
+        },
+        |primitive|::Value::Array { id } ->
+            match |heap|::classify_key(|primitive|::Value::String { start: 0, stop: key.length }, key) {
+                |heap|::KeyKind::Length ->
+                    match |heap|::array_len_u64(@env.heap, id) {
+                        |heap|::ArrayLenResult::Ready { length } ->
+                            |bindings|::ReadResult::Value {
+                                value: |primitive|::Value::Number { number: |float_operations|::F64::from_u64(length) }
+                            },
+                        |heap|::ArrayLenResult::Unsupported -> |bindings|::ReadResult::Unsupported
+                    },
+                |heap|::KeyKind::Index { index } ->
+                    match |heap|::array_get(@env.heap, id, index) {
+                        |heap|::ReadResult::Value { value } -> |bindings|::ReadResult::Value { value: value },
+                        |heap|::ReadResult::Unsupported -> |bindings|::ReadResult::Unsupported,
+                        |heap|::ReadResult::Limit -> |bindings|::ReadResult::Limit
+                    },
+                |heap|::KeyKind::Other ->
+                    match |heap|::array_get_match_prop(@env.heap, id, key) {
+                        |heap|::ReadResult::Value { value } -> |bindings|::ReadResult::Value { value: value },
+                        |heap|::ReadResult::Unsupported -> |bindings|::ReadResult::Unsupported,
+                        |heap|::ReadResult::Limit -> |bindings|::ReadResult::Limit
+                    }
+            },
+        |primitive|::Value::String { start, stop } ->
+            match start > stop || stop > env_units.length {
+                true -> |bindings|::ReadResult::Limit,
+                false ->
+                    match |heap|::classify_key(|primitive|::Value::String { start: 0, stop: key.length }, key) {
+                        |heap|::KeyKind::Length ->
+                            |bindings|::ReadResult::Value {
+                                value: |primitive|::Value::Number { number: |float_operations|::F64::from_u64(stop - start) }
+                            },
+                        |heap|::KeyKind::Index { index } ->
+                            match index < stop - start {
+                                true -> {
+                                    let char_pos: u64 = start + index;
+                                    |bindings|::ReadResult::Value {
+                                        value: |primitive|::Value::String { start: char_pos, stop: char_pos + 1 }
+                                    }
+                                },
+                                false -> |bindings|::ReadResult::Value { value: |primitive|::Value::Undefined }
+                            },
+                        |heap|::KeyKind::Other -> |bindings|::ReadResult::Unsupported
+                    }
+            },
+        |primitive|::Value::RegExp { id } -> {
+            mutable tmp: [u16; 256];
+            mutable tmp_cur: u64 = 0;
+            match |regexp|::read_property(@$env, id, key, @mutable tmp[..], @mutable tmp_cur, 0) {
+                |regexp|::RegExpResult::Value { value as val } -> |bindings|::save_value(env, env_units, val, @tmp[..]),
+                |regexp|::RegExpResult::Unsupported -> |bindings|::ReadResult::Unsupported,
+                |regexp|::RegExpResult::Limit -> |bindings|::ReadResult::Limit
+            }
+        },
+        _ -> |bindings|::ReadResult::Unsupported
+    };
+    res
+}
+
+machine destruct_is_excluded(
+    heap: @|heap|::Heap,
+    has_excl: bool8,
+    excl_obj_id: u64,
+    key: @[u16]
+) -> bool8
+    reaches none
+{
+    let excluded: bool8 = match has_excl {
+        false -> false,
+        true ->
+            match |heap|::object_has_own(heap, excl_obj_id, key) {
+                |heap|::ReadResult::Value { value } ->
+                    match value {
+                        |primitive|::Value::Boolean { flag } -> flag,
+                        _ -> false
+                    },
+                _ -> false
+            }
+    };
+    excluded
+}
+
+machine destruct_copy_obj_slots(
+    heap: @mutable |heap|::Heap,
+    dst_id: u64,
+    has_excl: bool8,
+    excl_obj_id: u64,
+    slots: @[u64],
+    count: u64,
+    idx: u64
+) -> |heap|::Outcome
+    requires count <= slots.length, idx <= count
+    terminates by count - idx
+    reaches none
+{
+    let out: |heap|::Outcome = match idx == count {
+        true -> |heap|::Outcome::Ready,
+        false -> {
+            let slot: u64 = slots[idx];
+            mutable kbuf: [u16; 256];
+            match |heap|::object_prop_key(@$heap, slot, @mutable kbuf[..]) {
+                |heap|::KeyBufResult::Limit -> |heap|::Outcome::Limit,
+                |heap|::KeyBufResult::Unsupported -> |heap|::Outcome::Unsupported,
+                |heap|::KeyBufResult::Ready { count as klen } ->
+                    match klen > kbuf.length {
+                        true -> |heap|::Outcome::Limit,
+                        false ->
+                            match destruct_is_excluded(@$heap, has_excl, excl_obj_id, @kbuf[..klen]) {
+                                true -> destruct_copy_obj_slots(heap, dst_id, has_excl, excl_obj_id, slots, count, idx + 1),
+                                false -> {
+                                    let pval: |primitive|::Value = |heap|::object_prop_value(@$heap, slot);
+                                    match |heap|::object_set(heap, dst_id, @kbuf[..klen], pval) {
+                                        |heap|::Outcome::Ready -> destruct_copy_obj_slots(heap, dst_id, has_excl, excl_obj_id, slots, count, idx + 1),
+                                        |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported,
+                                        |heap|::Outcome::Limit -> |heap|::Outcome::Limit
+                                    }
+                                }
+                            }
+                    }
+            }
+        }
+    };
+    out
+}
+
+machine destruct_copy_arr_rest_obj(
+    heap: @mutable |heap|::Heap,
+    src_id: u64,
+    dst_id: u64,
+    has_excl: bool8,
+    excl_obj_id: u64,
+    idx: u64,
+    len: u64
+) -> |heap|::Outcome
+    requires idx <= len
+    terminates by len - idx
+    reaches none
+{
+    let out: |heap|::Outcome = match idx == len {
+        true -> |heap|::Outcome::Ready,
+        false ->
+            match |heap|::array_has(@$heap, src_id, idx) {
+                |heap|::ReadResult::Limit -> |heap|::Outcome::Limit,
+                |heap|::ReadResult::Unsupported -> |heap|::Outcome::Unsupported,
+                |heap|::ReadResult::Value { value as has_val } -> {
+                    let present: bool8 = match has_val {
+                        |primitive|::Value::Boolean { flag } -> flag,
+                        _ -> false
+                    };
+                    match !present {
+                        true -> destruct_copy_arr_rest_obj(heap, src_id, dst_id, has_excl, excl_obj_id, idx + 1, len),
+                        false -> {
+                            mutable empty: [u16; 1];
+                            mutable kbuf: [u16; 32];
+                            let num_v: |primitive|::Value = |primitive|::Value::Number { number: |float_operations|::F64::from_u64(idx) };
+                            match |heap|::to_property_key(num_v, @empty[..0], @mutable kbuf[..]) {
+                                |heap|::KeyBufResult::Limit -> |heap|::Outcome::Limit,
+                                |heap|::KeyBufResult::Unsupported -> |heap|::Outcome::Unsupported,
+                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                    match klen > kbuf.length {
+                                        true -> |heap|::Outcome::Limit,
+                                        false ->
+                                            match destruct_is_excluded(@$heap, has_excl, excl_obj_id, @kbuf[..klen]) {
+                                                true -> destruct_copy_arr_rest_obj(heap, src_id, dst_id, has_excl, excl_obj_id, idx + 1, len),
+                                                false ->
+                                                    match |heap|::array_get(@$heap, src_id, idx) {
+                                                        |heap|::ReadResult::Limit -> |heap|::Outcome::Limit,
+                                                        |heap|::ReadResult::Unsupported -> |heap|::Outcome::Unsupported,
+                                                        |heap|::ReadResult::Value { value as elem_val } ->
+                                                            match |heap|::object_set(heap, dst_id, @kbuf[..klen], elem_val) {
+                                                                |heap|::Outcome::Ready ->
+                                                                    destruct_copy_arr_rest_obj(heap, src_id, dst_id, has_excl, excl_obj_id, idx + 1, len),
+                                                                |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported,
+                                                                |heap|::Outcome::Limit -> |heap|::Outcome::Limit
+                                                            }
+                                                    }
+                                            }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    out
+}
+
+machine destruct_copy_str_rest_obj(
+    heap: @mutable |heap|::Heap,
+    dst_id: u64,
+    has_excl: bool8,
+    excl_obj_id: u64,
+    pos: u64,
+    stop: u64,
+    idx: u64
+) -> |heap|::Outcome
+    requires pos <= stop
+    terminates by stop - pos
+    reaches none
+{
+    let out: |heap|::Outcome = match {
+        pos == stop -> |heap|::Outcome::Ready,
+        idx >= 0xffffffffffffffff -> |heap|::Outcome::Limit,
+        _ -> {
+            mutable empty: [u16; 1];
+            mutable kbuf: [u16; 32];
+            let num_v: |primitive|::Value = |primitive|::Value::Number { number: |float_operations|::F64::from_u64(idx) };
+            match |heap|::to_property_key(num_v, @empty[..0], @mutable kbuf[..]) {
+                |heap|::KeyBufResult::Limit -> |heap|::Outcome::Limit,
+                |heap|::KeyBufResult::Unsupported -> |heap|::Outcome::Unsupported,
+                |heap|::KeyBufResult::Ready { count as klen } ->
+                    match klen > kbuf.length {
+                        true -> |heap|::Outcome::Limit,
+                        false ->
+                            match destruct_is_excluded(@$heap, has_excl, excl_obj_id, @kbuf[..klen]) {
+                                true -> destruct_copy_str_rest_obj(heap, dst_id, has_excl, excl_obj_id, pos + 1, stop, idx + 1),
+                                false -> {
+                                    let ch: |primitive|::Value = |primitive|::Value::String { start: pos, stop: pos + 1 };
+                                    match |heap|::object_set(heap, dst_id, @kbuf[..klen], ch) {
+                                        |heap|::Outcome::Ready -> destruct_copy_str_rest_obj(heap, dst_id, has_excl, excl_obj_id, pos + 1, stop, idx + 1),
+                                        |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported,
+                                        |heap|::Outcome::Limit -> |heap|::Outcome::Limit
+                                    }
+                                }
+                            }
+                    }
+            }
+        }
+    };
+    out
+}
+
+machine destruct_collect_object_rest(
+    env: @mutable |bindings|::Environment,
+    src_val: |primitive|::Value,
+    has_excl: bool8,
+    excl_obj_id: u64
+) -> |bindings|::ReadResult
+    reaches none
+{
+    let res: |bindings|::ReadResult = match |heap|::alloc_object(@mutable env.heap) {
+        |heap|::AllocResult::Limit -> |bindings|::ReadResult::Limit,
+        |heap|::AllocResult::Ready { id as dst_id } ->
+            match src_val {
+                |primitive|::Value::Object { id as src_id } -> {
+                    mutable slots: [u64; 512];
+                    let cnt: u64 = |heap|::object_ordered_slots(@env.heap, src_id, @mutable slots[..]);
+                    match destruct_copy_obj_slots(@mutable env.heap, dst_id, has_excl, excl_obj_id, @slots[..], cnt, 0) {
+                        |heap|::Outcome::Ready -> |bindings|::ReadResult::Value { value: |primitive|::Value::Object { id: dst_id } },
+                        |heap|::Outcome::Unsupported -> |bindings|::ReadResult::Unsupported,
+                        |heap|::Outcome::Limit -> |bindings|::ReadResult::Limit
+                    }
+                },
+                |primitive|::Value::Array { id as src_id } ->
+                    match |heap|::array_len_u64(@env.heap, src_id) {
+                        |heap|::ArrayLenResult::Unsupported -> |bindings|::ReadResult::Unsupported,
+                        |heap|::ArrayLenResult::Ready { length } ->
+                            match destruct_copy_arr_rest_obj(@mutable env.heap, src_id, dst_id, has_excl, excl_obj_id, 0, length) {
+                                |heap|::Outcome::Ready -> |bindings|::ReadResult::Value { value: |primitive|::Value::Object { id: dst_id } },
+                                |heap|::Outcome::Unsupported -> |bindings|::ReadResult::Unsupported,
+                                |heap|::Outcome::Limit -> |bindings|::ReadResult::Limit
+                            }
+                    },
+                |primitive|::Value::String { start, stop } ->
+                    match start > stop {
+                        true -> |bindings|::ReadResult::Limit,
+                        false ->
+                            match destruct_copy_str_rest_obj(@mutable env.heap, dst_id, has_excl, excl_obj_id, start, stop, 0) {
+                                |heap|::Outcome::Ready -> |bindings|::ReadResult::Value { value: |primitive|::Value::Object { id: dst_id } },
+                                |heap|::Outcome::Unsupported -> |bindings|::ReadResult::Unsupported,
+                                |heap|::Outcome::Limit -> |bindings|::ReadResult::Limit
+                            }
+                    },
+                _ -> |bindings|::ReadResult::Value { value: |primitive|::Value::Object { id: dst_id } }
+            }
+    };
+    res
+}
+
+// Write an env_units-backed value `saved_val` to a resolved member/index lref
+// `(lref_obj, env_units[key_start..key_stop])`.
+machine destruct_write_lref(
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    lref_obj: |primitive|::Value,
+    key_start: u64,
+    key_stop: u64,
+    saved_val: |primitive|::Value,
+    offset: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match key_start > key_stop || key_stop > env_units.length {
+        true -> Step::Stop { result: Result::Limit },
+        false -> {
+            let key: @[u16] = @env_units[key_start..key_stop];
+            match lref_obj {
+                |primitive|::Value::Object { id } ->
+                    match |heap|::object_set(@mutable env.heap, id, key, saved_val) {
+                        |heap|::Outcome::Ready -> Step::ContinueFrame,
+                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |heap|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                    },
+                |primitive|::Value::Array { id } ->
+                    match |heap|::classify_key(|primitive|::Value::String { start: 0, stop: key.length }, key) {
+                        |heap|::KeyKind::Index { index as elem_i } ->
+                            match |heap|::array_set(@mutable env.heap, id, elem_i, saved_val) {
+                                |heap|::Outcome::Ready -> Step::ContinueFrame,
+                                |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                |heap|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                            },
+                        |heap|::KeyKind::Length ->
+                            match |heap|::parse_length_value(saved_val, env_units) {
+                                |heap|::LengthValue::Invalid -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                |heap|::LengthValue::Valid { length as new_len } ->
+                                    match |heap|::array_set_length(@mutable env.heap, id, new_len) {
+                                        |heap|::Outcome::Ready -> Step::ContinueFrame,
+                                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        |heap|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                                    }
+                            },
+                        |heap|::KeyKind::Other -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                    },
+                |primitive|::Value::RegExp { id } ->
+                    match |heap|::units_eq_ascii(key, "lastIndex", 0) {
+                        true ->
+                            match |regexp|::write_last_index(env, id, saved_val) {
+                                |heap|::Outcome::Ready -> Step::ContinueFrame,
+                                |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                |heap|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                            },
+                        false -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                    },
+                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+            }
+        }
+    };
+    step
+}
+
+// Store an env_units-backed value into an Atom binding or push a nested Array/Object pattern.
+machine destruct_assign_direct(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    source: @[u8],
+    nodes: @[|tree|::Node],
+    target_node: u64,
+    saved_val: |primitive|::Value,
+    parent: u64,
+    base: u64
+) -> Step
+    requires target_node < nodes.length
+    reaches none
+{
+    let tn: |tree|::Node = nodes[target_node];
+    let step: Step = match {
+        tn.start > tn.stop || tn.stop > source.length -> Step::Stop { result: Result::Limit },
+        tn.form in |tree|::Form::Atom -> {
+            let raw: @[u8] = @source[tn.start..tn.stop];
+            match !|bindings|::can_assign(@$env, raw) {
+                true -> Step::Stop { result: Result::Unsupported { offset: tn.start } },
+                false ->
+                    match |bindings|::write_saved(env, raw, saved_val) {
+                        |bindings|::Outcome::Ready -> Step::ContinueFrame,
+                        |bindings|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: tn.start } },
+                        |bindings|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                    }
+            }
+        },
+        (tn.form in |tree|::Form::Array) || (tn.form in |tree|::Form::Object) ->
+            match destruct_make_frame(env, nodes, target_node, parent, base, saved_val, |primitive|::Value::Undefined) {
+                DestructFrameInit::Ready { frame } -> Step::PushFrame { frame: frame },
+                DestructFrameInit::Unsupported -> Step::Stop { result: Result::Unsupported { offset: tn.start } },
+                DestructFrameInit::Limit -> Step::Stop { result: Result::Limit }
+            },
+        _ -> Step::Stop { result: Result::Unsupported { offset: tn.start } }
+    };
+    step
+}
+
+machine resume_destruct_array<const Read: |text|::Decode>(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    source: @[u8],
+    nodes: @[|tree|::Node],
+    value: |primitive|::Value,
+    frame: @mutable Frame,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    parent: u64,
+    base: u64,
+    pat_node: u64,
+    src_val: |primitive|::Value,
+    elem_idx: u64,
+    count: u64,
+    iter_pos: u64,
+    return_val: |primitive|::Value,
+    phase: u8,
+    cur_target: u64,
+    has_def: bool8,
+    def_node: u64,
+    is_rest: bool8,
+    lref_obj: |primitive|::Value,
+    lref_key_start: u64,
+    lref_key_stop: u64
+) -> Step
+    reaches none
+{
+    let limit: Step = Step::Stop { result: Result::Limit };
+    let step: Step = match pat_node >= nodes.length {
+        true -> limit,
+        false ->
+            match phase {
+                0 ->
+                    match elem_idx >= count {
+                        true -> destruct_load_val(return_val, @env_units[..], units, cursor, base),
+                        false ->
+                            match pat_node == 0 {
+                                true -> limit,
+                                false -> {
+                                    let e_node: u64 = child_root(nodes, pat_node - 1, count - 1 - elem_idx);
+                                    match {
+                                        e_node >= pat_node -> limit,
+                                        nodes[e_node].form in |tree|::Form::Hole ->
+                                            match destruct_step_iter(@$env, @env_units[..], src_val, iter_pos) {
+                                                IterRead::Limit -> limit,
+                                                IterRead::Unsupported -> Step::Stop { result: Result::Unsupported { offset: nodes[e_node].start } },
+                                                IterRead::Ready { next_pos, value as _ } -> {
+                                                    $frame = Frame::DestructArray {
+                                                        parent: parent,
+                                                        base: base,
+                                                        pat_node: pat_node,
+                                                        src_val: src_val,
+                                                        elem_idx: elem_idx + 1,
+                                                        count: count,
+                                                        iter_pos: next_pos,
+                                                        return_val: return_val,
+                                                        phase: 0,
+                                                        cur_target: 0,
+                                                        has_def: false,
+                                                        def_node: 0,
+                                                        is_rest: false,
+                                                        lref_obj: |primitive|::Value::Undefined,
+                                                        lref_key_start: 0,
+                                                        lref_key_stop: 0
+                                                    };
+                                                    Step::ContinueFrame
+                                                }
+                                            },
+                                        nodes[e_node].form in |tree|::Form::Spread ->
+                                            match e_node == 0 {
+                                                true -> limit,
+                                                false -> {
+                                                    let sub: u64 = e_node - 1;
+                                                    let sub_form: |tree|::Form = nodes[sub].form;
+                                                    match {
+                                                        sub_form in |tree|::Form::Member ->
+                                                            match sub == 0 {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    $cursor = base;
+                                                                    $frame = Frame::DestructArray {
+                                                                        parent: parent,
+                                                                        base: base,
+                                                                        pat_node: pat_node,
+                                                                        src_val: src_val,
+                                                                        elem_idx: elem_idx,
+                                                                        count: count,
+                                                                        iter_pos: iter_pos,
+                                                                        return_val: return_val,
+                                                                        phase: 1,
+                                                                        cur_target: sub,
+                                                                        has_def: false,
+                                                                        def_node: 0,
+                                                                        is_rest: true,
+                                                                        lref_obj: |primitive|::Value::Undefined,
+                                                                        lref_key_start: 0,
+                                                                        lref_key_stop: 0
+                                                                    };
+                                                                    Step::Enter { index: sub - 1 }
+                                                                }
+                                                            },
+                                                        sub_form in |tree|::Form::Index ->
+                                                            match sub == 0 {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    let kf: u64 = nodes[sub - 1].first;
+                                                                    match kf == 0 || kf >= sub {
+                                                                        true -> limit,
+                                                                        false -> {
+                                                                            $cursor = base;
+                                                                            $frame = Frame::DestructArray {
+                                                                                parent: parent,
+                                                                                base: base,
+                                                                                pat_node: pat_node,
+                                                                                src_val: src_val,
+                                                                                elem_idx: elem_idx,
+                                                                                count: count,
+                                                                                iter_pos: iter_pos,
+                                                                                return_val: return_val,
+                                                                                phase: 1,
+                                                                                cur_target: sub,
+                                                                                has_def: false,
+                                                                                def_node: 0,
+                                                                                is_rest: true,
+                                                                                lref_obj: |primitive|::Value::Undefined,
+                                                                                lref_key_start: 0,
+                                                                                lref_key_stop: 0
+                                                                            };
+                                                                            Step::Enter { index: kf - 1 }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                        _ ->
+                                                            match destruct_collect_array_rest(env, @env_units[..], src_val, iter_pos) {
+                                                                IterRead::Limit -> limit,
+                                                                IterRead::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: nodes[e_node].start } },
+                                                                IterRead::Ready { next_pos, value as rest_arr } -> {
+                                                                    $frame = Frame::DestructArray {
+                                                                        parent: parent,
+                                                                        base: base,
+                                                                        pat_node: pat_node,
+                                                                        src_val: src_val,
+                                                                        elem_idx: elem_idx + 1,
+                                                                        count: count,
+                                                                        iter_pos: next_pos,
+                                                                        return_val: return_val,
+                                                                        phase: 0,
+                                                                        cur_target: 0,
+                                                                        has_def: false,
+                                                                        def_node: 0,
+                                                                        is_rest: false,
+                                                                        lref_obj: |primitive|::Value::Undefined,
+                                                                        lref_key_start: 0,
+                                                                        lref_key_stop: 0
+                                                                    };
+                                                                    destruct_assign_direct(env, env_units, source, nodes, sub, rest_arr, parent, base)
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            },
+                                        _ -> {
+                                            let u: DestructUnpack = destruct_unpack_target(source, nodes, e_node);
+                                            match !u.ok || u.target_node >= nodes.length {
+                                                true -> limit,
+                                                false -> {
+                                                    let tform: |tree|::Form = nodes[u.target_node].form;
+                                                    match {
+                                                        tform in |tree|::Form::Member ->
+                                                            match u.target_node == 0 {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    $cursor = base;
+                                                                    $frame = Frame::DestructArray {
+                                                                        parent: parent,
+                                                                        base: base,
+                                                                        pat_node: pat_node,
+                                                                        src_val: src_val,
+                                                                        elem_idx: elem_idx,
+                                                                        count: count,
+                                                                        iter_pos: iter_pos,
+                                                                        return_val: return_val,
+                                                                        phase: 1,
+                                                                        cur_target: u.target_node,
+                                                                        has_def: u.has_def,
+                                                                        def_node: u.def_node,
+                                                                        is_rest: false,
+                                                                        lref_obj: |primitive|::Value::Undefined,
+                                                                        lref_key_start: 0,
+                                                                        lref_key_stop: 0
+                                                                    };
+                                                                    Step::Enter { index: u.target_node - 1 }
+                                                                }
+                                                            },
+                                                        tform in |tree|::Form::Index ->
+                                                            match u.target_node == 0 {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    let kf: u64 = nodes[u.target_node - 1].first;
+                                                                    match kf == 0 || kf >= u.target_node {
+                                                                        true -> limit,
+                                                                        false -> {
+                                                                            $cursor = base;
+                                                                            $frame = Frame::DestructArray {
+                                                                                parent: parent,
+                                                                                base: base,
+                                                                                pat_node: pat_node,
+                                                                                src_val: src_val,
+                                                                                elem_idx: elem_idx,
+                                                                                count: count,
+                                                                                iter_pos: iter_pos,
+                                                                                return_val: return_val,
+                                                                                phase: 1,
+                                                                                cur_target: u.target_node,
+                                                                                has_def: u.has_def,
+                                                                                def_node: u.def_node,
+                                                                                is_rest: false,
+                                                                                lref_obj: |primitive|::Value::Undefined,
+                                                                                lref_key_start: 0,
+                                                                                lref_key_stop: 0
+                                                                            };
+                                                                            Step::Enter { index: kf - 1 }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                        _ ->
+                                                            match destruct_step_iter(@$env, @env_units[..], src_val, iter_pos) {
+                                                                IterRead::Limit -> limit,
+                                                                IterRead::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: nodes[e_node].start } },
+                                                                IterRead::Ready { next_pos, value as item_val } ->
+                                                                    match (item_val in |primitive|::Value::Undefined) && u.has_def {
+                                                                        true -> {
+                                                                            $cursor = base;
+                                                                            $frame = Frame::DestructArray {
+                                                                                parent: parent,
+                                                                                base: base,
+                                                                                pat_node: pat_node,
+                                                                                src_val: src_val,
+                                                                                elem_idx: elem_idx,
+                                                                                count: count,
+                                                                                iter_pos: next_pos,
+                                                                                return_val: return_val,
+                                                                                phase: 3,
+                                                                                cur_target: u.target_node,
+                                                                                has_def: false,
+                                                                                def_node: 0,
+                                                                                is_rest: false,
+                                                                                lref_obj: |primitive|::Value::Undefined,
+                                                                                lref_key_start: 0,
+                                                                                lref_key_stop: 0
+                                                                            };
+                                                                            Step::Enter { index: u.def_node }
+                                                                        },
+                                                                        false -> {
+                                                                            $frame = Frame::DestructArray {
+                                                                                parent: parent,
+                                                                                base: base,
+                                                                                pat_node: pat_node,
+                                                                                src_val: src_val,
+                                                                                elem_idx: elem_idx + 1,
+                                                                                count: count,
+                                                                                iter_pos: next_pos,
+                                                                                return_val: return_val,
+                                                                                phase: 0,
+                                                                                cur_target: 0,
+                                                                                has_def: false,
+                                                                                def_node: 0,
+                                                                                is_rest: false,
+                                                                                lref_obj: |primitive|::Value::Undefined,
+                                                                                lref_key_start: 0,
+                                                                                lref_key_stop: 0
+                                                                            };
+                                                                            destruct_assign_direct(
+                                                                                env,
+                                                                                env_units,
+                                                                                source,
+                                                                                nodes,
+                                                                                u.target_node,
+                                                                                item_val,
+                                                                                parent,
+                                                                                base
+                                                                            )
+                                                                        }
+                                                                    }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                    },
+                1 ->
+                    // Received lref object for cur_target (Member or Index)
+                    match cur_target >= nodes.length || elem_idx >= count {
+                        true -> limit,
+                        false ->
+                            match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                |bindings|::ReadResult::Limit -> limit,
+                                |bindings|::ReadResult::Unsupported -> Step::Stop {
+                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                    },
+                                |bindings|::ReadResult::Value { value as saved_obj } -> {
+                                    $cursor = base;
+                                    match nodes[cur_target].form in |tree|::Form::Index {
+                                        true ->
+                                            match cur_target == 0 {
+                                                true -> limit,
+                                                false -> {
+                                                    $frame = Frame::DestructArray {
+                                                        parent: parent,
+                                                        base: base,
+                                                        pat_node: pat_node,
+                                                        src_val: src_val,
+                                                        elem_idx: elem_idx,
+                                                        count: count,
+                                                        iter_pos: iter_pos,
+                                                        return_val: return_val,
+                                                        phase: 2,
+                                                        cur_target: cur_target,
+                                                        has_def: has_def,
+                                                        def_node: def_node,
+                                                        is_rest: is_rest,
+                                                        lref_obj: saved_obj,
+                                                        lref_key_start: 0,
+                                                        lref_key_stop: 0
+                                                    };
+                                                    Step::Enter { index: cur_target - 1 }
+                                                }
+                                            },
+                                        false -> {
+                                            let tn: |tree|::Node = nodes[cur_target];
+                                            match tn.start > tn.stop || tn.stop > source.length {
+                                                true -> limit,
+                                                false -> {
+                                                    mutable kbuf: [u16; 256];
+                                                    match decode_member_key(@source[tn.start..tn.stop], @mutable kbuf[..]) {
+                                                        |heap|::KeyBufResult::Limit -> limit,
+                                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: tn.start } },
+                                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                                            match klen > kbuf.length {
+                                                                true -> limit,
+                                                                false ->
+                                                                    match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                                        |bindings|::ReadResult::Limit -> limit,
+                                                                        |bindings|::ReadResult::Unsupported ->
+                                                                            Step::Stop { result: Result::Unsupported { offset: tn.start } },
+                                                                        |bindings|::ReadResult::Value { value as kstr } ->
+                                                                            match kstr {
+                                                                                |primitive|::Value::String { start as ks0, stop as ks1 } -> {
+                                                                                    let read_res: IterRead = match is_rest {
+                                                                                        true ->
+                                                                                            destruct_collect_array_rest(env, @env_units[..], src_val, iter_pos),
+                                                                                        false -> destruct_step_iter(@$env, @env_units[..], src_val, iter_pos)
+                                                                                    };
+                                                                                    match read_res {
+                                                                                        IterRead::Limit -> limit,
+                                                                                        IterRead::Unsupported ->
+                                                                                            Step::Stop { result: Result::Unsupported { offset: tn.start } },
+                                                                                        IterRead::Ready { next_pos, value as item_val } ->
+                                                                                            match !is_rest && (item_val in |primitive|::Value::Undefined)
+                                                                                                    && has_def {
+                                                                                                true -> {
+                                                                                                    $cursor = base;
+                                                                                                    $frame = Frame::DestructArray {
+                                                                                                        parent: parent,
+                                                                                                        base: base,
+                                                                                                        pat_node: pat_node,
+                                                                                                        src_val: src_val,
+                                                                                                        elem_idx: elem_idx,
+                                                                                                        count: count,
+                                                                                                        iter_pos: next_pos,
+                                                                                                        return_val: return_val,
+                                                                                                        phase: 3,
+                                                                                                        cur_target: cur_target,
+                                                                                                        has_def: false,
+                                                                                                        def_node: 0,
+                                                                                                        is_rest: false,
+                                                                                                        lref_obj: saved_obj,
+                                                                                                        lref_key_start: ks0,
+                                                                                                        lref_key_stop: ks1
+                                                                                                    };
+                                                                                                    Step::Enter { index: def_node }
+                                                                                                },
+                                                                                                false -> {
+                                                                                                    $frame = Frame::DestructArray {
+                                                                                                        parent: parent,
+                                                                                                        base: base,
+                                                                                                        pat_node: pat_node,
+                                                                                                        src_val: src_val,
+                                                                                                        elem_idx: elem_idx + 1,
+                                                                                                        count: count,
+                                                                                                        iter_pos: next_pos,
+                                                                                                        return_val: return_val,
+                                                                                                        phase: 0,
+                                                                                                        cur_target: 0,
+                                                                                                        has_def: false,
+                                                                                                        def_node: 0,
+                                                                                                        is_rest: false,
+                                                                                                        lref_obj: |primitive|::Value::Undefined,
+                                                                                                        lref_key_start: 0,
+                                                                                                        lref_key_stop: 0
+                                                                                                    };
+                                                                                                    destruct_write_lref(
+                                                                                                        env,
+                                                                                                        @env_units[..],
+                                                                                                        saved_obj,
+                                                                                                        ks0,
+                                                                                                        ks1,
+                                                                                                        item_val,
+                                                                                                        tn.start
+                                                                                                    )
+                                                                                                }
+                                                                                            }
+                                                                                    }
+                                                                                },
+                                                                                _ -> limit
+                                                                            }
+                                                                    }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                    },
+                2 ->
+                    // Received computed lref key for Index cur_target
+                    match cur_target >= nodes.length || elem_idx >= count {
+                        true -> limit,
+                        false -> {
+                            mutable kbuf: [u16; 256];
+                            match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                |heap|::KeyBufResult::Limit -> limit,
+                                |heap|::KeyBufResult::Unsupported -> Step::Stop {
+                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                    },
+                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                    match klen > kbuf.length {
+                                        true -> limit,
+                                        false ->
+                                            match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                |bindings|::ReadResult::Limit -> limit,
+                                                |bindings|::ReadResult::Unsupported ->
+                                                    Step::Stop {
+                                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                                    },
+                                                |bindings|::ReadResult::Value { value as kstr } ->
+                                                    match kstr {
+                                                        |primitive|::Value::String { start as ks0, stop as ks1 } -> {
+                                                            $cursor = base;
+                                                            let read_res: IterRead = match is_rest {
+                                                                true -> destruct_collect_array_rest(env, @env_units[..], src_val, iter_pos),
+                                                                false -> destruct_step_iter(@$env, @env_units[..], src_val, iter_pos)
+                                                            };
+                                                            match read_res {
+                                                                IterRead::Limit -> limit,
+                                                                IterRead::Unsupported ->
+                                                                    Step::Stop {
+                                                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                                                    },
+                                                                IterRead::Ready { next_pos, value as item_val } ->
+                                                                    match !is_rest && (item_val in |primitive|::Value::Undefined) && has_def {
+                                                                        true -> {
+                                                                            $frame = Frame::DestructArray {
+                                                                                parent: parent,
+                                                                                base: base,
+                                                                                pat_node: pat_node,
+                                                                                src_val: src_val,
+                                                                                elem_idx: elem_idx,
+                                                                                count: count,
+                                                                                iter_pos: next_pos,
+                                                                                return_val: return_val,
+                                                                                phase: 3,
+                                                                                cur_target: cur_target,
+                                                                                has_def: false,
+                                                                                def_node: 0,
+                                                                                is_rest: false,
+                                                                                lref_obj: lref_obj,
+                                                                                lref_key_start: ks0,
+                                                                                lref_key_stop: ks1
+                                                                            };
+                                                                            Step::Enter { index: def_node }
+                                                                        },
+                                                                        false -> {
+                                                                            $frame = Frame::DestructArray {
+                                                                                parent: parent,
+                                                                                base: base,
+                                                                                pat_node: pat_node,
+                                                                                src_val: src_val,
+                                                                                elem_idx: elem_idx + 1,
+                                                                                count: count,
+                                                                                iter_pos: next_pos,
+                                                                                return_val: return_val,
+                                                                                phase: 0,
+                                                                                cur_target: 0,
+                                                                                has_def: false,
+                                                                                def_node: 0,
+                                                                                is_rest: false,
+                                                                                lref_obj: |primitive|::Value::Undefined,
+                                                                                lref_key_start: 0,
+                                                                                lref_key_stop: 0
+                                                                            };
+                                                                            destruct_write_lref(
+                                                                                env,
+                                                                                @env_units[..],
+                                                                                lref_obj,
+                                                                                ks0,
+                                                                                ks1,
+                                                                                item_val,
+                                                                                nodes[cur_target].start
+                                                                            )
+                                                                        }
+                                                                    }
+                                                            }
+                                                        },
+                                                        _ -> limit
+                                                    }
+                                            }
+                                    }
+                            }
+                        }
+                    },
+                3 ->
+                    // Received default expression value
+                    match cur_target >= nodes.length || elem_idx >= count {
+                        true -> limit,
+                        false ->
+                            match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                |bindings|::ReadResult::Limit -> limit,
+                                |bindings|::ReadResult::Unsupported -> Step::Stop {
+                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                    },
+                                |bindings|::ReadResult::Value { value as saved_def } -> {
+                                    $cursor = base;
+                                    let is_lref: bool8 = (nodes[cur_target].form in |tree|::Form::Member) || (nodes[cur_target].form in |tree|::Form::Index);
+                                    $frame = Frame::DestructArray {
+                                        parent: parent,
+                                        base: base,
+                                        pat_node: pat_node,
+                                        src_val: src_val,
+                                        elem_idx: elem_idx + 1,
+                                        count: count,
+                                        iter_pos: iter_pos,
+                                        return_val: return_val,
+                                        phase: 0,
+                                        cur_target: 0,
+                                        has_def: false,
+                                        def_node: 0,
+                                        is_rest: false,
+                                        lref_obj: |primitive|::Value::Undefined,
+                                        lref_key_start: 0,
+                                        lref_key_stop: 0
+                                    };
+                                    match is_lref {
+                                        true ->
+                                            destruct_write_lref(
+                                                env,
+                                                @env_units[..],
+                                                lref_obj,
+                                                lref_key_start,
+                                                lref_key_stop,
+                                                saved_def,
+                                                nodes[cur_target].start
+                                            ),
+                                        false -> destruct_assign_direct(env, env_units, source, nodes, cur_target, saved_def, parent, base)
+                                    }
+                                }
+                            }
+                    },
+                _ -> limit
+            }
+    };
+    step
+}
+
+// Helper for DestructObject after the property key `(pk0..pk1)` in `env_units` has been resolved
+// (and recorded in `excl_obj_id` if needed): dispatch target evaluation or immediate property read.
+machine destruct_obj_begin_target(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    source: @[u8],
+    nodes: @[|tree|::Node],
+    frame: @mutable Frame,
+    cursor: @mutable u64,
+    parent: u64,
+    base: u64,
+    pat_node: u64,
+    src_val: |primitive|::Value,
+    prop_idx: u64,
+    count: u64,
+    has_excl: bool8,
+    excl_obj_id: u64,
+    return_val: |primitive|::Value,
+    val_node: u64,
+    pk0: u64,
+    pk1: u64
+) -> Step
+    requires val_node < nodes.length
+    reaches none
+{
+    let limit: Step = Step::Stop { result: Result::Limit };
+    let u: DestructUnpack = destruct_unpack_target(source, nodes, val_node);
+    let step: Step = match !u.ok || u.target_node >= nodes.length || prop_idx >= count || pk0 > pk1 || pk1 > env_units.length {
+        true -> limit,
+        false -> {
+            let tform: |tree|::Form = nodes[u.target_node].form;
+            match {
+                tform in |tree|::Form::Member ->
+                    match u.target_node == 0 {
+                        true -> limit,
+                        false -> {
+                            $cursor = base;
+                            $frame = Frame::DestructObject {
+                                parent: parent,
+                                base: base,
+                                pat_node: pat_node,
+                                src_val: src_val,
+                                prop_idx: prop_idx,
+                                count: count,
+                                has_excl: has_excl,
+                                excl_obj_id: excl_obj_id,
+                                return_val: return_val,
+                                phase: 1,
+                                cur_target: u.target_node,
+                                has_def: u.has_def,
+                                def_node: u.def_node,
+                                is_rest: false,
+                                prop_key_start: pk0,
+                                prop_key_stop: pk1,
+                                lref_obj: |primitive|::Value::Undefined,
+                                lref_key_start: 0,
+                                lref_key_stop: 0
+                            };
+                            Step::Enter { index: u.target_node - 1 }
+                        }
+                    },
+                tform in |tree|::Form::Index ->
+                    match u.target_node == 0 {
+                        true -> limit,
+                        false -> {
+                            let kf: u64 = nodes[u.target_node - 1].first;
+                            match kf == 0 || kf >= u.target_node {
+                                true -> limit,
+                                false -> {
+                                    $cursor = base;
+                                    $frame = Frame::DestructObject {
+                                        parent: parent,
+                                        base: base,
+                                        pat_node: pat_node,
+                                        src_val: src_val,
+                                        prop_idx: prop_idx,
+                                        count: count,
+                                        has_excl: has_excl,
+                                        excl_obj_id: excl_obj_id,
+                                        return_val: return_val,
+                                        phase: 1,
+                                        cur_target: u.target_node,
+                                        has_def: u.has_def,
+                                        def_node: u.def_node,
+                                        is_rest: false,
+                                        prop_key_start: pk0,
+                                        prop_key_stop: pk1,
+                                        lref_obj: |primitive|::Value::Undefined,
+                                        lref_key_start: 0,
+                                        lref_key_stop: 0
+                                    };
+                                    Step::Enter { index: kf - 1 }
+                                }
+                            }
+                        }
+                    },
+                _ -> {
+                    mutable kcopy: [u16; 256];
+                    let klen: u64 = pk1 - pk0;
+                    match klen > kcopy.length {
+                        true -> limit,
+                        false -> {
+                            destruct_copy_u16(@env_units[pk0..pk1], @mutable kcopy[..klen], 0);
+                            match destruct_read_prop(env, env_units, src_val, @kcopy[..klen]) {
+                                |bindings|::ReadResult::Limit -> limit,
+                                |bindings|::ReadResult::Unsupported -> Step::Stop {
+                                        result: Result::Unsupported { offset: nodes[val_node].start }
+                                    },
+                                |bindings|::ReadResult::Value { value as prop_val } ->
+                                    match (prop_val in |primitive|::Value::Undefined) && u.has_def {
+                                        true -> {
+                                            $cursor = base;
+                                            $frame = Frame::DestructObject {
+                                                parent: parent,
+                                                base: base,
+                                                pat_node: pat_node,
+                                                src_val: src_val,
+                                                prop_idx: prop_idx,
+                                                count: count,
+                                                has_excl: has_excl,
+                                                excl_obj_id: excl_obj_id,
+                                                return_val: return_val,
+                                                phase: 3,
+                                                cur_target: u.target_node,
+                                                has_def: false,
+                                                def_node: 0,
+                                                is_rest: false,
+                                                prop_key_start: 0,
+                                                prop_key_stop: 0,
+                                                lref_obj: |primitive|::Value::Undefined,
+                                                lref_key_start: 0,
+                                                lref_key_stop: 0
+                                            };
+                                            Step::Enter { index: u.def_node }
+                                        },
+                                        false -> {
+                                            $frame = Frame::DestructObject {
+                                                parent: parent,
+                                                base: base,
+                                                pat_node: pat_node,
+                                                src_val: src_val,
+                                                prop_idx: prop_idx + 1,
+                                                count: count,
+                                                has_excl: has_excl,
+                                                excl_obj_id: excl_obj_id,
+                                                return_val: return_val,
+                                                phase: 0,
+                                                cur_target: 0,
+                                                has_def: false,
+                                                def_node: 0,
+                                                is_rest: false,
+                                                prop_key_start: 0,
+                                                prop_key_stop: 0,
+                                                lref_obj: |primitive|::Value::Undefined,
+                                                lref_key_start: 0,
+                                                lref_key_stop: 0
+                                            };
+                                            destruct_assign_direct(env, env_units, source, nodes, u.target_node, prop_val, parent, base)
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    step
+}
+
+machine destruct_obj_finish_lref(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    nodes: @[|tree|::Node],
+    frame: @mutable Frame,
+    cursor: @mutable u64,
+    parent: u64,
+    base: u64,
+    pat_node: u64,
+    src_val: |primitive|::Value,
+    prop_idx: u64,
+    count: u64,
+    has_excl: bool8,
+    excl_obj_id: u64,
+    return_val: |primitive|::Value,
+    cur_target: u64,
+    has_def: bool8,
+    def_node: u64,
+    is_rest: bool8,
+    pk0: u64,
+    pk1: u64,
+    lref_obj: |primitive|::Value,
+    ks0: u64,
+    ks1: u64
+) -> Step
+    requires cur_target < nodes.length
+    reaches none
+{
+    let limit: Step = Step::Stop { result: Result::Limit };
+    let off: u64 = nodes[cur_target].start;
+    let read_res: |bindings|::ReadResult = match is_rest {
+        true -> destruct_collect_object_rest(env, src_val, has_excl, excl_obj_id),
+        false ->
+            match pk0 > pk1 || pk1 > env_units.length {
+                true -> |bindings|::ReadResult::Limit,
+                false -> {
+                    mutable kcopy: [u16; 256];
+                    let klen: u64 = pk1 - pk0;
+                    match klen > kcopy.length {
+                        true -> |bindings|::ReadResult::Limit,
+                        false -> {
+                            destruct_copy_u16(@env_units[pk0..pk1], @mutable kcopy[..klen], 0);
+                            destruct_read_prop(env, env_units, src_val, @kcopy[..klen])
+                        }
+                    }
+                }
+            }
+    };
+    let step: Step = match read_res {
+        |bindings|::ReadResult::Limit -> limit,
+        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: off } },
+        |bindings|::ReadResult::Value { value as prop_val } ->
+            match !is_rest && (prop_val in |primitive|::Value::Undefined) && has_def {
+                true -> {
+                    $cursor = base;
+                    $frame = Frame::DestructObject {
+                        parent: parent,
+                        base: base,
+                        pat_node: pat_node,
+                        src_val: src_val,
+                        prop_idx: prop_idx,
+                        count: count,
+                        has_excl: has_excl,
+                        excl_obj_id: excl_obj_id,
+                        return_val: return_val,
+                        phase: 3,
+                        cur_target: cur_target,
+                        has_def: false,
+                        def_node: 0,
+                        is_rest: false,
+                        prop_key_start: 0,
+                        prop_key_stop: 0,
+                        lref_obj: lref_obj,
+                        lref_key_start: ks0,
+                        lref_key_stop: ks1
+                    };
+                    Step::Enter { index: def_node }
+                },
+                false ->
+                    match prop_idx >= count {
+                        true -> limit,
+                        false -> {
+                            $frame = Frame::DestructObject {
+                                parent: parent,
+                                base: base,
+                                pat_node: pat_node,
+                                src_val: src_val,
+                                prop_idx: prop_idx + 1,
+                                count: count,
+                                has_excl: has_excl,
+                                excl_obj_id: excl_obj_id,
+                                return_val: return_val,
+                                phase: 0,
+                                cur_target: 0,
+                                has_def: false,
+                                def_node: 0,
+                                is_rest: false,
+                                prop_key_start: 0,
+                                prop_key_stop: 0,
+                                lref_obj: |primitive|::Value::Undefined,
+                                lref_key_start: 0,
+                                lref_key_stop: 0
+                            };
+                            destruct_write_lref(env, @env_units[..], lref_obj, ks0, ks1, prop_val, off)
+                        }
+                    }
+            }
+    };
+    step
+}
+
+machine resume_destruct_object<const Read: |text|::Decode>(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    source: @[u8],
+    nodes: @[|tree|::Node],
+    value: |primitive|::Value,
+    frame: @mutable Frame,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    parent: u64,
+    base: u64,
+    pat_node: u64,
+    src_val: |primitive|::Value,
+    prop_idx: u64,
+    count: u64,
+    has_excl: bool8,
+    excl_obj_id: u64,
+    return_val: |primitive|::Value,
+    phase: u8,
+    cur_target: u64,
+    has_def: bool8,
+    def_node: u64,
+    is_rest: bool8,
+    pk0: u64,
+    pk1: u64,
+    lref_obj: |primitive|::Value,
+    lref_key_start: u64,
+    lref_key_stop: u64
+) -> Step
+    reaches none
+{
+    let limit: Step = Step::Stop { result: Result::Limit };
+    let step: Step = match pat_node >= nodes.length {
+        true -> limit,
+        false ->
+            match phase {
+                0 ->
+                    match prop_idx >= count {
+                        true -> destruct_load_val(return_val, @env_units[..], units, cursor, base),
+                        false ->
+                            match pat_node == 0 {
+                                true -> limit,
+                                false -> {
+                                    let p_node: u64 = child_root(nodes, pat_node - 1, count - 1 - prop_idx);
+                                    match {
+                                        p_node == 0 || p_node >= pat_node -> limit,
+                                        nodes[p_node].form in |tree|::Form::PropStatic -> {
+                                            let pn: |tree|::Node = nodes[p_node];
+                                            match pn.start > pn.stop || pn.stop > source.length {
+                                                true -> limit,
+                                                false -> {
+                                                    mutable kbuf: [u16; 256];
+                                                    match decode_static_key::<Read>(@source[pn.start..pn.stop], @mutable kbuf[..]) {
+                                                        |heap|::KeyBufResult::Limit -> limit,
+                                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: pn.start } },
+                                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                                            match klen > kbuf.length {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    let excl_ok: |heap|::Outcome = match has_excl {
+                                                                        true ->
+                                                                            |heap|::object_set(
+                                                                                @mutable env.heap,
+                                                                                excl_obj_id,
+                                                                                @kbuf[..klen],
+                                                                                |primitive|::Value::Boolean { flag: true }
+                                                                            ),
+                                                                        false -> |heap|::Outcome::Ready
+                                                                    };
+                                                                    match excl_ok {
+                                                                        |heap|::Outcome::Limit -> limit,
+                                                                        |heap|::Outcome::Unsupported ->
+                                                                            Step::Stop { result: Result::Unsupported { offset: pn.start } },
+                                                                        |heap|::Outcome::Ready ->
+                                                                            match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                                                |bindings|::ReadResult::Limit -> limit,
+                                                                                |bindings|::ReadResult::Unsupported ->
+                                                                                    Step::Stop { result: Result::Unsupported { offset: pn.start } },
+                                                                                |bindings|::ReadResult::Value { value as kstr } ->
+                                                                                    match kstr {
+                                                                                        |primitive|::Value::String { start as s0, stop as s1 } ->
+                                                                                            destruct_obj_begin_target(
+                                                                                                env,
+                                                                                                env_units,
+                                                                                                source,
+                                                                                                nodes,
+                                                                                                frame,
+                                                                                                cursor,
+                                                                                                parent,
+                                                                                                base,
+                                                                                                pat_node,
+                                                                                                src_val,
+                                                                                                prop_idx,
+                                                                                                count,
+                                                                                                has_excl,
+                                                                                                excl_obj_id,
+                                                                                                return_val,
+                                                                                                p_node - 1,
+                                                                                                s0,
+                                                                                                s1
+                                                                                            ),
+                                                                                        _ -> limit
+                                                                                    }
+                                                                            }
+                                                                    }
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        nodes[p_node].form in |tree|::Form::PropComputed -> {
+                                            let val_first: u64 = nodes[p_node - 1].first;
+                                            match val_first == 0 || val_first >= p_node {
+                                                true -> limit,
+                                                false -> {
+                                                    $cursor = base;
+                                                    $frame = Frame::DestructObject {
+                                                        parent: parent,
+                                                        base: base,
+                                                        pat_node: pat_node,
+                                                        src_val: src_val,
+                                                        prop_idx: prop_idx,
+                                                        count: count,
+                                                        has_excl: has_excl,
+                                                        excl_obj_id: excl_obj_id,
+                                                        return_val: return_val,
+                                                        phase: 4,
+                                                        cur_target: p_node - 1,
+                                                        has_def: false,
+                                                        def_node: 0,
+                                                        is_rest: false,
+                                                        prop_key_start: 0,
+                                                        prop_key_stop: 0,
+                                                        lref_obj: |primitive|::Value::Undefined,
+                                                        lref_key_start: 0,
+                                                        lref_key_stop: 0
+                                                    };
+                                                    Step::Enter { index: val_first - 1 }
+                                                }
+                                            }
+                                        },
+                                        nodes[p_node].form in |tree|::Form::Spread -> {
+                                            let sub: u64 = p_node - 1;
+                                            let sub_form: |tree|::Form = nodes[sub].form;
+                                            match {
+                                                sub_form in |tree|::Form::Member ->
+                                                    match sub == 0 {
+                                                        true -> limit,
+                                                        false -> {
+                                                            $cursor = base;
+                                                            $frame = Frame::DestructObject {
+                                                                parent: parent,
+                                                                base: base,
+                                                                pat_node: pat_node,
+                                                                src_val: src_val,
+                                                                prop_idx: prop_idx,
+                                                                count: count,
+                                                                has_excl: has_excl,
+                                                                excl_obj_id: excl_obj_id,
+                                                                return_val: return_val,
+                                                                phase: 1,
+                                                                cur_target: sub,
+                                                                has_def: false,
+                                                                def_node: 0,
+                                                                is_rest: true,
+                                                                prop_key_start: 0,
+                                                                prop_key_stop: 0,
+                                                                lref_obj: |primitive|::Value::Undefined,
+                                                                lref_key_start: 0,
+                                                                lref_key_stop: 0
+                                                            };
+                                                            Step::Enter { index: sub - 1 }
+                                                        }
+                                                    },
+                                                sub_form in |tree|::Form::Index ->
+                                                    match sub == 0 {
+                                                        true -> limit,
+                                                        false -> {
+                                                            let kf: u64 = nodes[sub - 1].first;
+                                                            match kf == 0 || kf >= sub {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    $cursor = base;
+                                                                    $frame = Frame::DestructObject {
+                                                                        parent: parent,
+                                                                        base: base,
+                                                                        pat_node: pat_node,
+                                                                        src_val: src_val,
+                                                                        prop_idx: prop_idx,
+                                                                        count: count,
+                                                                        has_excl: has_excl,
+                                                                        excl_obj_id: excl_obj_id,
+                                                                        return_val: return_val,
+                                                                        phase: 1,
+                                                                        cur_target: sub,
+                                                                        has_def: false,
+                                                                        def_node: 0,
+                                                                        is_rest: true,
+                                                                        prop_key_start: 0,
+                                                                        prop_key_stop: 0,
+                                                                        lref_obj: |primitive|::Value::Undefined,
+                                                                        lref_key_start: 0,
+                                                                        lref_key_stop: 0
+                                                                    };
+                                                                    Step::Enter { index: kf - 1 }
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                _ ->
+                                                    match destruct_collect_object_rest(env, src_val, has_excl, excl_obj_id) {
+                                                        |bindings|::ReadResult::Limit -> limit,
+                                                        |bindings|::ReadResult::Unsupported ->
+                                                            Step::Stop { result: Result::Unsupported { offset: nodes[p_node].start } },
+                                                        |bindings|::ReadResult::Value { value as rest_obj } -> {
+                                                            $frame = Frame::DestructObject {
+                                                                parent: parent,
+                                                                base: base,
+                                                                pat_node: pat_node,
+                                                                src_val: src_val,
+                                                                prop_idx: prop_idx + 1,
+                                                                count: count,
+                                                                has_excl: has_excl,
+                                                                excl_obj_id: excl_obj_id,
+                                                                return_val: return_val,
+                                                                phase: 0,
+                                                                cur_target: 0,
+                                                                has_def: false,
+                                                                def_node: 0,
+                                                                is_rest: false,
+                                                                prop_key_start: 0,
+                                                                prop_key_stop: 0,
+                                                                lref_obj: |primitive|::Value::Undefined,
+                                                                lref_key_start: 0,
+                                                                lref_key_stop: 0
+                                                            };
+                                                            destruct_assign_direct(env, env_units, source, nodes, sub, rest_obj, parent, base)
+                                                        }
+                                                    }
+                                            }
+                                        },
+                                        _ -> Step::Stop { result: Result::Unsupported { offset: nodes[p_node].start } }
+                                    }
+                                }
+                            }
+                    },
+                4 ->
+                    // Received computed property key value for PropComputed (val_node is in cur_target)
+                    match cur_target >= nodes.length {
+                        true -> limit,
+                        false -> {
+                            mutable kbuf: [u16; 256];
+                            match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                |heap|::KeyBufResult::Limit -> limit,
+                                |heap|::KeyBufResult::Unsupported -> Step::Stop {
+                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                    },
+                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                    match klen > kbuf.length {
+                                        true -> limit,
+                                        false -> {
+                                            let excl_ok: |heap|::Outcome = match has_excl {
+                                                true ->
+                                                    |heap|::object_set(
+                                                        @mutable env.heap,
+                                                        excl_obj_id,
+                                                        @kbuf[..klen],
+                                                        |primitive|::Value::Boolean { flag: true }
+                                                    ),
+                                                false -> |heap|::Outcome::Ready
+                                            };
+                                            match excl_ok {
+                                                |heap|::Outcome::Limit -> limit,
+                                                |heap|::Outcome::Unsupported -> Step::Stop {
+                                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                                    },
+                                                |heap|::Outcome::Ready ->
+                                                    match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                        |bindings|::ReadResult::Limit -> limit,
+                                                        |bindings|::ReadResult::Unsupported ->
+                                                            Step::Stop {
+                                                                result: Result::Unsupported { offset: nodes[cur_target].start }
+                                                            },
+                                                        |bindings|::ReadResult::Value { value as kstr } ->
+                                                            match kstr {
+                                                                |primitive|::Value::String { start as s0, stop as s1 } -> {
+                                                                    $cursor = base;
+                                                                    destruct_obj_begin_target(
+                                                                        env,
+                                                                        env_units,
+                                                                        source,
+                                                                        nodes,
+                                                                        frame,
+                                                                        cursor,
+                                                                        parent,
+                                                                        base,
+                                                                        pat_node,
+                                                                        src_val,
+                                                                        prop_idx,
+                                                                        count,
+                                                                        has_excl,
+                                                                        excl_obj_id,
+                                                                        return_val,
+                                                                        cur_target,
+                                                                        s0,
+                                                                        s1
+                                                                    )
+                                                                },
+                                                                _ -> limit
+                                                            }
+                                                    }
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                    },
+                1 ->
+                    // Received lref object for Member/Index target
+                    match cur_target >= nodes.length {
+                        true -> limit,
+                        false ->
+                            match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                |bindings|::ReadResult::Limit -> limit,
+                                |bindings|::ReadResult::Unsupported -> Step::Stop {
+                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                    },
+                                |bindings|::ReadResult::Value { value as saved_obj } -> {
+                                    $cursor = base;
+                                    match nodes[cur_target].form in |tree|::Form::Index {
+                                        true ->
+                                            match cur_target == 0 {
+                                                true -> limit,
+                                                false -> {
+                                                    $frame = Frame::DestructObject {
+                                                        parent: parent,
+                                                        base: base,
+                                                        pat_node: pat_node,
+                                                        src_val: src_val,
+                                                        prop_idx: prop_idx,
+                                                        count: count,
+                                                        has_excl: has_excl,
+                                                        excl_obj_id: excl_obj_id,
+                                                        return_val: return_val,
+                                                        phase: 2,
+                                                        cur_target: cur_target,
+                                                        has_def: has_def,
+                                                        def_node: def_node,
+                                                        is_rest: is_rest,
+                                                        prop_key_start: pk0,
+                                                        prop_key_stop: pk1,
+                                                        lref_obj: saved_obj,
+                                                        lref_key_start: 0,
+                                                        lref_key_stop: 0
+                                                    };
+                                                    Step::Enter { index: cur_target - 1 }
+                                                }
+                                            },
+                                        false -> {
+                                            let tn: |tree|::Node = nodes[cur_target];
+                                            match tn.start > tn.stop || tn.stop > source.length {
+                                                true -> limit,
+                                                false -> {
+                                                    mutable kbuf: [u16; 256];
+                                                    match decode_member_key(@source[tn.start..tn.stop], @mutable kbuf[..]) {
+                                                        |heap|::KeyBufResult::Limit -> limit,
+                                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: tn.start } },
+                                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                                            match klen > kbuf.length {
+                                                                true -> limit,
+                                                                false ->
+                                                                    match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                                        |bindings|::ReadResult::Limit -> limit,
+                                                                        |bindings|::ReadResult::Unsupported ->
+                                                                            Step::Stop { result: Result::Unsupported { offset: tn.start } },
+                                                                        |bindings|::ReadResult::Value { value as kstr } ->
+                                                                            match kstr {
+                                                                                |primitive|::Value::String { start as ks0, stop as ks1 } ->
+                                                                                    destruct_obj_finish_lref(
+                                                                                        env,
+                                                                                        env_units,
+                                                                                        nodes,
+                                                                                        frame,
+                                                                                        cursor,
+                                                                                        parent,
+                                                                                        base,
+                                                                                        pat_node,
+                                                                                        src_val,
+                                                                                        prop_idx,
+                                                                                        count,
+                                                                                        has_excl,
+                                                                                        excl_obj_id,
+                                                                                        return_val,
+                                                                                        cur_target,
+                                                                                        has_def,
+                                                                                        def_node,
+                                                                                        is_rest,
+                                                                                        pk0,
+                                                                                        pk1,
+                                                                                        saved_obj,
+                                                                                        ks0,
+                                                                                        ks1
+                                                                                    ),
+                                                                                _ -> limit
+                                                                            }
+                                                                    }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                    },
+                2 ->
+                    // Received computed lref key for Index target
+                    match cur_target >= nodes.length {
+                        true -> limit,
+                        false -> {
+                            mutable kbuf: [u16; 256];
+                            match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                |heap|::KeyBufResult::Limit -> limit,
+                                |heap|::KeyBufResult::Unsupported -> Step::Stop {
+                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                    },
+                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                    match klen > kbuf.length {
+                                        true -> limit,
+                                        false ->
+                                            match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                |bindings|::ReadResult::Limit -> limit,
+                                                |bindings|::ReadResult::Unsupported ->
+                                                    Step::Stop {
+                                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                                    },
+                                                |bindings|::ReadResult::Value { value as kstr } ->
+                                                    match kstr {
+                                                        |primitive|::Value::String { start as ks0, stop as ks1 } -> {
+                                                            $cursor = base;
+                                                            destruct_obj_finish_lref(
+                                                                env,
+                                                                env_units,
+                                                                nodes,
+                                                                frame,
+                                                                cursor,
+                                                                parent,
+                                                                base,
+                                                                pat_node,
+                                                                src_val,
+                                                                prop_idx,
+                                                                count,
+                                                                has_excl,
+                                                                excl_obj_id,
+                                                                return_val,
+                                                                cur_target,
+                                                                has_def,
+                                                                def_node,
+                                                                is_rest,
+                                                                pk0,
+                                                                pk1,
+                                                                lref_obj,
+                                                                ks0,
+                                                                ks1
+                                                            )
+                                                        },
+                                                        _ -> limit
+                                                    }
+                                            }
+                                    }
+                            }
+                        }
+                    },
+                3 ->
+                    // Received default expression value
+                    match cur_target >= nodes.length || prop_idx >= count {
+                        true -> limit,
+                        false ->
+                            match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                |bindings|::ReadResult::Limit -> limit,
+                                |bindings|::ReadResult::Unsupported -> Step::Stop {
+                                        result: Result::Unsupported { offset: nodes[cur_target].start }
+                                    },
+                                |bindings|::ReadResult::Value { value as saved_def } -> {
+                                    $cursor = base;
+                                    let is_lref: bool8 = (nodes[cur_target].form in |tree|::Form::Member) || (nodes[cur_target].form in |tree|::Form::Index);
+                                    $frame = Frame::DestructObject {
+                                        parent: parent,
+                                        base: base,
+                                        pat_node: pat_node,
+                                        src_val: src_val,
+                                        prop_idx: prop_idx + 1,
+                                        count: count,
+                                        has_excl: has_excl,
+                                        excl_obj_id: excl_obj_id,
+                                        return_val: return_val,
+                                        phase: 0,
+                                        cur_target: 0,
+                                        has_def: false,
+                                        def_node: 0,
+                                        is_rest: false,
+                                        prop_key_start: 0,
+                                        prop_key_stop: 0,
+                                        lref_obj: |primitive|::Value::Undefined,
+                                        lref_key_start: 0,
+                                        lref_key_stop: 0
+                                    };
+                                    match is_lref {
+                                        true ->
+                                            destruct_write_lref(
+                                                env,
+                                                @env_units[..],
+                                                lref_obj,
+                                                lref_key_start,
+                                                lref_key_stop,
+                                                saved_def,
+                                                nodes[cur_target].start
+                                            ),
+                                        false -> destruct_assign_direct(env, env_units, source, nodes, cur_target, saved_def, parent, base)
+                                    }
+                                }
+                            }
+                    },
+                _ -> limit
+            }
+    };
+    step
+}
+
 machine resume<const Read: |text|::Decode>(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
@@ -2927,10 +5229,78 @@ machine resume<const Read: |text|::Decode>(
         Frame::DeleteIndexKey { parent,.. } -> parent,
         Frame::UpdateObj { parent,.. } -> parent,
         Frame::UpdateKey { parent,.. } -> parent,
-        Frame::ArrayIter { parent,.. } -> parent
+        Frame::ArrayIter { parent,.. } -> parent,
+        Frame::DestructAssignRhs { parent,.. } -> parent,
+        Frame::DestructArray { parent,.. } -> parent,
+        Frame::DestructObject { parent,.. } -> parent
     };
     let limit: Step = Step::Stop { result: Result::Limit };
     let step: Step = match {
+        saved in Frame::DestructArray ->
+            match saved {
+                Frame::DestructArray { parent, base, pat_node, src_val, elem_idx, count, iter_pos, return_val, phase, cur_target, has_def, def_node, is_rest, lref_obj, lref_key_start, lref_key_stop } ->
+                    resume_destruct_array::<Read>(
+                        env,
+                        env_units,
+                        source,
+                        nodes,
+                        value,
+                        frame,
+                        units,
+                        cursor,
+                        parent,
+                        base,
+                        pat_node,
+                        src_val,
+                        elem_idx,
+                        count,
+                        iter_pos,
+                        return_val,
+                        phase,
+                        cur_target,
+                        has_def,
+                        def_node,
+                        is_rest,
+                        lref_obj,
+                        lref_key_start,
+                        lref_key_stop
+                    ),
+                _ -> limit
+            },
+        saved in Frame::DestructObject ->
+            match saved {
+                Frame::DestructObject { parent, base, pat_node, src_val, prop_idx, count, has_excl, excl_obj_id, return_val, phase, cur_target, has_def, def_node, is_rest, prop_key_start, prop_key_stop, lref_obj, lref_key_start, lref_key_stop } ->
+                    resume_destruct_object::<Read>(
+                        env,
+                        env_units,
+                        source,
+                        nodes,
+                        value,
+                        frame,
+                        units,
+                        cursor,
+                        parent,
+                        base,
+                        pat_node,
+                        src_val,
+                        prop_idx,
+                        count,
+                        has_excl,
+                        excl_obj_id,
+                        return_val,
+                        phase,
+                        cur_target,
+                        has_def,
+                        def_node,
+                        is_rest,
+                        prop_key_start,
+                        prop_key_stop,
+                        lref_obj,
+                        lref_key_start,
+                        lref_key_stop
+                    ),
+                _ -> limit
+            },
         index == 0 || index >= nodes.length -> limit,
         _ -> {
             let node: |tree|::Node = nodes[index];
@@ -2939,6 +5309,8 @@ machine resume<const Read: |text|::Decode>(
                 _ -> {
                     let op: @[u8] = @source[node.start..node.stop];
                     match saved {
+                        Frame::DestructArray { .. } -> limit,
+                        Frame::DestructObject { .. } -> limit,
                         Frame::ObjectStatic { parent as _, base, obj_id, prop_index, count, prop_node } ->
                             match prop_index >= count || prop_node >= nodes.length {
                                 true -> limit,
@@ -3901,6 +6273,27 @@ machine resume<const Read: |text|::Decode>(
                             },
                         Frame::Forward { parent as _ } -> Step::Return { value: value },
                         Frame::AssignPlain { parent as _, base as _ } -> store_binding(env, env_units, source, nodes, index, value, @units[..], node.start),
+                        Frame::DestructAssignRhs { parent as _, base, lhs_node } ->
+                            match lhs_node >= nodes.length {
+                                true -> limit,
+                                false ->
+                                    match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                        |bindings|::ReadResult::Limit -> limit,
+                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |bindings|::ReadResult::Value { value as saved_rhs } ->
+                                            match destruct_make_frame(env, nodes, lhs_node, index, base, saved_rhs, saved_rhs) {
+                                                DestructFrameInit::Ready { frame as next_frame } -> {
+                                                    $cursor = base;
+                                                    $frame = next_frame;
+                                                    Step::ContinueFrame
+                                                },
+                                                DestructFrameInit::Unsupported -> Step::Stop {
+                                                        result: Result::Unsupported { offset: nodes[lhs_node].start }
+                                                    },
+                                                DestructFrameInit::Limit -> limit
+                                            }
+                                    }
+                            },
                         Frame::AssignCompound { parent as _, base, left } -> {
                             let computed: Step = compound(op, left, value, units, cursor, base, node.start);
                             match computed {
@@ -4246,6 +6639,46 @@ machine run<const Read: |text|::Decode>(
                             )
                     }
                 },
+                Step::ContinueFrame ->
+                    run::<Read>(
+                        env,
+                        env_units,
+                        full_source,
+                        pending,
+                        source,
+                        nodes,
+                        frames,
+                        units,
+                        cursor,
+                        call_args,
+                        call_arg_count,
+                        depth,
+                        Step::Return { value: |primitive|::Value::Undefined },
+                        remaining - 1
+                    ),
+                Step::PushFrame { frame as new_frame } ->
+                    match depth >= frames.length {
+                        true -> StepResult::Limit,
+                        false -> {
+                            frames[depth] = new_frame;
+                            run::<Read>(
+                                env,
+                                env_units,
+                                full_source,
+                                pending,
+                                source,
+                                nodes,
+                                frames,
+                                units,
+                                cursor,
+                                call_args,
+                                call_arg_count,
+                                depth + 1,
+                                Step::ContinueFrame,
+                                remaining - 1
+                            )
+                        }
+                    },
                 Step::Return { value } ->
                     match {
                         depth == 0 -> StepResult::Ready { value: value },
@@ -4262,7 +6695,7 @@ machine run<const Read: |text|::Decode>(
                                 call_args,
                                 call_arg_count
                             );
-                            match (next in Step::Enter) || (next in Step::SuspendKeepFrame) {
+                            match (next in Step::Enter) || (next in Step::SuspendKeepFrame) || (next in Step::ContinueFrame) || (next in Step::PushFrame) {
                                 true ->
                                     run::<Read>(
                                         env,
@@ -4329,7 +6762,7 @@ public machine start_expr_in_script<const Read: |text|::Decode>(
         |lower|::Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
         |lower|::Result::Ready { count } ->
             match {
-                count == 0 || count > nodes.length || count > 0x3fffffffffffffff -> StepResult::Limit,
+                count == 0 || count > nodes.length || count > 0x03ffffffffffffff -> StepResult::Limit,
                 _ ->
                     run::<Read>(
                         env,
@@ -4345,8 +6778,63 @@ public machine start_expr_in_script<const Read: |text|::Decode>(
                         call_arg_count,
                         0,
                         Step::Enter { index: count - 1 },
-                        count * 4
+                        count * 16 + 64
                     )
+            }
+    };
+    result
+}
+
+// Start assigning an env_units-backed value into a bare Array/Object
+// destructuring assignment pattern (used by for-in / for-of).
+public machine start_destruct_assign_in_script<const Read: |text|::Decode>(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    full_source: @[u8],
+    pending: @[|list|::Span],
+    expr_offset: u64,
+    source: @[u8],
+    src_val: |primitive|::Value,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [Frame],
+    units: @mutable [u16],
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64
+) -> StepResult
+    reaches none
+{
+    mutable cursor: u64 = 0;
+    let result: StepResult = match |lower|::expression_verified(source, expr_offset, pending, nodes) {
+        |lower|::Result::Limit -> StepResult::Limit,
+        |lower|::Result::Invalid { offset } -> StepResult::Invalid { offset: offset },
+        |lower|::Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
+        |lower|::Result::Ready { count } ->
+            match {
+                count == 0 || count > nodes.length || count > 0x03ffffffffffffff || frames.length == 0 -> StepResult::Limit,
+                _ ->
+                    match destruct_make_frame(env, @nodes[..count], count - 1, count - 1, 0, src_val, |primitive|::Value::Undefined) {
+                        DestructFrameInit::Limit -> StepResult::Limit,
+                        DestructFrameInit::Unsupported -> StepResult::Unsupported { offset: nodes[count - 1].start },
+                        DestructFrameInit::Ready { frame as init_frame } -> {
+                            frames[0] = init_frame;
+                            run::<Read>(
+                                env,
+                                env_units,
+                                full_source,
+                                pending,
+                                source,
+                                @nodes[..count],
+                                frames,
+                                units,
+                                @mutable cursor,
+                                call_args,
+                                call_arg_count,
+                                1,
+                                Step::ContinueFrame,
+                                count * 16 + 64
+                            )
+                        }
+                    }
             }
     };
     result
@@ -4373,7 +6861,7 @@ public machine resume_expr_in_script<const Read: |text|::Decode>(
     mutable cursor: u64 = start_cursor;
     let count: u64 = nodes.length;
     let result: StepResult = match {
-        depth > frames.length || count == 0 || count > 0x3fffffffffffffff -> StepResult::Limit,
+        depth > frames.length || count == 0 || count > 0x03ffffffffffffff -> StepResult::Limit,
         _ ->
             run::<Read>(
                 env,
@@ -4389,7 +6877,7 @@ public machine resume_expr_in_script<const Read: |text|::Decode>(
                 call_arg_count,
                 depth,
                 Step::Return { value: returned },
-                count * 4
+                count * 16 + 64
             )
     };
     result
@@ -4417,7 +6905,7 @@ public machine start_expr<const Read: |text|::Decode>(
         |lower|::Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
         |lower|::Result::Ready { count } ->
             match {
-                count == 0 || count > nodes.length || count > 0x3fffffffffffffff -> StepResult::Limit,
+                count == 0 || count > nodes.length || count > 0x03ffffffffffffff -> StepResult::Limit,
                 _ ->
                     run::<Read>(
                         env,
@@ -4433,7 +6921,7 @@ public machine start_expr<const Read: |text|::Decode>(
                         call_arg_count,
                         0,
                         Step::Enter { index: count - 1 },
-                        count * 4
+                        count * 16 + 64
                     )
             }
     };

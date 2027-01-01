@@ -71,6 +71,8 @@ public data Cursor [copy] {
     declaration: bool8;
     decl_kind: |grammar|::DeclKind;
     pending_func_count: u64;
+    last_lit_start: u64;
+    last_lit_stop: u64;
     limit: bool8;
 }
 
@@ -335,6 +337,7 @@ public machine advance(
     phase: |grammar|::Phase,
     raw: @[u8],
     next: |grammar|::Phase,
+    token_start: u64,
     stop: u64,
     saved_prologue: |directives|::Prologue
 ) -> Cursor
@@ -505,7 +508,7 @@ public machine advance(
                             stack.frames[n - 1].kind = |grammar|::Enclosure::ForInit {
                                 has_decl: has_decl,
                                 kind: kind,
-                                multi: multi || raw == ",",
+                                multi: multi || raw == "," || (!has_decl && raw == "="),
                                 simple_ident: false,
                                 leading_async: false,
                                 is_pattern: is_pattern
@@ -677,9 +680,9 @@ public machine advance(
                     let kind: |grammar|::Enclosure = match {
                         raw.length >= 3 && raw[0] == 96 && (next in |grammar|::Phase::TemplateExpr) ->
                             |grammar|::Enclosure::TemplateExpr { tagged: is_tagged_template },
-                        raw == "{" -> |grammar|::Enclosure::Object { has_proto: false },
+                        raw == "{" -> |grammar|::Enclosure::Object { has_proto: false, start: token_start, has_cover_init: false },
                         raw == "[" && (phase in |grammar|::Phase::ObjectKey) -> |grammar|::Enclosure::ComputedKey,
-                        raw == "[" && (next in |grammar|::Phase::ArrayElement) -> |grammar|::Enclosure::Array,
+                        raw == "[" && (next in |grammar|::Phase::ArrayElement) -> |grammar|::Enclosure::Array { start: token_start, has_cover_init: false },
                         raw == "[" -> |grammar|::Enclosure::Member,
                         phase in |grammar|::Phase::Import -> |grammar|::Enclosure::Import { options: false },
                         next in |grammar|::Phase::Group -> |grammar|::Enclosure::Group { composite: false },
@@ -711,9 +714,40 @@ public machine advance(
                 _ -> false
             };
             match sets_proto {
-                true -> {
-                    stack.frames[n - 1].kind = |grammar|::Enclosure::Object { has_proto: true };
+                true ->
+                    match context {
+                        |grammar|::Enclosure::Object { has_proto as _, start as obj_start, has_cover_init as obj_ci } -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::Object { has_proto: true, start: obj_start, has_cover_init: obj_ci };
+                        },
+                        _ -> {}
+                    },
+                false -> {}
+            };
+        },
+        object && n > base && (phase in |grammar|::Phase::ObjectIdentKey) && raw == "=" ->
+            match context {
+                |grammar|::Enclosure::Object { has_proto, start as obj_start, has_cover_init as _ } -> {
+                    stack.frames[n - 1].kind = |grammar|::Enclosure::Object { has_proto: has_proto, start: obj_start, has_cover_init: true };
                 },
+                _ -> {}
+            },
+        n > base && raw == "," && (((phase in |grammar|::Phase::ArrayEnd) || (phase in |grammar|::Phase::ObjectEnd))) -> {
+            let child_ci: bool8 = match phase {
+                |grammar|::Phase::ArrayEnd { has_cover_init } -> has_cover_init,
+                |grammar|::Phase::ObjectEnd { has_cover_init } -> has_cover_init,
+                _ -> false
+            };
+            match child_ci {
+                true ->
+                    match context {
+                        |grammar|::Enclosure::Array { start as arr_start, has_cover_init as _ } -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::Array { start: arr_start, has_cover_init: true };
+                        },
+                        |grammar|::Enclosure::Object { has_proto, start as obj_start, has_cover_init as _ } -> {
+                            stack.frames[n - 1].kind = |grammar|::Enclosure::Object { has_proto: has_proto, start: obj_start, has_cover_init: true };
+                        },
+                        _ -> {}
+                    },
                 false -> {}
             };
         },
@@ -721,6 +755,17 @@ public machine advance(
             stack.frames[n - 1].kind = |grammar|::Enclosure::ForUpdate;
         },
         n > base && (((object || pat_object) && raw == "}") || raw == "]" || ((group || condition || importing || for_update || for_in_rhs || for_of_rhs) && raw == ")") || ((context in |grammar|::Enclosure::TemplateExpr) && raw.length >= 2 && raw[0] == 125 && (next in |grammar|::Phase::End))) -> {
+            match context {
+                |grammar|::Enclosure::Array { start as arr_start, has_cover_init as _ } -> {
+                    after.last_lit_start = arr_start;
+                    after.last_lit_stop = stop;
+                },
+                |grammar|::Enclosure::Object { has_proto as _, start as obj_start, has_cover_init as _ } -> {
+                    after.last_lit_start = obj_start;
+                    after.last_lit_stop = stop;
+                },
+                _ -> {}
+            };
             after.used = n - 1;
         },
         raw == "(" && current.calls < stop -> {

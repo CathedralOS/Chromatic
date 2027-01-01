@@ -10,6 +10,7 @@ use subsystems/javascript/punctuation.omg as punct;
 use subsystems/javascript/directives.omg;
 use subsystems/javascript/parser/statement_list.omg as list;
 use subsystems/javascript/parser/scopes.omg;
+use subsystems/javascript/parser/assign_pattern.omg;
 use subsystems/javascript/templates.omg;
 
 // Recognition only. Accepted requires a complete Script in this
@@ -864,145 +865,182 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
                 strict: scope.strict
             },
             |grammar|::Action::Advance { phase as next } -> {
-                // Evaluate directive updates BEFORE exiting a function scope on '}',
-                // so a trailing "use strict" without semicolon still checks params/name.
-                let body_state: |directives|::Prologue = update(input, i, phase, next, scope);
-                let became_strict_step: bool8 = (body_state.strict && !scope.strict) || (body_state.explicit && !scope.explicit);
-                let step_strict_check: |scopes|::Outcome = match became_strict_step {
-                    true -> |scopes|::become_strict(scopes),
-                    false -> |scopes|::Outcome::Ok
+                let validates_assign_pat: bool8 = ((phase in |grammar|::Phase::ArrayEnd) || (phase in |grammar|::Phase::ObjectEnd)) && (((next in |grammar|::Phase::Initializer)
+                    && raw == "=") || (next in |grammar|::Phase::ForInRhs) || (next in |grammar|::Phase::ForOfRhs));
+                let pat_outcome: |assign_pattern|::Outcome = match validates_assign_pat {
+                    false -> |assign_pattern|::Outcome::Valid,
+                    true ->
+                        match active_nesting.last_lit_start <= active_nesting.last_lit_stop && active_nesting.last_lit_stop <= input.length {
+                            true -> |assign_pattern|::validate::<Read,
+                            Check>(input, active_nesting.last_lit_start, active_nesting.last_lit_stop, scope.strict), false ->
+                                |assign_pattern|::Outcome::Unsupported { offset: token.start }
+                        }
                 };
-                match {
-                    body_state.phase in |directives|::Phase::Invalid ->
-                        match body_state.phase {
-                            |directives|::Phase::Invalid { offset } ->
-                                match offset <= input.length {
-                                    true -> Result {
-                                            status: Status::Invalid,
-                                            next: offset,
-                                            strict: body_state.strict
-                                        },
-                                    false -> unsupported
+                match pat_outcome {
+                    |assign_pattern|::Outcome::Invalid { offset } ->
+                        match offset <= input.length {
+                            true -> Result { status: Status::Invalid, next: offset, strict: scope.strict },
+                            false -> Result {
+                                    status: Status::Invalid,
+                                    next: token.start,
+                                    strict: scope.strict
+                                }
+                        },
+                    |assign_pattern|::Outcome::Unsupported { offset } ->
+                        match offset <= input.length {
+                            true -> Result {
+                                    status: Status::Unsupported,
+                                    next: offset,
+                                    strict: scope.strict
                                 },
-                            _ -> unsupported
+                            false -> unsupported
                         },
-                    step_strict_check in |scopes|::Outcome::Duplicate -> Result {
-                            status: Status::Invalid,
-                            next: token.start,
-                            strict: body_state.strict
-                        },
-                    _ -> {
-                        let pat_key_raw: @[u8] = @input[pat_key_start..pat_key_stop];
-                        let scope_check: |scopes|::Outcome = record_scope_step(
-                            scopes,
-                            stack,
-                            active_nesting,
-                            phase,
-                            raw,
-                            pat_key_raw,
-                            next,
-                            body_state.strict,
-                            in_object
-                        );
-                        match scope_check {
-                            |scopes|::Outcome::Duplicate -> Result {
+                    |assign_pattern|::Outcome::Valid -> {
+                        // Evaluate directive updates BEFORE exiting a function scope on '}',
+                        // so a trailing "use strict" without semicolon still checks params/name.
+                        let body_state: |directives|::Prologue = update(input, i, phase, next, scope);
+                        let became_strict_step: bool8 = (body_state.strict && !scope.strict) || (body_state.explicit && !scope.explicit);
+                        let step_strict_check: |scopes|::Outcome = match became_strict_step {
+                            true -> |scopes|::become_strict(scopes),
+                            false -> |scopes|::Outcome::Ok
+                        };
+                        match {
+                            body_state.phase in |directives|::Phase::Invalid ->
+                                match body_state.phase {
+                                    |directives|::Phase::Invalid { offset } ->
+                                        match offset <= input.length {
+                                            true -> Result {
+                                                    status: Status::Invalid,
+                                                    next: offset,
+                                                    strict: body_state.strict
+                                                },
+                                            false -> unsupported
+                                        },
+                                    _ -> unsupported
+                                },
+                            step_strict_check in |scopes|::Outcome::Duplicate ->
+                                Result {
                                     status: Status::Invalid,
                                     next: token.start,
                                     strict: body_state.strict
                                 },
-                            |scopes|::Outcome::Unsupported -> unsupported,
-                            |scopes|::Outcome::Limit -> unsupported,
-                            |scopes|::Outcome::Ok ->
-                                match scopes.limit {
-                                    true -> unsupported,
-                                    false -> {
-                                        match writer.enabled {
-                                            true -> {
-                                                let closing_param_default: bool8 = !in_func_header && (enclosure in |grammar|::Enclosure::ParamDefault)
-                                                    && (raw == "," || raw == ")");
-                                                let key_kind: u8 = match token.kind {
-                                                    |lex|::Kind::Quoted -> 1,
-                                                    |lex|::Kind::Numeric -> 2,
-                                                    _ -> 0
+                            _ -> {
+                                let pat_key_raw: @[u8] = @input[pat_key_start..pat_key_stop];
+                                let scope_check: |scopes|::Outcome = record_scope_step(
+                                    scopes,
+                                    stack,
+                                    active_nesting,
+                                    phase,
+                                    raw,
+                                    pat_key_raw,
+                                    next,
+                                    body_state.strict,
+                                    in_object
+                                );
+                                match scope_check {
+                                    |scopes|::Outcome::Duplicate -> Result {
+                                            status: Status::Invalid,
+                                            next: token.start,
+                                            strict: body_state.strict
+                                        },
+                                    |scopes|::Outcome::Unsupported -> unsupported,
+                                    |scopes|::Outcome::Limit -> unsupported,
+                                    |scopes|::Outcome::Ok ->
+                                        match scopes.limit {
+                                            true -> unsupported,
+                                            false -> {
+                                                match writer.enabled {
+                                                    true -> {
+                                                        let closing_param_default: bool8 = !in_func_header && (enclosure in |grammar|::Enclosure::ParamDefault)
+                                                            && (raw == "," || raw == ")");
+                                                        let key_kind: u8 = match token.kind {
+                                                            |lex|::Kind::Quoted -> 1,
+                                                            |lex|::Kind::Numeric -> 2,
+                                                            _ -> 0
+                                                        };
+                                                        |list|::advance(
+                                                            writer,
+                                                            spans,
+                                                            i,
+                                                            token.start,
+                                                            raw,
+                                                            blocks,
+                                                            active_previous,
+                                                            phase,
+                                                            next,
+                                                            enclosure,
+                                                            key_kind,
+                                                            raw == "}" && closing_fn_expr,
+                                                            closing_param_default,
+                                                            body_state.strict
+                                                        );
+                                                    },
+                                                    false -> {}
                                                 };
-                                                |list|::advance(
-                                                    writer,
-                                                    spans,
-                                                    i,
-                                                    token.start,
-                                                    raw,
-                                                    blocks,
-                                                    active_previous,
-                                                    phase,
-                                                    next,
-                                                    enclosure,
-                                                    key_kind,
-                                                    raw == "}" && closing_fn_expr,
-                                                    closing_param_default,
-                                                    body_state.strict
-                                                );
-                                            },
-                                            false -> {}
-                                        };
-                                        match {
-                                            token.kind in |lex|::Kind::End -> Result {
-                                                    status: Status::Accepted,
-                                                    next: input.length,
-                                                    strict: body_state.strict
-                                                },
-                                            token.next == i -> unsupported,
-                                            _ -> {
-                                                let saved_outer: |directives|::Prologue = match raw == "}" && closing_fn {
-                                                    true -> |delimiters|::outer_prologue(stack, active_nesting),
-                                                    false -> body_state
-                                                };
-                                                let next_prologue: |directives|::Prologue = match {
-                                                    (phase in |grammar|::Phase::FunctionBodyOpen) && raw == "{" -> |directives|::begin(body_state.strict),
-                                                    raw == "}" && closing_fn -> saved_outer,
-                                                    _ -> body_state
-                                                };
-                                                let next_pat_start: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
-                                                    true -> token.start,
-                                                    false -> pat_key_start
-                                                };
-                                                let next_pat_stop: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
-                                                    true -> token.next,
-                                                    false -> pat_key_stop
-                                                };
-                                                let after: |delimiters|::Cursor = |delimiters|::advance(
-                                                    stack,
-                                                    active_nesting,
-                                                    enclosure,
-                                                    binding_list,
-                                                    phase,
-                                                    raw,
-                                                    next,
-                                                    token.next,
-                                                    body_state
-                                                );
                                                 match {
-                                                    after.limit || after.calls > token.next || after.blocks > token.next || after.used > stack.frames.length || after.frame_base > after.used ->
-                                                        unsupported,
-                                                    _ -> run::<Read,
-                                                    Check, Resolve, Decode>(
-                                                        input,
-                                                        token.next,
-                                                        next,
-                                                        next_pat_start,
-                                                        next_pat_stop,
-                                                        stack,
-                                                        operators,
-                                                        scopes,
-                                                        after,
-                                                        next_prologue,
-                                                        writer,
-                                                        spans
-                                                    )
+                                                    token.kind in |lex|::Kind::End ->
+                                                        Result {
+                                                            status: Status::Accepted,
+                                                            next: input.length,
+                                                            strict: body_state.strict
+                                                        },
+                                                    token.next == i -> unsupported,
+                                                    _ -> {
+                                                        let saved_outer: |directives|::Prologue = match raw == "}" && closing_fn {
+                                                            true -> |delimiters|::outer_prologue(stack, active_nesting),
+                                                            false -> body_state
+                                                        };
+                                                        let next_prologue: |directives|::Prologue = match {
+                                                            (phase in |grammar|::Phase::FunctionBodyOpen) && raw == "{" ->
+                                                                |directives|::begin(body_state.strict),
+                                                            raw == "}" && closing_fn -> saved_outer,
+                                                            _ -> body_state
+                                                        };
+                                                        let next_pat_start: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
+                                                            true -> token.start,
+                                                            false -> pat_key_start
+                                                        };
+                                                        let next_pat_stop: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
+                                                            true -> token.next,
+                                                            false -> pat_key_stop
+                                                        };
+                                                        let after: |delimiters|::Cursor = |delimiters|::advance(
+                                                            stack,
+                                                            active_nesting,
+                                                            enclosure,
+                                                            binding_list,
+                                                            phase,
+                                                            raw,
+                                                            next,
+                                                            token.start,
+                                                            token.next,
+                                                            body_state
+                                                        );
+                                                        match {
+                                                            after.limit || after.calls > token.next || after.blocks > token.next || after.used > stack.frames.length || after.frame_base > after.used ->
+                                                                unsupported,
+                                                            _ -> run::<Read,
+                                                            Check, Resolve, Decode>(
+                                                                input,
+                                                                token.next,
+                                                                next,
+                                                                next_pat_start,
+                                                                next_pat_stop,
+                                                                stack,
+                                                                operators,
+                                                                scopes,
+                                                                after,
+                                                                next_prologue,
+                                                                writer,
+                                                                spans
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
                                 }
+                            }
                         }
                     }
                 }
