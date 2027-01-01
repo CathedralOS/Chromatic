@@ -10,6 +10,15 @@ public const MAX_ARRAY_CAP: u64 = 256;
 public const MAX_OBJECTS: u64 = 64;
 public const MAX_PROPS: u64 = 512;
 public const MAX_KEY_UNITS: u64 = 2048;
+public const MAX_REGEXPS: u64 = 32;
+public const MAX_REGEXP_UNITS: u64 = 1024;
+
+public const RE_FLAG_GLOBAL: u8 = 1;
+public const RE_FLAG_IGNORE_CASE: u8 = 2;
+public const RE_FLAG_MULTILINE: u8 = 4;
+public const RE_FLAG_DOT_ALL: u8 = 8;
+public const RE_FLAG_UNICODE: u8 = 16;
+public const RE_FLAG_STICKY: u8 = 32;
 
 // One array element slot in the bounded heap. `present` distinguishes
 // an explicit `undefined` element from an elided/deleted hole.
@@ -23,6 +32,10 @@ data ArrayHeader [copy] {
     length: u64;
     start: u64;
     capacity: u64;
+    has_match_meta: bool8;
+    match_index: u64;
+    match_input_start: u64;
+    match_input_stop: u64;
 }
 
 data PropEntry [copy] {
@@ -31,6 +44,13 @@ data PropEntry [copy] {
     key_stop: u64;
     present: bool8;
     value: |primitive|::Value;
+}
+
+data RegExpEntry [copy] {
+    pat_start: u64;
+    pat_stop: u64;
+    flags: u8;
+    last_index: u64;
 }
 
 public data Heap {
@@ -43,6 +63,10 @@ public data Heap {
     prop_count: u64;
     key_units: [u16; 2048];
     key_used: u64;
+    regexps: [RegExpEntry; 32];
+    regexp_count: u64;
+    regexp_units: [u16; 1024];
+    regexp_unit_used: u64;
 }
 
 public data AllocResult [copy] {
@@ -137,7 +161,15 @@ public machine alloc_array_blank(
         length > MAX_ARRAY_CAP -> AllocResult::Limit,
         _ -> {
             clear_elems(@mutable heap.elements[used..used + length], 0);
-            heap.arrays[id] = ArrayHeader { length: length, start: used, capacity: length };
+            heap.arrays[id] = ArrayHeader {
+                length: length,
+                start: used,
+                capacity: length,
+                has_match_meta: false,
+                match_index: 0,
+                match_input_start: 0,
+                match_input_stop: 0
+            };
             heap.array_count = id + 1;
             heap.elem_used = used + length;
             AllocResult::Ready { id: id }
@@ -1255,6 +1287,162 @@ public machine array_has_own(
                             }
                     }
             }
+    };
+    result
+}
+
+public machine array_set_match_meta(
+    heap: @mutable Heap,
+    id: u64,
+    match_index: u64,
+    input_start: u64,
+    input_stop: u64
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match id < heap.array_count && id < heap.arrays.length {
+        false -> Outcome::Unsupported,
+        true -> {
+            heap.arrays[id].has_match_meta = true;
+            heap.arrays[id].match_index = match_index;
+            heap.arrays[id].match_input_start = input_start;
+            heap.arrays[id].match_input_stop = input_stop;
+            Outcome::Ready
+        }
+    };
+    outcome
+}
+
+public machine array_get_match_prop(
+    heap: @Heap,
+    id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match id < heap.array_count && id < heap.arrays.length && heap.arrays[id].has_match_meta {
+        false -> ReadResult::Unsupported,
+        true ->
+            match {
+                units_eq_ascii(key, "index", 0) ->
+                    ReadResult::Value {
+                        value: |primitive|::Value::Number {
+                            number: |float_operations|::F64::from_u64(heap.arrays[id].match_index)
+                        }
+                    },
+                units_eq_ascii(key, "input", 0) ->
+                    ReadResult::Value {
+                        value: |primitive|::Value::String {
+                            start: heap.arrays[id].match_input_start,
+                            stop: heap.arrays[id].match_input_stop
+                        }
+                    },
+                _ -> ReadResult::Unsupported
+            }
+    };
+    result
+}
+
+public machine alloc_regexp(
+    heap: @mutable Heap,
+    pat: @[u16],
+    flags: u8
+) -> AllocResult
+    reaches none
+{
+    let id: u64 = heap.regexp_count;
+    let used: u64 = heap.regexp_unit_used;
+    let result: AllocResult = match {
+        id >= heap.regexps.length || used > heap.regexp_units.length || pat.length > heap.regexp_units.length - used -> AllocResult::Limit,
+        _ -> {
+            copy_key_units(pat, @mutable heap.regexp_units[used..used + pat.length], 0);
+            heap.regexps[id] = RegExpEntry {
+                pat_start: used,
+                pat_stop: used + pat.length,
+                flags: flags,
+                last_index: 0
+            };
+            heap.regexp_count = id + 1;
+            heap.regexp_unit_used = used + pat.length;
+            AllocResult::Ready { id: id }
+        }
+    };
+    result
+}
+
+public machine regexp_flags(
+    heap: @Heap,
+    id: u64
+) -> u8
+    reaches none
+{
+    let flags: u8 = match id < heap.regexp_count && id < heap.regexps.length {
+        true -> heap.regexps[id].flags,
+        false -> 0
+    };
+    flags
+}
+
+public machine regexp_valid(
+    heap: @Heap,
+    id: u64
+) -> bool8
+    reaches none
+{
+    id < heap.regexp_count && id < heap.regexps.length
+}
+
+public machine regexp_last_index(
+    heap: @Heap,
+    id: u64
+) -> u64
+    reaches none
+{
+    let idx: u64 = match id < heap.regexp_count && id < heap.regexps.length {
+        true -> heap.regexps[id].last_index,
+        false -> 0
+    };
+    idx
+}
+
+public machine regexp_set_last_index(
+    heap: @mutable Heap,
+    id: u64,
+    last_index: u64
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match id < heap.regexp_count && id < heap.regexps.length {
+        false -> Outcome::Unsupported,
+        true -> {
+            heap.regexps[id].last_index = last_index;
+            Outcome::Ready
+        }
+    };
+    outcome
+}
+
+public machine regexp_copy_pattern(
+    heap: @Heap,
+    id: u64,
+    out: @mutable [u16]
+) -> KeyBufResult
+    reaches none
+{
+    let result: KeyBufResult = match id < heap.regexp_count && id < heap.regexps.length {
+        false -> KeyBufResult::Unsupported,
+        true -> {
+            let entry: RegExpEntry = heap.regexps[id];
+            match {
+                entry.pat_start > entry.pat_stop || entry.pat_stop > heap.regexp_units.length -> KeyBufResult::Limit,
+                entry.pat_stop - entry.pat_start > out.length -> KeyBufResult::Limit,
+                _ -> {
+                    let count: u64 = entry.pat_stop - entry.pat_start;
+                    copy_key_units(@heap.regexp_units[entry.pat_start..entry.pat_stop], @mutable out[..count], 0);
+                    KeyBufResult::Ready { count: count }
+                }
+            }
+        }
     };
     result
 }

@@ -995,10 +995,40 @@ and exposed only in `Scope::InitialValues`):
     string truncated to 10 UTF-16 code units). Cyclic graphs, callable
     `replacer`, and callable `toJSON` methods fail closed as `Unsupported`;
     depth/output/step bounds fail closed as `Limit`.
+- `RegExp` (`typeof /re/ === "object"`, pure iterative bytecode compiler and
+  explicit-stack backtracking VM in
+  [regexp.omg](../source/subsystems/javascript/runtime/regexp.omg)):
+  - RegExp literals (`/pattern/flags`) and `RegExp(pattern[, flags])`
+    (including `RegExp(re)` identity pass-through and `RegExp(re, flags)`
+    cloning), with `.source` (`EscapeRegExpPattern`), `.flags` (canonical
+    `gimsuy` order), `.global`, `.ignoreCase`, `.multiline`, `.dotAll`,
+    `.unicode`, `.sticky`, `.lastIndex` (read and non-negative integer write),
+    `.toString()`, `.exec(str)` (returning match arrays with `.index` and
+    `.input` or `null`), and `.test(str)`.
+  - Supported pattern constructs: literals, `.` (with `s`/`dotAll`), `^`/`$`
+    (with `m`/`multiline`), `\b`/`\B`, character classes (`[...]`, `[^...]`,
+    ranges, escapes, shorthands), `\d\D\w\W\s\S`, control/hex/Unicode escapes
+    (`\t\n\r\f\v\0\xHH\uHHHH\cA`), alternation (`|`), capturing `(...)` and
+    non-capturing `(?:...)` groups, backreferences (`\1..\15` via `RegExp(...)`;
+    literal decimal escapes remain deferred in the early-error parser),
+    positive and negative lookaheads (`(?=...)`, `(?!...)`), and greedy/lazy
+    quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) with ECMA-262 capture
+    resetting and zero-length empty-match loop guards.
+  - String RegExp methods: `String.prototype.search`, `match` (non-global with
+    `.index`/`.input` and global with zero-length advance), `replace` and
+    `replaceAll` (both string and RegExp searchers with `$$`, `$&`, `` $` ``,
+    `$'`, `$1..$15` substitution templates), and `split(re[, limit])` (with
+    capturing-group splicing).
+  - Invalid/duplicate flags, `d`/`v` flags, lookbehinds, named groups, Unicode
+    property escapes (`\p{...}`), non-ASCII `i` folding, surrogate `u` folding,
+    non-global `replaceAll(re, ...)`, callable replacers, and non-uint32
+    `lastIndex` assignments fail closed as `Unsupported`; excessive
+    backtracking (bounded step budget) or pattern/pool limits fail closed as
+    `Limit`.
 Prototype method tear-offs (`let p = arr.push`), unsupported built-ins (such as
 `sort`/`toSorted`/`toSpliced` and custom iterables), non-callable callbacks,
 empty `reduce`/`reduceRight` without initial value, out-of-range `with` indices,
-RegExp arguments, and non-primitive coercions fail closed as `Unsupported`;
+and non-primitive coercions fail closed as `Unsupported`;
 array and buffer bounds fail closed as `Limit`. Static built-in functions (for
 example `let f = Math.max; f(1, 5)`) are first-class callable values.
 
