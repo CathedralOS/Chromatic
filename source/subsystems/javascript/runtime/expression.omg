@@ -69,12 +69,12 @@ public data Frame [copy] {
     case PropAssignObj(parent: u64, base: u64, is_index: bool8, lhs_node: u64);
     case PropAssignKey(parent: u64, base: u64, obj: |primitive|::Value, lhs_node: u64);
     case PropAssignRhs(parent: u64, base: u64, arr_id: u64, key: |heap|::KeyKind, compound: bool8, left: |primitive|::Value);
-    case ObjectStatic(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, prop_node: u64);
-    case ObjectCompKey(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, prop_node: u64);
-    case ObjectCompVal(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, key_start: u64, key_stop: u64);
+    case ObjectStatic(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, prop_node: u64, kind: u8);
+    case ObjectCompKey(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, prop_node: u64, kind: u8);
+    case ObjectCompVal(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64, key_start: u64, key_stop: u64, kind: u8);
     case ObjectSpread(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64);
-    case ObjAssignGetDone(parent: u64, base: u64, obj_id: u64, key_start: u64, key_stop: u64);
-    case ObjAssignRhs(parent: u64, base: u64, obj_id: u64, key_start: u64, key_stop: u64, compound: bool8, left: |primitive|::Value);
+    case ObjAssignGetDone(parent: u64, base: u64, target: |primitive|::Value, key_start: u64, key_stop: u64);
+    case ObjAssignRhs(parent: u64, base: u64, target: |primitive|::Value, key_start: u64, key_stop: u64, compound: bool8, left: |primitive|::Value);
     case SetterReturn(parent: u64, base: u64, ret_val: |primitive|::Value);
     case RegExpAssignRhs(parent: u64, base: u64, re_id: u64);
     case FuncProtoAssignRhs(parent: u64, base: u64, fn_id: u64);
@@ -82,7 +82,7 @@ public data Frame [copy] {
     case DeleteIndexKey(parent: u64, base: u64, obj: |primitive|::Value);
     case UpdateObj(parent: u64, base: u64, is_index: bool8, target_node: u64);
     case UpdateKey(parent: u64, base: u64, obj: |primitive|::Value, target_node: u64);
-    case UpdateObjGetDone(parent: u64, base: u64, obj_id: u64, key_start: u64, key_stop: u64);
+    case UpdateObjGetDone(parent: u64, base: u64, target: |primitive|::Value, key_start: u64, key_stop: u64);
     case ArrayIter(
         parent: u64,
         base: u64,
@@ -487,10 +487,31 @@ machine advance_object(
                         obj_id: obj_id,
                         prop_index: prop_index,
                         count: count,
-                        prop_node: prop_node
+                        prop_node: prop_node,
+                        kind: 0
                     };
                     Step::Enter { index: prop_node - 1 }
                 },
+                nodes[prop_node].form in |tree|::Form::PropMethod ->
+                    match nodes[prop_node].form {
+                        |tree|::Form::PropMethod { kind } ->
+                            match kind <= 2 {
+                                true -> {
+                                    $frame = Frame::ObjectStatic {
+                                        parent: parent,
+                                        base: base,
+                                        obj_id: obj_id,
+                                        prop_index: prop_index,
+                                        count: count,
+                                        prop_node: prop_node,
+                                        kind: kind + 1
+                                    };
+                                    Step::Enter { index: prop_node - 1 }
+                                },
+                                false -> Step::Stop { result: Result::Limit }
+                            },
+                        _ -> Step::Stop { result: Result::Limit }
+                    },
                 nodes[prop_node].form in |tree|::Form::PropComputed -> {
                     let val_first: u64 = nodes[prop_node - 1].first;
                     match val_first == 0 || val_first >= prop_node {
@@ -502,12 +523,35 @@ machine advance_object(
                                 obj_id: obj_id,
                                 prop_index: prop_index,
                                 count: count,
-                                prop_node: prop_node
+                                prop_node: prop_node,
+                                kind: 0
                             };
                             Step::Enter { index: val_first - 1 }
                         }
                     }
                 },
+                nodes[prop_node].form in |tree|::Form::PropCompMethod ->
+                    match nodes[prop_node].form {
+                        |tree|::Form::PropCompMethod { kind } -> {
+                            let val_first: u64 = nodes[prop_node - 1].first;
+                            match val_first == 0 || val_first >= prop_node || kind > 2 {
+                                true -> Step::Stop { result: Result::Limit },
+                                false -> {
+                                    $frame = Frame::ObjectCompKey {
+                                        parent: parent,
+                                        base: base,
+                                        obj_id: obj_id,
+                                        prop_index: prop_index,
+                                        count: count,
+                                        prop_node: prop_node,
+                                        kind: kind + 1
+                                    };
+                                    Step::Enter { index: val_first - 1 }
+                                }
+                            }
+                        },
+                        _ -> Step::Stop { result: Result::Limit }
+                    },
                 nodes[prop_node].form in |tree|::Form::Spread -> {
                     $frame = Frame::ObjectSpread {
                         parent: parent,
@@ -523,6 +567,123 @@ machine advance_object(
         }
     };
     step
+}
+
+machine define_object_literal_prop(
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    obj_id: u64,
+    key: @[u16],
+    saved_val: |primitive|::Value,
+    kind: u8
+) -> |heap|::Outcome
+    reaches none
+{
+    let undef: |primitive|::Value = |primitive|::Value::Undefined;
+    let out: |heap|::Outcome = match kind {
+        0 ->
+            |heap|::object_define_property(
+                @mutable env.heap,
+                env_units,
+                obj_id,
+                key,
+                true,
+                saved_val,
+                true,
+                true,
+                false,
+                undef,
+                false,
+                undef,
+                true,
+                true,
+                true,
+                true
+            ),
+        1 ->
+            match saved_val {
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                    match |heap|::init_method_meta(@mutable env.heap, fn_id, |primitive|::Value::Object { id: obj_id }) {
+                        |heap|::Outcome::Ready ->
+                            |heap|::object_define_property(
+                                @mutable env.heap,
+                                env_units,
+                                obj_id,
+                                key,
+                                true,
+                                saved_val,
+                                true,
+                                true,
+                                false,
+                                undef,
+                                false,
+                                undef,
+                                true,
+                                true,
+                                true,
+                                true
+                            ),
+                        other -> other
+                    },
+                _ -> |heap|::Outcome::Unsupported
+            },
+        2 ->
+            match saved_val {
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                    match |heap|::init_method_meta(@mutable env.heap, fn_id, |primitive|::Value::Object { id: obj_id }) {
+                        |heap|::Outcome::Ready ->
+                            |heap|::object_define_property(
+                                @mutable env.heap,
+                                env_units,
+                                obj_id,
+                                key,
+                                false,
+                                undef,
+                                false,
+                                false,
+                                true,
+                                saved_val,
+                                false,
+                                undef,
+                                true,
+                                true,
+                                true,
+                                true
+                            ),
+                        other -> other
+                    },
+                _ -> |heap|::Outcome::Unsupported
+            },
+        3 ->
+            match saved_val {
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                    match |heap|::init_method_meta(@mutable env.heap, fn_id, |primitive|::Value::Object { id: obj_id }) {
+                        |heap|::Outcome::Ready ->
+                            |heap|::object_define_property(
+                                @mutable env.heap,
+                                env_units,
+                                obj_id,
+                                key,
+                                false,
+                                undef,
+                                false,
+                                false,
+                                false,
+                                undef,
+                                true,
+                                saved_val,
+                                true,
+                                true,
+                                true,
+                                true
+                            ),
+                        other -> other
+                    },
+                _ -> |heap|::Outcome::Unsupported
+            },
+        _ -> |heap|::Outcome::Unsupported
+    };
+    out
 }
 
 machine invoke_accessor_step(
@@ -629,13 +790,37 @@ machine read_object_prop(
     step
 }
 
+machine read_target_prop(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    target: |primitive|::Value,
+    key: @[u16],
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    base: u64,
+    offset: u64,
+    keep_frame: bool8
+) -> Step
+    reaches none
+{
+    let step: Step = match target {
+        |primitive|::Value::Object { id } -> read_object_prop(env, env_units, id, key, call_args, call_arg_count, units, cursor, base, offset, keep_frame),
+        |primitive|::Value::Function { .. } ->
+            read_function_prop(env, env_units, target, key, call_args, call_arg_count, units, cursor, base, offset, keep_frame),
+        _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+    };
+    step
+}
+
 machine prepare_obj_assign_rhs(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
     op: @[u8],
     index: u64,
     base: u64,
-    obj_id: u64,
+    target: |primitive|::Value,
     key_start: u64,
     key_stop: u64,
     frame: @mutable Frame,
@@ -655,7 +840,7 @@ machine prepare_obj_assign_rhs(
             $frame = Frame::ObjAssignRhs {
                 parent: index,
                 base: base,
-                obj_id: obj_id,
+                target: target,
                 key_start: key_start,
                 key_stop: key_stop,
                 compound: false,
@@ -670,7 +855,7 @@ machine prepare_obj_assign_rhs(
                 true -> Step::Stop { result: Result::Limit },
                 false -> {
                     destruct_copy_u16(@env_units[key_start..key_stop], @mutable kcopy[..klen], 0);
-                    match read_object_prop(env, env_units, obj_id, @kcopy[..klen], call_args, call_arg_count, units, cursor, base, offset, true) {
+                    match read_target_prop(env, env_units, target, @kcopy[..klen], call_args, call_arg_count, units, cursor, base, offset, true) {
                         Step::Return { value as current } -> {
                             let keep: bool8 = match {
                                 op == "&&=" -> |primitive|::keep_left("&&", current),
@@ -684,7 +869,7 @@ machine prepare_obj_assign_rhs(
                                     $frame = Frame::ObjAssignRhs {
                                         parent: index,
                                         base: base,
-                                        obj_id: obj_id,
+                                        target: target,
                                         key_start: key_start,
                                         key_stop: key_stop,
                                         compound: false,
@@ -698,7 +883,7 @@ machine prepare_obj_assign_rhs(
                             $frame = Frame::ObjAssignGetDone {
                                 parent: index,
                                 base: base,
-                                obj_id: obj_id,
+                                target: target,
                                 key_start: key_start,
                                 key_stop: key_stop
                             };
@@ -723,12 +908,12 @@ machine prepare_obj_assign_rhs(
                 true -> Step::Stop { result: Result::Limit },
                 false -> {
                     destruct_copy_u16(@env_units[key_start..key_stop], @mutable kcopy[..klen], 0);
-                    match read_object_prop(env, env_units, obj_id, @kcopy[..klen], call_args, call_arg_count, units, cursor, base, offset, true) {
+                    match read_target_prop(env, env_units, target, @kcopy[..klen], call_args, call_arg_count, units, cursor, base, offset, true) {
                         Step::Return { value as current } -> {
                             $frame = Frame::ObjAssignRhs {
                                 parent: index,
                                 base: base,
-                                obj_id: obj_id,
+                                target: target,
                                 key_start: key_start,
                                 key_stop: key_stop,
                                 compound: true,
@@ -740,7 +925,7 @@ machine prepare_obj_assign_rhs(
                             $frame = Frame::ObjAssignGetDone {
                                 parent: index,
                                 base: base,
-                                obj_id: obj_id,
+                                target: target,
                                 key_start: key_start,
                                 key_stop: key_stop
                             };
@@ -765,7 +950,7 @@ machine prepare_obj_assign_rhs(
 machine write_object_prop_returning(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
-    obj_id: u64,
+    target: |primitive|::Value,
     key_start: u64,
     key_stop: u64,
     new_val: |primitive|::Value,
@@ -787,8 +972,14 @@ machine write_object_prop_returning(
             match |bindings|::save_value(env, env_units, new_val, @units[..]) {
                 |bindings|::ReadResult::Limit -> Step::Stop { result: Result::Limit },
                 |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                |bindings|::ReadResult::Value { value as saved_new } ->
-                    match |heap|::object_set_prop(@mutable env.heap, obj_id, @env_units[key_start..key_stop], saved_new) {
+                |bindings|::ReadResult::Value { value as saved_new } -> {
+                    let set_res: |heap|::PropSetResult = match target {
+                        |primitive|::Value::Object { id } -> |heap|::object_set_prop(@mutable env.heap, id, @env_units[key_start..key_stop], saved_new),
+                        |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                            |heap|::func_set_prop(@mutable env.heap, fn_id, @env_units[key_start..key_stop], saved_new),
+                        _ -> |heap|::PropSetResult::Unsupported
+                    };
+                    match set_res {
                         |heap|::PropSetResult::Ready -> Step::Return { value: ret_val },
                         |heap|::PropSetResult::Setter { setter } ->
                             match |bindings|::save_value(env, env_units, ret_val, @units[..]) {
@@ -806,7 +997,7 @@ machine write_object_prop_returning(
                                                     env,
                                                     env_units,
                                                     setter,
-                                                    |primitive|::Value::Object { id: obj_id },
+                                                    target,
                                                     call_args,
                                                     call_arg_count,
                                                     arg_base,
@@ -845,6 +1036,7 @@ machine write_object_prop_returning(
                         |heap|::PropSetResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
                         |heap|::PropSetResult::Limit -> Step::Stop { result: Result::Limit }
                     }
+                }
             }
     };
     step
@@ -853,7 +1045,7 @@ machine write_object_prop_returning(
 machine write_object_prop(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
-    obj_id: u64,
+    target: |primitive|::Value,
     key_start: u64,
     key_stop: u64,
     value: |primitive|::Value,
@@ -871,7 +1063,7 @@ machine write_object_prop(
     write_object_prop_returning(
         env,
         env_units,
-        obj_id,
+        target,
         key_start,
         key_stop,
         value,
@@ -1546,7 +1738,7 @@ machine apply_update_num(
 machine apply_object_update(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
-    id: u64,
+    target: |primitive|::Value,
     key: @[u16],
     op: @[u8],
     is_prefix: bool8,
@@ -1566,8 +1758,13 @@ machine apply_object_update(
         |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
         |bindings|::ReadResult::Value { value as saved_key } ->
             match saved_key {
-                |primitive|::Value::String { start as ks, stop as ke } ->
-                    match |heap|::object_get_prop(@env.heap, id, key) {
+                |primitive|::Value::String { start as ks, stop as ke } -> {
+                    let get_res: |heap|::PropGetResult = match target {
+                        |primitive|::Value::Object { id } -> |heap|::object_get_prop(@env.heap, id, key),
+                        |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } -> |heap|::func_get_prop_ex(@env.heap, fn_id, key),
+                        _ -> |heap|::PropGetResult::Unsupported
+                    };
+                    match get_res {
                         |heap|::PropGetResult::Limit -> Step::Stop { result: Result::Limit },
                         |heap|::PropGetResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
                         |heap|::PropGetResult::Value { value as stored } -> {
@@ -1584,7 +1781,7 @@ machine apply_object_update(
                                             write_object_prop_returning(
                                                 env,
                                                 env_units,
-                                                id,
+                                                target,
                                                 ks,
                                                 ke,
                                                 upd.new_val,
@@ -1610,7 +1807,7 @@ machine apply_object_update(
                                     env,
                                     env_units,
                                     getter,
-                                    |primitive|::Value::Object { id: id },
+                                    target,
                                     call_args,
                                     call_arg_count,
                                     arg_base,
@@ -1625,7 +1822,7 @@ machine apply_object_update(
                                     $frame = Frame::UpdateObjGetDone {
                                         parent: parent,
                                         base: base,
-                                        obj_id: id,
+                                        target: target,
                                         key_start: ks,
                                         key_stop: ke
                                     };
@@ -1647,7 +1844,7 @@ machine apply_object_update(
                                             write_object_prop_returning(
                                                 env,
                                                 env_units,
-                                                id,
+                                                target,
                                                 ks,
                                                 ke,
                                                 upd.new_val,
@@ -1667,7 +1864,8 @@ machine apply_object_update(
                                 other -> other
                             }
                         }
-                    },
+                    }
+                },
                 _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
             }
     };
@@ -4119,12 +4317,16 @@ machine start_call_args(
 
 machine read_function_prop(
     env: @mutable |bindings|::Environment,
-    env_units: @[u16],
+    env_units: @mutable [u16],
     fn_val: |primitive|::Value,
     key: @[u16],
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64,
     units: @mutable [u16],
     cursor: @mutable u64,
-    offset: u64
+    base: u64,
+    offset: u64,
+    keep_frame: bool8
 ) -> Step
     reaches none
 {
@@ -4138,15 +4340,33 @@ machine read_function_prop(
         _ ->
             match fn_val {
                 |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
-                    match |heap|::func_get_prop(@env.heap, fn_id, key) {
-                        |heap|::ReadResult::Value { value as raw } ->
-                            match |bindings|::restore_value_at(env_units, raw, units, cursor) {
+                    match |heap|::func_get_prop_ex(@env.heap, fn_id, key) {
+                        |heap|::PropGetResult::Value { value as raw } ->
+                            match |bindings|::restore_value_at(@env_units[..], raw, units, cursor) {
                                 |bindings|::ReadResult::Value { value as restored } -> Step::Return { value: restored },
                                 |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
                                 |bindings|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
                             },
-                        |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                        |heap|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+                        |heap|::PropGetResult::Getter { getter } -> {
+                            let arg_base: u64 = $call_arg_count;
+                            invoke_accessor_step(
+                                env,
+                                env_units,
+                                getter,
+                                fn_val,
+                                call_args,
+                                call_arg_count,
+                                arg_base,
+                                0,
+                                units,
+                                cursor,
+                                base,
+                                offset,
+                                keep_frame
+                            )
+                        },
+                        |heap|::PropGetResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |heap|::PropGetResult::Limit -> Step::Stop { result: Result::Limit }
                     },
                 _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
             }
@@ -4302,7 +4522,12 @@ machine attach_class_methods(
                                                     match klen > kbuf.length {
                                                         true -> Result::Limit,
                                                         false -> {
-                                                            let is_static: bool8 = span.target == 1;
+                                                            let is_static: bool8 = span.target == 1 || span.target == 5 || span.target == 6;
+                                                            let acc_kind: u8 = match {
+                                                                span.target == 3 || span.target == 5 -> 1,
+                                                                span.target == 4 || span.target == 6 -> 2,
+                                                                _ -> 0
+                                                            };
                                                             let m_fn_id: u64 = |bindings|::alloc_fn_id(env);
                                                             let home_obj: |primitive|::Value = match is_static {
                                                                 true -> ctor_val,
@@ -4317,17 +4542,62 @@ machine attach_class_methods(
                                                                         env_id: class_env,
                                                                         id: m_fn_id
                                                                     };
+                                                                    let undef: |primitive|::Value = |primitive|::Value::Undefined;
+                                                                    mutable empty_units: [u16; 1];
+                                                                    let has_val: bool8 = acc_kind == 0;
+                                                                    let has_get: bool8 = acc_kind == 1;
+                                                                    let has_set: bool8 = acc_kind == 2;
                                                                     let attach_out: |heap|::Outcome = match is_static {
                                                                         true ->
-                                                                            |heap|::func_set_own_prop(
+                                                                            |heap|::func_define_own_property(
                                                                                 @mutable env.heap,
+                                                                                @empty_units[..0],
                                                                                 ctor_fn_id,
                                                                                 @kbuf[..klen],
+                                                                                has_val,
                                                                                 m_val,
-                                                                                false
+                                                                                has_val,
+                                                                                has_val,
+                                                                                has_get,
+                                                                                match has_get {
+                                                                                    true -> m_val,
+                                                                                    false -> undef
+                                                                                },
+                                                                                has_set,
+                                                                                match has_set {
+                                                                                    true -> m_val,
+                                                                                    false -> undef
+                                                                                },
+                                                                                true,
+                                                                                false,
+                                                                                true,
+                                                                                true
                                                                             ),
                                                                         false ->
-                                                                            |heap|::object_set_attr(@mutable env.heap, proto_id, @kbuf[..klen], m_val, false)
+                                                                            |heap|::object_define_property(
+                                                                                @mutable env.heap,
+                                                                                @empty_units[..0],
+                                                                                proto_id,
+                                                                                @kbuf[..klen],
+                                                                                has_val,
+                                                                                m_val,
+                                                                                has_val,
+                                                                                has_val,
+                                                                                has_get,
+                                                                                match has_get {
+                                                                                    true -> m_val,
+                                                                                    false -> undef
+                                                                                },
+                                                                                has_set,
+                                                                                match has_set {
+                                                                                    true -> m_val,
+                                                                                    false -> undef
+                                                                                },
+                                                                                true,
+                                                                                false,
+                                                                                true,
+                                                                                true
+                                                                            )
                                                                     };
                                                                     match attach_out {
                                                                         |heap|::Outcome::Ready ->
@@ -4848,7 +5118,25 @@ machine resolve_method_call(
                 |heap|::PropGetResult::Limit -> Step::Stop { result: Result::Limit }
             },
         |primitive|::Value::Function { .. } ->
-            match read_function_prop(env, @env_units[..], saved_recv, key, units, cursor, offset) {
+            match read_function_prop(env, env_units, saved_recv, key, call_args, call_arg_count, units, cursor, base, offset, true) {
+                Step::SuspendKeepFrame { callee, has_receiver, receiver, arg_base as ab, argc as ac, offset as off } -> {
+                    $frame = Frame::CallMethodGetter {
+                        parent: index,
+                        base: base,
+                        argc: argc,
+                        arg_base: arg_base,
+                        is_new: is_new,
+                        receiver: saved_recv
+                    };
+                    Step::SuspendKeepFrame {
+                        callee: callee,
+                        has_receiver: has_receiver,
+                        receiver: receiver,
+                        arg_base: ab,
+                        argc: ac,
+                        offset: off
+                    }
+                },
                 Step::Return { value as fn_val } -> {
                     let call_builtin: |builtins|::BuiltinKind = match fn_val {
                         |primitive|::Value::Builtin { kind as bk } -> |builtins|::builtin_to_call_kind(bk),
@@ -5845,6 +6133,53 @@ machine destruct_write_lref(
             match lref_obj {
                 |primitive|::Value::Object { id } ->
                     match |heap|::object_set_prop(@mutable env.heap, id, @env_units[key_start..key_stop], saved_val) {
+                        |heap|::PropSetResult::Ready -> Step::ContinueFrame,
+                        |heap|::PropSetResult::Setter { setter } -> {
+                            let arg_base: u64 = $call_arg_count;
+                            match arg_base >= call_args.length {
+                                true -> Step::Stop { result: Result::Limit },
+                                false -> {
+                                    call_args[arg_base] = saved_val;
+                                    $call_arg_count = arg_base + 1;
+                                    $cursor = base;
+                                    match invoke_accessor_step(
+                                            env,
+                                            env_units,
+                                            setter,
+                                            lref_obj,
+                                            call_args,
+                                            call_arg_count,
+                                            arg_base,
+                                            1,
+                                            units,
+                                            cursor,
+                                            base,
+                                            offset,
+                                            true
+                                        ) {
+                                        Step::SuspendKeepFrame { callee, has_receiver, receiver, arg_base as ab, argc, offset as off } ->
+                                            Step::SuspendKeepFrame {
+                                                callee: callee,
+                                                has_receiver: has_receiver,
+                                                receiver: receiver,
+                                                arg_base: ab,
+                                                argc: argc,
+                                                offset: off
+                                            },
+                                        Step::Return { value as _ } -> {
+                                            $cursor = base;
+                                            Step::ContinueFrame
+                                        },
+                                        other -> other
+                                    }
+                                }
+                            }
+                        },
+                        |heap|::PropSetResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |heap|::PropSetResult::Limit -> Step::Stop { result: Result::Limit }
+                    },
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                    match |heap|::func_set_prop(@mutable env.heap, fn_id, @env_units[key_start..key_stop], saved_val) {
                         |heap|::PropSetResult::Ready -> Step::ContinueFrame,
                         |heap|::PropSetResult::Setter { setter } -> {
                             let arg_base: u64 = $call_arg_count;
@@ -7966,7 +8301,7 @@ machine resume<const Read: |text|::Decode>(
                         Frame::SetterReturn { .. } -> limit,
                         Frame::DestructArray { .. } -> limit,
                         Frame::DestructObject { .. } -> limit,
-                        Frame::ObjectStatic { parent as _, base, obj_id, prop_index, count, prop_node } ->
+                        Frame::ObjectStatic { parent as _, base, obj_id, prop_index, count, prop_node, kind } ->
                             match prop_index >= count || prop_node >= nodes.length {
                                 true -> limit,
                                 false -> {
@@ -7987,7 +8322,14 @@ machine resume<const Read: |text|::Decode>(
                                                                 |bindings|::ReadResult::Unsupported ->
                                                                     Step::Stop { result: Result::Unsupported { offset: pnode.start } },
                                                                 |bindings|::ReadResult::Value { value as saved_val } ->
-                                                                    match |heap|::object_set(@mutable env.heap, obj_id, @kbuf[..klen], saved_val) {
+                                                                    match define_object_literal_prop(
+                                                                            env,
+                                                                            @env_units[..],
+                                                                            obj_id,
+                                                                            @kbuf[..klen],
+                                                                            saved_val,
+                                                                            kind
+                                                                        ) {
                                                                         |heap|::Outcome::Limit -> limit,
                                                                         |heap|::Outcome::Unsupported ->
                                                                             Step::Stop { result: Result::Unsupported { offset: pnode.start } },
@@ -8003,7 +8345,7 @@ machine resume<const Read: |text|::Decode>(
                                     }
                                 }
                             },
-                        Frame::ObjectCompKey { parent as _, base, obj_id, prop_index, count, prop_node } ->
+                        Frame::ObjectCompKey { parent as _, base, obj_id, prop_index, count, prop_node, kind } ->
                             match prop_node == 0 || prop_node >= index {
                                 true -> limit,
                                 false -> {
@@ -8027,7 +8369,8 @@ machine resume<const Read: |text|::Decode>(
                                                                         prop_index: prop_index,
                                                                         count: count,
                                                                         key_start: ks,
-                                                                        key_stop: ke
+                                                                        key_stop: ke,
+                                                                        kind: kind
                                                                     };
                                                                     Step::Enter { index: prop_node - 1 }
                                                                 },
@@ -8040,7 +8383,7 @@ machine resume<const Read: |text|::Decode>(
                                     }
                                 }
                             },
-                        Frame::ObjectCompVal { parent as _, base, obj_id, prop_index, count, key_start, key_stop } ->
+                        Frame::ObjectCompVal { parent as _, base, obj_id, prop_index, count, key_start, key_stop, kind } ->
                             match prop_index >= count || key_start > key_stop || key_stop > env_units.length {
                                 true -> limit,
                                 false ->
@@ -8048,7 +8391,7 @@ machine resume<const Read: |text|::Decode>(
                                         |bindings|::ReadResult::Limit -> limit,
                                         |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                         |bindings|::ReadResult::Value { value as saved_val } ->
-                                            match |heap|::object_set(@mutable env.heap, obj_id, @env_units[key_start..key_stop], saved_val) {
+                                            match define_object_literal_prop(env, @env_units[..], obj_id, @env_units[key_start..key_stop], saved_val, kind) {
                                                 |heap|::Outcome::Limit -> limit,
                                                 |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                                 |heap|::Outcome::Ready -> {
@@ -8143,7 +8486,7 @@ machine resume<const Read: |text|::Decode>(
                                                 false -> {
                                                     let mraw: @[u8] = @source[tnode.start..tnode.stop];
                                                     match value {
-                                                        |primitive|::Value::Object { id } -> {
+                                                        |primitive|::Value::Object { .. } -> {
                                                             mutable kbuf: [u16; 64];
                                                             match decode_member_key(mraw, @mutable kbuf[..]) {
                                                                 |heap|::KeyBufResult::Limit -> limit,
@@ -8156,7 +8499,36 @@ machine resume<const Read: |text|::Decode>(
                                                                             apply_object_update(
                                                                                 env,
                                                                                 env_units,
-                                                                                id,
+                                                                                value,
+                                                                                @kbuf[..klen],
+                                                                                op,
+                                                                                is_prefix,
+                                                                                frame,
+                                                                                index,
+                                                                                call_args,
+                                                                                call_arg_count,
+                                                                                units,
+                                                                                cursor,
+                                                                                base,
+                                                                                node.start
+                                                                            )
+                                                                    }
+                                                            }
+                                                        },
+                                                        |primitive|::Value::Function { .. } -> {
+                                                            mutable kbuf: [u16; 64];
+                                                            match decode_member_key(mraw, @mutable kbuf[..]) {
+                                                                |heap|::KeyBufResult::Limit -> limit,
+                                                                |heap|::KeyBufResult::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: tnode.start } },
+                                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                                    match klen > kbuf.length {
+                                                                        true -> limit,
+                                                                        false ->
+                                                                            apply_object_update(
+                                                                                env,
+                                                                                env_units,
+                                                                                value,
                                                                                 @kbuf[..klen],
                                                                                 op,
                                                                                 is_prefix,
@@ -8200,7 +8572,7 @@ machine resume<const Read: |text|::Decode>(
                         Frame::UpdateKey { parent as _, base, obj, target_node as _ } -> {
                             let is_prefix: bool8 = node.form in |tree|::Form::UpdatePrefix;
                             match obj {
-                                |primitive|::Value::Object { id } -> {
+                                |primitive|::Value::Object { .. } -> {
                                     mutable kbuf: [u16; 64];
                                     match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
                                         |heap|::KeyBufResult::Limit -> limit,
@@ -8212,7 +8584,35 @@ machine resume<const Read: |text|::Decode>(
                                                     apply_object_update(
                                                         env,
                                                         env_units,
-                                                        id,
+                                                        obj,
+                                                        @kbuf[..klen],
+                                                        op,
+                                                        is_prefix,
+                                                        frame,
+                                                        index,
+                                                        call_args,
+                                                        call_arg_count,
+                                                        units,
+                                                        cursor,
+                                                        base,
+                                                        node.start
+                                                    )
+                                            }
+                                    }
+                                },
+                                |primitive|::Value::Function { .. } -> {
+                                    mutable kbuf: [u16; 64];
+                                    match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                        |heap|::KeyBufResult::Limit -> limit,
+                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                            match klen > kbuf.length {
+                                                true -> limit,
+                                                false ->
+                                                    apply_object_update(
+                                                        env,
+                                                        env_units,
+                                                        obj,
                                                         @kbuf[..klen],
                                                         op,
                                                         is_prefix,
@@ -8235,7 +8635,7 @@ machine resume<const Read: |text|::Decode>(
                                 _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
                             }
                         },
-                        Frame::UpdateObjGetDone { parent as _, base, obj_id, key_start, key_stop } -> {
+                        Frame::UpdateObjGetDone { parent as _, base, target, key_start, key_stop } -> {
                             let is_prefix: bool8 = node.form in |tree|::Form::UpdatePrefix;
                             let upd: UpdateNum = apply_update_num(value, op, is_prefix, @units[..]);
                             match upd.ok {
@@ -8245,7 +8645,7 @@ machine resume<const Read: |text|::Decode>(
                                     write_object_prop_returning(
                                         env,
                                         env_units,
-                                        obj_id,
+                                        target,
                                         key_start,
                                         key_stop,
                                         upd.new_val,
@@ -8377,7 +8777,19 @@ machine resume<const Read: |text|::Decode>(
                                                 true -> limit,
                                                 false -> {
                                                     $cursor = base;
-                                                    read_function_prop(env, @env_units[..], obj, @kbuf[..klen], units, cursor, node.start)
+                                                    read_function_prop(
+                                                        env,
+                                                        env_units,
+                                                        obj,
+                                                        @kbuf[..klen],
+                                                        call_args,
+                                                        call_arg_count,
+                                                        units,
+                                                        cursor,
+                                                        base,
+                                                        node.start,
+                                                        false
+                                                    )
                                                 }
                                             }
                                     }
@@ -8561,7 +8973,7 @@ machine resume<const Read: |text|::Decode>(
                                                                                                 op,
                                                                                                 index,
                                                                                                 base,
-                                                                                                id,
+                                                                                                value,
                                                                                                 ks,
                                                                                                 ke,
                                                                                                 frame,
@@ -8620,37 +9032,30 @@ machine resume<const Read: |text|::Decode>(
                                                                                 false -> Step::Stop { result: Result::Unsupported { offset: node.start } }
                                                                             },
                                                                         _ ->
-                                                                            match |heap|::func_ensure_own_props_obj(@mutable env.heap, id) {
-                                                                                |heap|::AllocResult::Limit -> limit,
-                                                                                |heap|::AllocResult::Ready { id as own_id } ->
-                                                                                    match save_key_units(env, env_units, @kbuf[..klen]) {
-                                                                                        |bindings|::ReadResult::Value { value as saved_key } ->
-                                                                                            match saved_key {
-                                                                                                |primitive|::Value::String { start as ks, stop as ke } ->
-                                                                                                    prepare_obj_assign_rhs(
-                                                                                                        env,
-                                                                                                        env_units,
-                                                                                                        op,
-                                                                                                        index,
-                                                                                                        base,
-                                                                                                        own_id,
-                                                                                                        ks,
-                                                                                                        ke,
-                                                                                                        frame,
-                                                                                                        call_args,
-                                                                                                        call_arg_count,
-                                                                                                        units,
-                                                                                                        cursor,
-                                                                                                        node.start
-                                                                                                    ),
-                                                                                                _ ->
-                                                                                                    Step::Stop {
-                                                                                                        result: Result::Unsupported { offset: node.start }
-                                                                                                    }
-                                                                                            },
-                                                                                        |bindings|::ReadResult::Limit -> limit,
+                                                                            match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                                                |bindings|::ReadResult::Value { value as saved_key } ->
+                                                                                    match saved_key {
+                                                                                        |primitive|::Value::String { start as ks, stop as ke } ->
+                                                                                            prepare_obj_assign_rhs(
+                                                                                                env,
+                                                                                                env_units,
+                                                                                                op,
+                                                                                                index,
+                                                                                                base,
+                                                                                                value,
+                                                                                                ks,
+                                                                                                ke,
+                                                                                                frame,
+                                                                                                call_args,
+                                                                                                call_arg_count,
+                                                                                                units,
+                                                                                                cursor,
+                                                                                                node.start
+                                                                                            ),
                                                                                         _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
-                                                                                    }
+                                                                                    },
+                                                                                |bindings|::ReadResult::Limit -> limit,
+                                                                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
                                                                             }
                                                                     }
                                                             }
@@ -8712,7 +9117,7 @@ machine resume<const Read: |text|::Decode>(
                                         false -> prepare_prop_assign_rhs(env, @env_units[..], op, index, base, id, key_kind, frame, units, cursor, node.start)
                                     }
                                 },
-                                |primitive|::Value::Object { id } -> {
+                                |primitive|::Value::Object { .. } -> {
                                     mutable kbuf: [u16; 64];
                                     match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
                                         |heap|::KeyBufResult::Limit -> limit,
@@ -8732,7 +9137,7 @@ machine resume<const Read: |text|::Decode>(
                                                                         op,
                                                                         index,
                                                                         base,
-                                                                        id,
+                                                                        obj,
                                                                         ks,
                                                                         ke,
                                                                         frame,
@@ -8770,34 +9175,30 @@ machine resume<const Read: |text|::Decode>(
                                                     },
                                                 _ -> {
                                                     $cursor = base;
-                                                    match |heap|::func_ensure_own_props_obj(@mutable env.heap, id) {
-                                                        |heap|::AllocResult::Limit -> limit,
-                                                        |heap|::AllocResult::Ready { id as own_id } ->
-                                                            match save_key_units(env, env_units, @kbuf[..klen]) {
-                                                                |bindings|::ReadResult::Value { value as saved_key } ->
-                                                                    match saved_key {
-                                                                        |primitive|::Value::String { start as ks, stop as ke } ->
-                                                                            prepare_obj_assign_rhs(
-                                                                                env,
-                                                                                env_units,
-                                                                                op,
-                                                                                index,
-                                                                                base,
-                                                                                own_id,
-                                                                                ks,
-                                                                                ke,
-                                                                                frame,
-                                                                                call_args,
-                                                                                call_arg_count,
-                                                                                units,
-                                                                                cursor,
-                                                                                node.start
-                                                                            ),
-                                                                        _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
-                                                                    },
-                                                                |bindings|::ReadResult::Limit -> limit,
+                                                    match save_key_units(env, env_units, @kbuf[..klen]) {
+                                                        |bindings|::ReadResult::Value { value as saved_key } ->
+                                                            match saved_key {
+                                                                |primitive|::Value::String { start as ks, stop as ke } ->
+                                                                    prepare_obj_assign_rhs(
+                                                                        env,
+                                                                        env_units,
+                                                                        op,
+                                                                        index,
+                                                                        base,
+                                                                        obj,
+                                                                        ks,
+                                                                        ke,
+                                                                        frame,
+                                                                        call_args,
+                                                                        call_arg_count,
+                                                                        units,
+                                                                        cursor,
+                                                                        node.start
+                                                                    ),
                                                                 _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
-                                                            }
+                                                            },
+                                                        |bindings|::ReadResult::Limit -> limit,
+                                                        _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
                                                     }
                                                 }
                                             }
@@ -8832,7 +9233,7 @@ machine resume<const Read: |text|::Decode>(
                                 _ -> computed
                             }
                         },
-                        Frame::ObjAssignGetDone { parent as _, base, obj_id, key_start, key_stop } ->
+                        Frame::ObjAssignGetDone { parent as _, base, target, key_start, key_stop } ->
                             match op == "&&=" || op == "||=" || op == "??=" {
                                 true -> {
                                     let keep: bool8 = match {
@@ -8847,7 +9248,7 @@ machine resume<const Read: |text|::Decode>(
                                             $frame = Frame::ObjAssignRhs {
                                                 parent: index,
                                                 base: base,
-                                                obj_id: obj_id,
+                                                target: target,
                                                 key_start: key_start,
                                                 key_stop: key_stop,
                                                 compound: false,
@@ -8861,7 +9262,7 @@ machine resume<const Read: |text|::Decode>(
                                     $frame = Frame::ObjAssignRhs {
                                         parent: index,
                                         base: base,
-                                        obj_id: obj_id,
+                                        target: target,
                                         key_start: key_start,
                                         key_stop: key_stop,
                                         compound: true,
@@ -8870,7 +9271,7 @@ machine resume<const Read: |text|::Decode>(
                                     Step::Enter { index: index - 1 }
                                 }
                             },
-                        Frame::ObjAssignRhs { parent as _, base, obj_id, key_start, key_stop, compound as is_compound, left } -> {
+                        Frame::ObjAssignRhs { parent as _, base, target, key_start, key_stop, compound as is_compound, left } -> {
                             let computed: Step = match is_compound {
                                 true -> compound(op, left, value, units, cursor, base, node.start),
                                 false -> Step::Return { value: value }
@@ -8880,7 +9281,7 @@ machine resume<const Read: |text|::Decode>(
                                     write_object_prop(
                                         env,
                                         env_units,
-                                        obj_id,
+                                        target,
                                         key_start,
                                         key_stop,
                                         result_value,
@@ -9520,7 +9921,19 @@ machine resume<const Read: |text|::Decode>(
                                                         true -> limit,
                                                         false -> {
                                                             $cursor = base;
-                                                            read_function_prop(env, @env_units[..], value, @kbuf[..klen], units, cursor, node.start)
+                                                            read_function_prop(
+                                                                env,
+                                                                env_units,
+                                                                value,
+                                                                @kbuf[..klen],
+                                                                call_args,
+                                                                call_arg_count,
+                                                                units,
+                                                                cursor,
+                                                                base,
+                                                                node.start,
+                                                                false
+                                                            )
                                                         }
                                                     }
                                             }

@@ -1214,12 +1214,23 @@ support nested ES6 array and object destructuring binding patterns:
     updates (`++`/`--`), method calls, `super` property lookups, prototype
     inheritance (including inherited setters on non-extensible receivers), and
     object/array assignment destructuring. `Object.freeze` and `Object.isFrozen`
-    follow ECMA-262 accessor semantics. Synchronous internal readers
-    (`Object.values`, `Object.entries`, `Object.assign`, `JSON.stringify`,
-    object spread/rest, declaration destructuring `let { a } = o`, and accessor
-    properties on the `props` map passed to `Object.defineProperties`) fail
-    closed on accessors; object/class literal `get`/`set` syntax remains a
-    separate parser slice.
+    follow ECMA-262 accessor semantics. Object literal shorthand methods
+    (`{ m() {} }`, quoted, numeric, and computed `[k]() {}`) and `get`/`set`
+    accessors (static, quoted, numeric, and computed `[k]`), plus ES6 class
+    prototype and `static` `get`/`set` accessors, are parsed with ECMA-262 early
+    syntax errors (zero parameters for getters, one non-rest parameter for
+    setters, unique formal parameters and directive-prologue checks on methods,
+    forbidden `get`/`set constructor` and `static get`/`set prototype`) and
+    installed with spec-mandated descriptors (`enumerable: true` on object
+    literals, `enumerable: false` on classes), `[[HomeObject]]` for `super`
+    lookups, and non-constructible method metadata. Class static accessors
+    support dot/bracket reads and writes, compound/update operations, method
+    calls on getter-returned functions, inheritance, and assignment
+    destructuring; `Object.getOwnPropertyDescriptor` also inspects own function
+    properties. Synchronous internal readers (`Object.values`, `Object.entries`,
+    `Object.assign`, `JSON.stringify`, object spread/rest, declaration
+    destructuring `let { a } = o`, and accessor properties on the `props` map
+    passed to `Object.defineProperties`) still fail closed on accessors.
   - `Object.preventExtensions`, `Object.isExtensible`, `Object.seal`,
     `Object.isSealed`, `Object.freeze`, and `Object.isFrozen` enforce object
     integrity transitions and follow ES6+ primitive semantics.
