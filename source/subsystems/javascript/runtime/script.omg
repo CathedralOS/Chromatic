@@ -382,6 +382,8 @@ data DestructFrame [copy] {
 }
 
 data KeySpan [copy] {
+    is_sym: bool8;
+    sym_id: u64;
     start: u64;
     stop: u64;
 }
@@ -723,7 +725,7 @@ machine record_excluded_key(
                     match value {
                         |primitive|::Value::String { start, stop } -> {
                             let slot: u64 = destruct.excluded_count;
-                            destruct.excluded[slot] = KeySpan { start: start, stop: stop };
+                            destruct.excluded[slot] = KeySpan { is_sym: false, sym_id: 0, start: start, stop: stop };
                             destruct.excluded_count = slot + 1;
                             |bindings|::Outcome::Ready
                         },
@@ -732,6 +734,24 @@ machine record_excluded_key(
                 |bindings|::ReadResult::Unsupported -> |bindings|::Outcome::Unsupported,
                 |bindings|::ReadResult::Limit -> |bindings|::Outcome::Limit
             }
+    };
+    outcome
+}
+
+machine record_excluded_sym(
+    destruct: @mutable DestructStack,
+    sym_id: u64
+) -> |bindings|::Outcome
+    reaches none
+{
+    let outcome: |bindings|::Outcome = match destruct.excluded_count >= destruct.excluded.length {
+        true -> |bindings|::Outcome::Limit,
+        false -> {
+            let slot: u64 = destruct.excluded_count;
+            destruct.excluded[slot] = KeySpan { is_sym: true, sym_id: sym_id, start: 0, stop: 0 };
+            destruct.excluded_count = slot + 1;
+            |bindings|::Outcome::Ready
+        }
     };
     outcome
 }
@@ -751,7 +771,7 @@ machine is_key_excluded(
         true -> false,
         false -> {
             let span: KeySpan = excluded[index];
-            let matched: bool8 = match span.start <= span.stop && span.stop <= env_units.length && span.stop - span.start == key.length {
+            let matched: bool8 = match !span.is_sym && span.start <= span.stop && span.stop <= env_units.length && span.stop - span.start == key.length {
                 true -> |heap|::units_eq(@env_units[span.start..span.stop], key, 0),
                 false -> false
             };
@@ -762,6 +782,62 @@ machine is_key_excluded(
         }
     };
     found
+}
+
+machine is_sym_excluded(
+    excluded: @[KeySpan],
+    index: u64,
+    stop: u64,
+    sym_id: u64
+) -> bool8
+    requires index <= stop, stop <= excluded.length
+    terminates by stop - index
+    reaches none
+{
+    let found: bool8 = match index == stop {
+        true -> false,
+        false -> {
+            let span: KeySpan = excluded[index];
+            match span.is_sym && span.sym_id == sym_id {
+                true -> true,
+                false -> is_sym_excluded(excluded, index + 1, stop, sym_id)
+            }
+        }
+    };
+    found
+}
+
+machine read_destruct_sym_prop(
+    env: @|bindings|::Environment,
+    target: |primitive|::Value,
+    sym_id: u64
+) -> |bindings|::ReadResult
+    reaches none
+{
+    let empty_k: [u16; 0] = [];
+    let res: |bindings|::ReadResult = match target {
+        |primitive|::Value::Object { id } ->
+            match |heap|::object_get_prop_k(@env.heap, id, true, sym_id, @empty_k[..]) {
+                |heap|::PropGetResult::Value { value } -> |bindings|::ReadResult::Value { value: value },
+                |heap|::PropGetResult::Getter { getter as _ } -> |bindings|::ReadResult::Unsupported,
+                |heap|::PropGetResult::Unsupported -> |bindings|::ReadResult::Unsupported,
+                |heap|::PropGetResult::Limit -> |bindings|::ReadResult::Limit
+            },
+        |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+            match |heap|::func_get_prop_ex_k(@env.heap, fn_id, true, sym_id, @empty_k[..]) {
+                |heap|::PropGetResult::Value { value } -> |bindings|::ReadResult::Value { value: value },
+                |heap|::PropGetResult::Getter { getter as _ } -> |bindings|::ReadResult::Unsupported,
+                |heap|::PropGetResult::Unsupported -> |bindings|::ReadResult::Unsupported,
+                |heap|::PropGetResult::Limit -> |bindings|::ReadResult::Limit
+            },
+        |primitive|::Value::Array { id as _ } -> |bindings|::ReadResult::Value { value: |primitive|::Value::Undefined },
+        |primitive|::Value::String { start as _, stop as _ } -> |bindings|::ReadResult::Value { value: |primitive|::Value::Undefined },
+        |primitive|::Value::Boolean { flag as _ } -> |bindings|::ReadResult::Value { value: |primitive|::Value::Undefined },
+        |primitive|::Value::Number { number as _ } -> |bindings|::ReadResult::Value { value: |primitive|::Value::Undefined },
+        |primitive|::Value::Symbol { id as _ } -> |bindings|::ReadResult::Value { value: |primitive|::Value::Undefined },
+        _ -> |bindings|::ReadResult::Unsupported
+    };
+    res
 }
 
 machine read_destruct_prop(
@@ -935,40 +1011,64 @@ machine copy_object_rest_slots(
         true -> |heap|::Outcome::Ready,
         false -> {
             let slot: u64 = slots[index];
-            mutable kbuf: [u16; 256];
-            match |heap|::object_prop_key(heap, slot, @mutable kbuf[..]) {
-                |heap|::KeyBufResult::Ready { count as klen } ->
-                    match klen <= kbuf.length {
-                        false -> |heap|::Outcome::Limit,
-                        true ->
-                            match is_key_excluded(env_units, excluded, excluded_base, excluded_count, @kbuf[..klen]) {
-                                true -> copy_object_rest_slots(heap, env_units, excluded, excluded_base, excluded_count, out_id, slots, index + 1, count),
-                                false ->
-                                    match |heap|::object_prop_is_accessor(heap, slot) {
-                                        true -> |heap|::Outcome::Unsupported,
-                                        false -> {
-                                            let val: |primitive|::Value = |heap|::object_prop_value(heap, slot);
-                                            match |heap|::object_set(heap, out_id, @kbuf[..klen], val) {
-                                                |heap|::Outcome::Ready ->
-                                                    copy_object_rest_slots(
-                                                        heap,
-                                                        env_units,
-                                                        excluded,
-                                                        excluded_base,
-                                                        excluded_count,
-                                                        out_id,
-                                                        slots,
-                                                        index + 1,
-                                                        count
-                                                    ),
-                                                other -> other
-                                            }
-                                        }
+            match |heap|::object_prop_is_symbol(heap, slot) {
+                true -> {
+                    let sym_id: u64 = |heap|::object_prop_sym_id(heap, slot);
+                    match is_sym_excluded(excluded, excluded_base, excluded_count, sym_id) {
+                        true -> copy_object_rest_slots(heap, env_units, excluded, excluded_base, excluded_count, out_id, slots, index + 1, count),
+                        false ->
+                            match |heap|::object_prop_is_accessor(heap, slot) {
+                                true -> |heap|::Outcome::Unsupported,
+                                false -> {
+                                    let val: |primitive|::Value = |heap|::object_prop_value(heap, slot);
+                                    let empty_k: [u16; 0] = [];
+                                    match |heap|::object_set_attr_k(heap, out_id, true, sym_id, @empty_k[..], val, true) {
+                                        |heap|::Outcome::Ready ->
+                                            copy_object_rest_slots(heap, env_units, excluded, excluded_base, excluded_count, out_id, slots, index + 1, count),
+                                        other -> other
                                     }
+                                }
                             }
-                    },
-                |heap|::KeyBufResult::Unsupported -> |heap|::Outcome::Unsupported,
-                |heap|::KeyBufResult::Limit -> |heap|::Outcome::Limit
+                    }
+                },
+                false -> {
+                    mutable kbuf: [u16; 256];
+                    match |heap|::object_prop_key(heap, slot, @mutable kbuf[..]) {
+                        |heap|::KeyBufResult::Ready { count as klen } ->
+                            match klen <= kbuf.length {
+                                false -> |heap|::Outcome::Limit,
+                                true ->
+                                    match is_key_excluded(env_units, excluded, excluded_base, excluded_count, @kbuf[..klen]) {
+                                        true ->
+                                            copy_object_rest_slots(heap, env_units, excluded, excluded_base, excluded_count, out_id, slots, index + 1, count),
+                                        false ->
+                                            match |heap|::object_prop_is_accessor(heap, slot) {
+                                                true -> |heap|::Outcome::Unsupported,
+                                                false -> {
+                                                    let val: |primitive|::Value = |heap|::object_prop_value(heap, slot);
+                                                    match |heap|::object_set(heap, out_id, @kbuf[..klen], val) {
+                                                        |heap|::Outcome::Ready ->
+                                                            copy_object_rest_slots(
+                                                                heap,
+                                                                env_units,
+                                                                excluded,
+                                                                excluded_base,
+                                                                excluded_count,
+                                                                out_id,
+                                                                slots,
+                                                                index + 1,
+                                                                count
+                                                            ),
+                                                        other -> other
+                                                    }
+                                                }
+                                            }
+                                    }
+                            },
+                        |heap|::KeyBufResult::Unsupported -> |heap|::Outcome::Unsupported,
+                        |heap|::KeyBufResult::Limit -> |heap|::Outcome::Limit
+                    }
+                }
             }
         }
     };
@@ -1072,17 +1172,34 @@ machine destruct_object_rest(
                         |primitive|::Value::Object { id } -> {
                             mutable slots: [u64; 512];
                             let cnt: u64 = |heap|::object_ordered_slots(@env.heap, id, @mutable slots[..]);
-                            copy_object_rest_slots(
-                                @mutable env.heap,
-                                env_units,
-                                @destruct.excluded[..],
-                                excluded_base,
-                                destruct.excluded_count,
-                                out_id,
-                                @slots[..],
-                                0,
-                                cnt
-                            )
+                            match copy_object_rest_slots(
+                                    @mutable env.heap,
+                                    env_units,
+                                    @destruct.excluded[..],
+                                    excluded_base,
+                                    destruct.excluded_count,
+                                    out_id,
+                                    @slots[..],
+                                    0,
+                                    cnt
+                                ) {
+                                |heap|::Outcome::Ready -> {
+                                    mutable sym_slots: [u64; 128];
+                                    let scnt: u64 = |heap|::object_symbol_slots(@env.heap, id, false, @mutable sym_slots[..]);
+                                    copy_object_rest_slots(
+                                        @mutable env.heap,
+                                        env_units,
+                                        @destruct.excluded[..],
+                                        excluded_base,
+                                        destruct.excluded_count,
+                                        out_id,
+                                        @sym_slots[..],
+                                        0,
+                                        scnt
+                                    )
+                                },
+                                other -> other
+                            }
                         },
                         |primitive|::Value::Array { id } ->
                             match |heap|::array_len_u64(@env.heap, id) {
@@ -1483,6 +1600,11 @@ machine strict_equal_saved(
                         true -> units_equal(@env_units[left_start..left_stop], @units[right_start..right_stop], 0),
                         false -> false
                     },
+                _ -> false
+            },
+        |primitive|::Value::Symbol { id as lid } ->
+            match current {
+                |primitive|::Value::Symbol { id as rid } -> lid == rid,
                 _ -> false
             },
         |primitive|::Value::Function { pc as _, env_id as _, id as lid } ->
@@ -2553,10 +2675,27 @@ machine complete_expr(
                             match cur_frame {
                                 DestructFrame::Object { target, excluded_base as _ } -> {
                                     mutable kbuf: [u16; 256];
-                                    match |heap|::to_property_key(current, @units[expr_unit_base..], @mutable kbuf[..]) {
-                                        |heap|::KeyBufResult::Limit -> limit,
-                                        |heap|::KeyBufResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
-                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                    match |heap|::to_prop_key(current, @units[expr_unit_base..], @mutable kbuf[..]) {
+                                        |heap|::PropKeyResult::Limit -> limit,
+                                        |heap|::PropKeyResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                        |heap|::PropKeyResult::Symbol { id as sym_id } ->
+                                            match record_excluded_sym(@mutable pools.destruct, sym_id) {
+                                                |bindings|::Outcome::Limit -> limit,
+                                                |bindings|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                                |bindings|::Outcome::Ready ->
+                                                    match read_destruct_sym_prop(env, target, sym_id) {
+                                                        |bindings|::ReadResult::Value { value as prop_val } -> {
+                                                            let vslot: u64 = pools.destruct.val_count;
+                                                            pools.destruct.vals[vslot] = prop_val;
+                                                            pools.destruct.val_count = vslot + 1;
+                                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                                        },
+                                                        |bindings|::ReadResult::Unsupported ->
+                                                            ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                                        |bindings|::ReadResult::Limit -> limit
+                                                    }
+                                            },
+                                        |heap|::PropKeyResult::String { count as klen } ->
                                             match klen > kbuf.length {
                                                 true -> limit,
                                                 false ->
