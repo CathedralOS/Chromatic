@@ -19,7 +19,8 @@ data StepRes [copy] {
 const MAX_DEPTH: u64 = 64;
 
 machine ctx_of(
-    strict: bool8
+    strict: bool8,
+    forbid_await: bool8
 ) -> |words|::Context
     reaches none
 {
@@ -27,8 +28,25 @@ machine ctx_of(
         strict: strict,
         module_code: false,
         yield_parameter: false,
-        await_parameter: false
+        await_parameter: forbid_await
     }
+}
+
+machine is_arguments_name(
+    raw: @[u8],
+    escaped: bool8
+) -> bool8
+    reaches none
+{
+    mutable buffer: [u8; 10];
+    let matched: bool8 = match escaped {
+        false -> raw == "arguments",
+        true -> {
+            let size: u64 = |words|::ascii_value(raw, @mutable buffer[..]);
+            size == 9 && @buffer[..9] == "arguments"
+        }
+    };
+    matched
 }
 
 machine is_template_head(
@@ -280,6 +298,8 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
     pos: u64,
     stop: u64,
     strict: bool8,
+    forbid_arguments: bool8,
+    forbid_await: bool8,
     stack: @mutable [Frame],
     depth: u64,
     mode: Mode,
@@ -306,7 +326,18 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                 depth >= stack.length -> Outcome::Unsupported { offset: tok.start },
                                 _ -> {
                                     stack[depth] = Frame::ArrayElem;
-                                    validate_loop::<Read, Check>(input, tok.next, stop, strict, stack, depth + 1, Mode::Resume, budget - 1)
+                                    validate_loop::<Read, Check>(
+                                        input,
+                                        tok.next,
+                                        stop,
+                                        strict,
+                                        forbid_arguments,
+                                        forbid_await,
+                                        stack,
+                                        depth + 1,
+                                        Mode::Resume,
+                                        budget - 1
+                                    )
                                 }
                             },
                         raw == "{" ->
@@ -315,7 +346,18 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                 depth >= stack.length -> Outcome::Unsupported { offset: tok.start },
                                 _ -> {
                                     stack[depth] = Frame::ObjProp;
-                                    validate_loop::<Read, Check>(input, tok.next, stop, strict, stack, depth + 1, Mode::Resume, budget - 1)
+                                    validate_loop::<Read, Check>(
+                                        input,
+                                        tok.next,
+                                        stop,
+                                        strict,
+                                        forbid_arguments,
+                                        forbid_await,
+                                        stack,
+                                        depth + 1,
+                                        Mode::Resume,
+                                        budget - 1
+                                    )
                                 }
                             },
                         raw == "(" ->
@@ -328,6 +370,8 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                         tok.next,
                                         stop,
                                         strict,
+                                        forbid_arguments,
+                                        forbid_await,
                                         stack,
                                         depth + 1,
                                         Mode::Target { allow_pattern: false },
@@ -339,10 +383,11 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                             match tok.kind {
                                 |lex|::Kind::Identifier { escaped } -> {
                                     let word: |words|::Class = |words|::classify(raw, escaped);
-                                    let ctx: |words|::Context = ctx_of(strict);
+                                    let ctx: |words|::Context = ctx_of(strict, forbid_await);
                                     let is_this: bool8 = !escaped && raw == "this";
-                                    let valid_ref: bool8 = is_this || |words|::identifier_reference(word, ctx);
-                                    let valid_bind: bool8 = !is_this && |words|::binding_identifier(word, ctx);
+                                    let blocked_args: bool8 = forbid_arguments && is_arguments_name(raw, escaped);
+                                    let valid_ref: bool8 = !blocked_args && (is_this || |words|::identifier_reference(word, ctx));
+                                    let valid_bind: bool8 = !blocked_args && !is_this && |words|::binding_identifier(word, ctx);
                                     match valid_ref {
                                         false -> Outcome::Invalid { offset: tok.start },
                                         true -> {
@@ -359,7 +404,8 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                             );
                                             match (after.outcome in Outcome::Valid) && after.pos <= stop {
                                                 true -> validate_loop::<Read,
-                                                Check>(input, after.pos, stop, strict, stack, depth, Mode::Resume, budget - 1), false -> after.outcome
+                                                Check>(input, after.pos, stop, strict, forbid_arguments, forbid_await, stack, depth, Mode::Resume, budget - 1), false ->
+                                                    after.outcome
                                             }
                                         }
                                     }
@@ -398,7 +444,8 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                             );
                             match (after.outcome in Outcome::Valid) && after.pos <= stop {
                                 true -> validate_loop::<Read,
-                                Check>(input, after.pos, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), false -> after.outcome
+                                Check>(input, after.pos, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), false ->
+                                    after.outcome
                             }
                         }
                     }
@@ -409,14 +456,37 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                     match {
                         tok.next <= pos || tok.next > stop || (tok.kind in |lex|::Kind::End) -> Outcome::Invalid { offset: tok.start },
                         raw == "]" -> validate_loop::<Read,
-                        Check>(input, tok.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), raw == "," -> validate_loop::<Read,
-                        Check>(input, tok.next, stop, strict, stack, depth, Mode::Resume, budget - 1), raw == "..." -> {
+                        Check>(input, tok.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), raw == "," ->
+                            validate_loop::<Read,
+                        Check>(input, tok.next, stop, strict, forbid_arguments, forbid_await, stack, depth, Mode::Resume, budget - 1), raw == "..." -> {
                             stack[depth - 1] = Frame::ArrayAfterRest;
-                            validate_loop::<Read, Check>(input, tok.next, stop, strict, stack, depth, Mode::Target { allow_pattern: true }, budget - 1)
+                            validate_loop::<Read, Check>(
+                                input,
+                                tok.next,
+                                stop,
+                                strict,
+                                forbid_arguments,
+                                forbid_await,
+                                stack,
+                                depth,
+                                Mode::Target { allow_pattern: true },
+                                budget - 1
+                            )
                         },
                         _ -> {
                             stack[depth - 1] = Frame::ArrayAfterElem;
-                            validate_loop::<Read, Check>(input, pos, stop, strict, stack, depth, Mode::Target { allow_pattern: true }, budget - 1)
+                            validate_loop::<Read, Check>(
+                                input,
+                                pos,
+                                stop,
+                                strict,
+                                forbid_arguments,
+                                forbid_await,
+                                stack,
+                                depth,
+                                Mode::Target { allow_pattern: true },
+                                budget - 1
+                            )
                         }
                     }
                 },
@@ -425,7 +495,7 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                     let end_raw: @[u8] = @input[end_tok.start..end_tok.next];
                     match end_tok.next > pos && end_tok.next <= stop && end_raw == "]" {
                         true -> validate_loop::<Read,
-                        Check>(input, end_tok.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), false ->
+                        Check>(input, end_tok.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), false ->
                             Outcome::Invalid { offset: end_tok.start }
                     }
                 },
@@ -436,10 +506,10 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                         sep.next <= pos || sep.next > stop -> Outcome::Invalid { offset: sep.start },
                         sep_raw == "," -> {
                             stack[depth - 1] = Frame::ArrayElem;
-                            validate_loop::<Read, Check>(input, sep.next, stop, strict, stack, depth, Mode::Resume, budget - 1)
+                            validate_loop::<Read, Check>(input, sep.next, stop, strict, forbid_arguments, forbid_await, stack, depth, Mode::Resume, budget - 1)
                         },
                         sep_raw == "]" -> validate_loop::<Read,
-                        Check>(input, sep.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), sep_raw == "=" -> {
+                        Check>(input, sep.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), sep_raw == "=" -> {
                             let skipped: StepRes = skip_expr::<Read, Check>(input, sep.next, stop, strict, 0, 0, 0, 0, 0, true, stop - sep.next + 1);
                             match (skipped.outcome in Outcome::Valid) && skipped.pos <= stop {
                                 false -> skipped.outcome,
@@ -456,10 +526,21 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                         after.next <= skipped.pos || after.next > stop -> Outcome::Invalid { offset: after.start },
                                         after_raw == "," -> {
                                             stack[depth - 1] = Frame::ArrayElem;
-                                            validate_loop::<Read, Check>(input, after.next, stop, strict, stack, depth, Mode::Resume, budget - 1)
+                                            validate_loop::<Read, Check>(
+                                                input,
+                                                after.next,
+                                                stop,
+                                                strict,
+                                                forbid_arguments,
+                                                forbid_await,
+                                                stack,
+                                                depth,
+                                                Mode::Resume,
+                                                budget - 1
+                                            )
                                         },
                                         after_raw == "]" -> validate_loop::<Read,
-                                        Check>(input, after.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), _ ->
+                                        Check>(input, after.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), _ ->
                                             Outcome::Invalid { offset: after.start }
                                     }
                                 }
@@ -474,10 +555,21 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                     match {
                         tok.next <= pos || tok.next > stop || (tok.kind in |lex|::Kind::End) -> Outcome::Invalid { offset: tok.start },
                         raw == "}" -> validate_loop::<Read,
-                        Check>(input, tok.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), raw == "..." -> {
+                        Check>(input, tok.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), raw == "..." -> {
                             // ECMA-262 13.15.5.1: AssignmentRestProperty target MUST NOT be a nested pattern.
                             stack[depth - 1] = Frame::ObjAfterRest;
-                            validate_loop::<Read, Check>(input, tok.next, stop, strict, stack, depth, Mode::Target { allow_pattern: false }, budget - 1)
+                            validate_loop::<Read, Check>(
+                                input,
+                                tok.next,
+                                stop,
+                                strict,
+                                forbid_arguments,
+                                forbid_await,
+                                stack,
+                                depth,
+                                Mode::Target { allow_pattern: false },
+                                budget - 1
+                            )
                         },
                         raw == "[" -> {
                             let key_end: StepRes = skip_expr::<Read, Check>(input, tok.next, stop, strict, 2, 0, 0, 0, 0, true, stop - tok.next + 1);
@@ -500,6 +592,8 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                                 colon.next,
                                                 stop,
                                                 strict,
+                                                forbid_arguments,
+                                                forbid_await,
                                                 stack,
                                                 depth,
                                                 Mode::Target { allow_pattern: true },
@@ -522,6 +616,8 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                         colon.next,
                                         stop,
                                         strict,
+                                        forbid_arguments,
+                                        forbid_await,
                                         stack,
                                         depth,
                                         Mode::Target { allow_pattern: true },
@@ -545,6 +641,8 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                                 sep.next,
                                                 stop,
                                                 strict,
+                                                forbid_arguments,
+                                                forbid_await,
                                                 stack,
                                                 depth,
                                                 Mode::Target { allow_pattern: true },
@@ -553,13 +651,16 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                         },
                                         _ -> {
                                             let word: |words|::Class = |words|::classify(raw, escaped);
-                                            let valid_bind: bool8 = |words|::binding_identifier(word, ctx_of(strict));
+                                            let valid_bind: bool8 = !(forbid_arguments && is_arguments_name(raw, escaped)) && |words|::binding_identifier(
+                                                word,
+                                                ctx_of(strict, forbid_await)
+                                            );
                                             match {
                                                 !valid_bind -> Outcome::Invalid { offset: tok.start },
                                                 sep_raw == "," -> validate_loop::<Read,
-                                                Check>(input, sep.next, stop, strict, stack, depth, Mode::Resume, budget - 1), sep_raw == "}" ->
+                                                Check>(input, sep.next, stop, strict, forbid_arguments, forbid_await, stack, depth, Mode::Resume, budget - 1), sep_raw == "}" ->
                                                     validate_loop::<Read,
-                                                Check>(input, sep.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), sep_raw == "=" -> {
+                                                Check>(input, sep.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), sep_raw == "=" -> {
                                                     let skipped: StepRes = skip_expr::<Read, Check>(
                                                         input,
                                                         sep.next,
@@ -587,9 +688,9 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                                             match {
                                                                 after.next <= skipped.pos || after.next > stop -> Outcome::Invalid { offset: after.start },
                                                                 after_raw == "," -> validate_loop::<Read,
-                                                                Check>(input, after.next, stop, strict, stack, depth, Mode::Resume, budget - 1), after_raw == "}" ->
+                                                                Check>(input, after.next, stop, strict, forbid_arguments, forbid_await, stack, depth, Mode::Resume, budget - 1), after_raw == "}" ->
                                                                     validate_loop::<Read,
-                                                                Check>(input, after.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), _ ->
+                                                                Check>(input, after.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), _ ->
                                                                     Outcome::Invalid { offset: after.start }
                                                             }
                                                         }
@@ -610,7 +711,7 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                     let end_raw: @[u8] = @input[end_tok.start..end_tok.next];
                     match end_tok.next > pos && end_tok.next <= stop && end_raw == "}" {
                         true -> validate_loop::<Read,
-                        Check>(input, end_tok.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), false ->
+                        Check>(input, end_tok.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), false ->
                             Outcome::Invalid { offset: end_tok.start }
                     }
                 },
@@ -621,10 +722,10 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                         sep.next <= pos || sep.next > stop -> Outcome::Invalid { offset: sep.start },
                         sep_raw == "," -> {
                             stack[depth - 1] = Frame::ObjProp;
-                            validate_loop::<Read, Check>(input, sep.next, stop, strict, stack, depth, Mode::Resume, budget - 1)
+                            validate_loop::<Read, Check>(input, sep.next, stop, strict, forbid_arguments, forbid_await, stack, depth, Mode::Resume, budget - 1)
                         },
                         sep_raw == "}" -> validate_loop::<Read,
-                        Check>(input, sep.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), sep_raw == "=" -> {
+                        Check>(input, sep.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), sep_raw == "=" -> {
                             let skipped: StepRes = skip_expr::<Read, Check>(input, sep.next, stop, strict, 1, 0, 0, 0, 0, true, stop - sep.next + 1);
                             match (skipped.outcome in Outcome::Valid) && skipped.pos <= stop {
                                 false -> skipped.outcome,
@@ -641,10 +742,21 @@ machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Looka
                                         after.next <= skipped.pos || after.next > stop -> Outcome::Invalid { offset: after.start },
                                         after_raw == "," -> {
                                             stack[depth - 1] = Frame::ObjProp;
-                                            validate_loop::<Read, Check>(input, after.next, stop, strict, stack, depth, Mode::Resume, budget - 1)
+                                            validate_loop::<Read, Check>(
+                                                input,
+                                                after.next,
+                                                stop,
+                                                strict,
+                                                forbid_arguments,
+                                                forbid_await,
+                                                stack,
+                                                depth,
+                                                Mode::Resume,
+                                                budget - 1
+                                            )
                                         },
                                         after_raw == "}" -> validate_loop::<Read,
-                                        Check>(input, after.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), _ ->
+                                        Check>(input, after.next, stop, strict, forbid_arguments, forbid_await, stack, depth - 1, Mode::Resume, budget - 1), _ ->
                                             Outcome::Invalid { offset: after.start }
                                     }
                                 }
@@ -665,7 +777,9 @@ public machine validate<const Read: |lex|::NameReader, const Check: |names|::Loo
     input: @[u8],
     start: u64,
     stop: u64,
-    strict: bool8
+    strict: bool8,
+    forbid_arguments: bool8,
+    forbid_await: bool8
 ) -> Outcome
     requires start <= stop, stop <= input.length
     reaches none
@@ -676,5 +790,16 @@ public machine validate<const Read: |lex|::NameReader, const Check: |names|::Loo
         false -> 0xffffffffffffffff
     };
     mutable stack: [Frame; 64];
-    validate_loop::<Read, Check>(input, start, stop, strict, @mutable stack[..], 0, Mode::Target { allow_pattern: true }, init_budget)
+    validate_loop::<Read, Check>(
+        input,
+        start,
+        stop,
+        strict,
+        forbid_arguments,
+        forbid_await,
+        @mutable stack[..],
+        0,
+        Mode::Target { allow_pattern: true },
+        init_budget
+    )
 }

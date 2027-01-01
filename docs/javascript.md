@@ -1305,6 +1305,36 @@ support nested ES6 array and object destructuring binding patterns:
     and empty/comma-separated computed keys (`Invalid`), while runtime
     `static ['prototype']()`, TDZ reads (`class C { [C]() {} }`), BigInt
     method names, and object computed keys fail closed as `Unsupported`.
+  - ES2022 public and static class fields and static initialization blocks:
+    class declarations and class expressions support initialized and
+    uninitialized instance fields (`x = expr;`, `y;`), static fields
+    (`static s = expr;`, `static s;`), contextual-keyword field names
+    (`static`, `get`, `set`, `async` including `async\nx = 1` ASI), reserved
+    word, quoted, numeric, and computed / `Symbol` field names (`['constructor']`),
+    automatic semicolon insertion between class elements, and `static { ... }`
+    initialization blocks. Evaluation follows ECMAScript two-phase class
+    definition order: Phase 1 evaluates `extends` and all computed method/field
+    keys in source order with the inner `const` class name in TDZ; Phase 2
+    initializes the inner `const` class name and runs static field initializers
+    and `static { ... }` blocks in exact source order with `this` and
+    `[[HomeObject]]` bound to the constructor (supporting `super.prop`,
+    isolated `var`/`let`/`const`/nested function scopes inside static blocks,
+    and exception unwinding). Instance fields install via
+    `CreateDataPropertyOrThrow` (`writable: true, enumerable: true,
+    configurable: true`, bypassing prototype setters), run before constructor
+    parameter defaults on base classes and immediately after `super()` on
+    derived classes (across explicit, default-derived, and builtin base chains
+    such as `Error`, `Map`, `Set`, and `Object`), and support `super.prop`
+    reads/calls in initializers and arrow functions captured inside them.
+    Early errors reject `constructor`/`'constructor'` fields, `static prototype`
+    fields, `return`/`break`/`continue` in static blocks, `super()` in field
+    initializers or static blocks, `ContainsArguments` (`arguments` in field
+    initializers, static blocks, arrows, and nested class headers), `await`
+    identifiers/bindings in static blocks (`[+Await]`, resetting in nested
+    non-arrow functions and nested field initializers), `get`/`set` field
+    modifiers, and unparenthesized comma initializers (`Invalid`); runtime
+    `static ['prototype']` fields and Phase-1 TDZ reads fail closed as
+    `Unsupported`. Private class elements (`#x`) remain `Unsupported`.
 
 ## Verification
 

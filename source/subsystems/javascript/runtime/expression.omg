@@ -4964,6 +4964,11 @@ machine find_class_ctor(
                         true -> find_class_ctor(pending, span.target, limit),
                         false -> find_class_ctor(pending, idx + 1, limit)
                     },
+                |list|::Kind::ClassStaticBlockEnter ->
+                    match span.target > idx && span.target <= limit {
+                        true -> find_class_ctor(pending, span.target, limit),
+                        false -> find_class_ctor(pending, idx + 1, limit)
+                    },
                 _ -> find_class_ctor(pending, idx + 1, limit)
             }
         }
@@ -4971,6 +4976,8 @@ machine find_class_ctor(
     found
 }
 
+// Report whether a class body requires the resumable VM class-build loop
+// (computed methods, any fields, or any static initialization blocks).
 public machine has_computed_class_method(
     pending: @[|list|::Span],
     idx: u64,
@@ -4986,6 +4993,9 @@ public machine has_computed_class_method(
             let span: |list|::Span = pending[idx];
             match span.kind {
                 |list|::Kind::ClassComputedMethod -> true,
+                |list|::Kind::ClassField -> true,
+                |list|::Kind::ClassComputedField -> true,
+                |list|::Kind::ClassStaticBlockEnter -> true,
                 |list|::Kind::FuncExprEnter ->
                     match span.target > idx && span.target <= limit {
                         true -> has_computed_class_method(pending, span.target, limit),
@@ -5003,13 +5013,156 @@ public machine has_computed_class_method(
     found
 }
 
-machine is_prototype_key(
+public machine find_field_init_pc(
+    pending: @[|list|::Span],
+    idx: u64,
+    limit: u64
+) -> u64
+    requires idx <= limit, limit <= pending.length
+    ensures result <= limit
+    terminates by limit - idx
+    reaches none
+{
+    let found: u64 = match idx < limit {
+        false -> limit,
+        true -> {
+            let span: |list|::Span = pending[idx];
+            match span.kind {
+                |list|::Kind::ClassFieldInit -> idx,
+                |list|::Kind::FuncExprEnter ->
+                    match span.target > idx && span.target <= limit {
+                        true -> find_field_init_pc(pending, span.target, limit),
+                        false -> limit
+                    },
+                |list|::Kind::ClassExprEnter ->
+                    match span.target > idx && span.target <= limit {
+                        true -> find_field_init_pc(pending, span.target, limit),
+                        false -> limit
+                    },
+                _ -> limit
+            }
+        }
+    };
+    found
+}
+
+public machine is_prototype_key(
     key: @[u16]
 ) -> bool8
     reaches none
 {
     key.length == 9 && key[0] == 112 && key[1] == 114 && key[2] == 111 && key[3] == 116 && key[4] == 111 && key[5] == 116 && key[6] == 121 && key[7] == 112
         && key[8] == 101
+}
+
+public machine decode_class_key(
+    raw: @[u8],
+    out: @mutable [u16]
+) -> |heap|::KeyBufResult
+    reaches none
+{
+    decode_static_key::<|text|::defer>(raw, out)
+}
+
+public machine define_class_field_value(
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    is_static: bool8,
+    target_val: |primitive|::Value,
+    ctor_fn_id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key_start: u64,
+    key_stop: u64,
+    value: |primitive|::Value
+) -> |heap|::Outcome
+    reaches none
+{
+    mutable kbuf: [u16; 64];
+    let key_res: |heap|::KeyBufResult = match is_sym {
+        true -> |heap|::KeyBufResult::Ready { count: 0 },
+        false -> |heap|::copy_heap_key(@env.heap, key_start, key_stop, @mutable kbuf[..])
+    };
+    let undef: |primitive|::Value = |primitive|::Value::Undefined;
+    let outcome: |heap|::Outcome = match key_res {
+        |heap|::KeyBufResult::Limit -> |heap|::Outcome::Limit,
+        |heap|::KeyBufResult::Unsupported -> |heap|::Outcome::Unsupported,
+        |heap|::KeyBufResult::Ready { count as klen } ->
+            match klen > kbuf.length {
+                true -> |heap|::Outcome::Limit,
+                false ->
+                    match is_static {
+                        true ->
+                            |heap|::func_define_own_property_k(
+                                @mutable env.heap,
+                                env_units,
+                                ctor_fn_id,
+                                is_sym,
+                                sym_id,
+                                @kbuf[..klen],
+                                true,
+                                value,
+                                true,
+                                true,
+                                false,
+                                undef,
+                                false,
+                                undef,
+                                true,
+                                true,
+                                true,
+                                true
+                            ),
+                        false ->
+                            match target_val {
+                                |primitive|::Value::Object { id as obj_id } ->
+                                    |heap|::object_define_property_k(
+                                        @mutable env.heap,
+                                        env_units,
+                                        obj_id,
+                                        is_sym,
+                                        sym_id,
+                                        @kbuf[..klen],
+                                        true,
+                                        value,
+                                        true,
+                                        true,
+                                        false,
+                                        undef,
+                                        false,
+                                        undef,
+                                        true,
+                                        true,
+                                        true,
+                                        true
+                                    ),
+                                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                                    |heap|::func_define_own_property_k(
+                                        @mutable env.heap,
+                                        env_units,
+                                        fn_id,
+                                        is_sym,
+                                        sym_id,
+                                        @kbuf[..klen],
+                                        true,
+                                        value,
+                                        true,
+                                        true,
+                                        false,
+                                        undef,
+                                        false,
+                                        undef,
+                                        true,
+                                        true,
+                                        true,
+                                        true
+                                    ),
+                                _ -> |heap|::Outcome::Unsupported
+                            }
+                    }
+            }
+    };
+    outcome
 }
 
 public machine attach_one_class_method(
@@ -5419,6 +5572,57 @@ public machine init_class_shell(
         }
     };
     result
+}
+
+// Initialize the inner const class binding inside classScope without exiting classScope,
+// enabling Phase 2 static fields and static initialization blocks to reference ClassName.
+public machine init_class_name_binding(
+    env: @mutable |bindings|::Environment,
+    full_source: @[u8],
+    pending: @[|list|::Span],
+    shell: ClassShell,
+    offset: u64
+) -> Result
+    reaches none
+{
+    let result: Result = match shell.has_name {
+        false -> Result::Ready { value: shell.ctor_val },
+        true ->
+            match shell.class_pc < pending.length && shell.class_pc + 1 < pending.length {
+                false -> Result::Limit,
+                true -> {
+                    let ns: |list|::Span = pending[shell.class_pc + 1];
+                    match ns.stop > ns.start && ns.stop <= full_source.length {
+                        false -> Result::Limit,
+                        true -> {
+                            env.current_env = shell.class_env;
+                            match |bindings|::init_lexical_saved(env, @full_source[ns.start..ns.stop], shell.ctor_val) {
+                                |bindings|::Outcome::Ready -> Result::Ready { value: shell.ctor_val },
+                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: offset },
+                                |bindings|::Outcome::Limit -> Result::Limit
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    result
+}
+
+public machine exit_class_shell(
+    env: @mutable |bindings|::Environment,
+    shell: ClassShell
+)
+    reaches none
+{
+    match shell.has_name {
+        false -> {
+            env.current_env = shell.outer_env;
+        },
+        true -> {
+            |bindings|::exit_env(env, shell.class_env, shell.outer_env, env.count);
+        }
+    };
 }
 
 // Finalize ClassDefinitionEvaluation: initialize inner const class binding and exit classScope.
