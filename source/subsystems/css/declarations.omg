@@ -482,6 +482,35 @@ public machine is_default_object_position(
     |transform|::is_default_origin(origin)
 }
 
+// CSS Sizing Level 4 `aspect-ratio` stored as fixed-point (scale 10000, max 10^9).
+// Degenerate ratios (num == 0 or den == 0) parse validly and behave as `auto`.
+public data AspectRatio [copy] {
+    has_ratio: bool8;
+    auto_flag: bool8;
+    num: u64;
+    den: u64;
+}
+
+public machine default_aspect_ratio(
+) -> AspectRatio
+    reaches none
+{
+    AspectRatio { has_ratio: false, auto_flag: true, num: 0, den: 0 }
+}
+
+data SpecifiedAspectRatio [copy] {
+    case Unset;
+    case Auto;
+    case Ratio(auto_flag: bool8, num: u64, den: u64);
+    case Inherit;
+}
+
+data AspectRatioSlot [copy] {
+    value: SpecifiedAspectRatio;
+    important: bool8;
+    specificity: u64;
+}
+
 data SpecifiedOrder [copy] {
     case Unset;
     case Inherit;
@@ -919,6 +948,7 @@ public data Winners [copy] {
     outline_style: OutlineStyleSlot;
     outline_color: Slot;
     outline_offset: Dimension;
+    aspect_ratio: AspectRatioSlot;
     grid: GridWinners;
     has_custom: bool8;
     has_var: bool8;
@@ -1016,6 +1046,7 @@ public data Style [copy] {
     outline_style: OutlineStyle;
     outline_color: u32;
     outline_offset: i32;
+    aspect_ratio: AspectRatio;
     grid: GridStyle;
 }
 
@@ -4569,6 +4600,316 @@ machine resolve_outline_style(
     }
 }
 
+data RatioNumber [copy] {
+    ok: bool8;
+    value: u64;
+    next: u64;
+}
+
+machine scan_ratio_frac(
+    input: @[u8],
+    index: u64,
+    frac: u64,
+    scale: u64,
+    has_digit: bool8
+) -> RatioNumber
+    requires index <= input.length, frac < 10000, scale <= 1000
+    terminates by input.length - index
+    reaches none
+{
+    let res: RatioNumber = match index == input.length {
+        true -> RatioNumber { ok: has_digit, value: frac, next: index },
+        false -> {
+            let b: u8 = input[index];
+            match b >= 48 && b <= 57 {
+                true -> {
+                    let digit: u64 = (b - 48) as u64;
+                    let next_frac: u64 = match scale > 0 && digit * scale < 10000 - frac {
+                        true -> frac + digit * scale,
+                        false -> frac
+                    };
+                    let next_scale: u64 = match scale > 0 {
+                        true -> scale / 10,
+                        false -> 0
+                    };
+                    scan_ratio_frac(input, index + 1, next_frac, next_scale, true)
+                },
+                false -> RatioNumber { ok: has_digit, value: frac, next: index }
+            }
+        }
+    };
+    res
+}
+
+machine scan_ratio_int(
+    input: @[u8],
+    index: u64,
+    whole: u64,
+    has_digit: bool8
+) -> RatioNumber
+    requires index <= input.length, whole <= 100000
+    terminates by input.length - index
+    reaches none
+{
+    let res: RatioNumber = match index == input.length {
+        true -> RatioNumber { ok: has_digit, value: whole * 10000, next: index },
+        false -> {
+            let b: u8 = input[index];
+            match {
+                b >= 48 && b <= 57 -> {
+                    let digit: u64 = (b - 48) as u64;
+                    match whole > 10000 || (whole == 10000 && digit > 0) {
+                        true -> RatioNumber { ok: false, value: 0, next: index },
+                        false -> scan_ratio_int(input, index + 1, whole * 10 + digit, true)
+                    }
+                },
+                b == 46 -> {
+                    let fr: RatioNumber = scan_ratio_frac(input, index + 1, 0, 1000, has_digit);
+                    match !fr.ok || fr.value >= 10000 || (whole == 100000 && fr.value > 0) {
+                        true -> RatioNumber { ok: false, value: 0, next: fr.next },
+                        false -> RatioNumber { ok: true, value: whole * 10000 + fr.value, next: fr.next }
+                    }
+                },
+                _ -> RatioNumber { ok: has_digit, value: whole * 10000, next: index }
+            }
+        }
+    };
+    res
+}
+
+machine ratio_delim(
+    input: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= input.length
+    reaches none
+{
+    let ok: bool8 = match pos == input.length {
+        true -> true,
+        false -> {
+            let b: u8 = input[pos];
+            b == 32 || b == 9 || b == 10 || b == 12 || b == 13 || b == 47 || b == 33
+        }
+    };
+    ok
+}
+
+machine scan_ratio_number(
+    input: @[u8],
+    start: u64
+) -> RatioNumber
+    requires start <= input.length
+    reaches none
+{
+    let res: RatioNumber = match start == input.length {
+        true -> RatioNumber { ok: false, value: 0, next: start },
+        false -> {
+            let pos: u64 = match input[start] == 43 {
+                true -> start + 1,
+                false -> start
+            };
+            let parsed: RatioNumber = scan_ratio_int(input, pos, 0, false);
+            match parsed.ok && parsed.next <= input.length && ratio_delim(input, parsed.next) {
+                true -> parsed,
+                false -> RatioNumber { ok: false, value: 0, next: parsed.next }
+            }
+        }
+    };
+    res
+}
+
+machine ratio_word_end(
+    input: @[u8],
+    index: u64
+) -> u64
+    requires index <= input.length
+    ensures result >= index, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let end: u64 = match index == input.length {
+        true -> index,
+        false -> {
+            let b: u8 = input[index];
+            match b == 32 || b == 9 || b == 10 || b == 12 || b == 13 || b == 47 || b == 33 {
+                true -> index,
+                false -> ratio_word_end(input, index + 1)
+            }
+        }
+    };
+    end
+}
+
+data ParsedRatio [copy] {
+    ok: bool8;
+    num: u64;
+    den: u64;
+    next: u64;
+}
+
+machine scan_ratio_pair(
+    input: @[u8],
+    start: u64
+) -> ParsedRatio
+    requires start <= input.length
+    reaches none
+{
+    let n: RatioNumber = scan_ratio_number(input, start);
+    let res: ParsedRatio = match !n.ok || n.next > input.length {
+        true -> ParsedRatio { ok: false, num: 0, den: 0, next: start },
+        false -> {
+            let p1: u64 = |syntax|::skip(input, n.next);
+            match p1 < input.length && input[p1] == 47 {
+                false -> ParsedRatio { ok: true, num: n.value, den: 10000, next: p1 },
+                true -> {
+                    let p2: u64 = |syntax|::skip(input, p1 + 1);
+                    let d: RatioNumber = scan_ratio_number(input, p2);
+                    match !d.ok || d.next > input.length {
+                        true -> ParsedRatio { ok: false, num: 0, den: 0, next: start },
+                        false -> ParsedRatio {
+                                ok: true,
+                                num: n.value,
+                                den: d.value,
+                                next: |syntax|::skip(input, d.next)
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine apply_aspect_ratio(
+    slot: @mutable AspectRatioSlot,
+    value: SpecifiedAspectRatio,
+    important: bool8
+)
+    reaches none
+{
+    match important || !slot.important {
+        true -> {
+            slot.value = value;
+            slot.important = important;
+        },
+        false -> {}
+    };
+}
+
+machine aspect_ratio_prop(
+    slot: @mutable AspectRatioSlot,
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let p0: u64 = |syntax|::skip(input, 0);
+    let ok: bool8 = match p0 >= input.length {
+        true -> false,
+        false -> {
+            let w0_end: u64 = ratio_word_end(input, p0);
+            let w0: @[u8] = @input[p0..w0_end];
+            let after_w0: u64 = |syntax|::skip(input, w0_end);
+            match {
+                equal(w0, "inherit") -> {
+                    let imp: bool8 = after_w0 < input.length;
+                    match imp && !priority(input, after_w0) {
+                        true -> false,
+                        false -> {
+                            apply_aspect_ratio(slot, SpecifiedAspectRatio::Inherit, imp);
+                            true
+                        }
+                    }
+                },
+                equal(w0, "initial") || equal(w0, "unset") -> {
+                    let imp: bool8 = after_w0 < input.length;
+                    match imp && !priority(input, after_w0) {
+                        true -> false,
+                        false -> {
+                            apply_aspect_ratio(slot, SpecifiedAspectRatio::Auto, imp);
+                            true
+                        }
+                    }
+                },
+                equal(w0, "auto") ->
+                    match after_w0 == input.length || input[after_w0] == 33 {
+                        true -> {
+                            let imp: bool8 = after_w0 < input.length;
+                            match imp && !priority(input, after_w0) {
+                                true -> false,
+                                false -> {
+                                    apply_aspect_ratio(slot, SpecifiedAspectRatio::Auto, imp);
+                                    true
+                                }
+                            }
+                        },
+                        false -> {
+                            let pair: ParsedRatio = scan_ratio_pair(input, after_w0);
+                            match !pair.ok || pair.next > input.length {
+                                true -> false,
+                                false -> {
+                                    let imp: bool8 = pair.next < input.length;
+                                    match imp && !priority(input, pair.next) {
+                                        true -> false,
+                                        false -> {
+                                            apply_aspect_ratio(slot, SpecifiedAspectRatio::Ratio { auto_flag: true, num: pair.num, den: pair.den }, imp);
+                                            true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                _ -> {
+                    let pair: ParsedRatio = scan_ratio_pair(input, p0);
+                    match !pair.ok || pair.next > input.length {
+                        true -> false,
+                        false ->
+                            match pair.next == input.length || input[pair.next] == 33 {
+                                true -> {
+                                    let imp: bool8 = pair.next < input.length;
+                                    match imp && !priority(input, pair.next) {
+                                        true -> false,
+                                        false -> {
+                                            apply_aspect_ratio(slot, SpecifiedAspectRatio::Ratio { auto_flag: false, num: pair.num, den: pair.den }, imp);
+                                            true
+                                        }
+                                    }
+                                },
+                                false -> {
+                                    let w1_end: u64 = ratio_word_end(input, pair.next);
+                                    let w1: @[u8] = @input[pair.next..w1_end];
+                                    let after_w1: u64 = |syntax|::skip(input, w1_end);
+                                    let imp: bool8 = after_w1 < input.length;
+                                    match !equal(w1, "auto") || (imp && !priority(input, after_w1)) {
+                                        true -> false,
+                                        false -> {
+                                            apply_aspect_ratio(slot, SpecifiedAspectRatio::Ratio { auto_flag: true, num: pair.num, den: pair.den }, imp);
+                                            true
+                                        }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine resolve_aspect_ratio(
+    spec: SpecifiedAspectRatio,
+    parent: AspectRatio
+) -> AspectRatio
+    reaches none
+{
+    transition spec {
+        SpecifiedAspectRatio::Inherit -> parent,
+        SpecifiedAspectRatio::Ratio { auto_flag, num, den } -> AspectRatio { has_ratio: true, auto_flag: auto_flag, num: num, den: den },
+        _ -> default_aspect_ratio()
+    }
+}
+
 data OutlineSpec [copy] {
     has_width: bool8;
     has_style: bool8;
@@ -5237,7 +5578,7 @@ machine is_supported_property(
     ) || equal(property, "text-decoration-skip-ink") || equal(property, "transform") || equal(property, "transform-origin") || equal(property, "object-fit")
         || equal(property, "object-position") || equal(property, "border-collapse") || equal(property, "table-layout") || equal(property, "border-spacing")
         || equal(property, "outline") || equal(property, "outline-width") || equal(property, "outline-style") || equal(property, "outline-color")
-        || equal(property, "outline-offset")
+        || equal(property, "outline-offset") || equal(property, "aspect-ratio")
 }
 
 machine declaration_value(
@@ -5269,6 +5610,7 @@ machine declaration_value(
         equal(property, "transform") -> transform_prop(@mutable winners.transform, value_slice),
         equal(property, "transform-origin") -> transform_origin_prop(@mutable winners.transform_origin, value_slice),
         equal(property, "object-position") -> object_position_prop(@mutable winners.object_position, value_slice),
+        equal(property, "aspect-ratio") -> aspect_ratio_prop(@mutable winners.aspect_ratio, value_slice),
         equal(property, "border-spacing") -> border_spacing_prop(winners, value_slice, token, rest),
         equal(property, "overflow") -> overflow_shorthand(winners, value_slice, token, rest),
         equal(property, "inset") -> inset_shorthand(winners, value_slice, token, rest),
@@ -6506,6 +6848,19 @@ public machine cascade(
     };
     offer_color(@mutable winners.outline_color, rule.outline_color, specificity);
     offer_size(@mutable winners.outline_offset, rule.outline_offset, specificity);
+    let ar_slot: AspectRatioSlot = rule.aspect_ratio;
+    match !(ar_slot.value in SpecifiedAspectRatio::Unset) && outranks(
+            ar_slot.important,
+            specificity,
+            winners.aspect_ratio.important,
+            winners.aspect_ratio.specificity
+        ) {
+        true -> {
+            winners.aspect_ratio = ar_slot;
+            winners.aspect_ratio.specificity = specificity;
+        },
+        false -> {}
+    };
     cascade_grid(@mutable winners.grid, rule.grid, specificity);
     winners.rejected = winners.rejected || rule.rejected;
 }
@@ -6990,6 +7345,7 @@ machine finish_margin(
             outline_style: resolved_outline_style,
             outline_color: |color|::border_color(winners.outline_color.value, parent.outline_color, foreground),
             outline_offset: |size|::resolve_outline_offset_font(winners.outline_offset.value, parent.outline_offset, computed_fs, root_font_size),
+            aspect_ratio: resolve_aspect_ratio(winners.aspect_ratio.value, parent.aspect_ratio),
             grid: resolve_grid_style(winners.grid, parent.grid, computed_fs, root_font_size)
         },
         rejected: !ok || mixed_auto || neg_font_margin_or_inset || (winners.transform.value in |transform|::SpecifiedTransform::Unsupported) || (winners.transform_origin.value in |transform|::SpecifiedOrigin::Unsupported)
