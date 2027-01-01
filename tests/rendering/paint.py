@@ -615,6 +615,53 @@ class BackgroundTests(unittest.TestCase):
         self.assertGreater(g_e2, 250)
         self.assertEqual(b_e2, 0)
 
+    def test_conic_and_repeating_conic_gradients(self):
+        pixels = paint(
+            "<style>:root{--cg:conic-gradient(from 90deg, red 0% 25%, lime 25% 50%, blue 50% 75%, yellow 75% 100%);}</style>"
+            + "<body style='margin:0;background:white'>"
+            # 1) Basic 4-quadrant conic pie (y=0..100, center (50, 50))
+            + "<div style='width:100px;height:100px;background:conic-gradient(red 0deg 90deg, lime 90deg 180deg, blue 180deg 270deg, yellow 270deg 360deg)'></div>"
+            # 2) Rotated from 90deg via var(--cg) (y=100..200, center (50, 150))
+            + "<div style='width:100px;height:100px;background-image:var(--cg)'></div>"
+            # 3) repeating-conic-gradient checkerboard tiled 40x40 (y=200..280)
+            + "<div style='width:80px;height:80px;background:repeating-conic-gradient(#222 0% 25%, #eee 0% 50%) 0 0 / 40px 40px repeat'></div>"
+            # 4) Off-center at right 40px bottom 40px + currentcolor + turn stops (y=280..380, box 120x100 -> center (80, 60) -> global (80, 340))
+            + "<div style='width:120px;height:100px;color:red;background:conic-gradient(from 0 at right 40px bottom 40px, currentcolor 0turn 0.5turn, blue 0.5turn 1turn)'></div>"
+            # 5) Out-of-range signed stops red -90deg -> blue 90deg (y=380..480, center (50, 430)): 0deg is 50/50 purple, 90deg..360deg is solid blue
+            + "<div style='width:100px;height:100px;background:conic-gradient(red -90deg, blue 90deg)'></div>"
+            # 6) Degenerate repeating-conic-gradient(red 0deg, blue 0deg) (y=480..540) -> average (128, 0, 128)
+            + "<div style='width:100px;height:60px;background:repeating-conic-gradient(red 0deg, blue 0deg)'></div>"
+            + "</body>"
+        )
+        px = lambda buf, x, y: buf[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3]
+        # 1) Basic pie quadrants around (50, 50): TR red, BR lime, BL blue, TL yellow
+        self.assertEqual(px(pixels, 75, 25), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 75, 75), b"\x00\xff\x00")
+        self.assertEqual(px(pixels, 25, 75), b"\x00\x00\xff")
+        self.assertEqual(px(pixels, 25, 25), b"\xff\xff\x00")
+        # 2) Rotated from 90deg around (50, 150): BR red, BL lime, TL blue, TR yellow
+        self.assertEqual(px(pixels, 75, 175), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 25, 175), b"\x00\xff\x00")
+        self.assertEqual(px(pixels, 25, 125), b"\x00\x00\xff")
+        self.assertEqual(px(pixels, 75, 125), b"\xff\xff\x00")
+        # 3) Checkerboard 40x40 tiles (y=200..280):
+        # Within each 40x40 tile (center 20,20): TR/BL = #222 (0..25%, 50..75%), BR/TL = #eee (25..50%, 75..100%)
+        self.assertEqual(px(pixels, 30, 210), b"\x22\x22\x22")
+        self.assertEqual(px(pixels, 10, 210), b"\xee\xee\xee")
+        self.assertEqual(px(pixels, 70, 250), b"\x22\x22\x22")
+        self.assertEqual(px(pixels, 50, 250), b"\xee\xee\xee")
+        # 4) Off-center (80, 340): right half (x > 80) red, left half (x < 80) blue
+        self.assertEqual(px(pixels, 100, 340), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 40, 340), b"\x00\x00\xff")
+        # 5) Out-of-range signed stops (y=380..480, center (50, 430)):
+        # Just right of 12 o'clock (51, 390) ~ 1.4deg -> ~50.8% from -90..90 -> near (125, 0, 130)
+        r_top, g_top, b_top = px(pixels, 51, 390)
+        self.assertTrue(120 <= r_top <= 132 and g_top == 0 and 123 <= b_top <= 135)
+        # Left half (25, 430) = 270deg >= 90deg -> solid blue
+        self.assertEqual(px(pixels, 25, 430), b"\x00\x00\xff")
+        # 6) Degenerate repeating-conic-gradient -> solid average (128, 0, 128)
+        self.assertEqual(px(pixels, 50, 510), b"\x80\x00\x80")
+
     def test_background_clip_origin_size_position_repeat(self):
         html = (
             "<style>:root{--tile:40px 20px;}</style>"
@@ -719,7 +766,11 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='background-image:radial-gradient(circle at top 20px, red, blue)'>",
                        DOCTYPE + "<div style='background-image:repeating-linear-gradient(red)'>",
                        DOCTYPE + "<div style='background-image:repeating-radial-gradient(circle, red)'>",
-                       DOCTYPE + "<div style='background-image:conic-gradient(red, blue)'>",
+                       DOCTYPE + "<div style='background-image:conic-gradient(red)'>",
+                       DOCTYPE + "<div style='background-image:conic-gradient(red 10px, blue 20px)'>",
+                       DOCTYPE + "<div style='background-image:conic-gradient(at 50% 50% from 45deg, red, blue)'>",
+                       DOCTYPE + "<div style='background-image:conic-gradient(in oklch, red, blue)'>",
+                       DOCTYPE + "<div style='background-image:repeating-conic-gradient(red)'>",
                        DOCTYPE + "<div style='background-image:url(x.png)'>",
                        DOCTYPE + "<div style='background-image:linear-gradient(red, blue), linear-gradient(lime, black)'>",
                        DOCTYPE + "<div style='background-image:linear-gradient(red, 50%, blue)'>",

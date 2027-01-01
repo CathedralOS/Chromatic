@@ -3,10 +3,11 @@ use {omega}/language/core/float/float_operations.omg;
 use subsystems/css/gradient.omg;
 use subsystems/css/size.omg;
 
-// Pure-Omega CSS Images Level 3 linear-gradient(), repeating-linear-gradient(),
-// radial-gradient(), and repeating-radial-gradient() geometry, stop-position
-// fixup, and premultiplied sRGB pixel sampling. Deterministic across
-// native and Psi execution without external math libraries.
+// Pure-Omega CSS Images Level 3/4 linear-gradient(), repeating-linear-gradient(),
+// radial-gradient(), repeating-radial-gradient(), conic-gradient(), and
+// repeating-conic-gradient() geometry, stop-position fixup, and premultiplied
+// sRGB pixel sampling. Deterministic across native and Psi execution without
+// external math libraries.
 
 public data Sample [copy]
     requires red <= 255, green <= 255, blue <= 255, alpha <= 255
@@ -20,6 +21,7 @@ public data Sample [copy]
 public data Prepared [copy] {
     active: bool8;
     is_radial: bool8;
+    is_conic: bool8;
     repeating: bool8;
     repeat_x: bool8;
     repeat_y: bool8;
@@ -32,6 +34,7 @@ public data Prepared [copy] {
     tile_h: f64;
     cx: f64;
     cy: f64;
+    from_deg: f64;
     ux: f64;
     uy: f64;
     half_len: f64;
@@ -65,6 +68,7 @@ data AvgAccum [copy] {
 
 const PI: f64 = 3.14159265358979323846f64;
 const SQRT2: f64 = 1.41421356237309504880f64;
+const TAN_PI_OVER_8: f64 = 0.41421356237309504880f64;
 
 machine abs_f64(
     x: f64
@@ -160,6 +164,86 @@ machine poly_cos(
     let t2: f64 = 1.0f64 / 24.0f64 + x2 * t3;
     let t1: f64 = -0.5f64 + x2 * t2;
     1.0f64 + x2 * t1
+}
+
+// Odd Taylor polynomial for atan(z) on |z| <= tan(pi/8) ~ 0.4142, error < 1e-13.
+machine poly_atan(
+    z: f64
+) -> f64
+    reaches none
+{
+    let z2: f64 = z * z;
+    let t14: f64 = 1.0f64 / 29.0f64;
+    let t13: f64 = -1.0f64 / 27.0f64 + z2 * t14;
+    let t12: f64 = 1.0f64 / 25.0f64 + z2 * t13;
+    let t11: f64 = -1.0f64 / 23.0f64 + z2 * t12;
+    let t10: f64 = 1.0f64 / 21.0f64 + z2 * t11;
+    let t9: f64 = -1.0f64 / 19.0f64 + z2 * t10;
+    let t8: f64 = 1.0f64 / 17.0f64 + z2 * t9;
+    let t7: f64 = -1.0f64 / 15.0f64 + z2 * t8;
+    let t6: f64 = 1.0f64 / 13.0f64 + z2 * t7;
+    let t5: f64 = -1.0f64 / 11.0f64 + z2 * t6;
+    let t4: f64 = 1.0f64 / 9.0f64 + z2 * t5;
+    let t3: f64 = -1.0f64 / 7.0f64 + z2 * t4;
+    let t2: f64 = 1.0f64 / 5.0f64 + z2 * t3;
+    let t1: f64 = -1.0f64 / 3.0f64 + z2 * t2;
+    z * (1.0f64 + z2 * t1)
+}
+
+// atan(t) on [0, 1] using argument reduction at tan(pi/8).
+machine atan_unit(
+    t: f64
+) -> f64
+    reaches none
+{
+    let res: f64 = match t <= TAN_PI_OVER_8 {
+        true -> poly_atan(t),
+        false -> (PI * 0.25f64) + poly_atan((t - 1.0f64) / (t + 1.0f64))
+    };
+    res
+}
+
+// CSS Images 4 conic-gradient clockwise angle in degrees [0, 360) from 12 o'clock
+// shifted by `from_deg`. At exact center (0, 0), angle is 0deg before shift.
+machine conic_angle_deg(
+    dx: f64,
+    dy: f64,
+    from_deg: f64
+) -> f64
+    reaches none
+{
+    let u: f64 = dx;
+    let v: f64 = -dy;
+    let au: f64 = abs_f64(u);
+    let av: f64 = abs_f64(v);
+    let deg0: f64 = match au == 0.0f64 && av == 0.0f64 {
+        true -> 0.0f64,
+        false -> {
+            let a: f64 = match au <= av {
+                true -> atan_unit(au / av),
+                false -> (PI * 0.5f64) - atan_unit(av / au)
+            };
+            let rad: f64 = match {
+                u >= 0.0f64 && v >= 0.0f64 -> a,
+                u >= 0.0f64 && v < 0.0f64 -> PI - a,
+                u < 0.0f64 && v < 0.0f64 -> PI + a,
+                _ -> (2.0f64 * PI) - a
+            };
+            rad * (180.0f64 / PI)
+        }
+    };
+    let shifted: f64 = deg0 - from_deg;
+    let q: f64 = floor_f64(shifted / 360.0f64);
+    let rem0: f64 = shifted - q * 360.0f64;
+    let rem1: f64 = match rem0 < 0.0f64 {
+        true -> rem0 + 360.0f64,
+        false -> rem0
+    };
+    let wrapped: f64 = match rem1 >= 360.0f64 || rem1 < 0.0f64 {
+        true -> 0.0f64,
+        false -> rem1
+    };
+    wrapped
 }
 
 // Exact trig for microdegrees in [0, 360_000_000), with exact cardinal values.
@@ -327,9 +411,10 @@ machine init_stops(
             prep.b[index] = |float_operations|::F64::from_u32((s.rgba >> 8u32) & 255u32) * scale;
             prep.a[index] = a_f;
             has_pos[index] = s.has_pos;
-            prep.pos[index] = match s.has_pos {
-                true -> resolve_stop_px(s.pos, grad_len, vw, vh),
-                false -> 0.0f64
+            prep.pos[index] = match {
+                !s.has_pos -> 0.0f64,
+                prep.is_conic -> |float_operations|::F64::from_i64(s.angle_microdeg) / 1000000.0f64,
+                _ -> resolve_stop_px(s.pos, grad_len, vw, vh)
             };
         },
         false -> {}
@@ -543,6 +628,7 @@ public machine empty_prepared(
     Prepared {
         active: false,
         is_radial: false,
+        is_conic: false,
         repeating: false,
         repeat_x: true,
         repeat_y: true,
@@ -555,6 +641,7 @@ public machine empty_prepared(
         tile_h: 0.0f64,
         cx: 0.0f64,
         cy: 0.0f64,
+        from_deg: 0.0f64,
         ux: 0.0f64,
         uy: 1.0f64,
         half_len: 0.0f64,
@@ -667,10 +754,12 @@ public machine prepare_layer(
             let tile_l: f64 = orig_lf + resolve_bg_pos_axis(layer.pos_x, orig_wf - tile_w, px_scale_x, vwf, vhf);
             let tile_t: f64 = orig_tf + resolve_bg_pos_axis(layer.pos_y, orig_hf - tile_h, px_scale_y, vwf, vhf);
             let is_radial: bool8 = (grad.kind in |gradient|::Kind::Radial) || (grad.kind in |gradient|::Kind::RepeatingRadial);
-            let repeating: bool8 = (grad.kind in |gradient|::Kind::RepeatingLinear) || (grad.kind in |gradient|::Kind::RepeatingRadial);
+            let is_conic: bool8 = (grad.kind in |gradient|::Kind::Conic) || (grad.kind in |gradient|::Kind::RepeatingConic);
+            let repeating: bool8 = (grad.kind in |gradient|::Kind::RepeatingLinear) || (grad.kind in |gradient|::Kind::RepeatingRadial) || (grad.kind in |gradient|::Kind::RepeatingConic);
             mutable prep: Prepared = empty_prepared();
             prep.active = true;
             prep.is_radial = is_radial;
+            prep.is_conic = is_conic;
             prep.repeating = repeating;
             prep.repeat_x = layer.repeat.repeat_x;
             prep.repeat_y = layer.repeat.repeat_y;
@@ -679,8 +768,38 @@ public machine prepare_layer(
             prep.tile_w = tile_w;
             prep.tile_h = tile_h;
             prep.count = count;
-            let grad_len: f64 = match is_radial {
-                false -> {
+            let grad_len: f64 = match {
+                is_conic -> {
+                    prep.cx = resolve_pos_axis(grad.radial.cx, wf, vwf, vhf);
+                    prep.cy = resolve_pos_axis(grad.radial.cy, hf, vwf, vhf);
+                    prep.from_deg = match grad.direction {
+                        |gradient|::Direction::Angle { microdeg } -> |float_operations|::F64::from_u32(microdeg) / 1000000.0f64,
+                        _ -> 0.0f64
+                    };
+                    360.0f64
+                },
+                is_radial -> {
+                    let cx: f64 = resolve_pos_axis(grad.radial.cx, wf, vwf, vhf);
+                    let cy: f64 = resolve_pos_axis(grad.radial.cy, hf, vwf, vhf);
+                    let radii: RadiiPair = compute_radial_radii(@grad.radial, cx, cy, wf, hf, vwf, vhf);
+                    prep.cx = cx;
+                    prep.cy = cy;
+                    prep.rx = radii.rx;
+                    prep.ry = radii.ry;
+                    match radii.rx > 0.0f64 && radii.ry > 0.0f64 {
+                        true -> {
+                            prep.degenerate_radial = false;
+                            prep.scale_y = radii.rx / radii.ry;
+                            radii.rx
+                        },
+                        false -> {
+                            prep.degenerate_radial = true;
+                            prep.scale_y = 1.0f64;
+                            0.0f64
+                        }
+                    }
+                },
+                _ -> {
                     let ux: f64 = match grad.direction {
                         |gradient|::Direction::Angle { microdeg } -> sin_cos_microdeg(microdeg).sin_v,
                         |gradient|::Direction::Corner { to_right, to_bottom as _ } -> {
@@ -716,27 +835,6 @@ public machine prepare_layer(
                     prep.uy = uy;
                     prep.half_len = len * 0.5f64;
                     len
-                },
-                true -> {
-                    let cx: f64 = resolve_pos_axis(grad.radial.cx, wf, vwf, vhf);
-                    let cy: f64 = resolve_pos_axis(grad.radial.cy, hf, vwf, vhf);
-                    let radii: RadiiPair = compute_radial_radii(@grad.radial, cx, cy, wf, hf, vwf, vhf);
-                    prep.cx = cx;
-                    prep.cy = cy;
-                    prep.rx = radii.rx;
-                    prep.ry = radii.ry;
-                    match radii.rx > 0.0f64 && radii.ry > 0.0f64 {
-                        true -> {
-                            prep.degenerate_radial = false;
-                            prep.scale_y = radii.rx / radii.ry;
-                            radii.rx
-                        },
-                        false -> {
-                            prep.degenerate_radial = true;
-                            prep.scale_y = 1.0f64;
-                            0.0f64
-                        }
-                    }
                 }
             };
             mutable has_pos: [bool8; 8];
@@ -883,12 +981,13 @@ public machine sample(
                     };
                     let dx: f64 = lx - prep.cx;
                     let dy: f64 = ly - prep.cy;
-                    let raw_d: f64 = match prep.is_radial {
-                        false -> dx * prep.ux + dy * prep.uy + prep.half_len,
-                        true -> {
+                    let raw_d: f64 = match {
+                        prep.is_conic -> conic_angle_deg(dx, dy, prep.from_deg),
+                        prep.is_radial -> {
                             let sy: f64 = dy * prep.scale_y;
                             |float_operations|::F64::square_root(dx * dx + sy * sy)
-                        }
+                        },
+                        _ -> dx * prep.ux + dy * prep.uy + prep.half_len
                     };
                     let last: u64 = prep.count - 1;
                     let d: f64 = match prep.repeating {

@@ -3,11 +3,12 @@ use subsystems/css/color.omg;
 use subsystems/css/size.omg;
 use subsystems/infra/ascii.omg;
 
-// CSS Images Level 3 linear-gradient(), repeating-linear-gradient(),
-// radial-gradient(), and repeating-radial-gradient() parsing and
-// representation. Bounded to MAX_STOPS color stops (including expanded
-// CSS Images 4 double-position stops). Unsupported image functions, color
-// hints, color-space interpolation keywords, and multiple layers fail closed.
+// CSS Images Level 3/4 linear-gradient(), repeating-linear-gradient(),
+// radial-gradient(), repeating-radial-gradient(), conic-gradient(), and
+// repeating-conic-gradient() parsing and representation. Bounded to MAX_STOPS
+// color stops (including expanded CSS Images 4 double-position stops).
+// Unsupported image functions, color hints, color-space interpolation
+// keywords, and multiple layers fail closed.
 public const MAX_STOPS: u64 = 8;
 
 public data Kind [copy] {
@@ -15,6 +16,8 @@ public data Kind [copy] {
     case RepeatingLinear;
     case Radial;
     case RepeatingRadial;
+    case Conic;
+    case RepeatingConic;
 }
 
 public data Direction [copy] {
@@ -56,6 +59,7 @@ public data Stop [copy] {
     is_currentcolor: bool8;
     has_pos: bool8;
     pos: |size|::Length;
+    angle_microdeg: i64;
 }
 
 public data Gradient [copy] {
@@ -239,7 +243,8 @@ public machine empty_stop(
         rgba: 0,
         is_currentcolor: false,
         has_pos: false,
-        pos: |size|::Length::Fixed { units: 0 }
+        pos: |size|::Length::Fixed { units: 0 },
+        angle_microdeg: 0
     }
 }
 
@@ -675,7 +680,8 @@ machine parse_stop_into(
                 rgba: rgba,
                 is_currentcolor: is_curr,
                 has_pos: false,
-                pos: |size|::Length::Fixed { units: 0 }
+                pos: |size|::Length::Fixed { units: 0 },
+                angle_microdeg: 0
             };
             grad.count = (count + 1) as u8;
             true
@@ -692,7 +698,8 @@ machine parse_stop_into(
                                 rgba: rgba,
                                 is_currentcolor: is_curr,
                                 has_pos: true,
-                                pos: len1
+                                pos: len1,
+                                angle_microdeg: 0
                             };
                             grad.count = (count + 1) as u8;
                             true
@@ -710,13 +717,15 @@ machine parse_stop_into(
                                                 rgba: rgba,
                                                 is_currentcolor: is_curr,
                                                 has_pos: true,
-                                                pos: len1
+                                                pos: len1,
+                                                angle_microdeg: 0
                                             };
                                             grad.stops[count + 1] = Stop {
                                                 rgba: rgba,
                                                 is_currentcolor: is_curr,
                                                 has_pos: true,
-                                                pos: len2
+                                                pos: len2,
+                                                angle_microdeg: 0
                                             };
                                             grad.count = (count + 2) as u8;
                                             true
@@ -1531,6 +1540,317 @@ machine parse_radial_body(
     result
 }
 
+data SignedAngleResult [copy] {
+    ok: bool8;
+    microdeg: i64;
+}
+
+// Parse an <angle-percentage> stop position for conic gradients without modulo
+// wrapping so negative angles and values > 360deg preserve exact stop order.
+// 100% equals 360deg (360_000_000 microdeg). Unitless 0 is accepted per CSS Values 4.
+machine parse_conic_stop_pos(
+    token: @[u8]
+) -> SignedAngleResult
+    reaches none
+{
+    let is_turn: bool8 = match_tail(token, "turn");
+    let is_grad: bool8 = match_tail(token, "grad");
+    let is_deg: bool8 = match_tail(token, "deg");
+    let is_rad: bool8 = match_tail(token, "rad");
+    let is_pct: bool8 = token.length >= 2 && token[token.length - 1] == 37;
+    let num_end: u64 = match {
+        (is_turn || is_grad) && token.length >= 4 -> token.length - 4,
+        (is_deg || is_rad) && token.length >= 3 -> token.length - 3,
+        is_pct -> token.length - 1,
+        _ -> token.length
+    };
+    let has_unit: bool8 = is_turn || is_grad || is_deg || is_rad || is_pct;
+    let init: AngleDecimal = AngleDecimal {
+        ok: true,
+        seen_digit: false,
+        dot: false,
+        nonzero: false,
+        whole: 0,
+        micro: 0,
+        scale: 100000
+    };
+    let result: SignedAngleResult = match num_end == 0 {
+        true -> SignedAngleResult { ok: false, microdeg: 0 },
+        false -> {
+            let signed: bool8 = token[0] == 43 || token[0] == 45;
+            let negative: bool8 = token[0] == 45;
+            let start: u64 = match signed {
+                true -> 1,
+                false -> 0
+            };
+            let parsed: AngleDecimal = scan_angle_digits(@token[..num_end], start, init);
+            match {
+                !parsed.ok || parsed.whole > 1000000 || parsed.micro > 1000000 -> SignedAngleResult { ok: false, microdeg: 0 },
+                !has_unit && parsed.nonzero -> SignedAngleResult { ok: false, microdeg: 0 },
+                !has_unit -> SignedAngleResult { ok: true, microdeg: 0 },
+                _ -> {
+                    let raw: u64 = match {
+                        is_deg -> parsed.whole * 1000000 + parsed.micro,
+                        is_grad -> parsed.whole * 900000 + (parsed.micro * 9 + 5) / 10,
+                        is_turn -> parsed.whole * 360000000 + parsed.micro * 360,
+                        is_pct -> parsed.whole * 3600000 + (parsed.micro * 36 + 5) / 10,
+                        _ -> (parsed.whole * 57295779513 + 500) / 1000 + (parsed.micro * 57295780 + 500000) / 1000000
+                    };
+                    let val: i64 = match negative {
+                        true -> -(raw as i64),
+                        false -> raw as i64
+                    };
+                    SignedAngleResult { ok: true, microdeg: val }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine parse_conic_stop_into(
+    grad: @mutable Gradient,
+    segment: @[u8]
+) -> bool8
+    reaches none
+{
+    let t1_start: u64 = |syntax|::skip(segment, 0);
+    let t1_end: u64 = |syntax|::value_end(segment, t1_start);
+    let t2_start: u64 = |syntax|::skip(segment, t1_end);
+    let color_val: |color|::Value = |color|::parse(@segment[t1_start..t1_end]);
+    let color_ok: bool8 = (color_val in |color|::Value::Rgba) || (color_val in |color|::Value::Current);
+    let rgba: u32 = match color_val {
+        |color|::Value::Rgba { value } -> value,
+        _ -> 0
+    };
+    let is_curr: bool8 = color_val in |color|::Value::Current;
+    let count: u64 = grad.count as u64;
+    let ok: bool8 = match {
+        t1_start == t1_end || !color_ok || count >= MAX_STOPS -> false,
+        t2_start == segment.length -> {
+            grad.stops[count] = Stop {
+                rgba: rgba,
+                is_currentcolor: is_curr,
+                has_pos: false,
+                pos: |size|::Length::Fixed { units: 0 },
+                angle_microdeg: 0
+            };
+            grad.count = (count + 1) as u8;
+            true
+        },
+        _ -> {
+            let t2_end: u64 = |syntax|::value_end(segment, t2_start);
+            let t3_start: u64 = |syntax|::skip(segment, t2_end);
+            let pos1: SignedAngleResult = parse_conic_stop_pos(@segment[t2_start..t2_end]);
+            match pos1.ok {
+                false -> false,
+                true ->
+                    match t3_start == segment.length {
+                        true -> {
+                            grad.stops[count] = Stop {
+                                rgba: rgba,
+                                is_currentcolor: is_curr,
+                                has_pos: true,
+                                pos: |size|::Length::Fixed { units: 0 },
+                                angle_microdeg: pos1.microdeg
+                            };
+                            grad.count = (count + 1) as u8;
+                            true
+                        },
+                        false -> {
+                            let t3_end: u64 = |syntax|::value_end(segment, t3_start);
+                            let tail: u64 = |syntax|::skip(segment, t3_end);
+                            let pos2: SignedAngleResult = parse_conic_stop_pos(@segment[t3_start..t3_end]);
+                            match pos2.ok && tail == segment.length && count + 1 < MAX_STOPS {
+                                true -> {
+                                    grad.stops[count] = Stop {
+                                        rgba: rgba,
+                                        is_currentcolor: is_curr,
+                                        has_pos: true,
+                                        pos: |size|::Length::Fixed { units: 0 },
+                                        angle_microdeg: pos1.microdeg
+                                    };
+                                    grad.stops[count + 1] = Stop {
+                                        rgba: rgba,
+                                        is_currentcolor: is_curr,
+                                        has_pos: true,
+                                        pos: |size|::Length::Fixed { units: 0 },
+                                        angle_microdeg: pos2.microdeg
+                                    };
+                                    grad.count = (count + 2) as u8;
+                                    true
+                                },
+                                false -> false
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine parse_conic_stops(
+    grad: @mutable Gradient,
+    body: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= body.length
+    terminates by body.length - cursor
+    reaches none
+{
+    let split: Split = scan_comma(body, cursor, false, 0);
+    let ok: bool8 = match {
+        !split.ok -> false,
+        !parse_conic_stop_into(grad, @body[cursor..split.stop]) -> false,
+        split.stop == body.length -> true,
+        split.stop + 1 == body.length -> false,
+        _ -> parse_conic_stops(grad, body, split.stop + 1)
+    };
+    ok
+}
+
+data ConicPreludeResult [copy] {
+    ok: bool8;
+    from_microdeg: u32;
+    spec: RadialSpec;
+}
+
+machine parse_conic_prelude(
+    segment: @[u8],
+    tokens: @PreludeTokens
+) -> ConicPreludeResult
+    requires tokens.count > 0, tokens.count <= 8
+    reaches none
+{
+    let def_spec: RadialSpec = default_radial();
+    let fail: ConicPreludeResult = ConicPreludeResult { ok: false, from_microdeg: 0, spec: def_spec };
+    let s0: u64 = tokens.starts[0];
+    let e0: u64 = tokens.ends[0];
+    let res: ConicPreludeResult = match s0 > e0 || e0 > segment.length {
+        true -> fail,
+        false -> {
+            let t0: @[u8] = @segment[s0..e0];
+            match {
+                equal_lower(t0, "at") ->
+                    match tokens.count < 2 {
+                        true -> fail,
+                        false -> {
+                            let pos: PosResult = parse_radial_position(segment, tokens, 1, tokens.count - 1);
+                            match pos.ok {
+                                false -> fail,
+                                true ->
+                                    ConicPreludeResult {
+                                        ok: true,
+                                        from_microdeg: 0,
+                                        spec: RadialSpec {
+                                            shape: RadialShape::Ellipse,
+                                            extent: RadialExtent::FarthestCorner,
+                                            cx: pos.cx,
+                                            cy: pos.cy
+                                        }
+                                    }
+                            }
+                        }
+                    },
+                equal_lower(t0, "from") ->
+                    match tokens.count < 2 {
+                        true -> fail,
+                        false -> {
+                            let s1: u64 = tokens.starts[1];
+                            let e1: u64 = tokens.ends[1];
+                            match s1 > e1 || e1 > segment.length {
+                                true -> fail,
+                                false -> {
+                                    let ang: AngleResult = parse_angle(@segment[s1..e1]);
+                                    match {
+                                        !ang.ok -> fail,
+                                        tokens.count == 2 -> ConicPreludeResult { ok: true, from_microdeg: ang.microdeg, spec: def_spec },
+                                        tokens.count < 4 -> fail,
+                                        _ -> {
+                                            let s2: u64 = tokens.starts[2];
+                                            let e2: u64 = tokens.ends[2];
+                                            match s2 <= e2 && e2 <= segment.length && equal_lower(@segment[s2..e2], "at") {
+                                                false -> fail,
+                                                true -> {
+                                                    let pos: PosResult = parse_radial_position(segment, tokens, 3, tokens.count - 3);
+                                                    match pos.ok {
+                                                        false -> fail,
+                                                        true ->
+                                                            ConicPreludeResult {
+                                                                ok: true,
+                                                                from_microdeg: ang.microdeg,
+                                                                spec: RadialSpec {
+                                                                    shape: RadialShape::Ellipse,
+                                                                    extent: RadialExtent::FarthestCorner,
+                                                                    cx: pos.cx,
+                                                                    cy: pos.cy
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                _ -> fail
+            }
+        }
+    };
+    res
+}
+
+machine parse_conic_body(
+    body: @[u8],
+    kind: Kind
+) -> GradResult
+    reaches none
+{
+    let zero: Gradient = none_gradient();
+    let first: Split = scan_comma(body, 0, false, 0);
+    let result: GradResult = match !first.ok || first.stop == body.length || first.stop + 1 == body.length {
+        true -> GradResult { ok: false, grad: zero },
+        false -> {
+            mutable grad: Gradient = none_gradient();
+            grad.kind = kind;
+            grad.direction = Direction::Angle { microdeg: 0 };
+            let seg0: @[u8] = @body[..first.stop];
+            let tokens: PreludeTokens = tokenize_prelude(seg0);
+            let s0: u64 = tokens.starts[0];
+            let e0: u64 = tokens.ends[0];
+            let has_prelude: bool8 = match tokens.ok && tokens.count > 0 && s0 <= e0 && e0 <= seg0.length {
+                true -> equal_lower(@seg0[s0..e0], "from") || equal_lower(@seg0[s0..e0], "at"),
+                false -> false
+            };
+            let parsed_ok: bool8 = match has_prelude {
+                true -> {
+                    let prel: ConicPreludeResult = parse_conic_prelude(seg0, @tokens);
+                    match prel.ok {
+                        false -> false,
+                        true -> {
+                            grad.direction = Direction::Angle { microdeg: prel.from_microdeg };
+                            grad.radial = prel.spec;
+                            parse_conic_stops(@mutable grad, body, first.stop + 1)
+                        }
+                    }
+                },
+                false -> parse_conic_stops(@mutable grad, body, 0)
+            };
+            match parsed_ok && (grad.count as u64) >= 2 {
+                true -> {
+                    grad.active = true;
+                    GradResult { ok: true, grad: grad }
+                },
+                false -> GradResult { ok: false, grad: zero }
+            }
+        }
+    };
+    result
+}
+
 machine parse_gradient(
     token: @[u8]
 ) -> GradResult
@@ -1538,9 +1858,11 @@ machine parse_gradient(
 {
     let zero: Gradient = none_gradient();
     let result: GradResult = match {
-        token.length < 17 || token[token.length - 1] != 41 -> GradResult { ok: false, grad: zero },
-        equal_lower(@token[..16], "linear-gradient(") -> parse_linear_body(@token[16..token.length - 1], Kind::Linear),
-        equal_lower(@token[..16], "radial-gradient(") -> parse_radial_body(@token[16..token.length - 1], Kind::Radial),
+        token.length < 16 || token[token.length - 1] != 41 -> GradResult { ok: false, grad: zero },
+        equal_lower(@token[..15], "conic-gradient(") -> parse_conic_body(@token[15..token.length - 1], Kind::Conic),
+        token.length >= 17 && equal_lower(@token[..16], "linear-gradient(") -> parse_linear_body(@token[16..token.length - 1], Kind::Linear),
+        token.length >= 17 && equal_lower(@token[..16], "radial-gradient(") -> parse_radial_body(@token[16..token.length - 1], Kind::Radial),
+        token.length >= 26 && equal_lower(@token[..25], "repeating-conic-gradient(") -> parse_conic_body(@token[25..token.length - 1], Kind::RepeatingConic),
         token.length >= 27 && equal_lower(@token[..26], "repeating-linear-gradient(") -> parse_linear_body(@token[26..token.length - 1], Kind::RepeatingLinear),
         token.length >= 27 && equal_lower(@token[..26], "repeating-radial-gradient(") -> parse_radial_body(@token[26..token.length - 1], Kind::RepeatingRadial),
         _ -> GradResult { ok: false, grad: zero }
@@ -2688,7 +3010,8 @@ machine resolve_stops(
                 rgba: rgba,
                 is_currentcolor: false,
                 has_pos: s.has_pos,
-                pos: pos
+                pos: pos,
+                angle_microdeg: s.angle_microdeg
             };
         },
         false -> {}
