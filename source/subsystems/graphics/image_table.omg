@@ -5,10 +5,11 @@ use subsystems/css/computed.omg;
 use subsystems/layout/blocks.omg;
 use subsystems/graphics/base64.omg;
 use subsystems/graphics/png_decode.omg;
+use subsystems/graphics/jpeg_decode.omg;
 
 // Pure, bounded decoded image resource table for inline <img> replaced elements.
-// Decodes data:image/png;base64,... URLs into caller-provided RGBA8 storage with
-// zero ambient I/O and fail-closed Invalid/Unsupported/Limit outcomes.
+// Decodes data:image/png;base64,... and data:image/jpeg;base64,... URLs into
+// caller-provided RGBA8 storage with zero ambient I/O and fail-closed outcomes.
 public const MAX_IMAGES: u64 = 64;
 public const DEFAULT_POOL_BYTES: u64 = 4194304;
 public const DEFAULT_PNG_SCRATCH: u64 = 131072;
@@ -147,6 +148,42 @@ machine is_hidden_chain(
     hidden
 }
 
+machine commit_decoded_image(
+    node_id: u64,
+    boxes: @mutable [|blocks|::Box],
+    table: @mutable Table,
+    pool_off: u64,
+    pool_len: u64,
+    width: u32,
+    height: u32,
+    rgba_length: u64
+) -> DecodeStatus
+    requires node_id < boxes.length, pool_off <= pool_len, table.count < MAX_IMAGES
+    reaches none
+{
+    let status: DecodeStatus = match width == 0 || height == 0 || (width as u64) > 4096 || (height as u64) > 4096 || rgba_length > pool_len - pool_off {
+        true -> DecodeStatus::Limit,
+        false -> {
+            let slot: u64 = table.count;
+            table.entries[slot] = Entry {
+                valid: true,
+                node_id: node_id,
+                width: width,
+                height: height,
+                rgba_offset: pool_off,
+                rgba_length: rgba_length
+            };
+            table.count = slot + 1;
+            table.pool_used = pool_off + rgba_length;
+            boxes[node_id].is_replaced = true;
+            boxes[node_id].intrinsic_width = (width as u64) * 64;
+            boxes[node_id].intrinsic_height = (height as u64) * 64;
+            DecodeStatus::Ok
+        }
+    };
+    status
+}
+
 machine decode_one_img(
     node: |tree|::Node,
     bytes: @[u8],
@@ -177,40 +214,32 @@ machine decode_one_img(
                         true -> DecodeStatus::Unsupported,
                         false -> {
                             let src: @[u8] = @attrs[src_start..src_stop];
-                            match |base64|::parse_png_data_url(src, png_scratch) {
-                                |base64|::DataUrlOutcome::Invalid -> DecodeStatus::Invalid,
-                                |base64|::DataUrlOutcome::NotPngDataUrl -> DecodeStatus::Unsupported,
-                                |base64|::DataUrlOutcome::Limit -> DecodeStatus::Limit,
-                                |base64|::DataUrlOutcome::Ready { written as png_len } ->
-                                    match png_len > png_scratch.length {
+                            match |base64|::parse_image_data_url(src, png_scratch) {
+                                |base64|::ImageDataUrlOutcome::Invalid -> DecodeStatus::Invalid,
+                                |base64|::ImageDataUrlOutcome::NotImageDataUrl -> DecodeStatus::Unsupported,
+                                |base64|::ImageDataUrlOutcome::Limit -> DecodeStatus::Limit,
+                                |base64|::ImageDataUrlOutcome::Ready { format, written as img_len } ->
+                                    match img_len > png_scratch.length {
                                         true -> DecodeStatus::Invalid,
                                         false -> {
                                             let pool_off: u64 = table.pool_used;
                                             let dst: @mutable [u8] = @mutable rgba_pool[pool_off..];
-                                            match |png_decode|::decode_rgba(@png_scratch[..png_len], idat_scratch, raw_scratch, dst) {
-                                                |png_decode|::DecodeResult::Invalid -> DecodeStatus::Invalid,
-                                                |png_decode|::DecodeResult::Unsupported -> DecodeStatus::Unsupported,
-                                                |png_decode|::DecodeResult::Limit -> DecodeStatus::Limit,
-                                                |png_decode|::DecodeResult::Ready { width, height, rgba_length } ->
-                                                    match width == 0 || height == 0 || (width as u64) > 4096 || (height as u64) > 4096 || rgba_length > rgba_pool.length - pool_off {
-                                                        true -> DecodeStatus::Limit,
-                                                        false -> {
-                                                            let slot: u64 = table.count;
-                                                            table.entries[slot] = Entry {
-                                                                valid: true,
-                                                                node_id: node_id,
-                                                                width: width,
-                                                                height: height,
-                                                                rgba_offset: pool_off,
-                                                                rgba_length: rgba_length
-                                                            };
-                                                            table.count = slot + 1;
-                                                            table.pool_used = pool_off + rgba_length;
-                                                            boxes[node_id].is_replaced = true;
-                                                            boxes[node_id].intrinsic_width = (width as u64) * 64;
-                                                            boxes[node_id].intrinsic_height = (height as u64) * 64;
-                                                            DecodeStatus::Ok
-                                                        }
+                                            match format {
+                                                |base64|::ImageFormat::Png ->
+                                                    match |png_decode|::decode_rgba(@png_scratch[..img_len], idat_scratch, raw_scratch, dst) {
+                                                        |png_decode|::DecodeResult::Invalid -> DecodeStatus::Invalid,
+                                                        |png_decode|::DecodeResult::Unsupported -> DecodeStatus::Unsupported,
+                                                        |png_decode|::DecodeResult::Limit -> DecodeStatus::Limit,
+                                                        |png_decode|::DecodeResult::Ready { width, height, rgba_length } ->
+                                                            commit_decoded_image(node_id, boxes, table, pool_off, rgba_pool.length, width, height, rgba_length)
+                                                    },
+                                                |base64|::ImageFormat::Jpeg ->
+                                                    match |jpeg_decode|::decode_rgba(@png_scratch[..img_len], dst) {
+                                                        |jpeg_decode|::DecodeResult::Invalid -> DecodeStatus::Invalid,
+                                                        |jpeg_decode|::DecodeResult::Unsupported -> DecodeStatus::Unsupported,
+                                                        |jpeg_decode|::DecodeResult::Limit -> DecodeStatus::Limit,
+                                                        |jpeg_decode|::DecodeResult::Ready { width, height, rgba_length } ->
+                                                            commit_decoded_image(node_id, boxes, table, pool_off, rgba_pool.length, width, height, rgba_length)
                                                     }
                                             }
                                         }

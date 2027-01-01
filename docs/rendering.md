@@ -1307,11 +1307,13 @@ The encoder uses uncompressed DEFLATE blocks and takes 1,443,663 bytes
 for 800×600. The test harness validates the PNG chunks and scanlines
 with Python's standard library and compares native and Psi bytes.
 
-## PNG decoder, DEFLATE/zlib and base64
+## PNG and JPEG decoders, DEFLATE/zlib and base64
 
 ```sh
 omega build --build-dir build/tests/png_decode --profile png_decode tests/omega/build.omg </dev/null
 python3 -m tests.rendering.png_decode -v
+omega build --build-dir build/tests/jpeg_decode --profile jpeg_decode tests/omega/build.omg </dev/null
+python3 -m tests.rendering.jpeg_decode -v
 ```
 
 The pure-Omega graphics decoders live under `source/subsystems/graphics/` with
@@ -1333,19 +1335,31 @@ bounded caller-provided buffers, zero ambient I/O and fail-closed
   `Paeth`), multi-IDAT concatenation, full CRC-32 verification on every chunk,
   and ancillary chunk skipping. Adam7 interlaced images, 16-bit depths, and
   unknown critical chunks return `Unsupported`.
+- [jpeg_decode.omg](../source/subsystems/graphics/jpeg_decode.omg) decodes
+  ITU-T T.81 Baseline Sequential DCT (`SOF0`) 8-bit grayscale and 3-component
+  YCbCr/RGB images (`4:4:4`, `4:2:2`, `4:4:0`, and `4:2:0` with in-place
+  sliding-window `[3/4, 1/4]` triangle fancy chroma upsampling matching
+  libjpeg-turbo/Chromium), `DQT`, `DHT`, `DRI`/`RST0`–`RST7`, `APPn`/`COM`
+  (including JFIF/Adobe RGB detection), and Loeffler 13-bit integer IDCT into
+  tightly packed RGBA8 (up to 4096×4096 and 1,048,576 pixels). Progressive
+  (`SOF2`), extended/lossless/arithmetic modes, 12-bit precision, 16-bit
+  quantization tables, 4-component CMYK/YCCK, `DNL` height=0, and non-interleaved
+  multi-scan streams return `Unsupported`.
 - [base64.omg](../source/subsystems/graphics/base64.omg) implements WHATWG
-  Infra forgiving-base64 decoding and `data:image/png;base64,...` URL parsing.
+  Infra forgiving-base64 decoding and `data:image/png;base64,...`,
+  `data:image/jpeg;base64,...`, and `data:image/jpg;base64,...` URL parsing.
 - [image_table.omg](../source/subsystems/graphics/image_table.omg) decodes
-  active inline `<img>` PNG data URLs into bounded RGBA8 storage (up to 64
-  images and 4 MiB total pixel storage) before layout and rasterization.
-  HTML `width`/`height` dimension attributes apply as specificity-0
-  presentational hints; CSS 2.2 replaced sizing preserves intrinsic dimensions,
-  single-axis aspect ratios and `min`/`max` constraint transfer across
-  `display: block`, inline / `inline-block` and `position: absolute`/`fixed`
-  images; rasterization uses Skia-compatible 8-bit fixed-point premultiplied
-  bilinear sampling with `border-radius`, `padding`, `border`, `box-shadow`,
-  `opacity`, `visibility: hidden` and 2D axis-aligned `transform`. Missing or
-  non-PNG/remote `src` attributes fail closed with exit 65 while images inside
+  active inline `<img>` PNG and Baseline JPEG data URLs into bounded RGBA8
+  storage (up to 64 images and 4 MiB total pixel storage) before layout and
+  rasterization. HTML `width`/`height` dimension attributes apply as
+  specificity-0 presentational hints; CSS 2.2 replaced sizing preserves
+  intrinsic dimensions, single-axis aspect ratios and `min`/`max` constraint
+  transfer across `display: block`, inline / `inline-block` and
+  `position: absolute`/`fixed` images; rasterization uses Skia-compatible 8-bit
+  fixed-point premultiplied bilinear sampling with `border-radius`, `padding`,
+  `border`, `box-shadow`, `opacity`, `visibility: hidden` and 2D axis-aligned
+  `transform`. Missing, remote, or unsupported image formats (such as
+  progressive JPEG or GIF) fail closed with exit 65 while images inside
   `display: none`, `<head>` or `<template>` are skipped.
 
 
