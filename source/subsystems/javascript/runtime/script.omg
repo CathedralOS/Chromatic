@@ -347,6 +347,8 @@ data ForIterKind [copy] {
     case Empty;
     case OfArray(id: u64, index: u64);
     case OfString(pos: u64, stop: u64);
+    case OfColl(coll_id: u64, iter_kind: u8, cursor: u64);
+    case OfCollIter(iter_obj_id: u64);
     case InObject(id: u64, key_base: u64, key_count: u64, key_index: u64);
     case InArray(id: u64, index: u64, limit: u64);
     case InString(index: u64, length: u64);
@@ -1180,6 +1182,29 @@ machine step_for_iter(
                                     }
                                 }
                             }
+                    },
+                ForIterKind::OfColl { coll_id, iter_kind, cursor } ->
+                    match |heap|::coll_step_at(@mutable env.heap, coll_id, iter_kind, cursor) {
+                        |heap|::CollStepResult::Done -> {
+                            pop_iters_to(iters, top_idx);
+                            ForIterStep::Done { exit_pc: frame.exit_pc }
+                        },
+                        |heap|::CollStepResult::Limit -> ForIterStep::Limit,
+                        |heap|::CollStepResult::Unsupported -> ForIterStep::Unsupported,
+                        |heap|::CollStepResult::Item { value, next_cursor } -> {
+                            iters.items[top_idx].kind = ForIterKind::OfColl { coll_id: coll_id, iter_kind: iter_kind, cursor: next_cursor };
+                            ForIterStep::Yield { value: value }
+                        }
+                    },
+                ForIterKind::OfCollIter { iter_obj_id } ->
+                    match |heap|::coll_iter_step(@mutable env.heap, iter_obj_id) {
+                        |heap|::CollStepResult::Done -> {
+                            pop_iters_to(iters, top_idx);
+                            ForIterStep::Done { exit_pc: frame.exit_pc }
+                        },
+                        |heap|::CollStepResult::Limit -> ForIterStep::Limit,
+                        |heap|::CollStepResult::Unsupported -> ForIterStep::Unsupported,
+                        |heap|::CollStepResult::Item { value, next_cursor as _ } -> ForIterStep::Yield { value: value }
                     },
                 ForIterKind::InString { index, length } ->
                     match index >= length {
@@ -2295,6 +2320,48 @@ machine complete_expr(
                                         |bindings|::ReadResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
                                         |bindings|::ReadResult::Limit -> limit
                                     },
+                                |primitive|::Value::Object { id } ->
+                                    match |heap|::object_coll_kind(@env.heap, id) {
+                                        1 -> {
+                                            pools.iters.items[islot] = ForIterFrame {
+                                                enter_pc: pc,
+                                                exit_pc: item.target,
+                                                key_base: kb,
+                                                kind: ForIterKind::OfColl {
+                                                    coll_id: |heap|::object_coll_id(@env.heap, id),
+                                                    iter_kind: |heap|::ITER_MAP_ENTRIES,
+                                                    cursor: 0
+                                                }
+                                            };
+                                            pools.iters.count = islot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        },
+                                        2 -> {
+                                            pools.iters.items[islot] = ForIterFrame {
+                                                enter_pc: pc,
+                                                exit_pc: item.target,
+                                                key_base: kb,
+                                                kind: ForIterKind::OfColl {
+                                                    coll_id: |heap|::object_coll_id(@env.heap, id),
+                                                    iter_kind: |heap|::ITER_SET_VALUES,
+                                                    cursor: 0
+                                                }
+                                            };
+                                            pools.iters.count = islot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        },
+                                        3 -> {
+                                            pools.iters.items[islot] = ForIterFrame {
+                                                enter_pc: pc,
+                                                exit_pc: item.target,
+                                                key_base: kb,
+                                                kind: ForIterKind::OfCollIter { iter_obj_id: id }
+                                            };
+                                            pools.iters.count = islot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        },
+                                        _ -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } }
+                                    },
                                 _ -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } }
                             }
                         }
@@ -2731,7 +2798,9 @@ machine dispatch_expr(
                     let is_default_base_ctor: bool8 = is_construct && match target_callee {
                         |primitive|::Value::Function { pc as _, env_id as _, id as t_id } ->
                             |heap|::func_is_default_ctor(@env.heap, t_id) && !|heap|::func_is_derived_ctor(@env.heap, t_id),
-                        |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_OBJECT || |primitive|::is_builtin_error_ctor(kind),
+                        |primitive|::Value::Builtin { kind } ->
+                            kind == |primitive|::BUILTIN_OBJECT || |primitive|::is_builtin_error_ctor(kind) || kind == |primitive|::BUILTIN_MAP
+                                || kind == |primitive|::BUILTIN_SET,
                         _ -> false
                     };
                     match eff_nt_res {
@@ -2751,6 +2820,14 @@ machine dispatch_expr(
                                         |primitive|::Value::Builtin { kind } -> |primitive|::is_builtin_error_ctor(kind),
                                         _ -> false
                                     };
+                                    let is_builtin_map: bool8 = match target_callee {
+                                        |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_MAP,
+                                        _ -> false
+                                    };
+                                    let is_builtin_set: bool8 = match target_callee {
+                                        |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_SET,
+                                        _ -> false
+                                    };
                                     let use_arg0: bool8 = is_builtin_obj && argc > 0 && arg_base < pools.call_args.length && ((pools.call_args[arg_base] in |primitive|::Value::Object)
                                         || (pools.call_args[arg_base] in |primitive|::Value::Array) || (pools.call_args[arg_base] in |primitive|::Value::Function)
                                         || (pools.call_args[arg_base] in |primitive|::Value::RegExp) || (pools.call_args[arg_base] in |primitive|::Value::Builtin));
@@ -2766,6 +2843,36 @@ machine dispatch_expr(
                                                             @pools.call_args[arg_base..arg_base + argc]
                                                         ) {
                                                         |builtins|::CallResult::Value { value as ev } -> |heap|::ReadResult::Value { value: ev },
+                                                        |builtins|::CallResult::Unsupported -> |heap|::ReadResult::Unsupported,
+                                                        |builtins|::CallResult::Limit -> |heap|::ReadResult::Limit
+                                                    }
+                                            },
+                                        is_builtin_map ->
+                                            match arg_base <= pools.call_args.length && argc <= pools.call_args.length - arg_base {
+                                                false -> |heap|::ReadResult::Limit,
+                                                true ->
+                                                    match |builtins|::construct_map_with_proto(
+                                                            env,
+                                                            @env_units[..],
+                                                            inst_proto,
+                                                            @pools.call_args[arg_base..arg_base + argc]
+                                                        ) {
+                                                        |builtins|::CallResult::Value { value as mv } -> |heap|::ReadResult::Value { value: mv },
+                                                        |builtins|::CallResult::Unsupported -> |heap|::ReadResult::Unsupported,
+                                                        |builtins|::CallResult::Limit -> |heap|::ReadResult::Limit
+                                                    }
+                                            },
+                                        is_builtin_set ->
+                                            match arg_base <= pools.call_args.length && argc <= pools.call_args.length - arg_base {
+                                                false -> |heap|::ReadResult::Limit,
+                                                true ->
+                                                    match |builtins|::construct_set_with_proto(
+                                                            env,
+                                                            @env_units[..],
+                                                            inst_proto,
+                                                            @pools.call_args[arg_base..arg_base + argc]
+                                                        ) {
+                                                        |builtins|::CallResult::Value { value as sv } -> |heap|::ReadResult::Value { value: sv },
                                                         |builtins|::CallResult::Unsupported -> |heap|::ReadResult::Unsupported,
                                                         |builtins|::CallResult::Limit -> |heap|::ReadResult::Limit
                                                     }

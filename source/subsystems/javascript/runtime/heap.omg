@@ -15,6 +15,20 @@ public const MAX_REGEXP_UNITS: u64 = 1024;
 public const MAX_FUNCS: u64 = 64;
 public const MAX_BOUND_ARGS: u64 = 128;
 public const MAX_PROTO_DEPTH: u64 = 32;
+public const MAX_COLLS: u64 = 32;
+public const MAX_COLL_ENTRIES: u64 = 512;
+public const MAX_COLL_ITERS: u64 = 32;
+
+public const COLL_NONE: u8 = 0;
+public const COLL_MAP: u8 = 1;
+public const COLL_SET: u8 = 2;
+public const COLL_ITER: u8 = 3;
+
+public const ITER_MAP_KEYS: u8 = 0;
+public const ITER_MAP_VALUES: u8 = 1;
+public const ITER_MAP_ENTRIES: u8 = 2;
+public const ITER_SET_VALUES: u8 = 3;
+public const ITER_SET_ENTRIES: u8 = 4;
 
 public const RE_FLAG_GLOBAL: u8 = 1;
 public const RE_FLAG_IGNORE_CASE: u8 = 2;
@@ -54,6 +68,10 @@ public data Proto [copy] {
     case SyntaxErrorProto;
     case URIErrorProto;
     case EvalErrorProto;
+    case MapProto;
+    case SetProto;
+    case MapIterProto;
+    case SetIterProto;
     case Object(id: u64);
     case Function(pc: u64, env_id: u64, id: u64);
     case Builtin(kind: u8);
@@ -101,12 +119,28 @@ data RegExpEntry [copy] {
     last_index: u64;
 }
 
+public data CollEntry [copy] {
+    coll_id: u64;
+    present: bool8;
+    key: |primitive|::Value;
+    value: |primitive|::Value;
+}
+
+data CollIter [copy] {
+    coll_id: u64;
+    kind: u8;
+    cursor: u64;
+    done: bool8;
+}
+
 public data Heap {
     arrays: [ArrayHeader; 64];
     array_count: u64;
     elements: [Elem; 1024];
     elem_used: u64;
     object_protos: [Proto; 128];
+    object_coll_kind: [u8; 128];
+    object_coll_id: [u64; 128];
     object_count: u64;
     props: [PropEntry; 768];
     prop_count: u64;
@@ -119,6 +153,20 @@ public data Heap {
     funcs: [FuncMeta; 64];
     bound_args: [|primitive|::Value; 128];
     bound_arg_used: u64;
+    coll_is_map: [bool8; 32];
+    coll_sizes: [u64; 32];
+    coll_count: u64;
+    coll_entries: [CollEntry; 512];
+    coll_entry_count: u64;
+    coll_iters: [CollIter; 32];
+    coll_iter_count: u64;
+}
+
+public data CollStepResult [copy] {
+    case Item(value: |primitive|::Value, next_cursor: u64);
+    case Done;
+    case Unsupported;
+    case Limit;
 }
 
 public data ProtoResult [copy] {
@@ -1012,7 +1060,181 @@ machine error_proto_builtin_has(
     res
 }
 
+machine map_proto_builtin_value(
+    heap: @Heap,
+    has_recv: bool8,
+    recv_id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match {
+        units_eq_ascii(key, "size", 0) ->
+            match has_recv && recv_id < heap.object_count && recv_id < heap.object_coll_kind.length && recv_id < heap.object_coll_id.length && heap.object_coll_kind[recv_id] == COLL_MAP {
+                false -> ReadResult::Unsupported,
+                true -> {
+                    let cid: u64 = heap.object_coll_id[recv_id];
+                    match cid < heap.coll_count && cid < heap.coll_sizes.length {
+                        true -> ReadResult::Value {
+                                value: |primitive|::Value::Number {
+                                    number: |float_operations|::F64::from_u64(heap.coll_sizes[cid])
+                                }
+                            },
+                        false -> ReadResult::Unsupported
+                    }
+                }
+            },
+        units_eq_ascii(key, "get", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_GET }
+            },
+        units_eq_ascii(key, "set", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_SET }
+            },
+        units_eq_ascii(key, "has", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_HAS }
+            },
+        units_eq_ascii(key, "delete", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_DELETE }
+            },
+        units_eq_ascii(key, "clear", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_CLEAR }
+            },
+        units_eq_ascii(key, "keys", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_KEYS }
+            },
+        units_eq_ascii(key, "values", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_VALUES }
+            },
+        units_eq_ascii(key, "entries", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_ENTRIES }
+            },
+        units_eq_ascii(key, "forEach", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_FOR_EACH }
+            },
+        units_eq_ascii(key, "constructor", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP }
+            },
+        _ -> object_proto_builtin_value(key)
+    };
+    res
+}
+
+machine map_proto_builtin_has(
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let known: bool8 = units_eq_ascii(key, "size", 0) || units_eq_ascii(key, "get", 0) || units_eq_ascii(key, "set", 0) || units_eq_ascii(key, "has", 0)
+        || units_eq_ascii(key, "delete", 0) || units_eq_ascii(key, "clear", 0) || units_eq_ascii(key, "keys", 0) || units_eq_ascii(key, "values", 0)
+        || units_eq_ascii(key, "entries", 0) || units_eq_ascii(key, "forEach", 0) || units_eq_ascii(key, "constructor", 0);
+    let res: ReadResult = match known {
+        true -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
+        false -> object_proto_builtin_has(key)
+    };
+    res
+}
+
+machine set_proto_builtin_value(
+    heap: @Heap,
+    has_recv: bool8,
+    recv_id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match {
+        units_eq_ascii(key, "size", 0) ->
+            match has_recv && recv_id < heap.object_count && recv_id < heap.object_coll_kind.length && recv_id < heap.object_coll_id.length && heap.object_coll_kind[recv_id] == COLL_SET {
+                false -> ReadResult::Unsupported,
+                true -> {
+                    let cid: u64 = heap.object_coll_id[recv_id];
+                    match cid < heap.coll_count && cid < heap.coll_sizes.length {
+                        true -> ReadResult::Value {
+                                value: |primitive|::Value::Number {
+                                    number: |float_operations|::F64::from_u64(heap.coll_sizes[cid])
+                                }
+                            },
+                        false -> ReadResult::Unsupported
+                    }
+                }
+            },
+        units_eq_ascii(key, "add", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_ADD }
+            },
+        units_eq_ascii(key, "has", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_HAS }
+            },
+        units_eq_ascii(key, "delete", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_DELETE }
+            },
+        units_eq_ascii(key, "clear", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_CLEAR }
+            },
+        units_eq_ascii(key, "keys", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_VALUES }
+            },
+        units_eq_ascii(key, "values", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_VALUES }
+            },
+        units_eq_ascii(key, "entries", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_ENTRIES }
+            },
+        units_eq_ascii(key, "forEach", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_FOR_EACH }
+            },
+        units_eq_ascii(key, "constructor", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET }
+            },
+        _ -> object_proto_builtin_value(key)
+    };
+    res
+}
+
+machine set_proto_builtin_has(
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let known: bool8 = units_eq_ascii(key, "size", 0) || units_eq_ascii(key, "add", 0) || units_eq_ascii(key, "has", 0) || units_eq_ascii(key, "delete", 0)
+        || units_eq_ascii(key, "clear", 0) || units_eq_ascii(key, "keys", 0) || units_eq_ascii(key, "values", 0) || units_eq_ascii(key, "entries", 0)
+        || units_eq_ascii(key, "forEach", 0) || units_eq_ascii(key, "constructor", 0);
+    let res: ReadResult = match known {
+        true -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
+        false -> object_proto_builtin_has(key)
+    };
+    res
+}
+
+machine iter_proto_builtin_value(
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match units_eq_ascii(key, "next", 0) {
+        true -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_COLL_ITER_NEXT }
+            },
+        false -> object_proto_builtin_value(key)
+    };
+    res
+}
+
+machine iter_proto_builtin_has(
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match units_eq_ascii(key, "next", 0) {
+        true -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
+        false -> object_proto_builtin_has(key)
+    };
+    res
+}
+
 machine proto_get_builtin(
+    heap: @Heap,
+    has_recv: bool8,
+    recv_id: u64,
     proto: Proto,
     key: @[u16]
 ) -> ReadResult
@@ -1058,6 +1280,10 @@ machine proto_get_builtin(
         Proto::SyntaxErrorProto -> error_proto_builtin_value(key, 38, 49, |primitive|::BUILTIN_SYNTAX_ERROR),
         Proto::URIErrorProto -> error_proto_builtin_value(key, 49, 57, |primitive|::BUILTIN_URI_ERROR),
         Proto::EvalErrorProto -> error_proto_builtin_value(key, 57, 66, |primitive|::BUILTIN_EVAL_ERROR),
+        Proto::MapProto -> map_proto_builtin_value(heap, has_recv, recv_id, key),
+        Proto::SetProto -> set_proto_builtin_value(heap, has_recv, recv_id, key),
+        Proto::MapIterProto -> iter_proto_builtin_value(key),
+        Proto::SetIterProto -> iter_proto_builtin_value(key),
         Proto::Object { id as _ } -> ReadResult::Unsupported,
         Proto::Function { .. } -> ReadResult::Unsupported,
         Proto::Builtin { .. } -> ReadResult::Unsupported
@@ -1096,6 +1322,10 @@ machine proto_has_builtin(
         Proto::SyntaxErrorProto -> error_proto_builtin_has(key),
         Proto::URIErrorProto -> error_proto_builtin_has(key),
         Proto::EvalErrorProto -> error_proto_builtin_has(key),
+        Proto::MapProto -> map_proto_builtin_has(key),
+        Proto::SetProto -> set_proto_builtin_has(key),
+        Proto::MapIterProto -> iter_proto_builtin_has(key),
+        Proto::SetIterProto -> iter_proto_builtin_has(key),
         Proto::Object { id as _ } -> ReadResult::Unsupported,
         Proto::Function { .. } -> ReadResult::Unsupported,
         Proto::Builtin { .. } -> ReadResult::Unsupported
@@ -1110,10 +1340,12 @@ public machine alloc_object_with_proto(
     reaches none
 {
     let id: u64 = heap.object_count;
-    let result: AllocResult = match id >= MAX_OBJECTS || id >= heap.object_protos.length {
+    let result: AllocResult = match id >= MAX_OBJECTS || id >= heap.object_protos.length || id >= heap.object_coll_kind.length || id >= heap.object_coll_id.length {
         true -> AllocResult::Limit,
         false -> {
             heap.object_protos[id] = proto;
+            heap.object_coll_kind[id] = COLL_NONE;
+            heap.object_coll_id[id] = 0;
             heap.object_count = id + 1;
             AllocResult::Ready { id: id }
         }
@@ -1131,6 +1363,8 @@ public machine alloc_object(
 
 machine proto_get_walk(
     heap: @Heap,
+    has_recv: bool8,
+    recv_id: u64,
     cur: Proto,
     key: @[u16],
     depth: u64
@@ -1150,13 +1384,13 @@ machine proto_get_walk(
                             let slot: u64 = find_prop(heap, id, key, 0);
                             match slot < heap.props.length && heap.props[slot].present {
                                 true -> ReadResult::Value { value: heap.props[slot].value },
-                                false -> proto_get_walk(heap, heap.object_protos[id], key, depth - 1)
+                                false -> proto_get_walk(heap, has_recv, recv_id, heap.object_protos[id], key, depth - 1)
                             }
                         }
                     },
                 Proto::Function { pc as _, env_id as _, id as fn_id } ->
                     match fn_id < heap.funcs.length && heap.funcs[fn_id].initialized {
-                        false -> proto_get_walk(heap, Proto::FunctionProto, key, depth - 1),
+                        false -> proto_get_walk(heap, has_recv, recv_id, Proto::FunctionProto, key, depth - 1),
                         true -> {
                             let meta: FuncMeta = heap.funcs[fn_id];
                             let next_proto: Proto = match meta.has_func_proto {
@@ -1168,31 +1402,35 @@ machine proto_get_walk(
                                     let slot: u64 = find_prop(heap, meta.own_props_obj_id, key, 0);
                                     match slot < heap.props.length && heap.props[slot].present {
                                         true -> ReadResult::Value { value: heap.props[slot].value },
-                                        false -> proto_get_walk(heap, next_proto, key, depth - 1)
+                                        false -> proto_get_walk(heap, has_recv, recv_id, next_proto, key, depth - 1)
                                     }
                                 },
-                                false -> proto_get_walk(heap, next_proto, key, depth - 1)
+                                false -> proto_get_walk(heap, has_recv, recv_id, next_proto, key, depth - 1)
                             }
                         }
                     },
                 Proto::Builtin { kind } ->
                     match kind {
-                        80 -> proto_get_builtin(Proto::ObjectProto, key),
-                        81 -> proto_get_builtin(Proto::ArrayProto, key),
-                        82 -> proto_get_builtin(Proto::FunctionProto, key),
-                        83 -> proto_get_builtin(Proto::RegExpProto, key),
-                        100 -> proto_get_builtin(Proto::ErrorProto, key),
-                        101 -> proto_get_builtin(Proto::TypeErrorProto, key),
-                        102 -> proto_get_builtin(Proto::RefErrorProto, key),
-                        103 -> proto_get_builtin(Proto::RangeErrorProto, key),
-                        104 -> proto_get_builtin(Proto::SyntaxErrorProto, key),
-                        105 -> proto_get_builtin(Proto::URIErrorProto, key),
-                        106 -> proto_get_builtin(Proto::EvalErrorProto, key),
-                        1 -> proto_get_builtin(Proto::ObjectProto, key),
-                        9 -> proto_get_builtin(Proto::ObjectProto, key),
-                        _ -> proto_get_builtin(Proto::FunctionProto, key)
+                        80 -> proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key),
+                        81 -> proto_get_builtin(heap, has_recv, recv_id, Proto::ArrayProto, key),
+                        82 -> proto_get_builtin(heap, has_recv, recv_id, Proto::FunctionProto, key),
+                        83 -> proto_get_builtin(heap, has_recv, recv_id, Proto::RegExpProto, key),
+                        100 -> proto_get_builtin(heap, has_recv, recv_id, Proto::ErrorProto, key),
+                        101 -> proto_get_builtin(heap, has_recv, recv_id, Proto::TypeErrorProto, key),
+                        102 -> proto_get_builtin(heap, has_recv, recv_id, Proto::RefErrorProto, key),
+                        103 -> proto_get_builtin(heap, has_recv, recv_id, Proto::RangeErrorProto, key),
+                        104 -> proto_get_builtin(heap, has_recv, recv_id, Proto::SyntaxErrorProto, key),
+                        105 -> proto_get_builtin(heap, has_recv, recv_id, Proto::URIErrorProto, key),
+                        106 -> proto_get_builtin(heap, has_recv, recv_id, Proto::EvalErrorProto, key),
+                        112 -> proto_get_builtin(heap, has_recv, recv_id, Proto::MapProto, key),
+                        113 -> proto_get_builtin(heap, has_recv, recv_id, Proto::SetProto, key),
+                        114 -> proto_get_builtin(heap, has_recv, recv_id, Proto::MapIterProto, key),
+                        115 -> proto_get_builtin(heap, has_recv, recv_id, Proto::SetIterProto, key),
+                        1 -> proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key),
+                        9 -> proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key),
+                        _ -> proto_get_builtin(heap, has_recv, recv_id, Proto::FunctionProto, key)
                     },
-                other -> proto_get_builtin(other, key)
+                other -> proto_get_builtin(heap, has_recv, recv_id, other, key)
             }
     };
     result
@@ -1208,7 +1446,7 @@ public machine proto_get_prop(
     let result: ReadResult = match {
         is_proto_key(key) -> ReadResult::Unsupported,
         heap.prop_count > heap.props.length -> ReadResult::Limit,
-        _ -> proto_get_walk(heap, proto, key, MAX_PROTO_DEPTH)
+        _ -> proto_get_walk(heap, false, 0, proto, key, MAX_PROTO_DEPTH)
     };
     result
 }
@@ -1223,7 +1461,7 @@ public machine object_get(
     let result: ReadResult = match {
         id >= heap.object_count || is_proto_key(key) -> ReadResult::Unsupported,
         heap.prop_count > heap.props.length -> ReadResult::Limit,
-        _ -> proto_get_walk(heap, Proto::Object { id: id }, key, MAX_PROTO_DEPTH)
+        _ -> proto_get_walk(heap, true, id, Proto::Object { id: id }, key, MAX_PROTO_DEPTH)
     };
     result
 }
@@ -1287,6 +1525,10 @@ machine proto_has_walk(
                         104 -> proto_has_builtin(Proto::SyntaxErrorProto, key),
                         105 -> proto_has_builtin(Proto::URIErrorProto, key),
                         106 -> proto_has_builtin(Proto::EvalErrorProto, key),
+                        112 -> proto_has_builtin(Proto::MapProto, key),
+                        113 -> proto_has_builtin(Proto::SetProto, key),
+                        114 -> proto_has_builtin(Proto::MapIterProto, key),
+                        115 -> proto_has_builtin(Proto::SetIterProto, key),
                         1 -> proto_has_builtin(Proto::ObjectProto, key),
                         9 -> proto_has_builtin(Proto::ObjectProto, key),
                         _ -> proto_has_builtin(Proto::FunctionProto, key)
@@ -1322,7 +1564,7 @@ public machine func_get_prop(
     let result: ReadResult = match {
         is_proto_key(key) -> ReadResult::Unsupported,
         heap.prop_count > heap.props.length -> ReadResult::Limit,
-        _ -> proto_get_walk(heap, Proto::Function { pc: 0, env_id: 0, id: fn_id }, key, MAX_PROTO_DEPTH)
+        _ -> proto_get_walk(heap, false, 0, Proto::Function { pc: 0, env_id: 0, id: fn_id }, key, MAX_PROTO_DEPTH)
     };
     result
 }
@@ -1404,7 +1646,23 @@ public machine object_set(
 ) -> Outcome
     reaches none
 {
-    object_set_attr(heap, id, key, value, true)
+    let is_readonly_coll_size: bool8 = match id < heap.object_count && heap.prop_count <= heap.props.length && units_eq_ascii(key, "size", 0) {
+        false -> false,
+        true -> {
+            let slot: u64 = find_prop(heap, id, key, 0);
+            let has_own: bool8 = slot < heap.props.length && heap.props[slot].present;
+            !has_own && (is_prototype_in_chain(heap, Proto::MapProto, |primitive|::Value::Object { id: id }) || is_prototype_in_chain(
+                heap,
+                Proto::SetProto,
+                |primitive|::Value::Object { id: id }
+            ))
+        }
+    };
+    let outcome: Outcome = match is_readonly_coll_size {
+        true -> Outcome::Unsupported,
+        false -> object_set_attr(heap, id, key, value, true)
+    };
+    outcome
 }
 
 public machine object_delete(
@@ -1809,6 +2067,8 @@ public machine builtin_ctor_proto(
         94 -> Proto::SyntaxErrorProto,
         95 -> Proto::URIErrorProto,
         96 -> Proto::EvalErrorProto,
+        110 -> Proto::MapProto,
+        111 -> Proto::SetProto,
         _ -> Proto::ObjectProto
     };
     proto
@@ -1833,6 +2093,10 @@ public machine proto_eq(
         Proto::SyntaxErrorProto -> b in Proto::SyntaxErrorProto,
         Proto::URIErrorProto -> b in Proto::URIErrorProto,
         Proto::EvalErrorProto -> b in Proto::EvalErrorProto,
+        Proto::MapProto -> b in Proto::MapProto,
+        Proto::SetProto -> b in Proto::SetProto,
+        Proto::MapIterProto -> b in Proto::MapIterProto,
+        Proto::SetIterProto -> b in Proto::SetIterProto,
         Proto::Object { id as aid } ->
             match b {
                 Proto::Object { id as bid } -> aid == bid,
@@ -1870,6 +2134,10 @@ public machine proto_to_value(
         Proto::SyntaxErrorProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SYNTAX_ERROR_PROTO },
         Proto::URIErrorProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_URI_ERROR_PROTO },
         Proto::EvalErrorProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_EVAL_ERROR_PROTO },
+        Proto::MapProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_PROTO },
+        Proto::SetProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_PROTO },
+        Proto::MapIterProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_ITER_PROTO },
+        Proto::SetIterProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_ITER_PROTO },
         Proto::Object { id } -> |primitive|::Value::Object { id: id },
         Proto::Function { pc, env_id, id } -> |primitive|::Value::Function { pc: pc, env_id: env_id, id: id },
         Proto::Builtin { kind } -> |primitive|::Value::Builtin { kind: kind }
@@ -1899,6 +2167,10 @@ public machine value_to_proto(
                 104 -> ProtoResult::Ready { proto: Proto::SyntaxErrorProto },
                 105 -> ProtoResult::Ready { proto: Proto::URIErrorProto },
                 106 -> ProtoResult::Ready { proto: Proto::EvalErrorProto },
+                112 -> ProtoResult::Ready { proto: Proto::MapProto },
+                113 -> ProtoResult::Ready { proto: Proto::SetProto },
+                114 -> ProtoResult::Ready { proto: Proto::MapIterProto },
+                115 -> ProtoResult::Ready { proto: Proto::SetIterProto },
                 _ -> ProtoResult::Ready { proto: Proto::Builtin { kind: kind } }
             },
         _ -> ProtoResult::Unsupported
@@ -1938,6 +2210,10 @@ public machine value_get_proto(
                 104 -> ProtoResult::Ready { proto: Proto::ErrorProto },
                 105 -> ProtoResult::Ready { proto: Proto::ErrorProto },
                 106 -> ProtoResult::Ready { proto: Proto::ErrorProto },
+                112 -> ProtoResult::Ready { proto: Proto::ObjectProto },
+                113 -> ProtoResult::Ready { proto: Proto::ObjectProto },
+                114 -> ProtoResult::Ready { proto: Proto::ObjectProto },
+                115 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 91 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 92 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 93 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
@@ -1972,6 +2248,10 @@ machine proto_next(
         Proto::SyntaxErrorProto -> Proto::ErrorProto,
         Proto::URIErrorProto -> Proto::ErrorProto,
         Proto::EvalErrorProto -> Proto::ErrorProto,
+        Proto::MapProto -> Proto::ObjectProto,
+        Proto::SetProto -> Proto::ObjectProto,
+        Proto::MapIterProto -> Proto::ObjectProto,
+        Proto::SetIterProto -> Proto::ObjectProto,
         Proto::Object { id } ->
             match id < heap.object_count && id < heap.object_protos.length {
                 true -> heap.object_protos[id],
@@ -1995,6 +2275,10 @@ machine proto_next(
                 104 -> Proto::ErrorProto,
                 105 -> Proto::ErrorProto,
                 106 -> Proto::ErrorProto,
+                112 -> Proto::ObjectProto,
+                113 -> Proto::ObjectProto,
+                114 -> Proto::ObjectProto,
+                115 -> Proto::ObjectProto,
                 91 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 92 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 93 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
@@ -2740,4 +3024,735 @@ public machine regexp_copy_pattern(
         }
     };
     result
+}
+
+machine env_units_eq(
+    a: @[u16],
+    b: @[u16],
+    index: u64
+) -> bool8
+    requires a.length == b.length, index <= a.length
+    terminates by a.length - index
+    reaches none
+{
+    let eq: bool8 = match index == a.length {
+        true -> true,
+        false ->
+            match a[index] == b[index] {
+                false -> false,
+                true -> env_units_eq(a, b, index + 1)
+            }
+    };
+    eq
+}
+
+public machine same_value_zero(
+    a: |primitive|::Value,
+    b: |primitive|::Value,
+    env_units: @[u16]
+) -> bool8
+    reaches none
+{
+    let eq: bool8 = match a {
+        |primitive|::Value::Undefined -> b in |primitive|::Value::Undefined,
+        |primitive|::Value::Null -> b in |primitive|::Value::Null,
+        |primitive|::Value::Boolean { flag as af } ->
+            match b {
+                |primitive|::Value::Boolean { flag as bf } -> af == bf,
+                _ -> false
+            },
+        |primitive|::Value::Number { number as an } ->
+            match b {
+                |primitive|::Value::Number { number as bn } -> (an != an && bn != bn) || an == bn,
+                _ -> false
+            },
+        |primitive|::Value::String { start as a0, stop as a1 } ->
+            match b {
+                |primitive|::Value::String { start as b0, stop as b1 } ->
+                    match a0 <= a1 && a1 <= env_units.length && b0 <= b1 && b1 <= env_units.length && (a1 - a0) == (b1 - b0) {
+                        true -> env_units_eq(@env_units[a0..a1], @env_units[b0..b1], 0),
+                        false -> false
+                    },
+                _ -> false
+            },
+        |primitive|::Value::Object { id as aid } ->
+            match b {
+                |primitive|::Value::Object { id as bid } -> aid == bid,
+                _ -> false
+            },
+        |primitive|::Value::Array { id as aid } ->
+            match b {
+                |primitive|::Value::Array { id as bid } -> aid == bid,
+                _ -> false
+            },
+        |primitive|::Value::RegExp { id as aid } ->
+            match b {
+                |primitive|::Value::RegExp { id as bid } -> aid == bid,
+                _ -> false
+            },
+        |primitive|::Value::Function { pc as _, env_id as _, id as aid } ->
+            match b {
+                |primitive|::Value::Function { pc as _, env_id as _, id as bid } -> aid == bid,
+                _ -> false
+            },
+        |primitive|::Value::Builtin { kind as ak } ->
+            match b {
+                |primitive|::Value::Builtin { kind as bk } -> ak == bk,
+                _ -> false
+            },
+        |primitive|::Value::Unsupported -> false
+    };
+    eq
+}
+
+// ECMA-262 24.1.3.9 / 24.2.3.1: canonicalize -0 to +0 for Map keys and Set values.
+machine normalize_coll_key(
+    val: |primitive|::Value
+) -> |primitive|::Value
+    reaches none
+{
+    let norm: |primitive|::Value = match val {
+        |primitive|::Value::Number { number } ->
+            match number == 0.0f64 {
+                true -> |primitive|::Value::Number { number: 0.0f64 },
+                false -> val
+            },
+        _ -> val
+    };
+    norm
+}
+
+public machine alloc_coll_with_proto(
+    heap: @mutable Heap,
+    is_map: bool8,
+    proto: Proto
+) -> AllocResult
+    reaches none
+{
+    let cid: u64 = heap.coll_count;
+    let oid: u64 = heap.object_count;
+    let res: AllocResult = match cid >= MAX_COLLS || cid >= heap.coll_is_map.length || cid >= heap.coll_sizes.length || oid >= MAX_OBJECTS || oid >= heap.object_protos.length
+            || oid >= heap.object_coll_kind.length || oid >= heap.object_coll_id.length {
+        true -> AllocResult::Limit,
+        false -> {
+            heap.coll_is_map[cid] = is_map;
+            heap.coll_sizes[cid] = 0;
+            heap.coll_count = cid + 1;
+            heap.object_protos[oid] = proto;
+            heap.object_coll_kind[oid] = match is_map {
+                true -> COLL_MAP,
+                false -> COLL_SET
+            };
+            heap.object_coll_id[oid] = cid;
+            heap.object_count = oid + 1;
+            AllocResult::Ready { id: oid }
+        }
+    };
+    res
+}
+
+public machine object_coll_kind(
+    heap: @Heap,
+    obj_id: u64
+) -> u8
+    reaches none
+{
+    let kind: u8 = match obj_id < heap.object_count && obj_id < heap.object_coll_kind.length {
+        true -> heap.object_coll_kind[obj_id],
+        false -> COLL_NONE
+    };
+    kind
+}
+
+public machine object_coll_id(
+    heap: @Heap,
+    obj_id: u64
+) -> u64
+    reaches none
+{
+    let cid: u64 = match obj_id < heap.object_count && obj_id < heap.object_coll_id.length {
+        true -> heap.object_coll_id[obj_id],
+        false -> 0
+    };
+    cid
+}
+
+public machine coll_check_kind(
+    heap: @Heap,
+    obj_id: u64,
+    expect_map: bool8
+) -> bool8
+    reaches none
+{
+    let want: u8 = match expect_map {
+        true -> COLL_MAP,
+        false -> COLL_SET
+    };
+    obj_id < heap.object_count && obj_id < heap.object_coll_kind.length && obj_id < heap.object_coll_id.length && heap.object_coll_kind[obj_id] == want
+        && heap.object_coll_id[obj_id] < heap.coll_count
+}
+
+public machine coll_entry_count(
+    heap: @Heap
+) -> u64
+    ensures result <= MAX_COLL_ENTRIES
+    reaches none
+{
+    transition heap.coll_entry_count <= MAX_COLL_ENTRIES {
+        true -> heap.coll_entry_count,
+        false -> MAX_COLL_ENTRIES
+    }
+}
+
+public machine coll_entry_at(
+    heap: @Heap,
+    index: u64
+) -> CollEntry
+    reaches none
+{
+    let res: CollEntry = match index < heap.coll_entry_count && index < heap.coll_entries.length {
+        true -> heap.coll_entries[index],
+        false -> CollEntry {
+                coll_id: 0,
+                present: false,
+                key: |primitive|::Value::Undefined,
+                value: |primitive|::Value::Undefined
+            }
+    };
+    res
+}
+
+machine find_coll_entry(
+    heap: @Heap,
+    coll_id: u64,
+    key: |primitive|::Value,
+    env_units: @[u16],
+    index: u64
+) -> u64
+    requires heap.coll_entry_count <= heap.coll_entries.length, index <= heap.coll_entry_count
+    ensures result <= heap.coll_entry_count
+    terminates by heap.coll_entry_count - index
+    reaches none
+{
+    let slot: u64 = match index == heap.coll_entry_count {
+        true -> heap.coll_entry_count,
+        false -> {
+            let entry: CollEntry = heap.coll_entries[index];
+            match entry.present && entry.coll_id == coll_id && same_value_zero(entry.key, key, env_units) {
+                true -> index,
+                false -> find_coll_entry(heap, coll_id, key, env_units, index + 1)
+            }
+        }
+    };
+    slot
+}
+
+public machine map_get(
+    heap: @Heap,
+    obj_id: u64,
+    key: |primitive|::Value,
+    env_units: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match {
+        !coll_check_kind(heap, obj_id, true) -> ReadResult::Unsupported,
+        heap.coll_entry_count > heap.coll_entries.length -> ReadResult::Limit,
+        _ -> {
+            let cid: u64 = object_coll_id(heap, obj_id);
+            let slot: u64 = find_coll_entry(heap, cid, key, env_units, 0);
+            match slot < heap.coll_entry_count && slot < heap.coll_entries.length {
+                true -> ReadResult::Value { value: heap.coll_entries[slot].value },
+                false -> ReadResult::Value { value: |primitive|::Value::Undefined }
+            }
+        }
+    };
+    res
+}
+
+public machine map_set(
+    heap: @mutable Heap,
+    obj_id: u64,
+    raw_key: |primitive|::Value,
+    value: |primitive|::Value,
+    env_units: @[u16]
+) -> Outcome
+    reaches none
+{
+    let res: Outcome = match {
+        !coll_check_kind(heap, obj_id, true) -> Outcome::Unsupported,
+        heap.coll_entry_count > heap.coll_entries.length -> Outcome::Limit,
+        _ -> {
+            let cid: u64 = object_coll_id(heap, obj_id);
+            let key: |primitive|::Value = normalize_coll_key(raw_key);
+            let slot: u64 = find_coll_entry(heap, cid, key, env_units, 0);
+            match slot < heap.coll_entry_count && slot < heap.coll_entries.length {
+                true -> {
+                    heap.coll_entries[slot].value = value;
+                    Outcome::Ready
+                },
+                false -> {
+                    let count: u64 = heap.coll_entry_count;
+                    match count >= MAX_COLL_ENTRIES || count >= heap.coll_entries.length || cid >= heap.coll_sizes.length || heap.coll_sizes[cid] >= MAX_COLL_ENTRIES {
+                        true -> Outcome::Limit,
+                        false -> {
+                            heap.coll_entries[count] = CollEntry { coll_id: cid, present: true, key: key, value: value };
+                            heap.coll_entry_count = count + 1;
+                            heap.coll_sizes[cid] = heap.coll_sizes[cid] + 1;
+                            Outcome::Ready
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine set_add(
+    heap: @mutable Heap,
+    obj_id: u64,
+    raw_val: |primitive|::Value,
+    env_units: @[u16]
+) -> Outcome
+    reaches none
+{
+    let res: Outcome = match {
+        !coll_check_kind(heap, obj_id, false) -> Outcome::Unsupported,
+        heap.coll_entry_count > heap.coll_entries.length -> Outcome::Limit,
+        _ -> {
+            let cid: u64 = object_coll_id(heap, obj_id);
+            let key: |primitive|::Value = normalize_coll_key(raw_val);
+            let slot: u64 = find_coll_entry(heap, cid, key, env_units, 0);
+            match slot < heap.coll_entry_count {
+                true -> Outcome::Ready,
+                false -> {
+                    let count: u64 = heap.coll_entry_count;
+                    match count >= MAX_COLL_ENTRIES || count >= heap.coll_entries.length || cid >= heap.coll_sizes.length || heap.coll_sizes[cid] >= MAX_COLL_ENTRIES {
+                        true -> Outcome::Limit,
+                        false -> {
+                            heap.coll_entries[count] = CollEntry {
+                                coll_id: cid,
+                                present: true,
+                                key: key,
+                                value: |primitive|::Value::Undefined
+                            };
+                            heap.coll_entry_count = count + 1;
+                            heap.coll_sizes[cid] = heap.coll_sizes[cid] + 1;
+                            Outcome::Ready
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine coll_has(
+    heap: @Heap,
+    obj_id: u64,
+    expect_map: bool8,
+    key: |primitive|::Value,
+    env_units: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match {
+        !coll_check_kind(heap, obj_id, expect_map) -> ReadResult::Unsupported,
+        heap.coll_entry_count > heap.coll_entries.length -> ReadResult::Limit,
+        _ -> {
+            let cid: u64 = object_coll_id(heap, obj_id);
+            let slot: u64 = find_coll_entry(heap, cid, key, env_units, 0);
+            ReadResult::Value {
+                value: |primitive|::Value::Boolean { flag: slot < heap.coll_entry_count }
+            }
+        }
+    };
+    res
+}
+
+public machine coll_delete(
+    heap: @mutable Heap,
+    obj_id: u64,
+    expect_map: bool8,
+    key: |primitive|::Value,
+    env_units: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match {
+        !coll_check_kind(heap, obj_id, expect_map) -> ReadResult::Unsupported,
+        heap.coll_entry_count > heap.coll_entries.length -> ReadResult::Limit,
+        _ -> {
+            let cid: u64 = object_coll_id(heap, obj_id);
+            let slot: u64 = find_coll_entry(heap, cid, key, env_units, 0);
+            match slot < heap.coll_entry_count && slot < heap.coll_entries.length && cid < heap.coll_sizes.length {
+                true -> {
+                    heap.coll_entries[slot].present = false;
+                    match heap.coll_sizes[cid] > 0 {
+                        true -> {
+                            heap.coll_sizes[cid] = heap.coll_sizes[cid] - 1;
+                        },
+                        false -> {}
+                    };
+                    ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } }
+                },
+                false -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: false } }
+            }
+        }
+    };
+    res
+}
+
+machine clear_coll_entries(
+    entries: @mutable [CollEntry],
+    coll_id: u64,
+    index: u64,
+    limit: u64
+)
+    requires limit <= entries.length, index <= limit
+    terminates by limit - index
+    reaches none
+{
+    let more: bool8 = index < limit;
+    match more {
+        true ->
+            match entries[index].coll_id == coll_id {
+                true -> {
+                    entries[index].present = false;
+                },
+                false -> {}
+            },
+        false -> {}
+    };
+    transition more {
+        true -> clear_coll_entries(entries, coll_id, index + 1, limit),
+        false -> {}
+    }
+}
+
+public machine coll_clear(
+    heap: @mutable Heap,
+    obj_id: u64,
+    expect_map: bool8
+) -> Outcome
+    reaches none
+{
+    let res: Outcome = match {
+        !coll_check_kind(heap, obj_id, expect_map) -> Outcome::Unsupported,
+        heap.coll_entry_count > heap.coll_entries.length -> Outcome::Limit,
+        _ -> {
+            let cid: u64 = object_coll_id(heap, obj_id);
+            match cid >= heap.coll_sizes.length {
+                true -> Outcome::Limit,
+                false -> {
+                    clear_coll_entries(@mutable heap.coll_entries[..], cid, 0, heap.coll_entry_count);
+                    heap.coll_sizes[cid] = 0;
+                    Outcome::Ready
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine coll_make_iter(
+    heap: @mutable Heap,
+    obj_id: u64,
+    expect_map: bool8,
+    iter_kind: u8
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match !coll_check_kind(heap, obj_id, expect_map) {
+        true -> ReadResult::Unsupported,
+        false -> {
+            let cid: u64 = object_coll_id(heap, obj_id);
+            let iid: u64 = heap.coll_iter_count;
+            let oid: u64 = heap.object_count;
+            match iid >= MAX_COLL_ITERS || iid >= heap.coll_iters.length || oid >= MAX_OBJECTS || oid >= heap.object_protos.length || oid >= heap.object_coll_kind.length
+                    || oid >= heap.object_coll_id.length {
+                true -> ReadResult::Limit,
+                false -> {
+                    heap.coll_iters[iid] = CollIter { coll_id: cid, kind: iter_kind, cursor: 0, done: false };
+                    heap.coll_iter_count = iid + 1;
+                    heap.object_protos[oid] = match expect_map {
+                        true -> Proto::MapIterProto,
+                        false -> Proto::SetIterProto
+                    };
+                    heap.object_coll_kind[oid] = COLL_ITER;
+                    heap.object_coll_id[oid] = iid;
+                    heap.object_count = oid + 1;
+                    ReadResult::Value { value: |primitive|::Value::Object { id: oid } }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine find_next_coll_entry(
+    heap: @Heap,
+    coll_id: u64,
+    index: u64
+) -> u64
+    requires heap.coll_entry_count <= heap.coll_entries.length, index <= heap.coll_entry_count
+    ensures result <= heap.coll_entry_count
+    terminates by heap.coll_entry_count - index
+    reaches none
+{
+    let slot: u64 = match index == heap.coll_entry_count {
+        true -> heap.coll_entry_count,
+        false ->
+            match heap.coll_entries[index].present && heap.coll_entries[index].coll_id == coll_id {
+                true -> index,
+                false -> find_next_coll_entry(heap, coll_id, index + 1)
+            }
+    };
+    slot
+}
+
+machine make_pair_array(
+    heap: @mutable Heap,
+    first: |primitive|::Value,
+    second: |primitive|::Value
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match alloc_array_blank(heap, 2) {
+        AllocResult::Limit -> ReadResult::Limit,
+        AllocResult::Ready { id as aid } ->
+            match array_set(heap, aid, 0, first) {
+                Outcome::Limit -> ReadResult::Limit,
+                Outcome::Unsupported -> ReadResult::Unsupported,
+                Outcome::Ready ->
+                    match array_set(heap, aid, 1, second) {
+                        Outcome::Limit -> ReadResult::Limit,
+                        Outcome::Unsupported -> ReadResult::Unsupported,
+                        Outcome::Ready -> ReadResult::Value { value: |primitive|::Value::Array { id: aid } }
+                    }
+            }
+    };
+    res
+}
+
+public machine coll_step_at(
+    heap: @mutable Heap,
+    coll_id: u64,
+    iter_kind: u8,
+    cursor: u64
+) -> CollStepResult
+    reaches none
+{
+    let res: CollStepResult = match {
+        coll_id >= heap.coll_count || heap.coll_entry_count > heap.coll_entries.length -> CollStepResult::Limit,
+        cursor >= heap.coll_entry_count -> CollStepResult::Done,
+        _ -> {
+            let slot: u64 = find_next_coll_entry(heap, coll_id, cursor);
+            match slot >= heap.coll_entry_count || slot >= heap.coll_entries.length {
+                true -> CollStepResult::Done,
+                false -> {
+                    let entry: CollEntry = heap.coll_entries[slot];
+                    let next_c: u64 = slot + 1;
+                    match iter_kind {
+                        0 -> CollStepResult::Item { value: entry.key, next_cursor: next_c },
+                        1 -> CollStepResult::Item { value: entry.value, next_cursor: next_c },
+                        2 ->
+                            match make_pair_array(heap, entry.key, entry.value) {
+                                ReadResult::Value { value as pair } -> CollStepResult::Item { value: pair, next_cursor: next_c },
+                                ReadResult::Limit -> CollStepResult::Limit,
+                                ReadResult::Unsupported -> CollStepResult::Unsupported
+                            },
+                        3 -> CollStepResult::Item { value: entry.key, next_cursor: next_c },
+                        4 ->
+                            match make_pair_array(heap, entry.key, entry.key) {
+                                ReadResult::Value { value as pair } -> CollStepResult::Item { value: pair, next_cursor: next_c },
+                                ReadResult::Limit -> CollStepResult::Limit,
+                                ReadResult::Unsupported -> CollStepResult::Unsupported
+                            },
+                        _ -> CollStepResult::Unsupported
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine coll_iter_step(
+    heap: @mutable Heap,
+    iter_obj_id: u64
+) -> CollStepResult
+    reaches none
+{
+    let res: CollStepResult = match iter_obj_id >= heap.object_count || iter_obj_id >= heap.object_coll_kind.length || iter_obj_id >= heap.object_coll_id.length
+            || heap.object_coll_kind[iter_obj_id] != COLL_ITER {
+        true -> CollStepResult::Unsupported,
+        false -> {
+            let iid: u64 = heap.object_coll_id[iter_obj_id];
+            match iid >= heap.coll_iter_count || iid >= heap.coll_iters.length {
+                true -> CollStepResult::Unsupported,
+                false -> {
+                    let it: CollIter = heap.coll_iters[iid];
+                    match it.done {
+                        true -> CollStepResult::Done,
+                        false ->
+                            match coll_step_at(heap, it.coll_id, it.kind, it.cursor) {
+                                CollStepResult::Item { value, next_cursor } -> {
+                                    heap.coll_iters[iid].cursor = next_cursor;
+                                    CollStepResult::Item { value: value, next_cursor: next_cursor }
+                                },
+                                CollStepResult::Done -> {
+                                    heap.coll_iters[iid].done = true;
+                                    CollStepResult::Done
+                                },
+                                CollStepResult::Limit -> CollStepResult::Limit,
+                                CollStepResult::Unsupported -> CollStepResult::Unsupported
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine coll_iter_next_obj(
+    heap: @mutable Heap,
+    iter_obj_id: u64
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match coll_iter_step(heap, iter_obj_id) {
+        CollStepResult::Unsupported -> ReadResult::Unsupported,
+        CollStepResult::Limit -> ReadResult::Limit,
+        CollStepResult::Done ->
+            match alloc_object(heap) {
+                AllocResult::Limit -> ReadResult::Limit,
+                AllocResult::Ready { id as res_id } -> {
+                    mutable vk: [u16; 5] = [118u16, 97u16, 108u16, 117u16, 101u16];
+                    mutable dk: [u16; 4] = [100u16, 111u16, 110u16, 101u16];
+                    match object_set(heap, res_id, @vk[..], |primitive|::Value::Undefined) {
+                        Outcome::Ready ->
+                            match object_set(heap, res_id, @dk[..], |primitive|::Value::Boolean { flag: true }) {
+                                Outcome::Ready -> ReadResult::Value { value: |primitive|::Value::Object { id: res_id } },
+                                Outcome::Limit -> ReadResult::Limit,
+                                Outcome::Unsupported -> ReadResult::Unsupported
+                            },
+                        Outcome::Limit -> ReadResult::Limit,
+                        Outcome::Unsupported -> ReadResult::Unsupported
+                    }
+                }
+            },
+        CollStepResult::Item { value as item_val, next_cursor as _ } ->
+            match alloc_object(heap) {
+                AllocResult::Limit -> ReadResult::Limit,
+                AllocResult::Ready { id as res_id } -> {
+                    mutable vk: [u16; 5] = [118u16, 97u16, 108u16, 117u16, 101u16];
+                    mutable dk: [u16; 4] = [100u16, 111u16, 110u16, 101u16];
+                    match object_set(heap, res_id, @vk[..], item_val) {
+                        Outcome::Ready ->
+                            match object_set(heap, res_id, @dk[..], |primitive|::Value::Boolean { flag: false }) {
+                                Outcome::Ready -> ReadResult::Value { value: |primitive|::Value::Object { id: res_id } },
+                                Outcome::Limit -> ReadResult::Limit,
+                                Outcome::Unsupported -> ReadResult::Unsupported
+                            },
+                        Outcome::Limit -> ReadResult::Limit,
+                        Outcome::Unsupported -> ReadResult::Unsupported
+                    }
+                }
+            }
+    };
+    res
+}
+
+machine materialize_coll_loop(
+    heap: @mutable Heap,
+    coll_id: u64,
+    iter_kind: u8,
+    cursor: u64,
+    out_arr: u64,
+    out_idx: u64,
+    fuel: u64
+) -> Outcome
+    terminates by fuel
+    reaches none
+{
+    let outcome: Outcome = match fuel == 0 || out_idx >= MAX_ARRAY_CAP {
+        true -> Outcome::Limit,
+        false ->
+            match coll_step_at(heap, coll_id, iter_kind, cursor) {
+                CollStepResult::Done -> Outcome::Ready,
+                CollStepResult::Limit -> Outcome::Limit,
+                CollStepResult::Unsupported -> Outcome::Unsupported,
+                CollStepResult::Item { value as item_val, next_cursor } ->
+                    match array_set(heap, out_arr, out_idx, item_val) {
+                        Outcome::Ready -> materialize_coll_loop(heap, coll_id, iter_kind, next_cursor, out_arr, out_idx + 1, fuel - 1),
+                        Outcome::Limit -> Outcome::Limit,
+                        Outcome::Unsupported -> Outcome::Unsupported
+                    }
+            }
+    };
+    outcome
+}
+
+machine materialize_iter_loop(
+    heap: @mutable Heap,
+    iter_obj_id: u64,
+    out_arr: u64,
+    out_idx: u64,
+    fuel: u64
+) -> Outcome
+    terminates by fuel
+    reaches none
+{
+    let outcome: Outcome = match fuel == 0 || out_idx >= MAX_ARRAY_CAP {
+        true -> Outcome::Limit,
+        false ->
+            match coll_iter_step(heap, iter_obj_id) {
+                CollStepResult::Done -> Outcome::Ready,
+                CollStepResult::Limit -> Outcome::Limit,
+                CollStepResult::Unsupported -> Outcome::Unsupported,
+                CollStepResult::Item { value as item_val, next_cursor as _ } ->
+                    match array_set(heap, out_arr, out_idx, item_val) {
+                        Outcome::Ready -> materialize_iter_loop(heap, iter_obj_id, out_arr, out_idx + 1, fuel - 1),
+                        Outcome::Limit -> Outcome::Limit,
+                        Outcome::Unsupported -> Outcome::Unsupported
+                    }
+            }
+    };
+    outcome
+}
+
+// Materialize a Map, Set, or Collection Iterator object into a fresh dense Array.
+public machine coll_materialize_array(
+    heap: @mutable Heap,
+    obj_id: u64
+) -> ReadResult
+    reaches none
+{
+    let kind: u8 = object_coll_kind(heap, obj_id);
+    let res: ReadResult = match kind == COLL_NONE {
+        true -> ReadResult::Unsupported,
+        false ->
+            match alloc_array_blank(heap, 0) {
+                AllocResult::Limit -> ReadResult::Limit,
+                AllocResult::Ready { id as out_id } -> {
+                    let cid: u64 = object_coll_id(heap, obj_id);
+                    let status: Outcome = match kind {
+                        1 -> materialize_coll_loop(heap, cid, ITER_MAP_ENTRIES, 0, out_id, 0, MAX_COLL_ENTRIES + 1),
+                        2 -> materialize_coll_loop(heap, cid, ITER_SET_VALUES, 0, out_id, 0, MAX_COLL_ENTRIES + 1),
+                        3 -> materialize_iter_loop(heap, obj_id, out_id, 0, MAX_COLL_ENTRIES + 1),
+                        _ -> Outcome::Unsupported
+                    };
+                    match status {
+                        Outcome::Ready -> ReadResult::Value { value: |primitive|::Value::Array { id: out_id } },
+                        Outcome::Limit -> ReadResult::Limit,
+                        Outcome::Unsupported -> ReadResult::Unsupported
+                    }
+                }
+            }
+    };
+    res
 }
