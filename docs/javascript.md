@@ -1284,9 +1284,27 @@ support nested ES6 array and object destructuring binding patterns:
     `[Symbol.iterator]`/`.next`, non-object iterator or step results, and
     incompatible receivers fail closed as `Unsupported`; iterator collection
     exceeding `MAX_ARRAY_CAP` fails closed as `Limit`. Iterator abrupt closing
-    (`iterator.return()` on `break`/`throw`/early destructuring exit),
-    computed class methods, and expression-level `({ [sym]: v } = o)`
-    assignment destructuring remain unsupported and fail closed.
+    (`iterator.return()` on `break`/`throw`/early destructuring exit) and
+    expression-level `({ [sym]: v } = o)` assignment destructuring remain
+    unsupported and fail closed.
+  - ES6 computed, quoted, and numeric class methods and accessors: class
+    declarations and class expressions support computed property names
+    (`[expr]()`, `static [expr]()`, `get [expr]()`, `set [expr](v)`,
+    `static get [expr]()`, `static set [expr](v)`), quoted string method names
+    (`'a-b'()`, `'constructor'()`, `static 'constructor'()`), and numeric
+    method names (`0()`, `1.5()`, `0x10()`, `get 2()`, `static 9()`). Computed
+    keys evaluate in source order after `extends` with the inner class `const`
+    name binding still in TDZ, convert via `ToPropertyKey` (strings, numbers,
+    booleans, `null`, `undefined`, and `Symbol`s including `[Symbol.iterator]`
+    and `[Symbol.toStringTag]`), support `super[key]()` calls and nested class
+    expressions / IIFEs inside keys, unwind cleanly across `try`/`catch`/
+    `finally`, and install non-enumerable, writable/configurable prototype or
+    static methods (computed `['constructor']()` installs a regular prototype
+    method rather than the class constructor). Early errors reject duplicate
+    quoted `'constructor'`, accessor `'constructor'`, static `'prototype'`,
+    and empty/comma-separated computed keys (`Invalid`), while runtime
+    `static ['prototype']()`, TDZ reads (`class C { [C]() {} }`), BigInt
+    method names, and object computed keys fail closed as `Unsupported`.
 
 ## Verification
 

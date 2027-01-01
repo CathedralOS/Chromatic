@@ -308,6 +308,7 @@ data Handler [copy] {
     destruct_val_mark: u64;
     destruct_frame_mark: u64;
     destruct_key_mark: u64;
+    class_build_mark: u64;
     pending_kind: PendingKind;
     pending_value: |primitive|::Value;
     pending_target: u64;
@@ -402,6 +403,26 @@ data DestructStack {
     excluded_count: u64;
 }
 
+data ClassBuildFrame [copy] {
+    shell: |expression|::ClassShell;
+    cursor_pc: u64;
+    is_decl: bool8;
+    saved_previous: |primitive|::Value;
+}
+
+data ClassBuildStack {
+    items: [ClassBuildFrame; 8];
+    count: u64;
+}
+
+data ClassBuildStep [copy] {
+    case EvalKey(key_pc: u64);
+    case DoneDecl(next_pc: u64, previous: |primitive|::Value);
+    case DoneExpr(cls_val: |primitive|::Value);
+    case Unsupported(offset: u64);
+    case Limit;
+}
+
 data CallFrame [copy] {
     pc: u64;
     caller_previous: |primitive|::Value;
@@ -427,6 +448,7 @@ data CallFrame [copy] {
     destruct_val_mark: u64;
     destruct_frame_mark: u64;
     destruct_key_mark: u64;
+    class_build_mark: u64;
     is_construct: bool8;
     is_derived_ctor: bool8;
     is_super_call: bool8;
@@ -449,12 +471,14 @@ data VmPools {
     call_arg_count: u64;
     iters: ForIterStack;
     destruct: DestructStack;
+    class_builds: ClassBuildStack;
 }
 
 data ExecMode [copy] {
     case Fetch;
     case ResumeCall(saved_ret: |primitive|::Value);
     case YieldForIter(yielded: |primitive|::Value);
+    case StepClassBuild;
 }
 
 data UnwindOutcome [copy] {
@@ -695,6 +719,209 @@ machine restore_destruct(
         },
         false -> {}
     };
+}
+
+data ClassBuildScan [copy] {
+    case EvalKey(key_pc: u64);
+    case Done;
+    case Unsupported(offset: u64);
+    case Limit;
+}
+
+data ClassStartOutcome [copy] {
+    case Ready;
+    case Unsupported(offset: u64);
+    case Limit;
+}
+
+machine pop_class_builds_to(
+    class_builds: @mutable ClassBuildStack,
+    env: @mutable |bindings|::Environment,
+    keep: u64
+)
+    reaches none
+{
+    match class_builds.count > keep && keep < class_builds.items.length {
+        true -> {
+            env.current_env = class_builds.items[keep].shell.outer_env;
+            class_builds.count = keep;
+        },
+        false -> {}
+    };
+}
+
+machine start_class_build(
+    source: @[u8],
+    pending: @[|list|::Span],
+    class_pc: u64,
+    has_extends: bool8,
+    superclass_val: |primitive|::Value,
+    is_decl: bool8,
+    saved_previous: |primitive|::Value,
+    offset: u64,
+    env: @mutable |bindings|::Environment,
+    class_builds: @mutable ClassBuildStack
+) -> ClassStartOutcome
+    reaches none
+{
+    let outcome: ClassStartOutcome = match class_builds.count >= class_builds.items.length || class_pc >= pending.length {
+        true -> ClassStartOutcome::Limit,
+        false ->
+            match |expression|::init_class_shell(env, source, pending, class_pc, has_extends, superclass_val, offset) {
+                |expression|::ClassShellResult::Limit -> ClassStartOutcome::Limit,
+                |expression|::ClassShellResult::Unsupported { offset as err_off } -> ClassStartOutcome::Unsupported { offset: err_off },
+                |expression|::ClassShellResult::Ready { shell } -> {
+                    let slot: u64 = class_builds.count;
+                    class_builds.items[slot] = ClassBuildFrame {
+                        shell: shell,
+                        cursor_pc: class_pc + 1,
+                        is_decl: is_decl,
+                        saved_previous: saved_previous
+                    };
+                    class_builds.count = slot + 1;
+                    ClassStartOutcome::Ready
+                }
+            }
+    };
+    outcome
+}
+
+machine advance_class_build_loop(
+    source: @[u8],
+    pending: @[|list|::Span],
+    idx: u64,
+    limit: u64,
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    shell: |expression|::ClassShell
+) -> ClassBuildScan
+    requires idx <= limit, limit <= pending.length
+    terminates by limit - idx
+    reaches none
+{
+    let scan: ClassBuildScan = match idx < limit {
+        false -> ClassBuildScan::Done,
+        true -> {
+            let span: |list|::Span = pending[idx];
+            match span.kind {
+                |list|::Kind::ClassComputedMethod -> ClassBuildScan::EvalKey { key_pc: idx },
+                |list|::Kind::ClassMethod -> {
+                    let m_fn_pc: u64 = idx + 1;
+                    match m_fn_pc < limit && (pending[m_fn_pc].kind in |list|::Kind::FuncExprEnter) && pending[m_fn_pc].target > m_fn_pc && pending[m_fn_pc].target <= limit {
+                        false -> ClassBuildScan::Limit,
+                        true -> {
+                            let next_idx: u64 = pending[m_fn_pc].target;
+                            match span.target == 2 {
+                                true -> advance_class_build_loop(source, pending, next_idx, limit, env, env_units, shell),
+                                false ->
+                                    match |expression|::attach_static_class_method(
+                                            env,
+                                            env_units,
+                                            source,
+                                            span,
+                                            m_fn_pc,
+                                            shell.class_env,
+                                            shell.proto_id,
+                                            shell.ctor_val,
+                                            shell.ctor_fn_id
+                                        ) {
+                                        |expression|::Result::Ready { .. } -> advance_class_build_loop(source, pending, next_idx, limit, env, env_units, shell),
+                                        |expression|::Result::Unsupported { offset } -> ClassBuildScan::Unsupported { offset: offset },
+                                        |expression|::Result::Invalid { offset } -> ClassBuildScan::Unsupported { offset: offset },
+                                        |expression|::Result::Limit -> ClassBuildScan::Limit
+                                    }
+                            }
+                        }
+                    }
+                },
+                |list|::Kind::FuncExprEnter ->
+                    match span.target > idx && span.target <= limit {
+                        true -> advance_class_build_loop(source, pending, span.target, limit, env, env_units, shell),
+                        false -> advance_class_build_loop(source, pending, idx + 1, limit, env, env_units, shell)
+                    },
+                |list|::Kind::ClassExprEnter ->
+                    match span.target > idx && span.target <= limit {
+                        true -> advance_class_build_loop(source, pending, span.target, limit, env, env_units, shell),
+                        false -> advance_class_build_loop(source, pending, idx + 1, limit, env, env_units, shell)
+                    },
+                _ -> advance_class_build_loop(source, pending, idx + 1, limit, env, env_units, shell)
+            }
+        }
+    };
+    scan
+}
+
+machine advance_class_build(
+    source: @[u8],
+    pending: @[|list|::Span],
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    class_builds: @mutable ClassBuildStack
+) -> ClassBuildStep
+    reaches none
+{
+    let step: ClassBuildStep = match class_builds.count == 0 || class_builds.count > class_builds.items.length {
+        true -> ClassBuildStep::Limit,
+        false -> {
+            let top_idx: u64 = class_builds.count - 1;
+            let top: ClassBuildFrame = class_builds.items[top_idx];
+            match top.cursor_pc <= top.shell.end_pc && top.shell.end_pc <= pending.length {
+                false -> {
+                    class_builds.count = top_idx;
+                    env.current_env = top.shell.outer_env;
+                    ClassBuildStep::Limit
+                },
+                true ->
+                    match advance_class_build_loop(source, pending, top.cursor_pc, top.shell.end_pc, env, env_units, top.shell) {
+                        ClassBuildScan::EvalKey { key_pc } -> {
+                            class_builds.items[top_idx].cursor_pc = key_pc;
+                            env.current_env = top.shell.class_env;
+                            ClassBuildStep::EvalKey { key_pc: key_pc }
+                        },
+                        ClassBuildScan::Unsupported { offset } -> {
+                            class_builds.count = top_idx;
+                            env.current_env = top.shell.outer_env;
+                            ClassBuildStep::Unsupported { offset: offset }
+                        },
+                        ClassBuildScan::Limit -> {
+                            class_builds.count = top_idx;
+                            env.current_env = top.shell.outer_env;
+                            ClassBuildStep::Limit
+                        },
+                        ClassBuildScan::Done -> {
+                            class_builds.count = top_idx;
+                            match |expression|::finish_class_shell(env, source, pending, top.shell, 0) {
+                                |expression|::Result::Ready { value as cls_val } ->
+                                    match top.is_decl {
+                                        false -> ClassBuildStep::DoneExpr { cls_val: cls_val },
+                                        true ->
+                                            match top.shell.class_pc < pending.length && top.shell.class_pc + 1 < pending.length {
+                                                false -> ClassBuildStep::Limit,
+                                                true -> {
+                                                    let ns: |list|::Span = pending[top.shell.class_pc + 1];
+                                                    match ns.stop <= ns.start || ns.stop > source.length {
+                                                        true -> ClassBuildStep::Limit,
+                                                        false ->
+                                                            match |bindings|::init_lexical_saved(env, @source[ns.start..ns.stop], cls_val) {
+                                                                |bindings|::Outcome::Ready ->
+                                                                    ClassBuildStep::DoneDecl { next_pc: top.shell.end_pc, previous: top.saved_previous },
+                                                                |bindings|::Outcome::Unsupported -> ClassBuildStep::Unsupported { offset: ns.start },
+                                                                |bindings|::Outcome::Limit -> ClassBuildStep::Limit
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                    },
+                                |expression|::Result::Unsupported { offset } -> ClassBuildStep::Unsupported { offset: offset },
+                                |expression|::Result::Invalid { offset } -> ClassBuildStep::Unsupported { offset: offset },
+                                |expression|::Result::Limit -> ClassBuildStep::Limit
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    step
 }
 
 machine format_u64_to_buf(
@@ -1678,6 +1905,7 @@ machine unwind_throw_saved(
                         top.catch_pc != 0 ->
                             match top.catch_pc <= pending_length {
                                 true -> {
+                                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
                                     pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -1694,6 +1922,7 @@ machine unwind_throw_saved(
                         top.finally_pc != 0 ->
                             match top.finally_pc <= pending_length {
                                 true -> {
+                                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
                                     pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -1706,6 +1935,7 @@ machine unwind_throw_saved(
                                 false -> UnwindOutcome::Limit
                             },
                         _ -> {
+                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                             pop_scopes_to(scopes, env, top.scope_mark);
                             pop_switches_to(switches, top.switch_mark);
                             pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -1715,6 +1945,7 @@ machine unwind_throw_saved(
                         }
                     },
                 HandlerPhase::InCatch -> {
+                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                     pop_scopes_to(scopes, env, top.scope_mark);
                     exit_catch_env(env, top);
                     handlers.items[top_index].has_catch_env = false;
@@ -1742,6 +1973,7 @@ machine unwind_throw_saved(
                     }
                 },
                 HandlerPhase::InFinally -> {
+                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                     pop_scopes_to(scopes, env, top.scope_mark);
                     pop_switches_to(switches, top.switch_mark);
                     pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -1755,6 +1987,7 @@ machine unwind_throw_saved(
             let cf_index: u64 = calls.count - 1;
             let cf: CallFrame = calls.items[cf_index];
             calls.count = cf_index;
+            pop_class_builds_to(@mutable pools.class_builds, env, cf.class_build_mark);
             pop_scopes_to(scopes, env, cf.scope_mark);
             pop_switches_to(switches, cf.switch_mark);
             pop_iters_to(@mutable pools.iters, cf.iter_mark);
@@ -1765,7 +1998,14 @@ machine unwind_throw_saved(
                 },
                 false -> {}
             };
-            |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
+            match cf.callee_env_id != 0 {
+                true -> {
+                    |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
+                },
+                false -> {
+                    env.current_env = cf.caller_env_id;
+                }
+            };
             pools.node_base = cf.node_base;
             pools.frame_base = cf.frame_base;
             pools.unit_base = cf.caller_unit_base;
@@ -1817,6 +2057,7 @@ machine unwind_return_saved(
                         true ->
                             match top.finally_pc <= pending_length {
                                 true -> {
+                                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
                                     pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -1829,6 +2070,7 @@ machine unwind_return_saved(
                                 false -> UnwindOutcome::Limit
                             },
                         false -> {
+                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                             pop_scopes_to(scopes, env, top.scope_mark);
                             pop_switches_to(switches, top.switch_mark);
                             pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -1838,6 +2080,7 @@ machine unwind_return_saved(
                         }
                     },
                 HandlerPhase::InCatch -> {
+                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                     pop_scopes_to(scopes, env, top.scope_mark);
                     exit_catch_env(env, top);
                     handlers.items[top_index].has_catch_env = false;
@@ -1865,6 +2108,7 @@ machine unwind_return_saved(
                     }
                 },
                 HandlerPhase::InFinally -> {
+                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                     pop_scopes_to(scopes, env, top.scope_mark);
                     pop_switches_to(switches, top.switch_mark);
                     pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -1927,6 +2171,7 @@ machine unwind_jump(
                                         true ->
                                             match |bindings|::save_value(env, env_units, previous, units) {
                                                 |bindings|::ReadResult::Value { value as saved } -> {
+                                                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                                                     pop_scopes_to(scopes, env, top.scope_mark);
                                                     pop_switches_to(switches, top.switch_mark);
                                                     pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -1948,6 +2193,7 @@ machine unwind_jump(
                                         false -> UnwindOutcome::Limit
                                     },
                                 false -> {
+                                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
                                     pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -1976,6 +2222,7 @@ machine unwind_jump(
                                 }
                             },
                         HandlerPhase::InCatch -> {
+                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                             pop_scopes_to(scopes, env, top.scope_mark);
                             exit_catch_env(env, top);
                             handlers.items[top_index].has_catch_env = false;
@@ -2033,6 +2280,7 @@ machine unwind_jump(
                             }
                         },
                         HandlerPhase::InFinally -> {
+                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                             pop_scopes_to(scopes, env, top.scope_mark);
                             pop_switches_to(switches, top.switch_mark);
                             pop_iters_to(@mutable pools.iters, top.iter_mark);
@@ -2328,7 +2576,8 @@ machine expr_unit_offset(
 {
     let preserve: bool8 = (kind in |list|::Kind::LexInit) || (kind in |list|::Kind::FuncParamDefault) || (kind in |list|::Kind::Init) || (kind in |list|::Kind::LoopBranch)
         || (kind in |list|::Kind::LoopBack) || (kind in |list|::Kind::ForInEnter) || (kind in |list|::Kind::ForOfEnter) || (kind in |list|::Kind::ForIterNext)
-        || (kind in |list|::Kind::DestructRhs) || (kind in |list|::Kind::DestructDefaultExpr) || (kind in |list|::Kind::DestructComputedKey) || (kind in |list|::Kind::ClassExtends);
+        || (kind in |list|::Kind::DestructRhs) || (kind in |list|::Kind::DestructDefaultExpr) || (kind in |list|::Kind::DestructComputedKey) || (kind in |list|::Kind::ClassExtends)
+        || (kind in |list|::Kind::ClassComputedMethod);
     let extra: u64 = match preserve {
         true ->
             match previous {
@@ -2347,6 +2596,7 @@ data ExprDone [copy] {
     case Next(pc: u64, previous: |primitive|::Value);
     case ReturnFrame(saved_ret: |primitive|::Value);
     case InvokeStmtCall(callee: |primitive|::Value, receiver: |primitive|::Value, resume_kind: u8, aux: |primitive|::Value);
+    case StepClassBuild;
     case Finish(result: Result);
 }
 
@@ -2841,27 +3091,109 @@ machine complete_expr(
                                 |bindings|::ReadResult::Limit -> limit,
                                 |bindings|::ReadResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
                                 |bindings|::ReadResult::Value { value as super_val } ->
-                                    match |expression|::evaluate_class_def(env, source, pending, class_pc, true, super_val, item.start) {
-                                        |expression|::Result::Limit -> limit,
-                                        |expression|::Result::Invalid { offset } -> ExprDone::Finish { result: Result::Invalid { offset: offset } },
-                                        |expression|::Result::Unsupported { offset } -> ExprDone::Finish { result: Result::Unsupported { offset: offset } },
-                                        |expression|::Result::Ready { value as cls_val } -> {
-                                            let ns: |list|::Span = pending[class_pc + 1];
-                                            match ns.stop <= ns.start || ns.stop > source.length {
-                                                true -> limit,
-                                                false ->
-                                                    match |bindings|::init_lexical_saved(env, @source[ns.start..ns.stop], cls_val) {
-                                                        |bindings|::Outcome::Ready -> ExprDone::Next { pc: pending[class_pc].target, previous: previous },
-                                                        |bindings|::Outcome::Unsupported ->
-                                                            ExprDone::Finish { result: Result::Unsupported { offset: ns.start } },
-                                                        |bindings|::Outcome::Limit -> limit
+                                    match |expression|::has_computed_class_method(pending, class_pc + 1, pending[class_pc].target) {
+                                        true ->
+                                            match start_class_build(
+                                                    source,
+                                                    pending,
+                                                    class_pc,
+                                                    true,
+                                                    super_val,
+                                                    true,
+                                                    previous,
+                                                    item.start,
+                                                    env,
+                                                    @mutable pools.class_builds
+                                                ) {
+                                                ClassStartOutcome::Ready -> ExprDone::StepClassBuild,
+                                                ClassStartOutcome::Unsupported { offset } -> ExprDone::Finish { result: Result::Unsupported { offset: offset } },
+                                                ClassStartOutcome::Limit -> limit
+                                            },
+                                        false ->
+                                            match |expression|::evaluate_class_def(env, source, pending, class_pc, true, super_val, item.start) {
+                                                |expression|::Result::Limit -> limit,
+                                                |expression|::Result::Invalid { offset } -> ExprDone::Finish { result: Result::Invalid { offset: offset } },
+                                                |expression|::Result::Unsupported { offset } ->
+                                                    ExprDone::Finish { result: Result::Unsupported { offset: offset } },
+                                                |expression|::Result::Ready { value as cls_val } -> {
+                                                    let ns: |list|::Span = pending[class_pc + 1];
+                                                    match ns.stop <= ns.start || ns.stop > source.length {
+                                                        true -> limit,
+                                                        false ->
+                                                            match |bindings|::init_lexical_saved(env, @source[ns.start..ns.stop], cls_val) {
+                                                                |bindings|::Outcome::Ready ->
+                                                                    ExprDone::Next { pc: pending[class_pc].target, previous: previous },
+                                                                |bindings|::Outcome::Unsupported ->
+                                                                    ExprDone::Finish { result: Result::Unsupported { offset: ns.start } },
+                                                                |bindings|::Outcome::Limit -> limit
+                                                            }
                                                     }
+                                                }
                                             }
-                                        }
                                     }
                             }
                     }
                 },
+                |list|::Kind::ClassComputedMethod ->
+                    match pools.class_builds.count == 0 || pools.class_builds.count > pools.class_builds.items.length {
+                        true -> limit,
+                        false -> {
+                            let top_idx: u64 = pools.class_builds.count - 1;
+                            let top: ClassBuildFrame = pools.class_builds.items[top_idx];
+                            let m_fn_pc: u64 = pc + 1;
+                            match m_fn_pc < top.shell.end_pc && top.shell.end_pc <= pending.length && (pending[m_fn_pc].kind in |list|::Kind::FuncExprEnter)
+                                    && pending[m_fn_pc].target > m_fn_pc && pending[m_fn_pc].target <= top.shell.end_pc {
+                                false -> limit,
+                                true -> {
+                                    mutable kbuf: [u16; 64];
+                                    let attach_out: |heap|::Outcome = match |heap|::to_prop_key(current, @units[expr_unit_base..], @mutable kbuf[..]) {
+                                        |heap|::PropKeyResult::Limit -> |heap|::Outcome::Limit,
+                                        |heap|::PropKeyResult::Unsupported -> |heap|::Outcome::Unsupported,
+                                        |heap|::PropKeyResult::Symbol { id as sym_id } ->
+                                            |expression|::attach_one_class_method(
+                                                env,
+                                                @env_units[..],
+                                                m_fn_pc,
+                                                top.shell.class_env,
+                                                top.shell.proto_id,
+                                                top.shell.ctor_val,
+                                                top.shell.ctor_fn_id,
+                                                item.target,
+                                                true,
+                                                sym_id,
+                                                @kbuf[..0]
+                                            ),
+                                        |heap|::PropKeyResult::String { count as klen } ->
+                                            match klen > kbuf.length {
+                                                true -> |heap|::Outcome::Limit,
+                                                false ->
+                                                    |expression|::attach_one_class_method(
+                                                        env,
+                                                        @env_units[..],
+                                                        m_fn_pc,
+                                                        top.shell.class_env,
+                                                        top.shell.proto_id,
+                                                        top.shell.ctor_val,
+                                                        top.shell.ctor_fn_id,
+                                                        item.target,
+                                                        false,
+                                                        0,
+                                                        @kbuf[..klen]
+                                                    )
+                                            }
+                                    };
+                                    match attach_out {
+                                        |heap|::Outcome::Ready -> {
+                                            pools.class_builds.items[top_idx].cursor_pc = pending[m_fn_pc].target;
+                                            ExprDone::StepClassBuild
+                                        },
+                                        |heap|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                        |heap|::Outcome::Limit -> limit
+                                    }
+                                }
+                            }
+                        }
+                    },
                 _ -> limit
             }
     };
@@ -2885,6 +3217,7 @@ machine find_class_extends_span(
             match span.kind {
                 |list|::Kind::ClassExtends -> idx,
                 |list|::Kind::ClassMethod -> limit,
+                |list|::Kind::ClassComputedMethod -> limit,
                 |list|::Kind::ClassEnd -> limit,
                 |list|::Kind::FuncExprEnter ->
                     match span.target > idx && span.target <= limit {
@@ -3054,6 +3387,25 @@ machine dispatch_expr(
                                 units,
                                 fuel - 1
                             ),
+                        ExprDone::StepClassBuild ->
+                            statements(
+                                source,
+                                pending,
+                                pc,
+                                previous,
+                                ExecMode::StepClassBuild,
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units,
+                                fuel - 1
+                            ),
                         ExprDone::Finish { result as finished } -> finished
                     },
                 |expression|::StepResult::Call { callee, has_receiver, receiver, is_construct, is_super_call, super_target_owner, has_nt_proto, nt_proto, arg_base, argc, node_count, depth, cursor, offset } -> {
@@ -3199,7 +3551,8 @@ machine dispatch_expr(
                                                 iter_mark: pools.iters.count,
                                                 destruct_val_mark: pools.destruct.val_count,
                                                 destruct_frame_mark: pools.destruct.frame_count,
-                                                destruct_key_mark: pools.destruct.excluded_count
+                                                destruct_key_mark: pools.destruct.excluded_count,
+                                                class_build_mark: pools.class_builds.count
                                             };
                                             calls.count = cf_slot + 1;
                                             statements(
@@ -3356,7 +3709,8 @@ machine dispatch_expr(
                                                                                 iter_mark: pools.iters.count,
                                                                                 destruct_val_mark: pools.destruct.val_count,
                                                                                 destruct_frame_mark: pools.destruct.frame_count,
-                                                                                destruct_key_mark: pools.destruct.excluded_count
+                                                                                destruct_key_mark: pools.destruct.excluded_count,
+                                                                                class_build_mark: pools.class_builds.count
                                                                             };
                                                                             calls.count = cf_slot + 1;
                                                                             pools.node_base = pools.node_base + node_count;
@@ -3487,6 +3841,97 @@ machine dispatch_expr(
                                         _ -> call_unsup
                                     }
                             }
+                    }
+                },
+                |expression|::StepResult::BuildClass { class_pc, has_extends, superclass_val, node_count, depth, cursor, offset } -> {
+                    let err_off: u64 = match item.stop >= item.start && item.stop <= source.length && offset <= item.stop - item.start {
+                        true -> item.start + offset,
+                        false -> item.start
+                    };
+                    match {
+                        calls.count >= calls.items.length -> limit,
+                        pools.node_base > nodes.length || node_count > nodes.length - pools.node_base -> limit,
+                        pools.frame_base > frames.length || depth > frames.length - pools.frame_base -> limit,
+                        expr_unit_base > units.length || cursor > units.length - expr_unit_base -> limit,
+                        _ -> {
+                            let caller_env_id: u64 = env.current_env;
+                            let env_mark: u64 = env.count;
+                            let cb_mark: u64 = pools.class_builds.count;
+                            match start_class_build(
+                                    source,
+                                    pending,
+                                    class_pc,
+                                    has_extends,
+                                    superclass_val,
+                                    false,
+                                    |primitive|::Value::Undefined,
+                                    err_off,
+                                    env,
+                                    @mutable pools.class_builds
+                                ) {
+                                ClassStartOutcome::Limit -> limit,
+                                ClassStartOutcome::Unsupported { offset as u_off } -> Result::Unsupported { offset: u_off },
+                                ClassStartOutcome::Ready -> {
+                                    let cf_slot: u64 = calls.count;
+                                    calls.items[cf_slot] = CallFrame {
+                                        pc: pc,
+                                        caller_previous: previous,
+                                        node_base: pools.node_base,
+                                        node_count: node_count,
+                                        frame_base: pools.frame_base,
+                                        expr_depth: depth,
+                                        expr_cursor: cursor,
+                                        caller_unit_base: pools.unit_base,
+                                        expr_unit_base: expr_unit_base,
+                                        arg_base: pools.call_arg_count,
+                                        argc: 0,
+                                        caller_env_id: caller_env_id,
+                                        callee_env_id: 0,
+                                        env_mark: env_mark,
+                                        has_var_env: false,
+                                        var_env_id: 0,
+                                        var_env_mark: 0,
+                                        is_construct: false,
+                                        is_derived_ctor: false,
+                                        is_super_call: false,
+                                        super_target_owner: 0,
+                                        construct_this: |primitive|::Value::Undefined,
+                                        resume_kind: 0,
+                                        resume_aux: |primitive|::Value::Undefined,
+                                        handler_mark: handlers.count,
+                                        switch_mark: switches.count,
+                                        scope_mark: scopes.count,
+                                        iter_mark: pools.iters.count,
+                                        destruct_val_mark: pools.destruct.val_count,
+                                        destruct_frame_mark: pools.destruct.frame_count,
+                                        destruct_key_mark: pools.destruct.excluded_count,
+                                        class_build_mark: cb_mark
+                                    };
+                                    calls.count = cf_slot + 1;
+                                    pools.node_base = pools.node_base + node_count;
+                                    pools.frame_base = pools.frame_base + depth;
+                                    pools.unit_base = expr_unit_base + cursor;
+                                    statements(
+                                        source,
+                                        pending,
+                                        pc,
+                                        |primitive|::Value::Undefined,
+                                        ExecMode::StepClassBuild,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    )
+                                }
+                            }
+                        }
                     }
                 },
                 |expression|::StepResult::Limit -> limit,
@@ -5418,7 +5863,8 @@ machine run_stmt_call(
                                                                 iter_mark: pools.iters.count,
                                                                 destruct_val_mark: pools.destruct.val_count,
                                                                 destruct_frame_mark: pools.destruct.frame_count,
-                                                                destruct_key_mark: pools.destruct.excluded_count
+                                                                destruct_key_mark: pools.destruct.excluded_count,
+                                                                class_build_mark: pools.class_builds.count
                                                             };
                                                             calls.count = cf_slot + 1;
                                                             pools.unit_base = next_unit_base;
@@ -5572,6 +6018,76 @@ machine statements(
         true -> limit,
         false ->
             match mode {
+                ExecMode::StepClassBuild ->
+                    match advance_class_build(source, pending, env, @env_units[..], @mutable pools.class_builds) {
+                        ClassBuildStep::EvalKey { key_pc } ->
+                            match key_pc < pending.length {
+                                true ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        key_pc,
+                                        previous,
+                                        ExecMode::Fetch,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
+                                false -> limit
+                            },
+                        ClassBuildStep::DoneDecl { next_pc, previous as next_prev } ->
+                            match next_pc <= pending.length {
+                                true ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        next_pc,
+                                        next_prev,
+                                        ExecMode::Fetch,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
+                                false -> limit
+                            },
+                        ClassBuildStep::DoneExpr { cls_val } ->
+                            statements(
+                                source,
+                                pending,
+                                pc,
+                                |primitive|::Value::Undefined,
+                                ExecMode::ResumeCall { saved_ret: cls_val },
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units,
+                                fuel - 1
+                            ),
+                        ClassBuildStep::Unsupported { offset } -> Result::Unsupported { offset: offset },
+                        ClassBuildStep::Limit -> limit
+                    },
                 ExecMode::ResumeCall { saved_ret } ->
                     match calls.count == 0 {
                         true -> limit,
@@ -5579,6 +6095,7 @@ machine statements(
                             let cf_index: u64 = calls.count - 1;
                             let cf: CallFrame = calls.items[cf_index];
                             calls.count = cf_index;
+                            pop_class_builds_to(@mutable pools.class_builds, env, cf.class_build_mark);
                             pop_scopes_to(scopes, env, cf.scope_mark);
                             pop_switches_to(switches, cf.switch_mark);
                             pop_iters_to(@mutable pools.iters, cf.iter_mark);
@@ -5594,7 +6111,14 @@ machine statements(
                                 },
                                 false -> {}
                             };
-                            |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
+                            match cf.callee_env_id != 0 {
+                                true -> {
+                                    |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
+                                },
+                                false -> {
+                                    env.current_env = cf.caller_env_id;
+                                }
+                            };
                             pools.node_base = cf.node_base;
                             pools.frame_base = cf.frame_base;
                             pools.unit_base = cf.caller_unit_base;
@@ -6222,48 +6746,91 @@ machine statements(
                                                                 fuel - 1
                                                             ),
                                                         false ->
-                                                            match |expression|::evaluate_class_def(
-                                                                    env,
-                                                                    source,
-                                                                    pending,
-                                                                    pc,
-                                                                    false,
-                                                                    |primitive|::Value::Undefined,
-                                                                    item.start
-                                                                ) {
-                                                                |expression|::Result::Limit -> limit,
-                                                                |expression|::Result::Invalid { offset } -> Result::Invalid { offset: offset },
-                                                                |expression|::Result::Unsupported { offset } -> Result::Unsupported { offset: offset },
-                                                                |expression|::Result::Ready { value as cls_val } -> {
-                                                                    let ns: |list|::Span = pending[pc + 1];
-                                                                    match ns.stop <= ns.start || ns.stop > source.length {
-                                                                        true -> limit,
-                                                                        false ->
-                                                                            match |bindings|::init_lexical_saved(env, @source[ns.start..ns.stop], cls_val) {
-                                                                                |bindings|::Outcome::Ready ->
-                                                                                    statements(
-                                                                                        source,
-                                                                                        pending,
-                                                                                        item.target,
-                                                                                        previous,
-                                                                                        ExecMode::Fetch,
-                                                                                        env,
-                                                                                        env_units,
-                                                                                        handlers,
-                                                                                        switches,
-                                                                                        scopes,
-                                                                                        calls,
-                                                                                        pools,
-                                                                                        nodes,
-                                                                                        frames,
-                                                                                        units,
-                                                                                        fuel - 1
-                                                                                    ),
-                                                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: ns.start },
-                                                                                |bindings|::Outcome::Limit -> limit
+                                                            match |expression|::has_computed_class_method(pending, pc + 1, item.target) {
+                                                                true ->
+                                                                    match start_class_build(
+                                                                            source,
+                                                                            pending,
+                                                                            pc,
+                                                                            false,
+                                                                            |primitive|::Value::Undefined,
+                                                                            true,
+                                                                            previous,
+                                                                            item.start,
+                                                                            env,
+                                                                            @mutable pools.class_builds
+                                                                        ) {
+                                                                        ClassStartOutcome::Ready ->
+                                                                            statements(
+                                                                                source,
+                                                                                pending,
+                                                                                pc,
+                                                                                previous,
+                                                                                ExecMode::StepClassBuild,
+                                                                                env,
+                                                                                env_units,
+                                                                                handlers,
+                                                                                switches,
+                                                                                scopes,
+                                                                                calls,
+                                                                                pools,
+                                                                                nodes,
+                                                                                frames,
+                                                                                units,
+                                                                                fuel - 1
+                                                                            ),
+                                                                        ClassStartOutcome::Unsupported { offset } -> Result::Unsupported { offset: offset },
+                                                                        ClassStartOutcome::Limit -> limit
+                                                                    },
+                                                                false ->
+                                                                    match |expression|::evaluate_class_def(
+                                                                            env,
+                                                                            source,
+                                                                            pending,
+                                                                            pc,
+                                                                            false,
+                                                                            |primitive|::Value::Undefined,
+                                                                            item.start
+                                                                        ) {
+                                                                        |expression|::Result::Limit -> limit,
+                                                                        |expression|::Result::Invalid { offset } -> Result::Invalid { offset: offset },
+                                                                        |expression|::Result::Unsupported { offset } -> Result::Unsupported { offset: offset },
+                                                                        |expression|::Result::Ready { value as cls_val } -> {
+                                                                            let ns: |list|::Span = pending[pc + 1];
+                                                                            match ns.stop <= ns.start || ns.stop > source.length {
+                                                                                true -> limit,
+                                                                                false ->
+                                                                                    match |bindings|::init_lexical_saved(
+                                                                                            env,
+                                                                                            @source[ns.start..ns.stop],
+                                                                                            cls_val
+                                                                                        ) {
+                                                                                        |bindings|::Outcome::Ready ->
+                                                                                            statements(
+                                                                                                source,
+                                                                                                pending,
+                                                                                                item.target,
+                                                                                                previous,
+                                                                                                ExecMode::Fetch,
+                                                                                                env,
+                                                                                                env_units,
+                                                                                                handlers,
+                                                                                                switches,
+                                                                                                scopes,
+                                                                                                calls,
+                                                                                                pools,
+                                                                                                nodes,
+                                                                                                frames,
+                                                                                                units,
+                                                                                                fuel - 1
+                                                                                            ),
+                                                                                        |bindings|::Outcome::Unsupported ->
+                                                                                            Result::Unsupported { offset: ns.start },
+                                                                                        |bindings|::Outcome::Limit -> limit
+                                                                                    }
                                                                             }
+                                                                        }
                                                                     }
-                                                                }
                                                             }
                                                     }
                                                 }
@@ -6654,6 +7221,7 @@ machine statements(
                                                         destruct_val_mark: pools.destruct.val_count,
                                                         destruct_frame_mark: pools.destruct.frame_count,
                                                         destruct_key_mark: pools.destruct.excluded_count,
+                                                        class_build_mark: pools.class_builds.count,
                                                         pending_kind: PendingKind::None,
                                                         pending_value: |primitive|::Value::Undefined,
                                                         pending_target: 0
