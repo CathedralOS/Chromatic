@@ -310,7 +310,21 @@ Unsupported values (`full-width`, percentage `letter-spacing`/`word-spacing`,
 non-positive Ahem character advance, negative Ahem space advance or effective
 `text-indent`, fractional Ahem spacing/indent pixels, and non-zero
 `letter-spacing`/`word-spacing`/`text-indent` on DejaVu Sans runs fail closed
-with exit 65. CSS Text Decoration
+with exit 65. CSS Sizing Level 4 `aspect-ratio` (`auto`, `<ratio>`, `auto <ratio>`,
+`<ratio> auto`, `inherit`, `initial`, `unset`, `!important`, `var()`, and
+`@supports`, with fixed-point non-negative decimal ratios scaled by `10000` up
+to `10^9` and degenerate `0` ratios behaving as `auto`) is supported across
+declarations ([declarations.omg](../source/subsystems/css/declarations.omg)),
+computed styles ([computed.omg](../source/subsystems/css/computed.omg)), and
+layout ([blocks.omg](../source/subsystems/layout/blocks.omg)) for normal-flow
+blocks (including `box-sizing: border-box` vs `content-box`, transferred
+`min`/`max-height` constraints, percentage-height children against ratio-derived
+heights, and automatic content-based minimum height when `overflow-y: visible`
+and `min-height: auto`), replaced `<img>` elements (`<ratio>` overrides the
+natural ratio while `auto <ratio>` retains the natural ratio), `inline-block`,
+`position: absolute`/`fixed`, Flexbox row/column items, and CSS Grid items;
+negative ratios, units, missing denominators, and extra tokens fail closed with
+exit 65. CSS Text Decoration
 Level 3 `text-decoration` shorthand, `text-decoration-line` (`none`, `underline`,
 `overline`, `line-through` combinations), `text-decoration-color` (including
 `currentcolor`), `text-decoration-style` (`solid`), and `text-decoration-skip-ink`

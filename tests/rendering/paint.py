@@ -1722,6 +1722,143 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
 
+    def test_css_aspect_ratio(self):
+        import base64
+        import struct
+        import zlib
+
+        def make_png_2x1():
+            def chunk(tag, data):
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+            ihdr = struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0)
+            raw = b"\x00" + b"\xff\x00\x00\xff\x00\x00"
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+        def px(buf, x, y):
+            off = (y * WIDTH + x) * 3
+            return buf[off:off + 3]
+
+        # 1. Normal-flow blocks: definite width, auto width, definite height -> width,
+        # transferred max-height, border-box/content-box, overflow auto-min, % child,
+        # degenerate ratio, var(), @supports, inherit/!important.
+        blocks = paint(
+            "<style>"
+            "body{margin:0;background:#ffffff;--ar:2 / 1}"
+            ".wrap{width:400px}"
+            ".a{width:200px;aspect-ratio:var(--ar);background:#cc0000}"
+            ".b{aspect-ratio:4/1;background:#00aa00}"
+            ".c{height:60px;aspect-ratio:2 / 1;background:#0000cc}"
+            ".d{aspect-ratio:2 / 1;max-height:40px;background:#cc8800}"
+            ".e{box-sizing:border-box;width:160px;padding:10px;border:10px solid #000000;aspect-ratio:2 / 1;background:#00aaaa}"
+            ".f{width:100px;aspect-ratio:2 / 1;background:#ff00ff}"
+            ".f>div{height:70px;width:40px;background:#440044}"
+            ".g{width:100px;aspect-ratio:2 / 1;overflow:hidden;background:#66aaff}"
+            ".g>div{height:70px;width:40px;background:#002244}"
+            ".h{width:120px;aspect-ratio:2 / 1;background:#dddddd}"
+            ".h>div{height:50%;width:60px;background:#222222}"
+            ".degen{width:200px;aspect-ratio:0 / 1;background:#ff8800}"
+            "@supports (aspect-ratio: 16 / 9) and (not (aspect-ratio: -1 / 2)){"
+            ".sup{width:90px;aspect-ratio:3 / 1 !important;aspect-ratio:1 / 1;background:#006600}"
+            "}"
+            "</style><div class=wrap>"
+            "<div class=a></div><div class=b></div><div class=c></div><div class=d></div>"
+            "<div class=e></div><div class=f><div></div></div><div class=g><div></div></div>"
+            "<div class=h><div></div></div><div class=degen></div><div class=sup></div>"
+            "</div>"
+        )
+        # .a: 200x100 at y=0..100
+        self.assertEqual(px(blocks, 199, 99), b"\xcc\x00\x00")
+        self.assertEqual(px(blocks, 200, 50), b"\xff\xff\xff")
+        # .b: 400x100 at y=100..200
+        self.assertEqual(px(blocks, 399, 199), b"\x00\xaa\x00")
+        self.assertEqual(px(blocks, 400, 150), b"\xff\xff\xff")
+        # .c: 120x60 at y=200..260 (width derived from height)
+        self.assertEqual(px(blocks, 119, 259), b"\x00\x00\xcc")
+        self.assertEqual(px(blocks, 120, 230), b"\xff\xff\xff")
+        # .d: 80x40 at y=260..300 (max-height transferred to width)
+        self.assertEqual(px(blocks, 79, 299), b"\xcc\x88\x00")
+        self.assertEqual(px(blocks, 80, 280), b"\xff\xff\xff")
+        # .e: border-box 160x80 at y=300..380
+        self.assertEqual(px(blocks, 159, 379), b"\x00\x00\x00")
+        self.assertEqual(px(blocks, 80, 340), b"\x00\xaa\xaa")
+        self.assertEqual(px(blocks, 160, 340), b"\xff\xff\xff")
+        # .f: overflow:visible expands from 50px to 70px -> y=380..450
+        self.assertEqual(px(blocks, 80, 449), b"\xff\x00\xff")
+        # .g: overflow:hidden stays 50px -> y=450..500
+        self.assertEqual(px(blocks, 80, 499), b"\x66\xaa\xff")
+        # .h: 120x60 at y=500..560 with 50% (30px) child at y=500..530
+        self.assertEqual(px(blocks, 30, 529), b"\x22\x22\x22")
+        self.assertEqual(px(blocks, 30, 530), b"\xdd\xdd\xdd")
+        # .degen: 0 height, .sup: 90x30 at y=560..590
+        self.assertEqual(px(blocks, 89, 589), b"\x00\x66\x00")
+        self.assertEqual(px(blocks, 90, 575), b"\xff\xff\xff")
+        self.assertEqual(px(blocks, 45, 590), b"\xff\xff\xff")
+
+        # 2. Replaced img, inline-block, abspos, Flexbox, and Grid
+        img_uri = "data:image/png;base64," + base64.b64encode(make_png_2x1()).decode()
+        layout = paint(
+            "<style>"
+            "body{margin:0;background:#ffffff}"
+            ".stage{position:relative;width:400px;height:500px}"
+            ".img1{display:block;width:80px;aspect-ratio:1 / 1}"
+            ".img2{display:block;width:80px;aspect-ratio:auto 1 / 1}"
+            ".row{font-size:0;line-height:0}"
+            ".ib{display:inline-block;height:40px;aspect-ratio:2 / 1;background:#00aa00;vertical-align:top}"
+            ".abs{position:absolute;top:300px;left:20px;height:60px;aspect-ratio:2 / 1;background:#0000cc}"
+            ".frow{display:flex;width:400px;align-items:flex-start}"
+            ".fr{height:50px;aspect-ratio:2 / 1;background:#cc8800}"
+            ".grid{display:grid;grid-template-columns:100px auto;width:400px;align-items:start;justify-items:start}"
+            ".g1{width:100%;aspect-ratio:2 / 1;background:#8800aa}"
+            ".g2{height:60px;aspect-ratio:2 / 1;background:#008888}"
+            "</style><div class=stage>"
+            f"<img class=img1 src='{img_uri}'><img class=img2 src='{img_uri}'>"
+            "<div class=row><span class=ib></span></div>"
+            "<div class=abs></div>"
+            "<div class=frow><div class=fr></div></div>"
+            "<div class=grid><div class=g1></div><div class=g2></div></div>"
+            "</div>"
+        )
+        # img1 (override 1/1): 80x80 at y=0..80; img2 (auto 1/1 -> natural 2/1): 80x40 at y=80..120
+        self.assertEqual(px(layout, 79, 79), b"\xff\x00\x00")
+        self.assertEqual(px(layout, 79, 119), b"\xff\x00\x00")
+        # ib: 80x40 at y=120..160
+        self.assertEqual(px(layout, 79, 159), b"\x00\xaa\x00")
+        self.assertEqual(px(layout, 80, 140), b"\xff\xff\xff")
+        # flex row item: 100x50 at y=160..210
+        self.assertEqual(px(layout, 99, 209), b"\xcc\x88\x00")
+        self.assertEqual(px(layout, 100, 185), b"\xff\xff\xff")
+        # grid: g1 100x50 at x=0..100, y=210..260; g2 120x60 at x=100..220, y=210..270
+        self.assertEqual(px(layout, 99, 259), b"\x88\x00\xaa")
+        self.assertEqual(px(layout, 219, 269), b"\x00\x88\x88")
+        self.assertEqual(px(layout, 220, 240), b"\xff\xff\xff")
+        # abs: 120x60 at x=20..140, y=300..360
+        self.assertEqual(px(layout, 139, 359), b"\x00\x00\xcc")
+        self.assertEqual(px(layout, 140, 330), b"\xff\xff\xff")
+
+        # 3. Invalid aspect-ratio declarations fail closed -> exit 65, zero output
+        for bad in [
+            "<div style='aspect-ratio:-1'></div>",
+            "<div style='aspect-ratio:-1 / 2'></div>",
+            "<div style='aspect-ratio:1 / -2'></div>",
+            "<div style='aspect-ratio:16px / 9px'></div>",
+            "<div style='aspect-ratio:16 /'></div>",
+            "<div style='aspect-ratio:/ 9'></div>",
+            "<div style='aspect-ratio:auto auto'></div>",
+            "<div style='aspect-ratio:16 9'></div>",
+            "<div style='aspect-ratio:16 / 9 / 2'></div>",
+            "<div style='aspect-ratio:auto 16 / 9 auto'></div>",
+        ]:
+            refused = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + bad).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()
