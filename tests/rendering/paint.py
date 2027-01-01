@@ -1859,6 +1859,140 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
 
+    def test_css_text_wrapping_and_overflow(self):
+        def paint_ahem(html):
+            result = run(
+                [ROOT / "build/chromatic", "png-ahem"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + html).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            result.check_returncode()
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(buf, x, y):
+            o = (y * WIDTH + x) * 3
+            return buf[o:o + 3]
+
+        INK = b"\x00\x00\x00"
+        GREEN = b"\x00\x66\x00"
+        BG = b"\xee\xee\xff"
+
+        # 1. overflow-wrap (break-word, anywhere), legacy word-wrap, word-break (break-all, break-word, keep-all), @supports
+        wrap = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            ".row{display:flex;gap:20px}"
+            ".box{width:100px;background:#eef}"
+            ".ow-bw{overflow-wrap:break-word}"
+            ".ow-any{overflow-wrap:anywhere}"
+            ".ww-bw{word-wrap:break-word}"
+            ".wb-all{word-break:break-all}"
+            ".wb-bw{word-break:break-word}"
+            "@supports (overflow-wrap: anywhere) and (word-wrap: break-word) and (word-break: break-all) and (text-overflow: ellipsis){.sup{color:#006600}}"
+            "</style>"
+            "<div class=row>"
+            "<div class='box ow-bw sup'>AA BBBBBB</div>"
+            "<div class='box wb-all'>AA BBBBBB</div>"
+            "<div class='box ww-bw' style='text-indent:40px'>ABCDEFGH</div>"
+            "<div class='box ow-bw' style='width:10px'>ABC</div>"
+            "</div>"
+        )
+        # Box 0 (x=0..100, overflow-wrap: break-word + @supports green):
+        # Line 0: "AA" (x=0..40, x=50 is BG); Line 1: "BBBBB" (x=0..100); Line 2: "B" (x=0..20, x=30 is BG)
+        self.assertEqual(px(wrap, 10, 10), GREEN)
+        self.assertEqual(px(wrap, 50, 10), BG)
+        self.assertEqual(px(wrap, 90, 30), GREEN)
+        self.assertEqual(px(wrap, 10, 50), GREEN)
+        self.assertEqual(px(wrap, 30, 50), BG)
+        # Box 1 (x=120..220, word-break: break-all):
+        # Line 0: "AA BB" (x=120..160 ink, 160..180 space BG, 180..220 ink); Line 1: "BBBB" (x=120..200 ink, 210 BG); no line 2 ink
+        self.assertEqual(px(wrap, 130, 10), INK)
+        self.assertEqual(px(wrap, 170, 10), BG)
+        self.assertEqual(px(wrap, 210, 10), INK)
+        self.assertEqual(px(wrap, 190, 30), INK)
+        self.assertEqual(px(wrap, 210, 30), BG)
+        self.assertEqual(px(wrap, 130, 50), BG)
+        # Box 2 (x=240..340, word-wrap: break-word + text-indent: 40px):
+        # Line 0: indent 40px (240..280 BG) + "ABC" (280..340 ink); Line 1: "DEFGH" (240..340 ink)
+        self.assertEqual(px(wrap, 260, 10), BG)
+        self.assertEqual(px(wrap, 290, 10), INK)
+        self.assertEqual(px(wrap, 330, 30), INK)
+        # Box 3 (x=360..370, width: 10px < char_adv): forward progress -> 3 lines (y=0..60)
+        self.assertEqual(px(wrap, 365, 10), INK)
+        self.assertEqual(px(wrap, 365, 30), INK)
+        self.assertEqual(px(wrap, 365, 50), INK)
+
+        # 2. text-overflow: ellipsis with Ahem descender 'p' vs full-em ellipsis square
+        ell = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            ".e{width:100px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:#eee}"
+            "</style>"
+            "<div class=e>pppppXXX</div>"
+            "<div class=e style='overflow:visible'>pppppXXX</div>"
+            "<div class=e style='width:50px'>p p p p</div>"
+            "<div class=e style='width:60px'>p p p p</div>"
+            "<div class=e style='width:15px'>pXX</div>"
+            "<div class=e style='width:95px;letter-spacing:5px'>ppppX</div>"
+        )
+        EEE = b"\xee\xee\xee"
+        # Row 0 (y=0..20, "pppppXXX" in 100px): 4 'p' (0..80 descender only) + ellipsis square at 80..100
+        self.assertEqual(px(ell, 70, 10), EEE)
+        self.assertEqual(px(ell, 70, 18), INK)
+        self.assertEqual(px(ell, 90, 10), INK)
+        # Row 1 (y=20..40, overflow: visible): NOT ellipsized -> glyph 4 at x=80..100 stays 'p' (EEE at y=30, INK at y=38)
+        self.assertEqual(px(ell, 90, 30), EEE)
+        self.assertEqual(px(ell, 90, 38), INK)
+        # Row 2 (y=40..60, "p p p p" in 50px): space doesn't fit -> ellipsis at x=20..40
+        self.assertEqual(px(ell, 30, 50), INK)
+        self.assertEqual(px(ell, 45, 50), EEE)
+        # Row 3 (y=60..80, "p p p p" in 60px): space fits -> ellipsis at x=40..60
+        self.assertEqual(px(ell, 30, 70), EEE)
+        self.assertEqual(px(ell, 50, 70), INK)
+        # Row 4 (y=80..100, "pXX" in 15px): first char kept & clipped (not ellipsized)
+        self.assertEqual(px(ell, 5, 90), EEE)
+        self.assertEqual(px(ell, 5, 98), INK)
+        # Row 5 (y=100..120, "ppppX" in 95px with letter-spacing: 5px): 3 'p' at 0,25,50 + ellipsis at 75..95
+        self.assertEqual(px(ell, 60, 110), EEE)
+        self.assertEqual(px(ell, 85, 110), INK)
+
+        # 3. Intrinsic sizing: overflow-wrap: break-word keeps word min-content (80px), anywhere/break-all shrinks to 60px avail
+        intr = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            ".w{width:60px}"
+            ".ib{display:inline-block;background:#cde}"
+            "</style>"
+            "<div class=w><div class=ib style='overflow-wrap:break-word'>ABCD EF</div></div>"
+            "<div class=w><div class=ib style='overflow-wrap:anywhere'>ABCD EF</div></div>"
+        )
+        # First inline-block has min-content 80px -> background extends to x=75 (height 40px: y=0..40)
+        self.assertEqual(px(intr, 75, 30), b"\xcc\xdd\xee")
+        # Second inline-block shrinks to avail 60px -> x=75 at y=50 is WHITE
+        self.assertEqual(px(intr, 75, 50), WHITE)
+
+        # 4. Fail-closed refusals -> exit 65, zero output
+        for bad in [
+            "<div style='font:20px/20px Ahem;overflow-wrap:break-all'>a</div>",
+            "<div style='font:20px/20px Ahem;word-wrap:invalid'>a</div>",
+            "<div style='font:20px/20px Ahem;word-break:auto-phrase'>a</div>",
+            "<div style='font:20px/20px Ahem;text-overflow:\"...\"'>a</div>",
+            "<div style='font:20px/20px Ahem;text-overflow:clip ellipsis'>a</div>",
+        ]:
+            refused = run(
+                [ROOT / "build/chromatic", "png-ahem"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + bad).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

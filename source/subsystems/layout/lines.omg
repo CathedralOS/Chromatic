@@ -414,6 +414,18 @@ public const TT_UPPERCASE: u8 = 1;
 public const TT_LOWERCASE: u8 = 2;
 public const TT_CAPITALIZE: u8 = 3;
 
+public const OW_NORMAL: u8 = 0;
+public const OW_BREAK_WORD: u8 = 1;
+public const OW_ANYWHERE: u8 = 2;
+
+public const WB_NORMAL: u8 = 0;
+public const WB_BREAK_ALL: u8 = 1;
+public const WB_KEEP_ALL: u8 = 2;
+public const WB_BREAK_WORD: u8 = 3;
+
+public const TO_CLIP: u8 = 0;
+public const TO_ELLIPSIS: u8 = 1;
+
 public data StyledResult [copy] {
     ok: bool8;
     height: u64;
@@ -542,6 +554,7 @@ machine measure_intrinsic_text_loop(
     char_adv: u64,
     space_adv: u64,
     indent: u64,
+    break_chars_min: bool8,
     i: u64,
     cur_word: u64,
     best_word: u64,
@@ -593,7 +606,7 @@ machine measure_intrinsic_text_loop(
                 true -> indent,
                 false -> 0
             };
-            let starts_word: bool8 = has_hb || (i != 0 && (g.gap || (preserve_spaces && g.lead_spaces > 0)));
+            let starts_word: bool8 = break_chars_min || has_hb || (i != 0 && (g.gap || (preserve_spaces && g.lead_spaces > 0)));
             let next_best_word: u64 = match starts_word {
                 true -> max_layout(cur_word, best_word),
                 false -> best_word
@@ -615,7 +628,55 @@ machine measure_intrinsic_text_loop(
                 _ -> cur_line
             };
             let next_line: u64 = clamp_add_layout(base_line, add_w);
-            measure_intrinsic_text_loop(glyphs, ws, char_adv, space_adv, indent, i + 1, next_word, next_best_word, next_line, next_best_line)
+            measure_intrinsic_text_loop(glyphs, ws, char_adv, space_adv, indent, break_chars_min, i + 1, next_word, next_best_word, next_line, next_best_line)
+        }
+    };
+    result
+}
+
+// Compute CSS min-content and max-content widths in 1/64 px respecting white-space,
+// letter-spacing, word-spacing, fixed text-indent, overflow-wrap, and word-break.
+// Per CSS Text 3: overflow-wrap: anywhere, word-break: break-all, and legacy
+// word-break: break-word introduce soft wrap opportunities for min-content sizing;
+// overflow-wrap: break-word does not.
+public machine intrinsic_widths_flow(
+    glyphs: @[Glyph],
+    ws: u8,
+    letter_spacing: i64,
+    word_spacing: i64,
+    text_indent: i64,
+    overflow_wrap: u8,
+    word_break: u8
+) -> IntrinsicResult
+    requires glyphs.length <= LIMIT
+    reaches none
+{
+    let spacing_in_range: bool8 = letter_spacing >= -1048576 && letter_spacing <= 1048576 && word_spacing >= -1048576 && word_spacing <= 1048576;
+    let break_chars_min: bool8 = overflow_wrap == OW_ANYWHERE || word_break == WB_BREAK_ALL || word_break == WB_BREAK_WORD;
+    let result: IntrinsicResult = match !spacing_in_range || text_indent < 0 || text_indent > 2142240767 || text_indent % 64 != 0 {
+        true -> IntrinsicResult { ok: false, min_width: 0, max_width: 0 },
+        false -> {
+            let char_adv_i: i64 = (ADVANCE as i64) + letter_spacing;
+            let space_adv_i: i64 = (ADVANCE as i64) + letter_spacing + word_spacing;
+            match char_adv_i <= 0 || char_adv_i > 1048576 || char_adv_i % 64 != 0 || space_adv_i < 0 || space_adv_i > 1048576 || space_adv_i % 64 != 0 {
+                true -> IntrinsicResult { ok: false, min_width: 0, max_width: 0 },
+                false -> {
+                    let iw: IntrinsicWidth = measure_intrinsic_text_loop(
+                        glyphs,
+                        ws,
+                        char_adv_i as u64,
+                        space_adv_i as u64,
+                        text_indent as u64,
+                        break_chars_min,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                    );
+                    IntrinsicResult { ok: true, min_width: iw.min_width, max_width: iw.max_width }
+                }
+            }
         }
     };
     result
@@ -633,22 +694,7 @@ public machine intrinsic_widths_styled(
     requires glyphs.length <= LIMIT
     reaches none
 {
-    let spacing_in_range: bool8 = letter_spacing >= -1048576 && letter_spacing <= 1048576 && word_spacing >= -1048576 && word_spacing <= 1048576;
-    let result: IntrinsicResult = match !spacing_in_range || text_indent < 0 || text_indent > 2142240767 || text_indent % 64 != 0 {
-        true -> IntrinsicResult { ok: false, min_width: 0, max_width: 0 },
-        false -> {
-            let char_adv_i: i64 = (ADVANCE as i64) + letter_spacing;
-            let space_adv_i: i64 = (ADVANCE as i64) + letter_spacing + word_spacing;
-            match char_adv_i <= 0 || char_adv_i > 1048576 || char_adv_i % 64 != 0 || space_adv_i < 0 || space_adv_i > 1048576 || space_adv_i % 64 != 0 {
-                true -> IntrinsicResult { ok: false, min_width: 0, max_width: 0 },
-                false -> {
-                    let iw: IntrinsicWidth = measure_intrinsic_text_loop(glyphs, ws, char_adv_i as u64, space_adv_i as u64, text_indent as u64, 0, 0, 0, 0, 0);
-                    IntrinsicResult { ok: true, min_width: iw.min_width, max_width: iw.max_width }
-                }
-            }
-        }
-    };
-    result
+    intrinsic_widths_flow(glyphs, ws, letter_spacing, word_spacing, text_indent, OW_NORMAL, WB_NORMAL)
 }
 
 // Compute CSS min-content and max-content widths in 1/64 px respecting white-space.
@@ -659,7 +705,7 @@ public machine intrinsic_widths_ws(
     requires glyphs.length <= LIMIT
     reaches none
 {
-    measure_intrinsic_text_loop(glyphs, ws, ADVANCE, ADVANCE, 0, 0, 0, 0, 0, 0)
+    measure_intrinsic_text_loop(glyphs, ws, ADVANCE, ADVANCE, 0, false, 0, 0, 0, 0, 0)
 }
 
 public machine intrinsic_widths(
@@ -723,6 +769,154 @@ machine align_line(
     ok
 }
 
+machine advance_ell_spaces(
+    pos: u64,
+    target_x: u64,
+    width: u64,
+    space_adv: u64
+) -> u64
+    requires pos <= 2147483647, target_x <= 2147483647, width <= 2147483647, space_adv <= 1048576
+    ensures result <= 2147483647
+    reaches none
+{
+    let out: u64 = match space_adv == 0 || width < ADVANCE || pos >= target_x || pos >= width - ADVANCE {
+        true -> pos,
+        false -> {
+            let max_end: u64 = width - ADVANCE;
+            let bound: u64 = match target_x < max_end {
+                true -> target_x,
+                false -> max_end
+            };
+            let steps: u64 = (bound - pos) / space_adv;
+            clamp_layout_u64(pos + steps * space_adv)
+        }
+    };
+    out
+}
+
+machine hide_ell_tail(
+    glyphs: @mutable [Glyph],
+    ell_x: u64,
+    i: u64
+)
+    requires i <= glyphs.length
+    terminates by glyphs.length - i
+    reaches none
+{
+    match i < glyphs.length {
+        true -> {
+            glyphs[i].code = 0;
+            glyphs[i].x = ell_x;
+        },
+        false -> {}
+    };
+    transition i < glyphs.length {
+        true -> hide_ell_tail(glyphs, ell_x, i + 1),
+        false -> {}
+    }
+}
+
+machine apply_line_ellipsis_loop(
+    glyphs: @mutable [Glyph],
+    width: u64,
+    char_adv: u64,
+    space_adv: u64,
+    k: u64,
+    prev_end: u64
+)
+    requires k <= glyphs.length, width <= 2147483647, char_adv <= 1048576, space_adv <= 1048576, prev_end <= 2147483647
+    terminates by glyphs.length - k
+    reaches none
+{
+    let done: bool8 = k == glyphs.length;
+    let fits: bool8 = match done {
+        true -> false,
+        false -> {
+            let gx: u64 = glyphs[k].x;
+            gx <= 2147483647 && width >= ADVANCE && gx <= width - ADVANCE && char_adv <= (width - ADVANCE) - gx
+        }
+    };
+    let next_end: u64 = match !done && fits {
+        true -> glyphs[k].x + char_adv,
+        false -> prev_end
+    };
+    match !done && !fits {
+        true -> {
+            let gx: u64 = glyphs[k].x;
+            let ell_x: u64 = match gx <= 2147483647 {
+                true -> advance_ell_spaces(prev_end, gx, width, space_adv),
+                false -> prev_end
+            };
+            // WPT Ahem U+2026 HORIZONTAL ELLIPSIS is a 1em x 1em full-em square, matching ASCII 'X' (88).
+            glyphs[k].code = 88;
+            glyphs[k].x = ell_x;
+            hide_ell_tail(glyphs, ell_x, k + 1);
+        },
+        false -> {}
+    };
+    transition !done && fits {
+        true -> apply_line_ellipsis_loop(glyphs, width, char_adv, space_adv, k + 1, next_end),
+        false -> {}
+    }
+}
+
+// Per CSS Overflow 3 section 2.2: when text-overflow: ellipsis is active on an
+// overflowing line, keep the first character on the line (clipped rather than
+// ellipsed), keep any subsequent glyphs/spaces that fit before width - ADVANCE,
+// and replace the first overflowing glyph with the 1em Ahem ellipsis glyph.
+machine apply_line_ellipsis(
+    glyphs: @mutable [Glyph],
+    width: u64,
+    line_width: u64,
+    char_adv: u64,
+    space_adv: u64,
+    active: bool8
+)
+    requires char_adv <= 1048576, space_adv <= 1048576
+    reaches none
+{
+    let non_empty: bool8 = active && width <= 2147483647 && line_width > width && glyphs.length > 0;
+    let first_x: u64 = match non_empty {
+        true -> glyphs[0].x,
+        false -> 2147483647
+    };
+    transition non_empty && first_x <= 2147483647 - char_adv {
+        true -> apply_line_ellipsis_loop(glyphs, width, char_adv, space_adv, 1, first_x + char_adv),
+        false -> {}
+    }
+}
+
+machine chunk_take(
+    w_len: u64,
+    width: u64,
+    left: u64,
+    char_adv: u64,
+    may_split: bool8
+) -> u64
+    requires w_len >= 1, w_len <= LIMIT, char_adv >= 1, char_adv <= 1048576
+    ensures result >= 1, result <= w_len
+    reaches none
+{
+    let full_size: u64 = w_len * char_adv;
+    let overflows_here: bool8 = left > width || full_size > width - left;
+    let take: u64 = match may_split && overflows_here && w_len > 1 {
+        false -> w_len,
+        true -> {
+            let avail: u64 = match width > left {
+                true -> width - left,
+                false -> 0
+            };
+            let fit_raw: u64 = avail / char_adv;
+            match {
+                fit_raw == 0 -> 1,
+                fit_raw >= w_len -> w_len,
+                _ -> fit_raw
+            }
+        }
+    };
+    take
+}
+
 machine words_styled_text(
     glyphs: @mutable [Glyph],
     width: u64,
@@ -733,6 +927,9 @@ machine words_styled_text(
     char_adv: u64,
     space_adv: u64,
     indent: u64,
+    overflow_wrap: u8,
+    word_break: u8,
+    ellipsis_active: bool8,
     line_start: u64,
     i: u64,
     cursor: u64,
@@ -744,6 +941,8 @@ machine words_styled_text(
 {
     let allow_wrap: bool8 = ws == WS_NORMAL || ws == WS_PRE_WRAP || ws == WS_PRE_LINE;
     let preserve_spaces: bool8 = ws == WS_PRE || ws == WS_PRE_WRAP;
+    let break_all: bool8 = allow_wrap && word_break == WB_BREAK_ALL;
+    let emergency_break: bool8 = allow_wrap && (overflow_wrap == OW_BREAK_WORD || overflow_wrap == OW_ANYWHERE || word_break == WB_BREAK_WORD);
     let result: StyledResult = match i == glyphs.length {
         true -> {
             let final_trail: u64 = match ws == WS_PRE && i > line_start {
@@ -752,10 +951,12 @@ machine words_styled_text(
             };
             match final_trail > 2147483647 || final_trail > 2147483647 - cursor {
                 true -> StyledResult { ok: false, height: 0, last_baseline: 0 },
-                false ->
-                    match !align_line(@mutable glyphs[line_start..i], width, cursor + final_trail, align) {
+                false -> {
+                    let final_w: u64 = cursor + final_trail;
+                    match !align_line(@mutable glyphs[line_start..i], width, final_w, align) {
                         true -> StyledResult { ok: false, height: 0, last_baseline: 0 },
-                        false ->
+                        false -> {
+                            apply_line_ellipsis(@mutable glyphs[line_start..i], width, final_w, char_adv, space_adv, ellipsis_active);
                             match top > 2147483647 - line_height {
                                 true -> StyledResult { ok: false, height: 0, last_baseline: 0 },
                                 false -> {
@@ -770,12 +971,15 @@ machine words_styled_text(
                                     }
                                 }
                             }
+                        }
                     }
+                }
             }
         },
         false -> {
-            let stop: u64 = word_end(glyphs, i + 1);
-            let size: u64 = (stop - i) * char_adv;
+            let w_end: u64 = word_end(glyphs, i + 1);
+            let w_len: u64 = w_end - i;
+            let full_size: u64 = w_len * char_adv;
             let hb: u64 = glyphs[i].hard_breaks as u64;
             let ls_raw: u64 = match preserve_spaces {
                 true -> (glyphs[i].lead_spaces as u64) * space_adv,
@@ -793,8 +997,12 @@ machine words_styled_text(
                 _ -> 0
             };
             let forced_break: bool8 = i > 0 && hb > 0;
-            let soft_wrap: bool8 = i > 0 && !forced_break && allow_wrap && (!ls_ok || gap_w > 2147483647 - cursor || size > 2147483647 || size > 2147483647 - (cursor + gap_w)
-                || cursor + gap_w + size > width);
+            let soft_wrap: bool8 = match {
+                !(i > 0 && !forced_break && allow_wrap) -> false,
+                break_all -> !ls_ok || gap_w > 2147483647 - cursor || char_adv > 2147483647 - (cursor + gap_w) || cursor + gap_w + char_adv > width,
+                _ ->
+                    !ls_ok || gap_w > 2147483647 - cursor || full_size > 2147483647 || full_size > 2147483647 - (cursor + gap_w) || cursor + gap_w + full_size > width
+            };
             let starts_new_line: bool8 = forced_break || soft_wrap;
             let prev_trail: u64 = match ws == WS_PRE && forced_break {
                 true -> (glyphs[i - 1].trail_spaces as u64) * space_adv,
@@ -813,6 +1021,10 @@ machine words_styled_text(
             match !ls_ok || !aligned_prev {
                 true -> StyledResult { ok: false, height: 0, last_baseline: 0 },
                 false -> {
+                    match starts_new_line {
+                        true -> apply_line_ellipsis(@mutable glyphs[line_start..i], width, cursor + prev_trail, char_adv, space_adv, ellipsis_active),
+                        false -> {}
+                    };
                     let y_lines: u64 = match {
                         hb > 0 -> hb,
                         soft_wrap -> 1,
@@ -835,6 +1047,10 @@ machine words_styled_text(
                                 true -> i,
                                 false -> line_start
                             };
+                            let may_split: bool8 = break_all || (emergency_break && i == next_line_start);
+                            let take: u64 = chunk_take(w_len, width, left, char_adv, may_split);
+                            let stop: u64 = i + take;
+                            let size: u64 = take * char_adv;
                             match size > 2147483647 || left > 2147483647 - size || half_leading > 2147483647 - next_top {
                                 true -> StyledResult { ok: false, height: 0, last_baseline: 0 },
                                 false -> {
@@ -850,6 +1066,9 @@ machine words_styled_text(
                                         char_adv,
                                         space_adv,
                                         indent,
+                                        overflow_wrap,
+                                        word_break,
+                                        ellipsis_active,
                                         next_line_start,
                                         stop,
                                         left + size,
@@ -867,9 +1086,9 @@ machine words_styled_text(
 }
 
 // Lay out Ahem glyphs with CSS text-align, line-height, white-space, letter-spacing,
-// word-spacing, text-indent, and text-transform. Fails closed if any effective metric is
-// out of range, negative (char_adv <= 0, space_adv < 0, text_indent < 0), or non-integer px.
-public machine layout_styled_text(
+// word-spacing, text-indent, text-transform, overflow-wrap, word-break, and
+// text-overflow (ellipsis active when clips_x is true).
+public machine layout_styled_flow(
     glyphs: @mutable [Glyph],
     width: u64,
     align: u8,
@@ -878,12 +1097,17 @@ public machine layout_styled_text(
     letter_spacing: i64,
     word_spacing: i64,
     text_indent: i64,
-    text_transform: u8
+    text_transform: u8,
+    overflow_wrap: u8,
+    word_break: u8,
+    text_overflow: u8,
+    clips_x: bool8
 ) -> StyledResult
     requires glyphs.length <= LIMIT
     reaches none
 {
     let spacing_in_range: bool8 = letter_spacing >= -1048576 && letter_spacing <= 1048576 && word_spacing >= -1048576 && word_spacing <= 1048576;
+    let ellipsis_active: bool8 = text_overflow == TO_ELLIPSIS && clips_x;
     let result: StyledResult = match {
         glyphs.length == 0 -> StyledResult { ok: true, height: 0, last_baseline: 0 },
         line_height < ADVANCE || line_height > 1048576 || (line_height - ADVANCE) % 128 != 0 -> StyledResult { ok: false, height: 0, last_baseline: 0 },
@@ -909,6 +1133,9 @@ public machine layout_styled_text(
                         char_adv_i as u64,
                         space_adv_i as u64,
                         text_indent as u64,
+                        overflow_wrap,
+                        word_break,
+                        ellipsis_active,
                         0,
                         0,
                         0,
@@ -919,6 +1146,25 @@ public machine layout_styled_text(
         }
     };
     result
+}
+
+// Lay out Ahem glyphs with CSS text-align, line-height, white-space, letter-spacing,
+// word-spacing, text-indent, and text-transform.
+public machine layout_styled_text(
+    glyphs: @mutable [Glyph],
+    width: u64,
+    align: u8,
+    line_height: u64,
+    ws: u8,
+    letter_spacing: i64,
+    word_spacing: i64,
+    text_indent: i64,
+    text_transform: u8
+) -> StyledResult
+    requires glyphs.length <= LIMIT
+    reaches none
+{
+    layout_styled_flow(glyphs, width, align, line_height, ws, letter_spacing, word_spacing, text_indent, text_transform, OW_NORMAL, WB_NORMAL, TO_CLIP, false)
 }
 
 // Lay out Ahem glyphs with CSS text-align, line-height, and white-space.
