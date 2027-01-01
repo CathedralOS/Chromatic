@@ -1,3 +1,4 @@
+use {omega}/language/core/float/float_operations.omg;
 use latin.omg;
 use {chromatic_engine}/subsystems/layout/blocks.omg;
 use {chromatic_engine}/subsystems/css/computed.omg;
@@ -5,6 +6,7 @@ use {chromatic_engine}/subsystems/css/declarations.omg;
 use {chromatic_engine}/subsystems/text/outlines.omg;
 use {chromatic_engine}/subsystems/text/scan.omg;
 use {chromatic_engine}/subsystems/graphics/ink.omg;
+use {chromatic_engine}/subsystems/graphics/shadow_paint.omg;
 
 // Bounds of the control hull, in design units. Quadratic segments
 // cannot extend outside this hull, including at implied midpoints.
@@ -78,7 +80,7 @@ machine mask_round_clip(
     rect: |blocks|::RoundedRect,
     index: u64
 )
-    requires w <= 40, h <= 32, mask.length == w * h, index <= mask.length, left >= -100000000, left <= 100000000, top >= -100000000, top <= 100000000
+    requires w <= 80, h <= 72, mask.length == w * h, index <= mask.length, left >= -100000000, left <= 100000000, top >= -100000000, top <= 100000000
     terminates by mask.length - index
     reaches none
 {
@@ -103,6 +105,236 @@ machine mask_round_clip(
     };
     transition more {
         true -> mask_round_clip(mask, w, h, left, top, rect, index + 1),
+        false -> {}
+    }
+}
+
+machine fill_kernel(
+    kernel: @mutable [f64; 21],
+    pad: u64,
+    sigma: f64,
+    d: u64,
+    acc: f64
+) -> f64
+    requires pad <= 20, d <= pad + 1
+    terminates by pad + 1 - d
+    reaches none
+{
+    let total: f64 = match d > pad {
+        true -> acc,
+        false -> {
+            let w: f64 = |shadow_paint|::gaussian_weight(d, sigma);
+            kernel[d] = w;
+            let add: f64 = match d == 0 {
+                true -> w,
+                false -> 2.0f64 * w
+            };
+            fill_kernel(kernel, pad, sigma, d + 1, acc + add)
+        }
+    };
+    total
+}
+
+machine norm_kernel(
+    kernel: @mutable [f64; 21],
+    pad: u64,
+    inv_sum: f64,
+    d: u64
+)
+    requires pad <= 20, d <= pad + 1
+    terminates by pad + 1 - d
+    reaches none
+{
+    let more: bool8 = d <= pad;
+    match more {
+        true -> {
+            kernel[d] = kernel[d] * inv_sum;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> norm_kernel(kernel, pad, inv_sum, d + 1),
+        false -> {}
+    }
+}
+
+machine blur_h_tap(
+    src: @[u8],
+    src_w: u64,
+    row: u64,
+    col: u64,
+    pad: u64,
+    kernel: @[f64; 21],
+    tap: u64,
+    acc: f64
+) -> f64
+    requires src_w <= 40, pad <= 20, row < 32, col < 80, row * src_w + src_w <= src.length, tap <= 2 * pad + 1
+    terminates by 2 * pad + 1 - tap
+    reaches none
+{
+    let sum: f64 = match tap > 2 * pad {
+        true -> acc,
+        false -> {
+            let dist: u64 = match tap >= pad {
+                true -> tap - pad,
+                false -> pad - tap
+            };
+            let s_pos: i64 = (col as i64) + (tap as i64) - 2 * (pad as i64);
+            let next_acc: f64 = match s_pos >= 0 && (s_pos as u64) < src_w {
+                true -> {
+                    let sidx: u64 = row * src_w + (s_pos as u64);
+                    match sidx < src.length {
+                        true -> acc + |float_operations|::F64::from_u32(src[sidx] as u32) * kernel[dist],
+                        false -> acc
+                    }
+                },
+                false -> acc
+            };
+            blur_h_tap(src, src_w, row, col, pad, kernel, tap + 1, next_acc)
+        }
+    };
+    sum
+}
+
+machine blur_h_cols(
+    src: @[u8],
+    src_w: u64,
+    pw: u64,
+    row: u64,
+    col: u64,
+    pad: u64,
+    kernel: @[f64; 21],
+    tmp: @mutable [f64]
+)
+    requires src_w <= 40, pad <= 20, pw == src_w + 2 * pad, row < 32, col <= pw, row * src_w + src_w <= src.length, row * pw + pw <= tmp.length
+    terminates by pw - col
+    reaches none
+{
+    let more: bool8 = col < pw;
+    match more {
+        true -> {
+            tmp[row * pw + col] = blur_h_tap(src, src_w, row, col, pad, kernel, 0, 0.0f64);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> blur_h_cols(src, src_w, pw, row, col + 1, pad, kernel, tmp),
+        false -> {}
+    }
+}
+
+machine blur_h_rows(
+    src: @[u8],
+    src_w: u64,
+    src_h: u64,
+    pw: u64,
+    row: u64,
+    pad: u64,
+    kernel: @[f64; 21],
+    tmp: @mutable [f64]
+)
+    requires src_w <= 40, src_h <= 32, pad <= 20, pw == src_w + 2 * pad, row <= src_h, src.length == src_w * src_h, tmp.length == pw * src_h
+    terminates by src_h - row
+    reaches none
+{
+    let more: bool8 = row < src_h;
+    match more {
+        true -> {
+            blur_h_cols(src, src_w, pw, row, 0, pad, kernel, tmp);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> blur_h_rows(src, src_w, src_h, pw, row + 1, pad, kernel, tmp),
+        false -> {}
+    }
+}
+
+machine blur_v_tap(
+    tmp: @[f64],
+    pw: u64,
+    src_h: u64,
+    out_row: u64,
+    col: u64,
+    pad: u64,
+    kernel: @[f64; 21],
+    tap: u64,
+    acc: f64
+) -> f64
+    requires pw <= 80, src_h <= 32, pad <= 20, out_row < 72, col < pw, tmp.length == pw * src_h, tap <= 2 * pad + 1
+    terminates by 2 * pad + 1 - tap
+    reaches none
+{
+    let sum: f64 = match tap > 2 * pad {
+        true -> acc,
+        false -> {
+            let dist: u64 = match tap >= pad {
+                true -> tap - pad,
+                false -> pad - tap
+            };
+            let s_row: i64 = (out_row as i64) + (tap as i64) - 2 * (pad as i64);
+            let next_acc: f64 = match s_row >= 0 && (s_row as u64) < src_h {
+                true -> acc + tmp[(s_row as u64) * pw + col] * kernel[dist],
+                false -> acc
+            };
+            blur_v_tap(tmp, pw, src_h, out_row, col, pad, kernel, tap + 1, next_acc)
+        }
+    };
+    sum
+}
+
+machine blur_v_cols(
+    tmp: @[f64],
+    pw: u64,
+    src_h: u64,
+    out_row: u64,
+    col: u64,
+    pad: u64,
+    kernel: @[f64; 21],
+    dst: @mutable [u8]
+)
+    requires pw <= 80, src_h <= 32, pad <= 20, out_row < 72, col <= pw, tmp.length == pw * src_h, out_row * pw + pw <= dst.length
+    terminates by pw - col
+    reaches none
+{
+    let more: bool8 = col < pw;
+    match more {
+        true -> {
+            let val: f64 = blur_v_tap(tmp, pw, src_h, out_row, col, pad, kernel, 0, 0.0f64);
+            let scaled: u32 = |shadow_paint|::scale_alpha(255u32, val / 255.0f64);
+            dst[out_row * pw + col] = (scaled & 255u32) as u8;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> blur_v_cols(tmp, pw, src_h, out_row, col + 1, pad, kernel, dst),
+        false -> {}
+    }
+}
+
+machine blur_v_rows(
+    tmp: @[f64],
+    pw: u64,
+    src_h: u64,
+    ph: u64,
+    out_row: u64,
+    pad: u64,
+    kernel: @[f64; 21],
+    dst: @mutable [u8]
+)
+    requires pw <= 80, src_h <= 32, pad <= 20, ph == src_h + 2 * pad, out_row <= ph, tmp.length == pw * src_h, dst.length == pw * ph
+    terminates by ph - out_row
+    reaches none
+{
+    let more: bool8 = out_row < ph;
+    match more {
+        true -> {
+            blur_v_cols(tmp, pw, src_h, out_row, 0, pad, kernel, dst);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> blur_v_rows(tmp, pw, src_h, ph, out_row + 1, pad, kernel, dst),
         false -> {}
     }
 }
@@ -160,18 +392,117 @@ machine stamp(
     ok
 }
 
-machine draw(
+machine stamp_blurred(
+    outline: @|outlines|::Outline,
+    x: i64,
+    y: i64,
+    color: u32,
+    sigma: f64,
+    pad: u64,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    clip_left: u64,
+    clip_top: u64,
+    clip_right: u64,
+    clip_bottom: u64,
+    clip_round: |blocks|::RoundedRect
+) -> bool8
+    requires x >= -30000000000, x <= 30000000000, y >= -30000000000, y <= 30000000000, outline.count > 0, outline.count <= 1024, width <= 4096, height <= 4096, pad <= 20
+    reaches none
+{
+    let hull: Bounds = bounds(outline, 1, Bounds { left: outline.x[0], right: outline.x[0], low: outline.y[0], high: outline.y[0] });
+    let left: i64 = floor_pixel(x + 5 * (hull.left as i64));
+    let top: i64 = floor_pixel(y - 5 * (hull.high as i64));
+    let right: i64 = floor_pixel(x + 5 * (hull.right as i64) + 511);
+    let bottom: i64 = floor_pixel(y - 5 * (hull.low as i64) + 511);
+    let dx: i64 = x - left * 512;
+    let dy: i64 = y - top * 512;
+    let pad_i: i64 = pad as i64;
+    let out_left: i64 = left - pad_i;
+    let out_top: i64 = top - pad_i;
+    let out_right: i64 = right + pad_i;
+    let out_bottom: i64 = bottom + pad_i;
+    let ok: bool8 = match {
+        out_left >= (width as i64) || out_top >= (height as i64) || out_right <= 0 || out_bottom <= 0 -> true,
+        left >= right || top >= bottom -> true,
+        right - left > 40 || bottom - top > 32 -> false,
+        dx < -32768 || dx > 32767 || dy < -32768 || dy > 32767 -> false,
+        _ -> {
+            let w: u64 = (right - left) as u64;
+            let h: u64 = (bottom - top) as u64;
+            mutable mask: [u8; 1280];
+            match {
+                w > 40 || h > 32 -> false,
+                !|scan|::glyph(outline, dx as i32, dy as i32, w, h, @mutable mask[..w * h]) -> false,
+                pad == 0 -> {
+                    match clip_round.has_radius {
+                        true -> {
+                            mask_round_clip(@mutable mask[..w * h], w, h, left, top, clip_round, 0);
+                        },
+                        false -> {}
+                    };
+                    |ink|::paint_clipped(pixels, width, height, color, @mask[..w * h], w, h, left, top, clip_left, clip_top, clip_right, clip_bottom)
+                },
+                _ -> {
+                    mutable kernel: [f64; 21];
+                    let ksum: f64 = fill_kernel(@mutable kernel, pad, sigma, 0, 0.0f64);
+                    match ksum > 0.0f64 {
+                        true -> {
+                            norm_kernel(@mutable kernel, pad, 1.0f64 / ksum, 0);
+                        },
+                        false -> {}
+                    };
+                    let pw: u64 = w + 2 * pad;
+                    let ph: u64 = h + 2 * pad;
+                    mutable tmp: [f64; 2560];
+                    mutable out_mask: [u8; 5760];
+                    blur_h_rows(@mask[..w * h], w, h, pw, 0, pad, @kernel, @mutable tmp[..pw * h]);
+                    blur_v_rows(@tmp[..pw * h], pw, h, ph, 0, pad, @kernel, @mutable out_mask[..pw * ph]);
+                    match clip_round.has_radius && out_left >= -100000000 && out_left <= 100000000 && out_top >= -100000000 && out_top <= 100000000 {
+                        true -> {
+                            mask_round_clip(@mutable out_mask[..pw * ph], pw, ph, out_left, out_top, clip_round, 0);
+                        },
+                        false -> {}
+                    };
+                    |ink|::paint_clipped(
+                        pixels,
+                        width,
+                        height,
+                        color,
+                        @out_mask[..pw * ph],
+                        pw,
+                        ph,
+                        out_left,
+                        out_top,
+                        clip_left,
+                        clip_top,
+                        clip_right,
+                        clip_bottom
+                    )
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine draw_shifted(
     font: @[u8; 759720],
     outline: @mutable |outlines|::Outline,
     glyphs: @[|latin|::Placement],
     box: |blocks|::Box,
     color: u32,
+    shift_x: i64,
+    shift_y: i64,
+    sigma: f64,
+    pad: u64,
     pixels: @mutable [u8],
     width: u64,
     height: u64,
     i: u64
 ) -> bool8
-    requires i <= glyphs.length, width <= 4096, height <= 4096
+    requires i <= glyphs.length, width <= 4096, height <= 4096, shift_x >= -2097152, shift_x <= 2097152, shift_y >= -2097152, shift_y <= 2097152, pad <= 20
     terminates by glyphs.length - i
     reaches none
 {
@@ -200,13 +531,91 @@ machine draw(
         _ -> {
             // The verified 20px face has a 17px baseline in the 20px
             // line box. Convert upward-positive positioning to device y.
-            let x: i64 = (box.content_x as i64) * 8 + (glyphs[i].origin.x as i64);
-            let y: i64 = (box.content_y as i64) * 8 + ((glyphs[i].line as i64) * 20 + 17) * 512 - (glyphs[i].origin.y as i64);
-            match {
-                outline.count != 0 && !stamp(outline, x, y, color, pixels, width, height, clip_left, clip_top, clip_right, clip_bottom, clip.round) -> false,
-                _ -> draw(font, outline, glyphs, box, color, pixels, width, height, i + 1)
+            let x: i64 = (box.content_x as i64) * 8 + (glyphs[i].origin.x as i64) + shift_x;
+            let y: i64 = (box.content_y as i64) * 8 + ((glyphs[i].line as i64) * 20 + 17) * 512 - (glyphs[i].origin.y as i64) + shift_y;
+            let stamped: bool8 = match outline.count == 0 {
+                true -> true,
+                false ->
+                    match pad == 0 {
+                        true -> stamp(outline, x, y, color, pixels, width, height, clip_left, clip_top, clip_right, clip_bottom, clip.round),
+                        false ->
+                            stamp_blurred(outline, x, y, color, sigma, pad, pixels, width, height, clip_left, clip_top, clip_right, clip_bottom, clip.round)
+                    }
+            };
+            match stamped {
+                false -> false,
+                true -> draw_shifted(font, outline, glyphs, box, color, shift_x, shift_y, sigma, pad, pixels, width, height, i + 1)
             }
         }
+    };
+    ok
+}
+
+machine draw_shadow_layers(
+    font: @[u8; 759720],
+    outline: @mutable |outlines|::Outline,
+    glyphs: @[|latin|::Placement],
+    box: |blocks|::Box,
+    style: |declarations|::Style,
+    remaining: u64,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64
+) -> bool8
+    requires width <= 4096, height <= 4096, remaining <= 4
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = match remaining == 0 {
+        true -> true,
+        false -> {
+            let idx: u64 = remaining - 1;
+            let ts: |shadow_paint|::TextShadowLayer = |shadow_paint|::resolve_text_layer(style.text_shadow.layers[idx], width, height, style.foreground);
+            let layer_ok: bool8 = match (ts.color & 255u32) == 0u32 {
+                true -> true,
+                false -> {
+                    let sx: i64 = |shadow_paint|::round_subpixel_512(ts.ox);
+                    let sy: i64 = |shadow_paint|::round_subpixel_512(ts.oy);
+                    let pad: u64 = match ts.pad_px > 20 {
+                        true -> 20,
+                        false -> ts.pad_px
+                    };
+                    draw_shifted(font, outline, glyphs, box, ts.color, sx, sy, ts.sigma, pad, pixels, width, height, 0)
+                }
+            };
+            match layer_ok {
+                false -> false,
+                true -> draw_shadow_layers(font, outline, glyphs, box, style, remaining - 1, pixels, width, height)
+            }
+        }
+    };
+    ok
+}
+
+machine draw_run(
+    font: @[u8; 759720],
+    outline: @mutable |outlines|::Outline,
+    glyphs: @[|latin|::Placement],
+    box: |blocks|::Box,
+    style: |declarations|::Style,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64
+) -> bool8
+    requires width <= 4096, height <= 4096
+    reaches none
+{
+    let count: u64 = match style.text_shadow.count > 4 {
+        true -> 4,
+        false -> style.text_shadow.count as u64
+    };
+    let shadow_ok: bool8 = match style.text_shadow.active && count > 0 {
+        true -> draw_shadow_layers(font, outline, glyphs, box, style, count, pixels, width, height),
+        false -> true
+    };
+    let ok: bool8 = match shadow_ok {
+        false -> false,
+        true -> draw_shifted(font, outline, glyphs, box, style.foreground, 0, 0, 0.0f64, 0, pixels, width, height, 0)
     };
     ok
 }
@@ -236,7 +645,7 @@ machine runs(
                 box.glyph_start > box.glyph_end || box.glyph_end > glyphs.length -> false,
                 box.glyph_start == box.glyph_end -> true,
                 !box.visible || !(styles[id].style.face in |declarations|::Face::DejaVuSans) -> false,
-                _ -> draw(font, outline, @glyphs[box.glyph_start..box.glyph_end], box, styles[id].style.foreground, pixels, width, height, 0)
+                _ -> draw_run(font, outline, @glyphs[box.glyph_start..box.glyph_end], box, styles[id].style, pixels, width, height)
             };
             match drawn {
                 false -> false,
@@ -292,7 +701,7 @@ public machine paint_box(
                 box.glyph_start > box.glyph_end || box.glyph_end > page.count -> false,
                 box.glyph_start == box.glyph_end -> true,
                 !box.visible || !(styles[id].style.face in |declarations|::Face::DejaVuSans) -> false,
-                _ -> draw(font, @mutable outline, @page.entries[box.glyph_start..box.glyph_end], box, styles[id].style.foreground, pixels, width, height, 0)
+                _ -> draw_run(font, @mutable outline, @page.entries[box.glyph_start..box.glyph_end], box, styles[id].style, pixels, width, height)
             }
         }
     };

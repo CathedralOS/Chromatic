@@ -247,7 +247,17 @@ spread-adjusted elliptical radii and pure-Omega Gaussian blur
 [shadow_paint.omg](../source/subsystems/graphics/shadow_paint.omg), and
 [raster.omg](../source/subsystems/graphics/raster.omg)). Negative blur radii,
 percentage lengths, malformed syntax, and more than 4 shadow layers fail closed
-with exit 65. CSS Basic User Interface Level 4 `outline` shorthand and
+with exit 65. CSS Text Decoration Level 3 `text-shadow` (`none`, `inherit`,
+`initial`, `unset`, `!important`, `var()`, `@supports`, and up to 4
+comma-separated `<length>{2,3}` layers with optional `<color>` or
+`currentcolor` preserved across inheritance and resolved at paint time against
+the descendant's `color`) paints shadows front-to-back behind text glyphs and
+text decorations using exact analytical Gaussian blur for Ahem runs
+([raster.omg](../source/subsystems/graphics/raster.omg)) and separable 1D
+Gaussian glyph-mask blur for Latin runs
+([latin_paint.omg](../targets/text/latin_paint.omg)). `inset`, 4th spread
+lengths, negative blur radii, percentage lengths, and more than 4 shadow layers
+fail closed with exit 65. CSS Basic User Interface Level 4 `outline` shorthand and
 `outline-width` (`thin`/`medium`/`thick` and non-negative lengths/`em`/`rem`/`calc()`),
 `outline-style` (`none`/`solid`), `outline-color` (defaulting to `currentcolor`),
 and `outline-offset` (signed lengths/`em`/`rem`/`calc()`, not reset by `outline`)
