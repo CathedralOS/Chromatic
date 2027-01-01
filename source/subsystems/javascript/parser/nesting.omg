@@ -34,6 +34,7 @@ data FunctionFrame [copy] {
     is_arrow: bool8;
     is_concise: bool8;
     is_class_method: bool8;
+    is_obj_method: bool8;
     allow_super_call: bool8;
     allow_super_prop: bool8;
     saved_frame_base: u64;
@@ -48,6 +49,8 @@ data PendingFuncMeta [copy] {
     is_expr: bool8;
     is_arrow: bool8;
     is_class_method: bool8;
+    is_obj_method: bool8;
+    accessor: u8;
     allow_super_call: bool8;
     allow_super_prop: bool8;
 }
@@ -261,6 +264,28 @@ public machine closing_class_method(
         && stack.functions[current.functions - 1].block == current.blocks && stack.functions[current.functions - 1].is_class_method
 }
 
+public machine closing_obj_method(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.calls == 0 && current.used == current.frame_base && current.functions > 0 && current.functions <= stack.functions.length && !stack.functions[current.functions - 1].is_concise
+        && stack.functions[current.functions - 1].block == current.blocks && stack.functions[current.functions - 1].is_obj_method
+}
+
+public machine pending_accessor(
+    stack: @Stack,
+    current: Cursor
+) -> u8
+    reaches none
+{
+    transition current.pending_func_count > 0 && current.pending_func_count <= stack.pending_funcs.length {
+        true -> stack.pending_funcs[current.pending_func_count - 1].accessor,
+        false -> 0
+    }
+}
+
 public machine closing_arrow_expr(
     stack: @Stack,
     current: Cursor
@@ -453,6 +478,7 @@ public machine advance(
     let single_arrow: bool8 = (next in |grammar|::Phase::ArrowArrow) && raw != ")";
     let opening_class_method: bool8 = raw == "(" && ((phase in |grammar|::Phase::ClassMethodOpen) || (phase in |grammar|::Phase::ClassStatic)
         || (phase in |grammar|::Phase::ClassModifier));
+    let opening_obj_method: bool8 = raw == "(" && ((phase in |grammar|::Phase::ObjectIdentKey) || (phase in |grammar|::Phase::ObjectPropKey) || (phase in |grammar|::Phase::ObjectMethodOpen));
     match {
         next in |grammar|::Phase::ClassName ->
             match current.pending_class_count < stack.pending_classes.length {
@@ -491,6 +517,8 @@ public machine advance(
                         is_expr: false,
                         is_arrow: false,
                         is_class_method: false,
+                        is_obj_method: false,
+                        accessor: 0,
                         allow_super_call: false,
                         allow_super_prop: false
                     };
@@ -507,6 +535,8 @@ public machine advance(
                         is_expr: true,
                         is_arrow: false,
                         is_class_method: false,
+                        is_obj_method: false,
+                        accessor: 0,
                         allow_super_call: false,
                         allow_super_prop: false
                     };
@@ -520,8 +550,12 @@ public machine advance(
             match current.pending_func_count < stack.pending_funcs.length {
                 true -> {
                     let is_ctor: bool8 = match phase {
-                        |grammar|::Phase::ClassMethodOpen { is_static as _, is_ctor } -> is_ctor,
+                        |grammar|::Phase::ClassMethodOpen { is_static as _, is_ctor, accessor as _ } -> is_ctor,
                         _ -> false
+                    };
+                    let cls_acc: u8 = match phase {
+                        |grammar|::Phase::ClassMethodOpen { is_static as _, is_ctor as _, accessor } -> accessor,
+                        _ -> 0
                     };
                     let derived_ctor: bool8 = is_ctor && class_count > 0 && class_count <= stack.classes.length && stack.classes[class_count - 1].has_extends;
                     match is_ctor && class_count > 0 && class_count <= stack.classes.length {
@@ -534,7 +568,32 @@ public machine advance(
                         is_expr: true,
                         is_arrow: false,
                         is_class_method: true,
+                        is_obj_method: false,
+                        accessor: cls_acc,
                         allow_super_call: derived_ctor,
+                        allow_super_prop: true
+                    };
+                    after.pending_func_count = current.pending_func_count + 1;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
+        opening_obj_method ->
+            match current.pending_func_count < stack.pending_funcs.length {
+                true -> {
+                    let obj_acc: u8 = match phase {
+                        |grammar|::Phase::ObjectPropKey { is_proto as _, accessor } -> accessor,
+                        |grammar|::Phase::ObjectMethodOpen { accessor } -> accessor,
+                        _ -> 0
+                    };
+                    stack.pending_funcs[current.pending_func_count] = PendingFuncMeta {
+                        is_expr: true,
+                        is_arrow: false,
+                        is_class_method: false,
+                        is_obj_method: true,
+                        accessor: obj_acc,
+                        allow_super_call: false,
                         allow_super_prop: true
                     };
                     after.pending_func_count = current.pending_func_count + 1;
@@ -550,6 +609,8 @@ public machine advance(
                         is_expr: true,
                         is_arrow: true,
                         is_class_method: false,
+                        is_obj_method: false,
+                        accessor: 0,
                         allow_super_call: outer_super_call,
                         allow_super_prop: outer_super_prop
                     };
@@ -582,7 +643,7 @@ public machine advance(
         || (phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::FunctionRestParam) || (phase in |grammar|::Phase::FunctionRestClose)
         || (phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam) || (phase in |grammar|::Phase::ArrowParamSep)
         || (phase in |grammar|::Phase::ArrowRestParam) || (phase in |grammar|::Phase::ArrowRestClose) || (next in |grammar|::Phase::ArrowParamFirst)
-        || opening_class_method;
+        || opening_class_method || opening_obj_method;
     let starts_let: bool8 = (phase in |grammar|::Phase::LeadingLet) && ((next in |grammar|::Phase::Bound) || (next in |grammar|::Phase::PatArrayElem)
         || (next in |grammar|::Phase::PatObjectKey));
     let opens_pat_array: bool8 = raw == "[" && (next in |grammar|::Phase::PatArrayElem);
@@ -699,6 +760,7 @@ public machine advance(
                         is_arrow: true,
                         is_concise: true,
                         is_class_method: false,
+                        is_obj_method: false,
                         allow_super_call: pf.allow_super_call,
                         allow_super_prop: pf.allow_super_prop,
                         saved_frame_base: current.frame_base,
@@ -863,7 +925,13 @@ public machine advance(
                         raw.length >= 3 && raw[0] == 96 && (next in |grammar|::Phase::TemplateExpr) ->
                             |grammar|::Enclosure::TemplateExpr { tagged: is_tagged_template },
                         raw == "{" -> |grammar|::Enclosure::Object { has_proto: false, start: token_start, has_cover_init: false },
-                        raw == "[" && (phase in |grammar|::Phase::ObjectKey) -> |grammar|::Enclosure::ComputedKey,
+                        raw == "[" && (phase in |grammar|::Phase::ObjectKey) -> |grammar|::Enclosure::ComputedKey { accessor: 0 },
+                        raw == "[" && (phase in |grammar|::Phase::ObjectIdentKey) ->
+                            match phase {
+                                |grammar|::Phase::ObjectIdentKey { valid_ref as _, is_proto as _, modifier } ->
+                                    |grammar|::Enclosure::ComputedKey { accessor: modifier },
+                                _ -> |grammar|::Enclosure::ComputedKey { accessor: 0 }
+                            },
                         raw == "[" && (next in |grammar|::Phase::ArrayElement) -> |grammar|::Enclosure::Array { start: token_start, has_cover_init: false },
                         raw == "[" -> |grammar|::Enclosure::Member,
                         phase in |grammar|::Phase::Import -> |grammar|::Enclosure::Import { options: false },
@@ -891,8 +959,8 @@ public machine advance(
             },
         object && n > base && raw == ":" -> {
             let sets_proto: bool8 = match phase {
-                |grammar|::Phase::ObjectIdentKey { valid_ref as _, is_proto } -> is_proto,
-                |grammar|::Phase::ObjectPropKey { is_proto } -> is_proto,
+                |grammar|::Phase::ObjectIdentKey { valid_ref as _, is_proto, modifier as _ } -> is_proto,
+                |grammar|::Phase::ObjectPropKey { is_proto, accessor as _ } -> is_proto,
                 _ -> false
             };
             match sets_proto {
@@ -1046,6 +1114,7 @@ public machine advance(
                                 is_arrow: pf.is_arrow,
                                 is_concise: false,
                                 is_class_method: pf.is_class_method,
+                                is_obj_method: pf.is_obj_method,
                                 allow_super_call: pf.allow_super_call,
                                 allow_super_prop: pf.allow_super_prop,
                                 saved_frame_base: current.frame_base,
