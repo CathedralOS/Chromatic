@@ -204,9 +204,10 @@ rounded `overflow: hidden`/`clip` clipping (including box fills, Ahem ink and
 DejaVu Sans glyph masks) use 4×4 subpixel supersampling in curved corner regions
 with a zero-overhead rectangular fast path for square boxes. Nested distinct
 rounded overflow clips and single-axis overflow clips with non-zero inner radii
-fail closed with exit 65. CSS Images Level 3 `background-image` (`none`,
+fail closed with exit 65. CSS Images Level 3/4 `background-image` (`none`,
 `linear-gradient(...)`, `repeating-linear-gradient(...)`, `radial-gradient(...)`,
-`repeating-radial-gradient(...)`, `inherit`, `initial`, `unset`, `!important`,
+`repeating-radial-gradient(...)`, `conic-gradient(...)`,
+`repeating-conic-gradient(...)`, `inherit`, `initial`, `unset`, `!important`,
 and `var()`), CSS Backgrounds and Borders Level 3 `background-clip` and
 `background-origin` (`border-box`, `padding-box`, `content-box`),
 `background-size` (`auto`, `cover`, `contain`, and 1- to 2-value non-negative
@@ -222,21 +223,23 @@ orthogonal corners using the exact adjacent-corners perpendicular gradient line
 on non-square boxes), radial shapes (`circle`, `ellipse`), extent keywords
 (`closest-side`, `farthest-side`, `closest-corner`, `farthest-corner`), explicit
 non-negative circle and ellipse radii, 1- to 4-value `at <position>` centers,
-repeating modular wrapping with CSS Images 3 §3.3.1 degenerate zero-span average
+conic `from <angle>` rotations (`deg`, `rad`, `grad`, `turn`, and unitless `0`)
+and `at <position>` centers with signed `<angle-percentage>` stops (`100% = 360deg`),
+repeating modular wrapping with CSS Images 3/4 degenerate zero-span average
 colors, up to 8 color stops (including CSS Images 4 double-position stops,
-`currentcolor`, negative lengths/percentages, `em`/`rem`/`vw`/`vh`/`vmin`/`vmax`/physical
-units, and `calc()`), CSS Images 3 §3.4.3 monotonicity clamping and even
+`currentcolor`, negative lengths/angles/percentages, `em`/`rem`/`vw`/`vh`/`vmin`/`vmax`/physical
+units, and `calc()` for length stops), CSS Images 3/4 monotonicity clamping and even
 distribution, premultiplied sRGB interpolation over `background-color`,
 per-box `background-origin` positioning and `background-clip` clipping
 (including rounded `border-radius` inner/content clips and root/body canvas
 propagation), and `opacity` group compositing
 ([gradient.omg](../source/subsystems/css/gradient.omg),
 [gradient_paint.omg](../source/subsystems/graphics/gradient_paint.omg), and
-[raster.omg](../source/subsystems/graphics/raster.omg)). `conic-gradient()`,
+[raster.omg](../source/subsystems/graphics/raster.omg)). Single-stop gradients,
 `url()`, `background-clip: text`, `background-repeat: space`/`round`,
 `background-attachment: fixed`/`local`, multiple comma-separated background
-layers, color interpolation hints/spaces (`in oklch`), and more than 8 color
-stops fail closed with exit 65.
+layers, color interpolation hints/spaces (`in oklch`), angle `calc()` in conic
+stops/`from`, and more than 8 color stops fail closed with exit 65.
 CSS Backgrounds and
 Borders Level 3 `box-shadow` (`none`, `inherit`, `initial`, `unset`,
 `!important`, `var()`, and up to 4 comma-separated outer or `inset` layers with
