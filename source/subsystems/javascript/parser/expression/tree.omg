@@ -20,7 +20,10 @@ public data Form [copy] {
     case PropMethod(kind: u8);
     case PropCompMethod(kind: u8);
     case Member;
+    case OptMember;
     case Index;
+    case OptIndex;
+    case OptChain;
     case Prefix;
     case UpdatePrefix;
     case UpdatePostfix;
@@ -29,6 +32,7 @@ public data Form [copy] {
     case Assign;
     case Spread;
     case Call(argc: u64);
+    case OptCall(argc: u64);
     case New(argc: u64);
     case SuperCall(argc: u64);
 }
@@ -45,7 +49,7 @@ public data Node [copy] {
 public data Operator [copy] {
     case Group;
     case Template(first: u64, count: u64);
-    case Call(first: u64, argc: u64, is_new: bool8, is_super: bool8);
+    case Call(first: u64, argc: u64, is_new: bool8, is_super: bool8, is_opt: bool8);
     case New;
     case Array(first: u64, count: u64);
     case Object(first: u64, count: u64);
@@ -53,6 +57,8 @@ public data Operator [copy] {
     case ComputedKey(first: u64, accessor: u8);
     case PropComputed(first: u64);
     case Index(first: u64);
+    case OptIndex(first: u64);
+    case OptChain;
     case SuperIndex(first: u64);
     case ClassExtends(pc: u64, first: u64);
     case UpdatePrefix;
@@ -272,7 +278,13 @@ public machine open_super_call(
     let ok: bool8 = match depth < state.pending.length {
         true -> {
             state.pending[depth] = Pending {
-                kind: Operator::Call { first: state.count, argc: 0, is_new: false, is_super: true },
+                kind: Operator::Call {
+                    first: state.count,
+                    argc: 0,
+                    is_new: false,
+                    is_super: true,
+                    is_opt: false
+                },
                 start: start,
                 stop: stop
             };
@@ -464,11 +476,12 @@ machine in_template_expr_at(
             match state.pending[depth - 1].kind {
                 Operator::Template { first as _, count as _ } -> true,
                 Operator::Group -> false,
-                Operator::Call { first as _, argc as _, is_new as _, is_super as _ } -> false,
+                Operator::Call { first as _, argc as _, is_new as _, is_super as _, is_opt as _ } -> false,
                 Operator::Array { first as _, count as _ } -> false,
                 Operator::Object { first as _, count as _ } -> false,
                 Operator::ComputedKey { first as _, accessor as _ } -> false,
                 Operator::Index { first as _ } -> false,
+                Operator::OptIndex { first as _ } -> false,
                 Operator::SuperIndex { first as _ } -> false,
                 _ -> in_template_expr_at(state, depth - 1)
             }
@@ -889,6 +902,105 @@ public machine update_postfix(
     ok
 }
 
+public machine ensure_opt_chain(
+    state: @mutable Builder,
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let ok: bool8 = match depth > 0 && depth <= state.pending.length && (state.pending[depth - 1].kind in Operator::OptChain) {
+        true -> true,
+        false -> push(state, Operator::OptChain, start, stop)
+    };
+    ok
+}
+
+public machine open_opt_index(
+    state: @mutable Builder,
+    nodes: @[Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = state.count;
+    let depth: u64 = state.depth;
+    let ok: bool8 = match n > 0 && n <= nodes.length && depth < state.pending.length {
+        true -> {
+            let first: u64 = nodes[n - 1].first;
+            state.pending[depth] = Pending {
+                kind: Operator::OptIndex { first: first },
+                start: start,
+                stop: stop
+            };
+            state.depth = depth + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine opt_member(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = state.count;
+    let ok: bool8 = match n > 0 && n < nodes.length {
+        true -> {
+            let first: u64 = nodes[n - 1].first;
+            nodes[n] = Node {
+                form: Form::OptMember,
+                start: start,
+                stop: stop,
+                first: first
+            };
+            state.count = n + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine open_opt_call(
+    state: @mutable Builder,
+    nodes: @[Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = state.count;
+    let depth: u64 = state.depth;
+    let ok: bool8 = match n > 0 && n <= nodes.length && depth < state.pending.length {
+        true -> {
+            let first: u64 = nodes[n - 1].first;
+            state.pending[depth] = Pending {
+                kind: Operator::Call {
+                    first: first,
+                    argc: 0,
+                    is_new: false,
+                    is_super: false,
+                    is_opt: true
+                },
+                start: start,
+                stop: stop
+            };
+            state.depth = depth + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
 public machine open_call(
     state: @mutable Builder,
     nodes: @[Node],
@@ -905,14 +1017,26 @@ public machine open_call(
             let attach_new: bool8 = depth > 0 && (state.pending[depth - 1].kind in Operator::New);
             match attach_new {
                 true -> {
-                    state.pending[depth - 1].kind = Operator::Call { first: first, argc: 0, is_new: true, is_super: false };
+                    state.pending[depth - 1].kind = Operator::Call {
+                        first: first,
+                        argc: 0,
+                        is_new: true,
+                        is_super: false,
+                        is_opt: false
+                    };
                     true
                 },
                 false ->
                     match depth < state.pending.length {
                         true -> {
                             state.pending[depth] = Pending {
-                                kind: Operator::Call { first: first, argc: 0, is_new: false, is_super: false },
+                                kind: Operator::Call {
+                                    first: first,
+                                    argc: 0,
+                                    is_new: false,
+                                    is_super: false,
+                                    is_opt: false
+                                },
                                 start: start,
                                 stop: stop
                             };
@@ -940,11 +1064,12 @@ public machine close_empty_call(
         true -> {
             let top: Pending = state.pending[depth - 1];
             match top.kind {
-                Operator::Call { first, argc, is_new, is_super } -> {
+                Operator::Call { first, argc, is_new, is_super, is_opt } -> {
                     nodes[n] = Node {
                         form: match {
                             is_super -> Form::SuperCall { argc: argc },
                             is_new -> Form::New { argc: argc },
+                            is_opt -> Form::OptCall { argc: argc },
                             _ -> Form::Call { argc: argc }
                         },
                         start: top.start,
@@ -974,14 +1099,15 @@ public machine push_comma(
     let ok: bool8 = match depth > 0 && depth <= state.pending.length {
         true ->
             match state.pending[depth - 1].kind {
-                Operator::Call { first, argc, is_new, is_super } ->
+                Operator::Call { first, argc, is_new, is_super, is_opt } ->
                     match argc < 0xffffffffffffffff {
                         true -> {
                             state.pending[depth - 1].kind = Operator::Call {
                                 first: first,
                                 argc: argc + 1,
                                 is_new: is_new,
-                                is_super: is_super
+                                is_super: is_super,
+                                is_opt: is_opt
                             };
                             true
                         },
@@ -1024,15 +1150,17 @@ machine emit(
     let update_prefix: bool8 = op.kind in Operator::UpdatePrefix;
     let spread: bool8 = op.kind in Operator::Spread;
     let bare_new: bool8 = op.kind in Operator::New;
+    let opt_chain: bool8 = op.kind in Operator::OptChain;
     let ok: bool8 = match {
         n == 0 || n >= nodes.length -> false,
         _ -> {
             let right: u64 = nodes[n - 1].first;
             match {
                 right >= n -> false,
-                unary || update_prefix || spread || bare_new -> {
+                unary || update_prefix || spread || bare_new || opt_chain -> {
                     nodes[n] = Node {
                         form: match {
+                            opt_chain -> Form::OptChain,
                             bare_new -> Form::New { argc: 0 },
                             spread -> Form::Spread,
                             update_prefix -> Form::UpdatePrefix,
@@ -1145,13 +1273,14 @@ public machine reduce(
                     match incoming {
                         Boundary::Close ->
                             match top.kind {
-                                Operator::Call { first, argc, is_new, is_super } ->
+                                Operator::Call { first, argc, is_new, is_super, is_opt } ->
                                     match n < nodes.length && argc < 0xffffffffffffffff {
                                         true -> {
                                             nodes[n] = Node {
                                                 form: match {
                                                     is_super -> Form::SuperCall { argc: argc + 1 },
                                                     is_new -> Form::New { argc: argc + 1 },
+                                                    is_opt -> Form::OptCall { argc: argc + 1 },
                                                     _ -> Form::Call { argc: argc + 1 }
                                                 },
                                                 start: top.start,
@@ -1200,6 +1329,29 @@ public machine reduce(
                                         true -> {
                                             nodes[n] = Node {
                                                 form: Form::Index,
+                                                start: top.start,
+                                                stop: top.stop,
+                                                first: first
+                                            };
+                                            state.count = n + 1;
+                                            state.depth = depth - 1;
+                                            true
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            },
+                        _ -> operand
+                    },
+                top.kind in Operator::OptIndex ->
+                    match incoming {
+                        Boundary::CloseBracket ->
+                            match top.kind {
+                                Operator::OptIndex { first } ->
+                                    match n < nodes.length {
+                                        true -> {
+                                            nodes[n] = Node {
+                                                form: Form::OptIndex,
                                                 start: top.start,
                                                 stop: top.stop,
                                                 first: first
