@@ -1198,6 +1198,28 @@ support nested ES6 array and object destructuring binding patterns:
     non-enumerable in `OrdinaryOwnPropertyKeys` order), arrays (elements and
     `"length"`), strings (character indices and `"length"`), and non-nullish
     primitives.
+  - Accessor properties (`get` / `set` descriptors) defined through
+    `Object.defineProperty`, `Object.defineProperties`, and
+    `Object.create(proto, props)` are validated per ECMA-262 §6.2.5.5 and
+    §10.1.6.3 (rejecting mixed data/accessor descriptors, non-callable
+    `get`/`set`, and non-configurable invariant violations, while supporting
+    configurable data↔accessor conversion). `Object.getOwnPropertyDescriptor`
+    and `Object.getOwnPropertyDescriptors` return `{ get, set, enumerable,
+    configurable }` for accessors and `{ value, writable, enumerable,
+    configurable }` for data properties. Reading a setter-only accessor yields
+    `undefined`; writing to a getter-only accessor fails closed. Getters and
+    setters (JS functions, closures, bound functions, and callable built-ins)
+    execute with receiver `this` across dot/bracket reads and writes,
+    compound/logical assignments (`+=`, `&&=`, `||=`, `??=`), prefix/postfix
+    updates (`++`/`--`), method calls, `super` property lookups, prototype
+    inheritance (including inherited setters on non-extensible receivers), and
+    object/array assignment destructuring. `Object.freeze` and `Object.isFrozen`
+    follow ECMA-262 accessor semantics. Synchronous internal readers
+    (`Object.values`, `Object.entries`, `Object.assign`, `JSON.stringify`,
+    object spread/rest, declaration destructuring `let { a } = o`, and accessor
+    properties on the `props` map passed to `Object.defineProperties`) fail
+    closed on accessors; object/class literal `get`/`set` syntax remains a
+    separate parser slice.
   - `Object.preventExtensions`, `Object.isExtensible`, `Object.seal`,
     `Object.isSealed`, `Object.freeze`, and `Object.isFrozen` enforce object
     integrity transitions and follow ES6+ primitive semantics.
