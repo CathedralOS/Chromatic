@@ -4622,6 +4622,19 @@ machine ib_fixed_block_children_width(
     result
 }
 
+machine text_transform_code(
+    tt: |declarations|::TextTransform
+) -> u8
+    reaches none
+{
+    transition tt {
+        |declarations|::TextTransform::None -> |lines|::TT_NONE,
+        |declarations|::TextTransform::Uppercase -> |lines|::TT_UPPERCASE,
+        |declarations|::TextTransform::Lowercase -> |lines|::TT_LOWERCASE,
+        |declarations|::TextTransform::Capitalize -> |lines|::TT_CAPITALIZE
+    }
+}
+
 // Compute CSS 2.2 section 10.3.9 shrink-to-fit content width for an inline-block with width: auto.
 machine ib_shrink_width(
     child_id: u64,
@@ -4648,18 +4661,26 @@ machine ib_shrink_width(
                 && |lines|::finish_run_ws(ws_code, @mutable scratch[..], @mutable run);
             match text_only && run.count > 0 && run.count <= scratch.length {
                 true -> {
-                    let iw: |lines|::IntrinsicWidth = |lines|::intrinsic_widths_ws(@scratch[..run.count], ws_code);
-                    let lower: u64 = match iw.min_width > avail_content {
-                        true -> iw.min_width,
-                        false -> avail_content
-                    };
-                    let stf: u64 = match lower < iw.max_width {
-                        true -> lower,
-                        false -> iw.max_width
-                    };
-                    match stf > LIMIT {
+                    let ls_u: i64 = resolve_signed_subpixels(s.letter_spacing, 0, viewport_width, viewport_height);
+                    let ws_u: i64 = resolve_signed_subpixels(s.word_spacing, 0, viewport_width, viewport_height);
+                    let ti_u: i64 = resolve_signed_subpixels(s.text_indent, 0, viewport_width, viewport_height);
+                    let iw: |lines|::IntrinsicResult = |lines|::intrinsic_widths_styled(@scratch[..run.count], ws_code, ls_u, ws_u, ti_u);
+                    match !iw.ok {
                         true -> ShrinkResult { ok: false, width: 0 },
-                        false -> ShrinkResult { ok: true, width: stf }
+                        false -> {
+                            let lower: u64 = match iw.min_width > avail_content {
+                                true -> iw.min_width,
+                                false -> avail_content
+                            };
+                            let stf: u64 = match lower < iw.max_width {
+                                true -> lower,
+                                false -> iw.max_width
+                            };
+                            match stf > LIMIT {
+                                true -> ShrinkResult { ok: false, width: 0 },
+                                false -> ShrinkResult { ok: true, width: stf }
+                            }
+                        }
                     }
                 },
                 false -> ib_fixed_block_children_width(nodes, bytes, styles, node.first, 0, viewport_width, viewport_height, nodes.length)
@@ -6153,8 +6174,11 @@ machine measure_cell_intrinsic(
                 && |lines|::finish_run_ws(ws_code, @mutable scratch[..], @mutable run);
             match text_only && run.count > 0 && run.count <= scratch.length {
                 true -> {
-                    let iw: |lines|::IntrinsicWidth = |lines|::intrinsic_widths_ws(@scratch[..run.count], ws_code);
-                    match iw.min_width > LIMIT || iw.max_width > LIMIT {
+                    let ls_u: i64 = resolve_signed_subpixels(s.letter_spacing, 0, viewport_width, viewport_height);
+                    let ws_u: i64 = resolve_signed_subpixels(s.word_spacing, 0, viewport_width, viewport_height);
+                    let ti_u: i64 = resolve_signed_subpixels(s.text_indent, 0, viewport_width, viewport_height);
+                    let iw: |lines|::IntrinsicResult = |lines|::intrinsic_widths_styled(@scratch[..run.count], ws_code, ls_u, ws_u, ti_u);
+                    match !iw.ok || iw.min_width > LIMIT || iw.max_width > LIMIT {
                         true -> CellIntrinsic { ok: false, min_w: 0, max_w: 0 },
                         false -> CellIntrinsic { ok: true, min_w: iw.min_width, max_w: iw.max_width }
                     }
@@ -7922,11 +7946,13 @@ machine runs(
     styles: @[|computed|::Row],
     boxes: @mutable [Box],
     glyphs: @mutable [|lines|::Glyph],
+    viewport_width: u64,
+    viewport_height: u64,
     start: u64,
     id: u64,
     remaining: u64
 ) -> bool8
-    requires nodes.length == styles.length, nodes.length == boxes.length, start <= glyphs.length
+    requires nodes.length == styles.length, nodes.length == boxes.length, start <= glyphs.length, viewport_width <= LIMIT, viewport_height <= LIMIT
     terminates by remaining
     reaches none
 {
@@ -7934,26 +7960,35 @@ machine runs(
         id == 0 -> true,
         id >= nodes.length || remaining == 0 -> false,
         !boxes[id].visible || boxes[id].is_table || (boxes[id].table_part && is_table_non_cell_display(styles[id].style.display)) || !(styles[id].style.face in |declarations|::Face::Ahem) ->
-            runs(nodes, bytes, styles, boxes, glyphs, start, styles[id].next, remaining - 1),
+            runs(nodes, bytes, styles, boxes, glyphs, viewport_width, viewport_height, start, styles[id].next, remaining - 1),
         _ -> {
             mutable run: |lines|::Run;
-            let ws_code: u8 = white_space_code(styles[id].style.white_space);
+            let s: |declarations|::Style = styles[id].style;
+            let ws_code: u8 = white_space_code(s.white_space);
             let valid: bool8 = children(nodes, bytes, id, nodes[id].first, false, ws_code, @mutable glyphs[start..], @mutable run, nodes.length)
                 && |lines|::finish_run_ws(ws_code, @mutable glyphs[start..], @mutable run);
             let count: u64 = run.count;
             match {
                 !valid || count > glyphs.length - start || count > |lines|::LIMIT -> false,
-                count != 0 && (styles[id].style.foreground & 255u32) != 255 -> false,
-                count != 0 && |declarations|::font_size_units(styles[id].style.font_size) != 1280 -> false,
+                count != 0 && (s.foreground & 255u32) != 255 -> false,
+                count != 0 && |declarations|::font_size_units(s.font_size) != 1280 -> false,
+                boxes[id].content_width > LIMIT -> false,
                 _ -> {
                     let stop: u64 = start + count;
-                    let used_lh: u64 = |declarations|::used_line_height(styles[id].style.line_height, styles[id].style.font_size);
-                    let styled: |lines|::StyledResult = |lines|::layout_styled_ws(
+                    let used_lh: u64 = |declarations|::used_line_height(s.line_height, s.font_size);
+                    let ls_u: i64 = resolve_signed_subpixels(s.letter_spacing, 0, viewport_width, viewport_height);
+                    let ws_u: i64 = resolve_signed_subpixels(s.word_spacing, 0, viewport_width, viewport_height);
+                    let ti_u: i64 = resolve_signed_subpixels(s.text_indent, boxes[id].content_width, viewport_width, viewport_height);
+                    let styled: |lines|::StyledResult = |lines|::layout_styled_text(
                         @mutable glyphs[start..stop],
                         boxes[id].content_width,
-                        text_align_code(styles[id].style.text_align),
+                        text_align_code(s.text_align),
                         used_lh,
-                        ws_code
+                        ws_code,
+                        ls_u,
+                        ws_u,
+                        ti_u,
+                        text_transform_code(s.text_transform)
                     );
                     match !styled.ok {
                         true -> false,
@@ -7963,7 +7998,7 @@ machine runs(
                             boxes[id].nonempty = count > 0;
                             boxes[id].height = styled.height;
                             boxes[id].ib_last_baseline = styled.last_baseline;
-                            runs(nodes, bytes, styles, boxes, glyphs, stop, styles[id].next, remaining - 1)
+                            runs(nodes, bytes, styles, boxes, glyphs, viewport_width, viewport_height, stop, styles[id].next, remaining - 1)
                         }
                     }
                 }
@@ -10361,8 +10396,9 @@ public machine layout(
     };
     let last: u64 = begin(store, styles, boxes, viewport_width, viewport_height, fixture);
     let ok: bool8 = match {
-        last == 0 || nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length -> false,
-        glyphs.length != 0 && !runs(nodes, bytes, styles, boxes, glyphs, 0, styles[0].next, nodes.length - 1) -> false,
+        last == 0 || nodes.length == 0 || nodes.length != styles.length || nodes.length != boxes.length || viewport_width > LIMIT || viewport_height > LIMIT ->
+            false,
+        glyphs.length != 0 && !runs(nodes, bytes, styles, boxes, glyphs, viewport_width, viewport_height, 0, styles[0].next, nodes.length - 1) -> false,
         _ -> finish(nodes, styles, boxes, last)
     };
     ok

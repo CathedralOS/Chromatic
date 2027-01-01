@@ -366,9 +366,9 @@ class EmbeddedRules(unittest.TestCase):
                 @media (min-width: 600px) { :root { --accent: #112233; } }
               }
               @media screen {
-                @supports ((background-image: linear-gradient(red, blue)) and (background-image: radial-gradient(circle closest-side at top left, red, blue)) and (background-image: repeating-linear-gradient(45deg, red, blue 10px)) and (background-image: repeating-radial-gradient(circle, red, blue 10px)) and (background-clip: content-box) and (background-origin: border-box) and (background-size: cover) and (background-repeat: no-repeat repeat) and (background-position: right 10px bottom 20px) and (background: red center / 50px 50px no-repeat padding-box content-box)) { .g { color: var(--accent) } }
+                @supports ((background-image: linear-gradient(red, blue)) and (background-image: radial-gradient(circle closest-side at top left, red, blue)) and (background-image: repeating-linear-gradient(45deg, red, blue 10px)) and (background-image: repeating-radial-gradient(circle, red, blue 10px)) and (background-clip: content-box) and (background-origin: border-box) and (background-size: cover) and (background-repeat: no-repeat repeat) and (background-position: right 10px bottom 20px) and (background: red center / 50px 50px no-repeat padding-box content-box) and (text-transform: capitalize) and (letter-spacing: -2px) and (word-spacing: calc(1em + 4px)) and (text-indent: 25%)) { .g { color: var(--accent) } }
               }
-              @supports ((background-image: conic-gradient(red, blue)) or (background-clip: text) or (background-repeat: space) or (background: / cover)) { .g { color: red } }
+              @supports ((background-image: conic-gradient(red, blue)) or (background-clip: text) or (background-repeat: space) or (background: / cover) or (text-transform: full-width) or (letter-spacing: 10%) or (word-spacing: 5%)) { .g { color: red } }
               @supports not (content: "a}b") { .h { color: olive } }
             </style>
             <div class=a></div><div class=b></div><div class=c></div><div class=d></div>
