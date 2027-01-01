@@ -1941,7 +1941,6 @@ def controls():
         ("class A { static { } }", 17),
         ("class A { async m() {} }", 16),
         ("class A { *m() {} }", 11),
-        ("class A { [1]() {} }", 10),
         ("let x = A; class A {}", 8),
         ("class A {} A.prototype = {};", 23),
         ("let C = class Named { m() { Named = 1; } }; new C().m()", 28),
@@ -2425,6 +2424,71 @@ def controls():
         ("Object.fromEntries({})", 18),
         ("Array.prototype.values.call(null)", 27),
         ("String.prototype[Symbol.iterator].call(null)", 38),
+    ]:
+        yield source, ["unsupported", offset]
+    # ES6 computed, quoted, and numeric class methods and accessors
+    for source, text in [
+        ("class Range { constructor(start, end) { this.start = start; this.end = end; } [Symbol.iterator]() { let cur = this.start; let end = this.end; return { next() { if (cur < end) { return { value: cur++, done: false }; } return { value: undefined, done: true }; } }; } } let out = []; for (let x of new Range(1, 5)) { out.push(x); } let [a, b, ...rest] = new Range(5, 9); out.join(',') + '|' + [...new Range(10, 13)].join(',') + '|' + a + ':' + b + ':' + rest.join(',')", "1,2,3,4|10,11,12|5:6:7,8"),
+        ("class Box { get [Symbol.toStringTag]() { return 'Box'; } } (new Box())[Symbol.toStringTag]", "Box"),
+        ("let sym = Symbol('k'); let k1 = 'hello'; class A { [k1]() { return 1; } ['a' + 'b']() { return 2; } [1 + 2]() { return 3; } [-0]() { return 4; } [NaN]() { return 5; } [true]() { return 6; } [false]() { return 7; } [null]() { return 8; } [undefined]() { return 9; } [sym]() { return 10; } } let a = new A(); [a.hello(), a.ab(), a[3](), a[0](), a['NaN'](), a['true'](), a['false'](), a['null'](), a['undefined'](), a[sym]()].join(',')", "1,2,3,4,5,6,7,8,9,10"),
+        ("let s1 = Symbol('s'); let s2 = Symbol('s2'); let backing = 10; let sbacking = 1; class S { static ['m' + 1]() { return 42; } static [s1]() { return 99; } static get ['val']() { return backing; } static set ['val'](v) { backing = v * 2; } static get [s2]() { return sbacking; } static set [s2](v) { sbacking = v + 5; } } S.val = 15; S[s2] = 20; S.m1() + ',' + S[s1]() + ',' + S.val + ',' + S[s2]", "42,99,30,25"),
+        ("let sk = Symbol('prop'); class Acc { constructor() { this._x = 1; this._s = 2; } get ['x']() { return this._x; } set ['x'](v) { this._x = v + 10; } get [sk]() { return this._s; } set [sk](v) { this._s = v + 100; } } let o = new Acc(); o.x = 5; o[sk] = 7; o.x + ',' + o[sk]", "15,107"),
+        ("class Q { 'constructor'(v) { this.v = v; } 'a-b'() { return this.v + 1; } \"c d\"() { return this.v + 2; } 0() { return this.v + 3; } 1.5() { return this.v + 4; } 0x10() { return this.v + 5; } get 'g'() { return this.v * 2; } set 'g'(n) { this.v = n; } get 2() { return this.v * 3; } set 2(n) { this.v = n + 1; } static 'st'() { return 'ok'; } static 'constructor'() { return 'static-ctor'; } static 9() { return 90; } static get 'sg'() { return 'SG'; } static set 'sg'(v) { this._sg = v; } } let q = new Q(10); let r1 = q['a-b']() + ',' + q['c d']() + ',' + q[0]() + ',' + q['1.5']() + ',' + q[16]() + ',' + q.g; q.g = 20; let r2 = q[2]; q[2] = 30; r1 + '|' + r2 + ',' + q.v + '|' + Q.st() + ',' + Q.constructor() + ',' + Q[9]() + ',' + Q.sg", "11,12,13,14,15,20|60,31|ok,static-ctor,90,SG"),
+        ("let k = 'dyn'; class Mix { 'constructor'(x) { this.x = x; } 0() { return this.x; } [k]() { return this.x * 2; } 'end'() { return this.x * 3; } } let m = new Mix(7); m[0]() + ',' + m.dyn() + ',' + m.end()", "7,14,21"),
+        ("let ctorCalls = 0; class C { constructor() { ctorCalls++; this.x = 7; } ['constructor']() { return 'method:' + this.x; } } let c = new C(); ctorCalls + ',' + c.x + ',' + c.constructor() + ',' + (C.prototype.constructor !== C)", "1,7,method:7,true"),
+        ("class C { ['constructor']() { return 'not-ctor'; } } let c = new C(); c.constructor() + ',' + (C.prototype.constructor !== C)", "not-ctor,true"),
+        ("let log = []; function rec(tag, val) { log.push(tag); return val; } class Base { m() { return 'base'; } } class Sub extends (log.push('ext'), Base) { [rec('k1', 'a')]() { return 1; } static [rec('k2', 'b')]() { return 2; } normal() { return 3; } get [rec('k3', 'c')]() { return 4; } } let s = new Sub(); log.join(',') + '|' + s.a() + ',' + Sub.b() + ',' + s.normal() + ',' + s.c + ',' + s.m()", "ext,k1,k2,k3|1,2,3,4,base"),
+        ("let sym = Symbol('fn'); let Base = class { [sym]() { return 10; } }; let Sub = class Inner extends Base { [sym]() { return super[sym]() + 5; } ['self']() { return Inner === Sub; } }; let o = new Sub(); o[sym]() + ',' + o.self()", "15,true"),
+        ("function use(Cls, name) { return new Cls()[name](); } let tag = 'go'; use(class { [tag]() { return 'ran'; } }, tag)", "ran"),
+        ("let k1 = 'a'; let k2 = 'b'; let C = class { [(class { static [k1]() { return k2; } })[k1]()]() { return 'deep'; } }; (new C()).b()", "deep"),
+        ("class A { [(function() { return 'f1'; })()]() { return 1; } [(() => 'f2')()]() { return 2; } } let a = new A(); a.f1() + ',' + a.f2()", "1,2"),
+        ("function boom(msg) { throw msg; } let r = []; try { class A { [boom('E1')]() {} } } catch (e) { r.push(e); } try { let X = class B { [boom('E2')]() {} }; } catch (e) { r.push(e); } try { class Outer { [(class Inner { [boom('E3')]() {} })]() {} } } catch (e) { r.push(e); } let after = 'ok'; r.join(',') + ':' + after", "E1,E2,E3:ok"),
+        ("let log = []; try { try { class A { [(function(){ throw 'X'; })()]() {} } } finally { log.push('fin'); } } catch (e) { log.push(e); } log.join(',')", "fin,X"),
+        ("function getK() { return 'hello' + 'World'; } 'keep' + 'Me'; class A { [getK()]() { return 1; } }", "keepMe"),
+        ("class Base {} function getK() { return 'dyn' + 'Key'; } 'saved' + 'Val'; class Sub extends Base { [getK()]() { return 2; } }", "savedVal"),
+        ("let k = 'm'; class A { [k]() { return 1; } static ['s']() { return 2; } 'q'() { return 3; } } let d1 = Object.getOwnPropertyDescriptor(A.prototype, 'm'); let d2 = Object.getOwnPropertyDescriptor(A, 's'); let d3 = Object.getOwnPropertyDescriptor(A.prototype, 'q'); [d1.writable, d1.enumerable, d1.configurable, d2.writable, d2.enumerable, d2.configurable, d3.enumerable].join(',')", "true,false,true,true,false,true,false"),
+        ("class E { ''() { return 'empty'; } 'a\\nb'() { return 'nl'; } [1e2]() { return 'hundred'; } } let e = new E(); e['']() + ',' + e['a\\nb']() + ',' + e['100']()", "empty,nl,hundred"),
+        ("let k = 'dup'; class D1 { [k]() { return 1; } [k]() { return 2; } } class D2 { get [k]() { return 10; } [k]() { return 20; } } class D3 { [k]() { return 30; } get [k]() { return 40; } } (new D1()).dup() + ',' + (new D2()).dup() + ',' + (new D3()).dup", "2,20,40"),
+        ("class Kw { static 'static'() { return 1; } static 'get'() { return 2; } static ['set']() { return 3; } } Kw.static() + ',' + Kw.get() + ',' + Kw.set()", "1,2,3"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, value in [
+        ("class C { constructor() { this.n = 5; } get ['constructor']() { return this.n * 10; } } (new C()).constructor", 50.0),
+        ("let k = 'run'; let arr = [1, class { [k]() { return 77; } }, 3]; let C = arr[1]; arr[0] + new C().run() + arr[2]", 81.0),
+        ("class Outer { [(class Inner { static ['key']() { return 'nested'; } }).key()]() { return 123; } } (new Outer()).nested()", 123.0),
+        ("let t = 0; class A { [(t = 1, 'k')]() { return t + 10; } } (new A()).k()", 11.0),
+        ("let s = Symbol('st'); class Base { static [s]() { return 40; } } class Child extends Base { static [s]() { return super[s]() + 2; } } Child[s]()", 42.0),
+        ("function make(key, delta) { return class { [key](x) { return x + delta; } }; } let C = make('add5', 5); (new C()).add5(37)", 42.0),
+    ]:
+        yield source, pack(">d", value).hex()
+    yield "let k = 'ping'; class NullSub extends null { [k]() { return 'pong'; } } Object.getPrototypeOf(NullSub.prototype) === null && NullSub.prototype.ping() === 'pong'", "true"
+    for source, offset in [
+        ("class A { 'constructor'() {} constructor() {} }", 40),
+        ("class A { constructor() {} 'constructor'() {} }", 40),
+        ("class A { 'constructor'() {} \"constructor\"() {} }", 42),
+        ("class A { get 'constructor'() {} }", 14),
+        ("class A { set 'constructor'(v) {} }", 14),
+        ("class A { static 'prototype'() {} }", 17),
+        ("class A { static get 'prototype'() {} }", 21),
+        ("class A { static set 'prototype'(v) {} }", 21),
+        ("class A { []() {} }", 11),
+        ("class A { [1, 2]() {} }", 12),
+        ("class A { static []() {} }", 18),
+        ("class A { get []() {} }", 15),
+        ("class A { set [](v) {} }", 15),
+        ("class A { [1;]() {} }", 12),
+        ("class A { [1)() {} }", 12),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("class A { static ['prototype']() {} }", 18),
+        ("class A { static get ['prototype']() {} }", 22),
+        ("class A { static set ['prototype'](v) {} }", 22),
+        ("let p = 'proto' + 'type'; class A { static [p]() {} }", 44),
+        ("class C { [C]() {} }", 11),
+        ("let X = class C { [C]() {} };", 19),
+        ("class A { [{}]() {} }", 11),
+        ("class A { 1n() {} }", 10),
     ]:
         yield source, ["unsupported", offset]
 

@@ -212,6 +212,7 @@ public data StepResult [copy] {
         cursor: u64,
         offset: u64
     );
+    case BuildClass(class_pc: u64, has_extends: bool8, superclass_val: |primitive|::Value, node_count: u64, depth: u64, cursor: u64, offset: u64);
     case Invalid(offset: u64);
     case Unsupported(offset: u64);
     case Limit;
@@ -236,6 +237,7 @@ data Step [copy] {
         offset: u64
     );
     case SuspendKeepFrame(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
+    case SuspendClass(class_pc: u64, has_extends: bool8, superclass_val: |primitive|::Value, offset: u64);
     case Stop(result: Result);
 }
 
@@ -2569,11 +2571,25 @@ machine enter<const Read: |text|::Decode>(
                         |tree|::Form::ClassExpr { pc, has_extends } ->
                             match has_extends {
                                 false ->
-                                    match evaluate_class_def(env, full_source, pending, pc, false, |primitive|::Value::Undefined, node.start) {
-                                        Result::Ready { value as cls_val } -> Step::Return { value: cls_val },
-                                        Result::Invalid { offset } -> Step::Stop { result: Result::Invalid { offset: offset } },
-                                        Result::Unsupported { offset } -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                                        Result::Limit -> limit
+                                    match pc < pending.length && pending[pc].target > pc && pending[pc].target <= pending.length && has_computed_class_method(
+                                            pending,
+                                            pc + 1,
+                                            pending[pc].target
+                                        ) {
+                                        true ->
+                                            Step::SuspendClass {
+                                                class_pc: pc,
+                                                has_extends: false,
+                                                superclass_val: |primitive|::Value::Undefined,
+                                                offset: node.start
+                                            },
+                                        false ->
+                                            match evaluate_class_def(env, full_source, pending, pc, false, |primitive|::Value::Undefined, node.start) {
+                                                Result::Ready { value as cls_val } -> Step::Return { value: cls_val },
+                                                Result::Invalid { offset } -> Step::Stop { result: Result::Invalid { offset: offset } },
+                                                Result::Unsupported { offset } -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                Result::Limit -> limit
+                                            }
                                     },
                                 true ->
                                     match index == 0 || depth >= frames.length {
@@ -4933,6 +4949,11 @@ machine find_class_ctor(
                                 false -> find_class_ctor(pending, idx + 1, limit)
                             }
                     },
+                |list|::Kind::ClassComputedMethod ->
+                    match idx + 1 < limit && (pending[idx + 1].kind in |list|::Kind::FuncExprEnter) && pending[idx + 1].target > idx + 1 && pending[idx + 1].target <= limit {
+                        true -> find_class_ctor(pending, pending[idx + 1].target, limit),
+                        false -> find_class_ctor(pending, idx + 1, limit)
+                    },
                 |list|::Kind::FuncExprEnter ->
                     match span.target > idx && span.target <= limit {
                         true -> find_class_ctor(pending, span.target, limit),
@@ -4948,6 +4969,196 @@ machine find_class_ctor(
         }
     };
     found
+}
+
+public machine has_computed_class_method(
+    pending: @[|list|::Span],
+    idx: u64,
+    limit: u64
+) -> bool8
+    requires idx <= limit, limit <= pending.length
+    terminates by limit - idx
+    reaches none
+{
+    let found: bool8 = match idx < limit {
+        false -> false,
+        true -> {
+            let span: |list|::Span = pending[idx];
+            match span.kind {
+                |list|::Kind::ClassComputedMethod -> true,
+                |list|::Kind::FuncExprEnter ->
+                    match span.target > idx && span.target <= limit {
+                        true -> has_computed_class_method(pending, span.target, limit),
+                        false -> has_computed_class_method(pending, idx + 1, limit)
+                    },
+                |list|::Kind::ClassExprEnter ->
+                    match span.target > idx && span.target <= limit {
+                        true -> has_computed_class_method(pending, span.target, limit),
+                        false -> has_computed_class_method(pending, idx + 1, limit)
+                    },
+                _ -> has_computed_class_method(pending, idx + 1, limit)
+            }
+        }
+    };
+    found
+}
+
+machine is_prototype_key(
+    key: @[u16]
+) -> bool8
+    reaches none
+{
+    key.length == 9 && key[0] == 112 && key[1] == 114 && key[2] == 111 && key[3] == 116 && key[4] == 111 && key[5] == 116 && key[6] == 121 && key[7] == 112
+        && key[8] == 101
+}
+
+public machine attach_one_class_method(
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    m_fn_pc: u64,
+    class_env: u64,
+    proto_id: u64,
+    ctor_val: |primitive|::Value,
+    ctor_fn_id: u64,
+    method_flags: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16]
+) -> |heap|::Outcome
+    reaches none
+{
+    let is_static: bool8 = method_flags == 1 || method_flags == 5 || method_flags == 6;
+    let outcome: |heap|::Outcome = match !is_sym && is_static && is_prototype_key(key) {
+        true -> |heap|::Outcome::Unsupported,
+        false -> {
+            let acc_kind: u8 = match {
+                method_flags == 3 || method_flags == 5 -> 1,
+                method_flags == 4 || method_flags == 6 -> 2,
+                _ -> 0
+            };
+            let m_fn_id: u64 = |bindings|::alloc_fn_id(env);
+            let home_obj: |primitive|::Value = match is_static {
+                true -> ctor_val,
+                false -> |primitive|::Value::Object { id: proto_id }
+            };
+            match |heap|::init_method_meta(@mutable env.heap, m_fn_id, home_obj) {
+                |heap|::Outcome::Limit -> |heap|::Outcome::Limit,
+                |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported,
+                |heap|::Outcome::Ready -> {
+                    let m_val: |primitive|::Value = |primitive|::Value::Function { pc: m_fn_pc, env_id: class_env, id: m_fn_id };
+                    let undef: |primitive|::Value = |primitive|::Value::Undefined;
+                    let has_val: bool8 = acc_kind == 0;
+                    let has_get: bool8 = acc_kind == 1;
+                    let has_set: bool8 = acc_kind == 2;
+                    match is_static {
+                        true ->
+                            |heap|::func_define_own_property_k(
+                                @mutable env.heap,
+                                env_units,
+                                ctor_fn_id,
+                                is_sym,
+                                sym_id,
+                                key,
+                                has_val,
+                                m_val,
+                                has_val,
+                                has_val,
+                                has_get,
+                                match has_get {
+                                    true -> m_val,
+                                    false -> undef
+                                },
+                                has_set,
+                                match has_set {
+                                    true -> m_val,
+                                    false -> undef
+                                },
+                                true,
+                                false,
+                                true,
+                                true
+                            ),
+                        false ->
+                            |heap|::object_define_property_k(
+                                @mutable env.heap,
+                                env_units,
+                                proto_id,
+                                is_sym,
+                                sym_id,
+                                key,
+                                has_val,
+                                m_val,
+                                has_val,
+                                has_val,
+                                has_get,
+                                match has_get {
+                                    true -> m_val,
+                                    false -> undef
+                                },
+                                has_set,
+                                match has_set {
+                                    true -> m_val,
+                                    false -> undef
+                                },
+                                true,
+                                false,
+                                true,
+                                true
+                            )
+                    }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+public machine attach_static_class_method(
+    env: @mutable |bindings|::Environment,
+    env_units: @[u16],
+    full_source: @[u8],
+    span: |list|::Span,
+    m_fn_pc: u64,
+    class_env: u64,
+    proto_id: u64,
+    ctor_val: |primitive|::Value,
+    ctor_fn_id: u64
+) -> Result
+    reaches none
+{
+    let result: Result = match span.start > span.stop || span.stop > full_source.length {
+        true -> Result::Limit,
+        false -> {
+            mutable kbuf: [u16; 64];
+            match decode_static_key::<|text|::defer>(@full_source[span.start..span.stop], @mutable kbuf[..]) {
+                |heap|::KeyBufResult::Limit -> Result::Limit,
+                |heap|::KeyBufResult::Unsupported -> Result::Unsupported { offset: span.start },
+                |heap|::KeyBufResult::Ready { count as klen } ->
+                    match klen > kbuf.length {
+                        true -> Result::Limit,
+                        false ->
+                            match attach_one_class_method(
+                                    env,
+                                    env_units,
+                                    m_fn_pc,
+                                    class_env,
+                                    proto_id,
+                                    ctor_val,
+                                    ctor_fn_id,
+                                    span.target,
+                                    false,
+                                    0,
+                                    @kbuf[..klen]
+                                ) {
+                                |heap|::Outcome::Ready -> Result::Ready { value: ctor_val },
+                                |heap|::Outcome::Unsupported -> Result::Unsupported { offset: span.start },
+                                |heap|::Outcome::Limit -> Result::Limit
+                            }
+                    }
+            }
+        }
+    };
+    result
 }
 
 machine attach_class_methods(
@@ -4979,119 +5190,24 @@ machine attach_class_methods(
                             let next_idx: u64 = pending[m_fn_pc].target;
                             match span.target == 2 {
                                 true -> attach_class_methods(env, full_source, pending, next_idx, limit, class_env, proto_id, ctor_val, ctor_fn_id, offset),
-                                false ->
-                                    match span.start > span.stop || span.stop > full_source.length {
-                                        true -> Result::Limit,
-                                        false -> {
-                                            mutable kbuf: [u16; 64];
-                                            match decode_member_key(@full_source[span.start..span.stop], @mutable kbuf[..]) {
-                                                |heap|::KeyBufResult::Limit -> Result::Limit,
-                                                |heap|::KeyBufResult::Unsupported -> Result::Unsupported { offset: span.start },
-                                                |heap|::KeyBufResult::Ready { count as klen } ->
-                                                    match klen > kbuf.length {
-                                                        true -> Result::Limit,
-                                                        false -> {
-                                                            let is_static: bool8 = span.target == 1 || span.target == 5 || span.target == 6;
-                                                            let acc_kind: u8 = match {
-                                                                span.target == 3 || span.target == 5 -> 1,
-                                                                span.target == 4 || span.target == 6 -> 2,
-                                                                _ -> 0
-                                                            };
-                                                            let m_fn_id: u64 = |bindings|::alloc_fn_id(env);
-                                                            let home_obj: |primitive|::Value = match is_static {
-                                                                true -> ctor_val,
-                                                                false -> |primitive|::Value::Object { id: proto_id }
-                                                            };
-                                                            match |heap|::init_method_meta(@mutable env.heap, m_fn_id, home_obj) {
-                                                                |heap|::Outcome::Limit -> Result::Limit,
-                                                                |heap|::Outcome::Unsupported -> Result::Unsupported { offset: span.start },
-                                                                |heap|::Outcome::Ready -> {
-                                                                    let m_val: |primitive|::Value = |primitive|::Value::Function {
-                                                                        pc: m_fn_pc,
-                                                                        env_id: class_env,
-                                                                        id: m_fn_id
-                                                                    };
-                                                                    let undef: |primitive|::Value = |primitive|::Value::Undefined;
-                                                                    mutable empty_units: [u16; 1];
-                                                                    let has_val: bool8 = acc_kind == 0;
-                                                                    let has_get: bool8 = acc_kind == 1;
-                                                                    let has_set: bool8 = acc_kind == 2;
-                                                                    let attach_out: |heap|::Outcome = match is_static {
-                                                                        true ->
-                                                                            |heap|::func_define_own_property(
-                                                                                @mutable env.heap,
-                                                                                @empty_units[..0],
-                                                                                ctor_fn_id,
-                                                                                @kbuf[..klen],
-                                                                                has_val,
-                                                                                m_val,
-                                                                                has_val,
-                                                                                has_val,
-                                                                                has_get,
-                                                                                match has_get {
-                                                                                    true -> m_val,
-                                                                                    false -> undef
-                                                                                },
-                                                                                has_set,
-                                                                                match has_set {
-                                                                                    true -> m_val,
-                                                                                    false -> undef
-                                                                                },
-                                                                                true,
-                                                                                false,
-                                                                                true,
-                                                                                true
-                                                                            ),
-                                                                        false ->
-                                                                            |heap|::object_define_property(
-                                                                                @mutable env.heap,
-                                                                                @empty_units[..0],
-                                                                                proto_id,
-                                                                                @kbuf[..klen],
-                                                                                has_val,
-                                                                                m_val,
-                                                                                has_val,
-                                                                                has_val,
-                                                                                has_get,
-                                                                                match has_get {
-                                                                                    true -> m_val,
-                                                                                    false -> undef
-                                                                                },
-                                                                                has_set,
-                                                                                match has_set {
-                                                                                    true -> m_val,
-                                                                                    false -> undef
-                                                                                },
-                                                                                true,
-                                                                                false,
-                                                                                true,
-                                                                                true
-                                                                            )
-                                                                    };
-                                                                    match attach_out {
-                                                                        |heap|::Outcome::Ready ->
-                                                                            attach_class_methods(
-                                                                                env,
-                                                                                full_source,
-                                                                                pending,
-                                                                                next_idx,
-                                                                                limit,
-                                                                                class_env,
-                                                                                proto_id,
-                                                                                ctor_val,
-                                                                                ctor_fn_id,
-                                                                                offset
-                                                                            ),
-                                                                        |heap|::Outcome::Unsupported -> Result::Unsupported { offset: span.start },
-                                                                        |heap|::Outcome::Limit -> Result::Limit
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                            }
-                                        }
+                                false -> {
+                                    mutable empty_units: [u16; 1];
+                                    match attach_static_class_method(
+                                            env,
+                                            @empty_units[..0],
+                                            full_source,
+                                            span,
+                                            m_fn_pc,
+                                            class_env,
+                                            proto_id,
+                                            ctor_val,
+                                            ctor_fn_id
+                                        ) {
+                                        Result::Ready { .. } ->
+                                            attach_class_methods(env, full_source, pending, next_idx, limit, class_env, proto_id, ctor_val, ctor_fn_id, offset),
+                                        other -> other
                                     }
+                                }
                             }
                         }
                     }
@@ -5113,8 +5229,27 @@ machine attach_class_methods(
     result
 }
 
-// ECMA-262 14.5.14 ClassDefinitionEvaluation shared by ClassDeclaration and ClassExpression.
-public machine evaluate_class_def(
+public data ClassShell [copy] {
+    class_pc: u64;
+    end_pc: u64;
+    outer_env: u64;
+    class_env: u64;
+    has_name: bool8;
+    proto_id: u64;
+    ctor_fn_id: u64;
+    ctor_val: |primitive|::Value;
+}
+
+public data ClassShellResult [copy] {
+    case Ready(shell: ClassShell);
+    case Unsupported(offset: u64);
+    case Limit;
+}
+
+// First half of ECMA-262 15.7.14 ClassDefinitionEvaluation: validate superclass,
+// create prototype and constructor, enter classScope with inner const name still
+// in TDZ, and leave env.current_env at class_env for class element evaluation.
+public machine init_class_shell(
     env: @mutable |bindings|::Environment,
     full_source: @[u8],
     pending: @[|list|::Span],
@@ -5122,12 +5257,12 @@ public machine evaluate_class_def(
     has_extends: bool8,
     superclass_val: |primitive|::Value,
     offset: u64
-) -> Result
+) -> ClassShellResult
     reaches none
 {
-    let result: Result = match {
-        class_pc >= pending.length -> Result::Limit,
-        pending[class_pc].target <= class_pc || pending[class_pc].target > pending.length -> Result::Limit,
+    let result: ClassShellResult = match {
+        class_pc >= pending.length -> ClassShellResult::Limit,
+        pending[class_pc].target <= class_pc || pending[class_pc].target > pending.length -> ClassShellResult::Limit,
         _ -> {
             let end_pc: u64 = pending[class_pc].target;
             let super_ok: bool8 = match !has_extends {
@@ -5144,7 +5279,7 @@ public machine evaluate_class_def(
                     }
             };
             match super_ok {
-                false -> Result::Unsupported { offset: offset },
+                false -> ClassShellResult::Unsupported { offset: offset },
                 true -> {
                     let proto_parent_res: |heap|::ProtoResult = match !has_extends {
                         true -> |heap|::ProtoResult::Ready { proto: |heap|::Proto::ObjectProto },
@@ -5161,7 +5296,7 @@ public machine evaluate_class_def(
                             }
                     };
                     match proto_parent_res {
-                        |heap|::ProtoResult::Unsupported -> Result::Unsupported { offset: offset },
+                        |heap|::ProtoResult::Unsupported -> ClassShellResult::Unsupported { offset: offset },
                         |heap|::ProtoResult::Ready { proto as proto_parent } -> {
                             let ctor_parent: |heap|::Proto = match !has_extends {
                                 true -> |heap|::Proto::FunctionProto,
@@ -5175,7 +5310,7 @@ public machine evaluate_class_def(
                                     }
                             };
                             match |heap|::alloc_object_with_proto(@mutable env.heap, proto_parent) {
-                                |heap|::AllocResult::Limit -> Result::Limit,
+                                |heap|::AllocResult::Limit -> ClassShellResult::Limit,
                                 |heap|::AllocResult::Ready { id as proto_id } -> {
                                     let has_name: bool8 = class_pc + 1 < end_pc && (pending[class_pc + 1].kind in |list|::Kind::ClassName);
                                     let outer_env: u64 = env.current_env;
@@ -5199,11 +5334,11 @@ public machine evaluate_class_def(
                                     match env_ready {
                                         |bindings|::Outcome::Limit -> {
                                             env.current_env = outer_env;
-                                            Result::Limit
+                                            ClassShellResult::Limit
                                         },
                                         |bindings|::Outcome::Unsupported -> {
                                             env.current_env = outer_env;
-                                            Result::Unsupported { offset: offset }
+                                            ClassShellResult::Unsupported { offset: offset }
                                         },
                                         |bindings|::Outcome::Ready -> {
                                             let class_env: u64 = env.current_env;
@@ -5229,72 +5364,47 @@ public machine evaluate_class_def(
                                             match init_meta_out {
                                                 |heap|::Outcome::Limit -> {
                                                     env.current_env = outer_env;
-                                                    Result::Limit
+                                                    ClassShellResult::Limit
                                                 },
                                                 |heap|::Outcome::Unsupported -> {
                                                     env.current_env = outer_env;
-                                                    Result::Unsupported { offset: offset }
+                                                    ClassShellResult::Unsupported { offset: offset }
                                                 },
                                                 |heap|::Outcome::Ready -> {
-                                                    let bind_name_out: |bindings|::Outcome = match has_name {
-                                                        false -> |bindings|::Outcome::Ready,
-                                                        true -> {
-                                                            let ns: |list|::Span = pending[class_pc + 1];
-                                                            match ns.stop > ns.start && ns.stop <= full_source.length {
-                                                                true -> |bindings|::init_lexical_saved(env, @full_source[ns.start..ns.stop], ctor_val),
-                                                                false -> |bindings|::Outcome::Limit
-                                                            }
-                                                        }
-                                                    };
-                                                    match bind_name_out {
-                                                        |bindings|::Outcome::Limit -> {
+                                                    mutable ck: [u16; 11];
+                                                    ck[0] = 99;
+                                                    ck[1] = 111;
+                                                    ck[2] = 110;
+                                                    ck[3] = 115;
+                                                    ck[4] = 116;
+                                                    ck[5] = 114;
+                                                    ck[6] = 117;
+                                                    ck[7] = 99;
+                                                    ck[8] = 116;
+                                                    ck[9] = 111;
+                                                    ck[10] = 114;
+                                                    match |heap|::object_set_attr(@mutable env.heap, proto_id, @ck[..], ctor_val, false) {
+                                                        |heap|::Outcome::Limit -> {
                                                             env.current_env = outer_env;
-                                                            Result::Limit
+                                                            ClassShellResult::Limit
                                                         },
-                                                        |bindings|::Outcome::Unsupported -> {
+                                                        |heap|::Outcome::Unsupported -> {
                                                             env.current_env = outer_env;
-                                                            Result::Unsupported { offset: offset }
+                                                            ClassShellResult::Unsupported { offset: offset }
                                                         },
-                                                        |bindings|::Outcome::Ready -> {
-                                                            mutable ck: [u16; 11];
-                                                            ck[0] = 99;
-                                                            ck[1] = 111;
-                                                            ck[2] = 110;
-                                                            ck[3] = 115;
-                                                            ck[4] = 116;
-                                                            ck[5] = 114;
-                                                            ck[6] = 117;
-                                                            ck[7] = 99;
-                                                            ck[8] = 116;
-                                                            ck[9] = 111;
-                                                            ck[10] = 114;
-                                                            match |heap|::object_set_attr(@mutable env.heap, proto_id, @ck[..], ctor_val, false) {
-                                                                |heap|::Outcome::Limit -> {
-                                                                    env.current_env = outer_env;
-                                                                    Result::Limit
-                                                                },
-                                                                |heap|::Outcome::Unsupported -> {
-                                                                    env.current_env = outer_env;
-                                                                    Result::Unsupported { offset: offset }
-                                                                },
-                                                                |heap|::Outcome::Ready -> {
-                                                                    let res: Result = attach_class_methods(
-                                                                        env,
-                                                                        full_source,
-                                                                        pending,
-                                                                        class_pc + 1,
-                                                                        end_pc,
-                                                                        class_env,
-                                                                        proto_id,
-                                                                        ctor_val,
-                                                                        ctor_fn_id,
-                                                                        offset
-                                                                    );
-                                                                    env.current_env = outer_env;
-                                                                    res
+                                                        |heap|::Outcome::Ready ->
+                                                            ClassShellResult::Ready {
+                                                                shell: ClassShell {
+                                                                    class_pc: class_pc,
+                                                                    end_pc: end_pc,
+                                                                    outer_env: outer_env,
+                                                                    class_env: class_env,
+                                                                    has_name: has_name,
+                                                                    proto_id: proto_id,
+                                                                    ctor_fn_id: ctor_fn_id,
+                                                                    ctor_val: ctor_val
                                                                 }
                                                             }
-                                                        }
                                                     }
                                                 }
                                             }
@@ -5307,6 +5417,96 @@ public machine evaluate_class_def(
                 }
             }
         }
+    };
+    result
+}
+
+// Finalize ClassDefinitionEvaluation: initialize inner const class binding and exit classScope.
+public machine finish_class_shell(
+    env: @mutable |bindings|::Environment,
+    full_source: @[u8],
+    pending: @[|list|::Span],
+    shell: ClassShell,
+    offset: u64
+) -> Result
+    reaches none
+{
+    let result: Result = match shell.has_name {
+        false -> {
+            env.current_env = shell.outer_env;
+            Result::Ready { value: shell.ctor_val }
+        },
+        true ->
+            match shell.class_pc < pending.length && shell.class_pc + 1 < pending.length {
+                false -> {
+                    env.current_env = shell.outer_env;
+                    Result::Limit
+                },
+                true -> {
+                    let ns: |list|::Span = pending[shell.class_pc + 1];
+                    match ns.stop > ns.start && ns.stop <= full_source.length {
+                        false -> {
+                            env.current_env = shell.outer_env;
+                            Result::Limit
+                        },
+                        true -> {
+                            env.current_env = shell.class_env;
+                            let bind_out: |bindings|::Outcome = |bindings|::init_lexical_saved(env, @full_source[ns.start..ns.stop], shell.ctor_val);
+                            |bindings|::exit_env(env, shell.class_env, shell.outer_env, env.count);
+                            match bind_out {
+                                |bindings|::Outcome::Ready -> Result::Ready { value: shell.ctor_val },
+                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: offset },
+                                |bindings|::Outcome::Limit -> Result::Limit
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    result
+}
+
+// ECMA-262 15.7.14 ClassDefinitionEvaluation fast path when no computed keys are present.
+public machine evaluate_class_def(
+    env: @mutable |bindings|::Environment,
+    full_source: @[u8],
+    pending: @[|list|::Span],
+    class_pc: u64,
+    has_extends: bool8,
+    superclass_val: |primitive|::Value,
+    offset: u64
+) -> Result
+    reaches none
+{
+    let result: Result = match init_class_shell(env, full_source, pending, class_pc, has_extends, superclass_val, offset) {
+        ClassShellResult::Limit -> Result::Limit,
+        ClassShellResult::Unsupported { offset as err_off } -> Result::Unsupported { offset: err_off },
+        ClassShellResult::Ready { shell } ->
+            match shell.class_pc < shell.end_pc && shell.end_pc <= pending.length {
+                false -> {
+                    env.current_env = shell.outer_env;
+                    Result::Limit
+                },
+                true ->
+                    match attach_class_methods(
+                            env,
+                            full_source,
+                            pending,
+                            shell.class_pc + 1,
+                            shell.end_pc,
+                            shell.class_env,
+                            shell.proto_id,
+                            shell.ctor_val,
+                            shell.ctor_fn_id,
+                            offset
+                        ) {
+                        Result::Ready { .. } -> finish_class_shell(env, full_source, pending, shell, offset),
+                        other -> {
+                            env.current_env = shell.outer_env;
+                            other
+                        }
+                    }
+            }
     };
     result
 }
@@ -11185,11 +11385,24 @@ machine resume<const Read: |text|::Decode>(
                         },
                         Frame::ClassExprExtends { parent as _, base, pc } -> {
                             $cursor = base;
-                            match evaluate_class_def(env, full_source, pending, pc, true, value, node.start) {
-                                Result::Ready { value as cls_val } -> Step::Return { value: cls_val },
-                                Result::Invalid { offset } -> Step::Stop { result: Result::Invalid { offset: offset } },
-                                Result::Unsupported { offset } -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                                Result::Limit -> limit
+                            match pc < pending.length && pending[pc].target > pc && pending[pc].target <= pending.length && has_computed_class_method(
+                                    pending,
+                                    pc + 1,
+                                    pending[pc].target
+                                ) {
+                                true -> Step::SuspendClass {
+                                        class_pc: pc,
+                                        has_extends: true,
+                                        superclass_val: value,
+                                        offset: node.start
+                                    },
+                                false ->
+                                    match evaluate_class_def(env, full_source, pending, pc, true, value, node.start) {
+                                        Result::Ready { value as cls_val } -> Step::Return { value: cls_val },
+                                        Result::Invalid { offset } -> Step::Stop { result: Result::Invalid { offset: offset } },
+                                        Result::Unsupported { offset } -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        Result::Limit -> limit
+                                    }
                             }
                         },
                         Frame::SuperIndexKey { parent as _, base } -> {
@@ -12015,6 +12228,16 @@ machine run<const Read: |text|::Decode>(
                         cursor: $cursor,
                         offset: offset
                     },
+                Step::SuspendClass { class_pc, has_extends, superclass_val, offset } ->
+                    StepResult::BuildClass {
+                        class_pc: class_pc,
+                        has_extends: has_extends,
+                        superclass_val: superclass_val,
+                        node_count: nodes.length,
+                        depth: depth,
+                        cursor: $cursor,
+                        offset: offset
+                    },
                 Step::Enter { index } -> {
                     let next: Step = enter::<Read>(
                         env,
@@ -12398,6 +12621,7 @@ public machine evaluate_env<const Read: |text|::Decode>(
     let result: Result = match stepped {
         StepResult::Ready { value } -> Result::Ready { value: value },
         StepResult::Call { offset,.. } -> Result::Unsupported { offset: offset },
+        StepResult::BuildClass { offset,.. } -> Result::Unsupported { offset: offset },
         StepResult::Invalid { offset } -> Result::Invalid { offset: offset },
         StepResult::Unsupported { offset } -> Result::Unsupported { offset: offset },
         StepResult::Limit -> Result::Limit

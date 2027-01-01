@@ -482,6 +482,7 @@ public data Enclosure [copy] {
     case Array(start: u64, has_cover_init: bool8);
     case Object(has_proto: bool8, start: u64, has_cover_init: bool8);
     case ComputedKey(accessor: u8);
+    case ClassComputedKey(is_static: bool8, accessor: u8, bracket_start: u64);
     case Condition(kind: ConditionKind);
     case CaseExpr;
     case ClassHeritage;
@@ -616,6 +617,38 @@ machine is_proto_quoted<const Decode: |text|::Decode>(
         true ->
             ubuf[0] == 95 && ubuf[1] == 95 && ubuf[2] == 112 && ubuf[3] == 114 && ubuf[4] == 111 && ubuf[5] == 116 && ubuf[6] == 111 && ubuf[7] == 95
                 && ubuf[8] == 95,
+        false -> false
+    };
+    eq
+}
+
+machine is_ctor_quoted<const Decode: |text|::Decode>(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable ubuf: [u16; 16];
+    let decoded: |quoted|::Result = |quoted|::decode::<Decode>(raw, false, @mutable ubuf[..]);
+    let eq: bool8 = match (decoded.status in |quoted|::Status::Ready) && decoded.written == 11 {
+        true ->
+            ubuf[0] == 99 && ubuf[1] == 111 && ubuf[2] == 110 && ubuf[3] == 115 && ubuf[4] == 116 && ubuf[5] == 114 && ubuf[6] == 117 && ubuf[7] == 99
+                && ubuf[8] == 116 && ubuf[9] == 111 && ubuf[10] == 114,
+        false -> false
+    };
+    eq
+}
+
+machine is_prototype_quoted<const Decode: |text|::Decode>(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable ubuf: [u16; 16];
+    let decoded: |quoted|::Result = |quoted|::decode::<Decode>(raw, false, @mutable ubuf[..]);
+    let eq: bool8 = match (decoded.status in |quoted|::Status::Ready) && decoded.written == 9 {
+        true ->
+            ubuf[0] == 112 && ubuf[1] == 114 && ubuf[2] == 111 && ubuf[3] == 116 && ubuf[4] == 111 && ubuf[5] == 116 && ubuf[6] == 121 && ubuf[7] == 112
+                && ubuf[8] == 101,
         false -> false
     };
     eq
@@ -835,6 +868,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         _ -> false
     };
     let computed_key: bool8 = enclosure in Enclosure::ComputedKey;
+    let class_computed_key: bool8 = enclosure in Enclosure::ClassComputedKey;
     let pat_array: bool8 = enclosure in Enclosure::PatArray;
     let pat_object: bool8 = enclosure in Enclosure::PatObject;
     let pat_computed_key: bool8 = enclosure in Enclosure::PatComputedKey;
@@ -1071,8 +1105,27 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 unescaped_ident && raw == "set" -> Action::Advance { phase: Phase::ClassModifier { is_static: false, kind: 2 } },
                 unescaped_ident && raw == "async" -> Action::Advance { phase: Phase::ClassModifier { is_static: false, kind: 3 } },
                 raw == "*" -> Action::Advance { phase: Phase::ClassGenerator { is_static: false } },
-                raw == "[" || (token.kind in |lex|::Kind::Private) || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) ->
-                    Action::Unsupported,
+                raw == "[" -> Action::Advance { phase: Phase::Initializer },
+                token.kind in |lex|::Kind::Private -> Action::Unsupported,
+                token.kind in |lex|::Kind::Quoted ->
+                    Action::Advance {
+                        phase: Phase::ClassMethodOpen {
+                            is_static: false,
+                            is_ctor: is_ctor_quoted::<Decode>(raw),
+                            accessor: 0
+                        }
+                    },
+                token.kind in |lex|::Kind::Numeric ->
+                    match token.kind {
+                        |lex|::Kind::Numeric { form as _, bigint } ->
+                            match bigint {
+                                true -> Action::Unsupported,
+                                false -> Action::Advance {
+                                        phase: Phase::ClassMethodOpen { is_static: false, is_ctor: false, accessor: 0 }
+                                    }
+                            },
+                        _ -> Action::Invalid
+                    },
                 token.kind in |lex|::Kind::Identifier ->
                     match unescaped_ident {
                         true -> Action::Advance {
@@ -1085,12 +1138,30 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         phase in Phase::ClassStatic ->
             match {
                 raw == "(" -> Action::Advance { phase: Phase::FunctionParam },
-                raw == "{" || raw == "=" || raw == ";" || raw == "}" || raw == "[" || (token.kind in |lex|::Kind::Private) || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) ->
-                    Action::Unsupported,
+                raw == "{" || raw == "=" || raw == ";" || raw == "}" || (token.kind in |lex|::Kind::Private) -> Action::Unsupported,
+                raw == "[" -> Action::Advance { phase: Phase::Initializer },
                 unescaped_ident && raw == "get" -> Action::Advance { phase: Phase::ClassModifier { is_static: true, kind: 1 } },
                 unescaped_ident && raw == "set" -> Action::Advance { phase: Phase::ClassModifier { is_static: true, kind: 2 } },
                 unescaped_ident && raw == "async" -> Action::Advance { phase: Phase::ClassModifier { is_static: true, kind: 3 } },
                 raw == "*" -> Action::Advance { phase: Phase::ClassGenerator { is_static: true } },
+                token.kind in |lex|::Kind::Quoted ->
+                    match is_prototype_quoted::<Decode>(raw) {
+                        true -> Action::Invalid,
+                        false -> Action::Advance {
+                                phase: Phase::ClassMethodOpen { is_static: true, is_ctor: false, accessor: 0 }
+                            }
+                    },
+                token.kind in |lex|::Kind::Numeric ->
+                    match token.kind {
+                        |lex|::Kind::Numeric { form as _, bigint } ->
+                            match bigint {
+                                true -> Action::Unsupported,
+                                false -> Action::Advance {
+                                        phase: Phase::ClassMethodOpen { is_static: true, is_ctor: false, accessor: 0 }
+                                    }
+                            },
+                        _ -> Action::Invalid
+                    },
                 token.kind in |lex|::Kind::Identifier ->
                     match {
                         !unescaped_ident -> Action::Unsupported,
@@ -1106,8 +1177,35 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 Phase::ClassModifier { is_static, kind } ->
                     match {
                         raw == "(" -> Action::Advance { phase: Phase::FunctionParam },
-                        raw == "=" || raw == ";" || raw == "}" || raw == "[" || raw == "*" || (token.kind in |lex|::Kind::Private) || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) ->
-                            Action::Unsupported,
+                        raw == "=" || raw == ";" || raw == "}" || raw == "*" || (token.kind in |lex|::Kind::Private) -> Action::Unsupported,
+                        raw == "[" ->
+                            match kind == 1 || kind == 2 {
+                                true -> Action::Advance { phase: Phase::Initializer },
+                                false -> Action::Unsupported
+                            },
+                        token.kind in |lex|::Kind::Quoted ->
+                            match {
+                                !is_static && is_ctor_quoted::<Decode>(raw) -> Action::Invalid,
+                                is_static && is_prototype_quoted::<Decode>(raw) -> Action::Invalid,
+                                kind == 1 || kind == 2 ->
+                                    Action::Advance {
+                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: kind }
+                                    },
+                                _ -> Action::Unsupported
+                            },
+                        token.kind in |lex|::Kind::Numeric ->
+                            match token.kind {
+                                |lex|::Kind::Numeric { form as _, bigint } ->
+                                    match {
+                                        bigint -> Action::Unsupported,
+                                        kind == 1 || kind == 2 ->
+                                            Action::Advance {
+                                                phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: kind }
+                                            },
+                                        _ -> Action::Unsupported
+                                    },
+                                _ -> Action::Invalid
+                            },
                         token.kind in |lex|::Kind::Identifier ->
                             match {
                                 !unescaped_ident -> Action::Unsupported,
@@ -1673,7 +1771,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Invalid
             },
-        (call || importing || member || array || object || computed_key || group || condition || case_expr || template_expr || param_default || pat_computed_key || pat_default) && terminator ->
+        (call || importing || member || array || object || computed_key || class_computed_key || group || condition || case_expr || template_expr || param_default || pat_computed_key || pat_default) && terminator ->
             Action::Invalid,
         case_expr && (raw == ")" || raw == "]") -> Action::Invalid,
         importing && ((phase in Phase::Arguments) || (phase in Phase::Initializer)) && raw == "..." -> Action::Invalid,
@@ -1709,7 +1807,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Unsupported
             },
-        (member || array || object || computed_key || template_expr || pat_computed_key || pat_default) && raw == ")" -> Action::Invalid,
+        (member || array || object || computed_key || class_computed_key || template_expr || pat_computed_key || pat_default) && raw == ")" -> Action::Invalid,
         (object || template_expr || (pat_default && pat_default_in_obj)) && raw == "]" -> Action::Invalid,
         object && complete_assign && raw == "}" -> Action::Advance {
                 phase: Phase::ObjectEnd {
@@ -1734,6 +1832,14 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     match enclosure {
                         Enclosure::ComputedKey { accessor } -> Action::Advance {
                                 phase: Phase::ObjectPropKey { is_proto: false, accessor: accessor }
+                            },
+                        _ -> Action::Invalid
+                    },
+                class_computed_key && complete_assign ->
+                    match enclosure {
+                        Enclosure::ClassComputedKey { is_static, accessor, bracket_start as _ } ->
+                            Action::Advance {
+                                phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: accessor }
                             },
                         _ -> Action::Invalid
                     },
@@ -1797,6 +1903,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         terminator -> Action::Advance { phase: Phase::Statement },
         ((phase in Phase::Bound) || (phase in Phase::BoundPattern)) && raw == "=" -> Action::Advance { phase: Phase::Initializer },
         param_default && pending_accessor == 2 && raw == "," -> Action::Invalid,
+        class_computed_key && raw == "," -> Action::Invalid,
         (complete_assign || (phase in Phase::Bound)) && raw == "," -> Action::Advance { phase: comma(enclosure) },
         complete_assign && call && raw == ")" -> Action::Advance { phase: Phase::Call },
         phase in Phase::ArrowEnd -> Action::Invalid,
