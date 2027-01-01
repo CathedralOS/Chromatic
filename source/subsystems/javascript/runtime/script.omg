@@ -367,6 +367,8 @@ data CallFrame [copy] {
     destruct_val_mark: u64;
     destruct_frame_mark: u64;
     destruct_key_mark: u64;
+    is_construct: bool8;
+    construct_this: |primitive|::Value;
 }
 
 data CallStack {
@@ -1176,7 +1178,7 @@ machine step_for_iter(
                                         key_count: key_count,
                                         key_index: key_index + 1
                                     };
-                                    match |heap|::object_slot_present(@env.heap, id, slot) {
+                                    match |heap|::object_slot_enumerable(@env.heap, slot) {
                                         false -> step_for_iter(env, env_units, iters, fuel - 1),
                                         true -> {
                                             mutable key_buf: [u16; 256];
@@ -2276,7 +2278,7 @@ machine complete_expr(
                                         }
                                     },
                                 |primitive|::Value::Object { id } -> {
-                                    let cnt: u64 = |heap|::object_ordered_slots(@env.heap, id, @mutable pools.iters.key_slots[kb..]);
+                                    let cnt: u64 = |heap|::object_for_in_slots(@env.heap, id, @mutable pools.iters.key_slots[kb..]);
                                     pools.iters.key_used = kb + cnt;
                                     pools.iters.items[islot] = ForIterFrame {
                                         enter_pc: pc,
@@ -2453,6 +2455,36 @@ machine complete_expr(
     done
 }
 
+// Allocate the newly constructed instance object for `new F(...)` using
+// ECMA-262 section 10.1.13 GetPrototypeFromConstructor: if F.prototype is an
+// object, use it as [[Prototype]]; otherwise fall back to %Object.prototype%.
+machine prepare_construct_this(
+    env: @mutable |bindings|::Environment,
+    callee: |primitive|::Value
+) -> |heap|::ReadResult
+    reaches none
+{
+    let result: |heap|::ReadResult = match |heap|::get_or_init_func_proto(@mutable env.heap, callee) {
+        |heap|::ReadResult::Limit -> |heap|::ReadResult::Limit,
+        |heap|::ReadResult::Unsupported -> |heap|::ReadResult::Unsupported,
+        |heap|::ReadResult::Value { value as proto_val } -> {
+            let inst_proto: |heap|::Proto = match |heap|::value_to_proto(proto_val) {
+                |heap|::ProtoResult::Ready { proto } ->
+                    match proto in |heap|::Proto::Null {
+                        true -> |heap|::Proto::ObjectProto,
+                        false -> proto
+                    },
+                |heap|::ProtoResult::Unsupported -> |heap|::Proto::ObjectProto
+            };
+            match |heap|::alloc_object_with_proto(@mutable env.heap, inst_proto) {
+                |heap|::AllocResult::Limit -> |heap|::ReadResult::Limit,
+                |heap|::AllocResult::Ready { id as inst_id } -> |heap|::ReadResult::Value { value: |primitive|::Value::Object { id: inst_id } }
+            }
+        }
+    };
+    result
+}
+
 // Handle the outcome of start_expr or resume_expr: either enter a callee function,
 // complete the statement, or fail closed.
 machine dispatch_expr(
@@ -2530,7 +2562,7 @@ machine dispatch_expr(
                             ),
                         ExprDone::Finish { result as finished } -> finished
                     },
-                |expression|::StepResult::Call { callee, has_receiver, receiver, arg_base, argc, node_count, depth, cursor, offset } ->
+                |expression|::StepResult::Call { callee, has_receiver, receiver, is_construct, arg_base, argc, node_count, depth, cursor, offset } ->
                     match callee {
                         |primitive|::Value::Function { pc as fn_pc, env_id as decl_env, id as _ } ->
                             match {
@@ -2548,152 +2580,215 @@ machine dispatch_expr(
                                         false -> Result::Unsupported { offset: item.start }
                                     },
                                 _ -> {
-                                    let caller_env_id: u64 = env.current_env;
-                                    let env_mark: u64 = env.count;
-                                    match |bindings|::enter_env(env, decl_env) {
-                                        |bindings|::Outcome::Ready -> {
-                                            let callee_env_id: u64 = env.current_env;
-                                            let func_end_pc: u64 = pending[fn_pc].target -1;
-                                            let is_arrow: bool8 = (pending[func_end_pc].kind in |list|::Kind::FuncEnd) && pending[func_end_pc].start != 0;
-                                            let is_strict: bool8 = (pending[func_end_pc].kind in |list|::Kind::FuncEnd) && pending[func_end_pc].stop != 0;
-                                            match is_arrow {
-                                                true -> {},
-                                                false ->
-                                                    match has_receiver {
-                                                        false ->
-                                                            match is_strict {
-                                                                true -> |bindings|::set_env_this(env, callee_env_id, true, |primitive|::Value::Undefined),
-                                                                false -> |bindings|::set_env_this(env, callee_env_id, false, |primitive|::Value::Undefined)
-                                                            },
-                                                        true -> {
-                                                            let is_ref: bool8 = (receiver in |primitive|::Value::Object) || (receiver in |primitive|::Value::Array)
-                                                                || (receiver in |primitive|::Value::RegExp) || (receiver in |primitive|::Value::Function)
-                                                                || (receiver in |primitive|::Value::Builtin);
-                                                            match is_ref || is_strict {
-                                                                true -> |bindings|::set_env_this(env, callee_env_id, true, receiver),
-                                                                false -> |bindings|::set_env_this(env, callee_env_id, false, |primitive|::Value::Undefined)
-                                                            }
-                                                        }
-                                                    }
+                                    let func_end_pc: u64 = pending[fn_pc].target -1;
+                                    let is_arrow: bool8 = (pending[func_end_pc].kind in |list|::Kind::FuncEnd) && pending[func_end_pc].start != 0;
+                                    let is_strict: bool8 = (pending[func_end_pc].kind in |list|::Kind::FuncEnd) && pending[func_end_pc].stop != 0;
+                                    match is_construct && is_arrow {
+                                        true ->
+                                            match item.stop >= item.start && item.stop <= source.length && offset <= item.stop - item.start {
+                                                true -> Result::Unsupported { offset: item.start + offset },
+                                                false -> Result::Unsupported { offset: item.start }
+                                            },
+                                        false -> {
+                                            let construct_res: |heap|::ReadResult = match is_construct {
+                                                true -> prepare_construct_this(env, callee),
+                                                false -> |heap|::ReadResult::Value { value: |primitive|::Value::Undefined }
                                             };
-                                            let cf_slot: u64 = calls.count;
-                                            calls.items[cf_slot] = CallFrame {
-                                                pc: pc,
-                                                caller_previous: previous,
-                                                node_base: pools.node_base,
-                                                node_count: node_count,
-                                                frame_base: pools.frame_base,
-                                                expr_depth: depth,
-                                                expr_cursor: cursor,
-                                                caller_unit_base: pools.unit_base,
-                                                expr_unit_base: expr_unit_base,
-                                                arg_base: arg_base,
-                                                argc: argc,
-                                                caller_env_id: caller_env_id,
-                                                callee_env_id: callee_env_id,
-                                                env_mark: env_mark,
-                                                has_var_env: false,
-                                                var_env_id: 0,
-                                                var_env_mark: 0,
-                                                handler_mark: handlers.count,
-                                                switch_mark: switches.count,
-                                                scope_mark: scopes.count,
-                                                iter_mark: pools.iters.count,
-                                                destruct_val_mark: pools.destruct.val_count,
-                                                destruct_frame_mark: pools.destruct.frame_count,
-                                                destruct_key_mark: pools.destruct.excluded_count
-                                            };
-                                            calls.count = cf_slot + 1;
-                                            pools.node_base = pools.node_base + node_count;
-                                            pools.frame_base = pools.frame_base + depth;
-                                            pools.unit_base = expr_unit_base + cursor;
-                                            let param_start_pc: u64 = match fn_pc + 1 < func_end_pc && (pending[fn_pc + 1].kind in |list|::Kind::FuncExprName) {
-                                                true -> fn_pc + 2,
-                                                false -> fn_pc + 1
-                                            };
-                                            let body_start_pc: u64 = find_body_start(pending, param_start_pc, func_end_pc);
-                                            match body_start_pc < func_end_pc {
-                                                true -> {
-                                                    let p_decl: Result = predeclare_params(source, pending, param_start_pc, body_start_pc, env);
-                                                    match p_decl in Result::Normal {
-                                                        true ->
-                                                            statements(
-                                                                source,
-                                                                pending,
-                                                                param_start_pc,
-                                                                |primitive|::Value::Undefined,
-                                                                ExecMode::Fetch,
-                                                                env,
-                                                                env_units,
-                                                                handlers,
-                                                                switches,
-                                                                scopes,
-                                                                calls,
-                                                                pools,
-                                                                nodes,
-                                                                frames,
-                                                                units,
-                                                                fuel - 1
-                                                            ),
-                                                        false -> p_decl
-                                                    }
-                                                },
-                                                false ->
-                                                    match bind_params(source, pending, param_start_pc, func_end_pc, env, @pools.call_args[..], arg_base, argc) {
-                                                        BindParamsOutcome::Ready { body_pc } ->
-                                                            match body_pc <= func_end_pc {
-                                                                true -> {
-                                                                    let v_hoist: Result = hoist_vars(source, pending, body_pc, func_end_pc, env);
-                                                                    match v_hoist in Result::Normal {
-                                                                        true -> {
-                                                                            let f_hoist: Result = hoist_funcs(source, pending, body_pc, func_end_pc, env);
-                                                                            match f_hoist in Result::Normal {
-                                                                                true -> {
-                                                                                    let l_hoist: Result = hoist_scope(
-                                                                                        source,
-                                                                                        pending,
-                                                                                        body_pc,
-                                                                                        func_end_pc,
-                                                                                        env
-                                                                                    );
-                                                                                    match l_hoist in Result::Normal {
+                                            match construct_res {
+                                                |heap|::ReadResult::Limit -> limit,
+                                                |heap|::ReadResult::Unsupported ->
+                                                    match item.stop >= item.start && item.stop <= source.length && offset <= item.stop - item.start {
+                                                        true -> Result::Unsupported { offset: item.start + offset },
+                                                        false -> Result::Unsupported { offset: item.start }
+                                                    },
+                                                |heap|::ReadResult::Value { value as construct_this } -> {
+                                                    let caller_env_id: u64 = env.current_env;
+                                                    let env_mark: u64 = env.count;
+                                                    match |bindings|::enter_env(env, decl_env) {
+                                                        |bindings|::Outcome::Ready -> {
+                                                            let callee_env_id: u64 = env.current_env;
+                                                            match is_construct {
+                                                                true -> |bindings|::set_env_this(env, callee_env_id, true, construct_this),
+                                                                false ->
+                                                                    match is_arrow {
+                                                                        true -> {},
+                                                                        false ->
+                                                                            match has_receiver {
+                                                                                false ->
+                                                                                    match is_strict {
                                                                                         true ->
-                                                                                            statements(
+                                                                                            |bindings|::set_env_this(
+                                                                                                env,
+                                                                                                callee_env_id,
+                                                                                                true,
+                                                                                                |primitive|::Value::Undefined
+                                                                                            ),
+                                                                                        false ->
+                                                                                            |bindings|::set_env_this(
+                                                                                                env,
+                                                                                                callee_env_id,
+                                                                                                false,
+                                                                                                |primitive|::Value::Undefined
+                                                                                            )
+                                                                                    },
+                                                                                true -> {
+                                                                                    let is_ref: bool8 = (receiver in |primitive|::Value::Object)
+                                                                                        || (receiver in |primitive|::Value::Array) || (receiver in |primitive|::Value::RegExp)
+                                                                                        || (receiver in |primitive|::Value::Function) || (receiver in |primitive|::Value::Builtin);
+                                                                                    match is_ref || is_strict {
+                                                                                        true -> |bindings|::set_env_this(env, callee_env_id, true, receiver),
+                                                                                        false ->
+                                                                                            |bindings|::set_env_this(
+                                                                                                env,
+                                                                                                callee_env_id,
+                                                                                                false,
+                                                                                                |primitive|::Value::Undefined
+                                                                                            )
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                    }
+                                                            };
+                                                            let cf_slot: u64 = calls.count;
+                                                            calls.items[cf_slot] = CallFrame {
+                                                                pc: pc,
+                                                                caller_previous: previous,
+                                                                node_base: pools.node_base,
+                                                                node_count: node_count,
+                                                                frame_base: pools.frame_base,
+                                                                expr_depth: depth,
+                                                                expr_cursor: cursor,
+                                                                caller_unit_base: pools.unit_base,
+                                                                expr_unit_base: expr_unit_base,
+                                                                arg_base: arg_base,
+                                                                argc: argc,
+                                                                caller_env_id: caller_env_id,
+                                                                callee_env_id: callee_env_id,
+                                                                env_mark: env_mark,
+                                                                has_var_env: false,
+                                                                var_env_id: 0,
+                                                                var_env_mark: 0,
+                                                                is_construct: is_construct,
+                                                                construct_this: construct_this,
+                                                                handler_mark: handlers.count,
+                                                                switch_mark: switches.count,
+                                                                scope_mark: scopes.count,
+                                                                iter_mark: pools.iters.count,
+                                                                destruct_val_mark: pools.destruct.val_count,
+                                                                destruct_frame_mark: pools.destruct.frame_count,
+                                                                destruct_key_mark: pools.destruct.excluded_count
+                                                            };
+                                                            calls.count = cf_slot + 1;
+                                                            pools.node_base = pools.node_base + node_count;
+                                                            pools.frame_base = pools.frame_base + depth;
+                                                            pools.unit_base = expr_unit_base + cursor;
+                                                            let param_start_pc: u64 = match fn_pc + 1 < func_end_pc && (pending[fn_pc + 1].kind in |list|::Kind::FuncExprName) {
+                                                                true -> fn_pc + 2,
+                                                                false -> fn_pc + 1
+                                                            };
+                                                            let body_start_pc: u64 = find_body_start(pending, param_start_pc, func_end_pc);
+                                                            match body_start_pc < func_end_pc {
+                                                                true -> {
+                                                                    let p_decl: Result = predeclare_params(source, pending, param_start_pc, body_start_pc, env);
+                                                                    match p_decl in Result::Normal {
+                                                                        true ->
+                                                                            statements(
+                                                                                source,
+                                                                                pending,
+                                                                                param_start_pc,
+                                                                                |primitive|::Value::Undefined,
+                                                                                ExecMode::Fetch,
+                                                                                env,
+                                                                                env_units,
+                                                                                handlers,
+                                                                                switches,
+                                                                                scopes,
+                                                                                calls,
+                                                                                pools,
+                                                                                nodes,
+                                                                                frames,
+                                                                                units,
+                                                                                fuel - 1
+                                                                            ),
+                                                                        false -> p_decl
+                                                                    }
+                                                                },
+                                                                false ->
+                                                                    match bind_params(
+                                                                            source,
+                                                                            pending,
+                                                                            param_start_pc,
+                                                                            func_end_pc,
+                                                                            env,
+                                                                            @pools.call_args[..],
+                                                                            arg_base,
+                                                                            argc
+                                                                        ) {
+                                                                        BindParamsOutcome::Ready { body_pc } ->
+                                                                            match body_pc <= func_end_pc {
+                                                                                true -> {
+                                                                                    let v_hoist: Result = hoist_vars(source, pending, body_pc, func_end_pc, env);
+                                                                                    match v_hoist in Result::Normal {
+                                                                                        true -> {
+                                                                                            let f_hoist: Result = hoist_funcs(
                                                                                                 source,
                                                                                                 pending,
                                                                                                 body_pc,
-                                                                                                |primitive|::Value::Undefined,
-                                                                                                ExecMode::Fetch,
-                                                                                                env,
-                                                                                                env_units,
-                                                                                                handlers,
-                                                                                                switches,
-                                                                                                scopes,
-                                                                                                calls,
-                                                                                                pools,
-                                                                                                nodes,
-                                                                                                frames,
-                                                                                                units,
-                                                                                                fuel - 1
-                                                                                            ),
-                                                                                        false -> l_hoist
+                                                                                                func_end_pc,
+                                                                                                env
+                                                                                            );
+                                                                                            match f_hoist in Result::Normal {
+                                                                                                true -> {
+                                                                                                    let l_hoist: Result = hoist_scope(
+                                                                                                        source,
+                                                                                                        pending,
+                                                                                                        body_pc,
+                                                                                                        func_end_pc,
+                                                                                                        env
+                                                                                                    );
+                                                                                                    match l_hoist in Result::Normal {
+                                                                                                        true ->
+                                                                                                            statements(
+                                                                                                                source,
+                                                                                                                pending,
+                                                                                                                body_pc,
+                                                                                                                |primitive|::Value::Undefined,
+                                                                                                                ExecMode::Fetch,
+                                                                                                                env,
+                                                                                                                env_units,
+                                                                                                                handlers,
+                                                                                                                switches,
+                                                                                                                scopes,
+                                                                                                                calls,
+                                                                                                                pools,
+                                                                                                                nodes,
+                                                                                                                frames,
+                                                                                                                units,
+                                                                                                                fuel - 1
+                                                                                                            ),
+                                                                                                        false -> l_hoist
+                                                                                                    }
+                                                                                                },
+                                                                                                false -> f_hoist
+                                                                                            }
+                                                                                        },
+                                                                                        false -> v_hoist
                                                                                     }
                                                                                 },
-                                                                                false -> f_hoist
-                                                                            }
-                                                                        },
-                                                                        false -> v_hoist
+                                                                                false -> limit
+                                                                            },
+                                                                        BindParamsOutcome::Unsupported { offset as p_off } ->
+                                                                            Result::Unsupported { offset: p_off },
+                                                                        BindParamsOutcome::Limit -> limit
                                                                     }
-                                                                },
-                                                                false -> limit
-                                                            },
-                                                        BindParamsOutcome::Unsupported { offset as p_off } -> Result::Unsupported { offset: p_off },
-                                                        BindParamsOutcome::Limit -> limit
+                                                            }
+                                                        },
+                                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                        |bindings|::Outcome::Limit -> limit
                                                     }
+                                                }
                                             }
-                                        },
-                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
-                                        |bindings|::Outcome::Limit -> limit
+                                        }
                                     }
                                 }
                             },
@@ -3232,8 +3327,23 @@ machine statements(
                                     match caller_item.stop <= caller_item.start || caller_item.stop > source.length {
                                         true -> limit,
                                         false -> {
+                                            let effective_ret: |primitive|::Value = match cf.is_construct {
+                                                false -> saved_ret,
+                                                true ->
+                                                    match (saved_ret in |primitive|::Value::Object) || (saved_ret in |primitive|::Value::Array)
+                                                            || (saved_ret in |primitive|::Value::Function) || (saved_ret in |primitive|::Value::RegExp)
+                                                            || (saved_ret in |primitive|::Value::Builtin) {
+                                                        true -> saved_ret,
+                                                        false -> cf.construct_this
+                                                    }
+                                            };
                                             mutable cursor: u64 = cf.expr_cursor;
-                                            match |bindings|::restore_value_at(@env_units[..], saved_ret, @mutable units[cf.expr_unit_base..], @mutable cursor) {
+                                            match |bindings|::restore_value_at(
+                                                    @env_units[..],
+                                                    effective_ret,
+                                                    @mutable units[cf.expr_unit_base..],
+                                                    @mutable cursor
+                                                ) {
                                                 |bindings|::ReadResult::Value { value as restored_ret } -> {
                                                     let stepped: |expression|::StepResult = |expression|::resume_expr_in_script::<|text|::defer>(
                                                         env,

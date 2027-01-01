@@ -1063,6 +1063,35 @@ support nested ES6 array and object destructuring binding patterns:
   prototype property reads fail closed as `Unsupported`; stack and heap
   capacities fail closed as `Limit`.
 
+### Prototypes, constructors, and function binding
+
+- Every heap object carries an explicit `[[Prototype]]` link (`Object.prototype`,
+  `Array.prototype`, `Function.prototype`, `RegExp.prototype`, another heap
+  object, or `null`) traversed up to `MAX_PROTO_DEPTH = 32` for property reads,
+  `in`, `for..in` (skipping shadowed and non-enumerable keys), `instanceof`,
+  and `Object.prototype.isPrototypeOf`.
+- `Object.create(proto)`, `Object.getPrototypeOf(val)`, `Object.setPrototypeOf(obj, proto)`
+  (with cycle rejection), `Object.prototype.hasOwnProperty`, and
+  `Object.prototype.isPrototypeOf` execute against bounded heap metadata
+  (`MAX_OBJECTS = 128`, `MAX_PROPS = 768`, `MAX_FUNCS = 64`,
+  `MAX_BOUND_ARGS = 128`).
+- `new C(...)`, bare `new C`, `new ns.C(...)`, `new C(...args)`, and built-in
+  constructors (`new Object`, `new Array`, `new RegExp`) allocate a fresh
+  instance with `C.prototype` (lazily initialized to `{ constructor: C }` with
+  non-enumerable `constructor`, falling back to `Object.prototype` when
+  `C.prototype` is not an object), bind `this`, and override the result when the
+  constructor returns an object/array/function/RegExp/builtin.
+- `Function` global, `Function.prototype` (callable no-op returning `undefined`),
+  `Function.prototype.call`, `Function.prototype.apply` (arrays, array-like
+  objects, and `null`/`undefined`), and `Function.prototype.bind` (partial
+  application, chaining, `new` overriding bound `this`, `instanceof` unwrapping
+  bound targets, and bound callbacks in `Array.prototype` iteration methods) run
+  purely in the bounded runtime.
+- `new` on arrows or non-constructors, prototype cycles, non-object/non-null
+  `Object.create` prototypes, non-callable `instanceof` targets, `__proto__`,
+  parenthesized/nested `new (expr)` / `new new C()` grammar forms, accessors,
+  and `class`/`extends`/`super` remain explicitly `Unsupported`.
+
 ## Verification
 
 Run the Script grammar cases with the `parser` profile.
