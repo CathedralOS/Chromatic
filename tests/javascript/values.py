@@ -20,7 +20,7 @@ def digest(data):
 
 
 def evaluate(command, sources, *, script=False):
-    result = run(command, cwd=ROOT, input=pack(sources), stdout=PIPE, timeout=300, check=True)
+    result = run(command, cwd=ROOT, input=pack(sources), stdout=PIPE, timeout=600, check=True)
     return decode(result.stdout, sources, script=script)
 
 

@@ -109,11 +109,11 @@ public data Phase [copy] {
     case Group;
     case TemplateExpr;
     case ArrayElement;
-    case ArrayEnd;
+    case ArrayEnd(has_cover_init: bool8);
     case ObjectKey;
     case ObjectIdentKey(valid_ref: bool8, is_proto: bool8);
     case ObjectPropKey(is_proto: bool8);
-    case ObjectEnd;
+    case ObjectEnd(has_cover_init: bool8);
     case Property;
     case End;
     case StringStatement(start: u64);
@@ -410,14 +410,14 @@ machine target(
         Phase::LeadingLet -> Action::Advance { phase: Phase::Initializer },
         Phase::Reference -> Action::Advance { phase: Phase::Initializer },
         Phase::Call -> Action::Unsupported,
-        Phase::ArrayEnd ->
+        Phase::ArrayEnd { has_cover_init as _ } ->
             match raw == "=" {
-                true -> Action::Unsupported,
+                true -> Action::Advance { phase: Phase::Initializer },
                 false -> Action::Invalid
             },
-        Phase::ObjectEnd ->
+        Phase::ObjectEnd { has_cover_init as _ } ->
             match raw == "=" {
-                true -> Action::Unsupported,
+                true -> Action::Advance { phase: Phase::Initializer },
                 false -> Action::Invalid
             },
         _ -> Action::Invalid
@@ -458,8 +458,8 @@ public data Enclosure [copy] {
     case Call;
     case Import(options: bool8);
     case Member;
-    case Array;
-    case Object(has_proto: bool8);
+    case Array(start: u64, has_cover_init: bool8);
+    case Object(has_proto: bool8, start: u64, has_cover_init: bool8);
     case ComputedKey;
     case Condition(kind: ConditionKind);
     case CaseExpr;
@@ -543,8 +543,8 @@ machine comma(
 {
     let next: Phase = match enclosure {
         Enclosure::Call -> Phase::Arguments,
-        Enclosure::Array -> Phase::ArrayElement,
-        Enclosure::Object { has_proto as _ } -> Phase::ObjectKey,
+        Enclosure::Array { .. } -> Phase::ArrayElement,
+        Enclosure::Object { .. } -> Phase::ObjectKey,
         Enclosure::Import { options } ->
             match options {
                 true -> Phase::CloseImport,
@@ -794,7 +794,15 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
 {
     let object: bool8 = enclosure in Enclosure::Object;
     let object_has_proto: bool8 = match enclosure {
-        Enclosure::Object { has_proto } -> has_proto,
+        Enclosure::Object { has_proto,.. } -> has_proto,
+        _ -> false
+    };
+    let object_has_cover_init: bool8 = match enclosure {
+        Enclosure::Object { has_cover_init,.. } -> has_cover_init,
+        _ -> false
+    };
+    let array_has_cover_init: bool8 = match enclosure {
+        Enclosure::Array { has_cover_init,.. } -> has_cover_init,
         _ -> false
     };
     let computed_key: bool8 = enclosure in Enclosure::ComputedKey;
@@ -873,8 +881,17 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         |lex|::Kind::Identifier { escaped } -> is_let_name(raw, escaped) || |words|::binding_identifier(|words|::classify(raw, escaped), context(strict)),
         _ -> false
     };
+    let phase_has_cover_init: bool8 = match phase {
+        Phase::ArrayEnd { has_cover_init } -> has_cover_init,
+        Phase::ObjectEnd { has_cover_init } -> has_cover_init,
+        _ -> false
+    };
+    let cover_init_consumed: bool8 = (!ops_active && (token.kind in |lex|::Kind::Punctuation) && raw == "=") || (for_init && !ops_active && !for_init_multi
+        && !for_init_has_decl && unescaped_ident && (raw == "in" || raw == "of")) || ((array || object) && !ops_active && (raw == "," || (array && raw == "]")
+        || (object && raw == "}")));
     let operator: |operators|::Family = |operators|::classify(raw);
     let action: Action = match {
+        phase_has_cover_init && !cover_init_consumed -> Action::Invalid,
         is_pattern_phase(phase) -> step_pattern(phase, token, raw, strict, enclosure),
         // Block statements are distinct from object literals. A restricted
         // throw production never inserts a semicolon after the keyword.
@@ -1229,8 +1246,8 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         true -> Action::Invalid,
                         false -> Action::Advance { phase: next_rhs }
                     },
-                (phase in Phase::Reference) || (phase in Phase::Call) || (phase in Phase::Callee) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) ->
-                    Action::Unsupported,
+                (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) -> Action::Advance { phase: next_rhs },
+                (phase in Phase::Reference) || (phase in Phase::Call) || (phase in Phase::Callee) -> Action::Unsupported,
                 _ -> Action::Invalid
             }
         },
@@ -1344,7 +1361,9 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         phase in Phase::ObjectKey ->
             match {
-                raw == "}" -> Action::Advance { phase: Phase::ObjectEnd },
+                raw == "}" -> Action::Advance {
+                        phase: Phase::ObjectEnd { has_cover_init: object_has_cover_init }
+                    },
                 raw == "[" || raw == "..." -> Action::Advance { phase: Phase::Initializer },
                 raw == "*" -> Action::Unsupported,
                 token.kind in |lex|::Kind::Identifier ->
@@ -1381,6 +1400,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                                 true -> Action::Invalid,
                                 false -> Action::Advance { phase: Phase::Initializer }
                             },
+                        raw == "=" ->
+                            match valid_ref {
+                                true -> Action::Advance { phase: Phase::Initializer },
+                                false -> Action::Invalid
+                            },
                         raw == "," ->
                             match valid_ref {
                                 true -> Action::Advance { phase: Phase::ObjectKey },
@@ -1388,10 +1412,12 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                             },
                         raw == "}" ->
                             match valid_ref {
-                                true -> Action::Advance { phase: Phase::ObjectEnd },
+                                true -> Action::Advance {
+                                        phase: Phase::ObjectEnd { has_cover_init: object_has_cover_init }
+                                    },
                                 false -> Action::Invalid
                             },
-                        raw == "(" || raw == "=" || raw == "*" || raw == "[" || (token.kind in |lex|::Kind::Identifier) || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) ->
+                        raw == "(" || raw == "*" || raw == "[" || (token.kind in |lex|::Kind::Identifier) || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) ->
                             Action::Unsupported,
                         _ -> Action::Invalid
                     },
@@ -1449,7 +1475,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         (member || array || object || computed_key || template_expr || pat_computed_key || pat_default) && raw == ")" -> Action::Invalid,
         (object || template_expr || (pat_default && pat_default_in_obj)) && raw == "]" -> Action::Invalid,
-        object && complete_assign && raw == "}" -> Action::Advance { phase: Phase::ObjectEnd },
+        object && complete_assign && raw == "}" -> Action::Advance {
+                phase: Phase::ObjectEnd {
+                    has_cover_init: object_has_cover_init || phase_has_cover_init
+                }
+            },
         pat_default && pat_default_in_obj && complete_assign && raw == "}" ->
             match enclosure {
                 Enclosure::PatDefault { in_object as _, kind as _, owner } -> Action::Advance { phase: close_pattern_phase(owner) },
@@ -1475,7 +1505,10 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         Enclosure::PatDefault { in_object as _, kind as _, owner } -> Action::Advance { phase: close_pattern_phase(owner) },
                         _ -> Action::Invalid
                     },
-                array && (complete_assign || (phase in Phase::ArrayElement)) -> Action::Advance { phase: Phase::ArrayEnd },
+                array && (complete_assign || (phase in Phase::ArrayElement)) ->
+                    Action::Advance {
+                        phase: Phase::ArrayEnd { has_cover_init: array_has_cover_init || phase_has_cover_init }
+                    },
                 _ -> Action::Invalid
             },
         (phase in Phase::Group) || (phase in Phase::TemplateExpr) ->

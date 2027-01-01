@@ -1045,14 +1045,23 @@ support nested ES6 array and object destructuring binding patterns:
   `...rest` (excluding all previously read static and computed keys in
   `OrdinaryOwnPropertyKeys` order), and property reads on plain objects,
   arrays, strings, and static built-in namespaces.
+- Destructuring assignment expressions (`[a, b] = [b, a]`, `({ a, b = 1 } = o)`,
+  chained assignments returning the RHS value, member/index targets `o.a`/`arr[i]`,
+  parenthesized simple/member targets `(a)`/`(o.x)`, and bare `for ([k, v] of ...)`
+  / `for ({ a } in ...)` loop headers) use the pure ECMA-262 §13.15.5
+  [AssignmentPattern validator](../source/subsystems/javascript/parser/assign_pattern.omg)
+  and bounded expression frame stack. `CoverInitializedName` (`{ a = 1 }`) is
+  rejected with `Invalid` whenever it escapes without an enclosing assignment
+  pattern or bare `for-in`/`for-of` target.
 - Syntax and early errors (missing initializers, `let` in lexical patterns,
   duplicate lexical/parameter/catch-pattern bindings, non-simple `"use strict"`
-  directives, trailing commas or initializers on rest elements, `for-in`/`for-of`
-  initializers) fail with `Invalid`.
+  directives, trailing commas or initializers on rest elements, nested patterns
+  in object rest, parenthesized assignment patterns `([a]) = rhs`, strict-mode
+  `eval`/`arguments` targets, `for-in`/`for-of` initializers) fail with `Invalid`.
 - Non-iterable array targets, `null`/`undefined` object targets, TDZ reads in
-  defaults, and destructuring assignment expressions (`[a, b] = [b, a]`,
-  `({ a } = o)`) fail closed as `Unsupported`; stack and heap capacities fail
-  closed as `Limit`.
+  defaults, `const`/undeclared assignment targets, and unknown non-object
+  prototype property reads fail closed as `Unsupported`; stack and heap
+  capacities fail closed as `Limit`.
 
 ## Verification
 

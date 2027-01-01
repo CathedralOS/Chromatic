@@ -1,0 +1,680 @@
+use subsystems/javascript/tokens.omg as lex;
+use subsystems/javascript/punctuation.omg as punct;
+use subsystems/javascript/trivia.omg;
+use subsystems/javascript/words.omg;
+use subsystems/javascript/identifiers.omg as names;
+use subsystems/javascript/templates.omg;
+
+public data Outcome [copy] {
+    case Valid;
+    case Invalid(offset: u64);
+    case Unsupported(offset: u64);
+}
+
+data StepRes [copy] {
+    outcome: Outcome;
+    pos: u64;
+}
+
+const MAX_DEPTH: u64 = 64;
+
+machine ctx_of(
+    strict: bool8
+) -> |words|::Context
+    reaches none
+{
+    |words|::Context {
+        strict: strict,
+        module_code: false,
+        yield_parameter: false,
+        await_parameter: false
+    }
+}
+
+machine is_template_head(
+    kind: |lex|::Kind
+) -> bool8
+    reaches none
+{
+    transition kind {
+        |lex|::Kind::Template { form, cooking as _ } -> form in |templates|::Form::Head,
+        _ -> false
+    }
+}
+
+machine is_template_tail(
+    kind: |lex|::Kind
+) -> bool8
+    reaches none
+{
+    transition kind {
+        |lex|::Kind::Template { form, cooking as _ } -> form in |templates|::Form::Tail,
+        _ -> false
+    }
+}
+
+// Skip a balanced expression inside `[...]` / `(...)` / default initializer
+// up to a top-level delimiter:
+//   mode 0: stop before `,` or `]` at depth 0
+//   mode 1: stop before `,` or `}` at depth 0
+//   mode 2: stop after matching `]` (called right after `[`)
+//   mode 3: stop after matching `)` (called right after `(`)
+machine skip_expr<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    pos: u64,
+    stop: u64,
+    strict: bool8,
+    mode: u8,
+    paren: u64,
+    bracket: u64,
+    brace: u64,
+    tmpl: u64,
+    expect_operand: bool8,
+    budget: u64
+) -> StepRes
+    requires pos <= stop, stop <= input.length
+    terminates by budget
+    reaches none
+{
+    let res: StepRes = match {
+        budget == 0 -> StepRes { outcome: Outcome::Unsupported { offset: pos }, pos: pos },
+        pos >= stop -> StepRes { outcome: Outcome::Invalid { offset: pos }, pos: pos },
+        _ -> {
+            let goal: |punct|::Goal = match {
+                tmpl > 0 && expect_operand -> |punct|::Goal::RegExpOrTemplateTail,
+                tmpl > 0 -> |punct|::Goal::TemplateTail,
+                expect_operand -> |punct|::Goal::RegExp,
+                _ -> |punct|::Goal::Div
+            };
+            let tok: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, goal, strict);
+            let raw: @[u8] = @input[tok.start..tok.next];
+            let at_top: bool8 = paren == 0 && bracket == 0 && brace == 0 && tmpl == 0;
+            match {
+                tok.next <= pos || tok.next > stop || (tok.kind in |lex|::Kind::End) ->
+                    StepRes {
+                        outcome: Outcome::Invalid { offset: tok.start },
+                        pos: tok.start
+                    },
+                tok.kind in |lex|::Kind::Invalid -> StepRes {
+                        outcome: Outcome::Invalid { offset: tok.start },
+                        pos: tok.start
+                    },
+                tok.kind in |lex|::Kind::Unsupported -> StepRes {
+                        outcome: Outcome::Unsupported { offset: tok.start },
+                        pos: tok.start
+                    },
+                at_top && mode == 0 && (raw == "," || raw == "]") -> StepRes { outcome: Outcome::Valid, pos: tok.start },
+                at_top && mode == 1 && (raw == "," || raw == "}") -> StepRes { outcome: Outcome::Valid, pos: tok.start },
+                at_top && mode == 2 && raw == "]" -> StepRes { outcome: Outcome::Valid, pos: tok.next },
+                at_top && mode == 3 && raw == ")" -> StepRes { outcome: Outcome::Valid, pos: tok.next },
+                is_template_head(tok.kind) ->
+                    match tmpl < 64 {
+                        true -> skip_expr::<Read,
+                        Check>(input, tok.next, stop, strict, mode, paren, bracket, brace, tmpl + 1, true, budget - 1), false ->
+                            StepRes {
+                                outcome: Outcome::Unsupported { offset: tok.start },
+                                pos: tok.start
+                            }
+                    },
+                is_template_tail(tok.kind) ->
+                    match tmpl > 0 {
+                        true -> skip_expr::<Read,
+                        Check>(input, tok.next, stop, strict, mode, paren, bracket, brace, tmpl - 1, false, budget - 1), false ->
+                            StepRes {
+                                outcome: Outcome::Invalid { offset: tok.start },
+                                pos: tok.start
+                            }
+                    },
+                raw == "(" ->
+                    match paren < 64 {
+                        true -> skip_expr::<Read,
+                        Check>(input, tok.next, stop, strict, mode, paren + 1, bracket, brace, tmpl, true, budget - 1), false ->
+                            StepRes {
+                                outcome: Outcome::Unsupported { offset: tok.start },
+                                pos: tok.start
+                            }
+                    },
+                raw == ")" ->
+                    match paren > 0 {
+                        true -> skip_expr::<Read,
+                        Check>(input, tok.next, stop, strict, mode, paren - 1, bracket, brace, tmpl, false, budget - 1), false ->
+                            StepRes {
+                                outcome: Outcome::Invalid { offset: tok.start },
+                                pos: tok.start
+                            }
+                    },
+                raw == "[" ->
+                    match bracket < 64 {
+                        true -> skip_expr::<Read,
+                        Check>(input, tok.next, stop, strict, mode, paren, bracket + 1, brace, tmpl, true, budget - 1), false ->
+                            StepRes {
+                                outcome: Outcome::Unsupported { offset: tok.start },
+                                pos: tok.start
+                            }
+                    },
+                raw == "]" ->
+                    match bracket > 0 {
+                        true -> skip_expr::<Read,
+                        Check>(input, tok.next, stop, strict, mode, paren, bracket - 1, brace, tmpl, false, budget - 1), false ->
+                            StepRes {
+                                outcome: Outcome::Invalid { offset: tok.start },
+                                pos: tok.start
+                            }
+                    },
+                raw == "{" ->
+                    match brace < 64 {
+                        true -> skip_expr::<Read,
+                        Check>(input, tok.next, stop, strict, mode, paren, bracket, brace + 1, tmpl, true, budget - 1), false ->
+                            StepRes {
+                                outcome: Outcome::Unsupported { offset: tok.start },
+                                pos: tok.start
+                            }
+                    },
+                raw == "}" ->
+                    match brace > 0 {
+                        true -> skip_expr::<Read,
+                        Check>(input, tok.next, stop, strict, mode, paren, bracket, brace - 1, tmpl, false, budget - 1), false ->
+                            StepRes {
+                                outcome: Outcome::Invalid { offset: tok.start },
+                                pos: tok.start
+                            }
+                    },
+                _ -> {
+                    let next_op: bool8 = (tok.kind in |lex|::Kind::Punctuation) && raw != "++" && raw != "--";
+                    skip_expr::<Read, Check>(input, tok.next, stop, strict, mode, paren, bracket, brace, tmpl, next_op, budget - 1)
+                }
+            }
+        }
+    };
+    res
+}
+
+// Parse zero or more `.prop` / `[expr]` / `(args)` suffixes on a target.
+// `had_member` tracks whether at least one `.prop` or `[expr]` was seen;
+// `ended_call` tracks whether the last suffix was `(args)` (invalid/unsupported as final LHS).
+machine scan_member_suffixes<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    pos: u64,
+    stop: u64,
+    strict: bool8,
+    had_member: bool8,
+    ended_call: bool8,
+    base_is_valid_bind: bool8,
+    base_offset: u64,
+    budget: u64
+) -> StepRes
+    requires pos <= stop, stop <= input.length
+    terminates by budget
+    reaches none
+{
+    let res: StepRes = match budget == 0 {
+        true -> StepRes { outcome: Outcome::Unsupported { offset: pos }, pos: pos },
+        false -> {
+            let tok: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+            let raw: @[u8] = @input[tok.start..tok.next];
+            match {
+                tok.next <= pos || tok.next > stop -> StepRes {
+                        outcome: Outcome::Invalid { offset: tok.start },
+                        pos: tok.start
+                    },
+                raw == "." -> {
+                    let prop: |lex|::Token = |lex|::scan_with::<Read, Check>(input, tok.next, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                    match (prop.kind in |lex|::Kind::Identifier) && prop.next > tok.next && prop.next <= stop {
+                        true -> scan_member_suffixes::<Read,
+                        Check>(input, prop.next, stop, strict, true, false, base_is_valid_bind, base_offset, budget - 1), false ->
+                            match prop.kind in |lex|::Kind::Private {
+                                true -> StepRes {
+                                        outcome: Outcome::Unsupported { offset: prop.start },
+                                        pos: prop.start
+                                    },
+                                false -> StepRes {
+                                        outcome: Outcome::Invalid { offset: prop.start },
+                                        pos: prop.start
+                                    }
+                            }
+                    }
+                },
+                raw == "[" -> {
+                    let inner: StepRes = skip_expr::<Read, Check>(input, tok.next, stop, strict, 2, 0, 0, 0, 0, true, stop - tok.next + 1);
+                    match (inner.outcome in Outcome::Valid) && inner.pos <= stop {
+                        true -> scan_member_suffixes::<Read,
+                        Check>(input, inner.pos, stop, strict, true, false, base_is_valid_bind, base_offset, budget - 1), false -> inner
+                    }
+                },
+                raw == "(" -> {
+                    let inner: StepRes = skip_expr::<Read, Check>(input, tok.next, stop, strict, 3, 0, 0, 0, 0, true, stop - tok.next + 1);
+                    match (inner.outcome in Outcome::Valid) && inner.pos <= stop {
+                        true -> scan_member_suffixes::<Read,
+                        Check>(input, inner.pos, stop, strict, had_member, true, base_is_valid_bind, base_offset, budget - 1), false -> inner
+                    }
+                },
+                ended_call -> StepRes {
+                        outcome: Outcome::Unsupported { offset: base_offset },
+                        pos: pos
+                    },
+                !had_member && !base_is_valid_bind -> StepRes { outcome: Outcome::Invalid { offset: base_offset }, pos: pos },
+                _ -> StepRes { outcome: Outcome::Valid, pos: pos }
+            }
+        }
+    };
+    res
+}
+
+data Frame [copy] {
+    case ArrayElem;
+    case ArrayAfterElem;
+    case ArrayAfterRest;
+    case ObjProp;
+    case ObjAfterVal;
+    case ObjAfterRest;
+    case ParenClose(start: u64);
+}
+
+data Mode [copy] {
+    case Target(allow_pattern: bool8);
+    case Resume;
+}
+
+machine validate_loop<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    pos: u64,
+    stop: u64,
+    strict: bool8,
+    stack: @mutable [Frame],
+    depth: u64,
+    mode: Mode,
+    budget: u64
+) -> Outcome
+    requires pos <= stop, stop <= input.length, depth <= stack.length
+    terminates by budget
+    reaches none
+{
+    let res: Outcome = match {
+        budget == 0 -> Outcome::Unsupported { offset: pos },
+        mode in Mode::Target ->
+            match mode {
+                Mode::Target { allow_pattern } -> {
+                    let tok: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, |punct|::Goal::RegExp, strict);
+                    let raw: @[u8] = @input[tok.start..tok.next];
+                    match {
+                        tok.next <= pos || tok.next > stop || (tok.kind in |lex|::Kind::End) -> Outcome::Invalid { offset: tok.start },
+                        tok.kind in |lex|::Kind::Invalid -> Outcome::Invalid { offset: tok.start },
+                        tok.kind in |lex|::Kind::Unsupported -> Outcome::Unsupported { offset: tok.start },
+                        raw == "[" ->
+                            match {
+                                !allow_pattern -> Outcome::Invalid { offset: tok.start },
+                                depth >= stack.length -> Outcome::Unsupported { offset: tok.start },
+                                _ -> {
+                                    stack[depth] = Frame::ArrayElem;
+                                    validate_loop::<Read, Check>(input, tok.next, stop, strict, stack, depth + 1, Mode::Resume, budget - 1)
+                                }
+                            },
+                        raw == "{" ->
+                            match {
+                                !allow_pattern -> Outcome::Invalid { offset: tok.start },
+                                depth >= stack.length -> Outcome::Unsupported { offset: tok.start },
+                                _ -> {
+                                    stack[depth] = Frame::ObjProp;
+                                    validate_loop::<Read, Check>(input, tok.next, stop, strict, stack, depth + 1, Mode::Resume, budget - 1)
+                                }
+                            },
+                        raw == "(" ->
+                            match depth >= stack.length {
+                                true -> Outcome::Unsupported { offset: tok.start },
+                                false -> {
+                                    stack[depth] = Frame::ParenClose { start: tok.start };
+                                    validate_loop::<Read, Check>(
+                                        input,
+                                        tok.next,
+                                        stop,
+                                        strict,
+                                        stack,
+                                        depth + 1,
+                                        Mode::Target { allow_pattern: false },
+                                        budget - 1
+                                    )
+                                }
+                            },
+                        tok.kind in |lex|::Kind::Identifier ->
+                            match tok.kind {
+                                |lex|::Kind::Identifier { escaped } -> {
+                                    let word: |words|::Class = |words|::classify(raw, escaped);
+                                    let ctx: |words|::Context = ctx_of(strict);
+                                    let is_this: bool8 = !escaped && raw == "this";
+                                    let valid_ref: bool8 = is_this || |words|::identifier_reference(word, ctx);
+                                    let valid_bind: bool8 = !is_this && |words|::binding_identifier(word, ctx);
+                                    match valid_ref {
+                                        false -> Outcome::Invalid { offset: tok.start },
+                                        true -> {
+                                            let after: StepRes = scan_member_suffixes::<Read, Check>(
+                                                input,
+                                                tok.next,
+                                                stop,
+                                                strict,
+                                                false,
+                                                false,
+                                                valid_bind,
+                                                tok.start,
+                                                stop - tok.next + 1
+                                            );
+                                            match (after.outcome in Outcome::Valid) && after.pos <= stop {
+                                                true -> validate_loop::<Read,
+                                                Check>(input, after.pos, stop, strict, stack, depth, Mode::Resume, budget - 1), false -> after.outcome
+                                            }
+                                        }
+                                    }
+                                },
+                                _ -> Outcome::Invalid { offset: tok.start }
+                            },
+                        _ -> Outcome::Invalid { offset: tok.start }
+                    }
+                },
+                _ -> Outcome::Invalid { offset: pos }
+            },
+        depth == 0 ->
+            match pos == stop {
+                true -> Outcome::Valid,
+                false -> Outcome::Invalid { offset: pos }
+            },
+        _ -> {
+            let top: Frame = stack[depth - 1];
+            match top {
+                Frame::ParenClose { start as pstart } -> {
+                    let close: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                    let close_raw: @[u8] = @input[close.start..close.next];
+                    match close.next > pos && close.next <= stop && close_raw == ")" {
+                        false -> Outcome::Invalid { offset: close.start },
+                        true -> {
+                            let after: StepRes = scan_member_suffixes::<Read, Check>(
+                                input,
+                                close.next,
+                                stop,
+                                strict,
+                                true,
+                                false,
+                                true,
+                                pstart,
+                                stop - close.next + 1
+                            );
+                            match (after.outcome in Outcome::Valid) && after.pos <= stop {
+                                true -> validate_loop::<Read,
+                                Check>(input, after.pos, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), false -> after.outcome
+                            }
+                        }
+                    }
+                },
+                Frame::ArrayElem -> {
+                    let tok: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, |punct|::Goal::RegExp, strict);
+                    let raw: @[u8] = @input[tok.start..tok.next];
+                    match {
+                        tok.next <= pos || tok.next > stop || (tok.kind in |lex|::Kind::End) -> Outcome::Invalid { offset: tok.start },
+                        raw == "]" -> validate_loop::<Read,
+                        Check>(input, tok.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), raw == "," -> validate_loop::<Read,
+                        Check>(input, tok.next, stop, strict, stack, depth, Mode::Resume, budget - 1), raw == "..." -> {
+                            stack[depth - 1] = Frame::ArrayAfterRest;
+                            validate_loop::<Read, Check>(input, tok.next, stop, strict, stack, depth, Mode::Target { allow_pattern: true }, budget - 1)
+                        },
+                        _ -> {
+                            stack[depth - 1] = Frame::ArrayAfterElem;
+                            validate_loop::<Read, Check>(input, pos, stop, strict, stack, depth, Mode::Target { allow_pattern: true }, budget - 1)
+                        }
+                    }
+                },
+                Frame::ArrayAfterRest -> {
+                    let end_tok: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                    let end_raw: @[u8] = @input[end_tok.start..end_tok.next];
+                    match end_tok.next > pos && end_tok.next <= stop && end_raw == "]" {
+                        true -> validate_loop::<Read,
+                        Check>(input, end_tok.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), false ->
+                            Outcome::Invalid { offset: end_tok.start }
+                    }
+                },
+                Frame::ArrayAfterElem -> {
+                    let sep: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                    let sep_raw: @[u8] = @input[sep.start..sep.next];
+                    match {
+                        sep.next <= pos || sep.next > stop -> Outcome::Invalid { offset: sep.start },
+                        sep_raw == "," -> {
+                            stack[depth - 1] = Frame::ArrayElem;
+                            validate_loop::<Read, Check>(input, sep.next, stop, strict, stack, depth, Mode::Resume, budget - 1)
+                        },
+                        sep_raw == "]" -> validate_loop::<Read,
+                        Check>(input, sep.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), sep_raw == "=" -> {
+                            let skipped: StepRes = skip_expr::<Read, Check>(input, sep.next, stop, strict, 0, 0, 0, 0, 0, true, stop - sep.next + 1);
+                            match (skipped.outcome in Outcome::Valid) && skipped.pos <= stop {
+                                false -> skipped.outcome,
+                                true -> {
+                                    let after: |lex|::Token = |lex|::scan_with::<Read, Check>(
+                                        input,
+                                        skipped.pos,
+                                        |trivia|::Goal::Script,
+                                        |punct|::Goal::Div,
+                                        strict
+                                    );
+                                    let after_raw: @[u8] = @input[after.start..after.next];
+                                    match {
+                                        after.next <= skipped.pos || after.next > stop -> Outcome::Invalid { offset: after.start },
+                                        after_raw == "," -> {
+                                            stack[depth - 1] = Frame::ArrayElem;
+                                            validate_loop::<Read, Check>(input, after.next, stop, strict, stack, depth, Mode::Resume, budget - 1)
+                                        },
+                                        after_raw == "]" -> validate_loop::<Read,
+                                        Check>(input, after.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), _ ->
+                                            Outcome::Invalid { offset: after.start }
+                                    }
+                                }
+                            }
+                        },
+                        _ -> Outcome::Invalid { offset: sep.start }
+                    }
+                },
+                Frame::ObjProp -> {
+                    let tok: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                    let raw: @[u8] = @input[tok.start..tok.next];
+                    match {
+                        tok.next <= pos || tok.next > stop || (tok.kind in |lex|::Kind::End) -> Outcome::Invalid { offset: tok.start },
+                        raw == "}" -> validate_loop::<Read,
+                        Check>(input, tok.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), raw == "..." -> {
+                            // ECMA-262 13.15.5.1: AssignmentRestProperty target MUST NOT be a nested pattern.
+                            stack[depth - 1] = Frame::ObjAfterRest;
+                            validate_loop::<Read, Check>(input, tok.next, stop, strict, stack, depth, Mode::Target { allow_pattern: false }, budget - 1)
+                        },
+                        raw == "[" -> {
+                            let key_end: StepRes = skip_expr::<Read, Check>(input, tok.next, stop, strict, 2, 0, 0, 0, 0, true, stop - tok.next + 1);
+                            match (key_end.outcome in Outcome::Valid) && key_end.pos <= stop {
+                                false -> key_end.outcome,
+                                true -> {
+                                    let colon: |lex|::Token = |lex|::scan_with::<Read, Check>(
+                                        input,
+                                        key_end.pos,
+                                        |trivia|::Goal::Script,
+                                        |punct|::Goal::Div,
+                                        strict
+                                    );
+                                    let colon_raw: @[u8] = @input[colon.start..colon.next];
+                                    match colon.next > key_end.pos && colon.next <= stop && colon_raw == ":" {
+                                        true -> {
+                                            stack[depth - 1] = Frame::ObjAfterVal;
+                                            validate_loop::<Read, Check>(
+                                                input,
+                                                colon.next,
+                                                stop,
+                                                strict,
+                                                stack,
+                                                depth,
+                                                Mode::Target { allow_pattern: true },
+                                                budget - 1
+                                            )
+                                        },
+                                        false -> Outcome::Invalid { offset: colon.start }
+                                    }
+                                }
+                            }
+                        },
+                        (tok.kind in |lex|::Kind::Quoted) || (tok.kind in |lex|::Kind::Numeric) -> {
+                            let colon: |lex|::Token = |lex|::scan_with::<Read, Check>(input, tok.next, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                            let colon_raw: @[u8] = @input[colon.start..colon.next];
+                            match colon.next > tok.next && colon.next <= stop && colon_raw == ":" {
+                                true -> {
+                                    stack[depth - 1] = Frame::ObjAfterVal;
+                                    validate_loop::<Read, Check>(
+                                        input,
+                                        colon.next,
+                                        stop,
+                                        strict,
+                                        stack,
+                                        depth,
+                                        Mode::Target { allow_pattern: true },
+                                        budget - 1
+                                    )
+                                },
+                                false -> Outcome::Invalid { offset: colon.start }
+                            }
+                        },
+                        tok.kind in |lex|::Kind::Identifier ->
+                            match tok.kind {
+                                |lex|::Kind::Identifier { escaped } -> {
+                                    let sep: |lex|::Token = |lex|::scan_with::<Read, Check>(input, tok.next, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                                    let sep_raw: @[u8] = @input[sep.start..sep.next];
+                                    match {
+                                        sep.next <= tok.next || sep.next > stop -> Outcome::Invalid { offset: sep.start },
+                                        sep_raw == ":" -> {
+                                            stack[depth - 1] = Frame::ObjAfterVal;
+                                            validate_loop::<Read, Check>(
+                                                input,
+                                                sep.next,
+                                                stop,
+                                                strict,
+                                                stack,
+                                                depth,
+                                                Mode::Target { allow_pattern: true },
+                                                budget - 1
+                                            )
+                                        },
+                                        _ -> {
+                                            let word: |words|::Class = |words|::classify(raw, escaped);
+                                            let valid_bind: bool8 = |words|::binding_identifier(word, ctx_of(strict));
+                                            match {
+                                                !valid_bind -> Outcome::Invalid { offset: tok.start },
+                                                sep_raw == "," -> validate_loop::<Read,
+                                                Check>(input, sep.next, stop, strict, stack, depth, Mode::Resume, budget - 1), sep_raw == "}" ->
+                                                    validate_loop::<Read,
+                                                Check>(input, sep.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), sep_raw == "=" -> {
+                                                    let skipped: StepRes = skip_expr::<Read, Check>(
+                                                        input,
+                                                        sep.next,
+                                                        stop,
+                                                        strict,
+                                                        1,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        true,
+                                                        stop - sep.next + 1
+                                                    );
+                                                    match (skipped.outcome in Outcome::Valid) && skipped.pos <= stop {
+                                                        false -> skipped.outcome,
+                                                        true -> {
+                                                            let after: |lex|::Token = |lex|::scan_with::<Read, Check>(
+                                                                input,
+                                                                skipped.pos,
+                                                                |trivia|::Goal::Script,
+                                                                |punct|::Goal::Div,
+                                                                strict
+                                                            );
+                                                            let after_raw: @[u8] = @input[after.start..after.next];
+                                                            match {
+                                                                after.next <= skipped.pos || after.next > stop -> Outcome::Invalid { offset: after.start },
+                                                                after_raw == "," -> validate_loop::<Read,
+                                                                Check>(input, after.next, stop, strict, stack, depth, Mode::Resume, budget - 1), after_raw == "}" ->
+                                                                    validate_loop::<Read,
+                                                                Check>(input, after.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), _ ->
+                                                                    Outcome::Invalid { offset: after.start }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                _ -> Outcome::Invalid { offset: sep.start }
+                                            }
+                                        }
+                                    }
+                                },
+                                _ -> Outcome::Invalid { offset: tok.start }
+                            },
+                        _ -> Outcome::Invalid { offset: tok.start }
+                    }
+                },
+                Frame::ObjAfterRest -> {
+                    let end_tok: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                    let end_raw: @[u8] = @input[end_tok.start..end_tok.next];
+                    match end_tok.next > pos && end_tok.next <= stop && end_raw == "}" {
+                        true -> validate_loop::<Read,
+                        Check>(input, end_tok.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), false ->
+                            Outcome::Invalid { offset: end_tok.start }
+                    }
+                },
+                Frame::ObjAfterVal -> {
+                    let sep: |lex|::Token = |lex|::scan_with::<Read, Check>(input, pos, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                    let sep_raw: @[u8] = @input[sep.start..sep.next];
+                    match {
+                        sep.next <= pos || sep.next > stop -> Outcome::Invalid { offset: sep.start },
+                        sep_raw == "," -> {
+                            stack[depth - 1] = Frame::ObjProp;
+                            validate_loop::<Read, Check>(input, sep.next, stop, strict, stack, depth, Mode::Resume, budget - 1)
+                        },
+                        sep_raw == "}" -> validate_loop::<Read,
+                        Check>(input, sep.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), sep_raw == "=" -> {
+                            let skipped: StepRes = skip_expr::<Read, Check>(input, sep.next, stop, strict, 1, 0, 0, 0, 0, true, stop - sep.next + 1);
+                            match (skipped.outcome in Outcome::Valid) && skipped.pos <= stop {
+                                false -> skipped.outcome,
+                                true -> {
+                                    let after: |lex|::Token = |lex|::scan_with::<Read, Check>(
+                                        input,
+                                        skipped.pos,
+                                        |trivia|::Goal::Script,
+                                        |punct|::Goal::Div,
+                                        strict
+                                    );
+                                    let after_raw: @[u8] = @input[after.start..after.next];
+                                    match {
+                                        after.next <= skipped.pos || after.next > stop -> Outcome::Invalid { offset: after.start },
+                                        after_raw == "," -> {
+                                            stack[depth - 1] = Frame::ObjProp;
+                                            validate_loop::<Read, Check>(input, after.next, stop, strict, stack, depth, Mode::Resume, budget - 1)
+                                        },
+                                        after_raw == "}" -> validate_loop::<Read,
+                                        Check>(input, after.next, stop, strict, stack, depth - 1, Mode::Resume, budget - 1), _ ->
+                                            Outcome::Invalid { offset: after.start }
+                                    }
+                                }
+                            }
+                        },
+                        _ -> Outcome::Invalid { offset: sep.start }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+// Validate a covered `[...]` or `{...}` span in `input[start..stop]` as an
+// ECMA-262 13.15.5 AssignmentPattern.
+public machine validate<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    start: u64,
+    stop: u64,
+    strict: bool8
+) -> Outcome
+    requires start <= stop, stop <= input.length
+    reaches none
+{
+    let span_len: u64 = stop - start;
+    let init_budget: u64 = match span_len <= 0x1fffffffffffffff {
+        true -> span_len * 4 + 64,
+        false -> 0xffffffffffffffff
+    };
+    mutable stack: [Frame; 64];
+    validate_loop::<Read, Check>(input, start, stop, strict, @mutable stack[..], 0, Mode::Target { allow_pattern: true }, init_budget)
+}
