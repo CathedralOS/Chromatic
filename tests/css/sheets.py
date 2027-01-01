@@ -343,11 +343,67 @@ class EmbeddedRules(unittest.TestCase):
         first_box = next(b for b in boxes(source) if b[0] == "div")
         self.assertEqual(first_box[4], 128)
 
+    def test_supports_queries(self):
+        source = DOCTYPE + """
+            <style>
+              :root { --accent: red; }
+              @supports (display: flex) { .a { color: teal; height: 3px } }
+              @supports (display: bogus) { .a { color: red; unknown-prop: 99px } }
+              @supports not (display: bogus) { .b { color: navy } }
+              @supports not (display: flex) { .b { color: red } }
+              @supports (display: grid) and (object-fit: cover) { .c { color: green } }
+              @supports (display: grid) and (display: bogus) { .c { color: red } }
+              @supports (display: bogus) or (transform: translate(10px, 20px)) { .d { color: blue } }
+              @supports (display: bogus) or (unknown-prop: 1px) { .d { color: red } }
+              @supports (--x: 1) and (color: var(--accent)) { .e { color: purple } }
+              @supports (not (backdrop-filter: blur(4px))) and ((width: calc(10px + 20%)) or (unknown-prop: 1)) {
+                .f { color: lime }
+              }
+              @supports (backdrop-filter: blur(4px)) {
+                .f { backdrop-filter: blur(4px); color: red }
+              }
+              @SUPPORTS (DISPLAY: FLEX !important) {
+                @media (min-width: 600px) { :root { --accent: #112233; } }
+              }
+              @media screen {
+                @supports ((background-image: linear-gradient(red, blue))) { .g { color: var(--accent) } }
+              }
+              @supports not (content: "a}b") { .h { color: olive } }
+            </style>
+            <div class=a></div><div class=b></div><div class=c></div><div class=d></div>
+            <div class=e></div><div class=f></div><div class=g></div><div class=h></div>"""
+        expected = [
+            row("div", "#008080ff"),
+            row("div", "#000080ff"),
+            row("div", "#008000ff"),
+            row("div", "#0000ffff"),
+            row("div", "#800080ff"),
+            row("div", "#00ff00ff"),
+            row("div", "#112233ff"),
+            row("div", "#808000ff"),
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(styles(source, psi=psi)[-8:], expected)
+        first_box = next(b for b in boxes(source) if b[0] == "div")
+        self.assertEqual(first_box[4], 192)
+
     def test_unsupported_sheets_emit_nothing(self):
         invalid = [
             "div{", "div", "}div{color:red}", "div{width:25ch}", "div{color:prose}",
-            "div{.red{color:red}}", "@import 'x';",
-            "@supports (display:flex){div{color:red}}", "@keyframes k{}",
+            "div{.red{color:red}}", "@import 'x';", "@keyframes k{}",
+            "@supports {div{color:red}}",
+            "@supports (){div{color:red}}",
+            "@supports (display){div{color:red}}",
+            "@supports (display:flex; color:red){div{color:red}}",
+            "@supports not (display:flex; color:red){div{color:red}}",
+            "@supports (display:flex) and (color:red) or (display:grid){div{color:red}}",
+            "@supports not (display:flex) and (color:red){div{color:red}}",
+            "@supports (display:flex) and(color:red){div{color:red}}",
+            "@supports selector(div > p){div{color:red}}",
+            "@supports not(display:flex){div{color:red}}",
+            "@supports (display:flex){div{width:25ch}}",
+            "@supports (display:bogus){div{color:red}",
             "@media speech{div{color:red}}",
             "@media (prefers-color-scheme:dark){div{color:red}}",
             "@media (min-width:20em){div{color:red}}",

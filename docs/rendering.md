@@ -1126,16 +1126,25 @@ grouping, and comma-separated query lists; and `width`, `height` (accepting
 physical absolute lengths and constant `calc()`),
 `orientation` (`portrait`/`landscape`), and `aspect-ratio` features in colon
 (`min-`/`max-`/exact), boolean, and Media Queries Level 4 range syntax
-(`<`, `<=`, `>`, `>=`, `=`). Each property is selected by
+(`<`, `<=`, `>`, `>=`, `=`), as well as CSS Conditional Rules Level 3
+`@supports` feature queries (implemented in
+[supports.omg](../source/subsystems/css/supports.omg)): `(property: value)`
+tested against Chromatic's live declaration parser (including custom
+properties, `var()`, `!important`, `calc()`, gradients, and transforms),
+`not`, `and`, `or`, parenthesized grouping, nesting with `@media` up to depth
+8, and balanced-block skipping of non-matching `@supports` bodies so
+progressive-enhancement fallbacks do not fail on unsupported declarations inside
+inactive `@supports` blocks. Each property is selected by
 importance, inline priority, selector specificity and document order. Later
 sheets can style earlier elements. A quoted selector operand such as
 `[title="}"]` can contain braces and comment markers. Escaped braces inside a
 class or ID also leave the rule intact. String values in declarations remain
-unsupported. Unsupported selectors, other at-rules (`@import`, `@supports`,
-`@keyframes`, etc.), unknown media types or features, nesting, unsupported
-declarations in a sheet (including inside non-matching `@media` blocks) and
-mixing rules with foreign elements give exit 65 before `style`, `boxes` or
-`png` writes any output.
+unsupported. Unsupported selectors, other at-rules (`@import`,
+`@keyframes`, etc.), Level 4 `@supports` function forms (`selector(...)`,
+`font-tech(...)`, etc.), unknown media types or features, nesting, unsupported
+declarations in a sheet (including inside active `@supports` and non-matching
+`@media` blocks) and mixing rules with foreign elements give exit 65 before
+`style`, `boxes` or `png` writes any output.
 
 The [specificity calculation](../source/subsystems/css/matching/specificity.omg)
 tracks the strongest matching selector and the strongest selector overall,
