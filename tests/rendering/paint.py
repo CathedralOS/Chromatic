@@ -1033,9 +1033,67 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(px(pure_css, 260, 10), WHITE)
         self.assertEqual(px(pure_css, 10, 10), b"\x00\x44\x88")
 
-        # 6. Fail-closed refusals -> exit 65, zero output
+        # 6. CSS 2.2 section 17.6.2 border-collapse: collapse
+        # (a) Equal & odd widths, hidden overriding solid, table background visible under hidden border
+        collapsed_hidden = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff}"
+            "table{border-collapse:collapse;margin:20px;border:4px solid #ff0000;background:#ccffcc;border-spacing:20px;padding:15px}"
+            "td{width:60px;height:40px;border:4px solid #0000ff;padding:0}"
+            ".h{border-top:hidden;border-right:hidden}"
+            "</style>"
+            "<table><tr><td class='h'></td><td></td></tr><tr><td></td><td></td></tr></table>"
+        )
+        # Outer left border (4px blue) at x=20..24; top of cell (0,0) is hidden so table bg #ccffcc shows at (30,20)
+        self.assertEqual(px(collapsed_hidden, 20, 30), b"\x00\x00\xff")
+        self.assertEqual(px(collapsed_hidden, 30, 20), b"\xcc\xff\xcc")
+        # Top of cell (0,1) is 4px blue (cell beats table 4px red) at y=20..24
+        self.assertEqual(px(collapsed_hidden, 100, 21), b"\x00\x00\xff")
+        # Vertical interior border between (0,0) and (0,1) is hidden -> table bg #ccffcc at x=82, y=35
+        self.assertEqual(px(collapsed_hidden, 82, 35), b"\xcc\xff\xcc")
+
+        # (b) Priority chain (cell > tr > tbody > table) and rowspan/colspan interior suppression + tiebreak
+        collapsed_span = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff}"
+            "table{border-collapse:collapse;margin:20px;border:2px solid #000000}"
+            "tr{border:2px solid #00aa00}"
+            "td{width:50px;height:30px;border:2px solid #cc0000;background:#ddeeff;padding:0}"
+            ".sp{border:4px solid #0000cc;background:#ffeedd}"
+            "</style>"
+            "<table>"
+            "<tr><td colspan='2' class='sp'></td><td></td></tr>"
+            "<tr><td rowspan='2' class='sp'></td><td></td><td></td></tr>"
+            "<tr><td></td><td></td></tr>"
+            "</table>"
+        )
+        # Interior vertical line inside colspan=2 cell (at x~72, y=35) must be suppressed -> cell bg #ffeedd
+        self.assertEqual(px(collapsed_span, 72, 35), b"\xff\xee\xdd")
+        # Top border of colspan=2 cell (4px #0000cc beats 2px #000000) at (50, 21)
+        self.assertEqual(px(collapsed_span, 50, 21), b"\x00\x00\xcc")
+        # Shared border between colspan=2 (row 0) and rowspan=2 (row 1): equal 4px #0000cc at y=54..58 (gridline y=56)
+        self.assertEqual(px(collapsed_span, 40, 56), b"\x00\x00\xcc")
+
+        # (c) Ahem text inside collapsed cells + border-radius ignored + border-box explicit width
+        collapsed_ahem = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            "table{border-collapse:collapse;box-sizing:border-box;width:160px;margin:10px;border:4px solid #111111;border-radius:10px}"
+            "td{border:2px solid #cc4400;padding:4px;background:#f4f4f4;border-radius:8px}"
+            "</style>"
+            "<table><tr><td>X</td><td>Y</td></tr></table>"
+        )
+        # Corner (10,10) must be square #111111 (border-radius ignored on collapsed table)
+        self.assertEqual(px(collapsed_ahem, 10, 10), b"\x11\x11\x11")
+        # Total outer width = 160px -> x=169 is #111111, x=170 is WHITE
+        self.assertEqual(px(collapsed_ahem, 169, 20), b"\x11\x11\x11")
+        self.assertEqual(px(collapsed_ahem, 170, 20), WHITE)
+        # Ahem 'X' starts at x = 10 + 4 (left border) + 4 (pad) = 18, y = 10 + 4 + 4 = 18
+        self.assertEqual(px(collapsed_ahem, 20, 20), BLACK)
+
+        # 7. Fail-closed refusals -> exit 65, zero output
         for bad in [
-            "<style>table{border-collapse:collapse}</style><table><tr><td>a</td></tr></table>",
+            "<style>table{border-collapse:collapse;transform:scale(2)}</style><table><tr><td>a</td></tr></table>",
             "<table><tr><td colspan='0'>a</td></tr></table>",
             "<table><tr><td rowspan='0'>a</td></tr></table>",
             "<div style='display:table-cell'>a</div>",

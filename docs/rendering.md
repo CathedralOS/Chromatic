@@ -1095,18 +1095,25 @@ properties (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
 `grid-row-start`, `grid-row-end`, `grid-column`, `grid-row`, `grid-area`,
 `justify-items`, `justify-self`, `place-items`, `place-self`, `place-content`),
 CSS 2.2 §17 / CSS Tables 3 properties (`table-layout: auto | fixed`,
-`border-collapse: separate`, `border-spacing` 1- or 2-value non-negative lengths,
+`border-collapse: separate | collapse`, `border-style: solid | none | hidden`,
+`border-spacing` 1- or 2-value non-negative lengths,
 HTML UA defaults for `table`/`thead`/`tbody`/`tfoot`/`tr`/`td`/`th`, `colspan`/
 `rowspan` slot placement with section-boundary clamping, visual `thead`/`tbody`/
 `tfoot` section ordering and CSS 2.2 §17.5.1 background layering behind cells,
+CSS 2.2 §17.6.2 collapsed border conflict resolution (`hidden` > wider width >
+`cell` > `row` > `row-group` > `table` > top-most/left-most origin), Blink-exact
+`floor(w/2)`/`ceil(w/2)` half-border splitting, spanning-cell interior edge
+suppression, priority-ordered joint segment rasterization via `Kind::TableBorders`,
+table padding/`border-spacing`/`border-radius` suppression in collapsed mode,
 cell `vertical-align: top | middle | bottom | baseline`, shrink-to-fit `margin: auto`
 centering, and fixed/auto column & row distribution in
 [table.omg](../source/subsystems/layout/table.omg),
-[blocks.omg](../source/subsystems/layout/blocks.omg), and
-[raster.omg](../source/subsystems/graphics/raster.omg); `border-collapse: collapse`,
-`display: inline-table`, `<caption>`, `<colgroup>`/`<col>`, `colspan="0"`/`rowspan="0"`,
-orphan internal table parts outside a table, and nested `width: auto` tables inside
-`width: auto` cells fail closed with exit 65),
+[blocks.omg](../source/subsystems/layout/blocks.omg),
+[paint_order.omg](../source/subsystems/graphics/paint_order.omg), and
+[raster.omg](../source/subsystems/graphics/raster.omg); non-unit scale transforms
+on collapsed tables, `display: inline-table`, `<caption>`, `<colgroup>`/`<col>`,
+`colspan="0"`/`rowspan="0"`, orphan internal table parts outside a table, and
+nested `width: auto` tables inside `width: auto` cells fail closed with exit 65),
 and CSS Custom Properties (`--*` declarations and
 `var()` substitution with fallbacks, computed-value inheritance, cycle
 detection, and invalid-at-computed-value-time `unset` semantics per CSS

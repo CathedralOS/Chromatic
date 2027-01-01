@@ -10,6 +10,7 @@ public data Kind [copy] {
     case Canvas;
     case BorderOnly;
     case Box;
+    case TableBorders;
     case Text;
     case LayerBegin;
     case LayerEnd;
@@ -280,6 +281,85 @@ machine sort_sc(
     }
 }
 
+// Emit backgrounds of non-positioned, non-SC table cells owned by `table_id`
+// without descending into cell child blocks (CSS 2.2 section 17.5.1 layer 4/5).
+machine emit_table_cell_bgs(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    cur: u64,
+    table_id: u64,
+    skip_bg_id: u64,
+    steps: @mutable [Step],
+    count: u64,
+    max_layer_depth: u64,
+    remaining: u64
+) -> Plan
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let result: Plan = match {
+        cur == 0 -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
+        cur >= nodes.length || remaining == 0 -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
+        !boxes[cur].visible || creates_sc(nodes, styles, boxes, cur) || is_positioned(styles[cur].style) || boxes[cur].ib_item || !boxes[cur].table_part || boxes[cur].table_owner != table_id ->
+            emit_table_cell_bgs(
+                nodes,
+                styles,
+                boxes,
+                subtree_skip(nodes, boxes, cur, table_id, nodes.length),
+                table_id,
+                skip_bg_id,
+                steps,
+                count,
+                max_layer_depth,
+                remaining - 1
+            ),
+        styles[cur].style.display in |declarations|::Display::TableCell -> {
+            let p1: Plan = match styles[cur].style.visibility in |declarations|::Visibility::Hidden {
+                true -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
+                false -> {
+                    let kind: Kind = match cur == skip_bg_id {
+                        true -> Kind::BorderOnly,
+                        false -> Kind::Box
+                    };
+                    push_step(steps, count, max_layer_depth, cur, kind)
+                }
+            };
+            match !p1.ok {
+                true -> p1,
+                false ->
+                    emit_table_cell_bgs(
+                        nodes,
+                        styles,
+                        boxes,
+                        subtree_skip(nodes, boxes, cur, table_id, nodes.length),
+                        table_id,
+                        skip_bg_id,
+                        steps,
+                        p1.count,
+                        max_layer_depth,
+                        remaining - 1
+                    )
+            }
+        },
+        _ ->
+            emit_table_cell_bgs(
+                nodes,
+                styles,
+                boxes,
+                subtree_enter(nodes, boxes, cur, table_id),
+                table_id,
+                skip_bg_id,
+                steps,
+                count,
+                max_layer_depth,
+                remaining - 1
+            )
+    };
+    result
+}
+
 // Step 3: backgrounds and borders of in-flow non-positioned block-level descendants.
 machine emit_inflow_boxes(
     nodes: @[|tree|::Node],
@@ -306,6 +386,56 @@ machine emit_inflow_boxes(
                 styles,
                 boxes,
                 subtree_skip(nodes, boxes, cur, stop_root, nodes.length),
+                stop_root,
+                skip_bg_id,
+                steps,
+                count,
+                max_layer_depth,
+                remaining - 1
+            ),
+        boxes[cur].is_table && boxes[cur].table_collapsed -> {
+            let p1: Plan = match styles[cur].style.visibility in |declarations|::Visibility::Hidden {
+                true -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
+                false -> {
+                    let kind: Kind = match cur == skip_bg_id {
+                        true -> Kind::BorderOnly,
+                        false -> Kind::Box
+                    };
+                    push_step(steps, count, max_layer_depth, cur, kind)
+                }
+            };
+            let p2: Plan = match !p1.ok {
+                true -> p1,
+                false ->
+                    emit_table_cell_bgs(nodes, styles, boxes, paint_first(nodes, boxes, cur), cur, skip_bg_id, steps, p1.count, max_layer_depth, nodes.length)
+            };
+            let p3: Plan = match !p2.ok || (styles[cur].style.visibility in |declarations|::Visibility::Hidden) {
+                true -> p2,
+                false -> push_step(steps, p2.count, max_layer_depth, cur, Kind::TableBorders)
+            };
+            match !p3.ok {
+                true -> p3,
+                false ->
+                    emit_inflow_boxes(
+                        nodes,
+                        styles,
+                        boxes,
+                        subtree_enter(nodes, boxes, cur, stop_root),
+                        stop_root,
+                        skip_bg_id,
+                        steps,
+                        p3.count,
+                        max_layer_depth,
+                        remaining - 1
+                    )
+            }
+        },
+        boxes[cur].table_part && boxes[cur].table_collapsed ->
+            emit_inflow_boxes(
+                nodes,
+                styles,
+                boxes,
+                subtree_enter(nodes, boxes, cur, stop_root),
                 stop_root,
                 skip_bg_id,
                 steps,
@@ -658,7 +788,20 @@ machine drive(
                 },
                 f.stage == 2 -> {
                     let first_child: u64 = paint_first(nodes, boxes, f.id);
-                    let p1: Plan = emit_inflow_boxes(nodes, styles, boxes, first_child, f.id, skip_bg_id, steps, count, max_layer_depth, nodes.length);
+                    let p0: Plan = match boxes[f.id].is_table && boxes[f.id].table_collapsed {
+                        false -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
+                        true -> {
+                            let pt: Plan = emit_table_cell_bgs(nodes, styles, boxes, first_child, f.id, skip_bg_id, steps, count, max_layer_depth, nodes.length);
+                            match !pt.ok || (styles[f.id].style.visibility in |declarations|::Visibility::Hidden) {
+                                true -> pt,
+                                false -> push_step(steps, pt.count, max_layer_depth, f.id, Kind::TableBorders)
+                            }
+                        }
+                    };
+                    let p1: Plan = match !p0.ok {
+                        true -> p0,
+                        false -> emit_inflow_boxes(nodes, styles, boxes, first_child, f.id, skip_bg_id, steps, p0.count, max_layer_depth, nodes.length)
+                    };
                     let p2: Plan = match !p1.ok {
                         true -> p1,
                         false ->
