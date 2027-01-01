@@ -1,0 +1,166 @@
+use {chromatic_engine}/subsystems/graphics/base64.omg;
+use {chromatic_engine}/subsystems/graphics/jpeg_decode.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+machine check_jpeg_data_url(
+    input: @[u8],
+    expected_fmt_jpeg: bool8,
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable buf: [u8; 16];
+    let ok: bool8 = match |base64|::parse_image_data_url(input, @mutable buf[..]) {
+        |base64|::ImageDataUrlOutcome::Ready { format, written } -> {
+            let fmt_ok: bool8 = match expected_fmt_jpeg {
+                true -> format in |base64|::ImageFormat::Jpeg,
+                false -> format in |base64|::ImageFormat::Png
+            };
+            fmt_ok && written == expected.length && written <= buf.length && @buf[..written] == expected
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine unit_tests(
+) -> i32
+    reaches none
+{
+    mutable out: [u8; 16];
+    let bad_soi: [u8; 4] = [0x00, 0x00, 0xff, 0xd9];
+    let empty_jpeg: [u8; 4] = [0xff, 0xd8, 0xff, 0xd9];
+    let prog_sof2: [u8; 6] = [0xff, 0xd8, 0xff, 0xc2, 0x00, 0x02];
+    let code: i32 = match {
+        !check_jpeg_data_url("data:image/jpeg;base64,SGVsbG8=", true, "Hello") -> 1,
+        !check_jpeg_data_url("  DATA:image/JPG;charset=utf-8;base64,Zm9v ", true, "foo") -> 2,
+        !check_jpeg_data_url("data:image/png;base64,Zm9v", false, "foo") -> 3,
+        !(|base64|::parse_image_data_url("data:image/gif;base64,Zm9v", @mutable out[..]) in |base64|::ImageDataUrlOutcome::NotImageDataUrl) -> 4,
+        !(|base64|::parse_image_data_url("data:image/jpeg;base64,***", @mutable out[..]) in |base64|::ImageDataUrlOutcome::Invalid) -> 5,
+        !(|jpeg_decode|::decode_rgba(@bad_soi[..], @mutable out[..]) in |jpeg_decode|::DecodeResult::Invalid) -> 6,
+        !(|jpeg_decode|::decode_rgba(@empty_jpeg[..], @mutable out[..]) in |jpeg_decode|::DecodeResult::Invalid) -> 7,
+        !(|jpeg_decode|::decode_rgba(@prog_sof2[..], @mutable out[..]) in |jpeg_decode|::DecodeResult::Unsupported) -> 8,
+        _ -> 0
+    };
+    code
+}
+
+machine read_all_stdin(
+    buf: @mutable [u8],
+    offset: u64
+) -> u64
+    requires offset <= buf.length
+    ensures result <= buf.length
+    terminates by buf.length - offset
+    blocks?
+    reaches |process|::StandardInput
+{
+    let total: u64 = match offset == buf.length {
+        true -> offset,
+        false ->
+            match blocks? |console|::Console::read_stdin_bytes(@mutable buf[offset..]) {
+                |fs|::IoResult::Ok { count } ->
+                    match count == 0 || count > buf.length - offset {
+                        true -> offset,
+                        false -> blocks? read_all_stdin(buf, offset + count)
+                    },
+                _ -> offset
+            }
+    };
+    total
+}
+
+machine write_be32(
+    out: @mutable [u8],
+    offset: u64,
+    value: u32
+)
+    requires offset <= out.length, out.length - offset >= 4
+    reaches none
+{
+    out[offset] = ((value >> 24u32) & 255u32) as u8;
+    out[offset + 1] = ((value >> 16u32) & 255u32) as u8;
+    out[offset + 2] = ((value >> 8u32) & 255u32) as u8;
+    out[offset + 3] = (value & 255u32) as u8;
+}
+
+machine write_all_stdout(
+    bytes: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= bytes.length
+    terminates by bytes.length - offset
+    reaches |process|::StandardOutput
+{
+    let ok: bool8 = match offset == bytes.length {
+        true -> true,
+        false ->
+            match |console|::Console::write_stdout_bytes(@bytes[offset..]) {
+                |fs|::IoResult::Ok { count } ->
+                    match count == 0 || count > bytes.length - offset {
+                        true -> false,
+                        false -> write_all_stdout(bytes, offset + count)
+                    },
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine run_probe(
+    input: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    mutable rgba: [u8; 262144];
+    mutable header: [u8; 9];
+    let code: i32 = match |jpeg_decode|::decode_rgba(input, @mutable rgba[..]) {
+        |jpeg_decode|::DecodeResult::Ready { width, height, rgba_length } -> {
+            header[0] = 0;
+            write_be32(@mutable header[..], 1, width);
+            write_be32(@mutable header[..], 5, height);
+            match write_all_stdout(@header[..], 0) && rgba_length <= rgba.length && write_all_stdout(@rgba[..rgba_length], 0) {
+                true -> 0,
+                false -> 74
+            }
+        },
+        |jpeg_decode|::DecodeResult::Invalid -> {
+            header[0] = 1;
+            match write_all_stdout(@header[..], 0) {
+                true -> 0,
+                false -> 74
+            }
+        },
+        |jpeg_decode|::DecodeResult::Unsupported -> {
+            header[0] = 2;
+            match write_all_stdout(@header[..], 0) {
+                true -> 0,
+                false -> 74
+            }
+        },
+        |jpeg_decode|::DecodeResult::Limit -> {
+            header[0] = 3;
+            match write_all_stdout(@header[..], 0) {
+                true -> 0,
+                false -> 74
+            }
+        }
+    };
+    code
+}
+
+machine entry_start()
+    blocks?
+    reaches |process_exit|::ProcessExit + |process|::StandardOutput + |process|::StandardInput
+{
+    mutable input: [u8; 131072];
+    let n: u64 = blocks? read_all_stdin(@mutable input[..], 0);
+    let code: i32 = match n == 0 {
+        true -> unit_tests(),
+        false -> run_probe(@input[..n])
+    };
+    |process_exit|::ProcessExit::exit_process(code);
+}

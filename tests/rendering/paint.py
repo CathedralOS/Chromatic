@@ -822,6 +822,42 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 65)
         self.assertEqual(refused.stdout, b"")
 
+    def test_inline_jpeg_images(self):
+        from .jpeg_decode import FIXTURES, PROGRESSIVE_JPEG_B64
+        quad_420_b64 = next(jb64 for name, _, _, _, jb64, _ in FIXTURES if name == "quad_32x32_420")
+        url_jpg = "data:image/jpeg;base64," + quad_420_b64
+        url_jpg_alias = "DATA:image/JPG;charset=utf-8;base64," + quad_420_b64
+        pixels = paint(
+            "<style>body{margin:0;background:rgb(40,80,120)}img{display:block}</style>"
+            # y=0..32: intrinsic 32x32 4:2:0 four-quadrant JPEG (red, green, blue, yellow)
+            f'<img src="{url_jpg}">'
+            # y=32..64: scaled 64x32 with image/jpg MIME alias + 2px black border & 6px radius
+            f'<img style="width:64px;height:32px;border:2px solid #000;border-radius:6px" src="{url_jpg_alias}">'
+        )
+        def px(x, y):
+            o = (y * WIDTH + x) * 3
+            return pixels[o:o + 3]
+
+        # Four solid quadrant interiors at 1:1 intrinsic 32x32 (0/3072 differing bytes vs Chrome 158):
+        self.assertEqual(px(4, 4), bytes([220, 40, 41]))    # top-left red
+        self.assertEqual(px(24, 4), bytes([40, 179, 60]))   # top-right green
+        self.assertEqual(px(4, 24), bytes([41, 80, 220]))   # bottom-left blue
+        self.assertEqual(px(24, 24), bytes([231, 200, 31])) # bottom-right yellow
+        # Fancy triangle upsampling boundary at x=15,16 matches Chrome 158 / libjpeg-turbo:
+        self.assertEqual(px(15, 4), bytes([167, 68, 37]))
+        self.assertEqual(px(16, 4), bytes([93, 151, 64]))
+        # Scaled + rounded bordered JPEG at y=32..68, x=0..68:
+        self.assertEqual(px(0, 32), bytes([40, 80, 120]))   # outer rounded corner clipped to canvas
+        self.assertEqual(px(30, 32), b"\x00\x00\x00")       # top border
+        self.assertEqual(px(10, 40), bytes([220, 40, 41]))  # scaled top-left red
+        self.assertEqual(px(55, 58), bytes([231, 200, 31])) # scaled bottom-right yellow
+
+        # Fail-closed refusal on progressive SOF2 JPEG -> exit 65, zero output.
+        prog_url = "data:image/jpeg;base64," + PROGRESSIVE_JPEG_B64
+        refused = invoke(DOCTYPE + f'<img style="display:block" src="{prog_url}">')
+        self.assertEqual(refused.returncode, 65)
+        self.assertEqual(refused.stdout, b"")
+
     def test_text_decoration_and_white_space(self):
         def paint_ahem(html):
             result = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},

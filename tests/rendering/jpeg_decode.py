@@ -1,0 +1,146 @@
+"""Check pure-Omega Baseline JPEG decoding against libjpeg-turbo reference fixtures."""
+import base64
+import struct
+from subprocess import PIPE, run
+import unittest
+import zlib
+
+from ..corpus import ROOT
+
+STATUS_READY = 0
+STATUS_INVALID = 1
+STATUS_UNSUPPORTED = 2
+STATUS_LIMIT = 3
+
+# Real libjpeg-turbo Baseline JPEG fixtures (name, width, height, max_channel_tol,
+# base64 JPEG bytes, base64 zlib-compressed libjpeg-turbo RGBA reference pixels).
+FIXTURES = [
+    ('rgb_1x1_444', 1, 1, 0,
+     '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAABAAEDAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD806/bD8jP/9k=',
+     'eNoTtUn9DwAC1QG2'),
+    ('rgb_13x19_444', 13, 19, 2,
+     '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAATAA0DAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwCp4d8C+Vt/c5z7dK9DGZ19S63v+H+d/wAPy+UyzNOa2p6ZpfgeU2+YYk2diyE59xz0/wA/Xor8QYyUubBSj7Po5RcubzjaUfd7SbfNuko8spfa4PM48nvPU8y03xd8QLy8M8N/b2Vq+MQQWcZTgAcF1ZsHryTnPpxX1dbKsqqw5ZRcqHdyadT7mk6evZe0/wCvf8TDJeGMlo04xlTcpLq5Sv8Ag0r+i09TWsx40k8yeTxJrW+Vy7CO8kjUEnPCqQAPYAAdq+AqRy7A2gqEZfJaW82m3fuz9cwGCyqNFRWHhZaaxTfzbV36vVlrwvZWv/PBOMV+YwrTjz2e1rfM/L8uqT01NT4g2Vr9n00eQnHm/wDslfovC85OddN6Ll/U+K8VKk/Z4PX/AJ+f+2H/2Q==',
+     'eNoNy3tMFAQAgPHruTGXK8xcwpoLh47AZWOGLWMim9LG606B4nG8EoLk4nXA8ZDH3QkHx0EgiMBxvDqQC0+mgCDheI6EBA5GIPGIEC3E0WyQKF/88W2/f769n0Xz4RdRHHWScsI5mzMueZz9Ukeoaz0SYR1yYT9qn2HKg6eoClymMXSJ/e4SDgqDsHeXc/JcNm6+GnyDiogMaCU2uIGs8Cayz3dRGLCIIfopN6K2OPBNHIeCMzkW6Y3zd1KEUVqCJV1IkopJkNagzlqi8KKJxoIOmrPa6c9dx0qqxE6q4ESyFBdFEF7JLYTKK4lR5ZOiUpOmfMCV0jG0uT3cyOlHX/oaNjkaPs0r5ExuPaKcNnzLxYSVxZFYlo2iQkWJfpVK7RZtdS+51bmH4aYWjpRV87muBLeKXnxqqhHr44n86RwpjZmojPFU3YJKwzK6gd0M7njk9gSfGOtxNLbi0V6KX7uGkA4Fks5U0vvEqHsl6Dp2nnkLjD0P+Xn0LuPTf+PQX8upvgaE/XWI7xUS8Ws2CeOxXJqI4gdTPJf/FGAc36Dnj/8YXNrcaZLjEwO4TffgOzxOxMI40QvbSB6ukfsY6hfMuf1XHPWPwrjzLImhNQUTm8V89KQd9+cjeD6ZJ/zxCLFbT5E/n6FgTcBV1vlxS0btYS8mBfHM7ctn2CyP03STblpGtKuJ+FcfoBBsozR/g8v7/qX0rVkadqVgeDeLQatApveLWbE0cHr3OiF7Zwj6oBfJO11ILQUo3ttEY7HJXZstZt/PpNs6kaGPoxmzVvKb7U1cLWYRHX7B13s2SD9qTu7Be6jt+6i1G6PC9hHlHtF0WstZcOhlWdjBnFMYPk7geWgRlfsrpNvPk3LyPlWOc9R4DHPTc4D7jp2Y/Jswia6x4qRh21uMr/MzwlzMOC9aJNn/JWrHMWrcVmkUjaINGKUtoIVmiYrJkGIIvMaLmEz8vN8kJghkwhVK/UETMUTVhVH03xoYiOhiNryR+cTrTKVpWU1SQaySkKi3+T7WklTJEVTRDlxJPk5dqhNG2Vm60wL5RR6J6ZKMFVUyG3lKBBod4RmWJCiskMttKVQeo0p9iiaNG235XgwU+TFWEsfM1QzWtKls65S8XlfHhQIbZCWHyS49QFGZHbVaV5p1X3GnWsiQ3oMp/UV+N8j557oMWjIwa63lfzHai08='),
+    ('rgb_17x11_422', 17, 11, 2,
+     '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'),
+    ('rgb_33x25_420_dri2', 33, 25, 3,
+     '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'),
+    ('gray_29x23', 29, 23, 2,
+     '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'),
+    ('rgb_16x16_com_dri1', 16, 16, 2,
+     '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'),
+    ('quad_32x32_420', 32, 32, 0,
+     '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAgACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD53ooor8HP9aD3iiiivHP+ac+X6KKK/wBxD90P2oooor/ljP7wP//Z',
+     'eNq7o6H5/w6ZeLmL6v/Y6Q7/NTbbkI3vjNo/av+o/aP2j9o/av8ItH+TSSTZuN/L+X/WJMv/7iuUgViVLDrYZS3ZONS37P/RU3n/T1wx+3/isjlZtGbAHbKxXfCk/5eOZv5/fkKebDxq/6j9o/aP2j9q/6j9I9F+AML2Y5U='),
+    ('quad_32x32_422', 32, 32, 0,
+     '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAgACADASEAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD53or8HP8AWg94orxz/mnPB6K9g/6WD3iivHP+ac+X6K/3EP3Q/aiiv+WM/vA/Feiv+pw/g8/aiiv+WM/vA//Z',
+     'eNq7o6H5/w6ZeIWz+v+YGXb/NTbbkI3vjNo/av+o/aP2j9o/av+o/XS3XzPgDtnYLnjS/0tHM/8/PyFPNh61f9T+UftH7R+1f9T+Ufvpbz8A7XtjiA=='),
+    ('quad_32x32_444', 32, 32, 0,
+     '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAgACADAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD53r8HP9aAoA94rxz/AJpwoA8Hr2D/AKWAoA94rxz/AJpwoA+X6/3EP3QKAP2or/ljP7wCgD8V6/6nD+DwoA/aiv8AljP7wCgD/9k=',
+     'eNrtzTERACAMBEEptIkHROAVE4j4HhmJiJ9JdcXWq8iSIe62iJ+fn5+fn3/8zyPLf8vCz8/Pz8/PP/83AMpjiA=='),
+]
+
+PROGRESSIVE_JPEG_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCAAQABADASIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABQED/8QAFQEBAQAAAAAAAAAAAAAAAAAAAgT/2gAMAwEAAhADEAAAAc2hZQv/xAAYEAEAAwEAAAAAAAAAAAAAAAADAAEEAv/aAAgBAQABBQI80PNOX09WltRf/8QAGREBAAIDAAAAAAAAAAAAAAAAAgADBBIx/9oACAEDAQE/Acepkbtcn//EABkRAAIDAQAAAAAAAAAAAAAAAAECAAMRIf/aAAgBAgEBPwF1sU4Tyf/EAB0QAAICAQUAAAAAAAAAAAAAAAABAhEDISIxUWH/2gAIAQEABj8CPC1JJdJEryz3acn/xAAbEAACAQUAAAAAAAAAAAAAAAAAEUEBITFhof/aAAgBAQABPyFMDYDSHBXSvDGB1fR//9oADAMBAAIAAwAAABD/AP/EABkRAQACAwAAAAAAAAAAAAAAAAEAESFB0f/aAAgBAwEBPxB8ABe3mZ//xAAZEQADAAMAAAAAAAAAAAAAAAABEXEAgfD/2gAIAQIBAT8QWi14gvcz/8QAHRAAAgICAwEAAAAAAAAAAAAAAREAITFBobHB4f/aAAgBAQABPxCr5xKnVn5D1BETw0hK3Z4h7FtKWwAFAJ1if//Z'
+CMYK_JPEG_B64 = '/9j/7gAOQWRvYmUAZAAAAAAA/9sAQwAIBgYHBgUIBwcHCQkICgwUDQwLCwwZEhMPFB0aHx4dGhwcICQuJyAiLCMcHCg3KSwwMTQ0NB8nOT04MjwuMzQy/8AAFAgAEAAQBEMRAE0RAFkRAEsRAP/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/aAA4EQwBNAFkASwAAPwD2DW/4q9S/4Sf/AKafrXp2q6r975q9rrzfW/4qP+En/wCmn61w+q6r975qK9I1v+KvFv8AhJ/+mn60arqv3vmorzfW/wCKj/hJ/wDpp+tcPquq/e+aiv/Z'
+
+
+def probe(jpeg_bytes: bytes, *, psi: bool = False) -> tuple[int, int, int, bytes]:
+    command = (
+        ["omega", "run", "--profile", "jpeg_decode", "tests/omega/build.omg", "--"]
+        if psi
+        else [ROOT / "build/tests/jpeg_decode/jpeg_decode_tests"]
+    )
+    proc = run(command, cwd=ROOT, input=jpeg_bytes, stdout=PIPE, stderr=PIPE, timeout=90, check=True)
+    out = proc.stdout
+    assert len(out) >= 9, f"short output: {len(out)} bytes (stderr={proc.stderr!r})"
+    status = out[0]
+    width, height = struct.unpack(">II", out[1:9])
+    return status, width, height, out[9:]
+
+
+class JpegDecodeTests(unittest.TestCase):
+    def assert_status(self, jpeg_bytes: bytes, expected_status: int, *, check_psi: bool = False):
+        status, _, _, payload = probe(jpeg_bytes, psi=False)
+        self.assertEqual((status, payload), (expected_status, b""))
+        if check_psi:
+            psi_status, _, _, psi_payload = probe(jpeg_bytes, psi=True)
+            self.assertEqual((psi_status, psi_payload), (expected_status, b""))
+
+    def test_builtin_unit_tests_native_and_psi(self):
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                command = (
+                    ["omega", "run", "--profile", "jpeg_decode", "tests/omega/build.omg", "--"]
+                    if psi
+                    else [ROOT / "build/tests/jpeg_decode/jpeg_decode_tests"]
+                )
+                proc = run(command, cwd=ROOT, input=b"", stdout=PIPE, stderr=PIPE, timeout=90, check=True)
+                self.assertEqual(proc.stdout, b"")
+
+    def test_libjpeg_reference_fixtures_native(self):
+        for name, width, height, max_tol, jpg_b64, ref_z_b64 in FIXTURES:
+            with self.subTest(fixture=name):
+                jpg = base64.b64decode(jpg_b64)
+                ref = zlib.decompress(base64.b64decode(ref_z_b64))
+                status, dw, dh, got = probe(jpg, psi=False)
+                self.assertEqual((status, dw, dh), (STATUS_READY, width, height))
+                self.assertEqual(len(got), width * height * 4)
+                self.assertTrue(all(got[i] == 255 for i in range(3, len(got), 4)))
+                max_diff = max((abs(a - b) for a, b in zip(ref, got)), default=0)
+                self.assertLessEqual(max_diff, max_tol, f"{name}: max_diff={max_diff} > {max_tol}")
+
+    def test_native_psi_exact_agreement(self):
+        psi_targets = {"rgb_1x1_444", "gray_29x23", "quad_32x32_420"}
+        for name, width, height, _, jpg_b64, _ in FIXTURES:
+            if name not in psi_targets:
+                continue
+            with self.subTest(fixture=name):
+                jpg = base64.b64decode(jpg_b64)
+                nat = probe(jpg, psi=False)
+                psi = probe(jpg, psi=True)
+                self.assertEqual(nat, psi)
+                self.assertEqual(nat[:3], (STATUS_READY, width, height))
+
+    def test_unsupported_jpeg_modes(self):
+        # Progressive SOF2 and 4-component CMYK fail closed as Unsupported.
+        self.assert_status(base64.b64decode(PROGRESSIVE_JPEG_B64), STATUS_UNSUPPORTED, check_psi=True)
+        self.assert_status(base64.b64decode(CMYK_JPEG_B64), STATUS_UNSUPPORTED)
+        # 12-bit sample precision SOF0.
+        sof_12bit = b"\xff\xd8\xff\xc0\x00\x0b\x0c\x00\x08\x00\x08\x01\x01\x11\x00\xff\xd9"
+        self.assert_status(sof_12bit, STATUS_UNSUPPORTED)
+        # DNL (height == 0) SOF0.
+        sof_dnl = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x00\x00\x08\x01\x01\x11\x00\xff\xd9"
+        self.assert_status(sof_dnl, STATUS_UNSUPPORTED)
+        # 16-bit quantization table (Pq = 1).
+        dqt_16bit = b"\xff\xd8\xff\xdb\x00\x83\x10" + (b"\x00\x01" * 64) + b"\xff\xd9"
+        self.assert_status(dqt_16bit, STATUS_UNSUPPORTED)
+        # Arithmetic coding DAC marker (0xCC).
+        dac = b"\xff\xd8\xff\xcc\x00\x04\x00\x00\xff\xd9"
+        self.assert_status(dac, STATUS_UNSUPPORTED)
+
+    def test_invalid_and_limit_streams(self):
+        valid = base64.b64decode(FIXTURES[1][4])
+        # Truncated scan data and missing EOI.
+        self.assert_status(valid[:-20], STATUS_INVALID, check_psi=True)
+        self.assert_status(valid[:-2], STATUS_INVALID)
+        # Non-JPEG signature (PNG).
+        self.assert_status(b"\x89PNG\r\n\x1a\n", STATUS_INVALID)
+        # Empty SOI + EOI without SOS.
+        self.assert_status(b"\xff\xd8\xff\xd9", STATUS_INVALID)
+        # Zero quantization table entry is invalid.
+        zero_dqt = b"\xff\xd8\xff\xdb\x00\x43\x00" + (b"\x00" * 64) + b"\xff\xd9"
+        self.assert_status(zero_dqt, STATUS_INVALID)
+        # Zero width in SOF0 is invalid.
+        zero_w = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x08\x00\x00\x01\x01\x11\x00\xff\xd9"
+        self.assert_status(zero_w, STATUS_INVALID)
+        # Oversized dimensions (5000x5000 > MAX_DIMENSION 4096) fail closed as Limit.
+        oversized = b"\xff\xd8\xff\xc0\x00\x0b\x08" + struct.pack(">HH", 5000, 5000) + b"\x01\x01\x11\x00\xff\xd9"
+        self.assert_status(oversized, STATUS_LIMIT, check_psi=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

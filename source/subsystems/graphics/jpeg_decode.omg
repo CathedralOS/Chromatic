@@ -1,0 +1,2036 @@
+// Pure, bounded Baseline Sequential DCT JPEG decoder (ITU-T T.81 / ISO 10918-1).
+// Decodes SOF0 8-bit grayscale (1-component) and YCbCr/RGB (3-component: 4:4:4,
+// 4:2:2, 4:4:0, 4:2:0) JPEGs with DQT, DHT, DRI/RSTn, and APPn/COM markers into
+// caller-provided RGBA8 storage with zero ambient I/O and fail-closed outcomes.
+// Progressive (SOF2), extended/lossless/arithmetic modes, 12-bit precision,
+// 4-component CMYK/YCCK, DNL height=0, and multi-scan non-interleaved streams
+// fail closed as Unsupported.
+
+public const MAX_DIMENSION: u32 = 4096;
+public const MAX_PIXELS: u64 = 1048576;
+
+public data DecodeResult [copy] {
+    case Ready(width: u32, height: u32, rgba_length: u64);
+    case Invalid;
+    case Unsupported;
+    case Limit;
+}
+
+data Status [copy] {
+    case Ok;
+    case Invalid;
+    case Unsupported;
+    case Limit;
+}
+
+data HuffTable [copy] {
+    valid: bool8;
+    min_code: [u32; 16];
+    len_count: [u16; 16];
+    val_offset: [u16; 16];
+    symbols: [u8; 256];
+}
+
+data Component [copy] {
+    id: u8;
+    h_samp: u8;
+    v_samp: u8;
+    quant_id: u8;
+    dc_table: u8;
+    ac_table: u8;
+}
+
+data BitReader [copy] {
+    pos: u64;
+    bit_buf: u32;
+    bit_count: u8;
+    hit_marker: bool8;
+    marker: u8;
+    eof: bool8;
+}
+
+data JpegState {
+    has_sof: bool8;
+    has_jfif: bool8;
+    has_adobe: bool8;
+    adobe_transform: u8;
+    width: u32;
+    height: u32;
+    num_components: u8;
+    max_h: u8;
+    max_v: u8;
+    restart_interval: u16;
+    quant_valid: [bool8; 4];
+    quant_tables: [u16; 256];
+    huff_tables: [HuffTable; 8];
+    components: [Component; 3];
+}
+
+data MarkerResult [copy] {
+    case Ready(marker: u8, next_pos: u64);
+    case Invalid;
+}
+
+data BitsResult [copy] {
+    case Ready(value: u32);
+    case Invalid;
+}
+
+data SymResult [copy] {
+    case Ready(symbol: u8);
+    case Invalid;
+}
+
+data IdctRow [copy] {
+    v0: i64;
+    v1: i64;
+    v2: i64;
+    v3: i64;
+    v4: i64;
+    v5: i64;
+    v6: i64;
+    v7: i64;
+}
+
+// ITU-T T.81 Fig. A.6 zigzag scan order mapping zigzag index 0..63 to natural 8x8 index 0..63.
+machine zigzag_index(
+    k: u64
+) -> u64
+    requires k < 64
+    ensures result < 64
+    reaches none
+{
+    let idx: u64 = match k {
+        0 -> 0,
+        1 -> 1,
+        2 -> 8,
+        3 -> 16,
+        4 -> 9,
+        5 -> 2,
+        6 -> 3,
+        7 -> 10,
+        8 -> 17,
+        9 -> 24,
+        10 -> 32,
+        11 -> 25,
+        12 -> 18,
+        13 -> 11,
+        14 -> 4,
+        15 -> 5,
+        16 -> 12,
+        17 -> 19,
+        18 -> 26,
+        19 -> 33,
+        20 -> 40,
+        21 -> 48,
+        22 -> 41,
+        23 -> 34,
+        24 -> 27,
+        25 -> 20,
+        26 -> 13,
+        27 -> 6,
+        28 -> 7,
+        29 -> 14,
+        30 -> 21,
+        31 -> 28,
+        32 -> 35,
+        33 -> 42,
+        34 -> 49,
+        35 -> 56,
+        36 -> 57,
+        37 -> 50,
+        38 -> 43,
+        39 -> 36,
+        40 -> 29,
+        41 -> 22,
+        42 -> 15,
+        43 -> 23,
+        44 -> 30,
+        45 -> 37,
+        46 -> 44,
+        47 -> 51,
+        48 -> 58,
+        49 -> 59,
+        50 -> 52,
+        51 -> 45,
+        52 -> 38,
+        53 -> 31,
+        54 -> 39,
+        55 -> 46,
+        56 -> 53,
+        57 -> 60,
+        58 -> 61,
+        59 -> 54,
+        60 -> 47,
+        61 -> 55,
+        62 -> 62,
+        _ -> 63
+    };
+    idx
+}
+
+machine read_be16(
+    input: @[u8],
+    offset: u64
+) -> u16
+    requires offset <= input.length, input.length - offset >= 2
+    reaches none
+{
+    (((input[offset] as u16) << 8u16) | (input[offset + 1] as u16))
+}
+
+machine clamp_i64(
+    value: i64,
+    lo: i64,
+    hi: i64
+) -> i64
+    requires lo <= hi
+    ensures result >= lo, result <= hi
+    reaches none
+{
+    let out: i64 = match {
+        value < lo -> lo,
+        value > hi -> hi,
+        _ -> value
+    };
+    out
+}
+
+machine clamp_u8(
+    value: i64
+) -> u8
+    reaches none
+{
+    let out: u8 = match {
+        value <= 0 -> 0u8,
+        value >= 255 -> 255u8,
+        _ -> value as u8
+    };
+    out
+}
+
+machine floor_div_1024(
+    value: i64
+) -> i64
+    requires value >= -1000000000000i64, value <= 1000000000000i64
+    ensures result >= -1000000000i64, result <= 1000000000i64
+    reaches none
+{
+    let out: i64 = match value >= 0 {
+        true -> value / 1024i64,
+        false -> 0i64 - ((0i64 - value + 1023i64) / 1024i64)
+    };
+    out
+}
+
+machine floor_div_131072(
+    value: i64
+) -> i64
+    requires value >= -10000000000000i64, value <= 10000000000000i64
+    reaches none
+{
+    let out: i64 = match value >= 0 {
+        true -> value / 131072i64,
+        false -> 0i64 - ((0i64 - value + 131071i64) / 131072i64)
+    };
+    out
+}
+
+machine floor_div_65536(
+    value: i64
+) -> i64
+    requires value >= -1000000000i64, value <= 1000000000i64
+    ensures result >= -20000i64, result <= 20000i64
+    reaches none
+{
+    let out: i64 = match value >= 0 {
+        true -> value / 65536i64,
+        false -> 0i64 - ((0i64 - value + 65535i64) / 65536i64)
+    };
+    out
+}
+
+// 13-bit fixed-point 1D IDCT butterfly (Loeffler/IJG slow integer form).
+// Inputs bounded to [-10_000_000, 10_000_000] guarantee all intermediates stay
+// well within i64 range without overflow.
+machine idct_1d(
+    raw0: i64,
+    raw1: i64,
+    raw2: i64,
+    raw3: i64,
+    raw4: i64,
+    raw5: i64,
+    raw6: i64,
+    raw7: i64
+) -> IdctRow
+    reaches none
+{
+    let s0: i64 = clamp_i64(raw0, -10000000i64, 10000000i64);
+    let s1: i64 = clamp_i64(raw1, -10000000i64, 10000000i64);
+    let s2: i64 = clamp_i64(raw2, -10000000i64, 10000000i64);
+    let s3: i64 = clamp_i64(raw3, -10000000i64, 10000000i64);
+    let s4: i64 = clamp_i64(raw4, -10000000i64, 10000000i64);
+    let s5: i64 = clamp_i64(raw5, -10000000i64, 10000000i64);
+    let s6: i64 = clamp_i64(raw6, -10000000i64, 10000000i64);
+    let s7: i64 = clamp_i64(raw7, -10000000i64, 10000000i64);
+
+    // Even part
+    let p1_e: i64 = (s2 + s6) * 2217i64;
+    let t2_e: i64 = p1_e + s6 * -7568i64;
+    let t3_e: i64 = p1_e + s2 * 3135i64;
+    let t0_e: i64 = (s0 + s4) * 4096i64;
+    let t1_e: i64 = (s0 - s4) * 4096i64;
+    let x0: i64 = t0_e + t3_e;
+    let x3: i64 = t0_e - t3_e;
+    let x1: i64 = t1_e + t2_e;
+    let x2: i64 = t1_e - t2_e;
+
+    // Odd part
+    let p3_o: i64 = s7 + s3;
+    let p4_o: i64 = s5 + s1;
+    let p1_o: i64 = s7 + s1;
+    let p2_o: i64 = s5 + s3;
+    let p5_o: i64 = (p3_o + p4_o) * 4816i64;
+    let m0: i64 = s7 * 1223i64;
+    let m1: i64 = s5 * 8410i64;
+    let m2: i64 = s3 * 12586i64;
+    let m3: i64 = s1 * 6149i64;
+    let q1: i64 = p1_o * -3686i64;
+    let q2: i64 = p2_o * -10498i64;
+    let q3: i64 = p3_o * -8035i64;
+    let q4: i64 = p4_o * -1598i64;
+    let u3: i64 = m3 + q1 + q4 + p5_o;
+    let u2: i64 = m2 + q2 + q3 + p5_o;
+    let u1: i64 = m1 + q2 + q4 + p5_o;
+    let u0: i64 = m0 + q1 + q3 + p5_o;
+
+    IdctRow {
+        v0: x0 + u3,
+        v1: x1 + u2,
+        v2: x2 + u1,
+        v3: x3 + u0,
+        v4: x3 - u0,
+        v5: x2 - u1,
+        v6: x1 - u2,
+        v7: x0 - u3
+    }
+}
+
+machine idct_cols(
+    coeffs: @[i64],
+    temp: @mutable [i64],
+    col: u64
+)
+    requires coeffs.length == 64, temp.length == 64, col <= 8
+    terminates by 8 - col
+    reaches none
+{
+    let more: bool8 = col < 8;
+    match more {
+        true -> {
+            let r: IdctRow = idct_1d(
+                coeffs[col],
+                coeffs[8 + col],
+                coeffs[16 + col],
+                coeffs[24 + col],
+                coeffs[32 + col],
+                coeffs[40 + col],
+                coeffs[48 + col],
+                coeffs[56 + col]
+            );
+            temp[col] = floor_div_1024(clamp_i64(r.v0, -900000000000i64, 900000000000i64) + 512i64);
+            temp[8 + col] = floor_div_1024(clamp_i64(r.v1, -900000000000i64, 900000000000i64) + 512i64);
+            temp[16 + col] = floor_div_1024(clamp_i64(r.v2, -900000000000i64, 900000000000i64) + 512i64);
+            temp[24 + col] = floor_div_1024(clamp_i64(r.v3, -900000000000i64, 900000000000i64) + 512i64);
+            temp[32 + col] = floor_div_1024(clamp_i64(r.v4, -900000000000i64, 900000000000i64) + 512i64);
+            temp[40 + col] = floor_div_1024(clamp_i64(r.v5, -900000000000i64, 900000000000i64) + 512i64);
+            temp[48 + col] = floor_div_1024(clamp_i64(r.v6, -900000000000i64, 900000000000i64) + 512i64);
+            temp[56 + col] = floor_div_1024(clamp_i64(r.v7, -900000000000i64, 900000000000i64) + 512i64);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> idct_cols(coeffs, temp, col + 1),
+        false -> {}
+    }
+}
+
+machine idct_rows(
+    temp: @[i64],
+    pixels: @mutable [u8],
+    row: u64
+)
+    requires temp.length == 64, pixels.length == 64, row <= 8
+    terminates by 8 - row
+    reaches none
+{
+    let more: bool8 = row < 8;
+    match more {
+        true -> {
+            let base: u64 = row * 8;
+            let r: IdctRow = idct_1d(temp[base], temp[base + 1], temp[base + 2], temp[base + 3], temp[base + 4], temp[base + 5], temp[base + 6], temp[base + 7]);
+            let bias: i64 = 16842752i64;
+            pixels[base] = clamp_u8(floor_div_131072(clamp_i64(r.v0, -9000000000000i64, 9000000000000i64) + bias));
+            pixels[base + 1] = clamp_u8(floor_div_131072(clamp_i64(r.v1, -9000000000000i64, 9000000000000i64) + bias));
+            pixels[base + 2] = clamp_u8(floor_div_131072(clamp_i64(r.v2, -9000000000000i64, 9000000000000i64) + bias));
+            pixels[base + 3] = clamp_u8(floor_div_131072(clamp_i64(r.v3, -9000000000000i64, 9000000000000i64) + bias));
+            pixels[base + 4] = clamp_u8(floor_div_131072(clamp_i64(r.v4, -9000000000000i64, 9000000000000i64) + bias));
+            pixels[base + 5] = clamp_u8(floor_div_131072(clamp_i64(r.v5, -9000000000000i64, 9000000000000i64) + bias));
+            pixels[base + 6] = clamp_u8(floor_div_131072(clamp_i64(r.v6, -9000000000000i64, 9000000000000i64) + bias));
+            pixels[base + 7] = clamp_u8(floor_div_131072(clamp_i64(r.v7, -9000000000000i64, 9000000000000i64) + bias));
+        },
+        false -> {}
+    };
+    transition more {
+        true -> idct_rows(temp, pixels, row + 1),
+        false -> {}
+    }
+}
+
+machine idct_8x8(
+    coeffs: @[i64],
+    pixels: @mutable [u8]
+)
+    requires coeffs.length == 64, pixels.length == 64
+    reaches none
+{
+    mutable temp: [i64; 64];
+    idct_cols(coeffs, @mutable temp[..], 0);
+    idct_rows(@temp[..], pixels, 0);
+}
+
+// Skip consecutive 0xFF fill bytes before a marker code.
+machine skip_ff(
+    input: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= input.length
+    ensures result <= input.length
+    terminates by input.length - pos
+    reaches none
+{
+    let next: u64 = match pos < input.length && input[pos] == 0xffu8 {
+        true -> skip_ff(input, pos + 1),
+        false -> pos
+    };
+    next
+}
+
+// Read the next marker starting at `pos` (must begin with one or more 0xFF bytes
+// followed by a non-zero, non-0xFF marker byte).
+machine read_marker(
+    input: @[u8],
+    pos: u64
+) -> MarkerResult
+    requires pos <= input.length
+    reaches none
+{
+    let res: MarkerResult = match pos >= input.length || input[pos] != 0xffu8 {
+        true -> MarkerResult::Invalid,
+        false -> {
+            let mpos: u64 = skip_ff(input, pos);
+            match mpos >= input.length || input[mpos] == 0u8 || input[mpos] == 0xffu8 {
+                true -> MarkerResult::Invalid,
+                false -> MarkerResult::Ready { marker: input[mpos], next_pos: mpos + 1 }
+            }
+        }
+    };
+    res
+}
+
+machine load_quant_entries(
+    input: @[u8],
+    src_pos: u64,
+    quant_tables: @mutable [u16],
+    base: u64,
+    index: u64
+) -> Status
+    requires src_pos <= input.length, input.length - src_pos >= 64, quant_tables.length == 256, base <= 192, index <= 64
+    terminates by 64 - index
+    reaches none
+{
+    let st: Status = match index == 64 {
+        true -> Status::Ok,
+        false -> {
+            let qv: u8 = input[src_pos + index];
+            match qv == 0u8 {
+                true -> Status::Invalid,
+                false -> {
+                    quant_tables[base + index] = qv as u16;
+                    load_quant_entries(input, src_pos, quant_tables, base, index + 1)
+                }
+            }
+        }
+    };
+    st
+}
+
+machine parse_dqt_loop(
+    input: @[u8],
+    pos: u64,
+    seg_end: u64,
+    state: @mutable JpegState
+) -> Status
+    requires pos <= seg_end, seg_end <= input.length
+    terminates by seg_end - pos
+    reaches none
+{
+    let st: Status = match pos == seg_end {
+        true -> Status::Ok,
+        false -> {
+            let info: u8 = input[pos];
+            let prec: u8 = info >> 4u8;
+            let tq: u8 = info & 15u8;
+            match {
+                tq >= 4u8 -> Status::Invalid,
+                prec == 1u8 -> Status::Unsupported,
+                prec > 1u8 -> Status::Invalid,
+                seg_end - pos < 65 -> Status::Invalid,
+                _ -> {
+                    let base: u64 = (tq as u64) * 64;
+                    match load_quant_entries(input, pos + 1, @mutable state.quant_tables[..], base, 0) {
+                        Status::Ok -> {
+                            state.quant_valid[tq as u64] = true;
+                            parse_dqt_loop(input, pos + 65, seg_end, state)
+                        },
+                        other -> other
+                    }
+                }
+            }
+        }
+    };
+    st
+}
+
+machine sum_huff_counts(
+    input: @[u8],
+    counts_pos: u64,
+    index: u64,
+    acc: u64
+) -> u64
+    requires counts_pos <= input.length, input.length - counts_pos >= 16, index <= 16, acc <= 256
+    ensures result <= 257
+    terminates by 16 - index
+    reaches none
+{
+    let total: u64 = match index == 16 {
+        true -> acc,
+        false -> {
+            let next_acc: u64 = acc + (input[counts_pos + index] as u64);
+            match next_acc > 256 {
+                true -> 257,
+                false -> sum_huff_counts(input, counts_pos, index + 1, next_acc)
+            }
+        }
+    };
+    total
+}
+
+machine build_huff_codes(
+    input: @[u8],
+    counts_pos: u64,
+    table: @mutable HuffTable,
+    bit_idx: u64,
+    code: u32,
+    sym_off: u64
+) -> Status
+    requires counts_pos <= input.length, input.length - counts_pos >= 16, bit_idx <= 16, code <= 131072u32, sym_off <= 256
+    terminates by 16 - bit_idx
+    reaches none
+{
+    let st: Status = match bit_idx == 16 {
+        true -> Status::Ok,
+        false -> {
+            let cnt: u64 = input[counts_pos + bit_idx] as u64;
+            let limit_code: u32 = 1u32 << ((bit_idx + 1) as u32);
+            match cnt > 256 - sym_off || code > limit_code || (cnt as u32) > limit_code - code {
+                true -> Status::Invalid,
+                false -> {
+                    table.min_code[bit_idx] = code;
+                    table.len_count[bit_idx] = cnt as u16;
+                    table.val_offset[bit_idx] = sym_off as u16;
+                    match bit_idx == 15 {
+                        true -> Status::Ok,
+                        false -> {
+                            let next_sum: u32 = code + (cnt as u32);
+                            match next_sum > 65536u32 {
+                                true -> Status::Invalid,
+                                false -> build_huff_codes(input, counts_pos, table, bit_idx + 1, next_sum << 1u32, sym_off + cnt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    st
+}
+
+machine copy_huff_symbols(
+    input: @[u8],
+    sym_pos: u64,
+    dst: @mutable [u8],
+    total: u64,
+    index: u64
+)
+    requires sym_pos <= input.length, total <= 256, total <= input.length - sym_pos, dst.length == 256, index <= total
+    terminates by total - index
+    reaches none
+{
+    let more: bool8 = index < total;
+    match more {
+        true -> {
+            dst[index] = input[sym_pos + index];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_huff_symbols(input, sym_pos, dst, total, index + 1),
+        false -> {}
+    }
+}
+
+machine parse_dht_loop(
+    input: @[u8],
+    pos: u64,
+    seg_end: u64,
+    state: @mutable JpegState
+) -> Status
+    requires pos <= seg_end, seg_end <= input.length
+    terminates by seg_end - pos
+    reaches none
+{
+    let st: Status = match pos == seg_end {
+        true -> Status::Ok,
+        false ->
+            match seg_end - pos < 17 {
+                true -> Status::Invalid,
+                false -> {
+                    let info: u8 = input[pos];
+                    let tc: u8 = info >> 4u8;
+                    let th: u8 = info & 15u8;
+                    match tc > 1u8 || th > 3u8 {
+                        true -> Status::Invalid,
+                        false -> {
+                            let total: u64 = sum_huff_counts(input, pos + 1, 0, 0);
+                            match total > 256 || total > seg_end - pos - 17 {
+                                true -> Status::Invalid,
+                                false -> {
+                                    let slot: u64 = (tc as u64) * 4 + (th as u64);
+                                    mutable tbl: HuffTable;
+                                    match build_huff_codes(input, pos + 1, @mutable tbl, 0, 0u32, 0) {
+                                        Status::Ok -> {
+                                            copy_huff_symbols(input, pos + 17, @mutable tbl.symbols[..], total, 0);
+                                            tbl.valid = true;
+                                            state.huff_tables[slot] = tbl;
+                                            parse_dht_loop(input, pos + 17 + total, seg_end, state)
+                                        },
+                                        other -> other
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    st
+}
+
+machine has_dup_component_id(
+    components: @[Component],
+    count: u64,
+    cid: u8,
+    index: u64
+) -> bool8
+    requires count <= components.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let dup: bool8 = match index == count {
+        true -> false,
+        false ->
+            match components[index].id == cid {
+                true -> true,
+                false -> has_dup_component_id(components, count, cid, index + 1)
+            }
+    };
+    dup
+}
+
+machine parse_sof0_components(
+    input: @[u8],
+    pos: u64,
+    seg_end: u64,
+    count: u64,
+    index: u64,
+    state: @mutable JpegState
+) -> Status
+    requires count <= 3, index <= count, pos <= seg_end, seg_end <= input.length
+    terminates by count - index
+    reaches none
+{
+    let st: Status = match index == count {
+        true -> Status::Ok,
+        false ->
+            match seg_end - pos < 3 {
+                true -> Status::Invalid,
+                false -> {
+                    let cid: u8 = input[pos];
+                    let hv: u8 = input[pos + 1];
+                    let tq: u8 = input[pos + 2];
+                    let raw_h: u8 = hv >> 4u8;
+                    let raw_v: u8 = hv & 15u8;
+                    match {
+                        raw_h == 0u8 || raw_v == 0u8 || raw_h > 4u8 || raw_v > 4u8 || tq >= 4u8 -> Status::Invalid,
+                        has_dup_component_id(@state.components[..], index, cid, 0) -> Status::Invalid,
+                        _ -> {
+                            // Single-component scans always have effective 1x1 MCU sampling (ITU-T T.81 A.2.2).
+                            let eff_h: u8 = match count == 1 {
+                                true -> 1u8,
+                                false -> raw_h
+                            };
+                            let eff_v: u8 = match count == 1 {
+                                true -> 1u8,
+                                false -> raw_v
+                            };
+                            let samp_ok: bool8 = match {
+                                count == 1 -> true,
+                                index == 0 -> (eff_h == 1u8 || eff_h == 2u8) && (eff_v == 1u8 || eff_v == 2u8),
+                                _ -> eff_h == 1u8 && eff_v == 1u8
+                            };
+                            match !samp_ok {
+                                true -> Status::Unsupported,
+                                false -> {
+                                    state.components[index] = Component {
+                                        id: cid,
+                                        h_samp: eff_h,
+                                        v_samp: eff_v,
+                                        quant_id: tq,
+                                        dc_table: 0u8,
+                                        ac_table: 0u8
+                                    };
+                                    match eff_h > state.max_h {
+                                        true -> {
+                                            state.max_h = eff_h;
+                                        },
+                                        false -> {}
+                                    };
+                                    match eff_v > state.max_v {
+                                        true -> {
+                                            state.max_v = eff_v;
+                                        },
+                                        false -> {}
+                                    };
+                                    parse_sof0_components(input, pos + 3, seg_end, count, index + 1, state)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    st
+}
+
+machine parse_sof0(
+    input: @[u8],
+    payload_pos: u64,
+    seg_end: u64,
+    state: @mutable JpegState
+) -> Status
+    requires payload_pos <= seg_end, seg_end <= input.length
+    reaches none
+{
+    let payload_len: u64 = seg_end - payload_pos;
+    let st: Status = match {
+        state.has_sof -> Status::Invalid,
+        payload_len < 6 -> Status::Invalid,
+        _ -> {
+            let prec: u8 = input[payload_pos];
+            let height: u16 = read_be16(input, payload_pos + 1);
+            let width: u16 = read_be16(input, payload_pos + 3);
+            let nf: u8 = input[payload_pos + 5];
+            match {
+                prec == 12u8 -> Status::Unsupported,
+                prec != 8u8 -> Status::Invalid,
+                height == 0u16 -> Status::Unsupported,
+                width == 0u16 -> Status::Invalid,
+                (width as u32) > MAX_DIMENSION || (height as u32) > MAX_DIMENSION -> Status::Limit,
+                (width as u64) * (height as u64) > MAX_PIXELS -> Status::Limit,
+                nf == 0u8 || nf > 4u8 -> Status::Invalid,
+                nf == 2u8 || nf == 4u8 -> Status::Unsupported,
+                payload_len != 6 + (nf as u64) * 3 -> Status::Invalid,
+                _ -> {
+                    state.width = width as u32;
+                    state.height = height as u32;
+                    state.num_components = nf;
+                    state.max_h = 1u8;
+                    state.max_v = 1u8;
+                    match parse_sof0_components(input, payload_pos + 6, seg_end, nf as u64, 0, state) {
+                        Status::Ok -> {
+                            state.has_sof = true;
+                            Status::Ok
+                        },
+                        other -> other
+                    }
+                }
+            }
+        }
+    };
+    st
+}
+
+machine find_component_index(
+    components: @[Component],
+    count: u64,
+    cid: u8,
+    index: u64
+) -> u64
+    requires count <= components.length, index <= count
+    ensures result <= count
+    terminates by count - index
+    reaches none
+{
+    let found: u64 = match index == count {
+        true -> count,
+        false ->
+            match components[index].id == cid {
+                true -> index,
+                false -> find_component_index(components, count, cid, index + 1)
+            }
+    };
+    found
+}
+
+machine parse_sos_components(
+    input: @[u8],
+    pos: u64,
+    seg_end: u64,
+    ns: u64,
+    index: u64,
+    state: @mutable JpegState,
+    scan_order: @mutable [u8],
+    seen: @mutable [bool8]
+) -> Status
+    requires ns <= 3, index <= ns, scan_order.length == 3, seen.length == 3, pos <= seg_end, seg_end <= input.length
+    terminates by ns - index
+    reaches none
+{
+    let st: Status = match index == ns {
+        true -> Status::Ok,
+        false ->
+            match seg_end - pos < 2 {
+                true -> Status::Invalid,
+                false -> {
+                    let cs: u8 = input[pos];
+                    let tdta: u8 = input[pos + 1];
+                    let td: u8 = tdta >> 4u8;
+                    let ta: u8 = tdta & 15u8;
+                    let comp_idx: u64 = find_component_index(@state.components[..], ns, cs, 0);
+                    match {
+                        comp_idx >= ns || td >= 4u8 || ta >= 4u8 -> Status::Invalid,
+                        seen[comp_idx] -> Status::Invalid,
+                        !state.huff_tables[td as u64].valid || !state.huff_tables[4 + (ta as u64)].valid -> Status::Invalid,
+                        _ -> {
+                            let qid: u64 = state.components[comp_idx].quant_id as u64;
+                            match qid >= 4 || !state.quant_valid[qid] {
+                                true -> Status::Invalid,
+                                false -> {
+                                    seen[comp_idx] = true;
+                                    scan_order[index] = comp_idx as u8;
+                                    state.components[comp_idx].dc_table = td;
+                                    state.components[comp_idx].ac_table = ta;
+                                    parse_sos_components(input, pos + 2, seg_end, ns, index + 1, state, scan_order, seen)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    st
+}
+
+// Pull bytes from entropy-coded data until `reader.bit_count >= need`,
+// handling 0xFF 0x00 byte-stuffing and stopping cleanly on markers or EOF.
+machine fill_bits(
+    input: @[u8],
+    reader: @mutable BitReader,
+    need: u8,
+    steps: u64
+) -> bool8
+    requires need <= 16
+    terminates by steps
+    reaches none
+{
+    let ok: bool8 = match {
+        reader.bit_count >= need -> true,
+        steps == 0 || reader.hit_marker || reader.eof || reader.pos >= input.length -> {
+            reader.eof = true;
+            false
+        },
+        _ -> {
+            let byte: u8 = input[reader.pos];
+            reader.pos = reader.pos + 1;
+            match byte == 0xffu8 {
+                true ->
+                    match reader.pos >= input.length {
+                        true -> {
+                            reader.eof = true;
+                            false
+                        },
+                        false -> {
+                            let next_byte: u8 = input[reader.pos];
+                            match next_byte == 0u8 {
+                                true -> {
+                                    reader.pos = reader.pos + 1;
+                                    reader.bit_buf = ((reader.bit_buf & 0x00ffffffu32) << 8u32) | 0xffu32;
+                                    reader.bit_count = reader.bit_count + 8u8;
+                                    fill_bits(input, reader, need, steps - 1)
+                                },
+                                false -> {
+                                    reader.pos = reader.pos - 1;
+                                    reader.hit_marker = true;
+                                    reader.marker = next_byte;
+                                    false
+                                }
+                            }
+                        }
+                    },
+                false -> {
+                    reader.bit_buf = ((reader.bit_buf & 0x00ffffffu32) << 8u32) | (byte as u32);
+                    reader.bit_count = reader.bit_count + 8u8;
+                    fill_bits(input, reader, need, steps - 1)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine read_bits(
+    input: @[u8],
+    reader: @mutable BitReader,
+    count: u8
+) -> BitsResult
+    requires count <= 16
+    reaches none
+{
+    let res: BitsResult = match count == 0u8 {
+        true -> BitsResult::Ready { value: 0u32 },
+        false ->
+            match !fill_bits(input, reader, count, 3) || reader.bit_count < count || reader.bit_count > 24u8 {
+                true -> BitsResult::Invalid,
+                false -> {
+                    let shift: u8 = reader.bit_count - count;
+                    let mask: u32 = (1u32 << (count as u32)) - 1u32;
+                    let val: u32 = (reader.bit_buf >>(shift as u32)) & mask;
+                    reader.bit_count = shift;
+                    reader.bit_buf = match shift == 0u8 {
+                        true -> 0u32,
+                        false -> reader.bit_buf & ((1u32 << (shift as u32)) - 1u32)
+                    };
+                    BitsResult::Ready { value: val }
+                }
+            }
+    };
+    res
+}
+
+// ITU-T T.81 Fig. F.12 EXTEND: convert unsigned `count`-bit value to signed magnitude.
+machine extend_bits(
+    val: u32,
+    count: u8
+) -> i64
+    requires count <= 16
+    ensures result >= -65536i64, result <= 65536i64
+    reaches none
+{
+    let out: i64 = match count == 0u8 {
+        true -> 0i64,
+        false -> {
+            let half: u32 = 1u32 << ((count - 1u8) as u32);
+            let masked: u32 = val & ((1u32 << (count as u32)) - 1u32);
+            match masked < half {
+                true -> (masked as i64) - ((1u32 << (count as u32)) as i64) + 1i64,
+                false -> masked as i64
+            }
+        }
+    };
+    out
+}
+
+// Decode one canonical Huffman symbol (1..16 bits).
+machine huff_decode_loop(
+    input: @[u8],
+    reader: @mutable BitReader,
+    table: @HuffTable,
+    bit_idx: u64,
+    code: u32
+) -> SymResult
+    requires bit_idx <= 16
+    terminates by 16 - bit_idx
+    reaches none
+{
+    let res: SymResult = match bit_idx == 16 {
+        true -> SymResult::Invalid,
+        false ->
+            match read_bits(input, reader, 1u8) {
+                BitsResult::Invalid -> SymResult::Invalid,
+                BitsResult::Ready { value as bit } -> {
+                    let next_code: u32 = ((code & 0x7fffu32) << 1u32) | (bit & 1u32);
+                    let cnt: u32 = table.len_count[bit_idx] as u32;
+                    let min_c: u32 = table.min_code[bit_idx];
+                    match cnt > 0u32 && next_code >= min_c && next_code - min_c < cnt {
+                        true -> {
+                            let sym_idx: u64 = (table.val_offset[bit_idx] as u64) + ((next_code - min_c) as u64);
+                            match sym_idx < 256 {
+                                true -> SymResult::Ready { symbol: table.symbols[sym_idx] },
+                                false -> SymResult::Invalid
+                            }
+                        },
+                        false -> huff_decode_loop(input, reader, table, bit_idx + 1, next_code)
+                    }
+                }
+            }
+    };
+    res
+}
+
+machine zero_coeffs(
+    coeffs: @mutable [i64],
+    index: u64
+)
+    requires coeffs.length == 64, index <= 64
+    terminates by 64 - index
+    reaches none
+{
+    let more: bool8 = index < 64;
+    match more {
+        true -> {
+            coeffs[index] = 0i64;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> zero_coeffs(coeffs, index + 1),
+        false -> {}
+    }
+}
+
+machine decode_ac_loop(
+    input: @[u8],
+    reader: @mutable BitReader,
+    ac_table: @HuffTable,
+    quant_tables: @[u16],
+    quant_base: u64,
+    coeffs: @mutable [i64],
+    k: u64
+) -> Status
+    requires quant_tables.length == 256, quant_base <= 192, coeffs.length == 64, k >= 1, k <= 64
+    terminates by 64 - k
+    reaches none
+{
+    let st: Status = match k == 64 {
+        true -> Status::Ok,
+        false ->
+            match huff_decode_loop(input, reader, ac_table, 0, 0u32) {
+                SymResult::Invalid -> Status::Invalid,
+                SymResult::Ready { symbol as rs } -> {
+                    let run: u64 = (rs >> 4u8) as u64;
+                    let size: u8 = rs & 15u8;
+                    match size == 0u8 {
+                        true ->
+                            match {
+                                run == 0 -> Status::Ok,
+                                run == 15 ->
+                                    match k + 16 > 64 {
+                                        true -> Status::Invalid,
+                                        false -> decode_ac_loop(input, reader, ac_table, quant_tables, quant_base, coeffs, k + 16)
+                                    },
+                                _ -> Status::Invalid
+                            },
+                        false ->
+                            match run >= 64 - k {
+                                true -> Status::Invalid,
+                                false -> {
+                                    let pos: u64 = k + run;
+                                    match read_bits(input, reader, size) {
+                                        BitsResult::Invalid -> Status::Invalid,
+                                        BitsResult::Ready { value as bits } -> {
+                                            let amp: i64 = extend_bits(bits, size);
+                                            let qv: i64 = quant_tables[quant_base + pos] as i64;
+                                            coeffs[zigzag_index(pos)] = amp * qv;
+                                            decode_ac_loop(input, reader, ac_table, quant_tables, quant_base, coeffs, pos + 1)
+                                        }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+    };
+    st
+}
+
+machine decode_block(
+    input: @[u8],
+    reader: @mutable BitReader,
+    state: @JpegState,
+    comp_idx: u64,
+    dc_pred: @mutable [i64],
+    pixels: @mutable [u8]
+) -> Status
+    requires comp_idx < 3, dc_pred.length == 3, pixels.length == 64
+    reaches none
+{
+    let comp: Component = state.components[comp_idx];
+    let dc_slot: u64 = comp.dc_table as u64;
+    let ac_slot: u64 = 4 + (comp.ac_table as u64);
+    let q_base: u64 = (comp.quant_id as u64) * 64;
+    let st: Status = match dc_slot >= 4 || ac_slot >= 8 || q_base > 192 {
+        true -> Status::Invalid,
+        false ->
+            match huff_decode_loop(input, reader, @state.huff_tables[dc_slot], 0, 0u32) {
+                SymResult::Invalid -> Status::Invalid,
+                SymResult::Ready { symbol as s } ->
+                    match s > 15u8 {
+                        true -> Status::Invalid,
+                        false ->
+                            match read_bits(input, reader, s) {
+                                BitsResult::Invalid -> Status::Invalid,
+                                BitsResult::Ready { value as bits } -> {
+                                    let diff: i64 = extend_bits(bits, s);
+                                    let prev_dc: i64 = clamp_i64(dc_pred[comp_idx], -1000000i64, 1000000i64);
+                                    let next_dc: i64 = clamp_i64(prev_dc + diff, -1000000i64, 1000000i64);
+                                    dc_pred[comp_idx] = next_dc;
+                                    mutable coeffs: [i64; 64];
+                                    zero_coeffs(@mutable coeffs[..], 0);
+                                    coeffs[0] = next_dc * (state.quant_tables[q_base] as i64);
+                                    match decode_ac_loop(input, reader, @state.huff_tables[ac_slot], @state.quant_tables[..], q_base, @mutable coeffs[..], 1) {
+                                        Status::Ok -> {
+                                            idct_8x8(@coeffs[..], pixels);
+                                            Status::Ok
+                                        },
+                                        other -> other
+                                    }
+                                }
+                            }
+                    }
+            }
+    };
+    st
+}
+
+machine decode_comp_blocks(
+    input: @[u8],
+    reader: @mutable BitReader,
+    state: @JpegState,
+    comp_idx: u64,
+    dc_pred: @mutable [i64],
+    block_buf: @mutable [u8],
+    block_count: u64,
+    block_index: u64
+) -> Status
+    requires comp_idx < 3, dc_pred.length == 3, block_count <= 4, block_index <= block_count, block_buf.length == 256
+    terminates by block_count - block_index
+    reaches none
+{
+    let st: Status = match block_index == block_count {
+        true -> Status::Ok,
+        false -> {
+            let off: u64 = block_index * 64;
+            match decode_block(input, reader, state, comp_idx, dc_pred, @mutable block_buf[off..off + 64]) {
+                Status::Ok -> decode_comp_blocks(input, reader, state, comp_idx, dc_pred, block_buf, block_count, block_index + 1),
+                other -> other
+            }
+        }
+    };
+    st
+}
+
+machine write_rgb_pixel(
+    rgba_out: @mutable [u8],
+    dst: u64,
+    is_rgb: bool8,
+    y_val: u8,
+    cb_val: u8,
+    cr_val: u8
+)
+    requires dst <= rgba_out.length, rgba_out.length - dst >= 4
+    reaches none
+{
+    match is_rgb {
+        true -> {
+            rgba_out[dst] = y_val;
+            rgba_out[dst + 1] = cb_val;
+            rgba_out[dst + 2] = cr_val;
+            rgba_out[dst + 3] = 255u8;
+        },
+        false -> {
+            // JFIF ITU-R BT.601 YCbCr -> RGB in 16-bit fixed point.
+            let y_i: i64 = clamp_i64(y_val as i64, 0i64, 255i64);
+            let cb_i: i64 = clamp_i64((cb_val as i64) - 128i64, -128i64, 127i64);
+            let cr_i: i64 = clamp_i64((cr_val as i64) - 128i64, -128i64, 127i64);
+            let r: i64 = y_i + floor_div_65536(91881i64 * cr_i + 32768i64);
+            let g: i64 = y_i - floor_div_65536(22554i64 * cb_i + 46802i64 * cr_i + 32768i64);
+            let b: i64 = y_i + floor_div_65536(116130i64 * cb_i + 32768i64);
+            rgba_out[dst] = clamp_u8(r);
+            rgba_out[dst + 1] = clamp_u8(g);
+            rgba_out[dst + 2] = clamp_u8(b);
+            rgba_out[dst + 3] = 255u8;
+        }
+    };
+}
+
+machine write_mcu_pixels(
+    state: @JpegState,
+    is_rgb: bool8,
+    y_blocks: @[u8],
+    cb_block: @[u8],
+    cr_block: @[u8],
+    mcu_x: u64,
+    mcu_y: u64,
+    mcu_w: u64,
+    mcu_total: u64,
+    rgba_out: @mutable [u8],
+    pixel: u64
+)
+    requires y_blocks.length == 256, cb_block.length == 64, cr_block.length == 64, state.max_h >= 1u8, state.max_h <= 2u8, state.max_v >= 1u8, state.max_v <= 2u8, mcu_w >= 8, mcu_w <= 16, mcu_total <= 256, state.width <= 4096, state.height <= 4096, mcu_x <= 512, mcu_y <= 512, pixel <= mcu_total
+    terminates by mcu_total - pixel
+    reaches none
+{
+    let more: bool8 = pixel < mcu_total;
+    match more {
+        true -> {
+            let mcu_h: u64 = (state.max_v as u64) * 8;
+            let px: u64 = pixel % mcu_w;
+            let py: u64 = pixel / mcu_w;
+            let gx: u64 = mcu_x * mcu_w + px;
+            let gy: u64 = mcu_y * mcu_h + py;
+            let width_u64: u64 = state.width as u64;
+            let height_u64: u64 = state.height as u64;
+            match gx < width_u64 && gy < height_u64 {
+                true -> {
+                    let bx: u64 = px >> 3u64;
+                    let by: u64 = py >> 3u64;
+                    let sub_x: u64 = px & 7u64;
+                    let sub_y: u64 = py & 7u64;
+                    let blk_idx: u64 = by * (state.max_h as u64) + bx;
+                    let y_off: u64 = blk_idx * 64 + sub_y * 8 + sub_x;
+                    let dst: u64 = (gy * width_u64 + gx) * 4;
+                    match y_off < 256 && dst <= rgba_out.length && rgba_out.length - dst >= 4 {
+                        true -> {
+                            let y_val: u8 = y_blocks[y_off];
+                            match {
+                                state.num_components == 1u8 -> {
+                                    rgba_out[dst] = y_val;
+                                    rgba_out[dst + 1] = y_val;
+                                    rgba_out[dst + 2] = y_val;
+                                    rgba_out[dst + 3] = 255u8;
+                                },
+                                state.max_h == 1u8 && state.max_v == 1u8 -> {
+                                    let c_off: u64 = (py & 7u64) * 8 + (px & 7u64);
+                                    write_rgb_pixel(rgba_out, dst, is_rgb, y_val, cb_block[c_off], cr_block[c_off]);
+                                },
+                                _ -> {
+                                    // Subsampled 3-component image: store full-res Y in channel 0,
+                                    // and pack subsampled Cb/Cr in channels 1/2 at the tail of rgba_out
+                                    // for pass-2 triangle fancy upsampling.
+                                    rgba_out[dst] = y_val;
+                                    let h_sub: bool8 = state.max_h == 2u8;
+                                    let v_sub: bool8 = state.max_v == 2u8;
+                                    let write_chroma: bool8 = (!h_sub || (px & 1u64) == 0) && (!v_sub || (py & 1u64) == 0);
+                                    match write_chroma {
+                                        true -> {
+                                            let cw: u64 = match h_sub {
+                                                true -> (width_u64 + 1) >> 1u64,
+                                                false -> width_u64
+                                            };
+                                            let ch: u64 = match v_sub {
+                                                true -> (height_u64 + 1) >> 1u64,
+                                                false -> height_u64
+                                            };
+                                            let total_px: u64 = width_u64 * height_u64;
+                                            let c_total: u64 = cw * ch;
+                                            let cx: u64 = match h_sub {
+                                                true -> gx >> 1u64,
+                                                false -> gx
+                                            };
+                                            let cy: u64 = match v_sub {
+                                                true -> gy >> 1u64,
+                                                false -> gy
+                                            };
+                                            let c_off: u64 = (
+                                                (
+                                                    match v_sub {
+                                                        true -> py >> 1u64,
+                                                        false -> py
+                                                    }
+                                                ) & 7u64
+                                            ) * 8 + (
+                                                (
+                                                    match h_sub {
+                                                        true -> px >> 1u64,
+                                                        false -> px
+                                                    }
+                                                ) & 7u64
+                                            );
+                                            match c_total <= total_px && cx < cw && cy < ch {
+                                                true -> {
+                                                    let c_dst: u64 = (total_px - c_total + cy * cw + cx) * 4;
+                                                    match c_dst <= rgba_out.length && rgba_out.length - c_dst >= 4 {
+                                                        true -> {
+                                                            rgba_out[c_dst + 1] = cb_block[c_off];
+                                                            rgba_out[c_dst + 2] = cr_block[c_off];
+                                                        },
+                                                        false -> {}
+                                                    }
+                                                },
+                                                false -> {}
+                                            }
+                                        },
+                                        false -> {}
+                                    }
+                                }
+                            }
+                        },
+                        false -> {}
+                    }
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+    transition more {
+        true -> write_mcu_pixels(state, is_rgb, y_blocks, cb_block, cr_block, mcu_x, mcu_y, mcu_w, mcu_total, rgba_out, pixel + 1),
+        false -> {}
+    }
+}
+
+machine load_chroma_row(
+    rgba_out: @[u8],
+    chroma_base: u64,
+    cw: u64,
+    cy: u64,
+    cb_row: @mutable [u8],
+    cr_row: @mutable [u8],
+    col: u64
+)
+    requires cw <= 4096, cy <= 4096, cb_row.length == 4096, cr_row.length == 4096, col <= cw
+    terminates by cw - col
+    reaches none
+{
+    let more: bool8 = col < cw;
+    match more {
+        true -> {
+            let slot_off: u64 = cy * cw + col;
+            match chroma_base <= 1048576 && slot_off <= 1048576 {
+                true -> {
+                    let byte_off: u64 = (chroma_base + slot_off) * 4;
+                    match byte_off <= rgba_out.length && rgba_out.length - byte_off >= 4 {
+                        true -> {
+                            cb_row[col] = rgba_out[byte_off + 1];
+                            cr_row[col] = rgba_out[byte_off + 2];
+                        },
+                        false -> {}
+                    }
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+    transition more {
+        true -> load_chroma_row(rgba_out, chroma_base, cw, cy, cb_row, cr_row, col + 1),
+        false -> {}
+    }
+}
+
+machine copy_row(
+    src: @[u8],
+    dst: @mutable [u8],
+    len: u64,
+    col: u64
+)
+    requires src.length == 4096, dst.length == 4096, len <= 4096, col <= len
+    terminates by len - col
+    reaches none
+{
+    let more: bool8 = col < len;
+    match more {
+        true -> {
+            dst[col] = src[col];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_row(src, dst, len, col + 1),
+        false -> {}
+    }
+}
+
+machine upsample_sample_422(
+    row: @[u8],
+    cw: u64,
+    gx: u64
+) -> u8
+    requires row.length == 4096, cw > 0, cw <= 4096, gx <= 4096
+    reaches none
+{
+    let cx: u64 = gx >> 1u64;
+    let out: u8 = match cx >= cw {
+        true -> row[cw - 1],
+        false ->
+            match (gx & 1u64) == 0 {
+                true ->
+                    match cx > 0 {
+                        true -> (((row[cx] as u32) * 3u32 + (row[cx - 1] as u32) + 1u32) >> 2u32) as u8,
+                        false -> row[0]
+                    },
+                false -> {
+                    let cx_r: u64 = match cx + 1 < cw {
+                        true -> cx + 1,
+                        false -> cw - 1
+                    };
+                    (((row[cx] as u32) * 3u32 + (row[cx_r] as u32) + 2u32) >> 2u32) as u8
+                }
+            }
+    };
+    out
+}
+
+machine upsample_sample_420(
+    cur: @[u8],
+    other: @[u8],
+    cw: u64,
+    gx: u64
+) -> u8
+    requires cur.length == 4096, other.length == 4096, cw > 0, cw <= 4096, gx <= 4096
+    reaches none
+{
+    let cx: u64 = gx >> 1u64;
+    let out: u8 = match cx >= cw {
+        true -> (((cur[cw - 1] as u32) * 3u32 + (other[cw - 1] as u32) + 2u32) >> 2u32) as u8,
+        false -> {
+            let v_cur: u32 = (cur[cx] as u32) * 3u32 + (other[cx] as u32);
+            match (gx & 1u64) == 0 {
+                true ->
+                    match cx > 0 {
+                        true -> {
+                            let v_left: u32 = (cur[cx - 1] as u32) * 3u32 + (other[cx - 1] as u32);
+                            ((v_cur * 3u32 + v_left + 8u32) >> 4u32) as u8
+                        },
+                        false -> ((v_cur * 4u32 + 8u32) >> 4u32) as u8
+                    },
+                false -> {
+                    let cx_r: u64 = match cx + 1 < cw {
+                        true -> cx + 1,
+                        false -> cw - 1
+                    };
+                    let v_right: u32 = (cur[cx_r] as u32) * 3u32 + (other[cx_r] as u32);
+                    ((v_cur * 3u32 + v_right + 7u32) >> 4u32) as u8
+                }
+            }
+        }
+    };
+    out
+}
+
+machine upsample_write_row(
+    rgba_out: @mutable [u8],
+    width: u64,
+    gy: u64,
+    h_sub: bool8,
+    v_sub: bool8,
+    cw: u64,
+    is_rgb: bool8,
+    cur_cb: @[u8],
+    other_cb: @[u8],
+    cur_cr: @[u8],
+    other_cr: @[u8],
+    gx: u64
+)
+    requires width <= 4096, gy < 4096, cw > 0, cw <= 4096, cur_cb.length == 4096, other_cb.length == 4096, cur_cr.length == 4096, other_cr.length == 4096, gx <= width
+    terminates by width - gx
+    reaches none
+{
+    let more: bool8 = gx < width;
+    match more {
+        true -> {
+            let dst: u64 = (gy * width + gx) * 4;
+            match dst <= rgba_out.length && rgba_out.length - dst >= 4 {
+                true -> {
+                    let y_val: u8 = rgba_out[dst];
+                    let cb_val: u8 = match {
+                        h_sub && v_sub -> upsample_sample_420(cur_cb, other_cb, cw, gx),
+                        h_sub -> upsample_sample_422(cur_cb, cw, gx),
+                        _ -> (((cur_cb[gx] as u32) * 3u32 + (other_cb[gx] as u32) + 2u32) >> 2u32) as u8
+                    };
+                    let cr_val: u8 = match {
+                        h_sub && v_sub -> upsample_sample_420(cur_cr, other_cr, cw, gx),
+                        h_sub -> upsample_sample_422(cur_cr, cw, gx),
+                        _ -> (((cur_cr[gx] as u32) * 3u32 + (other_cr[gx] as u32) + 2u32) >> 2u32) as u8
+                    };
+                    write_rgb_pixel(rgba_out, dst, is_rgb, y_val, cb_val, cr_val);
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+    transition more {
+        true -> upsample_write_row(rgba_out, width, gy, h_sub, v_sub, cw, is_rgb, cur_cb, other_cb, cur_cr, other_cr, gx + 1),
+        false -> {}
+    }
+}
+
+machine upsample_rows_loop(
+    rgba_out: @mutable [u8],
+    width: u64,
+    height: u64,
+    h_sub: bool8,
+    v_sub: bool8,
+    cw: u64,
+    ch: u64,
+    chroma_base: u64,
+    is_rgb: bool8,
+    prev_cb: @mutable [u8],
+    cur_cb: @mutable [u8],
+    next_cb: @mutable [u8],
+    prev_cr: @mutable [u8],
+    cur_cr: @mutable [u8],
+    next_cr: @mutable [u8],
+    gy: u64
+)
+    requires width <= 4096, height <= 4096, cw > 0, cw <= 4096, ch > 0, ch <= 4096, prev_cb.length == 4096, cur_cb.length == 4096, next_cb.length == 4096, prev_cr.length == 4096, cur_cr.length == 4096, next_cr.length == 4096, gy <= height
+    terminates by height - gy
+    reaches none
+{
+    let more: bool8 = gy < height;
+    match more {
+        true -> {
+            match !v_sub {
+                true -> {
+                    load_chroma_row(@rgba_out[..], chroma_base, cw, gy, cur_cb, cur_cr, 0);
+                    upsample_write_row(rgba_out, width, gy, h_sub, false, cw, is_rgb, @cur_cb[..], @cur_cb[..], @cur_cr[..], @cur_cr[..], 0);
+                },
+                false -> {
+                    match gy > 0 && (gy & 1u64) == 0 {
+                        true -> {
+                            copy_row(@cur_cb[..], prev_cb, cw, 0);
+                            copy_row(@cur_cr[..], prev_cr, cw, 0);
+                            copy_row(@next_cb[..], cur_cb, cw, 0);
+                            copy_row(@next_cr[..], cur_cr, cw, 0);
+                            let cy: u64 = gy >> 1u64;
+                            let next_cy: u64 = match cy + 1 < ch {
+                                true -> cy + 1,
+                                false -> ch - 1
+                            };
+                            load_chroma_row(@rgba_out[..], chroma_base, cw, next_cy, next_cb, next_cr, 0);
+                        },
+                        false -> {}
+                    };
+                    match (gy & 1u64) == 0 {
+                        true -> upsample_write_row(rgba_out, width, gy, h_sub, true, cw, is_rgb, @cur_cb[..], @prev_cb[..], @cur_cr[..], @prev_cr[..], 0),
+                        false -> upsample_write_row(rgba_out, width, gy, h_sub, true, cw, is_rgb, @cur_cb[..], @next_cb[..], @cur_cr[..], @next_cr[..], 0)
+                    }
+                }
+            }
+        },
+        false -> {}
+    };
+    transition more {
+        true ->
+            upsample_rows_loop(rgba_out, width, height, h_sub, v_sub, cw, ch, chroma_base, is_rgb, prev_cb, cur_cb, next_cb, prev_cr, cur_cr, next_cr, gy + 1),
+        false -> {}
+    }
+}
+
+machine finish_subsampled_rgb(
+    state: @JpegState,
+    is_rgb: bool8,
+    rgba_out: @mutable [u8]
+)
+    reaches none
+{
+    let width: u64 = state.width as u64;
+    let height: u64 = state.height as u64;
+    let h_sub: bool8 = state.max_h == 2u8;
+    let v_sub: bool8 = state.max_v == 2u8;
+    match state.num_components == 3u8 && (h_sub || v_sub) && width > 0 && height > 0 && width <= 4096 && height <= 4096 {
+        true -> {
+            let cw: u64 = match h_sub {
+                true -> (width + 1) >> 1u64,
+                false -> width
+            };
+            let ch: u64 = match v_sub {
+                true -> (height + 1) >> 1u64,
+                false -> height
+            };
+            let total_px: u64 = width * height;
+            let c_total: u64 = cw * ch;
+            match cw > 0 && cw <= 4096 && ch > 0 && ch <= 4096 && c_total <= total_px {
+                true -> {
+                    let chroma_base: u64 = total_px - c_total;
+                    mutable prev_cb: [u8; 4096];
+                    mutable cur_cb: [u8; 4096];
+                    mutable next_cb: [u8; 4096];
+                    mutable prev_cr: [u8; 4096];
+                    mutable cur_cr: [u8; 4096];
+                    mutable next_cr: [u8; 4096];
+                    match v_sub {
+                        true -> {
+                            load_chroma_row(@rgba_out[..], chroma_base, cw, 0, @mutable cur_cb[..], @mutable cur_cr[..], 0);
+                            copy_row(@cur_cb[..], @mutable prev_cb[..], cw, 0);
+                            copy_row(@cur_cr[..], @mutable prev_cr[..], cw, 0);
+                            let row1: u64 = match ch > 1 {
+                                true -> 1,
+                                false -> 0
+                            };
+                            load_chroma_row(@rgba_out[..], chroma_base, cw, row1, @mutable next_cb[..], @mutable next_cr[..], 0);
+                        },
+                        false -> {}
+                    };
+                    upsample_rows_loop(
+                        rgba_out,
+                        width,
+                        height,
+                        h_sub,
+                        v_sub,
+                        cw,
+                        ch,
+                        chroma_base,
+                        is_rgb,
+                        @mutable prev_cb[..],
+                        @mutable cur_cb[..],
+                        @mutable next_cb[..],
+                        @mutable prev_cr[..],
+                        @mutable cur_cr[..],
+                        @mutable next_cr[..],
+                        0
+                    );
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+}
+
+machine decode_scan_order_loop(
+    input: @[u8],
+    reader: @mutable BitReader,
+    state: @JpegState,
+    scan_order: @[u8],
+    ns: u64,
+    slot: u64,
+    dc_pred: @mutable [i64],
+    y_blocks: @mutable [u8],
+    cb_block: @mutable [u8],
+    cr_block: @mutable [u8]
+) -> Status
+    requires scan_order.length == 3, ns <= 3, slot <= ns, dc_pred.length == 3, y_blocks.length == 256, cb_block.length == 64, cr_block.length == 64
+    terminates by ns - slot
+    reaches none
+{
+    let st: Status = match slot == ns {
+        true -> Status::Ok,
+        false -> {
+            let comp_idx: u64 = scan_order[slot] as u64;
+            match comp_idx >= 3 {
+                true -> Status::Invalid,
+                false -> {
+                    let comp: Component = state.components[comp_idx];
+                    let blk_count: u64 = (comp.h_samp as u64) * (comp.v_samp as u64);
+                    let step_st: Status = match {
+                        comp_idx == 0 && blk_count <= 4 -> decode_comp_blocks(input, reader, state, 0, dc_pred, y_blocks, blk_count, 0),
+                        comp_idx == 1 && blk_count == 1 -> decode_block(input, reader, state, 1, dc_pred, cb_block),
+                        comp_idx == 2 && blk_count == 1 -> decode_block(input, reader, state, 2, dc_pred, cr_block),
+                        _ -> Status::Invalid
+                    };
+                    match step_st {
+                        Status::Ok -> decode_scan_order_loop(input, reader, state, scan_order, ns, slot + 1, dc_pred, y_blocks, cb_block, cr_block),
+                        other -> other
+                    }
+                }
+            }
+        }
+    };
+    st
+}
+
+machine decode_mcus(
+    input: @[u8],
+    reader: @mutable BitReader,
+    state: @JpegState,
+    scan_order: @[u8],
+    is_rgb: bool8,
+    mcus_x: u64,
+    total_mcus: u64,
+    mcu_index: u64,
+    dc_pred: @mutable [i64],
+    restart_todo: u64,
+    next_rst: u8,
+    rgba_out: @mutable [u8]
+) -> Status
+    requires scan_order.length == 3, dc_pred.length == 3, state.max_h >= 1u8, state.max_h <= 2u8, state.max_v >= 1u8, state.max_v <= 2u8, state.width <= 4096, state.height <= 4096, mcus_x > 0, mcus_x <= 512, total_mcus <= 262144, mcu_index <= total_mcus
+    terminates by total_mcus - mcu_index
+    reaches none
+{
+    let st: Status = match mcu_index == total_mcus {
+        true -> Status::Ok,
+        false -> {
+            let mx: u64 = mcu_index % mcus_x;
+            let my: u64 = mcu_index / mcus_x;
+            let ns: u64 = state.num_components as u64;
+            match {
+                my > 512 -> Status::Limit,
+                ns > 3 -> Status::Invalid,
+                _ -> {
+                    let need_restart: bool8 = state.restart_interval > 0u16 && restart_todo == 0 && mcu_index > 0;
+                    let rst_ok: bool8 = match need_restart {
+                        false -> true,
+                        true -> {
+                            reader.bit_buf = 0u32;
+                            reader.bit_count = 0u8;
+                            reader.hit_marker = false;
+                            reader.eof = false;
+                            match reader.pos <= input.length {
+                                false -> false,
+                                true ->
+                                    match read_marker(input, reader.pos) {
+                                        MarkerResult::Invalid -> false,
+                                        MarkerResult::Ready { marker, next_pos } ->
+                                            match marker == (0xd0u8 + (next_rst & 7u8)) {
+                                                true -> {
+                                                    reader.pos = next_pos;
+                                                    dc_pred[0] = 0i64;
+                                                    dc_pred[1] = 0i64;
+                                                    dc_pred[2] = 0i64;
+                                                    true
+                                                },
+                                                false -> false
+                                            }
+                                    }
+                            }
+                        }
+                    };
+                    match !rst_ok {
+                        true -> Status::Invalid,
+                        false -> {
+                            let cur_rst_todo: u64 = match need_restart {
+                                true -> state.restart_interval as u64,
+                                false -> restart_todo
+                            };
+                            let cur_next_rst: u8 = match need_restart {
+                                true -> ((next_rst & 7u8) + 1u8) & 7u8,
+                                false -> next_rst & 7u8
+                            };
+                            mutable y_blocks: [u8; 256];
+                            mutable cb_block: [u8; 64];
+                            mutable cr_block: [u8; 64];
+                            match decode_scan_order_loop(
+                                    input,
+                                    reader,
+                                    state,
+                                    scan_order,
+                                    ns,
+                                    0,
+                                    dc_pred,
+                                    @mutable y_blocks[..],
+                                    @mutable cb_block[..],
+                                    @mutable cr_block[..]
+                                ) {
+                                Status::Ok -> {
+                                    let mcu_w: u64 = (state.max_h as u64) * 8;
+                                    let mcu_total: u64 = mcu_w * (state.max_v as u64) * 8;
+                                    write_mcu_pixels(state, is_rgb, @y_blocks[..], @cb_block[..], @cr_block[..], mx, my, mcu_w, mcu_total, rgba_out, 0);
+                                    let next_todo: u64 = match cur_rst_todo > 0 {
+                                        true -> cur_rst_todo - 1,
+                                        false -> 0
+                                    };
+                                    decode_mcus(
+                                        input,
+                                        reader,
+                                        state,
+                                        scan_order,
+                                        is_rgb,
+                                        mcus_x,
+                                        total_mcus,
+                                        mcu_index + 1,
+                                        dc_pred,
+                                        next_todo,
+                                        cur_next_rst,
+                                        rgba_out
+                                    )
+                                },
+                                other -> other
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    st
+}
+
+machine parse_app_segment(
+    input: @[u8],
+    marker: u8,
+    payload_pos: u64,
+    seg_end: u64,
+    state: @mutable JpegState
+)
+    requires payload_pos <= seg_end, seg_end <= input.length
+    reaches none
+{
+    let payload_len: u64 = seg_end - payload_pos;
+    match {
+        marker == 0xe0u8 && payload_len >= 5 && @input[payload_pos..payload_pos + 5] == "JFIF\0" -> {
+            state.has_jfif = true;
+        },
+        marker == 0xeeu8 && payload_len >= 12 && @input[payload_pos..payload_pos + 5] == "Adobe" -> {
+            state.has_adobe = true;
+            state.adobe_transform = input[payload_pos + 11];
+        },
+        _ -> {}
+    };
+}
+
+machine is_rgb_colorspace(
+    state: @JpegState
+) -> bool8
+    reaches none
+{
+    let rgb: bool8 = match {
+        state.num_components != 3u8 -> false,
+        state.has_adobe -> state.adobe_transform == 0u8,
+        state.has_jfif -> false,
+        state.components[0].id == 82u8 && state.components[1].id == 71u8 && state.components[2].id == 66u8 -> true,
+        _ -> false
+    };
+    rgb
+}
+
+machine decode_markers(
+    input: @[u8],
+    pos: u64,
+    state: @mutable JpegState,
+    rgba_out: @mutable [u8],
+    decoded_scan: bool8
+) -> DecodeResult
+    requires pos <= input.length
+    terminates by input.length - pos
+    reaches none
+{
+    let res: DecodeResult = match read_marker(input, pos) {
+        MarkerResult::Invalid -> DecodeResult::Invalid,
+        MarkerResult::Ready { marker, next_pos } ->
+            match {
+                next_pos <= pos || next_pos > input.length -> DecodeResult::Invalid,
+                // EOI
+                marker == 0xd9u8 ->
+                    match decoded_scan && state.has_sof && state.width <= MAX_DIMENSION && state.height <= MAX_DIMENSION {
+                        true -> DecodeResult::Ready {
+                                width: state.width,
+                                height: state.height,
+                                rgba_length: (state.width as u64) * (state.height as u64) * 4
+                            },
+                        false -> DecodeResult::Invalid
+                    },
+                // Standalone TEM or unexpected SOI/RST in header loop
+                marker == 0x01u8 -> decode_markers(input, next_pos, state, rgba_out, decoded_scan),
+                marker == 0xd8u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) -> DecodeResult::Invalid,
+                // Unsupported SOF / arithmetic / hierarchical markers
+                marker == 0xc1u8 || marker == 0xc2u8 || marker == 0xc3u8 || marker == 0xc5u8 || marker == 0xc6u8 || marker == 0xc7u8 || marker == 0xc9u8 || marker == 0xcau8 || marker == 0xcbu8 || marker == 0xccu8 || marker == 0xcdu8 || marker == 0xceu8 || marker == 0xcfu8 || marker == 0xdcu8 || marker == 0xdeu8 || marker == 0xdfu8 ->
+                    DecodeResult::Unsupported,
+                // All remaining markers carry a 2-byte big-endian length (including the 2 length bytes).
+                input.length - next_pos < 2 -> DecodeResult::Invalid,
+                _ -> {
+                    let seg_len: u64 = read_be16(input, next_pos) as u64;
+                    match seg_len < 2 || seg_len > input.length - next_pos {
+                        true -> DecodeResult::Invalid,
+                        false -> {
+                            let payload_pos: u64 = next_pos + 2;
+                            let seg_end: u64 = next_pos + seg_len;
+                            let payload: @[u8] = @input[payload_pos..seg_end];
+                            match {
+                                // DQT
+                                marker == 0xdbu8 ->
+                                    match parse_dqt_loop(input, payload_pos, seg_end, state) {
+                                        Status::Ok -> decode_markers(input, seg_end, state, rgba_out, decoded_scan),
+                                        Status::Unsupported -> DecodeResult::Unsupported,
+                                        Status::Limit -> DecodeResult::Limit,
+                                        Status::Invalid -> DecodeResult::Invalid
+                                    },
+                                // DHT
+                                marker == 0xc4u8 ->
+                                    match parse_dht_loop(input, payload_pos, seg_end, state) {
+                                        Status::Ok -> decode_markers(input, seg_end, state, rgba_out, decoded_scan),
+                                        Status::Unsupported -> DecodeResult::Unsupported,
+                                        Status::Limit -> DecodeResult::Limit,
+                                        Status::Invalid -> DecodeResult::Invalid
+                                    },
+                                // DRI
+                                marker == 0xddu8 ->
+                                    match payload.length != 2 {
+                                        true -> DecodeResult::Invalid,
+                                        false -> {
+                                            state.restart_interval = read_be16(payload, 0);
+                                            decode_markers(input, seg_end, state, rgba_out, decoded_scan)
+                                        }
+                                    },
+                                // SOF0 (Baseline Sequential DCT)
+                                marker == 0xc0u8 ->
+                                    match parse_sof0(input, payload_pos, seg_end, state) {
+                                        Status::Ok -> decode_markers(input, seg_end, state, rgba_out, decoded_scan),
+                                        Status::Unsupported -> DecodeResult::Unsupported,
+                                        Status::Limit -> DecodeResult::Limit,
+                                        Status::Invalid -> DecodeResult::Invalid
+                                    },
+                                // APP0..APP15 and COM
+                                (marker >= 0xe0u8 && marker <= 0xefu8) || marker == 0xfeu8 -> {
+                                    parse_app_segment(input, marker, payload_pos, seg_end, state);
+                                    decode_markers(input, seg_end, state, rgba_out, decoded_scan)
+                                },
+                                // SOS (Start of Scan)
+                                marker == 0xdau8 ->
+                                    match {
+                                        !state.has_sof -> DecodeResult::Invalid,
+                                        decoded_scan -> DecodeResult::Unsupported,
+                                        payload.length < 4 -> DecodeResult::Invalid,
+                                        _ -> {
+                                            let ns: u8 = payload[0];
+                                            match {
+                                                ns == 0u8 || ns > 3u8 || ns > state.num_components -> DecodeResult::Invalid,
+                                                ns != state.num_components -> DecodeResult::Unsupported,
+                                                payload.length != 4 + (ns as u64) * 2 -> DecodeResult::Invalid,
+                                                _ -> {
+                                                    let tail_off: u64 = 1 + (ns as u64) * 2;
+                                                    let ss: u8 = payload[tail_off];
+                                                    let se: u8 = payload[tail_off + 1];
+                                                    let ahal: u8 = payload[tail_off + 2];
+                                                    match ss != 0u8 || se != 63u8 || ahal != 0u8 {
+                                                        true -> DecodeResult::Unsupported,
+                                                        false -> {
+                                                            mutable scan_order: [u8; 3];
+                                                            mutable seen: [bool8; 3];
+                                                            match parse_sos_components(
+                                                                    payload,
+                                                                    1,
+                                                                    payload.length,
+                                                                    ns as u64,
+                                                                    0,
+                                                                    state,
+                                                                    @mutable scan_order[..],
+                                                                    @mutable seen[..]
+                                                                ) {
+                                                                Status::Invalid -> DecodeResult::Invalid,
+                                                                Status::Unsupported -> DecodeResult::Unsupported,
+                                                                Status::Limit -> DecodeResult::Limit,
+                                                                Status::Ok -> {
+                                                                    match {
+                                                                        state.max_h < 1u8 || state.max_h > 2u8 || state.max_v < 1u8 || state.max_v > 2u8 ->
+                                                                            DecodeResult::Invalid,
+                                                                        state.width == 0u32 || state.height == 0u32 -> DecodeResult::Invalid,
+                                                                        state.width > MAX_DIMENSION || state.height > MAX_DIMENSION -> DecodeResult::Limit,
+                                                                        _ -> {
+                                                                            let total_pixels: u64 = (state.width as u64) * (state.height as u64);
+                                                                            let needed: u64 = total_pixels * 4;
+                                                                            match total_pixels > MAX_PIXELS || rgba_out.length < needed {
+                                                                                true -> DecodeResult::Limit,
+                                                                                false -> {
+                                                                                    let mcu_w: u64 = (state.max_h as u64) * 8;
+                                                                                    let mcu_h: u64 = (state.max_v as u64) * 8;
+                                                                                    let mcus_x: u64 = ((state.width as u64) + mcu_w - 1) / mcu_w;
+                                                                                    let mcus_y: u64 = ((state.height as u64) + mcu_h - 1) / mcu_h;
+                                                                                    match mcus_x > 0 && mcus_x <= 512 && mcus_y > 0 && mcus_y <= 512 {
+                                                                                        false -> DecodeResult::Limit,
+                                                                                        true -> {
+                                                                                            let total_mcus: u64 = mcus_x * mcus_y;
+                                                                                            mutable reader: BitReader = BitReader {
+                                                                                                pos: seg_end,
+                                                                                                bit_buf: 0u32,
+                                                                                                bit_count: 0u8,
+                                                                                                hit_marker: false,
+                                                                                                marker: 0u8,
+                                                                                                eof: false
+                                                                                            };
+                                                                                            mutable dc_pred: [i64; 3];
+                                                                                            let is_rgb: bool8 = is_rgb_colorspace(state);
+                                                                                            match decode_mcus(
+                                                                                                    input,
+                                                                                                    @mutable reader,
+                                                                                                    state,
+                                                                                                    @scan_order[..],
+                                                                                                    is_rgb,
+                                                                                                    mcus_x,
+                                                                                                    total_mcus,
+                                                                                                    0,
+                                                                                                    @mutable dc_pred[..],
+                                                                                                    state.restart_interval as u64,
+                                                                                                    0u8,
+                                                                                                    rgba_out
+                                                                                                ) {
+                                                                                                Status::Ok -> {
+                                                                                                    finish_subsampled_rgb(state, is_rgb, rgba_out);
+                                                                                                    match reader.pos <= input.length && reader.pos > pos {
+                                                                                                        true ->
+                                                                                                            decode_markers(
+                                                                                                                input,
+                                                                                                                reader.pos,
+                                                                                                                state,
+                                                                                                                rgba_out,
+                                                                                                                true
+                                                                                                            ),
+                                                                                                        false -> DecodeResult::Invalid
+                                                                                                    }
+                                                                                                },
+                                                                                                Status::Unsupported -> DecodeResult::Unsupported,
+                                                                                                Status::Limit -> DecodeResult::Limit,
+                                                                                                Status::Invalid -> DecodeResult::Invalid
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                _ -> DecodeResult::Invalid
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    res
+}
+
+// Decode a Baseline Sequential DCT JPEG stream into tightly-packed RGBA8 pixels.
+public machine decode_rgba(
+    input: @[u8],
+    rgba_out: @mutable [u8]
+) -> DecodeResult
+    reaches none
+{
+    let res: DecodeResult = match input.length < 4 || input[0] != 0xffu8 || input[1] != 0xd8u8 {
+        true -> DecodeResult::Invalid,
+        false -> {
+            mutable state: JpegState;
+            decode_markers(input, 2, @mutable state, rgba_out, false)
+        }
+    };
+    res
+}
