@@ -292,7 +292,25 @@ line breaks (including blank lines), soft wrapping, and `inline-block`
 shrink-to-fit intrinsic widths in Ahem line layout
 ([lines.omg](../source/subsystems/layout/lines.omg) and
 [blocks.omg](../source/subsystems/layout/blocks.omg)); `break-spaces` and literal
-`\t` tabs inside `pre`/`pre-wrap` fail closed with exit 65. CSS Text Decoration
+`\t` tabs inside `pre`/`pre-wrap` fail closed with exit 65. CSS Text Level 3
+`text-transform` (`none`, `uppercase`, `lowercase`, `capitalize`),
+`letter-spacing` (`normal` or signed `<length>`, including `em`, `rem`, viewport
+units, and `calc()`), `word-spacing` (`normal` or signed `<length>`), and
+`text-indent` (signed `<length-percentage>`, including `%` against containing
+block content width and `calc()`) are inherited across cascade, `var()`, and
+`@supports` ([size.omg](../source/subsystems/css/size.omg),
+[declarations.omg](../source/subsystems/css/declarations.omg),
+[computed.omg](../source/subsystems/css/computed.omg)); Ahem layout applies all
+four properties across line breaking, `text-align`, `white-space`, and
+`inline-block`/table-cell intrinsic sizing (percentage `text-indent` contributes
+`0` to intrinsic widths), while DejaVu Sans Latin shaping applies ASCII
+`text-transform` in [collapse.omg](../source/subsystems/layout/collapse.omg).
+Unsupported values (`full-width`, percentage `letter-spacing`/`word-spacing`,
+`hanging`/`each-line`), non-ASCII bytes under non-`none` `text-transform`,
+non-positive Ahem character advance, negative Ahem space advance or effective
+`text-indent`, fractional Ahem spacing/indent pixels, and non-zero
+`letter-spacing`/`word-spacing`/`text-indent` on DejaVu Sans runs fail closed
+with exit 65. CSS Text Decoration
 Level 3 `text-decoration` shorthand, `text-decoration-line` (`none`, `underline`,
 `overline`, `line-through` combinations), `text-decoration-color` (including
 `currentcolor`), `text-decoration-style` (`solid`), and `text-decoration-skip-ink`

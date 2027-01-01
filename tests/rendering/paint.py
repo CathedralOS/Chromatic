@@ -1072,6 +1072,169 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65)
             self.assertEqual(refused.stdout, b"")
 
+    def test_css_text_spacing_indent_transform(self):
+        def paint_ahem(html):
+            result = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
+                         input=(DOCTYPE + html).encode(), stdout=PIPE, timeout=10)
+            result.check_returncode()
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(buf, x, y):
+            o = (y * WIDTH + x) * 3
+            return buf[o:o + 3]
+
+        BLACK = b"\x00\x00\x00"
+        GREEN = b"\x00\xff\x00"
+
+        # 1. letter-spacing (+4px, -4px, em/calc, wrapping, text-align: right/center)
+        ls = paint_ahem(
+            "<style>"
+            ":root{--ls:4px}"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            ".pos{width:60px;letter-spacing:var(--ls)}"
+            ".neg{width:100px;letter-spacing:-0.2em}"
+            ".rt{width:80px;text-align:right;letter-spacing:4px}"
+            ".ct{width:80px;text-align:center;letter-spacing:4px}"
+            ".ib{display:inline-block;letter-spacing:4px;background:#0f0}"
+            "</style>"
+            "<div class='pos'>ab cd</div>"
+            "<div class='neg'>ab</div>"
+            "<div class='rt'>ab</div>"
+            "<div class='ct'>ab</div>"
+            "<div style='width:200px'><div class='ib'>ab cd</div></div>"
+        )
+        # .pos: "ab" at y=0..20 (a=[0,20), gap=[20,24), b=[24,44)), wraps "cd" to y=20..40
+        self.assertEqual(px(ls, 19, 5), BLACK)
+        self.assertEqual(px(ls, 22, 5), WHITE)
+        self.assertEqual(px(ls, 24, 5), BLACK)
+        self.assertEqual(px(ls, 44, 5), WHITE)
+        self.assertEqual(px(ls, 24, 25), BLACK)
+        # .neg: -0.2em = -4px -> a=[0,20), b=[16,36), white at 36
+        self.assertEqual(px(ls, 35, 45), BLACK)
+        self.assertEqual(px(ls, 36, 45), WHITE)
+        # .rt: width=80, line_w=2*24=48, delta=32 -> a=[32,52), gap=[52,56), b=[56,76)
+        self.assertEqual(px(ls, 31, 65), WHITE)
+        self.assertEqual(px(ls, 32, 65), BLACK)
+        self.assertEqual(px(ls, 54, 65), WHITE)
+        self.assertEqual(px(ls, 75, 65), BLACK)
+        self.assertEqual(px(ls, 76, 65), WHITE)
+        # .ct: width=80, line_w=48, free/2=16 -> a=[16,36), b=[40,60)
+        self.assertEqual(px(ls, 15, 85), WHITE)
+        self.assertEqual(px(ls, 16, 85), BLACK)
+        self.assertEqual(px(ls, 59, 85), BLACK)
+        self.assertEqual(px(ls, 60, 85), WHITE)
+        # .ib: shrink-to-fit width = 5*24 = 120px (green/black up to 119, white at 120)
+        self.assertEqual(px(ls, 118, 105), GREEN)
+        self.assertEqual(px(ls, 120, 105), WHITE)
+
+        # 2. word-spacing (+10px, -10px, white-space: pre) and text-indent (px, %, wrap, pre, text-align)
+        wsti = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            ".ws{width:160px;word-spacing:10px}"
+            ".wspre{width:160px;white-space:pre;word-spacing:10px}"
+            ".ti{width:60px;text-indent:20px}"
+            ".tipct{width:80px;text-indent:25%}"
+            ".tipre{width:100px;white-space:pre;text-indent:20px}"
+            ".tirt{width:80px;text-align:right;text-indent:20px}"
+            ".tict{width:80px;text-align:center;text-indent:20px}"
+            ".ibti{display:inline-block;text-indent:20px;background:#0f0}"
+            ".ibpct{display:inline-block;text-indent:25%;background:#0f0}"
+            "</style>"
+            "<div class='ws'>a b c</div>"
+            "<div class='wspre'>a  b</div>"
+            "<div class='ti'>ab cd</div>"
+            "<div class='tipct'>a</div>"
+            "<div class='tipre'>a\nb</div>"
+            "<div class='tirt'>a</div>"
+            "<div class='tict'>a</div>"
+            "<div style='width:200px'><div class='ibti'>ab</div></div>"
+            "<div style='width:200px'><div class='ibpct'>ab</div></div>"
+        )
+        # .ws: a=[0,20), space=30, b=[50,70), space=30, c=[100,120)
+        self.assertEqual(px(wsti, 49, 5), WHITE)
+        self.assertEqual(px(wsti, 50, 5), BLACK)
+        self.assertEqual(px(wsti, 100, 5), BLACK)
+        # .wspre: "a  b" -> a=[0,20), 2 spaces=60, b=[80,100)
+        self.assertEqual(px(wsti, 79, 25), WHITE)
+        self.assertEqual(px(wsti, 80, 25), BLACK)
+        # .ti: line 1 a=[20,40), b=[40,60); wrapped line 2 c=[0,20), d=[20,40)
+        self.assertEqual(px(wsti, 19, 45), WHITE)
+        self.assertEqual(px(wsti, 20, 45), BLACK)
+        self.assertEqual(px(wsti, 0, 65), BLACK)
+        # .tipct: 25% of 80 = 20px -> a=[20,40)
+        self.assertEqual(px(wsti, 19, 85), WHITE)
+        self.assertEqual(px(wsti, 20, 85), BLACK)
+        # .tipre: line 1 a=[20,40), hard-break line 2 b=[0,20)
+        self.assertEqual(px(wsti, 19, 105), WHITE)
+        self.assertEqual(px(wsti, 20, 105), BLACK)
+        self.assertEqual(px(wsti, 0, 125), BLACK)
+        # .tirt: width=80, indent=20, a=20 -> line_w=40, delta=40 -> a=[60,80)
+        self.assertEqual(px(wsti, 59, 145), WHITE)
+        self.assertEqual(px(wsti, 60, 145), BLACK)
+        # .tict: width=80, indent=20, a=20 -> free/2=20 -> a=[40,60)
+        self.assertEqual(px(wsti, 39, 165), WHITE)
+        self.assertEqual(px(wsti, 40, 165), BLACK)
+        self.assertEqual(px(wsti, 60, 165), WHITE)
+        # .ibti: intrinsic width = 20 + 40 = 60px (green at x=5, black at x=25, white at x=60)
+        self.assertEqual(px(wsti, 5, 185), GREEN)
+        self.assertEqual(px(wsti, 25, 185), BLACK)
+        self.assertEqual(px(wsti, 60, 185), WHITE)
+        # .ibpct: % contributes 0 to intrinsic width -> box width = 40px, indent = 25% of 40 = 10px -> green [0,10), black [10,50)
+        self.assertEqual(px(wsti, 5, 205), GREEN)
+        self.assertEqual(px(wsti, 10, 205), BLACK)
+        self.assertEqual(px(wsti, 45, 205), BLACK)
+
+        # 3. text-transform: uppercase, lowercase, capitalize + inheritance
+        # In Ahem, lowercase 'p' only paints descender y=16..20 (y=5 is white), while uppercase 'P' paints full y=0..20!
+        tt = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            ".up{text-transform:uppercase}"
+            ".lo{text-transform:lowercase}"
+            ".cap{text-transform:capitalize}"
+            ".reset{text-transform:none}"
+            "</style>"
+            "<div class='up'><div>p</div></div>"
+            "<div class='lo'>P</div>"
+            "<div class='cap'>p&amp;p 1p pp</div>"
+            "<div class='up'><div class='reset'>p</div></div>"
+        )
+        # Inherited uppercase 'p' -> 'P': black at y=5
+        self.assertEqual(px(tt, 10, 5), BLACK)
+        # Lowercase 'P' -> 'p': white at y=25, black descender at y=38
+        self.assertEqual(px(tt, 10, 25), WHITE)
+        self.assertEqual(px(tt, 10, 38), BLACK)
+        # Capitalize "p&p 1p pp" -> "P&P 1p Pp":
+        # glyph 0 'P' (x=0..20) black at y=45; glyph 2 'P' (x=40..60) black at y=45;
+        # glyph 4 'p' in "1p" (x=100..120) stays lowercase (white at y=45, black at y=58);
+        # glyph 5 'P' in "Pp" (x=140..160) black at y=45; glyph 6 'p' (x=160..180) white at y=45
+        self.assertEqual(px(tt, 10, 45), BLACK)
+        self.assertEqual(px(tt, 50, 45), BLACK)
+        self.assertEqual(px(tt, 110, 45), WHITE)
+        self.assertEqual(px(tt, 110, 58), BLACK)
+        self.assertEqual(px(tt, 150, 45), BLACK)
+        self.assertEqual(px(tt, 170, 45), WHITE)
+        # Reset to none: 'p' stays lowercase (white at y=65, black at y=78)
+        self.assertEqual(px(tt, 10, 65), WHITE)
+        self.assertEqual(px(tt, 10, 78), BLACK)
+
+        # 4. Fail-closed refusals -> exit 65, zero output
+        for bad in [
+            "<div style='font:20px/20px Ahem;text-transform:full-width'>a</div>",
+            "<div style='font:20px/20px Ahem;letter-spacing:10%'>a</div>",
+            "<div style='font:20px/20px Ahem;word-spacing:5%'>a</div>",
+            "<div style='font:20px/20px Ahem;text-indent:20px hanging'>a</div>",
+            "<div style='font:20px/20px Ahem;letter-spacing:-20px'>ab</div>",
+            "<div style='font:20px/20px Ahem;word-spacing:-21px'>a b</div>",
+            "<div style='font:20px/20px Ahem;text-indent:-20px'>a</div>",
+            "<div style='font:20px/20px Ahem;letter-spacing:0.5px'>ab</div>",
+        ]:
+            refused = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
+                          input=(DOCTYPE + bad).encode(), stdout=PIPE, timeout=10)
+            self.assertEqual(refused.returncode, 65)
+            self.assertEqual(refused.stdout, b"")
+
     def test_css_table_layout(self):
         def paint_ahem(html):
             result = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
