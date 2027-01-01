@@ -21,6 +21,20 @@ public const MAX_COLL_ITERS: u64 = 32;
 public const MAX_SYMBOLS: u64 = 128;
 public const MAX_SYMBOL_UNITS: u64 = 2048;
 public const MAX_CLASS_FIELDS: u64 = 256;
+public const MAX_PRIV_DESCS: u64 = 128;
+public const MAX_PRIV_SLOTS: u64 = 256;
+public const MAX_PRIV_BRANDS: u64 = 128;
+
+public const PRIV_FIELD: u8 = 1;
+public const PRIV_METHOD: u8 = 2;
+public const PRIV_GETTER: u8 = 3;
+public const PRIV_SETTER: u8 = 4;
+public const PRIV_GETSET: u8 = 5;
+
+public const PRIV_TARGET_OBJ: u8 = 1;
+public const PRIV_TARGET_ARR: u8 = 2;
+public const PRIV_TARGET_FN: u8 = 3;
+public const PRIV_TARGET_RE: u8 = 4;
 
 public const SYM_ITERATOR: u64 = 0;
 public const SYM_TO_STRING_TAG: u64 = 1;
@@ -111,6 +125,7 @@ public data FuncMeta [copy] {
     is_derived_ctor: bool8;
     is_default_ctor: bool8;
     is_method: bool8;
+    has_priv_brand: bool8;
     has_proto_obj: bool8;
     proto_obj_id: u64;
     has_custom_proto: bool8;
@@ -132,6 +147,7 @@ public data FuncMeta [copy] {
 
 public data ClassFieldDesc [copy] {
     owner_fn_id: u64;
+    is_private: bool8;
     is_sym: bool8;
     sym_id: u64;
     key_start: u64;
@@ -143,6 +159,65 @@ public data ClassFieldDesc [copy] {
 public data ClassFieldResult [copy] {
     case Found(desc: ClassFieldDesc);
     case Missing;
+}
+
+public data PrivateDesc [copy] {
+    class_env: u64;
+    owner_fn_id: u64;
+    is_static: bool8;
+    kind: u8;
+    name_start: u64;
+    name_stop: u64;
+    method_or_get: |primitive|::Value;
+    setter: |primitive|::Value;
+}
+
+data PrivateSlot [copy] {
+    target_tag: u8;
+    target_id: u64;
+    owner_fn_id: u64;
+    name_start: u64;
+    name_stop: u64;
+    value: |primitive|::Value;
+}
+
+data PrivateBrand [copy] {
+    target_tag: u8;
+    target_id: u64;
+    owner_fn_id: u64;
+}
+
+public data PrivTarget [copy] {
+    valid: bool8;
+    tag: u8;
+    id: u64;
+}
+
+public data PrivDescResult [copy] {
+    case Found(desc: PrivateDesc);
+    case Missing;
+}
+
+public data PrivOpOutcome [copy] {
+    case Ready;
+    case TypeError;
+    case Limit;
+}
+
+public data PrivGetResult [copy] {
+    case Value(value: |primitive|::Value);
+    case Getter(getter: |primitive|::Value);
+    case TypeError;
+    case Unsupported;
+    case Limit;
+}
+
+public data PrivSetResult [copy] {
+    case Ready;
+    case Setter(setter: |primitive|::Value);
+    case TypeError;
+    case Unsupported;
+    case Limit;
 }
 
 data PropEntry [copy] {
@@ -213,6 +288,12 @@ public data Heap {
     bound_arg_used: u64;
     class_fields: [ClassFieldDesc; 256];
     class_field_count: u64;
+    priv_descs: [PrivateDesc; 128];
+    priv_desc_count: u64;
+    priv_slots: [PrivateSlot; 256];
+    priv_slot_count: u64;
+    priv_brands: [PrivateBrand; 128];
+    priv_brand_count: u64;
     coll_is_map: [bool8; 32];
     coll_sizes: [u64; 32];
     coll_count: u64;
@@ -3237,6 +3318,7 @@ machine blank_func_meta(
         is_derived_ctor: false,
         is_default_ctor: false,
         is_method: false,
+        has_priv_brand: false,
         has_proto_obj: false,
         proto_obj_id: 0,
         has_custom_proto: false,
@@ -3355,6 +3437,7 @@ public machine copy_heap_key(
 public machine add_class_field(
     heap: @mutable Heap,
     owner_fn_id: u64,
+    is_private: bool8,
     is_sym: bool8,
     sym_id: u64,
     key: @[u16],
@@ -3371,6 +3454,7 @@ public machine add_class_field(
                     let slot: u64 = heap.class_field_count;
                     heap.class_fields[slot] = ClassFieldDesc {
                         owner_fn_id: owner_fn_id,
+                        is_private: is_private,
                         is_sym: true,
                         sym_id: sym_id,
                         key_start: 0,
@@ -3397,6 +3481,7 @@ public machine add_class_field(
                                     let slot: u64 = heap.class_field_count;
                                     heap.class_fields[slot] = ClassFieldDesc {
                                         owner_fn_id: owner_fn_id,
+                                        is_private: is_private,
                                         is_sym: false,
                                         sym_id: 0,
                                         key_start: kstart,
@@ -3431,6 +3516,24 @@ public machine func_field_count(
         false -> 0
     };
     count
+}
+
+public machine func_has_priv_brand(
+    heap: @Heap,
+    fn_id: u64
+) -> bool8
+    reaches none
+{
+    fn_id < heap.funcs.length && heap.funcs[fn_id].initialized && heap.funcs[fn_id].has_priv_brand
+}
+
+public machine func_needs_instance_init(
+    heap: @Heap,
+    fn_id: u64
+) -> bool8
+    reaches none
+{
+    fn_id < heap.funcs.length && heap.funcs[fn_id].initialized && (heap.funcs[fn_id].field_count > 0 || heap.funcs[fn_id].has_priv_brand)
 }
 
 machine find_class_field_at(
@@ -6053,4 +6156,368 @@ public machine symbol_to_string(
         }
     };
     res
+}
+
+// --- ES2022 Private Class Elements (descriptors, instance brands, and slots) ---
+
+public machine alloc_type_error(
+    heap: @mutable Heap
+) -> AllocResult
+    reaches none
+{
+    let res: AllocResult = match alloc_object_with_proto(heap, Proto::TypeErrorProto) {
+        AllocResult::Limit -> AllocResult::Limit,
+        AllocResult::Ready { id } -> {
+            mark_object_error(heap, id);
+            AllocResult::Ready { id: id }
+        }
+    };
+    res
+}
+
+public machine value_priv_target(
+    val: |primitive|::Value
+) -> PrivTarget
+    reaches none
+{
+    let t: PrivTarget = match val {
+        |primitive|::Value::Object { id } -> PrivTarget { valid: true, tag: PRIV_TARGET_OBJ, id: id },
+        |primitive|::Value::Array { id } -> PrivTarget { valid: true, tag: PRIV_TARGET_ARR, id: id },
+        |primitive|::Value::Function { pc as _, env_id as _, id } -> PrivTarget { valid: true, tag: PRIV_TARGET_FN, id: id },
+        |primitive|::Value::RegExp { id } -> PrivTarget { valid: true, tag: PRIV_TARGET_RE, id: id },
+        _ -> PrivTarget { valid: false, tag: 0, id: 0 }
+    };
+    t
+}
+
+machine stored_key_equals(
+    heap: @Heap,
+    start: u64,
+    stop: u64,
+    key: @[u16]
+) -> bool8
+    reaches none
+{
+    let eq: bool8 = match start <= stop && stop <= heap.key_units.length && stop - start == key.length {
+        true -> units_eq(@heap.key_units[start..stop], key, 0),
+        false -> false
+    };
+    eq
+}
+
+machine find_priv_desc_idx(
+    heap: @Heap,
+    class_env: u64,
+    name: @[u16],
+    idx: u64,
+    limit: u64
+) -> u64
+    requires idx <= limit, limit <= heap.priv_descs.length
+    ensures result <= limit
+    terminates by limit - idx
+    reaches none
+{
+    let found: u64 = match idx == limit {
+        true -> limit,
+        false -> {
+            let d: PrivateDesc = heap.priv_descs[idx];
+            match d.class_env == class_env && stored_key_equals(heap, d.name_start, d.name_stop, name) {
+                true -> idx,
+                false -> find_priv_desc_idx(heap, class_env, name, idx + 1, limit)
+            }
+        }
+    };
+    found
+}
+
+public machine define_priv_desc(
+    heap: @mutable Heap,
+    class_env: u64,
+    owner_fn_id: u64,
+    is_static: bool8,
+    kind: u8,
+    name: @[u16],
+    method_or_get: |primitive|::Value,
+    setter: |primitive|::Value
+) -> Outcome
+    reaches none
+{
+    let count: u64 = heap.priv_desc_count;
+    let out: Outcome = match owner_fn_id >= heap.funcs.length || count > heap.priv_descs.length {
+        true -> Outcome::Limit,
+        false -> {
+            match !is_static && kind != PRIV_FIELD {
+                true -> {
+                    heap.funcs[owner_fn_id].has_priv_brand = true;
+                },
+                false -> {}
+            };
+            let existing: u64 = find_priv_desc_idx(@$heap, class_env, name, 0, count);
+            match existing < count {
+                true -> {
+                    let prev: PrivateDesc = heap.priv_descs[existing];
+                    match {
+                        prev.kind == PRIV_GETTER && kind == PRIV_SETTER -> {
+                            heap.priv_descs[existing].kind = PRIV_GETSET;
+                            heap.priv_descs[existing].setter = setter;
+                            Outcome::Ready
+                        },
+                        prev.kind == PRIV_SETTER && kind == PRIV_GETTER -> {
+                            heap.priv_descs[existing].kind = PRIV_GETSET;
+                            heap.priv_descs[existing].method_or_get = method_or_get;
+                            Outcome::Ready
+                        },
+                        _ -> Outcome::Unsupported
+                    }
+                },
+                false ->
+                    match count >= heap.priv_descs.length {
+                        true -> Outcome::Limit,
+                        false ->
+                            match store_key_units(heap, name) {
+                                AllocResult::Limit -> Outcome::Limit,
+                                AllocResult::Ready { id as kstart } ->
+                                    match kstart <= heap.key_units.length && name.length <= heap.key_units.length - kstart {
+                                        false -> Outcome::Limit,
+                                        true -> {
+                                            heap.priv_descs[count] = PrivateDesc {
+                                                class_env: class_env,
+                                                owner_fn_id: owner_fn_id,
+                                                is_static: is_static,
+                                                kind: kind,
+                                                name_start: kstart,
+                                                name_stop: kstart + name.length,
+                                                method_or_get: method_or_get,
+                                                setter: setter
+                                            };
+                                            heap.priv_desc_count = count + 1;
+                                            Outcome::Ready
+                                        }
+                                    }
+                            }
+                    }
+            }
+        }
+    };
+    out
+}
+
+public machine find_priv_desc_in_env(
+    heap: @Heap,
+    class_env: u64,
+    name: @[u16]
+) -> PrivDescResult
+    reaches none
+{
+    let count: u64 = heap.priv_desc_count;
+    let res: PrivDescResult = match count > heap.priv_descs.length {
+        true -> PrivDescResult::Missing,
+        false -> {
+            let idx: u64 = find_priv_desc_idx(heap, class_env, name, 0, count);
+            match idx < count {
+                true -> PrivDescResult::Found { desc: heap.priv_descs[idx] },
+                false -> PrivDescResult::Missing
+            }
+        }
+    };
+    res
+}
+
+machine find_priv_brand_idx(
+    heap: @Heap,
+    tag: u8,
+    id: u64,
+    owner_fn_id: u64,
+    idx: u64,
+    limit: u64
+) -> u64
+    requires idx <= limit, limit <= heap.priv_brands.length
+    ensures result <= limit
+    terminates by limit - idx
+    reaches none
+{
+    let found: u64 = match idx == limit {
+        true -> limit,
+        false -> {
+            let b: PrivateBrand = heap.priv_brands[idx];
+            match b.target_tag == tag && b.target_id == id && b.owner_fn_id == owner_fn_id {
+                true -> idx,
+                false -> find_priv_brand_idx(heap, tag, id, owner_fn_id, idx + 1, limit)
+            }
+        }
+    };
+    found
+}
+
+public machine has_priv_brand(
+    heap: @Heap,
+    target: |primitive|::Value,
+    owner_fn_id: u64
+) -> bool8
+    reaches none
+{
+    let t: PrivTarget = value_priv_target(target);
+    let count: u64 = heap.priv_brand_count;
+    let has: bool8 = match t.valid && count <= heap.priv_brands.length {
+        true -> find_priv_brand_idx(heap, t.tag, t.id, owner_fn_id, 0, count) < count,
+        false -> false
+    };
+    has
+}
+
+public machine add_priv_brand(
+    heap: @mutable Heap,
+    target: |primitive|::Value,
+    owner_fn_id: u64
+) -> PrivOpOutcome
+    reaches none
+{
+    let t: PrivTarget = value_priv_target(target);
+    let count: u64 = heap.priv_brand_count;
+    let out: PrivOpOutcome = match {
+        !t.valid -> PrivOpOutcome::TypeError,
+        count > heap.priv_brands.length -> PrivOpOutcome::Limit,
+        find_priv_brand_idx(@$heap, t.tag, t.id, owner_fn_id, 0, count) < count -> PrivOpOutcome::TypeError,
+        count >= heap.priv_brands.length -> PrivOpOutcome::Limit,
+        _ -> {
+            heap.priv_brands[count] = PrivateBrand { target_tag: t.tag, target_id: t.id, owner_fn_id: owner_fn_id };
+            heap.priv_brand_count = count + 1;
+            PrivOpOutcome::Ready
+        }
+    };
+    out
+}
+
+machine find_priv_slot_idx(
+    heap: @Heap,
+    tag: u8,
+    id: u64,
+    owner_fn_id: u64,
+    name: @[u16],
+    idx: u64,
+    limit: u64
+) -> u64
+    requires idx <= limit, limit <= heap.priv_slots.length
+    ensures result <= limit
+    terminates by limit - idx
+    reaches none
+{
+    let found: u64 = match idx == limit {
+        true -> limit,
+        false -> {
+            let s: PrivateSlot = heap.priv_slots[idx];
+            match s.target_tag == tag && s.target_id == id && s.owner_fn_id == owner_fn_id && stored_key_equals(heap, s.name_start, s.name_stop, name) {
+                true -> idx,
+                false -> find_priv_slot_idx(heap, tag, id, owner_fn_id, name, idx + 1, limit)
+            }
+        }
+    };
+    found
+}
+
+public machine has_priv_slot(
+    heap: @Heap,
+    target: |primitive|::Value,
+    owner_fn_id: u64,
+    name: @[u16]
+) -> bool8
+    reaches none
+{
+    let t: PrivTarget = value_priv_target(target);
+    let count: u64 = heap.priv_slot_count;
+    let has: bool8 = match t.valid && count <= heap.priv_slots.length {
+        true -> find_priv_slot_idx(heap, t.tag, t.id, owner_fn_id, name, 0, count) < count,
+        false -> false
+    };
+    has
+}
+
+public machine add_priv_slot_stored(
+    heap: @mutable Heap,
+    target: |primitive|::Value,
+    owner_fn_id: u64,
+    name_start: u64,
+    name_stop: u64,
+    val: |primitive|::Value
+) -> PrivOpOutcome
+    reaches none
+{
+    let t: PrivTarget = value_priv_target(target);
+    let count: u64 = heap.priv_slot_count;
+    let out: PrivOpOutcome = match {
+        !t.valid -> PrivOpOutcome::TypeError,
+        name_start > name_stop || name_stop > heap.key_units.length || count > heap.priv_slots.length -> PrivOpOutcome::Limit,
+        _ -> {
+            let existing: u64 = find_priv_slot_idx(@$heap, t.tag, t.id, owner_fn_id, @heap.key_units[name_start..name_stop], 0, count);
+            match {
+                existing < count -> PrivOpOutcome::TypeError,
+                count >= heap.priv_slots.length -> PrivOpOutcome::Limit,
+                _ -> {
+                    heap.priv_slots[count] = PrivateSlot {
+                        target_tag: t.tag,
+                        target_id: t.id,
+                        owner_fn_id: owner_fn_id,
+                        name_start: name_start,
+                        name_stop: name_stop,
+                        value: val
+                    };
+                    heap.priv_slot_count = count + 1;
+                    PrivOpOutcome::Ready
+                }
+            }
+        }
+    };
+    out
+}
+
+public machine get_priv_slot(
+    heap: @Heap,
+    target: |primitive|::Value,
+    owner_fn_id: u64,
+    name: @[u16]
+) -> PrivGetResult
+    reaches none
+{
+    let t: PrivTarget = value_priv_target(target);
+    let count: u64 = heap.priv_slot_count;
+    let res: PrivGetResult = match {
+        !t.valid -> PrivGetResult::TypeError,
+        count > heap.priv_slots.length -> PrivGetResult::Limit,
+        _ -> {
+            let idx: u64 = find_priv_slot_idx(heap, t.tag, t.id, owner_fn_id, name, 0, count);
+            match idx < count {
+                true -> PrivGetResult::Value { value: heap.priv_slots[idx].value },
+                false -> PrivGetResult::TypeError
+            }
+        }
+    };
+    res
+}
+
+public machine set_priv_slot(
+    heap: @mutable Heap,
+    target: |primitive|::Value,
+    owner_fn_id: u64,
+    name: @[u16],
+    val: |primitive|::Value
+) -> PrivOpOutcome
+    reaches none
+{
+    let t: PrivTarget = value_priv_target(target);
+    let count: u64 = heap.priv_slot_count;
+    let out: PrivOpOutcome = match {
+        !t.valid -> PrivOpOutcome::TypeError,
+        count > heap.priv_slots.length -> PrivOpOutcome::Limit,
+        _ -> {
+            let idx: u64 = find_priv_slot_idx(@$heap, t.tag, t.id, owner_fn_id, name, 0, count);
+            match idx < count {
+                true -> {
+                    heap.priv_slots[idx].value = val;
+                    PrivOpOutcome::Ready
+                },
+                false -> PrivOpOutcome::TypeError
+            }
+        }
+    };
+    out
 }

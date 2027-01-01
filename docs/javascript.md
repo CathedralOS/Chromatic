@@ -1334,7 +1334,28 @@ support nested ES6 array and object destructuring binding patterns:
     non-arrow functions and nested field initializers), `get`/`set` field
     modifiers, and unparenthesized comma initializers (`Invalid`); runtime
     `static ['prototype']` fields and Phase-1 TDZ reads fail closed as
-    `Unsupported`. Private class elements (`#x`) remain `Unsupported`.
+    `Unsupported`.
+  - ES2022 private class elements: class declarations and class expressions
+    support instance and static private fields (`#x = expr;`, `#y;`,
+    `static #s = expr;`, `static #s;`), private methods (`#m()`, `static #m()`),
+    private getters and setters (`get #x()`, `set #x(v)`, `static get #x()`,
+    `static set #x(v)`, paired in either order), private member reads/writes,
+    compound and logical assignments (`+=`, `||=`, `&&=`, `??=`), prefix and
+    postfix updates (`++`/`--`), destructuring assignment targets
+    (`[this.#a] = [1]`, `({ a: this.#a } = o)`), ergonomic brand checks
+    (`#x in obj`), escaped ASCII private names (`#\u0078`), nested classes
+    with lexical shadowing, distinct per-class-evaluation `PrivateEnvironment`
+    brands, and derived-class return-override stamping (throwing `TypeError`
+    when re-stamping an object that already holds the private slot or brand).
+    Private property keys stay disjoint from public `"#x"` string keys.
+    Parser early errors reject `#constructor`, duplicate private names (except
+    matched instance/static `get`/`set` pairs), undeclared `#name` references
+    (via a bounded lexical private-name stack), `super.#x`, `delete o.#x`
+    (including parenthesized `delete (o.#x)`), strict-mode `delete ident`,
+    and `#name` outside the LHS of `in` (`Invalid`). Optional chaining
+    (`this?.#x`), async/generator private methods (`async #m()`, `*#m()`),
+    and heap capacity overflow (`MAX_PRIV_DESCS = 128`, `MAX_PRIV_SLOTS = 256`,
+    `MAX_PRIV_BRANDS = 128`) fail closed as `Unsupported` or `Limit`.
 
 ## Verification
 
