@@ -111,6 +111,8 @@ public data Frame [copy] {
     case FuncProtoAssignRhs(parent: u64, base: u64, fn_id: u64);
     case DeleteIndexObj(parent: u64, base: u64);
     case DeleteIndexKey(parent: u64, base: u64, obj: |primitive|::Value);
+    case OptChain(parent: u64, base: u64, call_arg_mark: u64);
+    case DeleteOptChain(parent: u64, base: u64, call_arg_mark: u64, phase: u8, obj: |primitive|::Value);
     case UpdateObj(parent: u64, base: u64, is_index: bool8, target_node: u64);
     case UpdateKey(parent: u64, base: u64, obj: |primitive|::Value, target_node: u64);
     case UpdateObjGetDone(
@@ -259,6 +261,7 @@ data Step [copy] {
     );
     case SuspendKeepFrame(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
     case SuspendClass(class_pc: u64, has_extends: bool8, superclass_val: |primitive|::Value, offset: u64);
+    case ShortCircuit;
     case Stop(result: Result);
 }
 
@@ -3002,128 +3005,143 @@ machine enter<const Read: |text|::Decode>(
                         _ -> limit
                     },
                 index == 0 || depth >= frames.length -> limit,
-                _ ->
-                    match node.form {
-                        |tree|::Form::SuperIndex -> {
-                            frames[depth] = Frame::SuperIndexKey { parent: index, base: $cursor };
-                            Step::Enter { index: index - 1 }
-                        },
-                        |tree|::Form::Call { argc } -> {
-                            let arg_base: u64 = $call_arg_count;
-                            match {
-                                arg_base > call_args.length -> limit,
-                                _ -> {
-                                    let callee_idx: u64 = child_root(nodes, index - 1, argc);
-                                    match callee_idx < index {
-                                        false -> limit,
-                                        true -> {
-                                            let callee_node: |tree|::Node = nodes[callee_idx];
-                                            match {
-                                                callee_node.form in |tree|::Form::SuperMember ->
-                                                    match callee_node.start > callee_node.stop || callee_node.stop > source.length {
-                                                        true -> limit,
-                                                        false -> {
-                                                            let saved_base: u64 = $cursor;
-                                                            match |bindings|::read_this(env, @env_units[..], units, cursor) {
+                (node.form in |tree|::Form::Call) || (node.form in |tree|::Form::OptCall) -> {
+                    let argc: u64 = match node.form {
+                        |tree|::Form::Call { argc as ac } -> ac,
+                        |tree|::Form::OptCall { argc as ac } -> ac,
+                        _ -> 0
+                    };
+                    let arg_base: u64 = $call_arg_count;
+                    match {
+                        arg_base > call_args.length -> limit,
+                        _ -> {
+                            let callee_idx: u64 = child_root(nodes, index - 1, argc);
+                            match callee_idx < index {
+                                false -> limit,
+                                true -> {
+                                    let callee_node: |tree|::Node = nodes[callee_idx];
+                                    match {
+                                        callee_node.form in |tree|::Form::SuperMember ->
+                                            match callee_node.start > callee_node.stop || callee_node.stop > source.length {
+                                                true -> limit,
+                                                false -> {
+                                                    let saved_base: u64 = $cursor;
+                                                    match |bindings|::read_this(env, @env_units[..], units, cursor) {
+                                                        |bindings|::ReadResult::Limit -> limit,
+                                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                        |bindings|::ReadResult::Value { value as this_val } ->
+                                                            match |bindings|::save_value(env, env_units, this_val, @units[..]) {
                                                                 |bindings|::ReadResult::Limit -> limit,
                                                                 |bindings|::ReadResult::Unsupported ->
                                                                     Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                                                |bindings|::ReadResult::Value { value as this_val } ->
-                                                                    match |bindings|::save_value(env, env_units, this_val, @units[..]) {
-                                                                        |bindings|::ReadResult::Limit -> limit,
-                                                                        |bindings|::ReadResult::Unsupported ->
-                                                                            Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                                                        |bindings|::ReadResult::Value { value as saved_this } -> {
-                                                                            $cursor = saved_base;
-                                                                            mutable kbuf: [u16; 64];
-                                                                            match decode_member_key(
-                                                                                    @source[callee_node.start..callee_node.stop],
-                                                                                    @mutable kbuf[..]
-                                                                                ) {
-                                                                                |heap|::KeyBufResult::Limit -> limit,
-                                                                                |heap|::KeyBufResult::Unsupported ->
-                                                                                    Step::Stop { result: Result::Unsupported { offset: callee_node.start } },
-                                                                                |heap|::KeyBufResult::Ready { count as klen } ->
-                                                                                    match klen > kbuf.length {
-                                                                                        true -> limit,
-                                                                                        false ->
-                                                                                            match read_super_prop(
-                                                                                                    env,
-                                                                                                    env_units,
-                                                                                                    @kbuf[..klen],
-                                                                                                    call_args,
-                                                                                                    call_arg_count,
-                                                                                                    units,
-                                                                                                    cursor,
-                                                                                                    saved_base,
-                                                                                                    callee_node.start,
-                                                                                                    true
-                                                                                                ) {
-                                                                                                Step::Return { value as fn_val } -> {
-                                                                                                    let call_builtin: |builtins|::BuiltinKind = match fn_val {
-                                                                                                        |primitive|::Value::Builtin { kind as bk } ->
-                                                                                                            |builtins|::builtin_to_call_kind(bk),
-                                                                                                        _ -> |builtins|::BuiltinKind::None
-                                                                                                    };
-                                                                                                    start_call_args(
-                                                                                                        env,
-                                                                                                        env_units,
-                                                                                                        nodes,
-                                                                                                        index,
-                                                                                                        saved_base,
-                                                                                                        argc,
-                                                                                                        arg_base,
-                                                                                                        fn_val,
-                                                                                                        true,
-                                                                                                        saved_this,
-                                                                                                        call_builtin,
-                                                                                                        false,
-                                                                                                        false,
-                                                                                                        @mutable frames[depth],
-                                                                                                        call_args,
-                                                                                                        call_arg_count,
-                                                                                                        units,
-                                                                                                        cursor,
-                                                                                                        node.start
-                                                                                                    )
-                                                                                                },
-                                                                                                Step::SuspendKeepFrame { callee, has_receiver, receiver, arg_base as ab, argc as ac, offset as off } -> {
-                                                                                                    frames[depth] = Frame::CallMethodGetter {
-                                                                                                        parent: index,
-                                                                                                        base: saved_base,
-                                                                                                        argc: argc,
-                                                                                                        arg_base: arg_base,
-                                                                                                        is_new: false,
-                                                                                                        receiver: saved_this
-                                                                                                    };
-                                                                                                    Step::SuspendKeepFrame {
-                                                                                                        callee: callee,
-                                                                                                        has_receiver: has_receiver,
-                                                                                                        receiver: receiver,
-                                                                                                        arg_base: ab,
-                                                                                                        argc: ac,
-                                                                                                        offset: off
-                                                                                                    }
-                                                                                                },
-                                                                                                other -> other
+                                                                |bindings|::ReadResult::Value { value as saved_this } -> {
+                                                                    $cursor = saved_base;
+                                                                    mutable kbuf: [u16; 64];
+                                                                    match decode_member_key(@source[callee_node.start..callee_node.stop], @mutable kbuf[..]) {
+                                                                        |heap|::KeyBufResult::Limit -> limit,
+                                                                        |heap|::KeyBufResult::Unsupported ->
+                                                                            Step::Stop { result: Result::Unsupported { offset: callee_node.start } },
+                                                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                                                            match klen > kbuf.length {
+                                                                                true -> limit,
+                                                                                false ->
+                                                                                    match read_super_prop(
+                                                                                            env,
+                                                                                            env_units,
+                                                                                            @kbuf[..klen],
+                                                                                            call_args,
+                                                                                            call_arg_count,
+                                                                                            units,
+                                                                                            cursor,
+                                                                                            saved_base,
+                                                                                            callee_node.start,
+                                                                                            true
+                                                                                        ) {
+                                                                                        Step::Return { value as fn_val } -> {
+                                                                                            let call_builtin: |builtins|::BuiltinKind = match fn_val {
+                                                                                                |primitive|::Value::Builtin { kind as bk } ->
+                                                                                                    |builtins|::builtin_to_call_kind(bk),
+                                                                                                _ -> |builtins|::BuiltinKind::None
+                                                                                            };
+                                                                                            start_call_args(
+                                                                                                env,
+                                                                                                env_units,
+                                                                                                nodes,
+                                                                                                index,
+                                                                                                saved_base,
+                                                                                                argc,
+                                                                                                arg_base,
+                                                                                                fn_val,
+                                                                                                true,
+                                                                                                saved_this,
+                                                                                                call_builtin,
+                                                                                                false,
+                                                                                                false,
+                                                                                                @mutable frames[depth],
+                                                                                                call_args,
+                                                                                                call_arg_count,
+                                                                                                units,
+                                                                                                cursor,
+                                                                                                node.start
+                                                                                            )
+                                                                                        },
+                                                                                        Step::SuspendKeepFrame { callee, has_receiver, receiver, arg_base as ab, argc as ac, offset as off } -> {
+                                                                                            frames[depth] = Frame::CallMethodGetter {
+                                                                                                parent: index,
+                                                                                                base: saved_base,
+                                                                                                argc: argc,
+                                                                                                arg_base: arg_base,
+                                                                                                is_new: false,
+                                                                                                receiver: saved_this
+                                                                                            };
+                                                                                            Step::SuspendKeepFrame {
+                                                                                                callee: callee,
+                                                                                                has_receiver: has_receiver,
+                                                                                                receiver: receiver,
+                                                                                                arg_base: ab,
+                                                                                                argc: ac,
+                                                                                                offset: off
                                                                                             }
+                                                                                        },
+                                                                                        other -> other
                                                                                     }
                                                                             }
-                                                                        }
                                                                     }
+                                                                }
                                                             }
-                                                        }
-                                                    },
-                                                callee_node.form in |tree|::Form::SuperIndex ->
-                                                    match callee_idx == 0 {
-                                                        true -> limit,
-                                                        false -> {
-                                                            frames[depth] = Frame::CallSuperKey { parent: index, base: $cursor, argc: argc, arg_base: arg_base };
-                                                            Step::Enter { index: callee_idx - 1 }
-                                                        }
-                                                    },
-                                                callee_node.form in |tree|::Form::Member ->
-                                                    match callee_idx == 0 {
+                                                    }
+                                                }
+                                            },
+                                        callee_node.form in |tree|::Form::SuperIndex ->
+                                            match callee_idx == 0 {
+                                                true -> limit,
+                                                false -> {
+                                                    frames[depth] = Frame::CallSuperKey { parent: index, base: $cursor, argc: argc, arg_base: arg_base };
+                                                    Step::Enter { index: callee_idx - 1 }
+                                                }
+                                            },
+                                        (callee_node.form in |tree|::Form::Member) || (callee_node.form in |tree|::Form::OptMember) ->
+                                            match callee_idx == 0 {
+                                                true -> limit,
+                                                false -> {
+                                                    frames[depth] = Frame::CallMethodObj {
+                                                        parent: index,
+                                                        base: $cursor,
+                                                        argc: argc,
+                                                        arg_base: arg_base,
+                                                        is_index: false,
+                                                        is_new: false,
+                                                        callee_node: callee_idx
+                                                    };
+                                                    Step::Enter { index: callee_idx - 1 }
+                                                }
+                                            },
+                                        (callee_node.form in |tree|::Form::Index) || (callee_node.form in |tree|::Form::OptIndex) ->
+                                            match callee_idx == 0 {
+                                                true -> limit,
+                                                false -> {
+                                                    let key_first: u64 = nodes[callee_idx - 1].first;
+                                                    match key_first == 0 || key_first >= callee_idx {
                                                         true -> limit,
                                                         false -> {
                                                             frames[depth] = Frame::CallMethodObj {
@@ -3131,58 +3149,48 @@ machine enter<const Read: |text|::Decode>(
                                                                 base: $cursor,
                                                                 argc: argc,
                                                                 arg_base: arg_base,
-                                                                is_index: false,
+                                                                is_index: true,
                                                                 is_new: false,
                                                                 callee_node: callee_idx
                                                             };
-                                                            Step::Enter { index: callee_idx - 1 }
+                                                            Step::Enter { index: key_first - 1 }
                                                         }
-                                                    },
-                                                callee_node.form in |tree|::Form::Index ->
-                                                    match callee_idx == 0 {
-                                                        true -> limit,
-                                                        false -> {
-                                                            let key_first: u64 = nodes[callee_idx - 1].first;
-                                                            match key_first == 0 || key_first >= callee_idx {
-                                                                true -> limit,
-                                                                false -> {
-                                                                    frames[depth] = Frame::CallMethodObj {
-                                                                        parent: index,
-                                                                        base: $cursor,
-                                                                        argc: argc,
-                                                                        arg_base: arg_base,
-                                                                        is_index: true,
-                                                                        is_new: false,
-                                                                        callee_node: callee_idx
-                                                                    };
-                                                                    Step::Enter { index: key_first - 1 }
-                                                                }
-                                                            }
-                                                        }
-                                                    },
-                                                _ -> {
-                                                    frames[depth] = Frame::Call {
-                                                        parent: index,
-                                                        base: $cursor,
-                                                        arg_index: 0,
-                                                        argc: argc,
-                                                        written_argc: 0,
-                                                        is_spread: false,
-                                                        is_new: false,
-                                                        is_super: false,
-                                                        callee: |primitive|::Value::Undefined,
-                                                        arg_base: arg_base,
-                                                        has_receiver: false,
-                                                        receiver: |primitive|::Value::Undefined,
-                                                        builtin: |builtins|::BuiltinKind::None
-                                                    };
-                                                    Step::Enter { index: callee_idx }
+                                                    }
                                                 }
-                                            }
+                                            },
+                                        _ -> {
+                                            frames[depth] = Frame::Call {
+                                                parent: index,
+                                                base: $cursor,
+                                                arg_index: 0,
+                                                argc: argc,
+                                                written_argc: 0,
+                                                is_spread: false,
+                                                is_new: false,
+                                                is_super: false,
+                                                callee: |primitive|::Value::Undefined,
+                                                arg_base: arg_base,
+                                                has_receiver: false,
+                                                receiver: |primitive|::Value::Undefined,
+                                                builtin: |builtins|::BuiltinKind::None
+                                            };
+                                            Step::Enter { index: callee_idx }
                                         }
                                     }
                                 }
                             }
+                        }
+                    }
+                },
+                _ ->
+                    match node.form {
+                        |tree|::Form::OptChain -> {
+                            frames[depth] = Frame::OptChain { parent: index, base: $cursor, call_arg_mark: $call_arg_count };
+                            Step::Enter { index: index - 1 }
+                        },
+                        |tree|::Form::SuperIndex -> {
+                            frames[depth] = Frame::SuperIndexKey { parent: index, base: $cursor };
+                            Step::Enter { index: index - 1 }
                         },
                         |tree|::Form::New { argc } -> {
                             let arg_base: u64 = $call_arg_count;
@@ -3224,7 +3232,21 @@ machine enter<const Read: |text|::Decode>(
                             frames[depth] = Frame::First { parent: index, base: $cursor };
                             Step::Enter { index: index - 1 }
                         },
+                        |tree|::Form::OptMember -> {
+                            frames[depth] = Frame::First { parent: index, base: $cursor };
+                            Step::Enter { index: index - 1 }
+                        },
                         |tree|::Form::Index -> {
+                            let right: u64 = nodes[index - 1].first;
+                            match right == 0 || right >= index {
+                                true -> limit,
+                                false -> {
+                                    frames[depth] = Frame::IndexObj { parent: index, base: $cursor };
+                                    Step::Enter { index: right - 1 }
+                                }
+                            }
+                        },
+                        |tree|::Form::OptIndex -> {
                             let right: u64 = nodes[index - 1].first;
                             match right == 0 || right >= index {
                                 true -> limit,
@@ -3244,6 +3266,59 @@ machine enter<const Read: |text|::Decode>(
                                     let child: |tree|::Node = nodes[index - 1];
                                     match {
                                         child.start > child.stop || child.stop > source.length -> limit,
+                                        child.form in |tree|::Form::OptChain ->
+                                            match index < 2 {
+                                                true -> limit,
+                                                false -> {
+                                                    let inner: |tree|::Node = nodes[index - 2];
+                                                    match {
+                                                        (inner.form in |tree|::Form::Member) || (inner.form in |tree|::Form::OptMember) ->
+                                                            match index < 3 {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    frames[depth] = Frame::DeleteOptChain {
+                                                                        parent: index,
+                                                                        base: $cursor,
+                                                                        call_arg_mark: $call_arg_count,
+                                                                        phase: 1,
+                                                                        obj: |primitive|::Value::Undefined
+                                                                    };
+                                                                    Step::Enter { index: index - 3 }
+                                                                }
+                                                            },
+                                                        (inner.form in |tree|::Form::Index) || (inner.form in |tree|::Form::OptIndex) ->
+                                                            match index < 3 {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    let key_first: u64 = nodes[index - 3].first;
+                                                                    match key_first == 0 || key_first >= index - 2 {
+                                                                        true -> limit,
+                                                                        false -> {
+                                                                            frames[depth] = Frame::DeleteOptChain {
+                                                                                parent: index,
+                                                                                base: $cursor,
+                                                                                call_arg_mark: $call_arg_count,
+                                                                                phase: 2,
+                                                                                obj: |primitive|::Value::Undefined
+                                                                            };
+                                                                            Step::Enter { index: key_first - 1 }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                        _ -> {
+                                                            frames[depth] = Frame::DeleteOptChain {
+                                                                parent: index,
+                                                                base: $cursor,
+                                                                call_arg_mark: $call_arg_count,
+                                                                phase: 0,
+                                                                obj: |primitive|::Value::Undefined
+                                                            };
+                                                            Step::Enter { index: index - 2 }
+                                                        }
+                                                    }
+                                                }
+                                            },
                                         child.form in |tree|::Form::Member ->
                                             match index < 2 {
                                                 true -> limit,
@@ -5011,8 +5086,10 @@ machine start_call_args(
     reaches none
 {
     $cursor = base;
-    let step: Step = match argc == 0 {
-        true ->
+    let step: Step = match {
+        (nodes[index].form in |tree|::Form::OptCall) && ((callee in |primitive|::Value::Null) || (callee in |primitive|::Value::Undefined)) && (builtin in |builtins|::BuiltinKind::None) ->
+            Step::ShortCircuit,
+        argc == 0 ->
             finish_call_step(
                 env,
                 env_units,
@@ -5031,7 +5108,7 @@ machine start_call_args(
                 base,
                 offset
             ),
-        false -> {
+        _ -> {
             let next_idx: u64 = child_root(nodes, index - 1, argc - 1);
             match next_idx < index {
                 false -> Step::Stop { result: Result::Limit },
@@ -6584,6 +6661,16 @@ machine resolve_method_call_k(
                                 false -> Step::Stop { result: Result::Unsupported { offset: offset } }
                             }
                         },
+                        |primitive|::Value::Null ->
+                            match nodes[index].form in |tree|::Form::OptCall {
+                                true -> Step::ShortCircuit,
+                                false -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                            },
+                        |primitive|::Value::Undefined ->
+                            match nodes[index].form in |tree|::Form::OptCall {
+                                true -> Step::ShortCircuit,
+                                false -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                            },
                         _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
                     }
             },
@@ -10466,6 +10553,77 @@ machine resume_collect_iter(
     step
 }
 
+machine delete_index_prop(
+    env: @mutable |bindings|::Environment,
+    obj: |primitive|::Value,
+    key_val: |primitive|::Value,
+    units: @[u16],
+    cursor: @mutable u64,
+    base: u64,
+    offset: u64
+) -> Step
+    reaches none
+{
+    let limit: Step = Step::Stop { result: Result::Limit };
+    let step: Step = match base > units.length {
+        true -> limit,
+        false ->
+            match obj {
+                |primitive|::Value::Object { id } -> {
+                    mutable kbuf: [u16; 64];
+                    match |heap|::to_prop_key(key_val, units, @mutable kbuf[..]) {
+                        |heap|::PropKeyResult::Limit -> limit,
+                        |heap|::PropKeyResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |heap|::PropKeyResult::Symbol { id as sym_id } ->
+                            match |heap|::object_delete_k(@mutable env.heap, id, true, sym_id, @kbuf[..0]) {
+                                |heap|::Outcome::Ready -> {
+                                    $cursor = base;
+                                    Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                },
+                                |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                |heap|::Outcome::Limit -> limit
+                            },
+                        |heap|::PropKeyResult::String { count as klen } ->
+                            match klen > kbuf.length {
+                                true -> limit,
+                                false ->
+                                    match |heap|::object_delete(@mutable env.heap, id, @kbuf[..klen]) {
+                                        |heap|::Outcome::Ready -> {
+                                            $cursor = base;
+                                            Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                        },
+                                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        |heap|::Outcome::Limit -> limit
+                                    }
+                            }
+                    }
+                },
+                |primitive|::Value::Array { id } ->
+                    match key_val in |primitive|::Value::Symbol {
+                        true -> {
+                            $cursor = base;
+                            Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                        },
+                        false ->
+                            match |heap|::classify_key(key_val, units) {
+                                |heap|::KeyKind::Index { index as elem_i } ->
+                                    match |heap|::array_delete(@mutable env.heap, id, elem_i) {
+                                        |heap|::Outcome::Ready -> {
+                                            $cursor = base;
+                                            Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                        },
+                                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        |heap|::Outcome::Limit -> limit
+                                    },
+                                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                            }
+                    },
+                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+            }
+    };
+    step
+}
+
 machine resume<const Read: |text|::Decode>(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
@@ -10514,6 +10672,8 @@ machine resume<const Read: |text|::Decode>(
         Frame::FuncProtoAssignRhs { parent,.. } -> parent,
         Frame::DeleteIndexObj { parent,.. } -> parent,
         Frame::DeleteIndexKey { parent,.. } -> parent,
+        Frame::OptChain { parent,.. } -> parent,
+        Frame::DeleteOptChain { parent,.. } -> parent,
         Frame::UpdateObj { parent,.. } -> parent,
         Frame::UpdateKey { parent,.. } -> parent,
         Frame::UpdateObjGetDone { parent,.. } -> parent,
@@ -10838,6 +10998,85 @@ machine resume<const Read: |text|::Decode>(
                                         }
                                     }
                             },
+                        Frame::OptChain { parent as _, base as _, call_arg_mark as _ } -> Step::Return { value: value },
+                        Frame::DeleteOptChain { parent as _, base, call_arg_mark, phase, obj } ->
+                            match {
+                                base > units.length || call_arg_mark > call_args.length -> limit,
+                                phase == 0 -> {
+                                    $cursor = base;
+                                    Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                },
+                                phase == 1 ->
+                                    match index < 2 {
+                                        true -> limit,
+                                        false -> {
+                                            let inner: |tree|::Node = nodes[index - 2];
+                                            match {
+                                                (inner.form in |tree|::Form::OptMember) && ((value in |primitive|::Value::Null) || (value in |primitive|::Value::Undefined)) -> {
+                                                    $cursor = base;
+                                                    $call_arg_count = call_arg_mark;
+                                                    Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                                },
+                                                _ ->
+                                                    match value {
+                                                        |primitive|::Value::Object { id } ->
+                                                            match inner.start > inner.stop || inner.stop > source.length {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    mutable kbuf: [u16; 64];
+                                                                    match decode_member_key(@source[inner.start..inner.stop], @mutable kbuf[..]) {
+                                                                        |heap|::KeyBufResult::Limit -> limit,
+                                                                        |heap|::KeyBufResult::Unsupported ->
+                                                                            Step::Stop { result: Result::Unsupported { offset: inner.start } },
+                                                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                                                            match klen > kbuf.length {
+                                                                                true -> limit,
+                                                                                false ->
+                                                                                    match |heap|::object_delete(@mutable env.heap, id, @kbuf[..klen]) {
+                                                                                        |heap|::Outcome::Ready -> {
+                                                                                            $cursor = base;
+                                                                                            Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                                                                        },
+                                                                                        |heap|::Outcome::Unsupported ->
+                                                                                            Step::Stop { result: Result::Unsupported { offset: inner.start } },
+                                                                                        |heap|::Outcome::Limit -> limit
+                                                                                    }
+                                                                            }
+                                                                    }
+                                                                }
+                                                            },
+                                                        _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                                    }
+                                            }
+                                        }
+                                    },
+                                phase == 2 ->
+                                    match index < 3 {
+                                        true -> limit,
+                                        false -> {
+                                            let inner: |tree|::Node = nodes[index - 2];
+                                            match (inner.form in |tree|::Form::OptIndex) && ((value in |primitive|::Value::Null) || (value in |primitive|::Value::Undefined)) {
+                                                true -> {
+                                                    $cursor = base;
+                                                    $call_arg_count = call_arg_mark;
+                                                    Step::Return { value: |primitive|::Value::Boolean { flag: true } }
+                                                },
+                                                false -> {
+                                                    $frame = Frame::DeleteOptChain {
+                                                        parent: index,
+                                                        base: base,
+                                                        call_arg_mark: call_arg_mark,
+                                                        phase: 3,
+                                                        obj: value
+                                                    };
+                                                    Step::Enter { index: index - 3 }
+                                                }
+                                            }
+                                        }
+                                    },
+                                phase == 3 -> delete_index_prop(env, obj, value, @units[..], cursor, base, node.start),
+                                _ -> limit
+                            },
                         Frame::DeleteIndexObj { parent as _, base } ->
                             match index < 2 {
                                 true -> limit,
@@ -10846,59 +11085,7 @@ machine resume<const Read: |text|::Decode>(
                                     Step::Enter { index: index - 2 }
                                 }
                             },
-                        Frame::DeleteIndexKey { parent as _, base, obj } ->
-                            match obj {
-                                |primitive|::Value::Object { id } -> {
-                                    mutable kbuf: [u16; 64];
-                                    match |heap|::to_prop_key(value, @units[..], @mutable kbuf[..]) {
-                                        |heap|::PropKeyResult::Limit -> limit,
-                                        |heap|::PropKeyResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                        |heap|::PropKeyResult::Symbol { id as sym_id } ->
-                                            match |heap|::object_delete_k(@mutable env.heap, id, true, sym_id, @kbuf[..0]) {
-                                                |heap|::Outcome::Ready -> {
-                                                    $cursor = base;
-                                                    Step::Return { value: |primitive|::Value::Boolean { flag: true } }
-                                                },
-                                                |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                                |heap|::Outcome::Limit -> limit
-                                            },
-                                        |heap|::PropKeyResult::String { count as klen } ->
-                                            match klen > kbuf.length {
-                                                true -> limit,
-                                                false ->
-                                                    match |heap|::object_delete(@mutable env.heap, id, @kbuf[..klen]) {
-                                                        |heap|::Outcome::Ready -> {
-                                                            $cursor = base;
-                                                            Step::Return { value: |primitive|::Value::Boolean { flag: true } }
-                                                        },
-                                                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                                        |heap|::Outcome::Limit -> limit
-                                                    }
-                                            }
-                                    }
-                                },
-                                |primitive|::Value::Array { id } ->
-                                    match value in |primitive|::Value::Symbol {
-                                        true -> {
-                                            $cursor = base;
-                                            Step::Return { value: |primitive|::Value::Boolean { flag: true } }
-                                        },
-                                        false ->
-                                            match |heap|::classify_key(value, @units[..]) {
-                                                |heap|::KeyKind::Index { index as elem_i } ->
-                                                    match |heap|::array_delete(@mutable env.heap, id, elem_i) {
-                                                        |heap|::Outcome::Ready -> {
-                                                            $cursor = base;
-                                                            Step::Return { value: |primitive|::Value::Boolean { flag: true } }
-                                                        },
-                                                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                                        |heap|::Outcome::Limit -> limit
-                                                    },
-                                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
-                                            }
-                                    },
-                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
-                            },
+                        Frame::DeleteIndexKey { parent as _, base, obj } -> delete_index_prop(env, obj, value, @units[..], cursor, base, node.start),
                         Frame::UpdateObj { parent as _, base, is_index, target_node } -> {
                             let is_prefix: bool8 = node.form in |tree|::Form::UpdatePrefix;
                             match is_index {
@@ -11269,10 +11456,14 @@ machine resume<const Read: |text|::Decode>(
                                             }
                                     }
                             },
-                        Frame::IndexObj { parent as _, base } -> {
-                            $frame = Frame::IndexKey { parent: index, base: base, obj: value };
-                            Step::Enter { index: index - 1 }
-                        },
+                        Frame::IndexObj { parent as _, base } ->
+                            match (node.form in |tree|::Form::OptIndex) && ((value in |primitive|::Value::Null) || (value in |primitive|::Value::Undefined)) {
+                                true -> Step::ShortCircuit,
+                                false -> {
+                                    $frame = Frame::IndexKey { parent: index, base: base, obj: value };
+                                    Step::Enter { index: index - 1 }
+                                }
+                            },
                         Frame::IndexKey { parent as _, base, obj } ->
                             match obj {
                                 |primitive|::Value::Object { id } -> {
@@ -12075,92 +12266,98 @@ machine resume<const Read: |text|::Decode>(
                                     }
                             },
                         Frame::CallMethodObj { parent as _, base, argc, arg_base, is_index, is_new, callee_node } ->
-                            match |bindings|::save_value(env, env_units, value, @units[..]) {
-                                |bindings|::ReadResult::Limit -> limit,
-                                |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
-                                |bindings|::ReadResult::Value { value as saved_recv } -> {
-                                    $cursor = base;
-                                    match is_index {
-                                        true ->
-                                            match callee_node == 0 || callee_node >= index {
-                                                true -> limit,
-                                                false -> {
-                                                    $frame = Frame::CallMethodKey {
-                                                        parent: index,
-                                                        base: base,
-                                                        argc: argc,
-                                                        arg_base: arg_base,
-                                                        is_new: is_new,
-                                                        receiver: saved_recv
-                                                    };
-                                                    Step::Enter { index: callee_node - 1 }
-                                                }
-                                            },
-                                        false ->
-                                            match callee_node >= nodes.length {
-                                                true -> limit,
-                                                false -> {
-                                                    let cnode: |tree|::Node = nodes[callee_node];
-                                                    match cnode.start > cnode.stop || cnode.stop > source.length {
+                            match {
+                                callee_node >= nodes.length -> limit,
+                                ((nodes[callee_node].form in |tree|::Form::OptMember) || (nodes[callee_node].form in |tree|::Form::OptIndex)) && ((value in |primitive|::Value::Null) || (value in |primitive|::Value::Undefined)) ->
+                                    Step::ShortCircuit,
+                                _ ->
+                                    match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                        |bindings|::ReadResult::Limit -> limit,
+                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |bindings|::ReadResult::Value { value as saved_recv } -> {
+                                            $cursor = base;
+                                            match is_index {
+                                                true ->
+                                                    match callee_node == 0 || callee_node >= index {
                                                         true -> limit,
                                                         false -> {
-                                                            let craw: @[u8] = @source[cnode.start..cnode.stop];
-                                                            mutable kbuf: [u16; 64];
-                                                            match decode_member_key(craw, @mutable kbuf[..]) {
-                                                                |heap|::KeyBufResult::Limit -> limit,
-                                                                |heap|::KeyBufResult::Unsupported ->
-                                                                    Step::Stop { result: Result::Unsupported { offset: cnode.start } },
-                                                                |heap|::KeyBufResult::Ready { count as klen } ->
-                                                                    match {
-                                                                        klen > kbuf.length -> limit,
-                                                                        craw.length >= 2 && craw[0] == 35 ->
-                                                                            resolve_private_method_call(
-                                                                                env,
-                                                                                env_units,
-                                                                                nodes,
-                                                                                index,
-                                                                                base,
-                                                                                argc,
-                                                                                arg_base,
-                                                                                is_new,
-                                                                                saved_recv,
-                                                                                @kbuf[..klen],
-                                                                                frame,
-                                                                                call_args,
-                                                                                call_arg_count,
-                                                                                units,
-                                                                                cursor,
-                                                                                cnode.start
-                                                                            ),
-                                                                        _ ->
-                                                                            resolve_method_call(
-                                                                                env,
-                                                                                env_units,
-                                                                                nodes,
-                                                                                index,
-                                                                                base,
-                                                                                argc,
-                                                                                arg_base,
-                                                                                is_new,
-                                                                                saved_recv,
-                                                                                @kbuf[..klen],
-                                                                                false,
-                                                                                0,
-                                                                                frame,
-                                                                                call_args,
-                                                                                call_arg_count,
-                                                                                units,
-                                                                                cursor,
-                                                                                cnode.start
-                                                                            )
+                                                            $frame = Frame::CallMethodKey {
+                                                                parent: index,
+                                                                base: base,
+                                                                argc: argc,
+                                                                arg_base: arg_base,
+                                                                is_new: is_new,
+                                                                receiver: saved_recv
+                                                            };
+                                                            Step::Enter { index: callee_node - 1 }
+                                                        }
+                                                    },
+                                                false ->
+                                                    match callee_node >= nodes.length {
+                                                        true -> limit,
+                                                        false -> {
+                                                            let cnode: |tree|::Node = nodes[callee_node];
+                                                            match cnode.start > cnode.stop || cnode.stop > source.length {
+                                                                true -> limit,
+                                                                false -> {
+                                                                    let craw: @[u8] = @source[cnode.start..cnode.stop];
+                                                                    mutable kbuf: [u16; 64];
+                                                                    match decode_member_key(craw, @mutable kbuf[..]) {
+                                                                        |heap|::KeyBufResult::Limit -> limit,
+                                                                        |heap|::KeyBufResult::Unsupported ->
+                                                                            Step::Stop { result: Result::Unsupported { offset: cnode.start } },
+                                                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                                                            match {
+                                                                                klen > kbuf.length -> limit,
+                                                                                craw.length >= 2 && craw[0] == 35 ->
+                                                                                    resolve_private_method_call(
+                                                                                        env,
+                                                                                        env_units,
+                                                                                        nodes,
+                                                                                        index,
+                                                                                        base,
+                                                                                        argc,
+                                                                                        arg_base,
+                                                                                        is_new,
+                                                                                        saved_recv,
+                                                                                        @kbuf[..klen],
+                                                                                        frame,
+                                                                                        call_args,
+                                                                                        call_arg_count,
+                                                                                        units,
+                                                                                        cursor,
+                                                                                        cnode.start
+                                                                                    ),
+                                                                                _ ->
+                                                                                    resolve_method_call(
+                                                                                        env,
+                                                                                        env_units,
+                                                                                        nodes,
+                                                                                        index,
+                                                                                        base,
+                                                                                        argc,
+                                                                                        arg_base,
+                                                                                        is_new,
+                                                                                        saved_recv,
+                                                                                        @kbuf[..klen],
+                                                                                        false,
+                                                                                        0,
+                                                                                        frame,
+                                                                                        call_args,
+                                                                                        call_arg_count,
+                                                                                        units,
+                                                                                        cursor,
+                                                                                        cnode.start
+                                                                                    )
+                                                                            }
                                                                     }
+                                                                }
                                                             }
                                                         }
                                                     }
-                                                }
                                             }
+                                        }
                                     }
-                                }
                             },
                         Frame::CallMethodKey { parent as _, base, argc, arg_base, is_new, receiver } -> {
                             mutable kbuf: [u16; 64];
@@ -12817,7 +13014,9 @@ machine resume<const Read: |text|::Decode>(
                         Frame::First { base,.. } ->
                             match {
                                 base > units.length -> limit,
-                                (node.form in |tree|::Form::Member) && op.length >= 2 && op[0] == 35 -> {
+                                (node.form in |tree|::Form::OptMember) && ((value in |primitive|::Value::Null) || (value in |primitive|::Value::Undefined)) ->
+                                    Step::ShortCircuit,
+                                ((node.form in |tree|::Form::Member) || (node.form in |tree|::Form::OptMember)) && op.length >= 2 && op[0] == 35 -> {
                                     mutable kbuf: [u16; 64];
                                     match decode_member_key(op, @mutable kbuf[..]) {
                                         |heap|::KeyBufResult::Limit -> limit,
@@ -12844,7 +13043,7 @@ machine resume<const Read: |text|::Decode>(
                                             }
                                     }
                                 },
-                                node.form in |tree|::Form::Member ->
+                                (node.form in |tree|::Form::Member) || (node.form in |tree|::Form::OptMember) ->
                                     match value {
                                         |primitive|::Value::Object { id } -> {
                                             mutable kbuf: [u16; 64];
@@ -13241,6 +13440,78 @@ machine run<const Read: |text|::Decode>(
                                 remaining - 1
                             )
                         }
+                    },
+                Step::ShortCircuit ->
+                    match depth == 0 {
+                        true -> StepResult::Limit,
+                        false ->
+                            match frames[depth - 1] {
+                                Frame::OptChain { parent as _, base, call_arg_mark } ->
+                                    match base > units.length || call_arg_mark > call_args.length {
+                                        true -> StepResult::Limit,
+                                        false -> {
+                                            $cursor = base;
+                                            $call_arg_count = call_arg_mark;
+                                            run::<Read>(
+                                                env,
+                                                env_units,
+                                                full_source,
+                                                pending,
+                                                source,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                cursor,
+                                                call_args,
+                                                call_arg_count,
+                                                depth - 1,
+                                                Step::Return { value: |primitive|::Value::Undefined },
+                                                remaining - 1
+                                            )
+                                        }
+                                    },
+                                Frame::DeleteOptChain { parent as _, base, call_arg_mark,.. } ->
+                                    match base > units.length || call_arg_mark > call_args.length {
+                                        true -> StepResult::Limit,
+                                        false -> {
+                                            $cursor = base;
+                                            $call_arg_count = call_arg_mark;
+                                            run::<Read>(
+                                                env,
+                                                env_units,
+                                                full_source,
+                                                pending,
+                                                source,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                cursor,
+                                                call_args,
+                                                call_arg_count,
+                                                depth - 1,
+                                                Step::Return { value: |primitive|::Value::Boolean { flag: true } },
+                                                remaining - 1
+                                            )
+                                        }
+                                    },
+                                _ ->
+                                    run::<Read>(
+                                        env,
+                                        env_units,
+                                        full_source,
+                                        pending,
+                                        source,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        cursor,
+                                        call_args,
+                                        call_arg_count,
+                                        depth - 1,
+                                        Step::ShortCircuit,
+                                        remaining - 1
+                                    )
+                            }
                     },
                 Step::Return { value } ->
                     match {

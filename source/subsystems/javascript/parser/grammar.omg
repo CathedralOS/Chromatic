@@ -116,6 +116,10 @@ public data Phase [copy] {
     case Reference;
     case Member;
     case PrivateReference;
+    case OptionalProperty;
+    case OptionalDotProperty;
+    case OptionalChain;
+    case OptionalPrivate(grouped: bool8);
     case PrivateIn;
     case LeadingLet;
     case Restricted;
@@ -516,6 +520,7 @@ public machine delete_target_kind(
 {
     let kind: u8 = match phase {
         Phase::PrivateReference -> 2,
+        Phase::OptionalPrivate { .. } -> 2,
         Phase::Reference -> 1,
         Phase::LeadingLet -> 1,
         Phase::Restricted -> 1,
@@ -539,8 +544,10 @@ public data Enclosure [copy] {
     case AfterCatch;
     case Declaration(kind: DeclKind);
     case Call;
+    case OptionalCall;
     case Import(options: bool8);
     case Member;
+    case OptionalMember;
     case Array(start: u64, has_cover_init: bool8);
     case Object(has_proto: bool8, start: u64, has_cover_init: bool8);
     case ComputedKey(accessor: u8);
@@ -630,6 +637,7 @@ machine comma(
 {
     let next: Phase = match enclosure {
         Enclosure::Call -> Phase::Arguments,
+        Enclosure::OptionalCall -> Phase::Arguments,
         Enclosure::Array { .. } -> Phase::ArrayElement,
         Enclosure::Object { .. } -> Phase::ObjectKey,
         Enclosure::Import { options } ->
@@ -948,8 +956,10 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     };
     let terminator: bool8 = (token.kind in |lex|::Kind::End) || raw == ";" || (raw == "}" && !object && !pat_object && !pat_default_in_obj);
     let call: bool8 = enclosure in Enclosure::Call;
+    let optional_call: bool8 = enclosure in Enclosure::OptionalCall;
     let importing: bool8 = enclosure in Enclosure::Import;
     let member: bool8 = enclosure in Enclosure::Member;
+    let optional_member: bool8 = enclosure in Enclosure::OptionalMember;
     let array: bool8 = enclosure in Enclosure::Array;
     let group: bool8 = enclosure in Enclosure::Group;
     let condition: bool8 = enclosure in Enclosure::Condition;
@@ -999,9 +1009,13 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         _ -> false
     };
     let callee: bool8 = phase in Phase::Callee;
-    let complete: bool8 = callee || (phase in Phase::Reference) || (phase in Phase::Member) || (phase in Phase::PrivateReference) || (phase in Phase::LeadingLet)
-        || (phase in Phase::Restricted) || (phase in Phase::Call) || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd)
-        || (phase in Phase::StringStatement);
+    let opt_chain: bool8 = (phase in Phase::OptionalChain) || match phase {
+        Phase::OptionalPrivate { grouped } -> !grouped,
+        _ -> false
+    };
+    let complete: bool8 = callee || (phase in Phase::Reference) || (phase in Phase::Member) || (phase in Phase::PrivateReference) || (phase in Phase::OptionalChain)
+        || (phase in Phase::OptionalPrivate) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call) || (phase in Phase::End)
+        || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::StringStatement);
     let complete_assign: bool8 = complete || (phase in Phase::ArrowEnd);
     let expect: bool8 = (phase in Phase::Statement) || (phase in Phase::Group) || (phase in Phase::TemplateExpr) || (phase in Phase::Initializer)
         || (phase in Phase::Arguments) || (phase in Phase::ArrayElement) || (phase in Phase::Throw) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody);
@@ -1791,6 +1805,20 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 token.kind in |lex|::Kind::Private -> Action::Advance { phase: Phase::PrivateReference },
                 _ -> Action::Invalid
             },
+        phase in Phase::OptionalProperty ->
+            match {
+                token.kind in |lex|::Kind::Identifier -> Action::Advance { phase: Phase::OptionalChain },
+                token.kind in |lex|::Kind::Private -> Action::Advance { phase: Phase::OptionalPrivate { grouped: false } },
+                raw == "[" -> Action::Advance { phase: Phase::Initializer },
+                raw == "(" -> Action::Advance { phase: Phase::Arguments },
+                _ -> Action::Invalid
+            },
+        phase in Phase::OptionalDotProperty ->
+            match {
+                token.kind in |lex|::Kind::Identifier -> Action::Advance { phase: Phase::OptionalChain },
+                token.kind in |lex|::Kind::Private -> Action::Advance { phase: Phase::OptionalPrivate { grouped: false } },
+                _ -> Action::Invalid
+            },
         phase in Phase::ObjectKey ->
             match {
                 raw == "}" -> Action::Advance {
@@ -1917,7 +1945,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 _ -> Action::Invalid
             },
-        (call || importing || member || array || object || computed_key || class_computed_key || group || condition || case_expr || template_expr || param_default || pat_computed_key || pat_default) && terminator ->
+        (call || optional_call || importing || member || optional_member || array || object || computed_key || class_computed_key || group || condition || case_expr || template_expr || param_default || pat_computed_key || pat_default) && terminator ->
             Action::Invalid,
         case_expr && (raw == ")" || raw == "]") -> Action::Invalid,
         importing && ((phase in Phase::Arguments) || (phase in Phase::Initializer)) && raw == "..." -> Action::Invalid,
@@ -1948,13 +1976,15 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 Enclosure::Group { composite } ->
                     match {
                         composite -> Action::Advance { phase: Phase::End },
+                        phase in Phase::OptionalPrivate -> Action::Advance { phase: Phase::OptionalPrivate { grouped: true } },
                         (phase in Phase::Reference) || (phase in Phase::Member) || (phase in Phase::PrivateReference) || (phase in Phase::Restricted) || (phase in Phase::Call) ->
                             Action::Advance { phase: phase },
                         _ -> Action::Advance { phase: Phase::End }
                     },
                 _ -> Action::Unsupported
             },
-        (member || array || object || computed_key || class_computed_key || template_expr || pat_computed_key || pat_default) && raw == ")" -> Action::Invalid,
+        (member || optional_member || array || object || computed_key || class_computed_key || template_expr || pat_computed_key || pat_default) && raw == ")" ->
+            Action::Invalid,
         (object || template_expr || (pat_default && pat_default_in_obj)) && raw == "]" -> Action::Invalid,
         object && complete_assign && raw == "}" -> Action::Advance {
                 phase: Phase::ObjectEnd {
@@ -1974,6 +2004,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         is_template_cont -> Action::Invalid,
         raw == "]" ->
             match {
+                optional_member && complete_assign -> Action::Advance { phase: Phase::OptionalChain },
                 member && complete_assign -> Action::Advance { phase: Phase::Member },
                 computed_key && complete_assign ->
                     match enclosure {
@@ -2014,7 +2045,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         phase in Phase::Arguments ->
             match {
-                raw == ")" -> Action::Advance { phase: Phase::Call },
+                raw == ")" ->
+                    match optional_call {
+                        true -> Action::Advance { phase: Phase::OptionalChain },
+                        false -> Action::Advance { phase: Phase::Call }
+                    },
                 raw == "," -> Action::Invalid,
                 raw == "..." -> Action::Advance { phase: Phase::Initializer },
                 _ -> arrow_primary::<Resolve,
@@ -2033,10 +2068,14 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         class_heritage ->
             match {
                 complete && raw == "{" -> Action::Advance { phase: Phase::ClassBody },
+                callee && raw == "?." -> Action::Invalid,
                 callee && (raw == "[" || (token.kind in |lex|::Kind::Template)) -> Action::Unsupported,
                 callee && raw == "." -> Action::Advance { phase: Phase::ConstructorProperty },
+                opt_chain && (token.kind in |lex|::Kind::Template) -> Action::Invalid,
                 complete && (token.kind in |lex|::Kind::Template) -> template(token.kind, true),
+                complete && raw == "?." -> Action::Advance { phase: Phase::OptionalProperty },
                 complete && raw == "[" -> Action::Advance { phase: Phase::Initializer },
+                opt_chain && raw == "." -> Action::Advance { phase: Phase::OptionalDotProperty },
                 complete && raw == "." -> Action::Advance { phase: Phase::Property },
                 complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
                 _ -> Action::Invalid
@@ -2068,7 +2107,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         param_default && pending_accessor == 2 && raw == "," -> Action::Invalid,
         class_computed_key && raw == "," -> Action::Invalid,
         (complete_assign || (phase in Phase::Bound)) && raw == "," -> Action::Advance { phase: comma(enclosure) },
-        complete_assign && call && raw == ")" -> Action::Advance { phase: Phase::Call },
+        complete_assign && (call || optional_call) && raw == ")" ->
+            match optional_call {
+                true -> Action::Advance { phase: Phase::OptionalChain },
+                false -> Action::Advance { phase: Phase::Call }
+            },
         phase in Phase::ArrowEnd -> Action::Invalid,
         complete && (token.kind in |lex|::Kind::Punctuation) && |operators|::update(raw) ->
             match {
@@ -2091,12 +2134,16 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 |operators|::FinishResult::Invalid -> Action::Invalid,
                 |operators|::FinishResult::Unsupported -> Action::Unsupported
             },
+        callee && raw == "?." -> Action::Invalid,
         callee && (raw == "[" || (token.kind in |lex|::Kind::Template)) -> Action::Unsupported,
         callee && raw == "." -> Action::Advance { phase: Phase::ConstructorProperty },
+        opt_chain && (token.kind in |lex|::Kind::Template) -> Action::Invalid,
         complete && (token.kind in |lex|::Kind::Template) -> template(token.kind, true),
         (phase in Phase::LeadingLet) && raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Let } },
         (phase in Phase::LeadingLet) && raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Let } },
+        complete && raw == "?." -> Action::Advance { phase: Phase::OptionalProperty },
         complete && raw == "[" -> Action::Advance { phase: Phase::Initializer },
+        opt_chain && raw == "." -> Action::Advance { phase: Phase::OptionalDotProperty },
         complete && raw == "." -> Action::Advance { phase: Phase::Property },
         complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
         raw == "=>" && (!(phase in Phase::Call) || token.line) -> Action::Invalid,
@@ -2144,7 +2191,7 @@ public machine separates(
         (phase in Phase::Reference) || (phase in Phase::Restricted) ->
             raw == "{" || raw == "!" || raw == "~" || raw == "++" || raw == "--" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric)
                 || (token.kind in |lex|::Kind::Private) || ((token.kind in |lex|::Kind::Identifier) && (raw == "let" || asi_after_leading_let(raw))),
-        !((phase in Phase::StringStatement) || (phase in Phase::Callee) || (phase in Phase::Member) || (phase in Phase::PrivateReference) || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::Call) || (phase in Phase::Bound)) ->
+        !((phase in Phase::StringStatement) || (phase in Phase::Callee) || (phase in Phase::Member) || (phase in Phase::PrivateReference) || (phase in Phase::OptionalChain) || (phase in Phase::OptionalPrivate) || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::Call) || (phase in Phase::Bound)) ->
             false,
         raw == "{" || raw == "!" || raw == "~" || raw == "++" || raw == "--" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || (token.kind in |lex|::Kind::Private) ->
             true,
@@ -2162,8 +2209,9 @@ public machine separates_field_init(
     reaches none
 {
     let complete: bool8 = (phase in Phase::Callee) || (phase in Phase::Reference) || (phase in Phase::Member) || (phase in Phase::PrivateReference)
-        || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call) || (phase in Phase::End) || (phase in Phase::ArrayEnd)
-        || (phase in Phase::ObjectEnd) || (phase in Phase::StringStatement) || (phase in Phase::ArrowEnd);
+        || (phase in Phase::OptionalChain) || (phase in Phase::OptionalPrivate) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted)
+        || (phase in Phase::Call) || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::StringStatement)
+        || (phase in Phase::ArrowEnd);
     let sep: bool8 = match {
         !token.line || !complete -> false,
         (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || (token.kind in |lex|::Kind::Private) -> true,

@@ -2687,9 +2687,107 @@ def controls():
         ("class C { #x = 1; m() { return (#x) in this; } }", 34),
         ("class C { #x = 1; m() { return this.#x = 1, #x; } }", 46),
         ("class C { #x = 1; #\\u0078 = 2; }", 18),
+        # ES2020 optional chaining early errors
+        ("a?.`foo`", 3),
+        ("a?.b`foo`", 4),
+        ("a?.b[c?.d]`foo`", 10),
+        ("super?.a", 0),
+        ("new a?.b()", 5),
+        ("o?.x = 2", 5),
+        ("++a?.b", 6),
+        ("a?.b++", 4),
+        ("[a?.b] = [1]", 2),
+        ("({ x: a?.b } = { x: 1 })", 7),
+        ("for (a?.b of arr) {}", 10),
+        ("class C { #x = 1; m() { delete this?.#x; } }", 39),
+        ("class C { #x = 1; m() { delete (this?.#x); } }", 41),
+        ("class C { m() { return this?.#missing; } }", 29),
     ]:
         yield source, ["invalid", offset]
-    yield "class C { #x = 1; m() { return this?.#x; } }", ["unsupported", 35]
+    # ES2020 optional chaining runtime execution (?.prop, ?.#priv, ?.[expr], ?.(args),
+    # short-circuiting, side-effect suppression, receiver preservation, delete a?.b).
+    for source, text in [
+        ("let a = { b: '' }; a?.b", ""),
+        ("let n = 0; let a = null; let r = a?.[++n]; r + ':' + n", "undefined:0"),
+        ("let n = 0; let a = undefined; let r = a?.b[++n]; r + ':' + n", "undefined:0"),
+        ("let n = 0; let a = null; let r = a?.b.c[++n](++n); r + ':' + n", "undefined:0"),
+        ("let n = 0; let f = null; let r = f?.(++n); r + ':' + n", "undefined:0"),
+        ("let n = 0; let o = {}; let r = o.m?.(++n); r + ':' + n", "undefined:0"),
+        ("let n = 0; let o = { m: null }; let r = o.m?.(++n); r + ':' + n", "undefined:0"),
+        ("let n = 0; let o = null; let r = o?.m(++n); r + ':' + n", "undefined:0"),
+        ("let n = 0; let o = { x: 10, m(a) { return this.x + a; } }; let r = o?.m(++n); r + ':' + n", "11:1"),
+        ("let n = 0; let o = { x: 10, m(a) { return this.x + a; } }; let r = o.m?.(++n); r + ':' + n", "11:1"),
+        ("let n = 0; let o = { x: 10, m(a) { return this.x + a; } }; let r = o?.m?.(++n); r + ':' + n", "11:1"),
+        ("let o = { k: 5 }; let n = 0; let r = o?.['missing']?.(++n); r + ':' + n", "undefined:0"),
+        ("let o = null; let n = 0; let r = o?.['f']?.(++n); r + ':' + n", "undefined:0"),
+        ("let a = [null]; let n = 0; let r = a?.[0]?.(++n); r + ':' + n", "undefined:0"),
+        ("let n = 0; let f = null; let r = f?.(...(++n, [1])); r + ':' + n", "undefined:0"),
+        ("let f = (a, b, c) => [a, b, c].join(','); let x = null; f(1, x?.y.z, 3)", "1,,3"),
+        ("let a = { b: (x) => x ? { d: x } : null }; a?.b(0)?.d + ':' + a?.b(5)?.d", "undefined:5"),
+        ("let a = null; (a?.b ?? 'fallback') + ':' + ({ b: 0 }?.b ?? 'fallback')", "fallback:0"),
+        ("let n = 0; let o = { get m() { n++; return null; } }; let r = o.m?.(++n); r + ':' + n", "undefined:1"),
+        ("class C { #x = 42; static read(o) { return o?.#x; } } C.read(new C()) + ':' + C.read(null) + ':' + C.read(undefined)", "42:undefined:undefined"),
+        ("class C { #v = 10; #m(a) { return this.#v + a; } static call(o, a) { return o?.#m(a); } } C.call(new C(), 5) + ':' + C.call(null, 5)", "15:undefined"),
+        ("class C { #fn = null; static call(o) { let n = 0; let r = o?.#fn?.(++n); return r + ':' + n; } } C.call(new C()) + '|' + C.call(null)", "undefined:0|undefined:0"),
+        ("class Base { greet(x) { return 'hi ' + x; } } class Sub extends Base { test() { let n = 0; return this.greet?.('a') + '|' + super.greet?.('b') + '|' + super.missing?.(++n) + ':' + n; } } new Sub().test()", "hi a|hi b|undefined:0"),
+        ("let o = { a: 1, b: 2 }; let r = delete o?.a; r + ':' + ('a' in o) + ':' + ('b' in o)", "true:false:true"),
+        ("let o = { a: { b: 1 } }; let r = delete o?.a.b; r + ':' + ('b' in o.a)", "true:false"),
+        ("let n = 0; let o = null; let r = delete o?.[++n]; r + ':' + n", "true:0"),
+        ("let n = 0; let o = null; let r = delete o?.a[++n]; r + ':' + n", "true:0"),
+        ("let o = { x: 1, y: 2 }; let r = delete o?.['x']; r + ':' + ('x' in o) + ':' + ('y' in o)", "true:false:true"),
+        ("let o = { a: 1 }; let r = delete (o?.a); r + ':' + ('a' in o)", "true:false"),
+        ("let a = [10, 20]; let r = delete a?.[0]; r + ':' + (0 in a) + ':' + a[1]", "true:false:20"),
+        ("let n = 0; let f = () => { n++; return 1; }; let r = delete f?.(); r + ':' + n", "true:1"),
+        ("let n = 0; let f = null; let r = delete f?.(++n); r + ':' + n", "true:0"),
+        ("let a = null; typeof a?.b", "undefined"),
+        ("'hello'?.length + ':' + 'hello'?.slice(1, 4)", "5:ell"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, value in [
+        ("let a = { b: 42 }; a?.b", 42.0),
+        ("let a = { b: { c: { d: 99 } } }; a?.b.c.d", 99.0),
+        ("let a = { b: { c: 0 } }; a?.b?.c", 0.0),
+        ("let a = { b: { c: 7 } }; (a?.b).c", 7.0),
+        ("let o = { k: 5, f(a, b) { return this.k + a + b; } }; o?.['f'](2, 3)", 10.0),
+        ("let o = { k: 5, f(a, b) { return this.k + a + b; } }; o['f']?.(2, 3)", 10.0),
+        ("let o = { k: 5, f(a, b) { return this.k + a + b; } }; o?.['f']?.(2, 3)", 10.0),
+        ("let a = [10, 20, 30]; a?.[1]", 20.0),
+        ("let a = [() => 1, (x) => x * 2]; a?.[1]?.(21)", 42.0),
+        ("let f = (x, y) => x + y; f?.(3, 4)", 7.0),
+        ("let f = () => 123; f?.()", 123.0),
+        ("let f = (a, b, c) => a + b + c; f?.(...[10, 20, 30])", 60.0),
+        ("let a = { b: { c: 1 } }; let x = null; a?.[x?.k ?? 'b']?.c", 1.0),
+        ("let o = { v: 7, get m() { return function(x) { return this.v + x; }; } }; o.m?.(3)", 10.0),
+        ("class C { #x = 1; m() { return this?.#x; } } new C().m()", 1.0),
+        ("class C { #v = 3; #fn = function(x) { return this.#v * x; }; static call(o) { return o?.#fn?.(4); } } C.call(new C())", 12.0),
+        ("function Foo(x) { this.x = x; } new Foo(11)?.x", 11.0),
+        ("Math?.abs?.(-7)", 7.0),
+        ("let a = true; a?.5:2", 0.5),
+    ]:
+        yield source, pack(">d", value).hex()
+    for source, expected in [
+        ("let a = null; a?.b", "undefined"),
+        ("let a = undefined; a?.b", "undefined"),
+        ("let a = null; a?.b.c.d", "undefined"),
+        ("let a = { b: null }; a?.b?.c", "undefined"),
+        ("let a = { b: false }; a?.b", "false"),
+        ("let a = null; a?.[1]", "undefined"),
+        ("let f = null; f?.()", "undefined"),
+        ("let f = undefined; f?.(1, 2, 3)", "undefined"),
+        ("class C { #x = 42; static read(o) { try { return o?.#x; } catch (e) { return e instanceof TypeError; } } } C.read({})", "true"),
+        ("let o = null; delete o?.a", "true"),
+        ("let o = undefined; delete o?.a.b.c", "true"),
+        ("let o = null; let r = delete (o?.a); r", "true"),
+    ]:
+        yield source, expected
+    # Non-optional member/call failures after a non-nullish optional step fail closed (never falsely short-circuit).
+    for source, offset in [
+        ("let a = { b: null }; a?.b.c", 26),
+        ("let a = null; (a?.b).c", 21),
+        ("let x = 42; x?.()", 15),
+        ("let o = {}; o?.m()", 15),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):

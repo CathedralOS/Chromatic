@@ -749,11 +749,17 @@ returning or throwing an uncaught object or array at Script exit; exceeding heap
 capacity fails closed with `Limit`.
 Execution is bounded to 8,192 steps per Script so
 non-terminating loops and unbounded recursion fail closed with `Limit`. A later
-syntax error still prevents execution. Destructuring bindings, default/rest
-parameters, per-iteration `for (let ...)` closure environments, async arrow
-functions, generators, `for-in`/`for-of` loops, labeled jumps, prototypes and
-method `this` binding, array/object built-ins, error objects, event dispatch and
-page access remain unavailable.
+syntax error still prevents execution. ES2020 optional chaining (`a?.b`,
+`a?.#priv`, `a?.[k]`, `f?.(args)`, chained `.`/`[]`/`()` suffixes, `super.m?.()`,
+and `delete a?.b` / `delete a?.[k]` / `delete a?.()`) wraps each maximal chain in
+a `Form::OptChain` boundary with short-circuit unwinding (returning `undefined`,
+or `true` for `delete`, without evaluating skipped keys or call arguments, while
+preserving `this` receivers on method calls and respecting grouping boundaries
+such as `(a?.b).c`); static early errors reject tagged templates inside optional
+chains (`a?.b\`x\``), `super?.`, `new a?.b()`, assignment/update/destructuring/
+`for-in`/`for-of` optional-chain targets, and `delete a?.#priv` / `delete (a?.#priv)`.
+Async functions, generators, labeled jumps, event dispatch, and page access remain
+unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
 separate build profile. It uses the expression wire format for normal
