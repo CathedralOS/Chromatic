@@ -1,0 +1,476 @@
+use subsystems/css/syntax.omg;
+use subsystems/css/declarations.omg;
+
+// Pure, bounded CSS Conditional Rules Level 3 `@supports` prelude evaluator.
+// Evaluates `<supports-condition>` (`not`, `and`, `or`, nested parentheses, and
+// declaration feature tests `(property: value)`) against Chromatic's actual
+// CSS declaration parser. Fails closed on malformed syntax (`Invalid`) and
+// unimplemented Level 4 function forms (`Unsupported`).
+
+const MAX_PAREN_DEPTH: u64 = 16;
+const MAX_STEPS: u64 = 256;
+
+public data Outcome [copy] {
+    case Match(matched: bool8);
+    case Invalid;
+    case Unsupported;
+}
+
+machine ascii_lower(
+    byte: u8
+) -> u8
+    reaches none
+{
+    let out: u8 = match byte >= 65 && byte <= 90 {
+        true -> byte + 32,
+        false -> byte
+    };
+    out
+}
+
+machine equal_ci_loop(
+    word: @[u8],
+    target: @[u8],
+    index: u64
+) -> bool8
+    requires word.length == target.length, index <= word.length
+    terminates by word.length - index
+    reaches none
+{
+    let ok: bool8 = match {
+        index == word.length -> true,
+        ascii_lower(word[index]) != target [index] -> false,
+        _ -> equal_ci_loop(word, target, index + 1)
+    };
+    ok
+}
+
+machine equal_ci(
+    word: @[u8],
+    target: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match word.length == target.length {
+        true -> equal_ci_loop(word, target, 0),
+        false -> false
+    };
+    ok
+}
+
+machine is_ident_byte(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 45 || byte == 95
+}
+
+machine ident_end(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let stop: u64 = match {
+        cursor == input.length || !is_ident_byte(input[cursor]) -> cursor,
+        _ -> ident_end(input, cursor + 1)
+    };
+    stop
+}
+
+// Skip a quoted string starting at `cursor` (one byte past the opening quote).
+// Returns the byte offset just past the closing quote (`> cursor`), or 0 on error.
+machine skip_string(
+    input: @[u8],
+    quote: u8,
+    cursor: u64
+) -> u64
+    requires cursor > 0, cursor <= input.length
+    ensures result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    transition {
+        cursor == input.length -> 0,
+        input[cursor] == 10 || input[cursor] == 13 || input[cursor] == 12 -> 0,
+        input[cursor] == 92 && input.length - cursor >= 3 && input[cursor + 1] == 13 && input[cursor + 2] == 10 -> skip_string(input, quote, cursor + 3),
+        input[cursor] == 92 && input.length - cursor >= 2 -> skip_string(input, quote, cursor + 2),
+        input[cursor] == 92 -> 0,
+        input[cursor] == quote -> cursor + 1,
+        _ -> skip_string(input, quote, cursor + 1)
+    }
+}
+
+// Find the closing ')' matching an opening '(' at depth = 1, respecting comments,
+// quoted strings, escapes, and nested parentheses. Returns `input.length` on error.
+machine find_matching_paren(
+    input: @[u8],
+    cursor: u64,
+    depth: u64
+) -> u64
+    requires cursor <= input.length, depth > 0
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == input.length -> input.length,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> find_matching_paren(input, after, depth),
+                false -> input.length
+            }
+        },
+        input[cursor] == 34 || input[cursor] == 39 -> {
+            let after: u64 = skip_string(input, input[cursor], cursor + 1);
+            match after > cursor && after <= input.length {
+                true -> find_matching_paren(input, after, depth),
+                false -> input.length
+            }
+        },
+        input[cursor] == 92 && input.length - cursor >= 2 -> find_matching_paren(input, cursor + 2, depth),
+        input[cursor] == 40 ->
+            match depth >= 64 {
+                true -> input.length,
+                false -> find_matching_paren(input, cursor + 1, depth + 1)
+            },
+        input[cursor] == 41 ->
+            match depth == 1 {
+                true -> cursor,
+                false -> find_matching_paren(input, cursor + 1, depth - 1)
+            },
+        _ -> find_matching_paren(input, cursor + 1, depth)
+    };
+    result
+}
+
+// Check whether the interior of `(...)` begins a nested `<supports-condition>`
+// rather than a `<supports-decl>` `(property: value)`.
+machine is_nested_condition(
+    inner: @[u8]
+) -> bool8
+    reaches none
+{
+    let start: u64 = |syntax|::skip(inner, 0);
+    let nested: bool8 = match {
+        start == inner.length -> false,
+        inner[start] == 40 -> true,
+        _ -> {
+            let word_end: u64 = ident_end(inner, start);
+            let after: u64 = |syntax|::skip(inner, word_end);
+            // Only `not <ws/comment> (` starts a nested negated condition.
+            equal_ci(@inner[start..word_end], "not") && after > word_end && after < inner.length && inner[after] == 40
+        }
+    };
+    nested
+}
+
+// Verify an inner `<supports-decl>` slice has no top-level `;` and no unclosed
+// quotes/comments/blocks.
+machine decl_well_formed(
+    input: @[u8],
+    cursor: u64,
+    depth: u64
+) -> bool8
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let ok: bool8 = match {
+        cursor == input.length -> depth == 0,
+        depth == 0 && input[cursor] == 59 -> false,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |syntax|::skip(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> decl_well_formed(input, after, depth),
+                false -> false
+            }
+        },
+        input[cursor] == 34 || input[cursor] == 39 -> {
+            let after: u64 = skip_string(input, input[cursor], cursor + 1);
+            match after > cursor && after <= input.length {
+                true -> decl_well_formed(input, after, depth),
+                false -> false
+            }
+        },
+        input[cursor] == 92 && input.length - cursor >= 2 -> decl_well_formed(input, cursor + 2, depth),
+        input[cursor] == 40 || input[cursor] == 91 || input[cursor] == 123 ->
+            match depth >= 64 {
+                true -> false,
+                false -> decl_well_formed(input, cursor + 1, depth + 1)
+            },
+        input[cursor] == 41 || input[cursor] == 93 || input[cursor] == 125 ->
+            match depth == 0 {
+                true -> false,
+                false -> decl_well_formed(input, cursor + 1, depth - 1)
+            },
+        _ -> decl_well_formed(input, cursor + 1, depth)
+    };
+    ok
+}
+
+// Evaluate a single parenthesized `<supports-decl>` `(property: value)`.
+// Rejects empty parens, missing colons, top-level semicolons, and function-call
+// forms like `not(...)` or `selector(...)` inside parens.
+machine eval_supports_decl(
+    inner: @[u8]
+) -> Outcome
+    reaches none
+{
+    let start: u64 = |syntax|::skip(inner, 0);
+    let result: Outcome = match start == inner.length {
+        true -> Outcome::Invalid,
+        false -> {
+            let prop_end: u64 = |syntax|::token_end(inner, start);
+            let colon: u64 = |syntax|::skip(inner, prop_end);
+            match {
+                prop_end == start -> Outcome::Invalid,
+                // `fn(...)` inside parens without a colon is a function form, not a declaration.
+                colon == prop_end && colon < inner.length && inner[colon] == 40 -> Outcome::Unsupported,
+                colon >= inner.length || inner[colon] != 58 -> Outcome::Invalid,
+                !decl_well_formed(inner, colon + 1, 0) -> Outcome::Invalid,
+                _ -> Outcome::Match { matched: |declarations|::supports_declaration(inner) }
+            }
+        }
+    };
+    result
+}
+
+data CondFrame [copy] {
+    cursor: u64;
+    stop: u64;
+    negate: bool8;
+    // 0 = none yet, 1 = and, 2 = or
+    combinator: u8;
+    has_value: bool8;
+    acc: bool8;
+}
+
+machine apply_value(
+    frame: @mutable CondFrame,
+    val: bool8
+)
+    reaches none
+{
+    match !frame.has_value {
+        true -> {
+            frame.has_value = true;
+            frame.acc = val;
+        },
+        false ->
+            match frame.combinator == 1 {
+                true -> {
+                    frame.acc = frame.acc && val;
+                },
+                false -> {
+                    frame.acc = frame.acc || val;
+                }
+            }
+    };
+}
+
+// Check if `input[pos..stop]` starts a CSS function token `ident(`.
+machine is_function_call(
+    input: @[u8],
+    pos: u64,
+    stop: u64
+) -> bool8
+    requires pos <= stop, stop <= input.length
+    reaches none
+{
+    let word_end: u64 = ident_end(@input[..stop], pos);
+    word_end > pos && word_end < stop && input[word_end] == 40
+}
+
+// 100% tail-recursive evaluator for `<supports-condition>` using an explicit frame stack.
+machine eval_cond_loop(
+    input: @[u8],
+    stack: @mutable [CondFrame],
+    depth: u64,
+    budget: u64
+) -> Outcome
+    requires depth <= stack.length
+    terminates by budget
+    reaches none
+{
+    let result: Outcome = match {
+        budget == 0 -> Outcome::Invalid,
+        depth == 0 -> Outcome::Invalid,
+        _ -> {
+            let top_idx: u64 = depth - 1;
+            let frame: CondFrame = stack[top_idx];
+            match frame.cursor > frame.stop || frame.stop > input.length {
+                true -> Outcome::Invalid,
+                false -> {
+                    let pos: u64 = |syntax|::skip(@input[..frame.stop], frame.cursor);
+                    match {
+                        pos == frame.stop ->
+                            match !frame.has_value {
+                                true -> Outcome::Invalid,
+                                false -> {
+                                    let val: bool8 = match frame.negate {
+                                        true -> !frame.acc,
+                                        false -> frame.acc
+                                    };
+                                    match top_idx == 0 {
+                                        true -> Outcome::Match { matched: val },
+                                        false -> {
+                                            apply_value(@mutable stack[top_idx - 1], val);
+                                            eval_cond_loop(input, stack, depth - 1, budget - 1)
+                                        }
+                                    }
+                                }
+                            },
+                        !frame.has_value -> {
+                            // Expecting first operand: `(` or `not <ws/comment> (`.
+                            match input[pos] == 40 {
+                                true -> {
+                                    let close: u64 = find_matching_paren(@input[..frame.stop], pos + 1, 1);
+                                    match close >= frame.stop {
+                                        true -> Outcome::Invalid,
+                                        false -> {
+                                            let inner: @[u8] = @input[pos + 1..close];
+                                            stack[top_idx].cursor = close + 1;
+                                            match is_nested_condition(inner) {
+                                                true ->
+                                                    match depth >= stack.length {
+                                                        true -> Outcome::Invalid,
+                                                        false -> {
+                                                            stack[depth] = CondFrame {
+                                                                cursor: pos + 1,
+                                                                stop: close,
+                                                                negate: false,
+                                                                combinator: 0,
+                                                                has_value: false,
+                                                                acc: false
+                                                            };
+                                                            eval_cond_loop(input, stack, depth + 1, budget - 1)
+                                                        }
+                                                    },
+                                                false ->
+                                                    match eval_supports_decl(inner) {
+                                                        Outcome::Match { matched } -> {
+                                                            apply_value(@mutable stack[top_idx], matched);
+                                                            eval_cond_loop(input, stack, depth, budget - 1)
+                                                        },
+                                                        Outcome::Invalid -> Outcome::Invalid,
+                                                        Outcome::Unsupported -> Outcome::Unsupported
+                                                    }
+                                            }
+                                        }
+                                    }
+                                },
+                                false -> {
+                                    let word_end: u64 = ident_end(@input[..frame.stop], pos);
+                                    let after_word: u64 = |syntax|::skip(@input[..frame.stop], word_end);
+                                    match {
+                                        // `not <ws/comment> (` negates the following `<supports-in-parens>`.
+                                        !frame.negate && equal_ci(@input[pos..word_end], "not") && after_word > word_end && after_word < frame.stop && input[after_word] == 40 -> {
+                                            stack[top_idx].negate = true;
+                                            stack[top_idx].cursor = after_word;
+                                            eval_cond_loop(input, stack, depth, budget - 1)
+                                        },
+                                        // `selector(...)`, `font-tech(...)`, `not(...)`, etc. fail closed as Unsupported.
+                                        is_function_call(input, pos, frame.stop) -> Outcome::Unsupported,
+                                        _ -> Outcome::Invalid
+                                    }
+                                }
+                            }
+                        },
+                        frame.negate -> Outcome::Invalid,
+                        _ -> {
+                            // Expecting `and <ws/comment> (` or `or <ws/comment> (`.
+                            let kw_end: u64 = ident_end(@input[..frame.stop], pos);
+                            let after_kw: u64 = |syntax|::skip(@input[..frame.stop], kw_end);
+                            let kw: @[u8] = @input[pos..kw_end];
+                            let is_and: bool8 = equal_ci(kw, "and");
+                            let is_or: bool8 = equal_ci(kw, "or");
+                            match {
+                                after_kw <= kw_end || after_kw >= frame.stop -> Outcome::Invalid,
+                                (is_and && (frame.combinator == 0 || frame.combinator == 1)) || (is_or && (frame.combinator == 0 || frame.combinator == 2)) -> {
+                                    let next_comb: u8 = match is_and {
+                                        true -> 1,
+                                        false -> 2
+                                    };
+                                    match {
+                                        input[after_kw] == 40 -> {
+                                            let close: u64 = find_matching_paren(@input[..frame.stop], after_kw + 1, 1);
+                                            match close >= frame.stop {
+                                                true -> Outcome::Invalid,
+                                                false -> {
+                                                    let inner: @[u8] = @input[after_kw + 1..close];
+                                                    stack[top_idx].combinator = next_comb;
+                                                    stack[top_idx].cursor = close + 1;
+                                                    match is_nested_condition(inner) {
+                                                        true ->
+                                                            match depth >= stack.length {
+                                                                true -> Outcome::Invalid,
+                                                                false -> {
+                                                                    stack[depth] = CondFrame {
+                                                                        cursor: after_kw + 1,
+                                                                        stop: close,
+                                                                        negate: false,
+                                                                        combinator: 0,
+                                                                        has_value: false,
+                                                                        acc: false
+                                                                    };
+                                                                    eval_cond_loop(input, stack, depth + 1, budget - 1)
+                                                                }
+                                                            },
+                                                        false ->
+                                                            match eval_supports_decl(inner) {
+                                                                Outcome::Match { matched } -> {
+                                                                    apply_value(@mutable stack[top_idx], matched);
+                                                                    eval_cond_loop(input, stack, depth, budget - 1)
+                                                                },
+                                                                Outcome::Invalid -> Outcome::Invalid,
+                                                                Outcome::Unsupported -> Outcome::Unsupported
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        is_function_call(input, after_kw, frame.stop) -> Outcome::Unsupported,
+                                        _ -> Outcome::Invalid
+                                    }
+                                },
+                                _ -> Outcome::Invalid
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Evaluate an `@supports` prelude (bytes between `@supports` and `{`).
+public machine evaluate(
+    prelude: @[u8]
+) -> Outcome
+    reaches none
+{
+    let start: u64 = |syntax|::skip(prelude, 0);
+    let outcome: Outcome = match start == prelude.length {
+        true -> Outcome::Invalid,
+        false -> {
+            mutable stack: [CondFrame; MAX_PAREN_DEPTH];
+            stack[0] = CondFrame {
+                cursor: start,
+                stop: prelude.length,
+                negate: false,
+                combinator: 0,
+                has_value: false,
+                acc: false
+            };
+            eval_cond_loop(prelude, @mutable stack[..], 1, MAX_STEPS)
+        }
+    };
+    outcome
+}

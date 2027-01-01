@@ -5,6 +5,7 @@ use subsystems/css/matching/specificity.omg as rank;
 use subsystems/css/matching/tokens.omg as lex;
 use subsystems/css/media.omg;
 use subsystems/css/selectors.omg;
+use subsystems/css/supports.omg;
 use subsystems/css/syntax.omg;
 use subsystems/dom/traversal.omg;
 use subsystems/dom/tree.omg;
@@ -180,6 +181,108 @@ machine media_prelude_end(
     result
 }
 
+// Skip a quoted string starting at `cursor` (one byte past the opening quote).
+// Returns the byte offset past the closing quote (`> cursor`), or 0 on error.
+machine skip_quoted(
+    bytes: @[u8],
+    quote: u8,
+    cursor: u64
+) -> u64
+    requires cursor > 0, cursor <= bytes.length
+    ensures result <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    transition {
+        cursor == bytes.length -> 0,
+        bytes[cursor] == 10 || bytes[cursor] == 13 || bytes[cursor] == 12 -> 0,
+        bytes[cursor] == 92 && bytes.length - cursor >= 3 && bytes[cursor + 1] == 13 && bytes[cursor + 2] == 10 -> skip_quoted(bytes, quote, cursor + 3),
+        bytes[cursor] == 92 && bytes.length - cursor >= 2 -> skip_quoted(bytes, quote, cursor + 2),
+        bytes[cursor] == 92 -> 0,
+        bytes[cursor] == quote -> cursor + 1,
+        _ -> skip_quoted(bytes, quote, cursor + 1)
+    }
+}
+
+// Scan an @supports prelude up to '{', skipping comments and quoted strings
+// and rejecting top-level ';', '}', '@', or unclosed strings/comments.
+machine supports_prelude_end(
+    bytes: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= bytes.length
+    ensures cursor <= result, result <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == bytes.length -> bytes.length,
+        bytes[cursor] == 123 -> cursor,
+        bytes[cursor] == 125 || bytes[cursor] == 59 || bytes[cursor] == 64 -> bytes.length,
+        bytes[cursor] == 34 || bytes[cursor] == 39 -> {
+            let after: u64 = skip_quoted(bytes, bytes[cursor], cursor + 1);
+            match after > cursor && after <= bytes.length {
+                true -> supports_prelude_end(bytes, after),
+                false -> bytes.length
+            }
+        },
+        bytes.length - cursor >= 2 && bytes[cursor] == 47 && bytes[cursor + 1] == 42 -> {
+            let after: u64 = |lex|::comment_end(bytes, cursor + 2);
+            match after > cursor && after <= bytes.length {
+                true -> supports_prelude_end(bytes, after),
+                false -> bytes.length
+            }
+        },
+        _ -> supports_prelude_end(bytes, cursor + 1)
+    };
+    result
+}
+
+// Skip the balanced `{ ... }` body of a non-matching `@supports` block while
+// verifying balanced braces, closed comments, and closed quoted strings.
+// Returns the offset of the matching `}`, or `bytes.length` on error.
+machine skip_supports_block(
+    bytes: @[u8],
+    cursor: u64,
+    brace_depth: u64
+) -> u64
+    requires cursor <= bytes.length, brace_depth > 0
+    ensures cursor <= result, result <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == bytes.length -> bytes.length,
+        bytes[cursor] == 34 || bytes[cursor] == 39 -> {
+            let after: u64 = skip_quoted(bytes, bytes[cursor], cursor + 1);
+            match after > cursor && after <= bytes.length {
+                true -> skip_supports_block(bytes, after, brace_depth),
+                false -> bytes.length
+            }
+        },
+        bytes.length - cursor >= 2 && bytes[cursor] == 47 && bytes[cursor + 1] == 42 -> {
+            let after: u64 = |lex|::comment_end(bytes, cursor + 2);
+            match after > cursor && after <= bytes.length {
+                true -> skip_supports_block(bytes, after, brace_depth),
+                false -> bytes.length
+            }
+        },
+        bytes[cursor] == 92 && bytes.length - cursor >= 2 -> skip_supports_block(bytes, cursor + 2, brace_depth),
+        bytes[cursor] == 123 ->
+            match brace_depth >= 64 {
+                true -> bytes.length,
+                false -> skip_supports_block(bytes, cursor + 1, brace_depth + 1)
+            },
+        bytes[cursor] == 125 ->
+            match brace_depth == 1 {
+                true -> cursor,
+                false -> skip_supports_block(bytes, cursor + 1, brace_depth - 1)
+            },
+        _ -> skip_supports_block(bytes, cursor + 1, brace_depth)
+    };
+    result
+}
+
 machine is_media_at_rule(
     word: @[u8]
 ) -> bool8
@@ -190,6 +293,22 @@ machine is_media_at_rule(
             mutable lower: [u8; 5];
             let count: u64 = |syntax|::fold(word, @mutable lower[..], 0);
             @lower[..count] == "media"
+        },
+        false -> false
+    };
+    ok
+}
+
+machine is_supports_at_rule(
+    word: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match word.length == 8 {
+        true -> {
+            mutable lower: [u8; 8];
+            let count: u64 = |syntax|::fold(word, @mutable lower[..], 0);
+            @lower[..count] == "supports"
         },
         false -> false
     };
@@ -243,24 +362,63 @@ machine parse(
         bytes[start] == 64 -> {
             let name_start: u64 = start + 1;
             let name_end: u64 = |syntax|::token_end(bytes, name_start);
-            let open: u64 = media_prelude_end(bytes, name_end);
+            let at_name: @[u8] = @bytes[name_start..name_end];
             match {
-                depth >= MAX_MEDIA_DEPTH || !is_media_at_rule(@bytes[name_start..name_end]) -> 65,
-                open >= bytes.length || bytes[open] != 123 -> 65,
-                _ ->
-                    match |media|::evaluate(@bytes[name_end..open], env) {
-                        |media|::Outcome::Invalid -> 65,
-                        |media|::Outcome::Unsupported -> 65,
-                        |media|::Outcome::Match { matched } -> {
-                            let next_depth: u64 = depth + 1;
-                            let bit: u64 = 1u64 << next_depth;
-                            let next_mask: u64 = match active && matched {
-                                true -> active_mask | bit,
-                                false -> active_mask & (~bit)
-                            };
-                            parse(bytes, rules, env, open + 1, next_depth, next_mask)
-                        }
+                is_media_at_rule(at_name) -> {
+                    let open: u64 = media_prelude_end(bytes, name_end);
+                    match {
+                        depth >= MAX_MEDIA_DEPTH || open >= bytes.length || bytes[open] != 123 -> 65,
+                        _ ->
+                            match |media|::evaluate(@bytes[name_end..open], env) {
+                                |media|::Outcome::Invalid -> 65,
+                                |media|::Outcome::Unsupported -> 65,
+                                |media|::Outcome::Match { matched } -> {
+                                    let next_depth: u64 = depth + 1;
+                                    let bit: u64 = 1u64 << next_depth;
+                                    let next_mask: u64 = match active && matched {
+                                        true -> active_mask | bit,
+                                        false -> active_mask & (~bit)
+                                    };
+                                    parse(bytes, rules, env, open + 1, next_depth, next_mask)
+                                }
+                            }
                     }
+                },
+                is_supports_at_rule(at_name) -> {
+                    let open: u64 = supports_prelude_end(bytes, name_end);
+                    match {
+                        open >= bytes.length || bytes[open] != 123 -> 65,
+                        _ ->
+                            match |supports|::evaluate(@bytes[name_end..open]) {
+                                |supports|::Outcome::Invalid -> 65,
+                                |supports|::Outcome::Unsupported -> 65,
+                                |supports|::Outcome::Match { matched } ->
+                                    match matched {
+                                        true ->
+                                            match depth >= MAX_MEDIA_DEPTH {
+                                                true -> 65,
+                                                false -> {
+                                                    let next_depth: u64 = depth + 1;
+                                                    let bit: u64 = 1u64 << next_depth;
+                                                    let next_mask: u64 = match active {
+                                                        true -> active_mask | bit,
+                                                        false -> active_mask & (~bit)
+                                                    };
+                                                    parse(bytes, rules, env, open + 1, next_depth, next_mask)
+                                                }
+                                            },
+                                        false -> {
+                                            let close: u64 = skip_supports_block(bytes, open + 1, 1);
+                                            match close >= bytes.length {
+                                                true -> 65,
+                                                false -> parse(bytes, rules, env, close + 1, depth, active_mask)
+                                            }
+                                        }
+                                    }
+                            }
+                    }
+                },
+                _ -> 65
             }
         },
         _ -> {
