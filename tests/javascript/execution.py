@@ -2323,6 +2323,110 @@ def controls():
         ("Symbol.prototype.valueOf.call('x')", 29),
     ]:
         yield source, ["unsupported", offset]
+    # ES6 Symbol.iterator protocol, Array/String iterators, and custom iterables
+    for source, flag in [
+        ("Array.prototype[Symbol.iterator] === Array.prototype.values", "true"),
+        ("[][Symbol.iterator] === Array.prototype.values", "true"),
+        ("Symbol.iterator in []", "true"),
+        ("let it = [1][Symbol.iterator](); it[Symbol.iterator]() === it", "true"),
+        ("let it = 'a'[Symbol.iterator](); it[Symbol.iterator]() === it", "true"),
+        ("'abc'[Symbol.iterator] === String.prototype[Symbol.iterator]", "true"),
+        ("let it = new Map()[Symbol.iterator](); it[Symbol.iterator]() === it", "true"),
+        ("Map.prototype[Symbol.iterator] === Map.prototype.entries", "true"),
+        ("let it = new Set()[Symbol.iterator](); it[Symbol.iterator]() === it", "true"),
+        ("Set.prototype[Symbol.iterator] === Set.prototype.values", "true"),
+    ]:
+        yield source, flag
+    for source, number in [
+        ("let s = 0; for (let v of [3, 4, 5].values()) { s += v; } s", 12),
+        ("let c = 0; for (let ch of 'x\\uD83D\\uDE00y') { c += ch.length * 10 + 1; } c", 43),
+        ("[...''[Symbol.iterator]()].length", 0),
+        ("[...'\\uD83D\\uDE00x'].length", 2),
+        ("Array.from('a\\uD83D\\uDE00').length", 2),
+        ("let range = { from: 2, to: 5, [Symbol.iterator]() { let cur = this.from; let end = this.to; return { next() { return cur <= end ? { value: cur++, done: false } : { done: true }; } }; } }; let sum = 0; for (let n of range) { sum += n; } sum", 14),
+        ("let inf = { [Symbol.iterator]() { let n = 1; return { next() { return { value: n++, done: false }; } }; } }; let sum = 0; for (let x of inf) { if (x > 4) { break; } sum += x; } sum", 10),
+        ("let it = { [Symbol.iterator]() { let vals = [10, 20, 30]; let i = 0; return { next() { return i < vals.length ? { value: vals[i++], done: false } : { done: true }; } }; } }; function add3(a, b, c) { return a + b + c; } add3(...it)", 60),
+        ("let it = { [Symbol.iterator]() { let i = 2; return { next() { return i <= 4 ? { value: i++, done: false } : { done: true }; } }; } }; let obj = { k: 100, sum(a, b, c) { return this.k + a + b + c; } }; obj.sum(...it)", 109),
+        ("let m = new Map([['k1', 1], ['k2', 2]]); let [[a, b], [c, d]] = m; a + b + c + d", "s:" + "k11k22".encode("utf-16be").hex()),
+    ]:
+        if isinstance(number, str):
+            yield source, number
+        else:
+            yield source, pack(">d", number).hex()
+    for source, text in [
+        ("typeof String.prototype[Symbol.iterator]", "function"),
+        ("Object.prototype.toString.call([1][Symbol.iterator]())", "[object Array Iterator]"),
+        ("[1][Symbol.iterator]()[Symbol.toStringTag]", "Array Iterator"),
+        ("Object.prototype.toString.call('a'[Symbol.iterator]())", "[object String Iterator]"),
+        ("'a'[Symbol.iterator]()[Symbol.toStringTag]", "String Iterator"),
+        ("let it = [10, 20].values(); let a = it.next(); let b = it.next(); let c = it.next(); '' + a.value + ':' + a.done + ',' + b.value + ':' + b.done + ',' + c.value + ':' + c.done", "10:false,20:false,undefined:true"),
+        ("[...['a', 'b', 'c'].keys()].join(',')", "0,1,2"),
+        ("[...['x', 'y'].entries()].map(e => e[0] + '=' + e[1]).join(';')", "0=x;1=y"),
+        ("let it = [1].values(); it.next(); it.next(); let r = it.next(); '' + r.value + ':' + r.done", "undefined:true"),
+        ("let s = ''; for (let k of ['a', 'b'].keys()) { s += k; } s", "01"),
+        ("let s = ''; for (let [k, v] of ['p', 'q'].entries()) { s += k + v; } s", "0p1q"),
+        ("let a = [1, 2]; let it = a.values(); let first = it.next().value; a.push(3); let rest = [...it]; first + ':' + rest.join(',')", "1:2,3"),
+        ("let it = [10, 20, 30, 40].values(); it.next(); [...it].join(',')", "20,30,40"),
+        ("[...'abc'[Symbol.iterator]()].join('-')", "a-b-c"),
+        ("let parts = [...'a\\uD83D\\uDE00b']; parts.length + ':' + parts[0] + ':' + parts[1].length + ':' + parts[2]", "3:a:2:b"),
+        ("let parts = [...'\\uD800a']; parts.length + ':' + parts[0].charCodeAt(0) + ':' + parts[1]", "2:55296:a"),
+        ("let parts = [...'\\uDC00a']; parts.length + ':' + parts[0].charCodeAt(0) + ':' + parts[1]", "2:56320:a"),
+        ("let it = 'a\\uD83D\\uDE00'[Symbol.iterator](); let r1 = it.next(); let r2 = it.next(); let r3 = it.next(); r1.value + ':' + r2.value.length + ':' + r3.done", "a:2:true"),
+        ("let obj = { [Symbol.iterator]() { let i = 0; return { next() { if (i < 3) { return { value: (i++) * 10, done: false }; } return { value: undefined, done: true }; } }; } }; let out = []; for (let x of obj) { out.push(x); } out.join(',')", "0,10,20"),
+        ("let iterable = { [Symbol.iterator]() { return { cur: 1, next() { return this.cur <= 3 ? { value: this.cur++, done: false } : { done: true }; } }; } }; let out = []; for (let v of iterable) { out.push(v); } out.join(',')", "1,2,3"),
+        ("function makeRange(n) { return { [Symbol.iterator]() { let i = 1; return { next() { return i <= n ? { value: i++, done: false } : { done: true }; } }; } }; } let out = []; for (let a of makeRange(2)) { for (let b of makeRange(3)) { out.push(a * 10 + b); } } out.join(',')", "11,12,13,21,22,23"),
+        ("class Counter { constructor(limit) { this.limit = limit; } } Counter.prototype[Symbol.iterator] = function() { let i = 0; let lim = this.limit; return { next() { return i < lim ? { value: i++, done: false } : { done: true }; } }; }; let out = []; for (let x of new Counter(4)) { out.push(x); } out.join(',')", "0,1,2,3"),
+        ("let obj = { get [Symbol.iterator]() { return function() { let i = 0; return { get next() { return function() { return i < 2 ? { get value() { return i * 5; }, get done() { return (i++, false); } } : { done: true }; }; } }; }; } }; let out = []; for (let v of obj) { out.push(v); } out.join(',')", "5,10"),
+        ("let words = { [Symbol.iterator]() { let list = ['alpha', 'beta', 'gamma']; let i = 0; return { next() { return i < list.length ? { value: list[i++], done: false } : { done: true }; } }; } }; let out = []; for (let w of words) { out.push(w); } out.join('|')", "alpha|beta|gamma"),
+        ("let pairs = { [Symbol.iterator]() { let i = 0; return { next() { if (i < 2) { i++; return { value: [i, i * 10], done: false }; } return { done: true }; } }; } }; let s = ''; for (let [a, b] of pairs) { s += a + ':' + b + ';'; } s", "1:10;2:20;"),
+        ("let bad = { [Symbol.iterator]() { let i = 0; return { next() { if (i === 1) { throw 'boom-next'; } return { value: i++, done: false }; } }; } }; let seen = []; let caught = ''; try { for (let v of bad) { seen.push(v); } } catch (e) { caught = e; } seen.join(',') + '|' + caught", "0|boom-next"),
+        ("let bad = { [Symbol.iterator]() { throw 'boom-init'; } }; let caught = ''; try { for (let v of bad) {} } catch (e) { caught = e; } caught", "boom-init"),
+        ("let empty = { [Symbol.iterator]() { return { next() { return { done: true }; } }; } }; 'keep' + 'me'; let [x] = empty;", "keepme"),
+        ("let it = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 3 ? { value: i++, done: false } : { done: true }; } }; } }; [0, ...it, 4].join(',')", "0,1,2,3,4"),
+        ("function seq(a, b) { return { [Symbol.iterator]() { let cur = a; return { next() { return cur <= b ? { value: cur++, done: false } : { done: true }; } }; } }; } [...seq(1, 2), 99, ...seq(3, 5)].join(',')", "1,2,99,3,4,5"),
+        ("let it = { [Symbol.iterator]() { let vals = ['hi', 7]; let i = 0; return { next() { return i < vals.length ? { value: vals[i++], done: false } : { done: true }; } }; } }; class Box { constructor(a, b) { this.r = a + ':' + b; } } new Box(...it).r", "hi:7"),
+        ("let it = { [Symbol.iterator]() { let i = 0; return { next() { return i < 2 ? { value: 's' + (++i), done: false } : { done: true }; } }; } }; [...it].join('-')", "s1-s2"),
+        ("let calls = 0; let inf = { [Symbol.iterator]() { return { next() { calls++; return { value: calls * 10, done: false }; } }; } }; let [a, , b] = inf; a + ':' + b + ':' + calls", "10:30:3"),
+        ("let it = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 4 ? { value: i++, done: false } : { done: true }; } }; } }; let [first, ...rest] = it; first + '|' + rest.join(',')", "1|2,3,4"),
+        ("let it = { [Symbol.iterator]() { let i = 0; return { next() { return i < 1 ? { value: (i++, 42), done: false } : { done: true }; } }; } }; let [a, b = 99, ...rest] = it; a + ':' + b + ':' + rest.length", "42:99:0"),
+        ("let [first, ...rest] = new Set([10, 20, 30]); first + ':' + rest.join(',')", "10:20,30"),
+        ("let it = [5, 6, 7].values(); let [a, b] = it; let rem = it.next().value; a + ':' + b + ':' + rem", "5:6:7"),
+        ("let it = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 4 ? { value: i++, done: false } : { done: true }; } }; } }; let x = 0, y = 0, rest = []; let r = ([x, y, ...rest] = it); (r === it) + ':' + x + ':' + y + ':' + rest.join(',')", "true:1:2:3,4"),
+        ("let a = 0, b = 0; [a, b] = new Set([7, 8, 9]); a + ':' + b", "7:8"),
+        ("let a = 0, b = 0; [a, b] = [11, 22].values(); a + ':' + b", "11:22"),
+        ("function f([a, b, ...c]) { return a + ':' + b + ':' + c.join(','); } let it = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 4 ? { value: i++, done: false } : { done: true }; } }; } }; f(it)", "1:2:3,4"),
+        ("let it = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 3 ? { value: i++ * 2, done: false } : { done: true }; } }; } }; Array.from(it).join(',')", "2,4,6"),
+        ("let it = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 3 ? { value: i++, done: false } : { done: true }; } }; } }; Array.from(it, function(v, idx) { return v * this.m + idx; }, { m: 10 }).join(',')", "10,21,32"),
+        ("Array.from([3, 4, 5].entries()).map(e => e[0] + ':' + e[1]).join(';')", "0:3;1:4;2:5"),
+        ("let it = { [Symbol.iterator]() { let arr = [1, 2, 1, 3]; let i = 0; return { next() { return i < arr.length ? { value: arr[i++], done: false } : { done: true }; } }; } }; let s = new Set(it); s.size + ':' + [...s].join(',')", "3:1,2,3"),
+        ("let it = { [Symbol.iterator]() { let arr = [['a', 1], ['b', 2]]; let i = 0; return { next() { return i < arr.length ? { value: arr[i++], done: false } : { done: true }; } }; } }; let m = new Map(it); m.size + ':' + m.get('a') + ':' + m.get('b')", "2:1:2"),
+        ("class MyMap extends Map {} let it = { [Symbol.iterator]() { let i = 0; return { next() { return i < 2 ? { value: ['k' + i, ++i], done: false } : { done: true }; } }; } }; let m = new MyMap(it); (m instanceof MyMap) + ':' + m.get('k0') + ':' + m.get('k1')", "true:1:2"),
+        ("class MySet extends Set { constructor(items) { super(items); this.tag = 'ok'; } } let it = { [Symbol.iterator]() { let i = 0; return { next() { return i < 2 ? { value: 'v' + (++i), done: false } : { done: true }; } }; } }; let s = new MySet(it); s.tag + ':' + [...s].join(',')", "ok:v1,v2"),
+        ("let it = { [Symbol.iterator]() { let arr = [['x', 10], ['y', 20]]; let i = 0; return { next() { return i < arr.length ? { value: arr[i++], done: false } : { done: true }; } }; } }; let o = Object.fromEntries(it); o.x + ':' + o.y", "10:20"),
+        ("let m = new Map([['a', 1]]); m[Symbol.iterator] = function() { let i = 0; return { next() { return i < 2 ? { value: 'custom' + (i++), done: false } : { done: true }; } }; }; let out = []; for (let v of m) { out.push(v); } out.join(',') + '|' + [...m].join(',')", "custom0,custom1|custom0,custom1"),
+        ("let it = [1, 2].values(); let calls = 0; it.next = function() { calls++; return calls <= 2 ? { value: calls * 7, done: false } : { done: true }; }; [...it].join(',')", "7,14"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, offset in [
+        ("for (let x of {}) {}", 14),
+        ("for (let x of 42) {}", 14),
+        ("for (let x of null) {}", 14),
+        ("for (let x of { [Symbol.iterator]: 123 }) {}", 14),
+        ("for (let x of { [Symbol.iterator]() { return 42; } }) {}", 14),
+        ("for (let x of { [Symbol.iterator]() { return { next: 5 }; } }) {}", 14),
+        ("for (let x of { [Symbol.iterator]() { return { next() { return 9; } }; } }) {}", 9),
+        ("[...{}]", 0),
+        ("[...{ [Symbol.iterator]() { return null; } }]", 0),
+        ("[...{ [Symbol.iterator]() { return { next() { return 'bad'; } }; } }]", 0),
+        ("let [a] = {};", 0),
+        ("let a; [a] = {};", 11),
+        ("new Set(42)", 0),
+        ("new Map({})", 0),
+        ("Object.fromEntries({})", 18),
+        ("Array.prototype.values.call(null)", 27),
+        ("String.prototype[Symbol.iterator].call(null)", 38),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):

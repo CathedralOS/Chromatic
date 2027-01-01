@@ -1262,9 +1262,31 @@ support nested ES6 array and object destructuring binding patterns:
     `getOwnPropertyNames`, `for...in`, and `JSON.stringify`. Non-constructible
     `new Symbol()`, implicit symbol-to-string/number coercion (`+sym`, `"" + sym`,
     `` `${sym}` ``, `Symbol(sym)`), and non-symbol `Symbol.keyFor` / prototype
-    method receivers fail closed. Custom `Symbol.iterator` protocol dispatch,
-    computed class methods, and expression-level `({ [sym]: v } = o)` assignment
-    destructuring remain unsupported and fail closed.
+    method receivers fail closed.
+  - ES6 `Symbol.iterator` protocol & built-in iterators:
+    `Array.prototype.values` (`=== Array.prototype[Symbol.iterator]`),
+    `Array.prototype.keys`, `Array.prototype.entries`,
+    `String.prototype[Symbol.iterator]` (UTF-16 surrogate-pair aware),
+    `Map.prototype[Symbol.iterator]` (`=== Map.prototype.entries`), and
+    `Set.prototype[Symbol.iterator]` (`=== Set.prototype.values`) return
+    self-iterable iterator objects (`it[Symbol.iterator]() === it`) with
+    `Symbol.toStringTag` (`"Array Iterator"`, `"String Iterator"`,
+    `"Map Iterator"`, `"Set Iterator"`), live array/collection observation, and
+    permanent exhaustion once `done` is `true`. Custom iterables defining own,
+    inherited, or getter `[Symbol.iterator]()` returning an iterator with
+    `.next()` (including user JS closures, getters on `.next`/`.done`/`.value`,
+    and overridden `[Symbol.iterator]`/`.next` on `Map`/`Set`/iterators) work
+    across `for...of`, array/call/`new` spread, declaration/parameter/assignment
+    destructuring (lazily stopping before exhaustion on finite patterns or
+    `break`), `Array.from` (preserving array-like `{ length }` fallback when
+    `[Symbol.iterator]` is absent), `new Map`/`new Set` (and `extends`
+    subclasses), and `Object.fromEntries`. Non-iterable targets, non-callable
+    `[Symbol.iterator]`/`.next`, non-object iterator or step results, and
+    incompatible receivers fail closed as `Unsupported`; iterator collection
+    exceeding `MAX_ARRAY_CAP` fails closed as `Limit`. Iterator abrupt closing
+    (`iterator.return()` on `break`/`throw`/early destructuring exit),
+    computed class methods, and expression-level `({ [sym]: v } = o)`
+    assignment destructuring remain unsupported and fail closed.
 
 ## Verification
 

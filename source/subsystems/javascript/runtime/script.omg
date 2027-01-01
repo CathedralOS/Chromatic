@@ -349,6 +349,7 @@ data ForIterKind [copy] {
     case OfString(pos: u64, stop: u64);
     case OfColl(coll_id: u64, iter_kind: u8, cursor: u64);
     case OfCollIter(iter_obj_id: u64);
+    case OfCustom(iter_obj: |primitive|::Value, next_fn: |primitive|::Value);
     case InObject(id: u64, key_base: u64, key_count: u64, key_index: u64);
     case InArray(id: u64, index: u64, limit: u64);
     case InString(index: u64, length: u64);
@@ -371,6 +372,7 @@ data ForIterStack {
 data ForIterStep [copy] {
     case Done(exit_pc: u64);
     case Yield(value: |primitive|::Value);
+    case CustomNext(iter_obj: |primitive|::Value, next_fn: |primitive|::Value);
     case Unsupported;
     case Limit;
 }
@@ -378,6 +380,9 @@ data ForIterStep [copy] {
 data DestructFrame [copy] {
     case Array(id: u64, index: u64);
     case StringIter(pos: u64, stop: u64);
+    case Coll(coll_id: u64, iter_kind: u8, cursor: u64);
+    case CollIter(iter_obj_id: u64);
+    case CustomIter(iter_obj: |primitive|::Value, next_fn: |primitive|::Value, exhausted: bool8, rest_arr_id: u64, rest_idx: u64);
     case Object(target: |primitive|::Value, excluded_base: u64);
 }
 
@@ -427,6 +432,8 @@ data CallFrame [copy] {
     is_super_call: bool8;
     super_target_owner: u64;
     construct_this: |primitive|::Value;
+    resume_kind: u8;
+    resume_aux: |primitive|::Value;
 }
 
 data CallStack {
@@ -447,6 +454,7 @@ data VmPools {
 data ExecMode [copy] {
     case Fetch;
     case ResumeCall(saved_ret: |primitive|::Value);
+    case YieldForIter(yielded: |primitive|::Value);
 }
 
 data UnwindOutcome [copy] {
@@ -1328,7 +1336,7 @@ machine step_for_iter(
                         }
                     },
                 ForIterKind::OfCollIter { iter_obj_id } ->
-                    match |heap|::coll_iter_step(@mutable env.heap, iter_obj_id) {
+                    match |heap|::coll_iter_step(@mutable env.heap, @env_units[..], iter_obj_id) {
                         |heap|::CollStepResult::Done -> {
                             pop_iters_to(iters, top_idx);
                             ForIterStep::Done { exit_pc: frame.exit_pc }
@@ -1337,6 +1345,7 @@ machine step_for_iter(
                         |heap|::CollStepResult::Unsupported -> ForIterStep::Unsupported,
                         |heap|::CollStepResult::Item { value, next_cursor as _ } -> ForIterStep::Yield { value: value }
                     },
+                ForIterKind::OfCustom { iter_obj, next_fn } -> ForIterStep::CustomNext { iter_obj: iter_obj, next_fn: next_fn },
                 ForIterKind::InString { index, length } ->
                     match index >= length {
                         true -> {
@@ -2337,7 +2346,96 @@ machine expr_unit_offset(
 data ExprDone [copy] {
     case Next(pc: u64, previous: |primitive|::Value);
     case ReturnFrame(saved_ret: |primitive|::Value);
+    case InvokeStmtCall(callee: |primitive|::Value, receiver: |primitive|::Value, resume_kind: u8, aux: |primitive|::Value);
     case Finish(result: Result);
+}
+
+machine is_js_obj_stmt(
+    value: |primitive|::Value
+) -> bool8
+    reaches none
+{
+    (value in |primitive|::Value::Object) || (value in |primitive|::Value::Array) || (value in |primitive|::Value::Function) || (value in |primitive|::Value::RegExp)
+        || (value in |primitive|::Value::Builtin)
+}
+
+machine is_callable_stmt(
+    value: |primitive|::Value
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match value {
+        |primitive|::Value::Function { .. } -> true,
+        |primitive|::Value::Builtin { kind as bk } -> !(|builtins|::builtin_to_call_kind(bk) in |builtins|::BuiltinKind::None),
+        _ -> false
+    };
+    ok
+}
+
+machine read_stmt_prop_k(
+    heap: @|heap|::Heap,
+    target: |primitive|::Value,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16]
+) -> |heap|::PropGetResult
+    reaches none
+{
+    let res: |heap|::PropGetResult = match target {
+        |primitive|::Value::Object { id } -> |heap|::object_get_prop_k(heap, id, is_sym, sym_id, key),
+        |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } -> |heap|::func_get_prop_ex_k(heap, fn_id, is_sym, sym_id, key),
+        |primitive|::Value::Builtin { kind as bk } ->
+            match is_sym {
+                true -> |heap|::PropGetResult::Value { value: |primitive|::Value::Undefined },
+                false -> |heap|::PropGetResult::Value { value: |builtins|::read_builtin_prop(bk, key) }
+            },
+        |primitive|::Value::Array { id as _ } ->
+            match is_sym && sym_id == |heap|::SYM_ITERATOR {
+                true -> |heap|::PropGetResult::Value {
+                        value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_ARR_VALUES }
+                    },
+                false -> |heap|::PropGetResult::Value { value: |primitive|::Value::Undefined }
+            },
+        _ -> |heap|::PropGetResult::Value { value: |primitive|::Value::Undefined }
+    };
+    res
+}
+
+machine start_custom_iter_lookup(
+    heap: @|heap|::Heap,
+    target: |primitive|::Value,
+    getter_resume_kind: u8,
+    call_resume_kind: u8,
+    err_offset: u64
+) -> ExprDone
+    reaches none
+{
+    mutable empty_k: [u16; 1] = [0u16];
+    let done: ExprDone = match read_stmt_prop_k(heap, target, true, |heap|::SYM_ITERATOR, @empty_k[..0]) {
+        |heap|::PropGetResult::Limit -> ExprDone::Finish { result: Result::Limit },
+        |heap|::PropGetResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: err_offset } },
+        |heap|::PropGetResult::Getter { getter } ->
+            match is_callable_stmt(getter) {
+                true -> ExprDone::InvokeStmtCall {
+                        callee: getter,
+                        receiver: target,
+                        resume_kind: getter_resume_kind,
+                        aux: target
+                    },
+                false -> ExprDone::Finish { result: Result::Unsupported { offset: err_offset } }
+            },
+        |heap|::PropGetResult::Value { value as iter_fn } ->
+            match is_callable_stmt(iter_fn) {
+                true -> ExprDone::InvokeStmtCall {
+                        callee: iter_fn,
+                        receiver: target,
+                        resume_kind: call_resume_kind,
+                        aux: target
+                    },
+                false -> ExprDone::Finish { result: Result::Unsupported { offset: err_offset } }
+            }
+    };
+    done
 }
 
 // Complete a statement after its expression finished evaluating to current (in units[expr_unit_base..]).
@@ -2457,47 +2555,52 @@ machine complete_expr(
                                         |bindings|::ReadResult::Limit -> limit
                                     },
                                 |primitive|::Value::Object { id } ->
-                                    match |heap|::object_coll_kind(@env.heap, id) {
-                                        1 -> {
-                                            pools.iters.items[islot] = ForIterFrame {
-                                                enter_pc: pc,
-                                                exit_pc: item.target,
-                                                key_base: kb,
-                                                kind: ForIterKind::OfColl {
-                                                    coll_id: |heap|::object_coll_id(@env.heap, id),
-                                                    iter_kind: |heap|::ITER_MAP_ENTRIES,
-                                                    cursor: 0
-                                                }
-                                            };
-                                            pools.iters.count = islot + 1;
-                                            ExprDone::Next { pc: pc + 1, previous: previous }
-                                        },
-                                        2 -> {
-                                            pools.iters.items[islot] = ForIterFrame {
-                                                enter_pc: pc,
-                                                exit_pc: item.target,
-                                                key_base: kb,
-                                                kind: ForIterKind::OfColl {
-                                                    coll_id: |heap|::object_coll_id(@env.heap, id),
-                                                    iter_kind: |heap|::ITER_SET_VALUES,
-                                                    cursor: 0
-                                                }
-                                            };
-                                            pools.iters.count = islot + 1;
-                                            ExprDone::Next { pc: pc + 1, previous: previous }
-                                        },
-                                        3 -> {
-                                            pools.iters.items[islot] = ForIterFrame {
-                                                enter_pc: pc,
-                                                exit_pc: item.target,
-                                                key_base: kb,
-                                                kind: ForIterKind::OfCollIter { iter_obj_id: id }
-                                            };
-                                            pools.iters.count = islot + 1;
-                                            ExprDone::Next { pc: pc + 1, previous: previous }
-                                        },
-                                        _ -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } }
+                                    match |heap|::is_default_builtin_iter(@env.heap, id) {
+                                        true ->
+                                            match |heap|::object_coll_kind(@env.heap, id) {
+                                                1 -> {
+                                                    pools.iters.items[islot] = ForIterFrame {
+                                                        enter_pc: pc,
+                                                        exit_pc: item.target,
+                                                        key_base: kb,
+                                                        kind: ForIterKind::OfColl {
+                                                            coll_id: |heap|::object_coll_id(@env.heap, id),
+                                                            iter_kind: |heap|::ITER_MAP_ENTRIES,
+                                                            cursor: 0
+                                                        }
+                                                    };
+                                                    pools.iters.count = islot + 1;
+                                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                                },
+                                                2 -> {
+                                                    pools.iters.items[islot] = ForIterFrame {
+                                                        enter_pc: pc,
+                                                        exit_pc: item.target,
+                                                        key_base: kb,
+                                                        kind: ForIterKind::OfColl {
+                                                            coll_id: |heap|::object_coll_id(@env.heap, id),
+                                                            iter_kind: |heap|::ITER_SET_VALUES,
+                                                            cursor: 0
+                                                        }
+                                                    };
+                                                    pools.iters.count = islot + 1;
+                                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                                },
+                                                3 -> {
+                                                    pools.iters.items[islot] = ForIterFrame {
+                                                        enter_pc: pc,
+                                                        exit_pc: item.target,
+                                                        key_base: kb,
+                                                        kind: ForIterKind::OfCollIter { iter_obj_id: id }
+                                                    };
+                                                    pools.iters.count = islot + 1;
+                                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                                },
+                                                _ -> start_custom_iter_lookup(@env.heap, current, 1, 2, item.start)
+                                            },
+                                        false -> start_custom_iter_lookup(@env.heap, current, 1, 2, item.start)
                                     },
+                                |primitive|::Value::Function { .. } -> start_custom_iter_lookup(@env.heap, current, 1, 2, item.start),
                                 _ -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } }
                             }
                         }
@@ -2929,6 +3032,28 @@ machine dispatch_expr(
                                 units,
                                 fuel - 1
                             ),
+                        ExprDone::InvokeStmtCall { callee as sc_callee, receiver as sc_recv, resume_kind, aux } ->
+                            run_stmt_call(
+                                source,
+                                pending,
+                                pc,
+                                previous,
+                                sc_callee,
+                                sc_recv,
+                                resume_kind,
+                                aux,
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units,
+                                fuel - 1
+                            ),
                         ExprDone::Finish { result as finished } -> finished
                     },
                 |expression|::StepResult::Call { callee, has_receiver, receiver, is_construct, is_super_call, super_target_owner, has_nt_proto, nt_proto, arg_base, argc, node_count, depth, cursor, offset } -> {
@@ -3066,6 +3191,8 @@ machine dispatch_expr(
                                                 is_super_call: is_super_call,
                                                 super_target_owner: super_target_owner,
                                                 construct_this: inst_val,
+                                                resume_kind: 0,
+                                                resume_aux: |primitive|::Value::Undefined,
                                                 handler_mark: handlers.count,
                                                 switch_mark: switches.count,
                                                 scope_mark: scopes.count,
@@ -3221,6 +3348,8 @@ machine dispatch_expr(
                                                                                 is_super_call: is_super_call,
                                                                                 super_target_owner: super_target_owner,
                                                                                 construct_this: construct_this,
+                                                                                resume_kind: 0,
+                                                                                resume_aux: |primitive|::Value::Undefined,
                                                                                 handler_mark: handlers.count,
                                                                                 switch_mark: switches.count,
                                                                                 scope_mark: scopes.count,
@@ -3386,6 +3515,65 @@ machine is_destruct_step_kind(
         || (kind in |list|::Kind::DestructBindLex) || (kind in |list|::Kind::FuncDestructParam) || (kind in |list|::Kind::FuncRestDestructParam)
 }
 
+machine fill_coll_rest(
+    heap: @mutable |heap|::Heap,
+    dst_id: u64,
+    coll_id: u64,
+    iter_kind: u8,
+    cursor: u64,
+    out_idx: u64,
+    fuel: u64
+) -> |heap|::Outcome
+    terminates by fuel
+    reaches none
+{
+    let outcome: |heap|::Outcome = match fuel == 0 || out_idx >= |heap|::MAX_ARRAY_CAP {
+        true -> |heap|::Outcome::Limit,
+        false ->
+            match |heap|::coll_step_at(heap, coll_id, iter_kind, cursor) {
+                |heap|::CollStepResult::Done -> |heap|::Outcome::Ready,
+                |heap|::CollStepResult::Limit -> |heap|::Outcome::Limit,
+                |heap|::CollStepResult::Unsupported -> |heap|::Outcome::Unsupported,
+                |heap|::CollStepResult::Item { value as item_val, next_cursor } ->
+                    match |heap|::array_set(heap, dst_id, out_idx, item_val) {
+                        |heap|::Outcome::Ready -> fill_coll_rest(heap, dst_id, coll_id, iter_kind, next_cursor, out_idx + 1, fuel - 1),
+                        |heap|::Outcome::Limit -> |heap|::Outcome::Limit,
+                        |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported
+                    }
+            }
+    };
+    outcome
+}
+
+machine fill_coll_iter_rest(
+    heap: @mutable |heap|::Heap,
+    env_units: @[u16],
+    dst_id: u64,
+    iter_obj_id: u64,
+    out_idx: u64,
+    fuel: u64
+) -> |heap|::Outcome
+    terminates by fuel
+    reaches none
+{
+    let outcome: |heap|::Outcome = match fuel == 0 || out_idx >= |heap|::MAX_ARRAY_CAP {
+        true -> |heap|::Outcome::Limit,
+        false ->
+            match |heap|::coll_iter_step(heap, env_units, iter_obj_id) {
+                |heap|::CollStepResult::Done -> |heap|::Outcome::Ready,
+                |heap|::CollStepResult::Limit -> |heap|::Outcome::Limit,
+                |heap|::CollStepResult::Unsupported -> |heap|::Outcome::Unsupported,
+                |heap|::CollStepResult::Item { value as item_val, next_cursor as _ } ->
+                    match |heap|::array_set(heap, dst_id, out_idx, item_val) {
+                        |heap|::Outcome::Ready -> fill_coll_iter_rest(heap, env_units, dst_id, iter_obj_id, out_idx + 1, fuel - 1),
+                        |heap|::Outcome::Limit -> |heap|::Outcome::Limit,
+                        |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported
+                    }
+            }
+    };
+    outcome
+}
+
 // Execute one non-expression destructuring opcode on the VM DestructStack.
 machine step_destruct(
     source: @[u8],
@@ -3432,6 +3620,38 @@ machine step_destruct(
                                 },
                                 false -> limit
                             },
+                        |primitive|::Value::Object { id } ->
+                            match |heap|::is_default_builtin_iter(@env.heap, id) {
+                                true ->
+                                    match |heap|::object_coll_kind(@env.heap, id) {
+                                        1 -> {
+                                            pools.destruct.frames[fslot] = DestructFrame::Coll {
+                                                coll_id: |heap|::object_coll_id(@env.heap, id),
+                                                iter_kind: |heap|::ITER_MAP_ENTRIES,
+                                                cursor: 0
+                                            };
+                                            pools.destruct.frame_count = fslot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        },
+                                        2 -> {
+                                            pools.destruct.frames[fslot] = DestructFrame::Coll {
+                                                coll_id: |heap|::object_coll_id(@env.heap, id),
+                                                iter_kind: |heap|::ITER_SET_VALUES,
+                                                cursor: 0
+                                            };
+                                            pools.destruct.frame_count = fslot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        },
+                                        3 -> {
+                                            pools.destruct.frames[fslot] = DestructFrame::CollIter { iter_obj_id: id };
+                                            pools.destruct.frame_count = fslot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        },
+                                        _ -> start_custom_iter_lookup(@env.heap, val, 11, 12, item.start)
+                                    },
+                                false -> start_custom_iter_lookup(@env.heap, val, 11, 12, item.start)
+                            },
+                        |primitive|::Value::Function { .. } -> start_custom_iter_lookup(@env.heap, val, 11, 12, item.start),
                         _ -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } }
                     }
                 }
@@ -3492,6 +3712,51 @@ machine step_destruct(
                                         }
                                     }
                             },
+                        DestructFrame::Coll { coll_id, iter_kind, cursor } ->
+                            match |heap|::coll_step_at(@mutable env.heap, coll_id, iter_kind, cursor) {
+                                |heap|::CollStepResult::Done -> {
+                                    pools.destruct.vals[vslot] = |primitive|::Value::Undefined;
+                                    pools.destruct.val_count = vslot + 1;
+                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                },
+                                |heap|::CollStepResult::Limit -> limit,
+                                |heap|::CollStepResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                |heap|::CollStepResult::Item { value, next_cursor } -> {
+                                    pools.destruct.frames[ftop] = DestructFrame::Coll { coll_id: coll_id, iter_kind: iter_kind, cursor: next_cursor };
+                                    pools.destruct.vals[vslot] = value;
+                                    pools.destruct.val_count = vslot + 1;
+                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                }
+                            },
+                        DestructFrame::CollIter { iter_obj_id } ->
+                            match |heap|::coll_iter_step(@mutable env.heap, @env_units[..], iter_obj_id) {
+                                |heap|::CollStepResult::Done -> {
+                                    pools.destruct.vals[vslot] = |primitive|::Value::Undefined;
+                                    pools.destruct.val_count = vslot + 1;
+                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                },
+                                |heap|::CollStepResult::Limit -> limit,
+                                |heap|::CollStepResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                |heap|::CollStepResult::Item { value, next_cursor as _ } -> {
+                                    pools.destruct.vals[vslot] = value;
+                                    pools.destruct.val_count = vslot + 1;
+                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                }
+                            },
+                        DestructFrame::CustomIter { iter_obj, next_fn, exhausted, rest_arr_id as _, rest_idx as _ } ->
+                            match exhausted {
+                                true -> {
+                                    pools.destruct.vals[vslot] = |primitive|::Value::Undefined;
+                                    pools.destruct.val_count = vslot + 1;
+                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                },
+                                false -> ExprDone::InvokeStmtCall {
+                                        callee: next_fn,
+                                        receiver: iter_obj,
+                                        resume_kind: 14,
+                                        aux: |primitive|::Value::Undefined
+                                    }
+                            },
                         _ -> limit
                     }
                 }
@@ -3533,6 +3798,33 @@ machine step_destruct(
                                         }
                                     }
                             },
+                        DestructFrame::Coll { coll_id, iter_kind, cursor } ->
+                            match |heap|::coll_step_at(@mutable env.heap, coll_id, iter_kind, cursor) {
+                                |heap|::CollStepResult::Done -> ExprDone::Next { pc: pc + 1, previous: previous },
+                                |heap|::CollStepResult::Limit -> limit,
+                                |heap|::CollStepResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                |heap|::CollStepResult::Item { value as _, next_cursor } -> {
+                                    pools.destruct.frames[ftop] = DestructFrame::Coll { coll_id: coll_id, iter_kind: iter_kind, cursor: next_cursor };
+                                    ExprDone::Next { pc: pc + 1, previous: previous }
+                                }
+                            },
+                        DestructFrame::CollIter { iter_obj_id } ->
+                            match |heap|::coll_iter_step(@mutable env.heap, @env_units[..], iter_obj_id) {
+                                |heap|::CollStepResult::Done -> ExprDone::Next { pc: pc + 1, previous: previous },
+                                |heap|::CollStepResult::Limit -> limit,
+                                |heap|::CollStepResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                |heap|::CollStepResult::Item { value as _, next_cursor as _ } -> ExprDone::Next { pc: pc + 1, previous: previous }
+                            },
+                        DestructFrame::CustomIter { iter_obj, next_fn, exhausted, rest_arr_id as _, rest_idx as _ } ->
+                            match exhausted {
+                                true -> ExprDone::Next { pc: pc + 1, previous: previous },
+                                false -> ExprDone::InvokeStmtCall {
+                                        callee: next_fn,
+                                        receiver: iter_obj,
+                                        resume_kind: 17,
+                                        aux: |primitive|::Value::Undefined
+                                    }
+                            },
                         _ -> limit
                     }
                 }
@@ -3543,7 +3835,8 @@ machine step_destruct(
                 false -> {
                     let ftop: u64 = pools.destruct.frame_count - 1;
                     let vslot: u64 = pools.destruct.val_count;
-                    match pools.destruct.frames[ftop] {
+                    let cur_frame: DestructFrame = pools.destruct.frames[ftop];
+                    match cur_frame {
                         DestructFrame::Array { id, index } ->
                             match |heap|::array_len_u64(@env.heap, id) {
                                 |heap|::ArrayLenResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
@@ -3594,6 +3887,66 @@ machine step_destruct(
                                     }
                                 }
                             },
+                        DestructFrame::Coll { coll_id, iter_kind, cursor } ->
+                            match |heap|::alloc_array_blank(@mutable env.heap, 0) {
+                                |heap|::AllocResult::Limit -> limit,
+                                |heap|::AllocResult::Ready { id as dst_id } ->
+                                    match fill_coll_rest(@mutable env.heap, dst_id, coll_id, iter_kind, cursor, 0, |heap|::MAX_ARRAY_CAP + 1) {
+                                        |heap|::Outcome::Ready -> {
+                                            pools.destruct.frames[ftop] = DestructFrame::Coll {
+                                                coll_id: coll_id,
+                                                iter_kind: iter_kind,
+                                                cursor: |heap|::MAX_COLL_ENTRIES
+                                            };
+                                            pools.destruct.vals[vslot] = |primitive|::Value::Array { id: dst_id };
+                                            pools.destruct.val_count = vslot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        },
+                                        |heap|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                        |heap|::Outcome::Limit -> limit
+                                    }
+                            },
+                        DestructFrame::CollIter { iter_obj_id } ->
+                            match |heap|::alloc_array_blank(@mutable env.heap, 0) {
+                                |heap|::AllocResult::Limit -> limit,
+                                |heap|::AllocResult::Ready { id as dst_id } ->
+                                    match fill_coll_iter_rest(@mutable env.heap, @env_units[..], dst_id, iter_obj_id, 0, |heap|::MAX_ARRAY_CAP + 1) {
+                                        |heap|::Outcome::Ready -> {
+                                            pools.destruct.vals[vslot] = |primitive|::Value::Array { id: dst_id };
+                                            pools.destruct.val_count = vslot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        },
+                                        |heap|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                        |heap|::Outcome::Limit -> limit
+                                    }
+                            },
+                        DestructFrame::CustomIter { iter_obj, next_fn, exhausted, rest_arr_id as _, rest_idx as _ } ->
+                            match |heap|::alloc_array_blank(@mutable env.heap, 0) {
+                                |heap|::AllocResult::Limit -> limit,
+                                |heap|::AllocResult::Ready { id as dst_id } ->
+                                    match exhausted {
+                                        true -> {
+                                            pools.destruct.vals[vslot] = |primitive|::Value::Array { id: dst_id };
+                                            pools.destruct.val_count = vslot + 1;
+                                            ExprDone::Next { pc: pc + 1, previous: previous }
+                                        },
+                                        false -> {
+                                            pools.destruct.frames[ftop] = DestructFrame::CustomIter {
+                                                iter_obj: iter_obj,
+                                                next_fn: next_fn,
+                                                exhausted: false,
+                                                rest_arr_id: dst_id,
+                                                rest_idx: 0
+                                            };
+                                            ExprDone::InvokeStmtCall {
+                                                callee: next_fn,
+                                                receiver: iter_obj,
+                                                resume_kind: 19,
+                                                aux: |primitive|::Value::Undefined
+                                            }
+                                        }
+                                    }
+                            },
                         _ -> limit
                     }
                 }
@@ -3609,6 +3962,18 @@ machine step_destruct(
                             ExprDone::Next { pc: pc + 1, previous: previous }
                         },
                         DestructFrame::StringIter { pos as _, stop as _ } -> {
+                            pools.destruct.frame_count = ftop;
+                            ExprDone::Next { pc: pc + 1, previous: previous }
+                        },
+                        DestructFrame::Coll { coll_id as _, iter_kind as _, cursor as _ } -> {
+                            pools.destruct.frame_count = ftop;
+                            ExprDone::Next { pc: pc + 1, previous: previous }
+                        },
+                        DestructFrame::CollIter { iter_obj_id as _ } -> {
+                            pools.destruct.frame_count = ftop;
+                            ExprDone::Next { pc: pc + 1, previous: previous }
+                        },
+                        DestructFrame::CustomIter { iter_obj as _, next_fn as _, exhausted as _, rest_arr_id as _, rest_idx as _ } -> {
                             pools.destruct.frame_count = ftop;
                             ExprDone::Next { pc: pc + 1, previous: previous }
                         },
@@ -3827,6 +4192,1354 @@ machine step_destruct(
     done
 }
 
+machine append_stmt_bound_args(
+    heap: @|heap|::Heap,
+    bound_start: u64,
+    bound_count: u64,
+    idx: u64,
+    call_args: @mutable [|primitive|::Value],
+    dst_base: u64
+) -> bool8
+    requires idx <= bound_count, dst_base <= call_args.length
+    terminates by bound_count - idx
+    reaches none
+{
+    let ok: bool8 = match idx == bound_count {
+        true -> true,
+        false ->
+            match idx >= call_args.length - dst_base {
+                true -> false,
+                false -> {
+                    call_args[dst_base + idx] = |heap|::func_bound_arg(heap, bound_start, idx);
+                    append_stmt_bound_args(heap, bound_start, bound_count, idx + 1, call_args, dst_base)
+                }
+            }
+    };
+    ok
+}
+
+data StmtCallNext [copy] {
+    case Next(pc: u64, previous: |primitive|::Value);
+    case YieldForIter(value: |primitive|::Value);
+    case Call(callee: |primitive|::Value, receiver: |primitive|::Value, resume_kind: u8, aux: |primitive|::Value);
+    case Finish(result: Result);
+}
+
+machine step_for_of_done(
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    step_obj: |primitive|::Value,
+    done_val: |primitive|::Value,
+    env: @|bindings|::Environment,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let limit: StmtCallNext = StmtCallNext::Finish { result: Result::Limit };
+    let unsup: StmtCallNext = StmtCallNext::Finish { result: Result::Unsupported { offset: item.start } };
+    let next: StmtCallNext = match |primitive|::truthy(done_val) {
+        true ->
+            match pools.iters.count == 0 || pools.iters.count > pools.iters.items.length {
+                true -> limit,
+                false -> {
+                    let top_idx: u64 = pools.iters.count - 1;
+                    let exit_pc: u64 = pools.iters.items[top_idx].exit_pc;
+                    pop_iters_to(@mutable pools.iters, top_idx);
+                    StmtCallNext::Next { pc: exit_pc, previous: previous }
+                }
+            },
+        false -> {
+            mutable vk: [u16; 5] = [118u16, 97u16, 108u16, 117u16, 101u16];
+            match read_stmt_prop_k(@env.heap, step_obj, false, 0, @vk[..]) {
+                |heap|::PropGetResult::Limit -> limit,
+                |heap|::PropGetResult::Unsupported -> unsup,
+                |heap|::PropGetResult::Getter { getter } ->
+                    match is_callable_stmt(getter) {
+                        true -> StmtCallNext::Call {
+                                callee: getter,
+                                receiver: step_obj,
+                                resume_kind: 6,
+                                aux: |primitive|::Value::Undefined
+                            },
+                        false -> unsup
+                    },
+                |heap|::PropGetResult::Value { value as yv } -> StmtCallNext::YieldForIter { value: yv }
+            }
+        }
+    };
+    next
+}
+
+machine step_for_of_resume(
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    resume_kind: u8,
+    aux: |primitive|::Value,
+    saved_ret: |primitive|::Value,
+    env: @|bindings|::Environment,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let limit: StmtCallNext = StmtCallNext::Finish { result: Result::Limit };
+    let unsup: StmtCallNext = StmtCallNext::Finish { result: Result::Unsupported { offset: item.start } };
+    let next: StmtCallNext = match resume_kind {
+        1 ->
+            match is_callable_stmt(saved_ret) {
+                true -> StmtCallNext::Call { callee: saved_ret, receiver: aux, resume_kind: 2, aux: aux },
+                false -> unsup
+            },
+        2 ->
+            match !is_js_obj_stmt(saved_ret) {
+                true -> unsup,
+                false -> {
+                    mutable nk: [u16; 4] = [110u16, 101u16, 120u16, 116u16];
+                    match read_stmt_prop_k(@env.heap, saved_ret, false, 0, @nk[..]) {
+                        |heap|::PropGetResult::Limit -> limit,
+                        |heap|::PropGetResult::Unsupported -> unsup,
+                        |heap|::PropGetResult::Getter { getter } ->
+                            match is_callable_stmt(getter) {
+                                true -> StmtCallNext::Call {
+                                        callee: getter,
+                                        receiver: saved_ret,
+                                        resume_kind: 3,
+                                        aux: saved_ret
+                                    },
+                                false -> unsup
+                            },
+                        |heap|::PropGetResult::Value { value as nfn } ->
+                            match !is_callable_stmt(nfn) {
+                                true -> unsup,
+                                false ->
+                                    match item.target > pending.length || pools.iters.count >= pools.iters.items.length || pools.iters.key_used > pools.iters.key_slots.length {
+                                        true -> limit,
+                                        false -> {
+                                            let islot: u64 = pools.iters.count;
+                                            pools.iters.items[islot] = ForIterFrame {
+                                                enter_pc: pc,
+                                                exit_pc: item.target,
+                                                key_base: pools.iters.key_used,
+                                                kind: ForIterKind::OfCustom { iter_obj: saved_ret, next_fn: nfn }
+                                            };
+                                            pools.iters.count = islot + 1;
+                                            StmtCallNext::Next { pc: pc + 1, previous: previous }
+                                        }
+                                    }
+                            }
+                    }
+                }
+            },
+        3 ->
+            match !is_callable_stmt(saved_ret) {
+                true -> unsup,
+                false ->
+                    match item.target > pending.length || pools.iters.count >= pools.iters.items.length || pools.iters.key_used > pools.iters.key_slots.length {
+                        true -> limit,
+                        false -> {
+                            let islot: u64 = pools.iters.count;
+                            pools.iters.items[islot] = ForIterFrame {
+                                enter_pc: pc,
+                                exit_pc: item.target,
+                                key_base: pools.iters.key_used,
+                                kind: ForIterKind::OfCustom { iter_obj: aux, next_fn: saved_ret }
+                            };
+                            pools.iters.count = islot + 1;
+                            StmtCallNext::Next { pc: pc + 1, previous: previous }
+                        }
+                    }
+            },
+        4 ->
+            match !is_js_obj_stmt(saved_ret) {
+                true -> unsup,
+                false -> {
+                    mutable dk: [u16; 4] = [100u16, 111u16, 110u16, 101u16];
+                    match read_stmt_prop_k(@env.heap, saved_ret, false, 0, @dk[..]) {
+                        |heap|::PropGetResult::Limit -> limit,
+                        |heap|::PropGetResult::Unsupported -> unsup,
+                        |heap|::PropGetResult::Getter { getter } ->
+                            match is_callable_stmt(getter) {
+                                true -> StmtCallNext::Call {
+                                        callee: getter,
+                                        receiver: saved_ret,
+                                        resume_kind: 5,
+                                        aux: saved_ret
+                                    },
+                                false -> unsup
+                            },
+                        |heap|::PropGetResult::Value { value as dv } -> step_for_of_done(pending, pc, previous, saved_ret, dv, env, pools)
+                    }
+                }
+            },
+        5 -> step_for_of_done(pending, pc, previous, aux, saved_ret, env, pools),
+        6 -> StmtCallNext::YieldForIter { value: saved_ret },
+        _ -> limit
+    };
+    next
+}
+
+machine step_destruct_begin_resume(
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    resume_kind: u8,
+    aux: |primitive|::Value,
+    saved_ret: |primitive|::Value,
+    env: @|bindings|::Environment,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let limit: StmtCallNext = StmtCallNext::Finish { result: Result::Limit };
+    let unsup: StmtCallNext = StmtCallNext::Finish { result: Result::Unsupported { offset: item.start } };
+    let next: StmtCallNext = match resume_kind {
+        11 ->
+            match is_callable_stmt(saved_ret) {
+                true -> StmtCallNext::Call { callee: saved_ret, receiver: aux, resume_kind: 12, aux: aux },
+                false -> unsup
+            },
+        12 ->
+            match !is_js_obj_stmt(saved_ret) {
+                true -> unsup,
+                false -> {
+                    mutable nk: [u16; 4] = [110u16, 101u16, 120u16, 116u16];
+                    match read_stmt_prop_k(@env.heap, saved_ret, false, 0, @nk[..]) {
+                        |heap|::PropGetResult::Limit -> limit,
+                        |heap|::PropGetResult::Unsupported -> unsup,
+                        |heap|::PropGetResult::Getter { getter } ->
+                            match is_callable_stmt(getter) {
+                                true -> StmtCallNext::Call {
+                                        callee: getter,
+                                        receiver: saved_ret,
+                                        resume_kind: 13,
+                                        aux: saved_ret
+                                    },
+                                false -> unsup
+                            },
+                        |heap|::PropGetResult::Value { value as nfn } ->
+                            match !is_callable_stmt(nfn) {
+                                true -> unsup,
+                                false ->
+                                    match pools.destruct.frame_count >= pools.destruct.frames.length {
+                                        true -> limit,
+                                        false -> {
+                                            let fslot: u64 = pools.destruct.frame_count;
+                                            pools.destruct.frames[fslot] = DestructFrame::CustomIter {
+                                                iter_obj: saved_ret,
+                                                next_fn: nfn,
+                                                exhausted: false,
+                                                rest_arr_id: 0,
+                                                rest_idx: 0
+                                            };
+                                            pools.destruct.frame_count = fslot + 1;
+                                            StmtCallNext::Next { pc: pc + 1, previous: previous }
+                                        }
+                                    }
+                            }
+                    }
+                }
+            },
+        13 ->
+            match !is_callable_stmt(saved_ret) {
+                true -> unsup,
+                false ->
+                    match pools.destruct.frame_count >= pools.destruct.frames.length {
+                        true -> limit,
+                        false -> {
+                            let fslot: u64 = pools.destruct.frame_count;
+                            pools.destruct.frames[fslot] = DestructFrame::CustomIter {
+                                iter_obj: aux,
+                                next_fn: saved_ret,
+                                exhausted: false,
+                                rest_arr_id: 0,
+                                rest_idx: 0
+                            };
+                            pools.destruct.frame_count = fslot + 1;
+                            StmtCallNext::Next { pc: pc + 1, previous: previous }
+                        }
+                    }
+            },
+        _ -> limit
+    };
+    next
+}
+
+machine mark_destruct_custom_exhausted(
+    pools: @mutable VmPools
+)
+    reaches none
+{
+    match pools.destruct.frame_count > 0 && pools.destruct.frame_count <= pools.destruct.frames.length {
+        true -> {
+            let ftop: u64 = pools.destruct.frame_count - 1;
+            let cur_frame: DestructFrame = pools.destruct.frames[ftop];
+            match cur_frame {
+                DestructFrame::CustomIter { iter_obj, next_fn, exhausted as _, rest_arr_id, rest_idx } -> {
+                    pools.destruct.frames[ftop] = DestructFrame::CustomIter {
+                        iter_obj: iter_obj,
+                        next_fn: next_fn,
+                        exhausted: true,
+                        rest_arr_id: rest_arr_id,
+                        rest_idx: rest_idx
+                    };
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine step_destruct_elem_done(
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    step_obj: |primitive|::Value,
+    done_val: |primitive|::Value,
+    env: @|bindings|::Environment,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let limit: StmtCallNext = StmtCallNext::Finish { result: Result::Limit };
+    let unsup: StmtCallNext = StmtCallNext::Finish { result: Result::Unsupported { offset: item.start } };
+    let next: StmtCallNext = match pools.destruct.val_count >= pools.destruct.vals.length {
+        true -> limit,
+        false ->
+            match |primitive|::truthy(done_val) {
+                true -> {
+                    mark_destruct_custom_exhausted(pools);
+                    let vslot: u64 = pools.destruct.val_count;
+                    pools.destruct.vals[vslot] = |primitive|::Value::Undefined;
+                    pools.destruct.val_count = vslot + 1;
+                    StmtCallNext::Next { pc: pc + 1, previous: previous }
+                },
+                false -> {
+                    mutable vk: [u16; 5] = [118u16, 97u16, 108u16, 117u16, 101u16];
+                    match read_stmt_prop_k(@env.heap, step_obj, false, 0, @vk[..]) {
+                        |heap|::PropGetResult::Limit -> limit,
+                        |heap|::PropGetResult::Unsupported -> unsup,
+                        |heap|::PropGetResult::Getter { getter } ->
+                            match is_callable_stmt(getter) {
+                                true -> StmtCallNext::Call {
+                                        callee: getter,
+                                        receiver: step_obj,
+                                        resume_kind: 16,
+                                        aux: |primitive|::Value::Undefined
+                                    },
+                                false -> unsup
+                            },
+                        |heap|::PropGetResult::Value { value as ev } -> {
+                            let vslot: u64 = pools.destruct.val_count;
+                            pools.destruct.vals[vslot] = ev;
+                            pools.destruct.val_count = vslot + 1;
+                            StmtCallNext::Next { pc: pc + 1, previous: previous }
+                        }
+                    }
+                }
+            }
+    };
+    next
+}
+
+machine step_destruct_elem_resume(
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    resume_kind: u8,
+    aux: |primitive|::Value,
+    saved_ret: |primitive|::Value,
+    env: @|bindings|::Environment,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let limit: StmtCallNext = StmtCallNext::Finish { result: Result::Limit };
+    let unsup: StmtCallNext = StmtCallNext::Finish { result: Result::Unsupported { offset: item.start } };
+    let next: StmtCallNext = match resume_kind {
+        14 ->
+            match !is_js_obj_stmt(saved_ret) {
+                true -> unsup,
+                false -> {
+                    mutable dk: [u16; 4] = [100u16, 111u16, 110u16, 101u16];
+                    match read_stmt_prop_k(@env.heap, saved_ret, false, 0, @dk[..]) {
+                        |heap|::PropGetResult::Limit -> limit,
+                        |heap|::PropGetResult::Unsupported -> unsup,
+                        |heap|::PropGetResult::Getter { getter } ->
+                            match is_callable_stmt(getter) {
+                                true -> StmtCallNext::Call {
+                                        callee: getter,
+                                        receiver: saved_ret,
+                                        resume_kind: 15,
+                                        aux: saved_ret
+                                    },
+                                false -> unsup
+                            },
+                        |heap|::PropGetResult::Value { value as dv } -> step_destruct_elem_done(pending, pc, previous, saved_ret, dv, env, pools)
+                    }
+                }
+            },
+        15 -> step_destruct_elem_done(pending, pc, previous, aux, saved_ret, env, pools),
+        16 ->
+            match pools.destruct.val_count >= pools.destruct.vals.length {
+                true -> limit,
+                false -> {
+                    let vslot: u64 = pools.destruct.val_count;
+                    pools.destruct.vals[vslot] = saved_ret;
+                    pools.destruct.val_count = vslot + 1;
+                    StmtCallNext::Next { pc: pc + 1, previous: previous }
+                }
+            },
+        17 ->
+            match !is_js_obj_stmt(saved_ret) {
+                true -> unsup,
+                false -> {
+                    mutable dk: [u16; 4] = [100u16, 111u16, 110u16, 101u16];
+                    match read_stmt_prop_k(@env.heap, saved_ret, false, 0, @dk[..]) {
+                        |heap|::PropGetResult::Limit -> limit,
+                        |heap|::PropGetResult::Unsupported -> unsup,
+                        |heap|::PropGetResult::Getter { getter } ->
+                            match is_callable_stmt(getter) {
+                                true -> StmtCallNext::Call {
+                                        callee: getter,
+                                        receiver: saved_ret,
+                                        resume_kind: 18,
+                                        aux: |primitive|::Value::Undefined
+                                    },
+                                false -> unsup
+                            },
+                        |heap|::PropGetResult::Value { value as dv } -> {
+                            match |primitive|::truthy(dv) {
+                                true -> mark_destruct_custom_exhausted(pools),
+                                false -> {}
+                            };
+                            StmtCallNext::Next { pc: pc + 1, previous: previous }
+                        }
+                    }
+                }
+            },
+        18 -> {
+            match |primitive|::truthy(saved_ret) {
+                true -> mark_destruct_custom_exhausted(pools),
+                false -> {}
+            };
+            StmtCallNext::Next { pc: pc + 1, previous: previous }
+        },
+        _ -> limit
+    };
+    next
+}
+
+machine step_destruct_rest_append(
+    pending: @[|list|::Span],
+    pc: u64,
+    elem_val: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let limit: StmtCallNext = StmtCallNext::Finish { result: Result::Limit };
+    let unsup: StmtCallNext = StmtCallNext::Finish { result: Result::Unsupported { offset: item.start } };
+    let next: StmtCallNext = match pools.destruct.frame_count == 0 || pools.destruct.frame_count > pools.destruct.frames.length {
+        true -> limit,
+        false -> {
+            let ftop: u64 = pools.destruct.frame_count - 1;
+            let cur_frame: DestructFrame = pools.destruct.frames[ftop];
+            match cur_frame {
+                DestructFrame::CustomIter { iter_obj, next_fn, exhausted as _, rest_arr_id, rest_idx } ->
+                    match rest_idx >= |heap|::MAX_ARRAY_CAP {
+                        true -> limit,
+                        false ->
+                            match |heap|::array_set(@mutable env.heap, rest_arr_id, rest_idx, elem_val) {
+                                |heap|::Outcome::Limit -> limit,
+                                |heap|::Outcome::Unsupported -> unsup,
+                                |heap|::Outcome::Ready -> {
+                                    pools.destruct.frames[ftop] = DestructFrame::CustomIter {
+                                        iter_obj: iter_obj,
+                                        next_fn: next_fn,
+                                        exhausted: false,
+                                        rest_arr_id: rest_arr_id,
+                                        rest_idx: rest_idx + 1
+                                    };
+                                    StmtCallNext::Call {
+                                        callee: next_fn,
+                                        receiver: iter_obj,
+                                        resume_kind: 19,
+                                        aux: |primitive|::Value::Undefined
+                                    }
+                                }
+                            }
+                    },
+                _ -> limit
+            }
+        }
+    };
+    next
+}
+
+machine step_destruct_rest_done(
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    step_obj: |primitive|::Value,
+    done_val: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let limit: StmtCallNext = StmtCallNext::Finish { result: Result::Limit };
+    let unsup: StmtCallNext = StmtCallNext::Finish { result: Result::Unsupported { offset: item.start } };
+    let next: StmtCallNext = match pools.destruct.frame_count == 0 || pools.destruct.frame_count > pools.destruct.frames.length || pools.destruct.val_count >= pools.destruct.vals.length {
+        true -> limit,
+        false -> {
+            let ftop: u64 = pools.destruct.frame_count - 1;
+            let cur_frame: DestructFrame = pools.destruct.frames[ftop];
+            match cur_frame {
+                DestructFrame::CustomIter { iter_obj, next_fn, exhausted as _, rest_arr_id, rest_idx } ->
+                    match |primitive|::truthy(done_val) {
+                        true -> {
+                            pools.destruct.frames[ftop] = DestructFrame::CustomIter {
+                                iter_obj: iter_obj,
+                                next_fn: next_fn,
+                                exhausted: true,
+                                rest_arr_id: rest_arr_id,
+                                rest_idx: rest_idx
+                            };
+                            let vslot: u64 = pools.destruct.val_count;
+                            pools.destruct.vals[vslot] = |primitive|::Value::Array { id: rest_arr_id };
+                            pools.destruct.val_count = vslot + 1;
+                            StmtCallNext::Next { pc: pc + 1, previous: previous }
+                        },
+                        false -> {
+                            mutable vk: [u16; 5] = [118u16, 97u16, 108u16, 117u16, 101u16];
+                            match read_stmt_prop_k(@env.heap, step_obj, false, 0, @vk[..]) {
+                                |heap|::PropGetResult::Limit -> limit,
+                                |heap|::PropGetResult::Unsupported -> unsup,
+                                |heap|::PropGetResult::Getter { getter } ->
+                                    match is_callable_stmt(getter) {
+                                        true -> StmtCallNext::Call {
+                                                callee: getter,
+                                                receiver: step_obj,
+                                                resume_kind: 21,
+                                                aux: |primitive|::Value::Undefined
+                                            },
+                                        false -> unsup
+                                    },
+                                |heap|::PropGetResult::Value { value as ev } -> step_destruct_rest_append(pending, pc, ev, env, pools)
+                            }
+                        }
+                    },
+                _ -> limit
+            }
+        }
+    };
+    next
+}
+
+machine step_destruct_rest_resume(
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    resume_kind: u8,
+    aux: |primitive|::Value,
+    saved_ret: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let limit: StmtCallNext = StmtCallNext::Finish { result: Result::Limit };
+    let unsup: StmtCallNext = StmtCallNext::Finish { result: Result::Unsupported { offset: item.start } };
+    let next: StmtCallNext = match resume_kind {
+        19 ->
+            match !is_js_obj_stmt(saved_ret) {
+                true -> unsup,
+                false -> {
+                    mutable dk: [u16; 4] = [100u16, 111u16, 110u16, 101u16];
+                    match read_stmt_prop_k(@env.heap, saved_ret, false, 0, @dk[..]) {
+                        |heap|::PropGetResult::Limit -> limit,
+                        |heap|::PropGetResult::Unsupported -> unsup,
+                        |heap|::PropGetResult::Getter { getter } ->
+                            match is_callable_stmt(getter) {
+                                true -> StmtCallNext::Call {
+                                        callee: getter,
+                                        receiver: saved_ret,
+                                        resume_kind: 20,
+                                        aux: saved_ret
+                                    },
+                                false -> unsup
+                            },
+                        |heap|::PropGetResult::Value { value as dv } -> step_destruct_rest_done(pending, pc, previous, saved_ret, dv, env, pools)
+                    }
+                }
+            },
+        20 -> step_destruct_rest_done(pending, pc, previous, aux, saved_ret, env, pools),
+        21 -> step_destruct_rest_append(pending, pc, saved_ret, env, pools),
+        _ -> limit
+    };
+    next
+}
+
+machine step_stmt_call_resume(
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    resume_kind: u8,
+    aux: |primitive|::Value,
+    saved_ret: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let next: StmtCallNext = match {
+        resume_kind >= 1 && resume_kind <= 6 -> step_for_of_resume(pending, pc, previous, resume_kind, aux, saved_ret, env, pools),
+        resume_kind >= 11 && resume_kind <= 13 -> step_destruct_begin_resume(pending, pc, previous, resume_kind, aux, saved_ret, env, pools),
+        resume_kind >= 14 && resume_kind <= 18 -> step_destruct_elem_resume(pending, pc, previous, resume_kind, aux, saved_ret, env, pools),
+        resume_kind >= 19 && resume_kind <= 21 -> step_destruct_rest_resume(pending, pc, previous, resume_kind, aux, saved_ret, env, pools),
+        _ -> StmtCallNext::Finish { result: Result::Limit }
+    };
+    next
+}
+
+machine eval_stmt_sync_builtin(
+    heap: @mutable |heap|::Heap,
+    env_units: @[u16],
+    bk: u8,
+    receiver: |primitive|::Value
+) -> |heap|::ReadResult
+    reaches none
+{
+    let res: |heap|::ReadResult = match bk {
+        157 -> |heap|::ReadResult::Value { value: receiver },
+        132 ->
+            match receiver {
+                |primitive|::Value::Object { id as oid } -> |heap|::coll_iter_next_obj(heap, env_units, oid),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        158 ->
+            match receiver {
+                |primitive|::Value::Array { id as aid } -> |heap|::array_make_iter(heap, aid, |heap|::ITER_ARRAY_VALUES),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        159 ->
+            match receiver {
+                |primitive|::Value::Array { id as aid } -> |heap|::array_make_iter(heap, aid, |heap|::ITER_ARRAY_KEYS),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        160 ->
+            match receiver {
+                |primitive|::Value::Array { id as aid } -> |heap|::array_make_iter(heap, aid, |heap|::ITER_ARRAY_ENTRIES),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        161 ->
+            match receiver {
+                |primitive|::Value::String { start as s0, stop as s1 } -> |heap|::string_make_iter(heap, s0, s1),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        121 ->
+            match receiver {
+                |primitive|::Value::Object { id as oid } -> |heap|::coll_make_iter(heap, oid, true, |heap|::ITER_MAP_KEYS),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        122 ->
+            match receiver {
+                |primitive|::Value::Object { id as oid } -> |heap|::coll_make_iter(heap, oid, true, |heap|::ITER_MAP_VALUES),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        123 ->
+            match receiver {
+                |primitive|::Value::Object { id as oid } -> |heap|::coll_make_iter(heap, oid, true, |heap|::ITER_MAP_ENTRIES),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        129 ->
+            match receiver {
+                |primitive|::Value::Object { id as oid } -> |heap|::coll_make_iter(heap, oid, false, |heap|::ITER_SET_VALUES),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        130 ->
+            match receiver {
+                |primitive|::Value::Object { id as oid } -> |heap|::coll_make_iter(heap, oid, false, |heap|::ITER_SET_ENTRIES),
+                _ -> |heap|::ReadResult::Unsupported
+            },
+        _ -> |heap|::ReadResult::Unsupported
+    };
+    res
+}
+
+machine deliver_for_iter_yield(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    yielded: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    handlers: @mutable HandlerStack,
+    switches: @mutable SwitchStack,
+    scopes: @mutable ScopeStack,
+    calls: @mutable CallStack,
+    pools: @mutable VmPools,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [|expression|::Frame],
+    units: @mutable [u16],
+    fuel: u64
+) -> Result
+    requires pc < pending.length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    terminates by fuel
+    reaches none
+{
+    let limit: Result = Result::Limit;
+    let item: |list|::Span = pending[pc];
+    let result: Result = match fuel == 0 {
+        true -> limit,
+        false ->
+            match {
+                item.target == 6 -> {
+                    let expr_unit_base: u64 = expr_unit_offset(item.kind, previous, pools.unit_base);
+                    match {
+                        item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
+                            limit,
+                        _ -> {
+                            let stepped: |expression|::StepResult = |expression|::start_destruct_assign_in_script::<|text|::defer>(
+                                env,
+                                env_units,
+                                source,
+                                pending,
+                                item.start,
+                                @source[item.start..item.stop],
+                                yielded,
+                                @mutable nodes[pools.node_base..],
+                                @mutable frames[pools.frame_base..],
+                                @mutable units[expr_unit_base..],
+                                @mutable pools.call_args[..],
+                                @mutable pools.call_arg_count
+                            );
+                            dispatch_expr(
+                                source,
+                                pending,
+                                pc,
+                                previous,
+                                expr_unit_base,
+                                stepped,
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units,
+                                fuel - 1
+                            )
+                        }
+                    }
+                },
+                item.target >= 3 ->
+                    match {
+                        item.start >= item.stop || item.stop > pending.length || pools.destruct.val_count >= pools.destruct.vals.length -> limit,
+                        item.target == 3 -> {
+                            let vslot: u64 = pools.destruct.val_count;
+                            pools.destruct.vals[vslot] = yielded;
+                            pools.destruct.val_count = vslot + 1;
+                            statements(
+                                source,
+                                pending,
+                                item.start,
+                                previous,
+                                ExecMode::Fetch,
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units,
+                                fuel - 1
+                            )
+                        },
+                        _ ->
+                            match scopes.count >= scopes.items.length || pools.iters.count == 0 || pools.iters.count > pools.iters.items.length {
+                                true -> limit,
+                                false -> {
+                                    let iter_exit: u64 = pools.iters.items[pools.iters.count - 1].exit_pc;
+                                    let restore_env: u64 = env.current_env;
+                                    let env_mark: u64 = env.count;
+                                    match |bindings|::enter_env(env, restore_env) {
+                                        |bindings|::Outcome::Ready -> {
+                                            let sslot: u64 = scopes.count;
+                                            scopes.items[sslot] = ScopeFrame {
+                                                enter_pc: pc + 1,
+                                                exit_pc: iter_exit,
+                                                env_mark: env_mark,
+                                                closing_env: env.current_env,
+                                                restore_env: restore_env
+                                            };
+                                            scopes.count = sslot + 1;
+                                            let p_hoist: Result = hoist_for_pat_lex(source, pending, item.start, item.stop, env);
+                                            match p_hoist in Result::Normal {
+                                                true -> {
+                                                    let vslot: u64 = pools.destruct.val_count;
+                                                    pools.destruct.vals[vslot] = yielded;
+                                                    pools.destruct.val_count = vslot + 1;
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        item.start,
+                                                        previous,
+                                                        ExecMode::Fetch,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    )
+                                                },
+                                                false -> p_hoist
+                                            }
+                                        },
+                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                        |bindings|::Outcome::Limit -> limit
+                                    }
+                                }
+                            }
+                    },
+                _ ->
+                    match item.stop <= item.start || item.stop > source.length {
+                        true -> limit,
+                        false -> {
+                            let lhs_name: @[u8] = @source[item.start..item.stop];
+                            match item.target == 0 {
+                                true ->
+                                    match |bindings|::write_saved(env, lhs_name, yielded) {
+                                        |bindings|::Outcome::Ready ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc + 1,
+                                                previous,
+                                                ExecMode::Fetch,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
+                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                        |bindings|::Outcome::Limit -> limit
+                                    },
+                                false ->
+                                    match scopes.count >= scopes.items.length || pools.iters.count == 0 || pools.iters.count > pools.iters.items.length {
+                                        true -> limit,
+                                        false -> {
+                                            let iter_exit: u64 = pools.iters.items[pools.iters.count - 1].exit_pc;
+                                            let restore_env: u64 = env.current_env;
+                                            let env_mark: u64 = env.count;
+                                            match |bindings|::enter_env(env, restore_env) {
+                                                |bindings|::Outcome::Ready -> {
+                                                    let sslot: u64 = scopes.count;
+                                                    scopes.items[sslot] = ScopeFrame {
+                                                        enter_pc: pc + 1,
+                                                        exit_pc: iter_exit,
+                                                        env_mark: env_mark,
+                                                        closing_env: env.current_env,
+                                                        restore_env: restore_env
+                                                    };
+                                                    scopes.count = sslot + 1;
+                                                    match |bindings|::push_lexical(env, lhs_name, item.target == 2) {
+                                                        |bindings|::Outcome::Ready ->
+                                                            match |bindings|::init_lexical_saved(env, lhs_name, yielded) {
+                                                                |bindings|::Outcome::Ready ->
+                                                                    statements(
+                                                                        source,
+                                                                        pending,
+                                                                        pc + 1,
+                                                                        previous,
+                                                                        ExecMode::Fetch,
+                                                                        env,
+                                                                        env_units,
+                                                                        handlers,
+                                                                        switches,
+                                                                        scopes,
+                                                                        calls,
+                                                                        pools,
+                                                                        nodes,
+                                                                        frames,
+                                                                        units,
+                                                                        fuel - 1
+                                                                    ),
+                                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                                |bindings|::Outcome::Limit -> limit
+                                                            },
+                                                        |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                        |bindings|::Outcome::Limit -> limit
+                                                    }
+                                                },
+                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                |bindings|::Outcome::Limit -> limit
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                    }
+            }
+    };
+    result
+}
+
+machine dispatch_stmt_call_next(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    step_next: StmtCallNext,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    handlers: @mutable HandlerStack,
+    switches: @mutable SwitchStack,
+    scopes: @mutable ScopeStack,
+    calls: @mutable CallStack,
+    pools: @mutable VmPools,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [|expression|::Frame],
+    units: @mutable [u16],
+    fuel: u64
+) -> Result
+    requires pc < pending.length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    terminates by fuel
+    reaches none
+{
+    let limit: Result = Result::Limit;
+    let result: Result = match fuel == 0 {
+        true -> limit,
+        false ->
+            match step_next {
+                StmtCallNext::Next { pc as next_pc, previous as next_prev } ->
+                    match next_pc <= pending.length {
+                        true ->
+                            statements(
+                                source,
+                                pending,
+                                next_pc,
+                                next_prev,
+                                ExecMode::Fetch,
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units,
+                                fuel - 1
+                            ),
+                        false -> limit
+                    },
+                StmtCallNext::YieldForIter { value as yv } ->
+                    deliver_for_iter_yield(
+                        source,
+                        pending,
+                        pc,
+                        previous,
+                        yv,
+                        env,
+                        env_units,
+                        handlers,
+                        switches,
+                        scopes,
+                        calls,
+                        pools,
+                        nodes,
+                        frames,
+                        units,
+                        fuel - 1
+                    ),
+                StmtCallNext::Call { callee, receiver, resume_kind, aux } ->
+                    run_stmt_call(
+                        source,
+                        pending,
+                        pc,
+                        previous,
+                        callee,
+                        receiver,
+                        resume_kind,
+                        aux,
+                        env,
+                        env_units,
+                        handlers,
+                        switches,
+                        scopes,
+                        calls,
+                        pools,
+                        nodes,
+                        frames,
+                        units,
+                        fuel - 1
+                    ),
+                StmtCallNext::Finish { result as finished } -> finished
+            }
+    };
+    result
+}
+
+machine run_stmt_call(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    callee: |primitive|::Value,
+    receiver: |primitive|::Value,
+    resume_kind: u8,
+    aux: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    handlers: @mutable HandlerStack,
+    switches: @mutable SwitchStack,
+    scopes: @mutable ScopeStack,
+    calls: @mutable CallStack,
+    pools: @mutable VmPools,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [|expression|::Frame],
+    units: @mutable [u16],
+    fuel: u64
+) -> Result
+    requires pc < pending.length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    terminates by fuel
+    reaches none
+{
+    let limit: Result = Result::Limit;
+    let item: |list|::Span = pending[pc];
+    let result: Result = match fuel == 0 || calls.count >= calls.items.length {
+        true -> limit,
+        false ->
+            match callee {
+                |primitive|::Value::Builtin { kind as bk } ->
+                    match eval_stmt_sync_builtin(@mutable env.heap, @env_units[..], bk, receiver) {
+                        |heap|::ReadResult::Limit -> limit,
+                        |heap|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
+                        |heap|::ReadResult::Value { value as ret_val } -> {
+                            let step_next: StmtCallNext = step_stmt_call_resume(pending, pc, previous, resume_kind, aux, ret_val, env, pools);
+                            dispatch_stmt_call_next(
+                                source,
+                                pending,
+                                pc,
+                                previous,
+                                step_next,
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units,
+                                fuel - 1
+                            )
+                        }
+                    },
+                |primitive|::Value::Function { pc as _, env_id as _, id as orig_id } -> {
+                    let orig_meta: |heap|::FuncMeta = |heap|::func_meta(@env.heap, orig_id);
+                    let arg_base: u64 = pools.call_arg_count;
+                    let is_bound: bool8 = orig_meta.initialized && orig_meta.is_bound;
+                    let eff_callee: |primitive|::Value = match is_bound {
+                        true -> orig_meta.target_fn,
+                        false -> callee
+                    };
+                    let eff_recv: |primitive|::Value = match is_bound {
+                        true -> orig_meta.bound_this,
+                        false -> receiver
+                    };
+                    let eff_argc: u64 = match is_bound {
+                        true -> orig_meta.bound_arg_count,
+                        false -> 0
+                    };
+                    let args_ok: bool8 = match is_bound {
+                        false -> true,
+                        true ->
+                            match arg_base <= pools.call_args.length && eff_argc <= pools.call_args.length - arg_base {
+                                false -> false,
+                                true ->
+                                    match append_stmt_bound_args(@env.heap, orig_meta.bound_arg_start, eff_argc, 0, @mutable pools.call_args[..], arg_base) {
+                                        false -> false,
+                                        true -> {
+                                            pools.call_arg_count = arg_base + eff_argc;
+                                            true
+                                        }
+                                    }
+                            }
+                    };
+                    match !args_ok {
+                        true -> limit,
+                        false ->
+                            match eff_callee {
+                                |primitive|::Value::Builtin { kind as bbk } ->
+                                    match eval_stmt_sync_builtin(@mutable env.heap, @env_units[..], bbk, eff_recv) {
+                                        |heap|::ReadResult::Limit -> limit,
+                                        |heap|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
+                                        |heap|::ReadResult::Value { value as ret_val } -> {
+                                            pools.call_arg_count = arg_base;
+                                            let step_next: StmtCallNext = step_stmt_call_resume(pending, pc, previous, resume_kind, aux, ret_val, env, pools);
+                                            dispatch_stmt_call_next(
+                                                source,
+                                                pending,
+                                                pc,
+                                                previous,
+                                                step_next,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            )
+                                        }
+                                    },
+                                |primitive|::Value::Function { pc as fn_pc, env_id as decl_env, id as fn_id } -> {
+                                    let fn_meta: |heap|::FuncMeta = |heap|::func_meta(@env.heap, fn_id);
+                                    match {
+                                        |heap|::func_is_class_ctor(@env.heap, fn_id) -> Result::Unsupported { offset: item.start },
+                                        fn_meta.initialized && fn_meta.is_bound -> Result::Unsupported { offset: item.start },
+                                        fn_pc >= pending.length || !((pending[fn_pc].kind in |list|::Kind::FuncEnter) || (pending[fn_pc].kind in |list|::Kind::FuncExprEnter)) ->
+                                            limit,
+                                        pending[fn_pc].target <= fn_pc || pending[fn_pc].target > pending.length -> limit,
+                                        pending[fn_pc].target -1 <= fn_pc -> limit,
+                                        !|bindings|::is_env_alive(env, decl_env) -> Result::Unsupported { offset: item.start },
+                                        _ -> {
+                                            let func_end_pc: u64 = pending[fn_pc].target -1;
+                                            let is_arrow: bool8 = (pending[func_end_pc].kind in |list|::Kind::FuncEnd) && pending[func_end_pc].start != 0;
+                                            let is_strict: bool8 = (pending[func_end_pc].kind in |list|::Kind::FuncEnd) && pending[func_end_pc].stop != 0;
+                                            let caller_env_id: u64 = env.current_env;
+                                            let env_mark: u64 = env.count;
+                                            match |bindings|::enter_env(env, decl_env) {
+                                                |bindings|::Outcome::Ready -> {
+                                                    let callee_env_id: u64 = env.current_env;
+                                                    match is_arrow {
+                                                        true -> {},
+                                                        false -> {
+                                                            let is_ref: bool8 = is_js_obj_stmt(eff_recv);
+                                                            match is_ref || is_strict {
+                                                                true -> |bindings|::set_env_this(env, callee_env_id, true, eff_recv),
+                                                                false -> |bindings|::set_env_this(env, callee_env_id, false, |primitive|::Value::Undefined)
+                                                            };
+                                                            match fn_meta.has_home_obj {
+                                                                true -> |bindings|::set_env_home(env, callee_env_id, fn_meta.home_obj),
+                                                                false -> {}
+                                                            };
+                                                        }
+                                                    };
+                                                    let prev_extra: u64 = match previous {
+                                                        |primitive|::Value::String { start as _, stop as end } -> end,
+                                                        _ -> 0
+                                                    };
+                                                    match pools.unit_base <= units.length && prev_extra <= units.length - pools.unit_base {
+                                                        false -> {
+                                                            |bindings|::exit_env(env, callee_env_id, caller_env_id, env_mark);
+                                                            pools.call_arg_count = arg_base;
+                                                            limit
+                                                        },
+                                                        true -> {
+                                                            let next_unit_base: u64 = pools.unit_base + prev_extra;
+                                                            let cf_slot: u64 = calls.count;
+                                                            calls.items[cf_slot] = CallFrame {
+                                                                pc: pc,
+                                                                caller_previous: previous,
+                                                                node_base: pools.node_base,
+                                                                node_count: 0,
+                                                                frame_base: pools.frame_base,
+                                                                expr_depth: 0,
+                                                                expr_cursor: 0,
+                                                                caller_unit_base: pools.unit_base,
+                                                                expr_unit_base: next_unit_base,
+                                                                arg_base: arg_base,
+                                                                argc: eff_argc,
+                                                                caller_env_id: caller_env_id,
+                                                                callee_env_id: callee_env_id,
+                                                                env_mark: env_mark,
+                                                                has_var_env: false,
+                                                                var_env_id: 0,
+                                                                var_env_mark: 0,
+                                                                is_construct: false,
+                                                                is_derived_ctor: false,
+                                                                is_super_call: false,
+                                                                super_target_owner: 0,
+                                                                construct_this: |primitive|::Value::Undefined,
+                                                                resume_kind: resume_kind,
+                                                                resume_aux: aux,
+                                                                handler_mark: handlers.count,
+                                                                switch_mark: switches.count,
+                                                                scope_mark: scopes.count,
+                                                                iter_mark: pools.iters.count,
+                                                                destruct_val_mark: pools.destruct.val_count,
+                                                                destruct_frame_mark: pools.destruct.frame_count,
+                                                                destruct_key_mark: pools.destruct.excluded_count
+                                                            };
+                                                            calls.count = cf_slot + 1;
+                                                            pools.unit_base = next_unit_base;
+                                                            let param_start_pc: u64 = match fn_pc + 1 < func_end_pc && (pending[fn_pc + 1].kind in |list|::Kind::FuncExprName) {
+                                                                true -> fn_pc + 2,
+                                                                false -> fn_pc + 1
+                                                            };
+                                                            let body_start_pc: u64 = find_body_start(pending, param_start_pc, func_end_pc);
+                                                            match body_start_pc < func_end_pc {
+                                                                true -> {
+                                                                    let p_decl: Result = predeclare_params(source, pending, param_start_pc, body_start_pc, env);
+                                                                    match p_decl in Result::Normal {
+                                                                        true ->
+                                                                            statements(
+                                                                                source,
+                                                                                pending,
+                                                                                param_start_pc,
+                                                                                |primitive|::Value::Undefined,
+                                                                                ExecMode::Fetch,
+                                                                                env,
+                                                                                env_units,
+                                                                                handlers,
+                                                                                switches,
+                                                                                scopes,
+                                                                                calls,
+                                                                                pools,
+                                                                                nodes,
+                                                                                frames,
+                                                                                units,
+                                                                                fuel - 1
+                                                                            ),
+                                                                        false -> p_decl
+                                                                    }
+                                                                },
+                                                                false ->
+                                                                    match bind_params(
+                                                                            source,
+                                                                            pending,
+                                                                            param_start_pc,
+                                                                            func_end_pc,
+                                                                            env,
+                                                                            @pools.call_args[..],
+                                                                            arg_base,
+                                                                            eff_argc
+                                                                        ) {
+                                                                        BindParamsOutcome::Ready { body_pc } ->
+                                                                            match body_pc <= func_end_pc {
+                                                                                true -> {
+                                                                                    let v_hoist: Result = hoist_vars(source, pending, body_pc, func_end_pc, env);
+                                                                                    match v_hoist in Result::Normal {
+                                                                                        true -> {
+                                                                                            let f_hoist: Result = hoist_funcs(
+                                                                                                source,
+                                                                                                pending,
+                                                                                                body_pc,
+                                                                                                func_end_pc,
+                                                                                                env
+                                                                                            );
+                                                                                            match f_hoist in Result::Normal {
+                                                                                                true -> {
+                                                                                                    let l_hoist: Result = hoist_scope(
+                                                                                                        source,
+                                                                                                        pending,
+                                                                                                        body_pc,
+                                                                                                        func_end_pc,
+                                                                                                        env
+                                                                                                    );
+                                                                                                    match l_hoist in Result::Normal {
+                                                                                                        true ->
+                                                                                                            statements(
+                                                                                                                source,
+                                                                                                                pending,
+                                                                                                                body_pc,
+                                                                                                                |primitive|::Value::Undefined,
+                                                                                                                ExecMode::Fetch,
+                                                                                                                env,
+                                                                                                                env_units,
+                                                                                                                handlers,
+                                                                                                                switches,
+                                                                                                                scopes,
+                                                                                                                calls,
+                                                                                                                pools,
+                                                                                                                nodes,
+                                                                                                                frames,
+                                                                                                                units,
+                                                                                                                fuel - 1
+                                                                                                            ),
+                                                                                                        false -> l_hoist
+                                                                                                    }
+                                                                                                },
+                                                                                                false -> f_hoist
+                                                                                            }
+                                                                                        },
+                                                                                        false -> v_hoist
+                                                                                    }
+                                                                                },
+                                                                                false -> limit
+                                                                            },
+                                                                        BindParamsOutcome::Unsupported { offset } -> Result::Unsupported { offset: offset },
+                                                                        BindParamsOutcome::Limit -> limit
+                                                                    }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                                |bindings|::Outcome::Limit -> limit
+                                            }
+                                        }
+                                    }
+                                },
+                                _ -> Result::Unsupported { offset: item.start }
+                            }
+                    }
+                },
+                _ -> Result::Unsupported { offset: item.start }
+            }
+    };
+    result
+}
+
 // A normal completion carries the most recent nonempty value. Only a
 // successful expression or if/loop/try/switch statement replaces it; var/let/const
 // initializers and loop conditions preserve the previous completion value and its live
@@ -3887,7 +5600,38 @@ machine statements(
                             pools.unit_base = cf.caller_unit_base;
                             pools.call_arg_count = cf.arg_base;
                             match {
-                                cf.pc >= pending.length || cf.node_base > nodes.length || cf.node_count > nodes.length - cf.node_base -> limit,
+                                cf.pc >= pending.length -> limit,
+                                cf.resume_kind != 0 -> {
+                                    let step_next: StmtCallNext = step_stmt_call_resume(
+                                        pending,
+                                        cf.pc,
+                                        cf.caller_previous,
+                                        cf.resume_kind,
+                                        cf.resume_aux,
+                                        saved_ret,
+                                        env,
+                                        pools
+                                    );
+                                    dispatch_stmt_call_next(
+                                        source,
+                                        pending,
+                                        cf.pc,
+                                        cf.caller_previous,
+                                        step_next,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    )
+                                },
+                                cf.node_base > nodes.length || cf.node_count > nodes.length - cf.node_base -> limit,
                                 cf.frame_base > frames.length || cf.expr_unit_base > units.length -> limit,
                                 _ -> {
                                     let caller_item: |list|::Span = pending[cf.pc];
@@ -3970,6 +5714,29 @@ machine statements(
                             }
                         }
                     },
+                ExecMode::YieldForIter { yielded } ->
+                    match pc >= pending.length {
+                        true -> limit,
+                        false ->
+                            deliver_for_iter_yield(
+                                source,
+                                pending,
+                                pc,
+                                previous,
+                                yielded,
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units,
+                                fuel - 1
+                            )
+                    },
                 ExecMode::Fetch ->
                     match pc == pending.length {
                         true ->
@@ -4006,6 +5773,28 @@ machine statements(
                                                     ),
                                                 false -> limit
                                             },
+                                        ExprDone::InvokeStmtCall { callee as sc_callee, receiver as sc_recv, resume_kind, aux } ->
+                                            run_stmt_call(
+                                                source,
+                                                pending,
+                                                pc,
+                                                previous,
+                                                sc_callee,
+                                                sc_recv,
+                                                resume_kind,
+                                                aux,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
                                         ExprDone::Finish { result as finished } -> finished,
                                         _ -> limit
                                     },
@@ -4695,227 +6484,49 @@ machine statements(
                                                             ),
                                                         false -> limit
                                                     },
+                                                ForIterStep::CustomNext { iter_obj, next_fn } ->
+                                                    run_stmt_call(
+                                                        source,
+                                                        pending,
+                                                        pc,
+                                                        previous,
+                                                        next_fn,
+                                                        iter_obj,
+                                                        4,
+                                                        |primitive|::Value::Undefined,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    ),
                                                 ForIterStep::Unsupported -> Result::Unsupported { offset: item.start },
                                                 ForIterStep::Limit -> limit,
                                                 ForIterStep::Yield { value as yielded } ->
-                                                    match {
-                                                        item.target == 6 -> {
-                                                            let expr_unit_base: u64 = expr_unit_offset(item.kind, previous, pools.unit_base);
-                                                            match {
-                                                                item.stop <= item.start || item.stop > source.length || expr_unit_base > units.length || pools.node_base > nodes.length || pools.frame_base > frames.length ->
-                                                                    limit,
-                                                                _ -> {
-                                                                    let stepped: |expression|::StepResult = |expression|::start_destruct_assign_in_script::<|text|::defer>(
-                                                                        env,
-                                                                        env_units,
-                                                                        source,
-                                                                        pending,
-                                                                        item.start,
-                                                                        @source[item.start..item.stop],
-                                                                        yielded,
-                                                                        @mutable nodes[pools.node_base..],
-                                                                        @mutable frames[pools.frame_base..],
-                                                                        @mutable units[expr_unit_base..],
-                                                                        @mutable pools.call_args[..],
-                                                                        @mutable pools.call_arg_count
-                                                                    );
-                                                                    dispatch_expr(
-                                                                        source,
-                                                                        pending,
-                                                                        pc,
-                                                                        previous,
-                                                                        expr_unit_base,
-                                                                        stepped,
-                                                                        env,
-                                                                        env_units,
-                                                                        handlers,
-                                                                        switches,
-                                                                        scopes,
-                                                                        calls,
-                                                                        pools,
-                                                                        nodes,
-                                                                        frames,
-                                                                        units,
-                                                                        fuel - 1
-                                                                    )
-                                                                }
-                                                            }
-                                                        },
-                                                        item.target >= 3 ->
-                                                            match {
-                                                                item.start >= item.stop || item.stop > pending.length || pools.destruct.val_count >= pools.destruct.vals.length ->
-                                                                    limit,
-                                                                item.target == 3 -> {
-                                                                    let vslot: u64 = pools.destruct.val_count;
-                                                                    pools.destruct.vals[vslot] = yielded;
-                                                                    pools.destruct.val_count = vslot + 1;
-                                                                    statements(
-                                                                        source,
-                                                                        pending,
-                                                                        item.start,
-                                                                        previous,
-                                                                        ExecMode::Fetch,
-                                                                        env,
-                                                                        env_units,
-                                                                        handlers,
-                                                                        switches,
-                                                                        scopes,
-                                                                        calls,
-                                                                        pools,
-                                                                        nodes,
-                                                                        frames,
-                                                                        units,
-                                                                        fuel - 1
-                                                                    )
-                                                                },
-                                                                _ ->
-                                                                    match scopes.count >= scopes.items.length || pools.iters.count == 0 || pools.iters.count > pools.iters.items.length {
-                                                                        true -> limit,
-                                                                        false -> {
-                                                                            let iter_exit: u64 = pools.iters.items[pools.iters.count - 1].exit_pc;
-                                                                            let restore_env: u64 = env.current_env;
-                                                                            let env_mark: u64 = env.count;
-                                                                            match |bindings|::enter_env(env, restore_env) {
-                                                                                |bindings|::Outcome::Ready -> {
-                                                                                    let sslot: u64 = scopes.count;
-                                                                                    scopes.items[sslot] = ScopeFrame {
-                                                                                        enter_pc: pc + 1,
-                                                                                        exit_pc: iter_exit,
-                                                                                        env_mark: env_mark,
-                                                                                        closing_env: env.current_env,
-                                                                                        restore_env: restore_env
-                                                                                    };
-                                                                                    scopes.count = sslot + 1;
-                                                                                    let p_hoist: Result = hoist_for_pat_lex(
-                                                                                        source,
-                                                                                        pending,
-                                                                                        item.start,
-                                                                                        item.stop,
-                                                                                        env
-                                                                                    );
-                                                                                    match p_hoist in Result::Normal {
-                                                                                        true -> {
-                                                                                            let vslot: u64 = pools.destruct.val_count;
-                                                                                            pools.destruct.vals[vslot] = yielded;
-                                                                                            pools.destruct.val_count = vslot + 1;
-                                                                                            statements(
-                                                                                                source,
-                                                                                                pending,
-                                                                                                item.start,
-                                                                                                previous,
-                                                                                                ExecMode::Fetch,
-                                                                                                env,
-                                                                                                env_units,
-                                                                                                handlers,
-                                                                                                switches,
-                                                                                                scopes,
-                                                                                                calls,
-                                                                                                pools,
-                                                                                                nodes,
-                                                                                                frames,
-                                                                                                units,
-                                                                                                fuel - 1
-                                                                                            )
-                                                                                        },
-                                                                                        false -> p_hoist
-                                                                                    }
-                                                                                },
-                                                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
-                                                                                |bindings|::Outcome::Limit -> limit
-                                                                            }
-                                                                        }
-                                                                    }
-                                                            },
-                                                        _ ->
-                                                            match item.stop <= item.start || item.stop > source.length {
-                                                                true -> limit,
-                                                                false -> {
-                                                                    let lhs_name: @[u8] = @source[item.start..item.stop];
-                                                                    match item.target == 0 {
-                                                                        true ->
-                                                                            match |bindings|::write_saved(env, lhs_name, yielded) {
-                                                                                |bindings|::Outcome::Ready ->
-                                                                                    statements(
-                                                                                        source,
-                                                                                        pending,
-                                                                                        pc + 1,
-                                                                                        previous,
-                                                                                        ExecMode::Fetch,
-                                                                                        env,
-                                                                                        env_units,
-                                                                                        handlers,
-                                                                                        switches,
-                                                                                        scopes,
-                                                                                        calls,
-                                                                                        pools,
-                                                                                        nodes,
-                                                                                        frames,
-                                                                                        units,
-                                                                                        fuel - 1
-                                                                                    ),
-                                                                                |bindings|::Outcome::Unsupported -> Result::Unsupported { offset: item.start },
-                                                                                |bindings|::Outcome::Limit -> limit
-                                                                            },
-                                                                        false ->
-                                                                            match scopes.count >= scopes.items.length || pools.iters.count == 0
-                                                                                    || pools.iters.count > pools.iters.items.length {
-                                                                                true -> limit,
-                                                                                false -> {
-                                                                                    let iter_exit: u64 = pools.iters.items[pools.iters.count - 1].exit_pc;
-                                                                                    let restore_env: u64 = env.current_env;
-                                                                                    let env_mark: u64 = env.count;
-                                                                                    match |bindings|::enter_env(env, restore_env) {
-                                                                                        |bindings|::Outcome::Ready -> {
-                                                                                            let sslot: u64 = scopes.count;
-                                                                                            scopes.items[sslot] = ScopeFrame {
-                                                                                                enter_pc: pc + 1,
-                                                                                                exit_pc: iter_exit,
-                                                                                                env_mark: env_mark,
-                                                                                                closing_env: env.current_env,
-                                                                                                restore_env: restore_env
-                                                                                            };
-                                                                                            scopes.count = sslot + 1;
-                                                                                            match |bindings|::push_lexical(env, lhs_name, item.target == 2) {
-                                                                                                |bindings|::Outcome::Ready ->
-                                                                                                    match |bindings|::init_lexical_saved(env, lhs_name, yielded) {
-                                                                                                        |bindings|::Outcome::Ready ->
-                                                                                                            statements(
-                                                                                                                source,
-                                                                                                                pending,
-                                                                                                                pc + 1,
-                                                                                                                previous,
-                                                                                                                ExecMode::Fetch,
-                                                                                                                env,
-                                                                                                                env_units,
-                                                                                                                handlers,
-                                                                                                                switches,
-                                                                                                                scopes,
-                                                                                                                calls,
-                                                                                                                pools,
-                                                                                                                nodes,
-                                                                                                                frames,
-                                                                                                                units,
-                                                                                                                fuel - 1
-                                                                                                            ),
-                                                                                                        |bindings|::Outcome::Unsupported ->
-                                                                                                            Result::Unsupported { offset: item.start },
-                                                                                                        |bindings|::Outcome::Limit -> limit
-                                                                                                    },
-                                                                                                |bindings|::Outcome::Unsupported ->
-                                                                                                    Result::Unsupported { offset: item.start },
-                                                                                                |bindings|::Outcome::Limit -> limit
-                                                                                            }
-                                                                                        },
-                                                                                        |bindings|::Outcome::Unsupported ->
-                                                                                            Result::Unsupported { offset: item.start },
-                                                                                        |bindings|::Outcome::Limit -> limit
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                    }
-                                                                }
-                                                            }
-                                                    }
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        pc,
+                                                        previous,
+                                                        ExecMode::YieldForIter { yielded: yielded },
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    )
                                             },
                                         |list|::Kind::Jump -> {
                                             let h_mark: u64 = current_handler_mark(calls);
