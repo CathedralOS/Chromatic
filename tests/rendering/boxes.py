@@ -535,7 +535,7 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<div style='padding:10lh'>", DOCTYPE + "<div style='padding:inherit 5px'>",
                        DOCTYPE + "<div style='padding:1px 2px 3px 4px 5px'>",
                        DOCTYPE + "<div style='box-sizing:padding-box'>",
-                       DOCTYPE + "<div style='border-style:dashed'>",
+                       DOCTYPE + "<div style='border-style:wavy'>",
                        DOCTYPE + "<div style='border-width:-1px'>",
                        DOCTYPE + "<div style='border-width:10%'>",
                        DOCTYPE + "<div style='border:1px 2px solid red'>",
