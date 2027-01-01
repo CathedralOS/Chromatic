@@ -204,12 +204,19 @@ rounded overflow clips and single-axis overflow clips with non-zero inner radii
 fail closed with exit 65. CSS Images Level 3 `background-image` (`none`,
 `linear-gradient(...)`, `repeating-linear-gradient(...)`, `radial-gradient(...)`,
 `repeating-radial-gradient(...)`, `inherit`, `initial`, `unset`, `!important`,
-and `var()`) and the `background` shorthand (`<color>`, `<image>`, or
-`<color> <image>` in either order, resetting unspecified longhands to
-`transparent` / `none`) support linear angles (`deg`, `rad`, `grad`, `turn`,
-and unitless `0`) and side/corner keywords (`to top`/`right`/`bottom`/`left`
-and orthogonal corners using the exact adjacent-corners perpendicular gradient
-line on non-square boxes), radial shapes (`circle`, `ellipse`), extent keywords
+and `var()`), CSS Backgrounds and Borders Level 3 `background-clip` and
+`background-origin` (`border-box`, `padding-box`, `content-box`),
+`background-size` (`auto`, `cover`, `contain`, and 1- to 2-value non-negative
+`<length-percentage>`), `background-position` (1- to 4-value `<position>`) plus
+`background-position-x`/`background-position-y` (edge + signed offset),
+`background-repeat` (`repeat`, `no-repeat`, `repeat-x`, `repeat-y`, and 2-value
+`[repeat | no-repeat]{2}`), and the single-layer `background` shorthand
+(`<image>`, `<position> [ / <size> ]?`, `<repeat>`, `scroll`, 1–2 `<box>`
+keywords, and `<color>` in any order, resetting omitted longhands to their
+initial values) support linear angles (`deg`, `rad`, `grad`, `turn`, and
+unitless `0`) and side/corner keywords (`to top`/`right`/`bottom`/`left` and
+orthogonal corners using the exact adjacent-corners perpendicular gradient line
+on non-square boxes), radial shapes (`circle`, `ellipse`), extent keywords
 (`closest-side`, `farthest-side`, `closest-corner`, `farthest-corner`), explicit
 non-negative circle and ellipse radii, 1- to 4-value `at <position>` centers,
 repeating modular wrapping with CSS Images 3 §3.3.1 degenerate zero-span average
@@ -217,13 +224,16 @@ colors, up to 8 color stops (including CSS Images 4 double-position stops,
 `currentcolor`, negative lengths/percentages, `em`/`rem`/`vw`/`vh`/`vmin`/`vmax`/physical
 units, and `calc()`), CSS Images 3 §3.4.3 monotonicity clamping and even
 distribution, premultiplied sRGB interpolation over `background-color`,
-`padding-box` positioning with `repeat` tiling (including root/body canvas
-propagation), rounded-corner `border-radius` clipping, and `opacity` group
-compositing ([gradient.omg](../source/subsystems/css/gradient.omg),
+per-box `background-origin` positioning and `background-clip` clipping
+(including rounded `border-radius` inner/content clips and root/body canvas
+propagation), and `opacity` group compositing
+([gradient.omg](../source/subsystems/css/gradient.omg),
 [gradient_paint.omg](../source/subsystems/graphics/gradient_paint.omg), and
 [raster.omg](../source/subsystems/graphics/raster.omg)). `conic-gradient()`,
-`url()`, multiple comma-separated background layers, color interpolation
-hints/spaces (`in oklch`), and more than 8 color stops fail closed with exit 65.
+`url()`, `background-clip: text`, `background-repeat: space`/`round`,
+`background-attachment: fixed`/`local`, multiple comma-separated background
+layers, color interpolation hints/spaces (`in oklch`), and more than 8 color
+stops fail closed with exit 65.
 CSS Backgrounds and
 Borders Level 3 `box-shadow` (`none`, `inherit`, `initial`, `unset`,
 `!important`, `var()`, and up to 4 comma-separated outer or `inset` layers with

@@ -21,13 +21,15 @@ public data Prepared [copy] {
     active: bool8;
     is_radial: bool8;
     repeating: bool8;
+    repeat_x: bool8;
+    repeat_y: bool8;
     solid_degenerate: bool8;
     solid: Sample;
     degenerate_radial: bool8;
-    pad_l: i64;
-    pad_t: i64;
-    pad_w: u64;
-    pad_h: u64;
+    tile_l: f64;
+    tile_t: f64;
+    tile_w: f64;
+    tile_h: f64;
     cx: f64;
     cy: f64;
     ux: f64;
@@ -542,13 +544,15 @@ public machine empty_prepared(
         active: false,
         is_radial: false,
         repeating: false,
+        repeat_x: true,
+        repeat_y: true,
         solid_degenerate: false,
         solid: Sample { red: 0, green: 0, blue: 0, alpha: 0 },
         degenerate_radial: false,
-        pad_l: 0,
-        pad_t: 0,
-        pad_w: 0,
-        pad_h: 0,
+        tile_l: 0.0f64,
+        tile_t: 0.0f64,
+        tile_w: 0.0f64,
+        tile_h: 0.0f64,
         cx: 0.0f64,
         cy: 0.0f64,
         ux: 0.0f64,
@@ -566,35 +570,114 @@ public machine empty_prepared(
     }
 }
 
-public machine prepare(
+machine resolve_scaled_px(
+    length: |size|::Length,
+    span: f64,
+    px_scale: f64,
+    vw: f64,
+    vh: f64
+) -> f64
+    reaches none
+{
+    let vmin: f64 = min_f64(vw, vh);
+    let vmax: f64 = max_f64(vw, vh);
+    let result: f64 = match length {
+        |size|::Length::Fixed { units } -> (|float_operations|::F64::from_u32(units) / 64.0f64) * px_scale,
+        |size|::Length::Percent { millionths } -> span * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Vw { millionths } -> vw * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Vh { millionths } -> vh * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Vmin { millionths } -> vmin * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Vmax { millionths } -> vmax * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
+        |size|::Length::Calc { px, pct, vw as c_vw, vh as c_vh, vmin as c_vmin, vmax as c_vmax, em as _, rem as _ } ->
+            ((|float_operations|::F64::from_i32(px) / 64.0f64) * px_scale) + span * (|float_operations|::F64::from_i32(pct) / 100000000.0f64) + vw * (|float_operations|::F64::from_i32(c_vw) / 100000000.0f64) + vh * (|float_operations|::F64::from_i32(c_vh) / 100000000.0f64) + vmin * (|float_operations|::F64::from_i32(c_vmin) / 100000000.0f64) + vmax * (|float_operations|::F64::from_i32(c_vmax) / 100000000.0f64),
+        _ -> 0.0f64
+    };
+    result
+}
+
+machine resolve_bg_size_axis(
+    axis: |gradient|::BgSizeAxis,
+    origin_span: f64,
+    px_scale: f64,
+    vw: f64,
+    vh: f64
+) -> f64
+    reaches none
+{
+    let res: f64 = match axis {
+        |gradient|::BgSizeAxis::Auto -> origin_span,
+        |gradient|::BgSizeAxis::Length { length } -> resolve_scaled_px(length, origin_span, px_scale, vw, vh)
+    };
+    res
+}
+
+machine resolve_bg_pos_axis(
+    axis: |gradient|::PosAxis,
+    diff: f64,
+    px_scale: f64,
+    vw: f64,
+    vh: f64
+) -> f64
+    reaches none
+{
+    let off: f64 = resolve_scaled_px(axis.offset, diff, px_scale, vw, vh);
+    transition axis.from_end {
+        true -> diff - off,
+        false -> off
+    }
+}
+
+public machine prepare_layer(
     grad: @|gradient|::Gradient,
-    pad_l: i64,
-    pad_t: i64,
-    pad_w: u64,
-    pad_h: u64,
+    orig_l: i64,
+    orig_t: i64,
+    orig_w: u64,
+    orig_h: u64,
+    layer: @|gradient|::BgLayer,
+    px_scale_x: f64,
+    px_scale_y: f64,
     vw: u64,
     vh: u64
 ) -> Prepared
     reaches none
 {
     let count: u64 = grad.count as u64;
+    let orig_lf: f64 = |float_operations|::F64::from_i64(orig_l);
+    let orig_tf: f64 = |float_operations|::F64::from_i64(orig_t);
+    let orig_wf: f64 = |float_operations|::F64::from_u64(orig_w);
+    let orig_hf: f64 = |float_operations|::F64::from_u64(orig_h);
+    let vwf: f64 = |float_operations|::F64::from_u64(vw);
+    let vhf: f64 = |float_operations|::F64::from_u64(vh);
+    // CSS Images 3: gradients have no intrinsic dimensions or ratio, so cover/contain/auto fill the positioning area.
+    let tile_w: f64 = match layer.size {
+        |gradient|::BgSize::Cover -> orig_wf,
+        |gradient|::BgSize::Contain -> orig_wf,
+        |gradient|::BgSize::Explicit { w, h as _ } -> resolve_bg_size_axis(w, orig_wf, px_scale_x, vwf, vhf)
+    };
+    let tile_h: f64 = match layer.size {
+        |gradient|::BgSize::Cover -> orig_hf,
+        |gradient|::BgSize::Contain -> orig_hf,
+        |gradient|::BgSize::Explicit { w as _, h } -> resolve_bg_size_axis(h, orig_hf, px_scale_y, vwf, vhf)
+    };
     let result: Prepared = match {
-        !grad.active || count < 2 || count > 8 || pad_w == 0 || pad_h == 0 -> empty_prepared(),
+        !grad.active || count < 2 || count > 8 || !(tile_w > 0.0f64) || !(tile_h > 0.0f64) -> empty_prepared(),
         _ -> {
-            let wf: f64 = |float_operations|::F64::from_u64(pad_w);
-            let hf: f64 = |float_operations|::F64::from_u64(pad_h);
-            let vwf: f64 = |float_operations|::F64::from_u64(vw);
-            let vhf: f64 = |float_operations|::F64::from_u64(vh);
+            let wf: f64 = tile_w;
+            let hf: f64 = tile_h;
+            let tile_l: f64 = orig_lf + resolve_bg_pos_axis(layer.pos_x, orig_wf - tile_w, px_scale_x, vwf, vhf);
+            let tile_t: f64 = orig_tf + resolve_bg_pos_axis(layer.pos_y, orig_hf - tile_h, px_scale_y, vwf, vhf);
             let is_radial: bool8 = (grad.kind in |gradient|::Kind::Radial) || (grad.kind in |gradient|::Kind::RepeatingRadial);
             let repeating: bool8 = (grad.kind in |gradient|::Kind::RepeatingLinear) || (grad.kind in |gradient|::Kind::RepeatingRadial);
             mutable prep: Prepared = empty_prepared();
             prep.active = true;
             prep.is_radial = is_radial;
             prep.repeating = repeating;
-            prep.pad_l = pad_l;
-            prep.pad_t = pad_t;
-            prep.pad_w = pad_w;
-            prep.pad_h = pad_h;
+            prep.repeat_x = layer.repeat.repeat_x;
+            prep.repeat_y = layer.repeat.repeat_y;
+            prep.tile_l = tile_l;
+            prep.tile_t = tile_t;
+            prep.tile_w = tile_w;
+            prep.tile_h = tile_h;
             prep.count = count;
             let grad_len: f64 = match is_radial {
                 false -> {
@@ -698,6 +781,21 @@ public machine prepare(
     result
 }
 
+public machine prepare(
+    grad: @|gradient|::Gradient,
+    pad_l: i64,
+    pad_t: i64,
+    pad_w: u64,
+    pad_h: u64,
+    vw: u64,
+    vh: u64
+) -> Prepared
+    reaches none
+{
+    let layer: |gradient|::BgLayer = |gradient|::default_bg_layer();
+    prepare_layer(grad, pad_l, pad_t, pad_w, pad_h, @layer, 1.0f64, 1.0f64, vw, vh)
+}
+
 machine find_segment(
     prep: @Prepared,
     d: f64,
@@ -716,24 +814,21 @@ machine find_segment(
     }
 }
 
-machine wrap_coord(
-    px: u64,
-    origin: i64,
-    span: u64
-) -> u64
-    requires span > 0, px <= 4096, origin >= -100000000, origin <= 100000000, span <= 100000000
+machine wrap_tile_coord(
+    offset: f64,
+    span: f64
+) -> f64
     reaches none
 {
-    let diff: i64 = (px as i64) - origin;
-    let span_i: i64 = span as i64;
-    let rem: i64 = diff % span_i;
-    let wrapped: i64 = match rem < 0 {
-        true -> rem + span_i,
-        false -> rem
+    let q: f64 = floor_f64(offset / span);
+    let r0: f64 = offset - q * span;
+    let r1: f64 = match r0 < 0.0f64 {
+        true -> r0 + span,
+        false -> r0
     };
-    transition wrapped < 0 {
-        true -> 0,
-        false -> wrapped as u64
+    transition r1 >= span || r1 < 0.0f64 {
+        true -> 0.0f64,
+        false -> r1
     }
 }
 
@@ -768,67 +863,81 @@ public machine sample(
     reaches none
 {
     let result: Sample = match {
-        !prep.active || prep.count < 2 || prep.count > 8 || prep.pad_w == 0 || prep.pad_h == 0 || prep.pad_w > 100000000 || prep.pad_h > 100000000 || prep.pad_l < -100000000 || prep.pad_l > 100000000 || prep.pad_t < -100000000 || prep.pad_t > 100000000 ->
-            Sample { red: 0, green: 0, blue: 0, alpha: 0 },
-        prep.solid_degenerate -> prep.solid,
+        !prep.active || prep.count < 2 || prep.count > 8 || !(prep.tile_w > 0.0f64) || !(prep.tile_h > 0.0f64) -> Sample { red: 0, green: 0, blue: 0, alpha: 0 },
         _ -> {
-            let lx: u64 = wrap_coord(px, prep.pad_l, prep.pad_w);
-            let ly: u64 = wrap_coord(py, prep.pad_t, prep.pad_h);
-            let dx: f64 = (|float_operations|::F64::from_u64(lx) + 0.5f64) - prep.cx;
-            let dy: f64 = (|float_operations|::F64::from_u64(ly) + 0.5f64) - prep.cy;
-            let raw_d: f64 = match prep.is_radial {
-                false -> dx * prep.ux + dy * prep.uy + prep.half_len,
-                true -> {
-                    let sy: f64 = dy * prep.scale_y;
-                    |float_operations|::F64::square_root(dx * dx + sy * sy)
-                }
-            };
-            let last: u64 = prep.count - 1;
-            let d: f64 = match prep.repeating {
-                true -> wrap_repeating_d(raw_d, prep.pos[0], prep.pos[last]),
-                false -> raw_d
-            };
+            let gx: f64 = (|float_operations|::F64::from_u64(px) + 0.5f64) - prep.tile_l;
+            let gy: f64 = (|float_operations|::F64::from_u64(py) + 0.5f64) - prep.tile_t;
+            let x_ok: bool8 = prep.repeat_x || (gx >= 0.0f64 && gx < prep.tile_w);
+            let y_ok: bool8 = prep.repeat_y || (gy >= 0.0f64 && gy < prep.tile_h);
             match {
-                d < prep.pos[0] ->
-                    Sample {
-                        red: round_u8_u32(prep.r[0]),
-                        green: round_u8_u32(prep.g[0]),
-                        blue: round_u8_u32(prep.b[0]),
-                        alpha: round_u8_u32(prep.a[0])
-                    },
-                d >= prep.pos[last] ->
-                    Sample {
-                        red: round_u8_u32(prep.r[last]),
-                        green: round_u8_u32(prep.g[last]),
-                        blue: round_u8_u32(prep.b[last]),
-                        alpha: round_u8_u32(prep.a[last])
-                    },
+                !x_ok || !y_ok -> Sample { red: 0, green: 0, blue: 0, alpha: 0 },
+                prep.solid_degenerate -> prep.solid,
                 _ -> {
-                    let seg: u64 = find_segment(prep, d, 0);
-                    let p0: f64 = prep.pos[seg];
-                    let p1: f64 = prep.pos[seg + 1];
-                    let span: f64 = p1 - p0;
-                    match span <= 0.0f64 {
-                        true ->
+                    let lx: f64 = match prep.repeat_x {
+                        true -> wrap_tile_coord(gx, prep.tile_w),
+                        false -> gx
+                    };
+                    let ly: f64 = match prep.repeat_y {
+                        true -> wrap_tile_coord(gy, prep.tile_h),
+                        false -> gy
+                    };
+                    let dx: f64 = lx - prep.cx;
+                    let dy: f64 = ly - prep.cy;
+                    let raw_d: f64 = match prep.is_radial {
+                        false -> dx * prep.ux + dy * prep.uy + prep.half_len,
+                        true -> {
+                            let sy: f64 = dy * prep.scale_y;
+                            |float_operations|::F64::square_root(dx * dx + sy * sy)
+                        }
+                    };
+                    let last: u64 = prep.count - 1;
+                    let d: f64 = match prep.repeating {
+                        true -> wrap_repeating_d(raw_d, prep.pos[0], prep.pos[last]),
+                        false -> raw_d
+                    };
+                    match {
+                        d < prep.pos[0] ->
                             Sample {
-                                red: round_u8_u32(prep.r[seg + 1]),
-                                green: round_u8_u32(prep.g[seg + 1]),
-                                blue: round_u8_u32(prep.b[seg + 1]),
-                                alpha: round_u8_u32(prep.a[seg + 1])
+                                red: round_u8_u32(prep.r[0]),
+                                green: round_u8_u32(prep.g[0]),
+                                blue: round_u8_u32(prep.b[0]),
+                                alpha: round_u8_u32(prep.a[0])
                             },
-                        false -> {
-                            let raw_t: f64 = (d - p0) / span;
-                            let t: f64 = match {
-                                raw_t < 0.0f64 -> 0.0f64,
-                                raw_t > 1.0f64 -> 1.0f64,
-                                _ -> raw_t
-                            };
-                            let inv: f64 = 1.0f64 - t;
+                        d >= prep.pos[last] ->
                             Sample {
-                                red: round_u8_u32(prep.r[seg] * inv + prep.r[seg + 1] * t),
-                                green: round_u8_u32(prep.g[seg] * inv + prep.g[seg + 1] * t),
-                                blue: round_u8_u32(prep.b[seg] * inv + prep.b[seg + 1] * t),
-                                alpha: round_u8_u32(prep.a[seg] * inv + prep.a[seg + 1] * t)
+                                red: round_u8_u32(prep.r[last]),
+                                green: round_u8_u32(prep.g[last]),
+                                blue: round_u8_u32(prep.b[last]),
+                                alpha: round_u8_u32(prep.a[last])
+                            },
+                        _ -> {
+                            let seg: u64 = find_segment(prep, d, 0);
+                            let p0: f64 = prep.pos[seg];
+                            let p1: f64 = prep.pos[seg + 1];
+                            let span: f64 = p1 - p0;
+                            match span <= 0.0f64 {
+                                true ->
+                                    Sample {
+                                        red: round_u8_u32(prep.r[seg + 1]),
+                                        green: round_u8_u32(prep.g[seg + 1]),
+                                        blue: round_u8_u32(prep.b[seg + 1]),
+                                        alpha: round_u8_u32(prep.a[seg + 1])
+                                    },
+                                false -> {
+                                    let raw_t: f64 = (d - p0) / span;
+                                    let t: f64 = match {
+                                        raw_t < 0.0f64 -> 0.0f64,
+                                        raw_t > 1.0f64 -> 1.0f64,
+                                        _ -> raw_t
+                                    };
+                                    let inv: f64 = 1.0f64 - t;
+                                    Sample {
+                                        red: round_u8_u32(prep.r[seg] * inv + prep.r[seg + 1] * t),
+                                        green: round_u8_u32(prep.g[seg] * inv + prep.g[seg + 1] * t),
+                                        blue: round_u8_u32(prep.b[seg] * inv + prep.b[seg + 1] * t),
+                                        alpha: round_u8_u32(prep.a[seg] * inv + prep.a[seg + 1] * t)
+                                    }
+                                }
                             }
                         }
                     }

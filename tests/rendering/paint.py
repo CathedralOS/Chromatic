@@ -607,9 +607,72 @@ class BackgroundTests(unittest.TestCase):
         self.assertLess(g_c, 8)
         self.assertEqual(b_c, 0)
         r_e, g_e, b_e = px(pixels, 124, 416)
-        self.assertLess(r_e, 5)
-        self.assertGreater(g_e, 250)
+        self.assertLessEqual(r_e, 7)
+        self.assertGreaterEqual(g_e, 248)
         self.assertEqual(b_e, 0)
+        r_e2, g_e2, b_e2 = px(pixels, 125, 416)
+        self.assertLess(r_e2, 5)
+        self.assertGreater(g_e2, 250)
+        self.assertEqual(b_e2, 0)
+
+    def test_background_clip_origin_size_position_repeat(self):
+        html = (
+            "<style>:root{--tile:40px 20px;}</style>"
+            "<body style='margin:0;background:#fff;font-size:20px'>"
+            # 1) background-clip: padding-box with semi-transparent border over white canvas (y=0..110)
+            + "<div style='width:120px;height:60px;padding:15px;border:10px solid rgba(0,0,255,0.5);background-color:red;background-clip:padding-box'></div>"
+            # 2) background-clip: content-box (y=110..210)
+            + "<div style='width:100px;height:40px;padding:20px;border:10px solid #222;background-color:#0f0;background-clip:content-box'></div>"
+            # 3) background-origin: border-box vs content-box with no-repeat (y=210..290)
+            + "<div style='width:100px;height:40px;padding:10px;border:10px solid rgba(0,0,0,0.4);background-image:linear-gradient(to right, red 0% 50%, blue 50% 100%);background-origin:content-box;background-repeat:no-repeat'></div>"
+            # 4) background-size + 4-value background-position + no-repeat (y=290..390)
+            + "<div style='width:200px;height:100px;background-color:#ddd;background-image:linear-gradient(to right, red 0% 50%, blue 50% 100%);background-size:var(--tile);background-repeat:no-repeat;background-position:right 25% bottom 15px'></div>"
+            # 5) background-repeat: repeat-x with position-x/y + shorthand reset (y=390..450)
+            + "<div style='width:200px;height:60px;background-color:#eee;background-image:linear-gradient(to right, red 0% 50%, blue 50% 100%);background-size:40px 20px;background-repeat:repeat-x;background-position-x:10px;background-position-y:center'></div>"
+            # 6) full shorthand + reset + rounded background-clip: content-box (y=450..550)
+            + "<div style='width:100px;height:40px;padding:20px;border:10px solid #222;border-radius:24px;background-size:10px 10px;background-repeat:no-repeat;background:#ff8800 linear-gradient(to right, red 0% 50%, blue 50% 100%) center / 60px 20px no-repeat content-box content-box'></div>"
+            + "</body>"
+        )
+        pixels = paint(html)
+        px = lambda buf, x, y: buf[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3]
+        # 1) Border at (5, 50) blends blue@0.5 over WHITE (not red!): (127, 127, 255)
+        self.assertEqual(px(pixels, 5, 50), bytes((127, 127, 255)))
+        # Inside padding-box at (15, 50): pure red
+        self.assertEqual(px(pixels, 15, 50), RED)
+        # 2) Padding at (15, 160) stays white; content at (35, 160) is lime
+        self.assertEqual(px(pixels, 15, 160), WHITE)
+        self.assertEqual(px(pixels, 35, 160), b"\x00\xff\x00")
+        # 3) content-box origin [20..120) x [230..270) with no-repeat: padding at (15, 250) stays white,
+        # left half of content (40, 250) is red, right half (100, 250) is blue.
+        self.assertEqual(px(pixels, 15, 250), WHITE)
+        self.assertEqual(px(pixels, 40, 250), RED)
+        self.assertEqual(px(pixels, 100, 250), BLUE)
+        # 4) 200x100 with 40x20 tile at right 25% bottom 15px -> x = (200-40)*0.75 = 120..160, y = 290 + (100-20-15) = 355..375
+        self.assertEqual(px(pixels, 10, 360), bytes((0xdd, 0xdd, 0xdd)))
+        self.assertEqual(px(pixels, 130, 365), RED)
+        self.assertEqual(px(pixels, 150, 365), BLUE)
+        self.assertEqual(px(pixels, 170, 365), bytes((0xdd, 0xdd, 0xdd)))
+        # 5) repeat-x at x=10, y=center (410..430): y=400 stays #eee, x=5 (wrapped left tile [30..40)) is blue, x=15 is red, x=55 is red
+        self.assertEqual(px(pixels, 20, 400), bytes((0xee, 0xee, 0xee)))
+        self.assertEqual(px(pixels, 5, 420), BLUE)
+        self.assertEqual(px(pixels, 15, 420), RED)
+        self.assertEqual(px(pixels, 55, 420), RED)
+        # 6) Rounded box with content-box clip & origin: padding at (15, 500) is white,
+        # outer content at (35, 500) is #ff8800, centered 60x20 tile [50..110) x [490..510): (60, 500) red, (95, 500) blue.
+        self.assertEqual(px(pixels, 15, 500), WHITE)
+        self.assertEqual(px(pixels, 35, 500), bytes((0xff, 0x88, 0x00)))
+        self.assertEqual(px(pixels, 60, 500), RED)
+        self.assertEqual(px(pixels, 95, 500), BLUE)
+
+        # Canvas background with size + position + no-repeat
+        canvas_pixels = paint(
+            "<html style='height:200px;background:#eef linear-gradient(to right, red 0% 50%, blue 50% 100%) center / 100px 60px no-repeat'><body style='margin:0'></body></html>"
+        )
+        # Root box is 800x200 -> centered 100x60 tile is [350..450) x [70..130)
+        self.assertEqual(px(canvas_pixels, 10, 10), bytes((0xee, 0xee, 0xff)))
+        self.assertEqual(px(canvas_pixels, 375, 100), RED)
+        self.assertEqual(px(canvas_pixels, 425, 100), BLUE)
+        self.assertEqual(px(canvas_pixels, 400, 300), bytes((0xee, 0xee, 0xff)))
 
     def test_reject_without_output(self):
         nested_layers = "<div style='opacity:0.5'>" * 9 + "</div>" * 9
@@ -661,6 +724,23 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='background-image:linear-gradient(in oklch, red, blue)'>",
                        DOCTYPE + "<div style='background-image:linear-gradient(red, orange, yellow, green, blue, indigo, violet, white, black)'>",
                        DOCTYPE + "<div style='background:red blue'>",
+                       DOCTYPE + "<div style='background-clip:text'>",
+                       DOCTYPE + "<div style='background-clip:border-box, padding-box'>",
+                       DOCTYPE + "<div style='background-origin:border-box padding-box'>",
+                       DOCTYPE + "<div style='background-size:-10px'>",
+                       DOCTYPE + "<div style='background-size:cover contain'>",
+                       DOCTYPE + "<div style='background-size:10px 20px 30px'>",
+                       DOCTYPE + "<div style='background-repeat:space'>",
+                       DOCTYPE + "<div style='background-repeat:round'>",
+                       DOCTYPE + "<div style='background-repeat:repeat-x no-repeat'>",
+                       DOCTYPE + "<div style='background-position:top 10px'>",
+                       DOCTYPE + "<div style='background-position:10px 20px 30px'>",
+                       DOCTYPE + "<div style='background-position-x:top'>",
+                       DOCTYPE + "<div style='background-position-y:left'>",
+                       DOCTYPE + "<div style='background:/ cover'>",
+                       DOCTYPE + "<div style='background:fixed red'>",
+                       DOCTYPE + "<div style='background:border-box padding-box content-box'>",
+                       DOCTYPE + "<div style='background:red, blue'>",
                        DOCTYPE + "<div style='box-shadow:10px'>",
                        DOCTYPE + "<div style='box-shadow:10px 10px -4px #000'>",
                        DOCTYPE + "<div style='box-shadow:10px inset 10px #000'>",
