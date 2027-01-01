@@ -1936,7 +1936,6 @@ def controls():
         ("class Base {} class Sub extends Base { constructor() {} } new Sub()", 58),
         ("class Base {} class Sub extends Base { constructor() { return 42; } } new Sub()", 70),
         ("class Base {} class Sub extends Base { constructor() { super.x; super(); } } new Sub()", 61),
-        ("class A { #x = 1; }", 10),
         ("class A { async m() {} }", 16),
         ("class A { *m() {} }", 11),
         ("let x = A; class A {}", 8),
@@ -2587,6 +2586,110 @@ def controls():
         ("class C { x = function() { return arguments; }; } new C().x()", 34),
     ]:
         yield source, ["unsupported", offset]
+    # ES2022 private class elements (#field, static #field, #method, get/set #x, #x in obj, brand checks)
+    for source, text in [
+        ("class C { #x = 1; #y; get() { return this.#x + ',' + String(this.#y); } } new C().get()", "1,undefined"),
+        ("class C { #x = 1; set(v) { this.#x = v; } get() { return this.#x; } } let a = new C(), b = new C(); a.set(42); a.get() + ',' + b.get()", "42,1"),
+        ("class C { #x = 1; inc() { return ++this.#x + ',' + this.#x++ + ',' + this.#x; } } new C().inc()", "2,2,3"),
+        ("class C { #x = 10; #y = null; ops() { this.#x += 5; this.#x *= 2; this.#y ??= 99; this.#y &&= 77; this.#y ||= 11; return this.#x + ',' + this.#y; } } new C().ops()", "30,77"),
+        ("class C { #a = 1; #b = 2; destr() { [this.#a, this.#b] = [10, 20]; ({x: this.#a, y: this.#b} = {x: 30, y: 40}); return this.#a + ',' + this.#b; } } new C().destr()", "30,40"),
+        ("class C { #x = 7; get() { return this.#x + ',' + this['#x']; } } let c = new C(); c['#x'] = 99; c.get()", "7,99"),
+        ("class C { static #x = 1; static { this.#x += 2; } static #y = this.#x * 10; static get() { return C.#x + ',' + C.#y; } } C.get()", "3,30"),
+        ("class C { #v = 5; get #x() { return this.#v * 2; } set #x(n) { this.#v = n + 1; } run() { let a = this.#x; this.#x = 10; let b = this.#x; this.#x += 3; return a + ',' + b + ',' + this.#x + ',' + this.#v; } } new C().run()", "10,22,52,26"),
+        ("class C { #v = 1; set #x(n) { this.#v = n; } get #x() { return this.#v; } run() { this.#x = 7; return ++this.#x + ',' + this.#x++ + ',' + this.#x; } } new C().run()", "8,8,9"),
+        ("class C { static #v = 2; static get #x() { return this.#v * 3; } static set #x(n) { this.#v = n; } static run() { let a = C.#x; C.#x = 5; return a + ',' + C.#x; } } C.run()", "6,15"),
+        ("class C { #x = 1; static read(o) { try { return o.#x; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } } C.read(new C()) + ',' + C.read({}) + ',' + C.read(42) + ',' + C.read(null)", "1,TE,TE,TE"),
+        ("class C { #x = 1; static write(o) { try { o.#x = 2; return 'OK'; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } } C.write(new C()) + ',' + C.write({}) + ',' + C.write(1)", "OK,TE,TE"),
+        ("class C { #m() { return 1; } static call(o) { try { return o.#m(); } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } static set(o) { try { o.#m = 2; return 'OK'; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } } C.call(new C()) + ',' + C.call({}) + ',' + C.set(new C())", "1,TE,TE"),
+        ("class C { get #g() { return 9; } set #s(v) { this.v = v; } run() { let r = []; try { this.#g = 1; } catch (e) { r.push(e instanceof TypeError); } try { let x = this.#s; } catch (e) { r.push(e instanceof TypeError); } this.#s = 4; r.push(this.v); r.push(this.#g); return r.join(','); } } new C().run()", "true,true,4,9"),
+        ("class C { static #x = 1; static #m() { return 2; } static get(o) { try { return o.#x; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } static call(o) { try { return o.#m(); } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } } class Sub extends C {} C.get(C) + ',' + C.get(Sub) + ',' + C.call(C) + ',' + C.call(Sub)", "1,TE,2,TE"),
+        ("class C { #f = 1; #m() {} get #g() { return 2; } static #sf = 3; static #sm() {} static check(o) { return (#f in o) + ',' + (#m in o) + ',' + (#g in o) + ',' + (#sf in o) + ',' + (#sm in o); } } let c = new C(); C.check(c) + '|' + C.check(C) + '|' + C.check({})", "true,true,true,false,false|false,false,false,true,true|false,false,false,false,false"),
+        ("class C { #x = 1; static test(v) { try { return #x in v; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } } C.test(new C()) + ',' + C.test({}) + ',' + C.test(42) + ',' + C.test(null) + ',' + C.test('hi')", "true,false,TE,TE,TE"),
+        ("class C { #a = (() => { try { return this.#b; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } })(); #b = 5; #c = (#b in this); get() { return this.#a + ',' + this.#b + ',' + this.#c; } } new C().get()", "TE,5,true"),
+        ("class C { #m() { return 99; } #a = (#m in this) + ':' + this.#m(); get() { return this.#a; } } new C().get()", "true:99"),
+        ("class C { static #a = (() => { try { return C.#b; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } })(); static #b = 10; static get() { return C.#a + ',' + C.#b; } } C.get()", "TE,10"),
+        ("class Outer { #a = 10; #x = 'outer'; make() { let self = this; class Inner { #x = 'inner'; read() { let e1 = false; try { self.#x; } catch (e) { e1 = e instanceof TypeError; } return self.#a + ',' + e1 + ',' + this.#x; } } return new Inner().read(); } } new Outer().make()", "10,true,inner"),
+        ("function make() { return class { #x = 1; static read(o) { try { return o.#x; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } static has(o) { return #x in o; } }; } let A = make(), B = make(); let a = new A(), b = new B(); A.read(a) + ',' + A.read(b) + ',' + A.has(a) + ',' + A.has(b)", "1,TE,true,false"),
+        ("class Base { #b = 1; getB() { return this.#b; } } class Sub extends Base { #s = 2; getBoth() { return this.getB() + ',' + this.#s; } } new Sub().getBoth()", "1,2"),
+        ("class Base { constructor(o) { return o; } } class Sub extends Base { #x = 42; static read(o) { return o.#x; } } let target = {}; new Sub(target); let dup = false; try { new Sub(target); } catch (e) { dup = e instanceof TypeError; } Sub.read(target) + ',' + dup", "42,true"),
+        ("class Base { constructor(o) { return o; } } class Sub extends Base { #m() { return 7; } static call(o) { return o.#m(); } } let target = []; new Sub(target); let dup = false; try { new Sub(target); } catch (e) { dup = e instanceof TypeError; } Sub.call(target) + ',' + dup", "7,true"),
+        ("class C { #\\u0078 = 5; get() { let f = () => this.#x; return f() + ',' + this.#\\u0078; } } new C().get()", "5,5"),
+        ("let K = class Named { #m() { return 17; } run() { return this.#m(); } static check() { return Named === K; } }; new K().run() + ',' + K.check()", "17,true"),
+        ("class C { #v = 10; #gets = 0; #sets = 0; get #x() { this.#gets++; return this.#v; } set #x(n) { this.#sets++; this.#v = n; } run() { this.#x += 5; this.#x ||= 99; [this.#x] = [42]; return this.#v + ',' + this.#gets + ',' + this.#sets; } } new C().run()", "42,2,2"),
+        ("class C { #v = 10; #sets = 0; get #x() { return this.#v; } set #x(n) { this.#sets++; this.#v = n; } run() { let r1 = (this.#x ||= 99); let r2 = (this.#x ??= 88); return r1 + ',' + r2 + ',' + this.#sets; } } new C().run()", "10,10,0"),
+        ("class C { get #x() { return 5; } run() { return (this.#x ||= 99) + ',' + (this.#x ??= 88); } } new C().run()", "5,5"),
+        ("class C { get #x() { return 0; } run() { try { this.#x ||= 99; return 'NO'; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } } new C().run()", "TE"),
+        ("class C { get #g() { return 1; } run() { try { [this.#g] = [2]; return 'NO'; } catch (e) { return e instanceof TypeError ? 'TE' : 'OTHER'; } } } new C().run()", "TE"),
+        ("class C { #v = '5'; get #x() { return this.#v; } set #x(n) { this.#v = n; } run() { let old = this.#x++; return old + ',' + this.#v + ',' + typeof old; } } new C().run()", "5,6,number"),
+        ("class C { static #x = 2; static get #dbl() { return this.#x * 2; } static #y = this.#dbl + 1; static { this.#x = this.#y + 10; } static out() { return C.#x + ',' + C.#y + ',' + C.#dbl; } } C.out()", "15,5,30"),
+        ("class Base { #x = 'base'; getBase() { return this.#x; } } class Sub extends Base { #x = 'sub'; getSub() { return this.#x; } } let s = new Sub(); s.getBase() + ',' + s.getSub()", "base,sub"),
+        ("class Base { #x = 1; static hasBase(o) { return #x in o; } } class Sub extends Base { #x = 2; static hasSub(o) { return #x in o; } } let b = new Base(), s = new Sub(); Base.hasBase(b) + ',' + Base.hasBase(s) + ',' + Sub.hasSub(b) + ',' + Sub.hasSub(s)", "true,true,false,true"),
+        ("class A { #a = 10; #fa() { return this.#a; } getA() { return this.#fa(); } } class B extends A { #b = 20; #fb() { return this.#b; } getB() { return this.#fb(); } } class C extends B { #c = 30; getAll() { return this.getA() + ',' + this.getB() + ',' + this.#c; } } new C().getAll()", "10,20,30"),
+        ("class MyErr extends Error { #code = 500; code() { return this.#code; } } let e = new MyErr('boom'); e.message + ':' + e.code() + ':' + (e instanceof Error)", "boom:500:true"),
+        ("class MyMap extends Map { #tag = 'm'; tag() { return this.#tag; } } let m = new MyMap([['a', 1]]); m.tag() + ':' + m.get('a')", "m:1"),
+        ("let C = class Inner { static #n = 0; static inc() { return ++Inner.#n + ',' + ++this.#n; } }; C.inc()", "1,2"),
+        ("class C { #a = 1; #b = 2; run() { ({ a: this.#a = 10, b: this.#b = 20 } = { a: undefined, b: 30 }); return this.#a + ',' + this.#b; } } new C().run()", "10,30"),
+        ("class C { #a = 0; #b = 0; run() { [[this.#a], this.#b] = [[7], 8]; return this.#a + ',' + this.#b; } } new C().run()", "7,8"),
+        ("class C { #obj = { a: 1, b: 2 }; run() { let ok = delete this.#obj.a; return ok + ',' + ('a' in this.#obj) + ',' + this.#obj.b; } } new C().run()", "true,false,2"),
+        ("class C { #\\u0061 = 42; static test(o) { return (#a in o) + ',' + (#\\u0061 in o) + ',' + o.#a; } } C.test(new C())", "true,true,42"),
+        ("let leaked; class Base { constructor() { leaked = this; } } class Sub extends Base { #a = 1; #b = (() => { throw 'stop'; })(); #c = 3; static check(o) { return (#a in o) + ',' + (#b in o) + ',' + (#c in o); } } let caught = ''; try { new Sub(); } catch (e) { caught = e; } caught + '|' + Sub.check(leaked)", "stop|true,false,false"),
+        ("class C { #x = 1; static check(v) { try { return #x in v; } catch (e) { return e instanceof TypeError; } } } C.check(undefined) + ',' + C.check(true) + ',' + C.check(Symbol('s'))", "true,true,true"),
+        ("class C { static #sf = 1; static #sm() {} static get #sg() { return 2; } static check(o) { return (#sf in o) + ',' + (#sm in o) + ',' + (#sg in o); } } class Sub extends C {} C.check(C) + '|' + C.check(Sub)", "true,true,true|false,false,false"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, value in [
+        ("class C { #x = 10; #y = this.#x + 5; get() { return this.#y; } } new C().get()", 15.0),
+        ("class C { #x = 3; #double(v) { return (this.#x + v) * 2; } run(v) { return this.#double(v); } } new C().run(4)", 14.0),
+        ("class C { #m() { return 42; } x = this.#m(); } new C().x", 42.0),
+        ("class C { static #s = 10; static #add(v) { return this.#s + v; } static run(v) { return this.#add(v); } } C.run(5)", 15.0),
+        ("class Base { constructor(o) { return o; } } class Sub extends Base { #m() { return 9; } static call(o) { return o.#m(); } } function fn() {} new Sub(fn); Sub.call(fn)", 9.0),
+        ("class C { #x = 10; #m() { return this.#x * 2; } constructor(a = this.#m()) { this.res = a + this.#x; } } new C().res", 30.0),
+        ("class Base { constructor() { this.b = 1; } } class Sub extends Base { #m() { return this.b + 41; } constructor() { super(); this.r = this.#m(); } } new Sub().r", 42.0),
+        ("class Base {} class Sub extends Base { #m() { return 88; } run() { return this.#m(); } } new Sub().run()", 88.0),
+        ("let K = class { #v = 12; #add(n) { return this.#v + n; } run() { return this.#add(8); } }; new K().run()", 20.0),
+        ("let K = class { #m() { return 7; } run() { return this.#m(); } }; new K().run()", 7.0),
+        ("let K = class { get #g() { return 11; } run() { return this.#g; } }; new K().run()", 11.0),
+        ("let K = class { static #m() { return 13; } static run() { return K.#m(); } }; K.run()", 13.0),
+        ("class C { #x = 5; #m(a) { return this.#x + a; } getMethod() { return this.#m; } } let c = new C(); let fn = c.getMethod(); fn.call(c, 10)", 15.0),
+        ("class C { #v; #next; constructor(v, n) { this.#v = v; this.#next = n; } sum() { return this.#v + this.#next.#v; } } new C(3, new C(4, null)).sum()", 7.0),
+        ("class Base { constructor(n) { this.n = n; } } class Sub extends Base { #k = this.n * 2; #m() { return this.#k + 1; } constructor(n) { super(n); this.out = this.#m(); } } new Sub(5).out", 11.0),
+        ("class C { #sum = 0; addAll(xs) { for (let x of xs) { this.#sum += x; } return this.#sum; } } new C().addAll([1, 2, 3, 4])", 10.0),
+    ]:
+        yield source, pack(">d", value).hex()
+    for source in [
+        "class C { #x = 1; #y = 2; static both(o) { return #x in o && #y in o && !(#x in {}); } } C.both(new C())",
+        "class C { #x = 5; #m() { return this.#x; } getMethod() { return this.#m; } } let c = new C(); let fn = c.getMethod(); try { fn.call({}); } catch (e) { e instanceof TypeError; }",
+        "class C { #m() {} static same(a, b) { return a.#m === b.#m; } } C.same(new C(), new C())",
+        "function mk() { return class { #m() {} get() { return this.#m; } }; } let A = mk(), B = mk(); new A().get() !== new B().get()",
+        "let ok = false; try { class C { static #a = 1; static #b = (() => { throw 'fail'; })(); } } catch (e) { ok = (e === 'fail'); } ok",
+    ]:
+        yield source, "true"
+    for source, offset in [
+        ("class C { #constructor = 1; }", 10),
+        ("class C { #constructor() {} }", 10),
+        ("class C { static #constructor = 1; }", 17),
+        ("class C { #x = 1; #x = 2; }", 18),
+        ("class C { #x() {} #x = 1; }", 18),
+        ("class C { get #x() {} get #x() {} }", 26),
+        ("class C { set #x(v) {} set #x(v) {} }", 27),
+        ("class C { get #x() {} static set #x(v) {} }", 33),
+        ("class C { static #x = 1; #x = 2; }", 25),
+        ("class C { m() { return this.#missing; } }", 28),
+        ("class C { m() { return #missing in this; } }", 23),
+        ("let o = {}; o.#x;", 14),
+        ("#x in {};", 0),
+        ("class C { #x = 1; m() { delete this.#x; } }", 38),
+        ("class C { #x = 1; m() { delete (this.#x); } }", 40),
+        ("class C { #x = 1; m() { delete ((this.#x)); } }", 42),
+        ("class Base {} class Sub extends Base { #x = 1; m() { return super.#x; } }", 66),
+        ("'use strict'; delete x;", 22),
+        ("class C { #x = 1; m() { delete x; } }", 32),
+        ("class C { #x = 1; m() { return (#x) in this; } }", 34),
+        ("class C { #x = 1; m() { return this.#x = 1, #x; } }", 46),
+        ("class C { #x = 1; #\\u0078 = 2; }", 18),
+    ]:
+        yield source, ["invalid", offset]
+    yield "class C { #x = 1; m() { return this?.#x; } }", ["unsupported", 35]
 
 
 def summarize(cases, results, total):
@@ -2620,7 +2723,7 @@ def main():
     native = []
     for batch in batches:
         native.extend(evaluate(NATIVE, batch, script=True))
-    with ThreadPoolExecutor(max_workers=min(len(batches), 4)) as pool:
+    with ThreadPoolExecutor(max_workers=min(len(batches), 2)) as pool:
         psi = [item for chunk in pool.map(lambda b: evaluate(PSI, b, script=True), batches) for item in chunk]
     if native != psi:
         raise ValueError(f"Script completion disagreement: {list(zip(native, psi, strict=True))}")

@@ -90,6 +90,10 @@ data Frame [copy] {
     prefixed: bool8;
     // Active prefix ++ / -- awaiting a simple assignment target.
     updating: bool8;
+    // Active prefix `delete` awaiting operand validation (ECMA-262 §13.5.1.1).
+    deleting: bool8;
+    // Precedence of the most recent binary operator in the current chain (0 if none).
+    top_prec: u8;
     // The middle arm must end at a colon at this exact depth.
     questions: u64;
 }
@@ -150,6 +154,25 @@ public machine is_updating(
     n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) && stack.chains[n - 1].updating
 }
 
+// ES2022 PrivateIdentifier `in` ShiftExpression is valid only at the start of a
+// RelationalExpression: no pending unary prefix/update and no pending binary
+// operator of precedence >= 7 (relational/shift/additive/multiplicative/power).
+public machine allows_private_in(
+    stack: @Stack,
+    calls: u64,
+    frames: u64,
+    funcs: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = stack.used;
+    let ok: bool8 = match n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) {
+        false -> true,
+        true -> !stack.chains[n - 1].prefixed && !stack.chains[n - 1].updating && stack.chains[n - 1].top_prec <= 6
+    };
+    ok
+}
+
 public machine has_question(
     stack: @Stack,
     calls: u64,
@@ -186,6 +209,7 @@ public machine start_update(
                         false -> {}
                     };
                     stack.chains[n - 1].updating = true;
+                    stack.chains[n - 1].deleting = false;
                     Result::Ready
                 }
             },
@@ -198,6 +222,8 @@ public machine start_update(
                 family: Family::Update,
                 prefixed: false,
                 updating: true,
+                deleting: false,
+                top_prec: 0,
                 questions: 0
             };
             stack.used = n + 1;
@@ -207,40 +233,59 @@ public machine start_update(
     result
 }
 
-// Validate and close any pending prefix ++/-- target before a binary operator or ?/:.
-// target_kind: 1 = Reference/LeadingLet (valid), 2 = Call (legacy web compat), 0 = invalid.
+// Validate and close any pending prefix ++/-- or `delete` target before a binary operator or ?/:.
+// target_kind: 1 = valid simple target (Reference/Member/PrivateReference/LeadingLet), 2 = Call, 0 = invalid.
+// delete_kind: 2 = PrivateReference (always invalid), 1 = bare ident (invalid in strict mode), 0 = valid.
 public machine close_update(
     stack: @mutable Stack,
     calls: u64,
     frames: u64,
     funcs: u64,
-    target_kind: u8
+    target_kind: u8,
+    delete_kind: u8,
+    strict: bool8
 ) -> FinishResult
     reaches none
 {
     let n: u64 = stack.used;
-    let result: FinishResult = match n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) && stack.chains[n - 1].updating {
+    let result: FinishResult = match n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) {
         false -> FinishResult::Ready,
-        true ->
-            match target_kind {
-                1 -> {
-                    stack.chains[n - 1].updating = false;
-                    FinishResult::Ready
-                },
-                2 -> FinishResult::Unsupported,
-                _ -> FinishResult::Invalid
+        true -> {
+            let deleting: bool8 = stack.chains[n - 1].deleting;
+            let updating: bool8 = stack.chains[n - 1].updating;
+            let bad_delete: bool8 = deleting && (delete_kind == 2 || (strict && delete_kind == 1));
+            match bad_delete {
+                true -> FinishResult::Invalid,
+                false -> {
+                    stack.chains[n - 1].deleting = false;
+                    match updating {
+                        false -> FinishResult::Ready,
+                        true ->
+                            match target_kind {
+                                1 -> {
+                                    stack.chains[n - 1].updating = false;
+                                    FinishResult::Ready
+                                },
+                                2 -> FinishResult::Unsupported,
+                                _ -> FinishResult::Invalid
+                            }
+                    }
+                }
             }
+        }
     };
     result
 }
 
-// Report an incomplete conditional or invalid prefix update target before discarding the frame.
+// Report an incomplete conditional or invalid prefix update / delete target before discarding the frame.
 public machine finish_with_target(
     stack: @mutable Stack,
     calls: u64,
     frames: u64,
     funcs: u64,
-    target_kind: u8
+    target_kind: u8,
+    delete_kind: u8,
+    strict: bool8
 ) -> FinishResult
     reaches none
 {
@@ -249,9 +294,11 @@ public machine finish_with_target(
         true -> {
             let ready: bool8 = stack.chains[n - 1].questions == 0;
             let updating: bool8 = stack.chains[n - 1].updating;
+            let deleting: bool8 = stack.chains[n - 1].deleting;
             stack.used = n - 1;
             match {
                 !ready -> FinishResult::Invalid,
+                deleting && (delete_kind == 2 || (strict && delete_kind == 1)) -> FinishResult::Invalid,
                 !updating -> FinishResult::Ready,
                 target_kind == 1 -> FinishResult::Ready,
                 target_kind == 2 -> FinishResult::Unsupported,
@@ -263,12 +310,59 @@ public machine finish_with_target(
     result
 }
 
-public machine extend(
+public machine start_prefix(
     stack: @mutable Stack,
     calls: u64,
     frames: u64,
     funcs: u64,
-    next: Family
+    is_delete: bool8
+) -> Result
+    reaches none
+{
+    let n: u64 = stack.used;
+    let result: Result = match {
+        n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) ->
+            match stack.chains[n - 1].updating {
+                true -> Result::Invalid,
+                false -> {
+                    match stack.chains[n - 1].family in Family::None {
+                        true -> {
+                            stack.chains[n - 1].family = Family::Prefix;
+                        },
+                        false -> {}
+                    };
+                    stack.chains[n - 1].prefixed = true;
+                    stack.chains[n - 1].deleting = is_delete;
+                    Result::Ready
+                }
+            },
+        n >= stack.chains.length -> Result::Limit,
+        _ -> {
+            stack.chains[n] = Frame {
+                calls: calls,
+                frames: frames,
+                funcs: funcs,
+                family: Family::Prefix,
+                prefixed: true,
+                updating: false,
+                deleting: is_delete,
+                top_prec: 0,
+                questions: 0
+            };
+            stack.used = n + 1;
+            Result::Ready
+        }
+    };
+    result
+}
+
+public machine extend_binary(
+    stack: @mutable Stack,
+    calls: u64,
+    frames: u64,
+    funcs: u64,
+    next: Family,
+    prec: u8
 ) -> Result
     reaches none
 {
@@ -277,26 +371,27 @@ public machine extend(
         n > 0 && n <= stack.chains.length && present(stack, calls, frames, funcs) -> {
             let current: Family = stack.chains[n - 1].family;
             match {
-                (next in Family::Prefix) && stack.chains[n - 1].updating -> Result::Invalid,
                 current in Family::None -> {
                     stack.chains[n - 1].family = next;
-                    stack.chains[n - 1].prefixed = next in Family::Prefix;
+                    stack.chains[n - 1].prefixed = false;
+                    stack.chains[n - 1].deleting = false;
+                    stack.chains[n - 1].top_prec = prec;
                     Result::Ready
                 },
                 (current in Family::Logical) && (next in Family::Coalesce) -> Result::Invalid,
                 (current in Family::Coalesce) && (next in Family::Logical) -> Result::Invalid,
                 (next in Family::Power) && stack.chains[n - 1].prefixed -> Result::Invalid,
-                next in Family::Prefix -> {
-                    stack.chains[n - 1].prefixed = true;
-                    Result::Ready
-                },
                 (next in Family::Binary) || (next in Family::Power) -> {
                     stack.chains[n - 1].prefixed = false;
+                    stack.chains[n - 1].deleting = false;
+                    stack.chains[n - 1].top_prec = prec;
                     Result::Ready
                 },
                 _ -> {
                     stack.chains[n - 1].family = next;
                     stack.chains[n - 1].prefixed = false;
+                    stack.chains[n - 1].deleting = false;
+                    stack.chains[n - 1].top_prec = prec;
                     Result::Ready
                 }
             }
@@ -308,8 +403,10 @@ public machine extend(
                 frames: frames,
                 funcs: funcs,
                 family: next,
-                prefixed: next in Family::Prefix,
+                prefixed: false,
                 updating: false,
+                deleting: false,
+                top_prec: prec,
                 questions: 0
             };
             stack.used = n + 1;
@@ -345,6 +442,8 @@ public machine branch(
                     stack.chains[n - 1].family = Family::None;
                     stack.chains[n - 1].prefixed = false;
                     stack.chains[n - 1].updating = false;
+                    stack.chains[n - 1].deleting = false;
+                    stack.chains[n - 1].top_prec = 0;
                     Result::Ready
                 }
             }
@@ -359,6 +458,8 @@ public machine branch(
                 family: Family::None,
                 prefixed: false,
                 updating: false,
+                deleting: false,
+                top_prec: 0,
                 questions: 1
             };
             stack.used = n + 1;

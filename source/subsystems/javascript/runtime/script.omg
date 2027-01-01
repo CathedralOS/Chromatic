@@ -406,6 +406,7 @@ data DestructStack {
 
 data StaticElem [copy] {
     is_block: bool8;
+    is_private: bool8;
     is_sym: bool8;
     sym_id: u64;
     key_start: u64;
@@ -439,6 +440,7 @@ data ClassBuildStep [copy] {
     case RunStaticBlock(body_pc: u64, end_pc: u64);
     case DoneDecl(next_pc: u64, previous: |primitive|::Value);
     case DoneExpr(cls_val: |primitive|::Value);
+    case TypeError;
     case Unsupported(offset: u64);
     case Limit;
 }
@@ -450,6 +452,7 @@ data FieldInitFrame [copy] {
     inst_val: |primitive|::Value;
     field_count: u64;
     next_idx: u64;
+    brand_added: bool8;
     active_field: |heap|::ClassFieldDesc;
     active_env: u64;
     active_env_mark: u64;
@@ -477,6 +480,7 @@ data FieldInitStack {
 data FieldInitStep [copy] {
     case EvalInit(init_pc: u64);
     case Done(frame: FieldInitFrame);
+    case TypeError;
     case Unsupported(offset: u64);
     case Limit;
 }
@@ -925,6 +929,7 @@ machine register_class_field(
     top_idx: u64,
     ctor_fn_id: u64,
     is_static: bool8,
+    is_private: bool8,
     has_init: bool8,
     init_pc: u64,
     is_sym: bool8,
@@ -934,14 +939,15 @@ machine register_class_field(
     reaches none
 {
     let outcome: |heap|::Outcome = match {
-        !is_sym && is_static && |expression|::is_prototype_key(key) -> |heap|::Outcome::Unsupported,
-        !is_static -> |heap|::add_class_field(@mutable env.heap, ctor_fn_id, is_sym, sym_id, key, has_init, init_pc),
+        !is_private && !is_sym && is_static && |expression|::is_prototype_key(key) -> |heap|::Outcome::Unsupported,
+        !is_static -> |heap|::add_class_field(@mutable env.heap, ctor_fn_id, is_private, is_sym, sym_id, key, has_init, init_pc),
         is_sym ->
             push_static_elem(
                 class_builds,
                 top_idx,
                 StaticElem {
                     is_block: false,
+                    is_private: false,
                     is_sym: true,
                     sym_id: sym_id,
                     key_start: 0,
@@ -963,6 +969,7 @@ machine register_class_field(
                                 top_idx,
                                 StaticElem {
                                     is_block: false,
+                                    is_private: is_private,
                                     is_sym: false,
                                     sym_id: 0,
                                     key_start: kstart,
@@ -1018,6 +1025,7 @@ machine advance_class_build_loop(
                     match next_idx <= idx || next_idx > limit || span.start > span.stop || span.stop > source.length {
                         true -> ClassBuildScan::Limit,
                         false -> {
+                            let is_priv: bool8 = span.start < span.stop && source[span.start] == 35;
                             mutable kbuf: [u16; 64];
                             match |expression|::decode_class_key(@source[span.start..span.stop], @mutable kbuf[..]) {
                                 |heap|::KeyBufResult::Limit -> ClassBuildScan::Limit,
@@ -1025,24 +1033,55 @@ machine advance_class_build_loop(
                                 |heap|::KeyBufResult::Ready { count as klen } ->
                                     match klen > kbuf.length {
                                         true -> ClassBuildScan::Limit,
-                                        false ->
-                                            match register_class_field(
-                                                    env,
-                                                    class_builds,
-                                                    top_idx,
-                                                    shell.ctor_fn_id,
-                                                    is_static,
-                                                    has_init,
-                                                    init_pc,
-                                                    false,
-                                                    0,
-                                                    @kbuf[..klen]
-                                                ) {
-                                                |heap|::Outcome::Ready ->
-                                                    advance_class_build_loop(source, pending, next_idx, limit, env, env_units, class_builds, top_idx, shell),
+                                        false -> {
+                                            let desc_out: |heap|::Outcome = match is_priv {
+                                                false -> |heap|::Outcome::Ready,
+                                                true ->
+                                                    |heap|::define_priv_desc(
+                                                        @mutable env.heap,
+                                                        shell.class_env,
+                                                        shell.ctor_fn_id,
+                                                        is_static,
+                                                        |heap|::PRIV_FIELD,
+                                                        @kbuf[..klen],
+                                                        |primitive|::Value::Undefined,
+                                                        |primitive|::Value::Undefined
+                                                    )
+                                            };
+                                            match desc_out {
+                                                |heap|::Outcome::Limit -> ClassBuildScan::Limit,
                                                 |heap|::Outcome::Unsupported -> ClassBuildScan::Unsupported { offset: span.start },
-                                                |heap|::Outcome::Limit -> ClassBuildScan::Limit
+                                                |heap|::Outcome::Ready ->
+                                                    match register_class_field(
+                                                            env,
+                                                            class_builds,
+                                                            top_idx,
+                                                            shell.ctor_fn_id,
+                                                            is_static,
+                                                            is_priv,
+                                                            has_init,
+                                                            init_pc,
+                                                            false,
+                                                            0,
+                                                            @kbuf[..klen]
+                                                        ) {
+                                                        |heap|::Outcome::Ready ->
+                                                            advance_class_build_loop(
+                                                                source,
+                                                                pending,
+                                                                next_idx,
+                                                                limit,
+                                                                env,
+                                                                env_units,
+                                                                class_builds,
+                                                                top_idx,
+                                                                shell
+                                                            ),
+                                                        |heap|::Outcome::Unsupported -> ClassBuildScan::Unsupported { offset: span.start },
+                                                        |heap|::Outcome::Limit -> ClassBuildScan::Limit
+                                                    }
                                             }
+                                        }
                                     }
                             }
                         }
@@ -1057,6 +1096,7 @@ machine advance_class_build_loop(
                                     top_idx,
                                     StaticElem {
                                         is_block: true,
+                                        is_private: false,
                                         is_sym: false,
                                         sym_id: 0,
                                         key_start: 0,
@@ -1217,32 +1257,59 @@ machine advance_class_phase2(
                     }
                 },
                 _ ->
-                    match |expression|::define_class_field_value(
-                            env,
-                            env_units,
-                            true,
-                            top.shell.ctor_val,
-                            top.shell.ctor_fn_id,
-                            elem.is_sym,
-                            elem.sym_id,
-                            elem.key_start,
-                            elem.key_stop,
-                            |primitive|::Value::Undefined
-                        ) {
-                        |heap|::Outcome::Ready -> {
-                            class_builds.items[top_idx].static_cursor = cursor + 1;
-                            advance_class_phase2(source, pending, env, env_units, class_builds, top_idx, cursor + 1, count)
-                        },
-                        |heap|::Outcome::Unsupported -> {
-                            class_builds.count = top_idx;
-                            env.current_env = top.shell.outer_env;
-                            ClassBuildStep::Unsupported { offset: 0 }
-                        },
-                        |heap|::Outcome::Limit -> {
-                            class_builds.count = top_idx;
-                            env.current_env = top.shell.outer_env;
-                            ClassBuildStep::Limit
-                        }
+                    match elem.is_private {
+                        true ->
+                            match |heap|::add_priv_slot_stored(
+                                    @mutable env.heap,
+                                    top.shell.ctor_val,
+                                    top.shell.ctor_fn_id,
+                                    elem.key_start,
+                                    elem.key_stop,
+                                    |primitive|::Value::Undefined
+                                ) {
+                                |heap|::PrivOpOutcome::Ready -> {
+                                    class_builds.items[top_idx].static_cursor = cursor + 1;
+                                    advance_class_phase2(source, pending, env, env_units, class_builds, top_idx, cursor + 1, count)
+                                },
+                                |heap|::PrivOpOutcome::TypeError -> {
+                                    class_builds.count = top_idx;
+                                    env.current_env = top.shell.outer_env;
+                                    ClassBuildStep::TypeError
+                                },
+                                |heap|::PrivOpOutcome::Limit -> {
+                                    class_builds.count = top_idx;
+                                    env.current_env = top.shell.outer_env;
+                                    ClassBuildStep::Limit
+                                }
+                            },
+                        false ->
+                            match |expression|::define_class_field_value(
+                                    env,
+                                    env_units,
+                                    true,
+                                    top.shell.ctor_val,
+                                    top.shell.ctor_fn_id,
+                                    elem.is_sym,
+                                    elem.sym_id,
+                                    elem.key_start,
+                                    elem.key_stop,
+                                    |primitive|::Value::Undefined
+                                ) {
+                                |heap|::Outcome::Ready -> {
+                                    class_builds.items[top_idx].static_cursor = cursor + 1;
+                                    advance_class_phase2(source, pending, env, env_units, class_builds, top_idx, cursor + 1, count)
+                                },
+                                |heap|::Outcome::Unsupported -> {
+                                    class_builds.count = top_idx;
+                                    env.current_env = top.shell.outer_env;
+                                    ClassBuildStep::Unsupported { offset: 0 }
+                                },
+                                |heap|::Outcome::Limit -> {
+                                    class_builds.count = top_idx;
+                                    env.current_env = top.shell.outer_env;
+                                    ClassBuildStep::Limit
+                                }
+                            }
                     }
             }
         }
@@ -1365,32 +1432,59 @@ machine advance_field_init_loop(
                 |heap|::ClassFieldResult::Found { desc } ->
                     match desc.has_init {
                         false ->
-                            match |expression|::define_class_field_value(
-                                    env,
-                                    env_units,
-                                    false,
-                                    frame.inst_val,
-                                    0,
-                                    desc.is_sym,
-                                    desc.sym_id,
-                                    desc.key_start,
-                                    desc.key_stop,
-                                    |primitive|::Value::Undefined
-                                ) {
-                                |heap|::Outcome::Ready -> {
-                                    field_inits.items[top_idx].next_idx = next_idx + 1;
-                                    advance_field_init_loop(env, env_units, field_inits, top_idx, next_idx + 1, field_count)
-                                },
-                                |heap|::Outcome::Unsupported -> {
-                                    field_inits.count = top_idx;
-                                    env.current_env = frame.resume_env_id;
-                                    FieldInitStep::Unsupported { offset: 0 }
-                                },
-                                |heap|::Outcome::Limit -> {
-                                    field_inits.count = top_idx;
-                                    env.current_env = frame.resume_env_id;
-                                    FieldInitStep::Limit
-                                }
+                            match desc.is_private {
+                                true ->
+                                    match |heap|::add_priv_slot_stored(
+                                            @mutable env.heap,
+                                            frame.inst_val,
+                                            frame.ctor_fn_id,
+                                            desc.key_start,
+                                            desc.key_stop,
+                                            |primitive|::Value::Undefined
+                                        ) {
+                                        |heap|::PrivOpOutcome::Ready -> {
+                                            field_inits.items[top_idx].next_idx = next_idx + 1;
+                                            advance_field_init_loop(env, env_units, field_inits, top_idx, next_idx + 1, field_count)
+                                        },
+                                        |heap|::PrivOpOutcome::TypeError -> {
+                                            field_inits.count = top_idx;
+                                            env.current_env = frame.resume_env_id;
+                                            FieldInitStep::TypeError
+                                        },
+                                        |heap|::PrivOpOutcome::Limit -> {
+                                            field_inits.count = top_idx;
+                                            env.current_env = frame.resume_env_id;
+                                            FieldInitStep::Limit
+                                        }
+                                    },
+                                false ->
+                                    match |expression|::define_class_field_value(
+                                            env,
+                                            env_units,
+                                            false,
+                                            frame.inst_val,
+                                            0,
+                                            desc.is_sym,
+                                            desc.sym_id,
+                                            desc.key_start,
+                                            desc.key_stop,
+                                            |primitive|::Value::Undefined
+                                        ) {
+                                        |heap|::Outcome::Ready -> {
+                                            field_inits.items[top_idx].next_idx = next_idx + 1;
+                                            advance_field_init_loop(env, env_units, field_inits, top_idx, next_idx + 1, field_count)
+                                        },
+                                        |heap|::Outcome::Unsupported -> {
+                                            field_inits.count = top_idx;
+                                            env.current_env = frame.resume_env_id;
+                                            FieldInitStep::Unsupported { offset: 0 }
+                                        },
+                                        |heap|::Outcome::Limit -> {
+                                            field_inits.count = top_idx;
+                                            env.current_env = frame.resume_env_id;
+                                            FieldInitStep::Limit
+                                        }
+                                    }
                             },
                         true -> {
                             let env_mark: u64 = env.count;
@@ -1435,13 +1529,36 @@ machine advance_field_init(
         false -> {
             let top_idx: u64 = field_inits.count - 1;
             let frame: FieldInitFrame = field_inits.items[top_idx];
-            match frame.next_idx <= frame.field_count {
-                true -> advance_field_init_loop(env, env_units, field_inits, top_idx, frame.next_idx, frame.field_count),
+            let brand_out: |heap|::PrivOpOutcome = match !frame.brand_added && |heap|::func_has_priv_brand(@env.heap, frame.ctor_fn_id) {
+                true -> {
+                    field_inits.items[top_idx].brand_added = true;
+                    |heap|::add_priv_brand(@mutable env.heap, frame.inst_val, frame.ctor_fn_id)
+                },
                 false -> {
+                    field_inits.items[top_idx].brand_added = true;
+                    |heap|::PrivOpOutcome::Ready
+                }
+            };
+            match brand_out {
+                |heap|::PrivOpOutcome::TypeError -> {
+                    field_inits.count = top_idx;
+                    env.current_env = frame.resume_env_id;
+                    FieldInitStep::TypeError
+                },
+                |heap|::PrivOpOutcome::Limit -> {
                     field_inits.count = top_idx;
                     env.current_env = frame.resume_env_id;
                     FieldInitStep::Limit
-                }
+                },
+                |heap|::PrivOpOutcome::Ready ->
+                    match frame.next_idx <= frame.field_count {
+                        true -> advance_field_init_loop(env, env_units, field_inits, top_idx, frame.next_idx, frame.field_count),
+                        false -> {
+                            field_inits.count = top_idx;
+                            env.current_env = frame.resume_env_id;
+                            FieldInitStep::Limit
+                        }
+                    }
             }
         }
     };
@@ -1533,6 +1650,7 @@ machine push_simple_field_init(
                 inst_val: inst_val,
                 field_count: field_count,
                 next_idx: 0,
+                brand_added: false,
                 active_field: blank_desc,
                 active_env: 0,
                 active_env_mark: 0,
@@ -1595,7 +1713,10 @@ machine step_construct_default_derived(
             let target_callee: |primitive|::Value = unwrap_default_derived_ctor(@env.heap, callee, 32);
             let is_dd_fields: bool8 = match target_callee {
                 |primitive|::Value::Function { pc as _, env_id as _, id as t_id } ->
-                    |heap|::func_is_default_ctor(@env.heap, t_id) && |heap|::func_is_derived_ctor(@env.heap, t_id) && |heap|::func_field_count(@env.heap, t_id) > 0,
+                    |heap|::func_is_default_ctor(@env.heap, t_id) && |heap|::func_is_derived_ctor(@env.heap, t_id) && |heap|::func_needs_instance_init(
+                        @env.heap,
+                        t_id
+                    ),
                 _ -> false
             };
             let is_db_ctor: bool8 = match target_callee {
@@ -1765,7 +1886,11 @@ machine step_construct_default_derived(
                                 |primitive|::Value::Function { pc as _, env_id as _, id as t_id } -> |heap|::func_field_count(@env.heap, t_id),
                                 _ -> 0
                             };
-                            match base_fcount > 0 {
+                            let base_needs_init: bool8 = match target_callee {
+                                |primitive|::Value::Function { pc as _, env_id as _, id as t_id } -> |heap|::func_needs_instance_init(@env.heap, t_id),
+                                _ -> false
+                            };
+                            match base_needs_init {
                                 false -> DefaultDerivedStep::ResumeCall { saved_ret: inst_val },
                                 true ->
                                     match target_callee {
@@ -1884,7 +2009,7 @@ machine step_construct_default_derived(
                                                         field_init_mark: pools.field_inits.count
                                                     };
                                                     calls.count = cf_slot + 1;
-                                                    match !is_derived_ctor && fn_meta.field_count > 0 {
+                                                    match !is_derived_ctor && (fn_meta.field_count > 0 || fn_meta.has_priv_brand) {
                                                         true ->
                                                             match push_simple_field_init(
                                                                     env,
@@ -1989,7 +2114,7 @@ machine prepare_expr_call(
     };
     let is_default_derived_fields: bool8 = is_construct && match target_callee {
         |primitive|::Value::Function { pc as _, env_id as _, id as t_id } ->
-            |heap|::func_is_default_ctor(@env.heap, t_id) && |heap|::func_is_derived_ctor(@env.heap, t_id) && |heap|::func_field_count(@env.heap, t_id) > 0,
+            |heap|::func_is_default_ctor(@env.heap, t_id) && |heap|::func_is_derived_ctor(@env.heap, t_id) && |heap|::func_needs_instance_init(@env.heap, t_id),
         _ -> false
     };
     let is_default_base_ctor: bool8 = is_construct && match target_callee {
@@ -2169,7 +2294,11 @@ machine prepare_expr_call(
                                 |primitive|::Value::Function { pc as _, env_id as _, id as t_id } -> |heap|::func_field_count(@env.heap, t_id),
                                 _ -> 0
                             };
-                            match base_fcount > 0 {
+                            let base_needs_init: bool8 = match target_callee {
+                                |primitive|::Value::Function { pc as _, env_id as _, id as t_id } -> |heap|::func_needs_instance_init(@env.heap, t_id),
+                                _ -> false
+                            };
+                            match base_needs_init {
                                 false -> DefaultDerivedStep::ResumeCall { saved_ret: inst_val },
                                 true ->
                                     match target_callee {
@@ -2342,7 +2471,7 @@ machine prepare_expr_call(
                                                             pools.node_base = pools.node_base + node_count;
                                                             pools.frame_base = pools.frame_base + depth;
                                                             pools.unit_base = expr_unit_base + cursor;
-                                                            match is_construct && !is_derived_ctor && fn_meta.field_count > 0 {
+                                                            match is_construct && !is_derived_ctor && (fn_meta.field_count > 0 || fn_meta.has_priv_brand) {
                                                                 true ->
                                                                     match push_simple_field_init(
                                                                             env,
@@ -4717,6 +4846,7 @@ machine complete_expr(
                                                         top_idx,
                                                         top.shell.ctor_fn_id,
                                                         is_static,
+                                                        false,
                                                         has_init,
                                                         init_pc,
                                                         true,
@@ -4733,6 +4863,7 @@ machine complete_expr(
                                                                 top_idx,
                                                                 top.shell.ctor_fn_id,
                                                                 is_static,
+                                                                false,
                                                                 has_init,
                                                                 init_pc,
                                                                 false,
@@ -4772,24 +4903,72 @@ machine complete_expr(
                                                 true -> {
                                                     let elem: StaticElem = top.static_elems[top.static_cursor];
                                                     |bindings|::exit_env(env, top.active_static_env, top.shell.class_env, top.active_static_mark);
-                                                    match |expression|::define_class_field_value(
-                                                            env,
-                                                            @env_units[..],
-                                                            true,
-                                                            top.shell.ctor_val,
-                                                            top.shell.ctor_fn_id,
-                                                            elem.is_sym,
-                                                            elem.sym_id,
-                                                            elem.key_start,
-                                                            elem.key_stop,
-                                                            saved_val
-                                                        ) {
-                                                        |heap|::Outcome::Ready -> {
-                                                            pools.class_builds.items[top_idx].static_cursor = top.static_cursor + 1;
-                                                            ExprDone::StepClassBuild
-                                                        },
-                                                        |heap|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
-                                                        |heap|::Outcome::Limit -> limit
+                                                    match elem.is_private {
+                                                        true ->
+                                                            match |heap|::add_priv_slot_stored(
+                                                                    @mutable env.heap,
+                                                                    top.shell.ctor_val,
+                                                                    top.shell.ctor_fn_id,
+                                                                    elem.key_start,
+                                                                    elem.key_stop,
+                                                                    saved_val
+                                                                ) {
+                                                                |heap|::PrivOpOutcome::Ready -> {
+                                                                    pools.class_builds.items[top_idx].static_cursor = top.static_cursor + 1;
+                                                                    ExprDone::StepClassBuild
+                                                                },
+                                                                |heap|::PrivOpOutcome::TypeError ->
+                                                                    match |heap|::alloc_type_error(@mutable env.heap) {
+                                                                        |heap|::AllocResult::Limit -> limit,
+                                                                        |heap|::AllocResult::Ready { id as err_id } ->
+                                                                            match unwind_throw_saved(
+                                                                                    pending.length,
+                                                                                    |primitive|::Value::Object { id: err_id },
+                                                                                    env,
+                                                                                    @env_units[..],
+                                                                                    units,
+                                                                                    handlers,
+                                                                                    switches,
+                                                                                    scopes,
+                                                                                    calls,
+                                                                                    pools,
+                                                                                    128
+                                                                                ) {
+                                                                                UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                                                                    match next_pc <= pending.length {
+                                                                                        true -> ExprDone::Next { pc: next_pc, previous: next_value },
+                                                                                        false -> limit
+                                                                                    },
+                                                                                UnwindOutcome::Thrown { value as thrown } ->
+                                                                                    ExprDone::Finish { result: Result::Thrown { value: thrown } },
+                                                                                UnwindOutcome::Unsupported ->
+                                                                                    ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                                                                _ -> limit
+                                                                            }
+                                                                    },
+                                                                |heap|::PrivOpOutcome::Limit -> limit
+                                                            },
+                                                        false ->
+                                                            match |expression|::define_class_field_value(
+                                                                    env,
+                                                                    @env_units[..],
+                                                                    true,
+                                                                    top.shell.ctor_val,
+                                                                    top.shell.ctor_fn_id,
+                                                                    elem.is_sym,
+                                                                    elem.sym_id,
+                                                                    elem.key_start,
+                                                                    elem.key_stop,
+                                                                    saved_val
+                                                                ) {
+                                                                |heap|::Outcome::Ready -> {
+                                                                    pools.class_builds.items[top_idx].static_cursor = top.static_cursor + 1;
+                                                                    ExprDone::StepClassBuild
+                                                                },
+                                                                |heap|::Outcome::Unsupported ->
+                                                                    ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                                                |heap|::Outcome::Limit -> limit
+                                                            }
                                                     }
                                                 }
                                             }
@@ -4805,24 +4984,72 @@ machine complete_expr(
                                                 false -> limit,
                                                 true -> {
                                                     |bindings|::exit_env(env, frame.active_env, frame.class_env, frame.active_env_mark);
-                                                    match |expression|::define_class_field_value(
-                                                            env,
-                                                            @env_units[..],
-                                                            false,
-                                                            frame.inst_val,
-                                                            0,
-                                                            frame.active_field.is_sym,
-                                                            frame.active_field.sym_id,
-                                                            frame.active_field.key_start,
-                                                            frame.active_field.key_stop,
-                                                            saved_val
-                                                        ) {
-                                                        |heap|::Outcome::Ready -> {
-                                                            pools.field_inits.items[top_idx].next_idx = frame.next_idx + 1;
-                                                            ExprDone::StepFieldInit
-                                                        },
-                                                        |heap|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
-                                                        |heap|::Outcome::Limit -> limit
+                                                    match frame.active_field.is_private {
+                                                        true ->
+                                                            match |heap|::add_priv_slot_stored(
+                                                                    @mutable env.heap,
+                                                                    frame.inst_val,
+                                                                    frame.ctor_fn_id,
+                                                                    frame.active_field.key_start,
+                                                                    frame.active_field.key_stop,
+                                                                    saved_val
+                                                                ) {
+                                                                |heap|::PrivOpOutcome::Ready -> {
+                                                                    pools.field_inits.items[top_idx].next_idx = frame.next_idx + 1;
+                                                                    ExprDone::StepFieldInit
+                                                                },
+                                                                |heap|::PrivOpOutcome::TypeError ->
+                                                                    match |heap|::alloc_type_error(@mutable env.heap) {
+                                                                        |heap|::AllocResult::Limit -> limit,
+                                                                        |heap|::AllocResult::Ready { id as err_id } ->
+                                                                            match unwind_throw_saved(
+                                                                                    pending.length,
+                                                                                    |primitive|::Value::Object { id: err_id },
+                                                                                    env,
+                                                                                    @env_units[..],
+                                                                                    units,
+                                                                                    handlers,
+                                                                                    switches,
+                                                                                    scopes,
+                                                                                    calls,
+                                                                                    pools,
+                                                                                    128
+                                                                                ) {
+                                                                                UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                                                                    match next_pc <= pending.length {
+                                                                                        true -> ExprDone::Next { pc: next_pc, previous: next_value },
+                                                                                        false -> limit
+                                                                                    },
+                                                                                UnwindOutcome::Thrown { value as thrown } ->
+                                                                                    ExprDone::Finish { result: Result::Thrown { value: thrown } },
+                                                                                UnwindOutcome::Unsupported ->
+                                                                                    ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                                                                _ -> limit
+                                                                            }
+                                                                    },
+                                                                |heap|::PrivOpOutcome::Limit -> limit
+                                                            },
+                                                        false ->
+                                                            match |expression|::define_class_field_value(
+                                                                    env,
+                                                                    @env_units[..],
+                                                                    false,
+                                                                    frame.inst_val,
+                                                                    0,
+                                                                    frame.active_field.is_sym,
+                                                                    frame.active_field.sym_id,
+                                                                    frame.active_field.key_start,
+                                                                    frame.active_field.key_stop,
+                                                                    saved_val
+                                                                ) {
+                                                                |heap|::Outcome::Ready -> {
+                                                                    pools.field_inits.items[top_idx].next_idx = frame.next_idx + 1;
+                                                                    ExprDone::StepFieldInit
+                                                                },
+                                                                |heap|::Outcome::Unsupported ->
+                                                                    ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
+                                                                |heap|::Outcome::Limit -> limit
+                                                            }
                                                     }
                                                 }
                                             }
@@ -4914,7 +5141,10 @@ machine unwrap_default_derived_ctor(
         false ->
             match callee {
                 |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
-                    match |heap|::func_is_default_ctor(heap, fn_id) && |heap|::func_is_derived_ctor(heap, fn_id) && |heap|::func_field_count(heap, fn_id) == 0 {
+                    match |heap|::func_is_default_ctor(heap, fn_id) && |heap|::func_is_derived_ctor(heap, fn_id) && !|heap|::func_needs_instance_init(
+                            heap,
+                            fn_id
+                        ) {
                         true -> {
                             let meta: |heap|::FuncMeta = |heap|::func_meta(heap, fn_id);
                             match meta.has_super_ctor {
@@ -5280,6 +5510,56 @@ machine dispatch_expr(
                         }
                     }
                 },
+                |expression|::StepResult::Throw { value as thrown_val } ->
+                    match expr_unit_base > units.length {
+                        true -> limit,
+                        false ->
+                            match |bindings|::save_value(env, env_units, thrown_val, @units[expr_unit_base..]) {
+                                |bindings|::ReadResult::Value { value as saved_thrown } ->
+                                    match unwind_throw_saved(
+                                            pending.length,
+                                            saved_thrown,
+                                            env,
+                                            @env_units[..],
+                                            units,
+                                            handlers,
+                                            switches,
+                                            scopes,
+                                            calls,
+                                            pools,
+                                            128
+                                        ) {
+                                        UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                            match next_pc <= pending.length {
+                                                true ->
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        next_pc,
+                                                        next_value,
+                                                        ExecMode::Fetch,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    ),
+                                                false -> limit
+                                            },
+                                        UnwindOutcome::Thrown { value as thrown } -> Result::Thrown { value: thrown },
+                                        UnwindOutcome::Unsupported -> Result::Unsupported { offset: item.start },
+                                        _ -> limit
+                                    },
+                                |bindings|::ReadResult::Unsupported -> Result::Unsupported { offset: item.start },
+                                |bindings|::ReadResult::Limit -> limit
+                            }
+                    },
                 |expression|::StepResult::Limit -> limit,
                 // Only whole-Script recognition owns syntax errors.
                 // A statement boundary we cannot lower is a gap.
@@ -7484,6 +7764,55 @@ machine statements(
                                 units,
                                 fuel - 1
                             ),
+                        ClassBuildStep::TypeError ->
+                            match |heap|::alloc_type_error(@mutable env.heap) {
+                                |heap|::AllocResult::Limit -> limit,
+                                |heap|::AllocResult::Ready { id as err_id } ->
+                                    match unwind_throw_saved(
+                                            pending.length,
+                                            |primitive|::Value::Object { id: err_id },
+                                            env,
+                                            @env_units[..],
+                                            units,
+                                            handlers,
+                                            switches,
+                                            scopes,
+                                            calls,
+                                            pools,
+                                            128
+                                        ) {
+                                        UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                            match next_pc <= pending.length {
+                                                true ->
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        next_pc,
+                                                        next_value,
+                                                        ExecMode::Fetch,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    ),
+                                                false -> limit
+                                            },
+                                        UnwindOutcome::Thrown { value as thrown } -> Result::Thrown { value: thrown },
+                                        UnwindOutcome::Unsupported ->
+                                            match pc < pending.length {
+                                                true -> Result::Unsupported { offset: pending[pc].start },
+                                                false -> Result::Unsupported { offset: 0 }
+                                            },
+                                        _ -> limit
+                                    }
+                            },
                         ClassBuildStep::Unsupported { offset } -> Result::Unsupported { offset: offset },
                         ClassBuildStep::Limit -> limit
                     },
@@ -7637,6 +7966,55 @@ machine statements(
                                     }
                                 },
                                 _ -> limit
+                            },
+                        FieldInitStep::TypeError ->
+                            match |heap|::alloc_type_error(@mutable env.heap) {
+                                |heap|::AllocResult::Limit -> limit,
+                                |heap|::AllocResult::Ready { id as err_id } ->
+                                    match unwind_throw_saved(
+                                            pending.length,
+                                            |primitive|::Value::Object { id: err_id },
+                                            env,
+                                            @env_units[..],
+                                            units,
+                                            handlers,
+                                            switches,
+                                            scopes,
+                                            calls,
+                                            pools,
+                                            128
+                                        ) {
+                                        UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
+                                            match next_pc <= pending.length {
+                                                true ->
+                                                    statements(
+                                                        source,
+                                                        pending,
+                                                        next_pc,
+                                                        next_value,
+                                                        ExecMode::Fetch,
+                                                        env,
+                                                        env_units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        calls,
+                                                        pools,
+                                                        nodes,
+                                                        frames,
+                                                        units,
+                                                        fuel - 1
+                                                    ),
+                                                false -> limit
+                                            },
+                                        UnwindOutcome::Thrown { value as thrown } -> Result::Thrown { value: thrown },
+                                        UnwindOutcome::Unsupported ->
+                                            match pc < pending.length {
+                                                true -> Result::Unsupported { offset: pending[pc].start },
+                                                false -> Result::Unsupported { offset: 0 }
+                                            },
+                                        _ -> limit
+                                    }
                             },
                         FieldInitStep::Unsupported { offset } -> Result::Unsupported { offset: offset },
                         FieldInitStep::Limit -> limit
@@ -7914,7 +8292,9 @@ machine statements(
                                                         true -> |heap|::func_field_count(@env.heap, super_ctor_fn_id),
                                                         false -> 0
                                                     };
-                                                    match super_fcount > 0 {
+                                                    let super_needs_init: bool8 = super_fcount > 0 || (cf.is_super_call && super_ctor_fn_id != 0
+                                                        && |heap|::func_has_priv_brand(@env.heap, super_ctor_fn_id));
+                                                    match super_needs_init {
                                                         true ->
                                                             match pools.field_inits.count >= pools.field_inits.items.length || cf.expr_depth > frames.length - cf.frame_base
                                                                     || cf.expr_cursor > units.length - cf.expr_unit_base {
@@ -7934,6 +8314,7 @@ machine statements(
                                                                         inst_val: effective_ret,
                                                                         field_count: super_fcount,
                                                                         next_idx: 0,
+                                                                        brand_added: false,
                                                                         active_field: blank_desc,
                                                                         active_env: 0,
                                                                         active_env_mark: 0,

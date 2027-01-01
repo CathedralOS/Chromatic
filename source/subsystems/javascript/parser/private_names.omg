@@ -1,0 +1,437 @@
+use subsystems/javascript/escapes.omg;
+
+// Compile-time ES2022 private identifier declaration, duplicate, and
+// AllPrivateIdentifiersValid scope checker for isolated Scripts.
+// Enforces ECMA-262 sections 15.7.1 (no `#constructor`, no duplicate private
+// names except matched instance get/set or static get/set pairs) and 16.1.1
+// (every private name reference must resolve in an enclosing ClassBody).
+
+public const KIND_OTHER: u8 = 1;
+public const KIND_GET: u8 = 2;
+public const KIND_SET: u8 = 4;
+public const KIND_STATIC_GET: u8 = 8;
+public const KIND_STATIC_SET: u8 = 16;
+
+public data Outcome [copy] {
+    case Ok;
+    case Invalid(offset: u64);
+    case Limit;
+}
+
+data DecodedName [copy] {
+    units: [u32; 64];
+    len: u64;
+    ok: bool8;
+}
+
+data PrivDecl [copy] {
+    class_depth: u64;
+    name: DecodedName;
+    flags: u8;
+}
+
+data PrivRef [copy] {
+    class_depth: u64;
+    name: DecodedName;
+    offset: u64;
+}
+
+public data Tracker {
+    decls: [PrivDecl; 64];
+    decl_count: u64;
+    refs: [PrivRef; 128];
+    ref_count: u64;
+    class_depth: u64;
+    pending_start: u64;
+    pending_stop: u64;
+    pending_is_private: bool8;
+    pending_is_static: bool8;
+    pending_accessor: u8;
+    limit: bool8;
+}
+
+// Decode a UTF-8 + Unicode-escaped PrivateIdentifier (starting with '#') into
+// scalar code points (excluding the leading '#'). Fails closed on length > 64.
+machine decode_loop(
+    raw: @[u8],
+    pos: u64,
+    out: @mutable [u32],
+    count: u64
+) -> u64
+    requires pos <= raw.length, count <= out.length, out.length == 64
+    ensures result <= 65
+    terminates by raw.length - pos
+    reaches none
+{
+    let done: u64 = match {
+        pos == raw.length -> count,
+        count >= 64 -> 65,
+        raw[pos] == 92 -> {
+            let esc: |escapes|::Escape = |escapes|::unicode(raw, pos);
+            match esc.valid && esc.next > pos {
+                true -> {
+                    out[count] = esc.value;
+                    decode_loop(raw, esc.next, out, count + 1)
+                },
+                false -> 65
+            }
+        },
+        raw[pos] < 128 -> {
+            out[count] = raw[pos] as u32;
+            decode_loop(raw, pos + 1, out, count + 1)
+        },
+        raw[pos] >= 0xc2 && raw[pos] <= 0xdf && raw.length - pos >= 2 -> {
+            let cp: u32 = (((raw[pos] & 0x1f) as u32) << 6u32) | ((raw[pos + 1] & 0x3f) as u32);
+            out[count] = cp;
+            decode_loop(raw, pos + 2, out, count + 1)
+        },
+        raw[pos] >= 0xe0 && raw[pos] <= 0xef && raw.length - pos >= 3 -> {
+            let cp: u32 = (((raw[pos] & 0x0f) as u32) << 12u32) | (((raw[pos + 1] & 0x3f) as u32) << 6u32) | ((raw[pos + 2] & 0x3f) as u32);
+            out[count] = cp;
+            decode_loop(raw, pos + 3, out, count + 1)
+        },
+        raw[pos] >= 0xf0 && raw[pos] <= 0xf4 && raw.length - pos >= 4 -> {
+            let cp: u32 = (((raw[pos] & 0x07) as u32) << 18u32) | (((raw[pos + 1] & 0x3f) as u32) << 12u32) | (((raw[pos + 2] & 0x3f) as u32) << 6u32) | ((raw[pos + 3] & 0x3f) as u32);
+            out[count] = cp;
+            decode_loop(raw, pos + 4, out, count + 1)
+        },
+        _ -> 65
+    };
+    done
+}
+
+machine decode_private_name(
+    raw: @[u8]
+) -> DecodedName
+    reaches none
+{
+    mutable out: [u32; 64];
+    let result: DecodedName = match raw.length >= 2 && raw[0] == 35 {
+        false -> DecodedName { units: out, len: 0, ok: false },
+        true -> {
+            let n: u64 = decode_loop(raw, 1, @mutable out[..], 0);
+            match n <= 64 && n > 0 {
+                true -> DecodedName { units: out, len: n, ok: true },
+                false -> DecodedName { units: out, len: 0, ok: false }
+            }
+        }
+    };
+    result
+}
+
+machine names_equal_at(
+    a: @[u32],
+    b: @[u32],
+    len: u64,
+    idx: u64
+) -> bool8
+    requires len <= a.length, len <= b.length, idx <= len
+    terminates by len - idx
+    reaches none
+{
+    transition {
+        idx == len -> true,
+        a[idx] != b[idx] -> false,
+        _ -> names_equal_at(a, b, len, idx + 1)
+    }
+}
+
+machine names_equal(
+    a: @DecodedName,
+    b: @DecodedName
+) -> bool8
+    reaches none
+{
+    transition a.ok && b.ok && a.len == b.len && a.len <= 64 {
+        false -> false,
+        true -> names_equal_at(@a.units[..], @b.units[..], a.len, 0)
+    }
+}
+
+machine matches_ascii_at(
+    units: @[u32],
+    ascii: @[u8],
+    idx: u64
+) -> bool8
+    requires ascii.length <= units.length, idx <= ascii.length
+    terminates by ascii.length - idx
+    reaches none
+{
+    transition {
+        idx == ascii.length -> true,
+        units[idx] != (ascii[idx] as u32) -> false,
+        _ -> matches_ascii_at(units, ascii, idx + 1)
+    }
+}
+
+// True iff the PrivateIdentifier decodes to `#constructor` (including escapes).
+public machine is_private_constructor(
+    raw: @[u8]
+) -> bool8
+    reaches none
+{
+    let decoded: DecodedName = decode_private_name(raw);
+    let hit: bool8 = match decoded.ok && decoded.len == 11 {
+        true -> matches_ascii_at(@decoded.units[..], "constructor", 0),
+        false -> false
+    };
+    hit
+}
+
+public machine enter_class(
+    tracker: @mutable Tracker
+)
+    reaches none
+{
+    match tracker.class_depth < 64 {
+        true -> {
+            tracker.class_depth = tracker.class_depth + 1;
+        },
+        false -> {
+            tracker.limit = true;
+        }
+    };
+}
+
+public machine stage_pending(
+    tracker: @mutable Tracker,
+    start: u64,
+    stop: u64,
+    is_private: bool8,
+    is_static: bool8,
+    accessor: u8
+)
+    reaches none
+{
+    tracker.pending_start = start;
+    tracker.pending_stop = stop;
+    tracker.pending_is_private = is_private;
+    tracker.pending_is_static = is_static;
+    tracker.pending_accessor = accessor;
+}
+
+public machine clear_pending(
+    tracker: @mutable Tracker
+)
+    reaches none
+{
+    tracker.pending_is_private = false;
+    tracker.pending_accessor = 0;
+}
+
+machine find_decl_at(
+    tracker: @Tracker,
+    depth: u64,
+    name: @DecodedName,
+    idx: u64,
+    count: u64
+) -> u64
+    requires count <= tracker.decls.length, idx <= count
+    ensures result <= count
+    terminates by count - idx
+    reaches none
+{
+    let found: u64 = match idx == count {
+        true -> count,
+        false ->
+            match tracker.decls[idx].class_depth == depth && names_equal(@tracker.decls[idx].name, name) {
+                true -> idx,
+                false -> find_decl_at(tracker, depth, name, idx + 1, count)
+            }
+    };
+    found
+}
+
+machine compatible_pair(
+    existing: u8,
+    incoming: u8
+) -> bool8
+    reaches none
+{
+    (existing == KIND_GET && incoming == KIND_SET) || (existing == KIND_SET && incoming == KIND_GET) || (existing == KIND_STATIC_GET && incoming == KIND_STATIC_SET)
+        || (existing == KIND_STATIC_SET && incoming == KIND_STATIC_GET)
+}
+
+// Declare a private field, method, getter, or setter in the innermost open ClassBody.
+public machine declare(
+    tracker: @mutable Tracker,
+    raw: @[u8],
+    offset: u64,
+    is_static: bool8,
+    accessor: u8,
+    is_field: bool8
+) -> Outcome
+    reaches none
+{
+    let decoded: DecodedName = decode_private_name(raw);
+    let flag: u8 = match {
+        is_field || accessor == 0 -> KIND_OTHER,
+        is_static && accessor == 1 -> KIND_STATIC_GET,
+        is_static && accessor == 2 -> KIND_STATIC_SET,
+        !is_static && accessor == 1 -> KIND_GET,
+        _ -> KIND_SET
+    };
+    let out: Outcome = match {
+        tracker.limit || tracker.class_depth == 0 -> Outcome::Limit,
+        !decoded.ok -> Outcome::Limit,
+        decoded.len == 11 && matches_ascii_at(@decoded.units[..], "constructor", 0) -> Outcome::Invalid { offset: offset },
+        _ -> {
+            let count: u64 = tracker.decl_count;
+            match count > tracker.decls.length {
+                true -> Outcome::Limit,
+                false -> {
+                    let hit: u64 = find_decl_at(@$tracker, tracker.class_depth, @decoded, 0, count);
+                    match hit < count {
+                        true ->
+                            match compatible_pair(tracker.decls[hit].flags, flag) {
+                                true -> {
+                                    tracker.decls[hit].flags = tracker.decls[hit].flags | flag;
+                                    Outcome::Ok
+                                },
+                                false -> Outcome::Invalid { offset: offset }
+                            },
+                        false ->
+                            match count < tracker.decls.length {
+                                true -> {
+                                    tracker.decls[count] = PrivDecl { class_depth: tracker.class_depth, name: decoded, flags: flag };
+                                    tracker.decl_count = count + 1;
+                                    Outcome::Ok
+                                },
+                                false -> {
+                                    tracker.limit = true;
+                                    Outcome::Limit
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    out
+}
+
+// Record a private identifier reference (`obj.#x` or `#x in obj`).
+// References outside any ClassBody fail immediately per ECMA-262 16.1.1.
+public machine record_ref(
+    tracker: @mutable Tracker,
+    raw: @[u8],
+    offset: u64
+) -> Outcome
+    reaches none
+{
+    let out: Outcome = match {
+        tracker.limit -> Outcome::Limit,
+        tracker.class_depth == 0 -> Outcome::Invalid { offset: offset },
+        _ -> {
+            let decoded: DecodedName = decode_private_name(raw);
+            let count: u64 = tracker.ref_count;
+            match {
+                !decoded.ok -> Outcome::Limit,
+                count >= tracker.refs.length -> {
+                    tracker.limit = true;
+                    Outcome::Limit
+                },
+                _ -> {
+                    tracker.refs[count] = PrivRef {
+                        class_depth: tracker.class_depth,
+                        name: decoded,
+                        offset: offset
+                    };
+                    tracker.ref_count = count + 1;
+                    Outcome::Ok
+                }
+            }
+        }
+    };
+    out
+}
+
+data CompactRefs [copy] {
+    outcome: Outcome;
+    kept: u64;
+}
+
+machine resolve_refs_at(
+    tracker: @mutable Tracker,
+    depth: u64,
+    decl_count: u64,
+    read_idx: u64,
+    write_idx: u64,
+    total: u64
+) -> CompactRefs
+    requires decl_count <= tracker.decls.length, total <= tracker.refs.length, read_idx <= total, write_idx <= read_idx
+    terminates by total - read_idx
+    reaches none
+{
+    let res: CompactRefs = match read_idx == total {
+        true -> CompactRefs { outcome: Outcome::Ok, kept: write_idx },
+        false -> {
+            let item: PrivRef = tracker.refs[read_idx];
+            match item.class_depth < depth {
+                true -> {
+                    tracker.refs[write_idx] = item;
+                    resolve_refs_at(tracker, depth, decl_count, read_idx + 1, write_idx + 1, total)
+                },
+                false -> {
+                    let hit: u64 = find_decl_at(@$tracker, depth, @item.name, 0, decl_count);
+                    match hit < decl_count {
+                        true -> resolve_refs_at(tracker, depth, decl_count, read_idx + 1, write_idx, total),
+                        false ->
+                            match depth <= 1 {
+                                true -> CompactRefs {
+                                        outcome: Outcome::Invalid { offset: item.offset },
+                                        kept: write_idx
+                                    },
+                                false -> {
+                                    tracker.refs[write_idx] = PrivRef { class_depth: depth - 1, name: item.name, offset: item.offset };
+                                    resolve_refs_at(tracker, depth, decl_count, read_idx + 1, write_idx + 1, total)
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine pop_decls_at(
+    tracker: @mutable Tracker,
+    depth: u64,
+    count: u64
+) -> u64
+    requires count <= tracker.decls.length
+    ensures result <= count
+    terminates by count
+    reaches none
+{
+    transition {
+        count == 0 -> 0,
+        tracker.decls[count - 1].class_depth == depth -> pop_decls_at(tracker, depth, count - 1),
+        _ -> count
+    }
+}
+
+// Close the innermost ClassBody: verify AllPrivateIdentifiersValid against its
+// declared private names, propagate unresolved references to enclosing classes,
+// or report SyntaxError at the first unresolved reference if outermost.
+public machine leave_class(
+    tracker: @mutable Tracker
+) -> Outcome
+    reaches none
+{
+    let out: Outcome = match {
+        tracker.limit -> Outcome::Limit,
+        tracker.class_depth == 0 -> Outcome::Ok,
+        tracker.decl_count > tracker.decls.length || tracker.ref_count > tracker.refs.length -> Outcome::Limit,
+        _ -> {
+            let depth: u64 = tracker.class_depth;
+            let resolved: CompactRefs = resolve_refs_at(tracker, depth, tracker.decl_count, 0, 0, tracker.ref_count);
+            tracker.ref_count = resolved.kept;
+            tracker.decl_count = pop_decls_at(tracker, depth, tracker.decl_count);
+            tracker.class_depth = depth - 1;
+            resolved.outcome
+        }
+    };
+    out
+}
