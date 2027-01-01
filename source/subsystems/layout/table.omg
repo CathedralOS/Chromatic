@@ -1,0 +1,1657 @@
+// Pure-Omega CSS 2.2 section 17 / CSS Tables 3 sizing and slot-assignment
+// engine. All buffers are bounded and every arithmetic step stays within the
+// signed 1/64 CSS pixel layout range (LIMIT).
+
+public const MAX_ROWS: u64 = 32;
+public const MAX_COLS: u64 = 16;
+public const MAX_CELLS: u64 = 128;
+public const MAX_SECTIONS: u64 = 16;
+
+const LIMIT: u64 = 2147483647;
+const GRID_SLOTS: u64 = 512; // MAX_ROWS * MAX_COLS
+
+public const VALIGN_BASELINE: u8 = 0;
+public const VALIGN_TOP: u8 = 1;
+public const VALIGN_MIDDLE: u8 = 2;
+public const VALIGN_BOTTOM: u8 = 3;
+
+public data Cell [copy] {
+    node_id: u64;
+    row: u64;
+    col: u64;
+    rowspan: u64;
+    colspan: u64;
+    has_width: bool8;
+    is_pct_width: bool8;
+    is_border_box: bool8;
+    inset_h: u64;
+    width_val: u64;
+    min_w: u64;
+    max_w: u64;
+    explicit_h: u64;
+    intrinsic_h: u64;
+    valign: u8;
+}
+
+public data RowInfo [copy] {
+    node_id: u64;
+    section_idx: u64;
+    section_end: u64;
+    explicit_h: u64;
+    height: u64;
+    y: u64;
+}
+
+public data SectionInfo [copy] {
+    node_id: u64;
+    kind: u8;
+    row_start: u64;
+    row_end: u64;
+}
+
+public data ColInfo [copy] {
+    min_w: u64;
+    max_w: u64;
+    has_fixed: bool8;
+    width: u64;
+    x: u64;
+}
+
+public data SlotResult [copy] {
+    ok: bool8;
+    col_count: u64;
+}
+
+public data ColSizeResult [copy] {
+    ok: bool8;
+    inner_width: u64;
+}
+
+public data RowSizeResult [copy] {
+    ok: bool8;
+    inner_height: u64;
+}
+
+machine max_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result >= a, result >= b
+    reaches none
+{
+    transition a >= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a, result <= b
+    reaches none
+{
+    transition a <= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine clamp_sub(
+    value: u64,
+    amount: u64
+) -> u64
+    ensures result <= value
+    reaches none
+{
+    transition value <= amount {
+        true -> 0,
+        false -> value - amount
+    }
+}
+
+// Round a 1/64-px measurement up to the next whole CSS pixel (multiple of 64)
+// so table column widths and cell coordinates remain integer-pixel aligned.
+machine ceil_px64(
+    units: u64
+) -> u64
+    requires units <= LIMIT
+    ensures result <= LIMIT
+    reaches none
+{
+    let rem: u64 = units % 64;
+    let rounded: u64 = match rem == 0 {
+        true -> units,
+        false ->
+            match units <= LIMIT - (64 - rem) {
+                true -> units + (64 - rem),
+                false -> (units / 64) * 64
+            }
+    };
+    rounded
+}
+
+// Parse an HTML colspan/rowspan integer attribute.
+// Empty attribute returns 1; explicit "0" or invalid returns 0 (caller fails closed).
+machine skip_ascii_ws(
+    raw: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= raw.length
+    ensures pos <= result, result <= raw.length
+    terminates by raw.length - pos
+    reaches none
+{
+    transition {
+        pos == raw.length -> pos,
+        raw[pos] == 32 || raw[pos] == 9 || raw[pos] == 10 || raw[pos] == 12 || raw[pos] == 13 -> skip_ascii_ws(raw, pos + 1),
+        _ -> pos
+    }
+}
+
+machine scan_span_digits(
+    raw: @[u8],
+    pos: u64,
+    acc: u64,
+    saw_digit: bool8
+) -> u64
+    requires pos <= raw.length, acc <= 1001
+    terminates by raw.length - pos
+    reaches none
+{
+    let res: u64 = match pos == raw.length {
+        true ->
+            match saw_digit {
+                true -> acc,
+                false -> 0
+            },
+        false -> {
+            let b: u8 = raw[pos];
+            match b >= 48 && b <= 57 {
+                true -> {
+                    let digit: u64 = (b - 48) as u64;
+                    let next_acc: u64 = match acc > 100 {
+                        true -> 1001,
+                        false -> acc * 10 + digit
+                    };
+                    let clamped: u64 = match next_acc > 1001 {
+                        true -> 1001,
+                        false -> next_acc
+                    };
+                    scan_span_digits(raw, pos + 1, clamped, true)
+                },
+                false ->
+                    match saw_digit {
+                        true -> acc,
+                        false -> 0
+                    }
+            }
+        }
+    };
+    res
+}
+
+public machine parse_span_attr(
+    raw: @[u8]
+) -> u64
+    reaches none
+{
+    let res: u64 = match raw.length == 0 {
+        true -> 1,
+        false -> {
+            let start: u64 = skip_ascii_ws(raw, 0);
+            let val: u64 = scan_span_digits(raw, start, 0, false);
+            val
+        }
+    };
+    res
+}
+
+// --- Slot Assignment (colspan / rowspan occupancy grid) ---
+
+machine find_free_col(
+    occ: @[bool8],
+    row: u64,
+    col: u64
+) -> u64
+    requires occ.length == GRID_SLOTS, row < MAX_ROWS, col <= MAX_COLS
+    ensures result <= MAX_COLS
+    terminates by MAX_COLS - col
+    reaches none
+{
+    let res: u64 = match col == MAX_COLS {
+        true -> MAX_COLS,
+        false ->
+            match occ[row * MAX_COLS + col] {
+                true -> find_free_col(occ, row, col + 1),
+                false -> col
+            }
+    };
+    res
+}
+
+machine span_free_cols(
+    occ: @[bool8],
+    row: u64,
+    col: u64,
+    rem: u64
+) -> bool8
+    requires occ.length == GRID_SLOTS, row < MAX_ROWS, col <= MAX_COLS, rem <= MAX_COLS, col + rem <= MAX_COLS
+    terminates by rem
+    reaches none
+{
+    let ok: bool8 = match rem == 0 {
+        true -> true,
+        false ->
+            match occ[row * MAX_COLS + col] {
+                true -> false,
+                false -> span_free_cols(occ, row, col + 1, rem - 1)
+            }
+    };
+    ok
+}
+
+machine mark_rect_row(
+    occ: @mutable [bool8],
+    row: u64,
+    col: u64,
+    rem_c: u64
+)
+    requires occ.length == GRID_SLOTS, row < MAX_ROWS, col <= MAX_COLS, rem_c <= MAX_COLS, col + rem_c <= MAX_COLS
+    terminates by rem_c
+    reaches none
+{
+    let more: bool8 = rem_c > 0;
+    match more {
+        true -> {
+            occ[row * MAX_COLS + col] = true;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> mark_rect_row(occ, row, col + 1, rem_c - 1),
+        false -> {}
+    }
+}
+
+machine mark_rect(
+    occ: @mutable [bool8],
+    row: u64,
+    rem_r: u64,
+    col: u64,
+    colspan: u64
+)
+    requires occ.length == GRID_SLOTS, row <= MAX_ROWS, rem_r <= MAX_ROWS, row + rem_r <= MAX_ROWS, col <= MAX_COLS, colspan <= MAX_COLS, col + colspan <= MAX_COLS
+    terminates by rem_r
+    reaches none
+{
+    let more: bool8 = rem_r > 0;
+    match more {
+        true -> {
+            mark_rect_row(occ, row, col, colspan);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> mark_rect(occ, row + 1, rem_r - 1, col, colspan),
+        false -> {}
+    }
+}
+
+machine assign_slots_loop(
+    cells: @mutable [Cell],
+    cell_count: u64,
+    rows: @[RowInfo],
+    row_count: u64,
+    occ: @mutable [bool8],
+    idx: u64,
+    max_col: u64
+) -> SlotResult
+    requires cell_count <= cells.length, row_count <= rows.length, row_count <= MAX_ROWS, occ.length == GRID_SLOTS, idx <= cell_count, max_col <= MAX_COLS
+    terminates by cell_count - idx
+    reaches none
+{
+    let res: SlotResult = match idx == cell_count {
+        true -> SlotResult { ok: true, col_count: max_col },
+        false -> {
+            let c: Cell = cells[idx];
+            match c.row >= row_count || c.colspan == 0 || c.colspan > MAX_COLS || c.rowspan == 0 {
+                true -> SlotResult { ok: false, col_count: 0 },
+                false -> {
+                    let sec_end: u64 = match rows[c.row].section_end <= row_count {
+                        true -> rows[c.row].section_end,
+                        false -> row_count
+                    };
+                    let max_rs: u64 = match sec_end > c.row {
+                        true -> sec_end - c.row,
+                        false -> 1
+                    };
+                    let clamped_rs: u64 = min_u64(c.rowspan, max_rs);
+                    let col: u64 = find_free_col(@occ[..], c.row, 0);
+                    match col >= MAX_COLS || c.colspan > MAX_COLS - col || clamped_rs > MAX_ROWS - c.row {
+                        true -> SlotResult { ok: false, col_count: 0 },
+                        false ->
+                            match !span_free_cols(@occ[..], c.row, col, c.colspan) {
+                                true -> SlotResult { ok: false, col_count: 0 },
+                                false -> {
+                                    mark_rect(occ, c.row, clamped_rs, col, c.colspan);
+                                    cells[idx].col = col;
+                                    cells[idx].rowspan = clamped_rs;
+                                    let end_col: u64 = col + c.colspan;
+                                    let next_max: u64 = match end_col > max_col {
+                                        true -> end_col,
+                                        false -> max_col
+                                    };
+                                    assign_slots_loop(cells, cell_count, rows, row_count, occ, idx + 1, next_max)
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine assign_slots(
+    cells: @mutable [Cell],
+    cell_count: u64,
+    rows: @[RowInfo],
+    row_count: u64
+) -> SlotResult
+    requires cell_count <= cells.length, row_count <= rows.length
+    reaches none
+{
+    let res: SlotResult = match row_count > MAX_ROWS || cell_count > MAX_CELLS {
+        true -> SlotResult { ok: false, col_count: 0 },
+        false -> {
+            mutable occ: [bool8; 512];
+            assign_slots_loop(cells, cell_count, rows, row_count, @mutable occ[..], 0, 0)
+        }
+    };
+    res
+}
+
+// --- Span Helpers ---
+
+public machine span_col_width(
+    cols: @[ColInfo],
+    col_count: u64,
+    col: u64,
+    colspan: u64,
+    h_spacing: u64
+) -> u64
+    requires col_count <= cols.length, col <= col_count, colspan <= col_count - col, h_spacing <= LIMIT
+    reaches none
+{
+    let res: u64 = match colspan == 0 {
+        true -> 0,
+        false -> span_col_width_loop(cols, col, col + colspan, h_spacing, 0)
+    };
+    res
+}
+
+machine span_col_width_loop(
+    cols: @[ColInfo],
+    cur: u64,
+    stop: u64,
+    h_spacing: u64,
+    acc: u64
+) -> u64
+    requires cur <= stop, stop <= cols.length, h_spacing <= LIMIT
+    terminates by stop - cur
+    reaches none
+{
+    let res: u64 = match cur == stop {
+        true -> acc,
+        false -> {
+            let w: u64 = cols[cur].width;
+            let gap: u64 = match cur + 1 < stop {
+                true -> h_spacing,
+                false -> 0
+            };
+            match w > LIMIT || acc > LIMIT - w || acc + w > LIMIT - gap {
+                true -> LIMIT + 1,
+                false -> span_col_width_loop(cols, cur + 1, stop, h_spacing, acc + w + gap)
+            }
+        }
+    };
+    res
+}
+
+public machine span_row_height(
+    rows: @[RowInfo],
+    row_count: u64,
+    row: u64,
+    rowspan: u64,
+    v_spacing: u64
+) -> u64
+    requires row_count <= rows.length, row <= row_count, rowspan <= row_count - row, v_spacing <= LIMIT
+    reaches none
+{
+    let res: u64 = match rowspan == 0 {
+        true -> 0,
+        false -> span_row_height_loop(rows, row, row + rowspan, v_spacing, 0)
+    };
+    res
+}
+
+machine span_row_height_loop(
+    rows: @[RowInfo],
+    cur: u64,
+    stop: u64,
+    v_spacing: u64,
+    acc: u64
+) -> u64
+    requires cur <= stop, stop <= rows.length, v_spacing <= LIMIT
+    terminates by stop - cur
+    reaches none
+{
+    let res: u64 = match cur == stop {
+        true -> acc,
+        false -> {
+            let h: u64 = rows[cur].height;
+            let gap: u64 = match cur + 1 < stop {
+                true -> v_spacing,
+                false -> 0
+            };
+            match h > LIMIT || acc > LIMIT - h || acc + h > LIMIT - gap {
+                true -> LIMIT + 1,
+                false -> span_row_height_loop(rows, cur + 1, stop, v_spacing, acc + h + gap)
+            }
+        }
+    };
+    res
+}
+
+// --- Column Position & Sum Helpers ---
+
+machine assign_col_positions(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    h_spacing: u64,
+    idx: u64,
+    cursor: u64
+) -> ColSizeResult
+    requires col_count <= cols.length, idx <= col_count, h_spacing <= LIMIT, cursor <= LIMIT
+    terminates by col_count - idx
+    reaches none
+{
+    let res: ColSizeResult = match idx == col_count {
+        true -> ColSizeResult { ok: true, inner_width: cursor },
+        false -> {
+            let w: u64 = cols[idx].width;
+            match w > LIMIT || cursor > LIMIT - w || cursor + w > LIMIT - h_spacing {
+                true -> ColSizeResult { ok: false, inner_width: 0 },
+                false -> {
+                    cols[idx].x = cursor;
+                    assign_col_positions(cols, col_count, h_spacing, idx + 1, cursor + w + h_spacing)
+                }
+            }
+        }
+    };
+    res
+}
+
+machine resolve_pct_u64(
+    millionths: u64,
+    basis: u64
+) -> u64
+    requires basis <= LIMIT
+    reaches none
+{
+    let clamped_m: u64 = match millionths > 1000000000 {
+        true -> 1000000000,
+        false -> millionths
+    };
+    let q: u64 = basis / 100000000;
+    let r: u64 = basis % 100000000;
+    let hi: u64 = q * clamped_m;
+    let lo: u64 = (r * clamped_m + 50000000) / 100000000;
+    let raw: u64 = match hi > LIMIT - lo {
+        true -> LIMIT,
+        false -> hi + lo
+    };
+    ceil_px64(raw)
+}
+
+// --- Fixed Table Layout (CSS 2.2 section 17.5.2.1) ---
+
+machine apply_fixed_span(
+    cols: @mutable [ColInfo],
+    start: u64,
+    stop: u64,
+    base_px: u64,
+    rem_px: u64,
+    idx: u64
+)
+    requires start <= idx, idx <= stop, stop <= cols.length, base_px <= 33554431
+    terminates by stop - idx
+    reaches none
+{
+    let more: bool8 = idx < stop;
+    match more {
+        true -> {
+            let offset: u64 = idx - start;
+            let extra: u64 = match offset < rem_px {
+                true -> 1,
+                false -> 0
+            };
+            let px: u64 = match base_px <= 33554431 - extra {
+                true -> base_px + extra,
+                false -> 33554431
+            };
+            cols[idx].width = px * 64;
+            cols[idx].has_fixed = true;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> apply_fixed_span(cols, start, stop, base_px, rem_px, idx + 1),
+        false -> {}
+    }
+}
+
+machine seed_fixed_first_row(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    cells: @[Cell],
+    cell_count: u64,
+    avail_for_pct: u64,
+    h_spacing: u64,
+    idx: u64
+)
+    requires col_count <= cols.length, col_count <= MAX_COLS, cell_count <= cells.length, idx <= cell_count, avail_for_pct <= LIMIT, h_spacing <= LIMIT
+    terminates by cell_count - idx
+    reaches none
+{
+    let more: bool8 = idx < cell_count;
+    match more {
+        true -> {
+            let c: Cell = cells[idx];
+            match c.row == 0 && c.has_width && c.col < col_count && c.colspan > 0 && c.colspan <= col_count - c.col {
+                true -> {
+                    let raw_w: u64 = match c.is_pct_width {
+                        true -> {
+                            let pct_w: u64 = resolve_pct_u64(c.width_val, avail_for_pct);
+                            match c.is_border_box {
+                                true -> max_u64(pct_w, c.inset_h),
+                                false ->
+                                    match c.inset_h <= LIMIT && pct_w <= LIMIT - c.inset_h {
+                                        true -> pct_w + c.inset_h,
+                                        false -> LIMIT
+                                    }
+                            }
+                        },
+                        false ->
+                            match c.width_val <= LIMIT {
+                                true -> ceil_px64(c.width_val),
+                                false -> LIMIT
+                            }
+                    };
+                    let inner_gaps: u64 = match h_spacing <= LIMIT / MAX_COLS {
+                        true -> (c.colspan - 1) * h_spacing,
+                        false -> LIMIT
+                    };
+                    let net_w: u64 = clamp_sub(raw_w, inner_gaps);
+                    let net_px: u64 = match net_w <= LIMIT {
+                        true -> net_w / 64,
+                        false -> 33554431
+                    };
+                    let base_px: u64 = net_px / c.colspan;
+                    let rem_px: u64 = net_px % c.colspan;
+                    apply_fixed_span(cols, c.col, c.col + c.colspan, base_px, rem_px, c.col);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> seed_fixed_first_row(cols, col_count, cells, cell_count, avail_for_pct, h_spacing, idx + 1),
+        false -> {}
+    }
+}
+
+machine sum_fixed_cols(
+    cols: @[ColInfo],
+    col_count: u64,
+    idx: u64,
+    acc: u64
+) -> u64
+    requires col_count <= cols.length, idx <= col_count
+    terminates by col_count - idx
+    reaches none
+{
+    let res: u64 = match idx == col_count {
+        true -> acc,
+        false -> {
+            let add: u64 = match cols[idx].has_fixed {
+                true -> cols[idx].width,
+                false -> 0
+            };
+            match add > LIMIT || acc > LIMIT - add {
+                true -> LIMIT + 1,
+                false -> sum_fixed_cols(cols, col_count, idx + 1, acc + add)
+            }
+        }
+    };
+    res
+}
+
+machine count_auto_cols(
+    cols: @[ColInfo],
+    col_count: u64,
+    idx: u64,
+    acc: u64
+) -> u64
+    requires col_count <= cols.length, col_count <= MAX_COLS, idx <= col_count, acc <= idx
+    terminates by col_count - idx
+    reaches none
+{
+    let res: u64 = match idx == col_count {
+        true -> acc,
+        false -> {
+            let inc: u64 = match cols[idx].has_fixed {
+                true -> 0,
+                false -> 1
+            };
+            count_auto_cols(cols, col_count, idx + 1, acc + inc)
+        }
+    };
+    res
+}
+
+machine fill_fixed_auto_cols(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    base_px: u64,
+    rem_px: u64,
+    idx: u64,
+    auto_seen: u64
+)
+    requires col_count <= cols.length, col_count <= MAX_COLS, idx <= col_count, auto_seen <= idx, base_px <= 33554431
+    terminates by col_count - idx
+    reaches none
+{
+    let more: bool8 = idx < col_count;
+    let next_seen: u64 = match more {
+        true ->
+            match cols[idx].has_fixed {
+                true -> auto_seen,
+                false -> {
+                    let extra: u64 = match auto_seen < rem_px {
+                        true -> 1,
+                        false -> 0
+                    };
+                    let px: u64 = match base_px <= 33554431 - extra {
+                        true -> base_px + extra,
+                        false -> 33554431
+                    };
+                    cols[idx].width = px * 64;
+                    auto_seen + 1
+                }
+            },
+        false -> auto_seen
+    };
+    transition more {
+        true -> fill_fixed_auto_cols(cols, col_count, base_px, rem_px, idx + 1, next_seen),
+        false -> {}
+    }
+}
+
+public machine size_columns_fixed(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    cells: @[Cell],
+    cell_count: u64,
+    table_inner_w: u64,
+    h_spacing: u64
+) -> ColSizeResult
+    requires col_count <= cols.length, col_count <= MAX_COLS, cell_count <= cells.length, table_inner_w <= LIMIT, h_spacing <= LIMIT
+    reaches none
+{
+    let res: ColSizeResult = match col_count == 0 {
+        true -> ColSizeResult { ok: true, inner_width: table_inner_w },
+        false ->
+            match h_spacing > LIMIT / (MAX_COLS + 1) {
+                true -> ColSizeResult { ok: false, inner_width: 0 },
+                false -> {
+                    let h_gaps: u64 = (col_count + 1) * h_spacing;
+                    let avail_cols: u64 = clamp_sub(table_inner_w, h_gaps);
+                    seed_fixed_first_row(cols, col_count, cells, cell_count, avail_cols, h_spacing, 0);
+                    let fixed_sum: u64 = sum_fixed_cols(@cols[..], col_count, 0, 0);
+                    let auto_cnt: u64 = count_auto_cols(@cols[..], col_count, 0, 0);
+                    match fixed_sum > LIMIT {
+                        true -> ColSizeResult { ok: false, inner_width: 0 },
+                        false -> {
+                            match auto_cnt > 0 {
+                                true -> {
+                                    let rem_w: u64 = clamp_sub(avail_cols, fixed_sum);
+                                    let rem_px: u64 = rem_w / 64;
+                                    let base_px: u64 = rem_px / auto_cnt;
+                                    let left_px: u64 = rem_px % auto_cnt;
+                                    fill_fixed_auto_cols(cols, col_count, base_px, left_px, 0, 0);
+                                },
+                                false ->
+                                    match avail_cols > fixed_sum && col_count > 0 {
+                                        true -> {
+                                            // All columns fixed, but table is wider: distribute extra equally.
+                                            let extra_px: u64 = (avail_cols - fixed_sum) / 64;
+                                            let base_add: u64 = extra_px / col_count;
+                                            let rem_add: u64 = extra_px % col_count;
+                                            add_even_width(cols, 0, col_count, base_add, rem_add, 0);
+                                        },
+                                        false -> {}
+                                    }
+                            };
+                            assign_col_positions(cols, col_count, h_spacing, 0, h_spacing)
+                        }
+                    }
+                }
+            }
+    };
+    res
+}
+
+// --- Auto Table Layout (CSS 2.2 section 17.5.2.2) ---
+
+machine add_even_width(
+    cols: @mutable [ColInfo],
+    start: u64,
+    stop: u64,
+    base_px: u64,
+    rem_px: u64,
+    idx: u64
+)
+    requires start <= idx, idx <= stop, stop <= cols.length, base_px <= 33554431
+    terminates by stop - idx
+    reaches none
+{
+    let more: bool8 = idx < stop;
+    match more {
+        true -> {
+            let offset: u64 = idx - start;
+            let extra: u64 = match offset < rem_px {
+                true -> 1,
+                false -> 0
+            };
+            let add: u64 = match base_px <= 33554431 - extra {
+                true -> (base_px + extra) * 64,
+                false -> LIMIT
+            };
+            let cur: u64 = cols[idx].width;
+            cols[idx].width = match cur <= LIMIT - add {
+                true -> cur + add,
+                false -> LIMIT
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> add_even_width(cols, start, stop, base_px, rem_px, idx + 1),
+        false -> {}
+    }
+}
+
+machine add_even_min(
+    cols: @mutable [ColInfo],
+    start: u64,
+    stop: u64,
+    base_px: u64,
+    rem_px: u64,
+    idx: u64
+)
+    requires start <= idx, idx <= stop, stop <= cols.length, base_px <= 33554431
+    terminates by stop - idx
+    reaches none
+{
+    let more: bool8 = idx < stop;
+    match more {
+        true -> {
+            let offset: u64 = idx - start;
+            let extra: u64 = match offset < rem_px {
+                true -> 1,
+                false -> 0
+            };
+            let add: u64 = match base_px <= 33554431 - extra {
+                true -> (base_px + extra) * 64,
+                false -> LIMIT
+            };
+            let cur_min: u64 = cols[idx].min_w;
+            let next_min: u64 = match cur_min <= LIMIT - add {
+                true -> cur_min + add,
+                false -> LIMIT
+            };
+            cols[idx].min_w = next_min;
+            cols[idx].max_w = max_u64(cols[idx].max_w, next_min);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> add_even_min(cols, start, stop, base_px, rem_px, idx + 1),
+        false -> {}
+    }
+}
+
+machine add_even_max(
+    cols: @mutable [ColInfo],
+    start: u64,
+    stop: u64,
+    base_px: u64,
+    rem_px: u64,
+    idx: u64
+)
+    requires start <= idx, idx <= stop, stop <= cols.length, base_px <= 33554431
+    terminates by stop - idx
+    reaches none
+{
+    let more: bool8 = idx < stop;
+    match more {
+        true -> {
+            let offset: u64 = idx - start;
+            let extra: u64 = match offset < rem_px {
+                true -> 1,
+                false -> 0
+            };
+            let add: u64 = match base_px <= 33554431 - extra {
+                true -> (base_px + extra) * 64,
+                false -> LIMIT
+            };
+            let cur_max: u64 = cols[idx].max_w;
+            cols[idx].max_w = match cur_max <= LIMIT - add {
+                true -> cur_max + add,
+                false -> LIMIT
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> add_even_max(cols, start, stop, base_px, rem_px, idx + 1),
+        false -> {}
+    }
+}
+
+machine span_sum_min(
+    cols: @[ColInfo],
+    cur: u64,
+    stop: u64,
+    acc: u64
+) -> u64
+    requires cur <= stop, stop <= cols.length
+    terminates by stop - cur
+    reaches none
+{
+    let res: u64 = match cur == stop {
+        true -> acc,
+        false -> {
+            let w: u64 = cols[cur].min_w;
+            match w > LIMIT || acc > LIMIT - w {
+                true -> LIMIT + 1,
+                false -> span_sum_min(cols, cur + 1, stop, acc + w)
+            }
+        }
+    };
+    res
+}
+
+machine span_sum_max(
+    cols: @[ColInfo],
+    cur: u64,
+    stop: u64,
+    acc: u64
+) -> u64
+    requires cur <= stop, stop <= cols.length
+    terminates by stop - cur
+    reaches none
+{
+    let res: u64 = match cur == stop {
+        true -> acc,
+        false -> {
+            let w: u64 = cols[cur].max_w;
+            match w > LIMIT || acc > LIMIT - w {
+                true -> LIMIT + 1,
+                false -> span_sum_max(cols, cur + 1, stop, acc + w)
+            }
+        }
+    };
+    res
+}
+
+machine aggregate_single_cells(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    cells: @[Cell],
+    cell_count: u64,
+    has_def_w: bool8,
+    def_cols_w: u64,
+    idx: u64
+)
+    requires col_count <= cols.length, cell_count <= cells.length, idx <= cell_count, def_cols_w <= LIMIT
+    terminates by cell_count - idx
+    reaches none
+{
+    let more: bool8 = idx < cell_count;
+    match more {
+        true -> {
+            let c: Cell = cells[idx];
+            match c.colspan == 1 && c.col < col_count {
+                true -> {
+                    let c_min: u64 = match c.min_w <= LIMIT {
+                        true -> ceil_px64(c.min_w),
+                        false -> LIMIT
+                    };
+                    let raw_max: u64 = match c.max_w <= LIMIT {
+                        true -> ceil_px64(c.max_w),
+                        false -> LIMIT
+                    };
+                    let c_max: u64 = match c.has_width {
+                        false -> max_u64(c_min, raw_max),
+                        true ->
+                            match c.is_pct_width {
+                                true ->
+                                    match has_def_w {
+                                        true -> {
+                                            let pct_w: u64 = resolve_pct_u64(c.width_val, def_cols_w);
+                                            let pct_bb: u64 = match c.is_border_box {
+                                                true -> max_u64(pct_w, c.inset_h),
+                                                false ->
+                                                    match c.inset_h <= LIMIT && pct_w <= LIMIT - c.inset_h {
+                                                        true -> pct_w + c.inset_h,
+                                                        false -> LIMIT
+                                                    }
+                                            };
+                                            max_u64(c_min, pct_bb)
+                                        },
+                                        false -> max_u64(c_min, raw_max)
+                                    },
+                                false -> {
+                                    let exp_w: u64 = match c.width_val <= LIMIT {
+                                        true -> ceil_px64(c.width_val),
+                                        false -> LIMIT
+                                    };
+                                    max_u64(c_min, exp_w)
+                                }
+                            }
+                    };
+                    cols[c.col].min_w = max_u64(cols[c.col].min_w, c_min);
+                    cols[c.col].max_w = max_u64(cols[c.col].max_w, max_u64(cols[c.col].min_w, c_max));
+                    match c.has_width && !c.is_pct_width {
+                        true -> {
+                            cols[c.col].has_fixed = true;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> aggregate_single_cells(cols, col_count, cells, cell_count, has_def_w, def_cols_w, idx + 1),
+        false -> {}
+    }
+}
+
+machine aggregate_spanning_cells(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    cells: @[Cell],
+    cell_count: u64,
+    h_spacing: u64,
+    idx: u64
+)
+    requires col_count <= cols.length, col_count <= MAX_COLS, cell_count <= cells.length, idx <= cell_count, h_spacing <= LIMIT / MAX_COLS
+    terminates by cell_count - idx
+    reaches none
+{
+    let more: bool8 = idx < cell_count;
+    match more {
+        true -> {
+            let c: Cell = cells[idx];
+            match c.colspan > 1 && c.col < col_count && c.colspan <= col_count - c.col {
+                true -> {
+                    let inner_gaps: u64 = (c.colspan - 1) * h_spacing;
+                    let c_min: u64 = match c.min_w <= LIMIT {
+                        true -> clamp_sub(ceil_px64(c.min_w), inner_gaps),
+                        false -> LIMIT
+                    };
+                    let raw_max: u64 = match c.max_w <= LIMIT {
+                        true -> ceil_px64(c.max_w),
+                        false -> LIMIT
+                    };
+                    let eff_max_raw: u64 = match c.has_width && !c.is_pct_width && c.width_val <= LIMIT {
+                        true -> max_u64(ceil_px64(c.width_val), c.min_w),
+                        false -> raw_max
+                    };
+                    let c_max: u64 = clamp_sub(eff_max_raw, inner_gaps);
+                    let cur_min: u64 = span_sum_min(@cols[..], c.col, c.col + c.colspan, 0);
+                    match cur_min < c_min && c_min <= LIMIT {
+                        true -> {
+                            let def_px: u64 = (c_min - cur_min) / 64;
+                            add_even_min(cols, c.col, c.col + c.colspan, def_px / c.colspan, def_px % c.colspan, c.col);
+                        },
+                        false -> {}
+                    };
+                    let cur_max: u64 = span_sum_max(@cols[..], c.col, c.col + c.colspan, 0);
+                    match cur_max < c_max && c_max <= LIMIT {
+                        true -> {
+                            let def_px: u64 = (c_max - cur_max) / 64;
+                            add_even_max(cols, c.col, c.col + c.colspan, def_px / c.colspan, def_px % c.colspan, c.col);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> aggregate_spanning_cells(cols, col_count, cells, cell_count, h_spacing, idx + 1),
+        false -> {}
+    }
+}
+
+machine copy_min_to_width(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    idx: u64
+)
+    requires col_count <= cols.length, idx <= col_count
+    terminates by col_count - idx
+    reaches none
+{
+    let more: bool8 = idx < col_count;
+    match more {
+        true -> {
+            cols[idx].width = cols[idx].min_w;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_min_to_width(cols, col_count, idx + 1),
+        false -> {}
+    }
+}
+
+machine copy_max_to_width(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    idx: u64
+)
+    requires col_count <= cols.length, idx <= col_count
+    terminates by col_count - idx
+    reaches none
+{
+    let more: bool8 = idx < col_count;
+    match more {
+        true -> {
+            cols[idx].width = cols[idx].max_w;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_max_to_width(cols, col_count, idx + 1),
+        false -> {}
+    }
+}
+
+machine interpolate_cols(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    extra_px: u64,
+    diff_px: u64,
+    idx: u64,
+    given_px: u64
+) -> u64
+    requires col_count <= cols.length, idx <= col_count, extra_px <= 33554431, diff_px > 0, given_px <= extra_px
+    ensures result <= extra_px
+    terminates by col_count - idx
+    reaches none
+{
+    let res: u64 = match idx == col_count {
+        true -> given_px,
+        false -> {
+            let c_min: u64 = cols[idx].min_w;
+            let c_max: u64 = cols[idx].max_w;
+            let span_px: u64 = match c_max > c_min && c_max <= LIMIT {
+                true -> (c_max - c_min) / 64,
+                false -> 0
+            };
+            let share_raw: u64 = match span_px == 0 {
+                true -> 0,
+                false -> (extra_px * span_px) / diff_px
+            };
+            let remain: u64 = extra_px - given_px;
+            let share: u64 = min_u64(share_raw, min_u64(span_px, remain));
+            let add: u64 = share * 64;
+            cols[idx].width = match c_min <= LIMIT - add {
+                true -> c_min + add,
+                false -> LIMIT
+            };
+            interpolate_cols(cols, col_count, extra_px, diff_px, idx + 1, given_px + share)
+        }
+    };
+    res
+}
+
+machine give_interp_remainder(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    rem_px: u64,
+    idx: u64
+)
+    requires col_count <= cols.length, idx <= col_count
+    terminates by col_count - idx
+    reaches none
+{
+    let more: bool8 = idx < col_count && rem_px > 0;
+    let next_rem: u64 = match more {
+        true ->
+            match cols[idx].width < cols[idx].max_w && cols[idx].width <= LIMIT - 64 {
+                true -> {
+                    cols[idx].width = cols[idx].width + 64;
+                    rem_px - 1
+                },
+                false -> rem_px
+            },
+        false -> rem_px
+    };
+    transition more {
+        true -> give_interp_remainder(cols, col_count, next_rem, idx + 1),
+        false -> {}
+    }
+}
+
+machine sum_eligible_max_px(
+    cols: @[ColInfo],
+    col_count: u64,
+    only_auto: bool8,
+    idx: u64,
+    acc: u64
+) -> u64
+    requires col_count <= cols.length, col_count <= MAX_COLS, idx <= col_count, acc <= 536870912
+    terminates by col_count - idx
+    reaches none
+{
+    let res: u64 = match idx == col_count {
+        true -> acc,
+        false -> {
+            let eligible: bool8 = !only_auto || !cols[idx].has_fixed;
+            let add: u64 = match eligible && cols[idx].max_w <= LIMIT {
+                true -> cols[idx].max_w / 64,
+                false -> 0
+            };
+            let next_acc: u64 = match acc <= 536870912 - add {
+                true -> acc + add,
+                false -> 536870912
+            };
+            sum_eligible_max_px(cols, col_count, only_auto, idx + 1, next_acc)
+        }
+    };
+    res
+}
+
+machine distribute_extra_proportional(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    only_auto: bool8,
+    extra_px: u64,
+    weight_sum: u64,
+    idx: u64,
+    given_px: u64
+) -> u64
+    requires col_count <= cols.length, idx <= col_count, extra_px <= 33554431, weight_sum > 0, given_px <= extra_px
+    ensures result <= extra_px
+    terminates by col_count - idx
+    reaches none
+{
+    let res: u64 = match idx == col_count {
+        true -> given_px,
+        false -> {
+            let eligible: bool8 = !only_auto || !cols[idx].has_fixed;
+            let w_px: u64 = match eligible && cols[idx].max_w <= LIMIT {
+                true -> cols[idx].max_w / 64,
+                false -> 0
+            };
+            let share_raw: u64 = match w_px == 0 {
+                true -> 0,
+                false -> (extra_px * w_px) / weight_sum
+            };
+            let share: u64 = min_u64(share_raw, extra_px - given_px);
+            let add: u64 = share * 64;
+            cols[idx].width = match cols[idx].width <= LIMIT - add {
+                true -> cols[idx].width + add,
+                false -> LIMIT
+            };
+            distribute_extra_proportional(cols, col_count, only_auto, extra_px, weight_sum, idx + 1, given_px + share)
+        }
+    };
+    res
+}
+
+machine give_extra_remainder(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    only_auto: bool8,
+    rem_px: u64,
+    idx: u64
+)
+    requires col_count <= cols.length, idx <= col_count
+    terminates by col_count - idx
+    reaches none
+{
+    let more: bool8 = idx < col_count && rem_px > 0;
+    let next_rem: u64 = match more {
+        true -> {
+            let eligible: bool8 = !only_auto || !cols[idx].has_fixed;
+            match eligible && cols[idx].width <= LIMIT - 64 {
+                true -> {
+                    cols[idx].width = cols[idx].width + 64;
+                    rem_px - 1
+                },
+                false -> rem_px
+            }
+        },
+        false -> rem_px
+    };
+    transition more {
+        true -> give_extra_remainder(cols, col_count, only_auto, next_rem, idx + 1),
+        false -> {}
+    }
+}
+
+machine distribute_extra_even(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    only_auto: bool8,
+    base_px: u64,
+    rem_px: u64,
+    idx: u64,
+    seen: u64
+)
+    requires col_count <= cols.length, col_count <= MAX_COLS, idx <= col_count, seen <= idx, base_px <= 33554431
+    terminates by col_count - idx
+    reaches none
+{
+    let more: bool8 = idx < col_count;
+    let next_seen: u64 = match more {
+        true -> {
+            let eligible: bool8 = !only_auto || !cols[idx].has_fixed;
+            match eligible {
+                false -> seen,
+                true -> {
+                    let extra: u64 = match seen < rem_px {
+                        true -> 1,
+                        false -> 0
+                    };
+                    let add: u64 = match base_px <= 33554431 - extra {
+                        true -> (base_px + extra) * 64,
+                        false -> LIMIT
+                    };
+                    cols[idx].width = match cols[idx].width <= LIMIT - add {
+                        true -> cols[idx].width + add,
+                        false -> LIMIT
+                    };
+                    seen + 1
+                }
+            }
+        },
+        false -> seen
+    };
+    transition more {
+        true -> distribute_extra_even(cols, col_count, only_auto, base_px, rem_px, idx + 1, next_seen),
+        false -> {}
+    }
+}
+
+public machine size_columns_auto(
+    cols: @mutable [ColInfo],
+    col_count: u64,
+    cells: @[Cell],
+    cell_count: u64,
+    has_definite_w: bool8,
+    definite_inner_w: u64,
+    avail_inner_w: u64,
+    min_inner_w: u64,
+    has_max_w: bool8,
+    max_inner_w: u64,
+    h_spacing: u64
+) -> ColSizeResult
+    requires col_count <= cols.length, col_count <= MAX_COLS, cell_count <= cells.length, definite_inner_w <= LIMIT, avail_inner_w <= LIMIT, min_inner_w <= LIMIT, max_inner_w <= LIMIT, h_spacing <= LIMIT
+    reaches none
+{
+    let res: ColSizeResult = match {
+        col_count == 0 -> {
+            let empty_w: u64 = match has_definite_w {
+                true -> definite_inner_w,
+                false -> min_inner_w
+            };
+            ColSizeResult { ok: true, inner_width: empty_w }
+        },
+        h_spacing > LIMIT / (MAX_COLS + 1) -> ColSizeResult { ok: false, inner_width: 0 },
+        _ -> {
+            let h_gaps: u64 = (col_count + 1) * h_spacing;
+            let def_cols_w: u64 = clamp_sub(definite_inner_w, h_gaps);
+            aggregate_single_cells(cols, col_count, cells, cell_count, has_definite_w, def_cols_w, 0);
+            aggregate_spanning_cells(cols, col_count, cells, cell_count, h_spacing, 0);
+            let sum_min: u64 = span_sum_min(@cols[..], 0, col_count, 0);
+            let sum_max: u64 = span_sum_max(@cols[..], 0, col_count, 0);
+            match sum_min > LIMIT || sum_max > LIMIT || sum_min > LIMIT - h_gaps || sum_max > LIMIT - h_gaps {
+                true -> ColSizeResult { ok: false, inner_width: 0 },
+                false -> {
+                    let min_table: u64 = sum_min + h_gaps;
+                    let max_table: u64 = sum_max + h_gaps;
+                    let raw_target: u64 = match has_definite_w {
+                        true -> max_u64(definite_inner_w, min_table),
+                        false -> {
+                            // Shrink-to-fit: min(max(min_table, avail_inner_w), max_table)
+                            let stf: u64 = min_u64(max_u64(min_table, avail_inner_w), max_table);
+                            let capped: u64 = match has_max_w && stf > max_inner_w {
+                                true -> max_inner_w,
+                                false -> stf
+                            };
+                            max_u64(max_u64(capped, min_inner_w), min_table)
+                        }
+                    };
+                    let target_inner: u64 = match raw_target <= LIMIT {
+                        true -> ceil_px64(raw_target),
+                        false -> LIMIT
+                    };
+                    let avail_cols: u64 = clamp_sub(target_inner, h_gaps);
+                    match {
+                        avail_cols <= sum_min -> {
+                            copy_min_to_width(cols, col_count, 0);
+                        },
+                        avail_cols <= sum_max && sum_max > sum_min -> {
+                            let extra_px: u64 = (avail_cols - sum_min) / 64;
+                            let diff_px: u64 = (sum_max - sum_min) / 64;
+                            match diff_px > 0 {
+                                true -> {
+                                    let given: u64 = interpolate_cols(cols, col_count, extra_px, diff_px, 0, 0);
+                                    match extra_px > given {
+                                        true -> {
+                                            give_interp_remainder(cols, col_count, extra_px - given, 0);
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {
+                                    copy_min_to_width(cols, col_count, 0);
+                                }
+                            };
+                        },
+                        _ -> {
+                            copy_max_to_width(cols, col_count, 0);
+                            let extra_px: u64 = (avail_cols - sum_max) / 64;
+                            let auto_cnt: u64 = count_auto_cols(@cols[..], col_count, 0, 0);
+                            let only_auto: bool8 = auto_cnt > 0 && auto_cnt < col_count;
+                            let elig_cnt: u64 = match only_auto {
+                                true -> auto_cnt,
+                                false -> col_count
+                            };
+                            let w_sum: u64 = sum_eligible_max_px(@cols[..], col_count, only_auto, 0, 0);
+                            match w_sum > 0 {
+                                true -> {
+                                    let given: u64 = distribute_extra_proportional(cols, col_count, only_auto, extra_px, w_sum, 0, 0);
+                                    match extra_px > given {
+                                        true -> {
+                                            give_extra_remainder(cols, col_count, only_auto, extra_px - given, 0);
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {
+                                    distribute_extra_even(cols, col_count, only_auto, extra_px / elig_cnt, extra_px % elig_cnt, 0, 0);
+                                }
+                            };
+                        }
+                    };
+                    assign_col_positions(cols, col_count, h_spacing, 0, h_spacing)
+                }
+            }
+        }
+    };
+    res
+}
+
+// --- Row Height Sizing (CSS 2.2 section 17.5.3) ---
+
+machine init_row_heights(
+    rows: @mutable [RowInfo],
+    row_count: u64,
+    idx: u64
+)
+    requires row_count <= rows.length, idx <= row_count
+    terminates by row_count - idx
+    reaches none
+{
+    let more: bool8 = idx < row_count;
+    match more {
+        true -> {
+            let eh: u64 = rows[idx].explicit_h;
+            rows[idx].height = match eh <= LIMIT {
+                true -> ceil_px64(eh),
+                false -> LIMIT
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> init_row_heights(rows, row_count, idx + 1),
+        false -> {}
+    }
+}
+
+machine apply_single_row_cells(
+    rows: @mutable [RowInfo],
+    row_count: u64,
+    cells: @[Cell],
+    cell_count: u64,
+    idx: u64
+)
+    requires row_count <= rows.length, cell_count <= cells.length, idx <= cell_count
+    terminates by cell_count - idx
+    reaches none
+{
+    let more: bool8 = idx < cell_count;
+    match more {
+        true -> {
+            let c: Cell = cells[idx];
+            match c.rowspan == 1 && c.row < row_count {
+                true -> {
+                    let raw_need: u64 = max_u64(c.explicit_h, c.intrinsic_h);
+                    let need: u64 = match raw_need <= LIMIT {
+                        true -> ceil_px64(raw_need),
+                        false -> LIMIT
+                    };
+                    rows[c.row].height = max_u64(rows[c.row].height, need);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> apply_single_row_cells(rows, row_count, cells, cell_count, idx + 1),
+        false -> {}
+    }
+}
+
+machine add_even_row_height(
+    rows: @mutable [RowInfo],
+    start: u64,
+    stop: u64,
+    base_px: u64,
+    rem_px: u64,
+    idx: u64
+)
+    requires start <= idx, idx <= stop, stop <= rows.length, base_px <= 33554431
+    terminates by stop - idx
+    reaches none
+{
+    let more: bool8 = idx < stop;
+    match more {
+        true -> {
+            let offset: u64 = idx - start;
+            let extra: u64 = match offset < rem_px {
+                true -> 1,
+                false -> 0
+            };
+            let add: u64 = match base_px <= 33554431 - extra {
+                true -> (base_px + extra) * 64,
+                false -> LIMIT
+            };
+            rows[idx].height = match rows[idx].height <= LIMIT - add {
+                true -> rows[idx].height + add,
+                false -> LIMIT
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> add_even_row_height(rows, start, stop, base_px, rem_px, idx + 1),
+        false -> {}
+    }
+}
+
+machine apply_spanning_row_cells(
+    rows: @mutable [RowInfo],
+    row_count: u64,
+    cells: @[Cell],
+    cell_count: u64,
+    v_spacing: u64,
+    idx: u64
+)
+    requires row_count <= rows.length, cell_count <= cells.length, idx <= cell_count, v_spacing <= LIMIT
+    terminates by cell_count - idx
+    reaches none
+{
+    let more: bool8 = idx < cell_count;
+    match more {
+        true -> {
+            let c: Cell = cells[idx];
+            match c.rowspan > 1 && c.row < row_count && c.rowspan <= row_count - c.row {
+                true -> {
+                    let raw_need: u64 = max_u64(c.explicit_h, c.intrinsic_h);
+                    let need: u64 = match raw_need <= LIMIT {
+                        true -> ceil_px64(raw_need),
+                        false -> LIMIT
+                    };
+                    let cur: u64 = span_row_height(@rows[..], row_count, c.row, c.rowspan, v_spacing);
+                    match cur < need {
+                        true -> {
+                            let def_px: u64 = (need - cur) / 64;
+                            add_even_row_height(rows, c.row, c.row + c.rowspan, def_px / c.rowspan, def_px % c.rowspan, c.row);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> apply_spanning_row_cells(rows, row_count, cells, cell_count, v_spacing, idx + 1),
+        false -> {}
+    }
+}
+
+machine assign_row_positions(
+    rows: @mutable [RowInfo],
+    row_count: u64,
+    v_spacing: u64,
+    idx: u64,
+    cursor: u64
+) -> RowSizeResult
+    requires row_count <= rows.length, idx <= row_count, v_spacing <= LIMIT, cursor <= LIMIT
+    terminates by row_count - idx
+    reaches none
+{
+    let res: RowSizeResult = match idx == row_count {
+        true -> RowSizeResult { ok: true, inner_height: cursor },
+        false -> {
+            let h: u64 = rows[idx].height;
+            match h > LIMIT || cursor > LIMIT - h || cursor + h > LIMIT - v_spacing {
+                true -> RowSizeResult { ok: false, inner_height: 0 },
+                false -> {
+                    rows[idx].y = cursor;
+                    assign_row_positions(rows, row_count, v_spacing, idx + 1, cursor + h + v_spacing)
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine size_rows(
+    rows: @mutable [RowInfo],
+    row_count: u64,
+    cells: @[Cell],
+    cell_count: u64,
+    has_definite_h: bool8,
+    definite_inner_h: u64,
+    v_spacing: u64
+) -> RowSizeResult
+    requires row_count <= rows.length, row_count <= MAX_ROWS, cell_count <= cells.length, definite_inner_h <= LIMIT, v_spacing <= LIMIT
+    reaches none
+{
+    let res: RowSizeResult = match {
+        row_count == 0 -> {
+            let empty_h: u64 = match has_definite_h {
+                true -> definite_inner_h,
+                false -> 0
+            };
+            RowSizeResult { ok: true, inner_height: empty_h }
+        },
+        v_spacing > LIMIT / (MAX_ROWS + 1) -> RowSizeResult { ok: false, inner_height: 0 },
+        _ -> {
+            init_row_heights(rows, row_count, 0);
+            apply_single_row_cells(rows, row_count, cells, cell_count, 0);
+            apply_spanning_row_cells(rows, row_count, cells, cell_count, v_spacing, 0);
+            let sum_h: u64 = span_row_height(@rows[..], row_count, 0, row_count, v_spacing);
+            match sum_h > LIMIT || sum_h > LIMIT - 2 * v_spacing {
+                true -> RowSizeResult { ok: false, inner_height: 0 },
+                false -> {
+                    let cur_total: u64 = sum_h + 2 * v_spacing;
+                    match has_definite_h && definite_inner_h > cur_total {
+                        true -> {
+                            let extra_px: u64 = (definite_inner_h - cur_total) / 64;
+                            add_even_row_height(rows, 0, row_count, extra_px / row_count, extra_px % row_count, 0);
+                        },
+                        false -> {}
+                    };
+                    assign_row_positions(rows, row_count, v_spacing, 0, v_spacing)
+                }
+            }
+        }
+    };
+    res
+}
+
+// Compute pixel-aligned vertical content shift inside a table cell (CSS 2.2 section 17.5.3).
+public machine valign_offset(
+    inner_h: u64,
+    content_h: u64,
+    valign: u8
+) -> u64
+    requires inner_h <= LIMIT, content_h <= LIMIT
+    ensures result <= inner_h
+    reaches none
+{
+    let slack: u64 = clamp_sub(inner_h, content_h);
+    let raw: u64 = match valign {
+        2 ->
+            match slack <= LIMIT - 64 {
+                true -> ((slack + 64) / 128) * 64,
+                false -> (slack / 128) * 64
+            }, // middle (round half-up to match Blink)
+        3 -> (slack / 64) * 64, // bottom
+        _ -> 0 // top or baseline
+    };
+    min_u64(raw, inner_h)
+}

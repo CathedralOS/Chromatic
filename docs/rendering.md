@@ -1084,7 +1084,9 @@ properties are `color`, `background-color`, single-color `background`, `width`,
 side longhands), `padding` (and side longhands), `box-sizing`, solid `border`
 (and side/component longhands), `overflow` (`visible`, `hidden`, `clip`),
 `position` (`static`, `relative`, `absolute`, `fixed`), `top`/`right`/`bottom`/`left`/`inset`,
-`z-index`, `display` (`none`, `block`, `flex`, `grid`), single-line and multi-line Flexbox
+`z-index`, `display` (`none`, `block`, `inline-block`, `flex`, `grid`, `table`,
+`table-row-group`, `table-header-group`, `table-footer-group`, `table-row`,
+`table-cell`), single-line and multi-line Flexbox
 properties (`flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`,
 `align-content`, `align-items`, `align-self`, `order`, `gap`, `row-gap`,
 `column-gap`, `flex-grow`, `flex-shrink`, `flex-basis`, `flex`), CSS Grid Level 1
@@ -1092,6 +1094,19 @@ properties (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
 `grid-auto-columns`, `grid-auto-flow`, `grid-column-start`, `grid-column-end`,
 `grid-row-start`, `grid-row-end`, `grid-column`, `grid-row`, `grid-area`,
 `justify-items`, `justify-self`, `place-items`, `place-self`, `place-content`),
+CSS 2.2 §17 / CSS Tables 3 properties (`table-layout: auto | fixed`,
+`border-collapse: separate`, `border-spacing` 1- or 2-value non-negative lengths,
+HTML UA defaults for `table`/`thead`/`tbody`/`tfoot`/`tr`/`td`/`th`, `colspan`/
+`rowspan` slot placement with section-boundary clamping, visual `thead`/`tbody`/
+`tfoot` section ordering and CSS 2.2 §17.5.1 background layering behind cells,
+cell `vertical-align: top | middle | bottom | baseline`, shrink-to-fit `margin: auto`
+centering, and fixed/auto column & row distribution in
+[table.omg](../source/subsystems/layout/table.omg),
+[blocks.omg](../source/subsystems/layout/blocks.omg), and
+[raster.omg](../source/subsystems/graphics/raster.omg); `border-collapse: collapse`,
+`display: inline-table`, `<caption>`, `<colgroup>`/`<col>`, `colspan="0"`/`rowspan="0"`,
+orphan internal table parts outside a table, and nested `width: auto` tables inside
+`width: auto` cells fail closed with exit 65),
 and CSS Custom Properties (`--*` declarations and
 `var()` substitution with fallbacks, computed-value inheritance, cycle
 detection, and invalid-at-computed-value-time `unset` semantics per CSS
