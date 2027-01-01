@@ -822,6 +822,92 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 65)
         self.assertEqual(refused.stdout, b"")
 
+    def test_text_decoration_and_white_space(self):
+        def paint_ahem(html):
+            result = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
+                         input=(DOCTYPE + html).encode(), stdout=PIPE, timeout=10)
+            result.check_returncode()
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(buf, x, y):
+            o = (y * WIDTH + x) * 3
+            return buf[o:o + 3]
+
+        # Multi-line centered underline + overline + line-through with line-height:2 (0-pixel-diff vs Chrome 158)
+        deco = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            ".m{width:100px;line-height:2;text-align:center;"
+            "text-decoration:underline overline line-through;text-decoration-color:#f00;text-decoration-skip-ink:none}"
+            ".p{text-decoration:line-through solid #00f;width:100px}"
+            ".c{color:#080}"
+            ".ib{display:inline-block;color:#080}"
+            "</style>"
+            "<div class='m'>X X XX</div>"
+            "<div class='p'><div class='c'>p p</div></div>"
+            "<div class='p'><div class='ib'>p p</div></div>"
+        )
+        # Line 1 ("X X" at x=20..80, glyph_top=10):
+        self.assertEqual(px(deco, 25, 8), RED)          # overline at top-2..top
+        self.assertEqual(px(deco, 25, 10), b"\x00\x00\x00")  # black X glyph
+        self.assertEqual(px(deco, 25, 20), RED)         # line-through OVER glyph
+        self.assertEqual(px(deco, 25, 27), b"\x00\x00\x00")  # glyph OVER underline
+        self.assertEqual(px(deco, 50, 27), RED)         # underline visible in gap between X's
+        # Line 2 ("XX" at x=30..70, glyph_top=50):
+        self.assertEqual(px(deco, 35, 48), RED)         # overline
+        self.assertEqual(px(deco, 35, 60), RED)         # line-through over glyph
+        # Propagated blue line-through at y=80..100 (glyph_top=80 -> line-through at y=90):
+        self.assertEqual(px(deco, 10, 90), BLUE)
+        self.assertEqual(px(deco, 10, 97), b"\x00\x88\x00")  # green p descender (#080 -> #008800)
+        # Stopped at inline-block (y=100..120 -> y=110 stays white):
+        self.assertEqual(px(deco, 10, 110), WHITE)
+
+        # white-space: nowrap, pre, pre-wrap, pre-line, and inline-block shrink-to-fit
+        ws = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            ".nw{white-space:nowrap;width:40px}"
+            ".pre{white-space:pre;width:100px}"
+            ".pw{white-space:pre-wrap;width:60px}"
+            ".pl{white-space:pre-line;width:100px}"
+            ".ib{display:inline-block;white-space:nowrap;background:#0f0}"
+            "</style>"
+            "<div class='nw'>xx yy</div>"
+            "<div class='pre'>  a\n\nb</div>"
+            "<div class='pw'>  a  b</div>"
+            "<div class='pl'>  a   b  \n  c  </div>"
+            "<div style='width:120px'><div class='ib'>a b c</div></div>"
+        )
+        # nowrap: "xx yy" stays on line y=0..20 (yy starts at x=60)
+        self.assertEqual(px(ws, 65, 5), b"\x00\x00\x00")
+        # pre: "  a\n\nb" -> a at (40,20), blank line at y=40, b at (0,60)
+        self.assertEqual(px(ws, 10, 25), WHITE)
+        self.assertEqual(px(ws, 45, 25), b"\x00\x00\x00")
+        self.assertEqual(px(ws, 10, 45), WHITE)
+        self.assertEqual(px(ws, 10, 65), b"\x00\x00\x00")
+        # pre-wrap: "  a  b" in 60px -> a at (40,80), b wraps to (0,100)
+        self.assertEqual(px(ws, 45, 85), b"\x00\x00\x00")
+        self.assertEqual(px(ws, 10, 105), b"\x00\x00\x00")
+        # pre-line: "  a   b  \n  c  " -> a at (0,120), b at (40,120), c at (0,140)
+        self.assertEqual(px(ws, 5, 125), b"\x00\x00\x00")
+        self.assertEqual(px(ws, 45, 125), b"\x00\x00\x00")
+        self.assertEqual(px(ws, 5, 145), b"\x00\x00\x00")
+        # inline-block with white-space:nowrap shrinks to full 100px width (green bg at x=95, white at x=105)
+        self.assertEqual(px(ws, 95, 165), b"\x00\x00\x00")
+        self.assertEqual(px(ws, 105, 165), WHITE)
+
+        # Fail-closed refusals -> exit 65, zero output
+        for bad in [
+            "<div style='font:20px/20px Ahem;white-space:break-spaces'>a</div>",
+            "<div style='font:20px/20px Ahem;text-decoration:wavy underline'>a</div>",
+            "<div style='font:20px/20px Ahem;text-decoration:underline underline'>a</div>",
+            "<div style='font:20px/20px Ahem;white-space:pre'>a\tb</div>",
+        ]:
+            refused = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
+                          input=(DOCTYPE + bad).encode(), stdout=PIPE, timeout=10)
+            self.assertEqual(refused.returncode, 65)
+            self.assertEqual(refused.stdout, b"")
+
 
 if __name__ == "__main__":
     unittest.main()

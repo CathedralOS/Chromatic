@@ -2281,6 +2281,122 @@ machine ink(
     ok
 }
 
+machine deco_line_end(
+    glyphs: @[|lines|::Glyph],
+    line_y: u64,
+    i: u64
+) -> u64
+    requires i <= glyphs.length
+    ensures i <= result, result <= glyphs.length
+    terminates by glyphs.length - i
+    reaches none
+{
+    transition {
+        i == glyphs.length || glyphs[i].y != line_y -> i,
+        _ -> deco_line_end(glyphs, line_y, i + 1)
+    }
+}
+
+// Paint CSS Text Decoration 3 lines for 20px Ahem runs using Blink/Chrome metrics:
+// thickness 2px; overline at [top - 2, top) and underline at [top + 17, top + 19)
+// painted under glyphs; line-through at [top + 10, top + 12) painted over glyphs.
+machine paint_ahem_decorations(
+    glyphs: @[|lines|::Glyph],
+    box: |blocks|::Box,
+    style: |declarations|::Style,
+    over_pass: bool8,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    i: u64
+) -> bool8
+    requires i <= glyphs.length
+    terminates by glyphs.length - i
+    reaches none
+{
+    let active: bool8 = match over_pass {
+        true -> style.deco_line_through,
+        false -> style.deco_underline || style.deco_overline
+    };
+    let ok: bool8 = match {
+        !active || i == glyphs.length -> true,
+        _ -> {
+            let stop: u64 = deco_line_end(glyphs, glyphs[i].y, i + 1);
+            let last_idx: u64 = stop - 1;
+            match {
+                box.content_x > 2147483647 || box.content_y > 2147483647 -> false,
+                glyphs[i].x > 2147483647 || glyphs[i].y > 2147483647 || glyphs[last_idx].x > 2147483647 -> false,
+                _ -> {
+                    let x0: u64 = (box.content_x + glyphs[i].x) / 64;
+                    let x1: u64 = (box.content_x + glyphs[last_idx].x + |lines|::ADVANCE) / 64;
+                    let glyph_top: u64 = (box.content_y + glyphs[i].y) / 64;
+                    let line_ok: bool8 = match over_pass {
+                        true -> fill_clipped(pixels, width, height, x0, glyph_top + 10, x1, glyph_top + 12, box.content_clip, style.deco_line_through_color),
+                        false -> {
+                            let over_ok: bool8 = match !style.deco_overline || glyph_top == 0 {
+                                true -> true,
+                                false -> {
+                                    let ov_top: u64 = match glyph_top >= 2 {
+                                        true -> glyph_top - 2,
+                                        false -> 0
+                                    };
+                                    fill_clipped(pixels, width, height, x0, ov_top, x1, glyph_top, box.content_clip, style.deco_overline_color)
+                                }
+                            };
+                            match !over_ok {
+                                true -> false,
+                                false ->
+                                    match !style.deco_underline {
+                                        true -> true,
+                                        false ->
+                                            fill_clipped(
+                                                pixels,
+                                                width,
+                                                height,
+                                                x0,
+                                                glyph_top + 17,
+                                                x1,
+                                                glyph_top + 19,
+                                                box.content_clip,
+                                                style.deco_underline_color
+                                            )
+                                    }
+                            }
+                        }
+                    };
+                    match line_ok {
+                        false -> false,
+                        true -> paint_ahem_decorations(glyphs, box, style, over_pass, pixels, width, height, stop)
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine paint_ahem_run(
+    glyphs: @[|lines|::Glyph],
+    box: |blocks|::Box,
+    style: |declarations|::Style,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64
+) -> bool8
+    reaches none
+{
+    let under_ok: bool8 = paint_ahem_decorations(glyphs, box, style, false, pixels, width, height, 0);
+    let ink_ok: bool8 = match under_ok {
+        true -> ink(glyphs, box, style.foreground, pixels, width, height, 0),
+        false -> false
+    };
+    let ok: bool8 = match ink_ok {
+        true -> paint_ahem_decorations(glyphs, box, style, true, pixels, width, height, 0),
+        false -> false
+    };
+    ok
+}
+
 // Paint in-flow text in document order after normal-flow backgrounds.
 // Overflow is clipped to any active ancestor or self padding-box clip
 // and the viewport.
@@ -2307,7 +2423,7 @@ machine runs(
                 box.glyph_start > box.glyph_end || box.glyph_end > glyphs.length -> false,
                 box.glyph_start == box.glyph_end -> runs(styles, boxes, glyphs, pixels, width, height, styles[id].next, remaining - 1),
                 !box.visible || !(styles[id].style.face in |declarations|::Face::Ahem) -> false,
-                !ink(@glyphs[box.glyph_start..box.glyph_end], box, styles[id].style.foreground, pixels, width, height, 0) -> false,
+                !paint_ahem_run(@glyphs[box.glyph_start..box.glyph_end], box, styles[id].style, pixels, width, height) -> false,
                 _ -> runs(styles, boxes, glyphs, pixels, width, height, styles[id].next, remaining - 1)
             }
         }
@@ -2524,7 +2640,7 @@ public machine paint_ahem_box(
                 box.glyph_start > box.glyph_end || box.glyph_end > glyphs.length -> false,
                 box.glyph_start == box.glyph_end -> true,
                 !box.visible || !(styles[id].style.face in |declarations|::Face::Ahem) -> false,
-                _ -> ink(@glyphs[box.glyph_start..box.glyph_end], box, styles[id].style.foreground, pixels, width, height, 0)
+                _ -> paint_ahem_run(@glyphs[box.glyph_start..box.glyph_end], box, styles[id].style, pixels, width, height)
             }
         }
     };
