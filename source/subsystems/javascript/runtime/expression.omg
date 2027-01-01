@@ -3120,7 +3120,7 @@ machine is_constructible_builtin(
 ) -> bool8
     reaches none
 {
-    kind == |primitive|::BUILTIN_OBJECT || kind == |primitive|::BUILTIN_ARRAY || kind == |primitive|::BUILTIN_REGEXP
+    kind == |primitive|::BUILTIN_OBJECT || kind == |primitive|::BUILTIN_ARRAY || kind == |primitive|::BUILTIN_REGEXP || |primitive|::is_builtin_error_ctor(kind)
 }
 
 machine dispatch_call_step(
@@ -3352,9 +3352,26 @@ machine dispatch_call_step(
                 |primitive|::Value::Builtin { kind as bk } ->
                     match is_super {
                         true ->
-                            match bk == |primitive|::BUILTIN_OBJECT {
-                                false -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                                true -> {
+                            match {
+                                |primitive|::is_builtin_error_ctor(bk) -> {
+                                    $call_arg_count = arg_base;
+                                    let owner: u64 = |bindings|::this_owner(env);
+                                    let nt_proto: |heap|::Proto = match |bindings|::read_super_nt_proto(env) {
+                                        |heap|::ProtoResult::Ready { proto } -> proto,
+                                        |heap|::ProtoResult::Unsupported -> |heap|::builtin_ctor_proto(bk)
+                                    };
+                                    match |builtins|::construct_error_with_proto(env, env_units, nt_proto, @call_args[arg_base..arg_base + argc]) {
+                                        |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit },
+                                        |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        |builtins|::CallResult::Value { value as inst } ->
+                                            match |bindings|::complete_super_this(env, owner, inst) {
+                                                |bindings|::Outcome::Ready -> Step::Return { value: inst },
+                                                |bindings|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                |bindings|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                                            }
+                                    }
+                                },
+                                bk == |primitive|::BUILTIN_OBJECT -> {
                                     $call_arg_count = arg_base;
                                     let owner: u64 = |bindings|::this_owner(env);
                                     let nt_proto: |heap|::Proto = match |bindings|::read_super_nt_proto(env) {
@@ -3386,7 +3403,8 @@ machine dispatch_call_step(
                                                 }
                                             }
                                     }
-                                }
+                                },
+                                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
                             },
                         false ->
                             match is_constructible_builtin(bk) && !(builtin in |builtins|::BuiltinKind::None) {
@@ -3825,7 +3843,7 @@ public machine evaluate_class_def(
                         |primitive|::Value::Null -> true,
                         |primitive|::Value::Function { pc as _, env_id as _, id as sp_id } ->
                             !|heap|::func_is_arrow(@env.heap, sp_id) && !|heap|::func_is_method(@env.heap, sp_id) && !|heap|::func_is_bound(@env.heap, sp_id),
-                        |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_OBJECT,
+                        |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_OBJECT || |primitive|::is_builtin_error_ctor(kind),
                         _ -> false
                     }
             };
@@ -3837,7 +3855,7 @@ public machine evaluate_class_def(
                         false ->
                             match superclass_val {
                                 |primitive|::Value::Null -> |heap|::ProtoResult::Ready { proto: |heap|::Proto::Null },
-                                |primitive|::Value::Builtin { kind as _ } -> |heap|::ProtoResult::Ready { proto: |heap|::Proto::ObjectProto },
+                                |primitive|::Value::Builtin { kind } -> |heap|::ProtoResult::Ready { proto: |heap|::builtin_ctor_proto(kind) },
                                 |primitive|::Value::Function { .. } ->
                                     match |heap|::get_or_init_func_proto(@mutable env.heap, superclass_val) {
                                         |heap|::ReadResult::Value { value as sp_proto } -> |heap|::value_to_proto(sp_proto),
@@ -4066,6 +4084,48 @@ machine eval_instanceof(
                             Step::Return {
                                 value: |primitive|::Value::Boolean {
                                     flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::RegExpProto, left)
+                                }
+                            },
+                        90 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::ErrorProto, left)
+                                }
+                            },
+                        91 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::TypeErrorProto, left)
+                                }
+                            },
+                        92 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::RefErrorProto, left)
+                                }
+                            },
+                        93 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::RangeErrorProto, left)
+                                }
+                            },
+                        94 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::SyntaxErrorProto, left)
+                                }
+                            },
+                        95 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::URIErrorProto, left)
+                                }
+                            },
+                        96 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::EvalErrorProto, left)
                                 }
                             },
                         _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
@@ -7114,7 +7174,12 @@ machine resume<const Read: |text|::Decode>(
                                                 true -> limit,
                                                 false -> {
                                                     $cursor = base;
-                                                    deliver(|builtins|::read_builtin_prop(bk, @kbuf[..klen]), node.start)
+                                                    let stored: |primitive|::Value = |builtins|::read_builtin_prop(bk, @kbuf[..klen]);
+                                                    match |bindings|::restore_value_at(@env_units[..], stored, units, cursor) {
+                                                        |bindings|::ReadResult::Value { value as restored } -> Step::Return { value: restored },
+                                                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                        |bindings|::ReadResult::Limit -> limit
+                                                    }
                                                 }
                                             }
                                     }
@@ -8122,7 +8187,13 @@ machine resume<const Read: |text|::Decode>(
                                                         true -> limit,
                                                         false -> {
                                                             $cursor = base;
-                                                            deliver(|builtins|::read_builtin_prop(bk, @kbuf[..klen]), node.start)
+                                                            let stored: |primitive|::Value = |builtins|::read_builtin_prop(bk, @kbuf[..klen]);
+                                                            match |bindings|::restore_value_at(@env_units[..], stored, units, cursor) {
+                                                                |bindings|::ReadResult::Value { value as restored } -> Step::Return { value: restored },
+                                                                |bindings|::ReadResult::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                                |bindings|::ReadResult::Limit -> limit
+                                                            }
                                                         }
                                                     }
                                             }
@@ -8729,6 +8800,7 @@ public machine evaluate_in<const Read: |text|::Decode>(
     mutable env: |bindings|::Environment;
     |bindings|::init_global(@mutable env, scope);
     mutable env_units: [u16; 256];
+    |bindings|::init_builtin_strings(@mutable env, @mutable env_units[..]);
     evaluate_env::<Read>(@mutable env, @mutable env_units[..], source, nodes, frames, units)
 }
 

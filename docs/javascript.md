@@ -1120,6 +1120,26 @@ support nested ES6 array and object destructuring binding patterns:
   constructing a class method with `new`, reassigning non-writable `C.prototype`,
   and runtime `super` / `this` TDZ errors fail closed as `Unsupported`.
 
+### Error and NativeError objects
+
+- `Error`, `TypeError`, `ReferenceError`, `RangeError`, `SyntaxError`,
+  `URIError`, and `EvalError` constructors are callable both with and without
+  `new` per ECMA-262 §20.5:
+  - Prototype hierarchy: `Object.getPrototypeOf(NativeError) === Error`,
+    `Object.getPrototypeOf(Error) === Function.prototype`,
+    `Object.getPrototypeOf(NativeError.prototype) === Error.prototype`, and
+    `Object.getPrototypeOf(Error.prototype) === Object.prototype`.
+  - Own `message` (non-enumerable, created only when argument `0` is not
+    `undefined`), ES2022 `InstallErrorCause` (`{ cause }` non-enumerable own
+    property when present on an object options argument), prototype defaults
+    `.name` / `.message` / `.constructor`, and `Error.prototype.toString()`
+    per ECMA-262 §20.5.3.4 (failing closed as `Unsupported` on primitive `this`).
+  - Full ES6 `class CustomError extends Error` and `extends NativeError`
+    subclassing (both default derived constructors and explicit `super(...)`,
+    preserving `instanceof`, `super.toString()`, and `{ cause }`).
+  - `AggregateError`, `.stack` strings, and implicit engine-thrown runtime
+    exceptions (which still fail closed as `Unsupported`) remain outside scope.
+
 ## Verification
 
 Run the Script grammar cases with the `parser` profile.

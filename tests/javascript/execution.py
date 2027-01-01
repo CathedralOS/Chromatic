@@ -1951,6 +1951,70 @@ def controls():
         ("class A { m() {} } ({}) instanceof A.prototype.m", 24),
     ]:
         yield source, ["unsupported", offset]
+    # Error and NativeError constructors, prototypes, Error.prototype.toString, ES2022 cause, and subclassing
+    for source, text in [
+        ("new Error('boom').toString()", "Error: boom"),
+        ("Error('boom').toString()", "Error: boom"),
+        ("new Error().toString()", "Error"),
+        ("new Error(undefined).toString()", "Error"),
+        ("new Error('').toString()", "Error"),
+        ("new Error(42).toString()", "Error: 42"),
+        ("new Error(null).toString()", "Error: null"),
+        ("new TypeError('bad type').toString()", "TypeError: bad type"),
+        ("TypeError('no new').toString()", "TypeError: no new"),
+        ("new TypeError().toString()", "TypeError"),
+        ("new ReferenceError('missing').toString()", "ReferenceError: missing"),
+        ("new RangeError('bounds').toString()", "RangeError: bounds"),
+        ("new SyntaxError('parse').toString()", "SyntaxError: parse"),
+        ("new URIError('uri').toString()", "URIError: uri"),
+        ("new EvalError('eval').toString()", "EvalError: eval"),
+        ("Error.prototype.name + ',' + TypeError.prototype.name + ',' + ReferenceError.prototype.name + ',' + RangeError.prototype.name + ',' + SyntaxError.prototype.name + ',' + URIError.prototype.name + ',' + EvalError.prototype.name", "Error,TypeError,ReferenceError,RangeError,SyntaxError,URIError,EvalError"),
+        ("Error.prototype.toString.call({ name: 'Custom', message: 'hi' })", "Custom: hi"),
+        ("Error.prototype.toString.call({ name: '', message: 'only msg' })", "only msg"),
+        ("Error.prototype.toString.call({ name: 'OnlyName', message: '' })", "OnlyName"),
+        ("Error.prototype.toString.call({ name: '', message: '' })", ""),
+        ("Error.prototype.toString.call({})", "Error"),
+        ("Error.prototype.toString.call({ name: undefined, message: 'm' })", "Error: m"),
+        ("Error.prototype.toString.call({ name: 'N', message: undefined })", "N"),
+        ("Error.prototype.toString.call(Error.prototype)", "Error"),
+        ("Error.prototype.toString.call(TypeError.prototype)", "TypeError"),
+        ("let out = ''; try { throw new TypeError('bad input'); } catch (e) { if (e instanceof TypeError && e instanceof Error) { out = e.toString(); } } out", "TypeError: bad input"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, flag in [
+        ("typeof Error === 'function' && typeof Error.prototype === 'object' && typeof TypeError === 'function' && typeof TypeError.prototype === 'object'", "true"),
+        ("let e = new Error(); !Object.hasOwn(e, 'message') && !Object.hasOwn(e, 'name') && e.name === 'Error' && e.message === '' && ('message' in e) && ('name' in e)", "true"),
+        ("let e = new Error('hi'); Object.hasOwn(e, 'message') && !Object.hasOwn(e, 'name') && Object.keys(e).length === 0", "true"),
+        ("let e = new Error(undefined); !Object.hasOwn(e, 'message') && e.message === ''", "true"),
+        ("let e = new Error(''); Object.hasOwn(e, 'message') && e.message === ''", "true"),
+        ("let e = new TypeError('x'); (e instanceof TypeError) && (e instanceof Error) && (e instanceof Object) && !(e instanceof RangeError)", "true"),
+        ("let e = new RangeError('x'); (e instanceof RangeError) && (e instanceof Error) && !(e instanceof TypeError)", "true"),
+        ("let e = new ReferenceError('x'); (e instanceof ReferenceError) && (e instanceof Error)", "true"),
+        ("let e = new SyntaxError('x'); (e instanceof SyntaxError) && (e instanceof Error)", "true"),
+        ("let e = new URIError('x'); (e instanceof URIError) && (e instanceof Error)", "true"),
+        ("let e = new EvalError('x'); (e instanceof EvalError) && (e instanceof Error)", "true"),
+        ("Object.getPrototypeOf(Error) === Function.prototype && Object.getPrototypeOf(TypeError) === Error && Object.getPrototypeOf(RangeError) === Error && Object.getPrototypeOf(SyntaxError) === Error", "true"),
+        ("Object.getPrototypeOf(Error.prototype) === Object.prototype && Object.getPrototypeOf(TypeError.prototype) === Error.prototype && Object.getPrototypeOf(ReferenceError.prototype) === Error.prototype", "true"),
+        ("Error.prototype.constructor === Error && TypeError.prototype.constructor === TypeError && RangeError.prototype.constructor === RangeError", "true"),
+        ("Error.prototype.message === '' && TypeError.prototype.message === '' && Error.prototype.toString === TypeError.prototype.toString", "true"),
+        ("Error.prototype.isPrototypeOf(new TypeError('x')) && TypeError.prototype.isPrototypeOf(new TypeError('x')) && !RangeError.prototype.isPrototypeOf(new TypeError('x'))", "true"),
+        ("let root = new Error('root'); let e = new Error('outer', { cause: root }); Object.hasOwn(e, 'cause') && Object.keys(e).length === 0 && e.cause === root && e.cause.message === 'root'", "true"),
+        ("let e = new Error('m', { cause: undefined }); Object.hasOwn(e, 'cause') && e.cause === undefined", "true"),
+        ("let e = new Error('m', {}); !Object.hasOwn(e, 'cause')", "true"),
+        ("let e = new Error('m', 42); !Object.hasOwn(e, 'cause')", "true"),
+        ("class AppError extends Error {} let e = new AppError('failed'); (e instanceof AppError) && (e instanceof Error) && (Object.getPrototypeOf(AppError) === Error) && (e.toString() === 'Error: failed')", "true"),
+        ("class CustomErr extends TypeError { constructor(m, code) { super(m); this.name = 'CustomErr'; this.code = code; } fmt() { return '[' + this.code + '] ' + super.toString(); } } let e = new CustomErr('oops', 404); (e instanceof CustomErr) && (e instanceof TypeError) && (e instanceof Error) && e.fmt() === '[404] CustomErr: oops'", "true"),
+        ("class Sub1 extends Error {} class Sub2 extends Sub1 { tag() { return 'ok:' + this.message; } } let e = new Sub2('deep', { cause: 7 }); (e instanceof Sub2) && (e instanceof Sub1) && (e instanceof Error) && e.tag() === 'ok:deep' && e.cause === 7", "true"),
+    ]:
+        yield source, flag
+    for source, offset in [
+        ("Error.prototype.toString.call(null)", 29),
+        ("Error.prototype.toString.call(undefined)", 29),
+        ("Error.prototype.toString.call(42)", 29),
+        ("Error.prototype.toString.call('str')", 29),
+        ("Error.prototype.toString.call(true)", 29),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):
