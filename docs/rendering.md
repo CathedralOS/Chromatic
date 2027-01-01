@@ -310,7 +310,23 @@ Unsupported values (`full-width`, percentage `letter-spacing`/`word-spacing`,
 non-positive Ahem character advance, negative Ahem space advance or effective
 `text-indent`, fractional Ahem spacing/indent pixels, and non-zero
 `letter-spacing`/`word-spacing`/`text-indent` on DejaVu Sans runs fail closed
-with exit 65. CSS Sizing Level 4 `aspect-ratio` (`auto`, `<ratio>`, `auto <ratio>`,
+with exit 65. CSS Text Level 3 `overflow-wrap` (`normal`, `break-word`,
+`anywhere`), its legacy alias `word-wrap`, `word-break` (`normal`, `break-all`,
+`keep-all`, legacy `break-word`), and CSS Overflow Level 3 `text-overflow`
+(`clip`, `ellipsis`, non-inherited) are supported across cascade, inheritance,
+`var()`, and `@supports` ([declarations.omg](../source/subsystems/css/declarations.omg),
+[computed.omg](../source/subsystems/css/computed.omg)); Ahem layout applies
+emergency mid-word breaking (`overflow-wrap: break-word`/`anywhere`,
+`word-break: break-word`), character-boundary breaking (`word-break: break-all`),
+min-content width shrinking for `anywhere`/`break-all`/`word-break: break-word`
+(leaving `overflow-wrap: break-word` min-content unchanged per spec), and
+ellipsis truncation when `overflow-x` is not `visible` (preserving the first
+character on an overflowing line and matching WPT Ahem's 1em `U+2026` glyph in
+[lines.omg](../source/subsystems/layout/lines.omg) and
+[raster.omg](../source/subsystems/graphics/raster.omg)). Custom string or
+two-value `text-overflow`, unsupported keywords such as `word-break: auto-phrase`,
+and non-default wrapping/ellipsis settings on DejaVu Sans runs fail closed with
+exit 65. CSS Sizing Level 4 `aspect-ratio` (`auto`, `<ratio>`, `auto <ratio>`,
 `<ratio> auto`, `inherit`, `initial`, `unset`, `!important`, `var()`, and
 `@supports`, with fixed-point non-negative decimal ratios scaled by `10000` up
 to `10^9` and degenerate `0` ratios behaving as `auto`) is supported across
