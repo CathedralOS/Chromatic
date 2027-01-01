@@ -409,7 +409,7 @@ def controls():
     yield "throw missing; 3", ["unsupported", 6]
     yield "throw 1; var x", ["throw", pack(">d", 1).hex()]
     yield "throw " + "!" * 129 + "0", ["limit", 0]
-    yield "1; /x/;", ["unsupported", 3]
+    yield "1; /x/;", ["unsupported", 0]
     yield "1; -2 ** 3", ["invalid", 6]
     yield "missing; -2 ** 3", ["invalid", 12]
     yield "1; " + "!" * 129 + "0", ["limit", 0]
@@ -732,7 +732,7 @@ def controls():
         ("'ab'.repeat(Infinity)", 11),
         ("'\\u00E9'.toUpperCase()", 9),
         ("'\\u00C9'.toLowerCase()", 9),
-        ("'hi'.replace('h', 'H')", 5),
+        ("'hi'.normalize()", 5),
         ("let s = 'hi'.slice", 13),
         ("'a'.concat({})", 10),
     ]:
@@ -1524,6 +1524,129 @@ def controls():
     ]:
         yield source, ["unsupported", offset]
     yield 'JSON.parse("[".repeat(40) + "]".repeat(40))', ["limit", 0]
+    # RegExp literals, constructor, properties, matching, and String RegExp methods
+    for source, text in [
+        ("typeof /abc/", "object"),
+        ("JSON.stringify(/abc/gi)", "{}"),
+        ('JSON.stringify({ r: /abc/ })', '{"r":{}}'),
+        ("/abc/.source", "abc"),
+        ("/(?:)/.source", "(?:)"),
+        ('RegExp("").source', "(?:)"),
+        ("RegExp().source", "(?:)"),
+        ('RegExp("a/b").source', r"a\/b"),
+        (r"/a\/b/.source", r"a\/b"),
+        ("/abc/yusmig.flags", "gimsuy"),
+        ("/abc/.flags", ""),
+        ('let r = /a/gims; [r.global, r.ignoreCase, r.multiline, r.dotAll, r.unicode, r.sticky].join(",")', "true,true,true,true,false,false"),
+        ('let r = /a/uy; [r.global, r.ignoreCase, r.multiline, r.dotAll, r.unicode, r.sticky].join(",")', "false,false,false,false,true,true"),
+        ("(/abc/gi).toString()", "/abc/gi"),
+        ('RegExp("a/b", "myg").toString()', r"/a\/b/gmy"),
+        ("RegExp().toString()", "/(?:)/"),
+        ('let r1 = /abc/g; let r2 = RegExp(r1, "i"); [r1 === r2, r2.source, r2.flags].join("|")', "false|abc|i"),
+        (r'/\b\w+\b/.exec("  hello_42! ")[0]', "hello_42"),
+        ('/[a-f]+/i.exec("0xBEEF")[0]', "BEEF"),
+        ('/([^a-z]+)/i.exec("abc123XYZ")[0]', "123"),
+        ('/[a-z0-9_]+/.exec("$$abc_123!!")[0]', "abc_123"),
+        ('/[^0-9]+/.exec("123abc456")[0]', "abc"),
+        (r'/[\d_]+/.exec("aa12_34bb")[0]', "12_34"),
+        (r'/\d+/.exec("x9876y")[0]', "9876"),
+        (r'/\w+/.exec("--foo_99--")[0]', "foo_99"),
+        ('/cat|dog|bird/.exec("my dog runs")[0]', "dog"),
+        ('/a|ab/.exec("ab")[0]', "a"),
+        ('/(a|ab)c/.exec("abc")[0]', "abc"),
+        (r'let m = /(\d{4})-(\d{2})-(\d{2})/.exec("date: 2026-12-31!"); [m[0], m[1], m[2], m[3], m.index, m.input, m.length].join("|")',
+         "2026-12-31|2026|12|31|6|date: 2026-12-31!|4"),
+        ('let m = /(?:foo)(bar)/.exec("foobar"); [m[0], m[1], m.length].join("|")', "foobar|bar|2"),
+        ('let m = /(a)(b)?(c)/.exec("ac"); [m[0], m[1], String(m[2]), m[3], m.length].join("|")', "ac|a|undefined|c|4"),
+        (r'RegExp("(a+)\\1").exec("aaab")[0]', "aa"),
+        (r'RegExp("([a-z])\\1+").exec("abcccd")[0]', "ccc"),
+        (r'RegExp("(\\1a|b)+").exec("ba")[0]', "ba"),
+        ('/a+?/.exec("aaaa")[0]', "a"),
+        ('/a{2,4}/.exec("aaaaa")[0]', "aaaa"),
+        ('/a{2,4}?/.exec("aaaaa")[0]', "aa"),
+        ('/<.*>/.exec("<a><b>")[0]', "<a><b>"),
+        ('/<.*?>/.exec("<a><b>")[0]', "<a>"),
+        ('let m = /(a*)*/.exec("a"); [m[0], m[1]].join("|")', "a|a"),
+        ('let m = /(?:(a)|(b))*/.exec("ab"); [m[0], String(m[1]), m[2]].join("|")', "ab|undefined|b"),
+        ('/foo(?=bar)/.exec("foobar")[0]', "foo"),
+        ('/foo(?!bar)/.exec("foobaz")[0]', "foo"),
+        ('let m = /(?=(a+))a*b/.exec("aaab"); [m[0], m[1]].join("|")', "aaab|aaa"),
+        (r'let r = /\d+/g; let out = []; let m; while ((m = r.exec("a1b22c333")) !== null) { out.push(m[0] + "@" + m.index + ":" + r.lastIndex); } out.push("end=" + r.lastIndex); out.join(",")',
+         "1@1:2,22@3:5,333@6:9,end=0"),
+        ('let r = /a/y; r.lastIndex = 1; let m1 = r.exec("ba"); let l1 = r.lastIndex; let m2 = r.exec("ba"); [m1[0], l1, String(m2), r.lastIndex].join("|")',
+         "a|2|null|0"),
+        ('let r = /a/g; r.lastIndex = 4; let idx = "abca".search(r); [idx, r.lastIndex].join(",")', "0,4"),
+        (r'let m = "a1b2".match(/\d/); [m[0], m.index, m.input].join("|")', "1|1|a1b2"),
+        (r'"a1b22c333".match(/\d+/g).join(",")', "1,22,333"),
+        ('"ab".match(/a*/g).join("|")', "a||"),
+        ('"foo bar foo".replace("foo", "baz")', "baz bar foo"),
+        ('"foo bar foo".replaceAll("foo", "baz")', "baz bar baz"),
+        ('"ab".replaceAll("", "-")', "-a-b-"),
+        ('"foo bar foo".replace(/foo/g, "baz")', "baz bar baz"),
+        ('"foo bar foo".replaceAll(/foo/g, "baz")', "baz bar baz"),
+        (r'"a1b2".replace(/(\w)(\d)/g, "$2$1")', "1a2b"),
+        (r'"hello world".replace(/world/, "[$&][$`][$\'][$$]")', "hello [world][hello ][][$]"),
+        (r'"2026-12-31".replace(/(\d{4})-(\d{2})-(\d{2})/, "$3/$2/$1")', "31/12/2026"),
+        ('"a\\nb\\n".replace(/^/gm, ">")', ">a\n>b\n>"),
+        (r'"foo-bar".replace(/\b/g, "|")', "|foo|-|bar|"),
+        ('let r = /a/y; r.lastIndex = 1; let s = "bab".replace(r, "X"); [s, r.lastIndex].join("|")', "bXb|2"),
+        (r'"a1b22c333d".split(/\d+/).join("|")', "a|b|c|d"),
+        (r'"a1b22c".split(/(\d+)/).join("|")', "a|1|b|22|c"),
+        (r'"a, b; c".split(/\s*[,;]\s*/).join("|")', "a|b|c"),
+        (r'"a, b, c".split(/,\s*/, 2).join("|")', "a|b"),
+        ('"abc".split(/(?:)/).join("|")', "a|b|c"),
+        ('"ab".split(/(x)?/).map(x => x === undefined ? "U" : x).join("|")', "a|U|b"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, expected in [
+        ("/abc/ === /abc/", "false"),
+        ("let r = /abc/; r === r", "true"),
+        ("let r1 = /abc/g; let r2 = RegExp(r1); r1 === r2", "true"),
+        ("Boolean(/a/)", "true"),
+        ("!/a/", "false"),
+        ('/a.c/.test("a\\nc")', "false"),
+        ('/a.c/s.test("a\\nc")', "true"),
+        ('/^abc$/m.test("x\\nabc\\ny")', "true"),
+        (r'/\bcat\b/.test("the cat sat")', "true"),
+        (r'/\bcat\b/.test("concat")', "false"),
+        ('/hello/i.test("HeLLo")', "true"),
+        (r'RegExp("(a)\\1", "i").test("aA")', "true"),
+        ('/^(?=.*[a-z])(?=.*[0-9]).{4,}$/.test("ab12")', "true"),
+        ('/^(?=.*[a-z])(?=.*[0-9]).{4,}$/.test("abcd")', "false"),
+        ('/foo(?=bar)/.exec("foobaz")', "null"),
+        (r'"abc".match(/\d+/g)', "null"),
+    ]:
+        yield source, expected
+    for source, number in [
+        ("/abc/.lastIndex", 0.0),
+        ("let r = /a/g; r.lastIndex = 5; r.lastIndex", 5.0),
+        ('"hello world".search(/wor/)', 6.0),
+        ('"hello world".search(/XYZ/)', -1.0),
+        ('"hello".search()', 0.0),
+        ('"".split(/(?:)/).length', 0.0),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source, offset in [
+        ('RegExp("a", "gg")', 6),
+        ('RegExp("a", "z")', 6),
+        ('RegExp("a", "d")', 6),
+        ('RegExp("a", "v")', 6),
+        ('RegExp("[")', 6),
+        ('RegExp("(a")', 6),
+        ('RegExp("*a")', 6),
+        ('RegExp("[z-a]")', 6),
+        ('RegExp("a{3,2}")', 6),
+        ('RegExp("(?<=a)b")', 6),
+        ('RegExp("(?<x>a)")', 6),
+        (r'RegExp("\\p{ASCII}", "u")', 6),
+        ('"abc".replaceAll(/a/, "b")', 16),
+        ('"abc".replace(/a/, x => x)', 13),
+        ("let r = /a/g; r.lastIndex = -1", 26),
+        ("let r = /a/g; r.lastIndex = 1.5", 26),
+        (r'/(a)\1/.test("aa")', 0),
+    ]:
+        yield source, ["unsupported", offset]
+    yield '/(a+)+b/.test("aaaaaaaaaaaaaaaaaaaaaaaaa")', ["limit", 0]
 
 
 def summarize(cases, results, total):
