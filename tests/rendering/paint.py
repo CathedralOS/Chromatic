@@ -1116,7 +1116,7 @@ class BackgroundTests(unittest.TestCase):
         # Fail-closed refusals -> exit 65, zero output
         for bad in [
             "<div style='font:20px/20px Ahem;white-space:break-spaces'>a</div>",
-            "<div style='font:20px/20px Ahem;text-decoration:wavy underline'>a</div>",
+            "<div style='font:20px/20px Ahem;text-decoration:solid dashed underline'>a</div>",
             "<div style='font:20px/20px Ahem;text-decoration:underline underline'>a</div>",
             "<div style='font:20px/20px Ahem;white-space:pre'>a\tb</div>",
         ]:
@@ -2396,6 +2396,135 @@ class BackgroundTests(unittest.TestCase):
         right_col = [px(tbl, 97, y) for y in range(10, 38)]
         self.assertIn(GREEN, right_col)
         self.assertIn(WHITE, right_col)
+
+    def test_css_text_decoration_styles_thickness_offset(self):
+        def paint_ahem(html):
+            result = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
+                         input=(DOCTYPE + html).encode(), stdout=PIPE, timeout=10)
+            result.check_returncode()
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(buf, x, y):
+            o = (y * WIDTH + x) * 3
+            return buf[o:o + 3]
+
+        RED = b"\xff\x00\x00"
+        GREEN = b"\x00\xff\x00"
+        BLUE = b"\x00\x00\xff"
+        BLACK = b"\x00\x00\x00"
+
+        # 1. All 5 decoration styles, 4px thickness, underline-offset, @supports + var()
+        # Use white-space:pre with spaces between Ahem glyphs so underline/overline pixels
+        # in the middle (x=30..110) are unobstructed by opaque glyph squares.
+        scene = paint_ahem(
+            "<style>"
+            ":root{--t:4px;--off:6px}"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;line-height:40px;white-space:pre;color:#000}"
+            "div{height:40px}"
+            ".dbl{text-decoration:underline double #f00}"
+            ".dot{text-decoration:underline dotted #0f0}"
+            ".dsh{text-decoration:underline dashed #00f}"
+            ".wav{text-decoration:wavy #f00 underline}"
+            "@supports (text-decoration-thickness: 4px) and (text-underline-offset: 6px) {"
+            "  .thk{text-decoration:underline solid #f00 var(--t);text-underline-offset:var(--off)}"
+            "}"
+            ".zero{text-decoration:underline solid #f00 0}"
+            ".pct{text-decoration:line-through solid #00f 20%}"
+            ".calc{text-decoration:underline solid #0f0 calc(1px + 10%);text-underline-offset:-2px}"
+            "</style>"
+            "<div class=dbl>x     x</div>"
+            "<div class=dot>x     x</div>"
+            "<div class=dsh>x     x</div>"
+            "<div class=wav>x     x</div>"
+            "<div class=thk>x     x</div>"
+            "<div class=zero>x     x</div>"
+            "<div class=pct>x     x</div>"
+            "<div class=calc>x     x</div>"
+        )
+        # Line height 40px, Ahem glyph 20px -> half-leading = 10px -> glyph_top = row*40 + 10,
+        # default underline y_top = glyph_top + 17 = row*40 + 27.
+        # Row 0 (.dbl): double 2px red -> bars at y=27..28 and y=30..31, white gap at y=29
+        self.assertEqual(px(scene, 50, 27), RED)
+        self.assertEqual(px(scene, 50, 28), RED)
+        self.assertEqual(px(scene, 50, 29), WHITE)
+        self.assertEqual(px(scene, 50, 30), RED)
+        self.assertEqual(px(scene, 50, 31), RED)
+
+        # Row 1 (.dot): dotted 2px green at y=67..68, period 4px -> alternating 2px green / 2px white
+        dot_row = [px(scene, x, 67) for x in range(40, 80)]
+        self.assertEqual(dot_row.count(GREEN), 20)
+        self.assertEqual(dot_row.count(WHITE), 20)
+
+        # Row 2 (.dsh): dashed 2px blue at y=107..108, dash=6px / gap=4px -> 60% blue, 40% white over 40px
+        dash_row = [px(scene, x, 107) for x in range(40, 80)]
+        self.assertEqual(dash_row.count(BLUE), 24)
+        self.assertEqual(dash_row.count(WHITE), 16)
+
+        # Row 3 (.wav): wavy 2px red at y=147..152 -> anti-aliased sine wave has red/pink ink & white gaps
+        wavy_mid = [px(scene, x, 149) for x in range(40, 80)]
+        self.assertTrue(any(p[0] == 255 and p[1] < 100 for p in wavy_mid))
+        self.assertIn(WHITE, [px(scene, x, 147) for x in range(40, 80)])
+
+        # Row 4 (.thk): solid 4px red, offset +6px -> glyph_top=170, baseline=186, y_top=186+6=192 -> 192..195
+        self.assertEqual(px(scene, 50, 191), WHITE)
+        for y in range(192, 196):
+            self.assertEqual(px(scene, 50, y), RED)
+        self.assertEqual(px(scene, 50, 196), WHITE)
+
+        # Row 5 (.zero): 0px thickness paints nothing
+        for y in range(225, 232):
+            self.assertEqual(px(scene, 50, y), WHITE)
+
+        # Row 6 (.pct): 20% of 20px = 4px line-through blue -> glyph_top=250, y_top=250+11-2=259 -> 259..262
+        self.assertEqual(px(scene, 50, 258), WHITE)
+        for y in range(259, 263):
+            self.assertEqual(px(scene, 50, y), BLUE)
+        self.assertEqual(px(scene, 50, 263), WHITE)
+
+        # Row 7 (.calc): calc(1px + 10%) = 3px solid green, offset -2px -> glyph_top=290, baseline=306, y_top=304..306
+        self.assertEqual(px(scene, 50, 303), WHITE)
+        for y in range(304, 307):
+            self.assertEqual(px(scene, 50, y), GREEN)
+        self.assertEqual(px(scene, 50, 307), WHITE)
+
+        # 2. Propagation of style, thickness, and inherited underline-offset + text-shadow
+        prop = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;line-height:40px;white-space:pre;color:#000}"
+            ".p{text-decoration:double 4px #f00 underline;text-underline-offset:4px}"
+            ".ib{display:inline-block}"
+            ".sh{text-decoration:underline solid #00f 4px;text-shadow:0 10px 0 #0f0}"
+            "</style>"
+            "<div class=p><div>x     x</div><div><div class=ib>x     x</div></div></div>"
+            "<div class=sh>x     x</div>"
+        )
+        # Propagated child (row 0): glyph_top=10, baseline=26, offset=4 -> double 4px at 30..33, gap 34, 35..38
+        self.assertEqual(px(prop, 50, 30), RED)
+        self.assertEqual(px(prop, 50, 33), RED)
+        self.assertEqual(px(prop, 50, 34), WHITE)
+        self.assertEqual(px(prop, 50, 35), RED)
+        self.assertEqual(px(prop, 50, 38), RED)
+        # inline-block child (row 1): ancestor underline does NOT propagate
+        for y in range(65, 80):
+            self.assertEqual(px(prop, 50, y), WHITE)
+        # text-shadow on 4px solid blue underline (row 2): glyph_top=90, underline y=107..110, shadow y=117..120
+        self.assertEqual(px(prop, 50, 108), BLUE)
+        self.assertEqual(px(prop, 50, 118), GREEN)
+
+        # 3. Fail-closed refusals -> exit 65, empty stdout
+        for bad in [
+            "<div style='font:20px/20px Ahem;text-decoration-style:bogus'>a</div>",
+            "<div style='font:20px/20px Ahem;text-decoration-thickness:-2px'>a</div>",
+            "<div style='font:20px/20px Ahem;text-decoration-thickness:2vw'>a</div>",
+            "<div style='font:20px/20px Ahem;text-underline-offset:2vw'>a</div>",
+            "<div style='font:20px/20px Ahem;text-decoration:solid dashed underline'>a</div>",
+            "<div style='font:20px/20px Ahem;text-decoration:2px 3px underline'>a</div>",
+            "<div style='font:20px/20px Ahem;text-decoration:underline -2px'>a</div>",
+        ]:
+            refused = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
+                          input=(DOCTYPE + bad).encode(), stdout=PIPE, timeout=10)
+            self.assertEqual(refused.returncode, 65, bad)
+            self.assertEqual(refused.stdout, b"", bad)
 
 
 if __name__ == "__main__":
