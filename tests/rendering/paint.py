@@ -2112,6 +2112,102 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
 
+    def test_text_shadow_paint(self):
+        def paint_ahem(html):
+            result = run(
+                [ROOT / "build/chromatic", "png-ahem"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + html).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            result.check_returncode()
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(buf, x, y):
+            o = (y * WIDTH + x) * 3
+            return buf[o:o + 3]
+
+        GREEN = bytes([0, 128, 0])
+
+        # 1. Sharp single offset + negative offset + multi-layer front-to-back paint order
+        sharp = paint_ahem(
+            "<style>body{margin:0;background:#fff;font:20px/20px Ahem}</style>"
+            "<div style='margin:20px;color:#000;text-shadow:8px 6px rgb(255,0,0)'>X</div>"
+            "<div style='margin:30px;color:rgb(0,0,255);text-shadow:-10px -8px rgb(0,180,0)'>X</div>"
+            "<div style='margin:20px;color:#000;"
+            "text-shadow:rgb(255,0,0) 6px 4px, rgb(0,255,0) 12px 8px, 18px 12px rgb(0,0,255)'>X</div>"
+        )
+        # First div: glyph at (20..40, 20..40), red shadow at (28..48, 26..46)
+        self.assertEqual(px(sharp, 30, 30), bytes([0, 0, 0]))
+        self.assertEqual(px(sharp, 44, 30), RED)
+        self.assertEqual(px(sharp, 30, 43), RED)
+        # Second div: glyph at (30..50, 70..90), green shadow at (20..40, 62..82)
+        self.assertEqual(px(sharp, 25, 65), bytes([0, 180, 0]))
+        self.assertEqual(px(sharp, 40, 80), BLUE)
+        # Third div: glyph at (20..40, 120..140); first shadow (red) on top of second (lime) on top of third (blue)
+        self.assertEqual(px(sharp, 42, 130), RED)     # inside red + lime + blue overlap -> red wins
+        self.assertEqual(px(sharp, 48, 135), bytes([0, 255, 0]))  # outside red (x>=46), inside lime + blue -> lime wins
+        self.assertEqual(px(sharp, 54, 140), BLUE)    # outside lime (x>=52), inside blue -> blue wins
+
+        # 2. Inheritance with omitted currentColor overridden by child color, plus unset/initial/none
+        inh = paint_ahem(
+            "<style>body{margin:0;background:#fff;font:20px/20px Ahem}</style>"
+            "<div style='margin:20px;color:rgb(255,0,0);text-shadow:10px 0px'>"
+            "<div style='color:rgb(0,0,255)'>X</div>"
+            "<div style='text-shadow:unset;color:rgb(0,128,0)'>X</div>"
+            "<div style='text-shadow:initial'>X</div>"
+            "<div style='text-shadow:none'>X</div>"
+            "</div>"
+        )
+        self.assertEqual(px(inh, 45, 30), BLUE)       # child 1: inherited shadow uses child's blue foreground
+        self.assertEqual(px(inh, 45, 50), GREEN)      # child 2: unset inherits shadow, uses child's green foreground
+        self.assertEqual(px(inh, 45, 70), WHITE)      # child 3: initial clears shadow
+        self.assertEqual(px(inh, 45, 90), WHITE)      # child 4: none clears shadow
+
+        # 3. Gaussian blur shadow + overflow:hidden clipping + underline shadow + @supports/var()
+        fx = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;--sh:6px 6px rgb(0,128,0)}"
+            "@supports (text-shadow: 2px 2px red){.s{text-shadow:var(--sh)}}"
+            "@supports (text-shadow: inset 2px 2px red){.s{text-shadow:10px 10px rgb(255,0,0)}}"
+            "</style>"
+            "<div style='margin:20px;color:#000;text-shadow:8px 6px 8px rgba(0,0,0,0.75)'>X</div>"
+            "<div style='margin:20px;width:25px;height:25px;overflow:hidden;color:#000;text-shadow:12px 12px rgb(255,0,0)'>X</div>"
+            "<div style='margin:20px;color:#000;text-decoration:underline;text-decoration-skip-ink:none;text-shadow:0px 10px rgb(255,0,0)'>p X</div>"
+            "<div class='s' style='margin:20px;color:#000'>X</div>"
+        )
+        # Blurred shadow halo outside sharp edge (x=50, y=35) is soft gray (not white, not black)
+        blur_px = px(fx, 50, 35)
+        self.assertTrue(100 < blur_px[0] < 250 and blur_px[0] == blur_px[1] == blur_px[2], msg=f"blur={blur_px}")
+        # Clipped div (y=60..85, x=20..45): shadow inside clip at (42, 75) is red; outside clip at (48, 75) is white
+        self.assertEqual(px(fx, 42, 75), RED)
+        self.assertEqual(px(fx, 48, 75), WHITE)
+        # Underline shadow: y=105..125, underline at y=122..124, red shadow shifted +10px to y=132..134
+        self.assertEqual(px(fx, 45, 132), RED)
+        # @supports + var(--sh): y=145..165, green shadow at (42, 160)
+        self.assertEqual(px(fx, 42, 160), GREEN)
+
+        # 4. Fail-closed invalid/unsupported text-shadow declarations -> exit 65
+        for bad in [
+            "<div style='font:20px/20px Ahem;text-shadow:inset 2px 2px red'>X</div>",
+            "<div style='font:20px/20px Ahem;text-shadow:2px 2px 4px 1px red'>X</div>",
+            "<div style='font:20px/20px Ahem;text-shadow:2px 2px -2px red'>X</div>",
+            "<div style='font:20px/20px Ahem;text-shadow:10% 2px red'>X</div>",
+            "<div style='font:20px/20px Ahem;text-shadow:1px 1px,2px 2px,3px 3px,4px 4px,5px 5px'>X</div>",
+        ]:
+            refused = run(
+                [ROOT / "build/chromatic", "png-ahem"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + bad).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

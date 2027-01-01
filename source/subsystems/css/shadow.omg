@@ -243,7 +243,8 @@ data LayerState [copy] {
 machine parse_layer_tokens(
     input: @[u8],
     cursor: u64,
-    state: LayerState
+    state: LayerState,
+    for_text: bool8
 ) -> LayerState
     requires cursor <= input.length
     terminates by input.length - cursor
@@ -269,7 +270,7 @@ machine parse_layer_tokens(
                     mutable next: LayerState = state;
                     match equal_lower(tok, "inset") {
                         true ->
-                            match state.inset_seen {
+                            match for_text || state.inset_seen {
                                 true -> {
                                     next.ok = false;
                                     next
@@ -283,14 +284,18 @@ machine parse_layer_tokens(
                                         },
                                         false -> {}
                                     };
-                                    parse_layer_tokens(input, end, next)
+                                    parse_layer_tokens(input, end, next, for_text)
                                 }
                             },
                         false -> {
                             let parsed_len: |size|::Specified = |size|::parse_signed_length(tok);
+                            let max_lens: u8 = match for_text {
+                                true -> 3,
+                                false -> 4
+                            };
                             match parsed_len {
                                 |size|::Specified::Explicit { length } ->
-                                    match state.lengths_closed || state.len_count >= 4 || |size|::has_percent(length) {
+                                    match state.lengths_closed || state.len_count >= max_lens || |size|::has_percent(length) {
                                         true -> {
                                             next.ok = false;
                                             next
@@ -300,12 +305,12 @@ machine parse_layer_tokens(
                                                 0 -> {
                                                     next.layer.offset_x = length;
                                                     next.len_count = 1;
-                                                    parse_layer_tokens(input, end, next)
+                                                    parse_layer_tokens(input, end, next, for_text)
                                                 },
                                                 1 -> {
                                                     next.layer.offset_y = length;
                                                     next.len_count = 2;
-                                                    parse_layer_tokens(input, end, next)
+                                                    parse_layer_tokens(input, end, next, for_text)
                                                 },
                                                 2 ->
                                                     match (tok.length > 0 && tok[0] == 45) || is_negative_const_blur(length) {
@@ -316,13 +321,13 @@ machine parse_layer_tokens(
                                                         false -> {
                                                             next.layer.blur = length;
                                                             next.len_count = 3;
-                                                            parse_layer_tokens(input, end, next)
+                                                            parse_layer_tokens(input, end, next, for_text)
                                                         }
                                                     },
                                                 _ -> {
                                                     next.layer.spread = length;
                                                     next.len_count = 4;
-                                                    parse_layer_tokens(input, end, next)
+                                                    parse_layer_tokens(input, end, next, for_text)
                                                 }
                                             }
                                     },
@@ -344,7 +349,7 @@ machine parse_layer_tokens(
                                                         },
                                                         false -> {}
                                                     };
-                                                    parse_layer_tokens(input, end, next)
+                                                    parse_layer_tokens(input, end, next, for_text)
                                                 },
                                                 |color|::Value::Current -> {
                                                     next.color_seen = true;
@@ -356,7 +361,7 @@ machine parse_layer_tokens(
                                                         },
                                                         false -> {}
                                                     };
-                                                    parse_layer_tokens(input, end, next)
+                                                    parse_layer_tokens(input, end, next, for_text)
                                                 },
                                                 _ -> {
                                                     next.ok = false;
@@ -382,7 +387,8 @@ data LayersResult [copy] {
 machine parse_layers_loop(
     input: @[u8],
     cursor: u64,
-    shadow: BoxShadow
+    shadow: BoxShadow,
+    for_text: bool8
 ) -> LayersResult
     requires cursor <= input.length
     terminates by input.length - cursor
@@ -397,7 +403,7 @@ machine parse_layers_loop(
         lengths_closed: false,
         layer: empty_layer()
     };
-    let parsed: LayerState = parse_layer_tokens(@input[cursor..comma], 0, init);
+    let parsed: LayerState = parse_layer_tokens(@input[cursor..comma], 0, init, for_text);
     let result: LayersResult = match !parsed.ok || parsed.len_count < 2 || shadow.count >= 4 {
         true -> LayersResult { ok: false, shadow: none_shadow() },
         false -> {
@@ -412,7 +418,7 @@ machine parse_layers_loop(
                     let after_comma: u64 = comma + 1;
                     match skip_ws(input, after_comma) == input.length {
                         true -> LayersResult { ok: false, shadow: none_shadow() },
-                        false -> parse_layers_loop(input, after_comma, next_shadow)
+                        false -> parse_layers_loop(input, after_comma, next_shadow, for_text)
                     }
                 }
             }
@@ -450,7 +456,56 @@ public machine parse_box_shadow(
                         important: important
                     },
                 _ -> {
-                    let parsed: LayersResult = parse_layers_loop(body, first, none_shadow());
+                    let parsed: LayersResult = parse_layers_loop(body, first, none_shadow(), false);
+                    match parsed.ok {
+                        true -> ParsedShadow {
+                                ok: true,
+                                value: SpecifiedShadow::Shadows { value: parsed.shadow },
+                                important: important
+                            },
+                        false -> ParsedShadow { ok: false, value: SpecifiedShadow::Unset, important: false }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// CSS Text Decoration 3 section 4 text-shadow: `none | <shadow-t>#`.
+// Inherited property: `unset` behaves as `inherit`, `initial` and `none` clear.
+// Rejects `inset` and 4th spread-radius length.
+public machine parse_text_shadow(
+    value_slice: @[u8]
+) -> ParsedShadow
+    reaches none
+{
+    let bang: u64 = find_top_bang(value_slice, 0, 0);
+    let important: bool8 = bang < value_slice.length;
+    let body: @[u8] = @value_slice[..bang];
+    let first: u64 = skip_ws(body, 0);
+    let result: ParsedShadow = match {
+        important && !parse_priority(value_slice, bang) -> ParsedShadow { ok: false, value: SpecifiedShadow::Unset, important: false },
+        first == body.length -> ParsedShadow { ok: false, value: SpecifiedShadow::Unset, important: false },
+        _ -> {
+            let end: u64 = scan_component_end(body, first);
+            let after_first: u64 = skip_ws(body, end);
+            let tok: @[u8] = @body[first..end];
+            match {
+                after_first == body.length && (equal_lower(tok, "inherit") || equal_lower(tok, "unset")) ->
+                    ParsedShadow {
+                        ok: true,
+                        value: SpecifiedShadow::Inherit,
+                        important: important
+                    },
+                after_first == body.length && (equal_lower(tok, "initial") || equal_lower(tok, "none")) ->
+                    ParsedShadow {
+                        ok: true,
+                        value: SpecifiedShadow::NoneVal,
+                        important: important
+                    },
+                _ -> {
+                    let parsed: LayersResult = parse_layers_loop(body, first, none_shadow(), true);
                     match parsed.ok {
                         true -> ParsedShadow {
                                 ok: true,
@@ -508,6 +563,51 @@ public machine resolve(
             out.layers[1] = resolve_layer(value.layers[1], foreground, font_size, root_font_size);
             out.layers[2] = resolve_layer(value.layers[2], foreground, font_size, root_font_size);
             out.layers[3] = resolve_layer(value.layers[3], foreground, font_size, root_font_size);
+            out
+        }
+    };
+    resolved
+}
+
+// Preserve `has_color: false` for omitted / `currentColor` layers so inherited
+// `text-shadow` resolves against each descendant's own `color` at paint time
+// per CSS Color 4 section 6.1.
+machine resolve_text_layer(
+    layer: Layer,
+    font_size: u32,
+    root_font_size: u32
+) -> Layer
+    reaches none
+{
+    Layer {
+        inset: false,
+        has_color: layer.has_color,
+        color: layer.color,
+        offset_x: |size|::resolve_signed_font_units(layer.offset_x, font_size, root_font_size),
+        offset_y: |size|::resolve_signed_font_units(layer.offset_y, font_size, root_font_size),
+        blur: |size|::resolve_font_units(layer.blur, font_size, root_font_size),
+        spread: |size|::Length::Fixed { units: 0 }
+    }
+}
+
+public machine resolve_text(
+    spec: SpecifiedShadow,
+    parent: BoxShadow,
+    font_size: u32,
+    root_font_size: u32
+) -> BoxShadow
+    reaches none
+{
+    let resolved: BoxShadow = match spec {
+        SpecifiedShadow::Unset -> parent,
+        SpecifiedShadow::Inherit -> parent,
+        SpecifiedShadow::NoneVal -> none_shadow(),
+        SpecifiedShadow::Shadows { value } -> {
+            mutable out: BoxShadow = value;
+            out.layers[0] = resolve_text_layer(value.layers[0], font_size, root_font_size);
+            out.layers[1] = resolve_text_layer(value.layers[1], font_size, root_font_size);
+            out.layers[2] = resolve_text_layer(value.layers[2], font_size, root_font_size);
+            out.layers[3] = resolve_text_layer(value.layers[3], font_size, root_font_size);
             out
         }
     };
